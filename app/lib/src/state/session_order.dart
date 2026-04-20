@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/models/session.dart';
-import '../data/models/session_state.dart';
 import 'hidden_sessions.dart';
 import 'providers.dart';
 
@@ -112,48 +111,40 @@ final sessionOrderProvider =
 /// If a session happens to be missing from the order list (extremely narrow
 /// race between first WS event and the order notifier's subscription firing),
 /// it's appended to the end as a fallback.
-/// "Stale" = unlikely to be the session the user currently cares about.
-/// Sessions in `starting` / `abandoned` / `ended` are only shown when they
-/// are the ONLY session for their cwd. If an active session exists in the
-/// same cwd, the stale ones are hidden automatically.
-bool _isStale(SessionState s) =>
-    s == SessionState.starting ||
-    s == SessionState.abandoned ||
-    s == SessionState.ended;
-
+/// One card per cwd. Where multiple sessions share a cwd, we keep the one
+/// with the newest `lastEventAt` and drop the rest. Simpler than per-state
+/// heuristics: "show me what's going on in project X" maps to one card.
 final orderedSessionsProvider = Provider<List<Session>>((ref) {
   final map = ref.watch(sessionsProvider);
   final order = ref.watch(sessionOrderProvider);
   final hidden = ref.watch(hiddenSessionsProvider);
   if (map.isEmpty) return const [];
 
-  // Deduplicate: for each cwd group that has at least one non-stale session,
-  // drop the stale ones. This kills the "14-minute `starting` ghost" that
-  // shows up next to a live session for the same project.
-  final hasLiveInCwd = <String, bool>{};
+  // Pick the freshest session per cwd.
+  final newestByCwd = <String, Session>{};
   for (final s in map.values) {
-    if (!_isStale(s.state)) {
-      hasLiveInCwd[s.cwd] = true;
+    final cur = newestByCwd[s.cwd];
+    if (cur == null || s.lastEventAt > cur.lastEventAt) {
+      newestByCwd[s.cwd] = s;
     }
   }
-  bool shouldDrop(Session s) =>
-      _isStale(s.state) && (hasLiveInCwd[s.cwd] ?? false);
+  final keepIds = newestByCwd.values.map((s) => s.sessionId).toSet();
 
   final result = <Session>[];
   final seen = <String>{};
 
   for (final id in order) {
     if (hidden.contains(id)) continue;
+    if (!keepIds.contains(id)) continue;
     final s = map[id];
     if (s == null) continue;
-    if (shouldDrop(s)) continue;
     result.add(s);
     seen.add(id);
   }
   for (final entry in map.entries) {
     if (seen.contains(entry.key)) continue;
     if (hidden.contains(entry.key)) continue;
-    if (shouldDrop(entry.value)) continue;
+    if (!keepIds.contains(entry.key)) continue;
     result.add(entry.value);
   }
   return result;
