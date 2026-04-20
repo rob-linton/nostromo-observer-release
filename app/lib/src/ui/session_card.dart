@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../data/models/session.dart';
-import '../data/models/session_state.dart';
 import '../state/grid_layout.dart';
 import '../state/hidden_sessions.dart';
 import '../state/providers.dart';
@@ -17,11 +16,12 @@ import 'common/state_indicator.dart';
 /// A session tile rendered inside a grid cell.
 ///
 /// Gesture map:
-///   * single-tap on an alerting tile → ack alerts
-///   * single-tap on a non-alerting tile → no-op
 ///   * long-press → start drag (initiated by the enclosing `LongPressDraggable`
 ///     in `SessionGrid`; this widget just renders)
 ///   * double-tap → surface the terminal for this session
+///
+/// Alerts pulse the tile for 5 s and auto-dismiss — there's nothing to click
+/// to clear.
 ///
 /// Each tile displays:
 ///   * header: state dot, cwd basename, state label, relative time
@@ -33,30 +33,29 @@ class SessionCard extends ConsumerWidget {
   final Session session;
   const SessionCard({super.key, required this.session});
 
-  /// Animation rule: only `waiting_input` (orange) and `error` (red) pulse.
-  /// Green = "I'm busy, please ignore me" → no pulse.
-  /// Gray = nothing to show → no pulse.
-  static bool _pulseFor(SessionState s) =>
-      s == SessionState.waitingInput || s == SessionState.error;
+  /// Shimmer colour during the 5 s "just beeped" pulse. Distinct from every
+  /// `SessionState` colour so it's obvious which card beeped even when its
+  /// state is already orange / red / green.
+  static const Color _alertHighlight = Color(0xFFFFCC00); // systemYellow
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final alerting = ref.watch(alertingSessionsProvider
-        .select((a) => a.isAlerting(session.sessionId)));
+    // Grid collapses multiple sessions per `cwd` to the freshest one; match
+    // on cwd so the visible card pulses when any session in its project
+    // beeps.
+    final alerting = ref.watch(cardAlertingProvider(session.cwd));
     final theme = MacosTheme.of(context);
-    final pulseColor = session.state.color;
-    final shouldPulse = _pulseFor(session.state);
-    final highlighted = shouldPulse || alerting;
+    final reduceMotion = MediaQuery.of(context).disableAnimations;
 
     final card = Container(
       decoration: BoxDecoration(
         color: theme.canvasColor,
         borderRadius: BorderRadius.circular(8),
+        // Border encodes urgency — static. See `SessionState.borderColor` /
+        // `borderWidth` for the mapping.
         border: Border.all(
-          color: highlighted
-              ? pulseColor.withValues(alpha: 0.9)
-              : theme.dividerColor,
-          width: highlighted ? 2.0 : 0.5,
+          color: session.state.borderColor(theme.dividerColor),
+          width: session.state.borderWidth,
         ),
       ),
       padding: const EdgeInsets.all(12),
@@ -74,22 +73,26 @@ class SessionCard extends ConsumerWidget {
       ),
     );
 
-    final animated = shouldPulse
+    // The only animation: a 5 s yellow pulse when a bell has rung. Lifetime
+    // is enforced by `AlertingNotifier.pulseDuration` flipping `alerting`
+    // false — tearing down this wrapper stops the animation. Do NOT move
+    // the timeout into `.animate(...)`.
+    final animated = (alerting && !reduceMotion)
         ? card
             .animate(onPlay: (c) => c.repeat())
             .shimmer(
               duration: 1400.ms,
-              color: pulseColor.withValues(alpha: 0.35),
+              color: _alertHighlight.withValues(alpha: 0.5),
             )
             .scaleXY(
               begin: 1.0,
-              end: 1.01,
+              end: 1.02,
               duration: 700.ms,
               curve: Curves.easeInOut,
             )
             .then()
             .scaleXY(
-              begin: 1.01,
+              begin: 1.02,
               end: 1.0,
               duration: 700.ms,
               curve: Curves.easeInOut,
@@ -98,13 +101,6 @@ class SessionCard extends ConsumerWidget {
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () {
-        if (alerting) {
-          ref
-              .read(alertingSessionsProvider.notifier)
-              .acknowledgeSession(session.sessionId);
-        }
-      },
       onDoubleTap: () => _surface(ref),
       child: animated,
     );
@@ -116,10 +112,14 @@ class SessionCard extends ConsumerWidget {
 
   Widget _header(BuildContext context, WidgetRef ref, MacosThemeData theme) {
     final cwdName = _lastPathSegment(session.cwd);
+    final past = session.state.isPastTense;
+    final labelColor = past
+        ? session.state.color.withValues(alpha: 0.5)
+        : session.state.color;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        StateIndicator(state: session.state),
+        StateIndicator(state: session.state, dim: past),
         const SizedBox(width: 8),
         Expanded(
           child: MacosTooltip(
@@ -136,7 +136,7 @@ class SessionCard extends ConsumerWidget {
         Text(
           session.state.label,
           style: theme.typography.caption1.copyWith(
-            color: session.state.color,
+            color: labelColor,
             fontWeight: FontWeight.w600,
           ),
         ),

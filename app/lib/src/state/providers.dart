@@ -221,14 +221,25 @@ class AlertingState {
 
 class AlertingNotifier extends StateNotifier<AlertingState> {
   final Ref ref;
+  // Pulse ends automatically — no click-to-clear. One timer per session is
+  // enough because repeat alerts from the same session just refresh the
+  // deadline.
+  final Map<String, Timer> _expiryTimers = {};
+
+  /// How long the "just beeped" pulse is visible before auto-dismissing.
+  static const Duration pulseDuration = Duration(seconds: 5);
+
   AlertingNotifier(this.ref) : super(AlertingState.empty);
 
+  /// Snapshot-delivered unacked alerts. Their "just beeped" moment has long
+  /// passed — ack them silently on the backend so they don't leave stale
+  /// pulses on reconnect. No visual.
   void replaceAll(Set<String> ids, List<Alert> alerts) {
-    final grouped = <String, List<Alert>>{};
+    final api = ref.read(apiClientProvider);
     for (final a in alerts) {
-      grouped.putIfAbsent(a.sessionId, () => []).add(a);
+      unawaited(api.ackAlert(a.id).catchError((_) => false));
     }
-    state = AlertingState(grouped);
+    state = AlertingState.empty;
   }
 
   void add(WsAlert wa) {
@@ -240,20 +251,34 @@ class AlertingNotifier extends StateNotifier<AlertingState> {
       triggerEventId: 0,
     );
     state = state.add(a);
+    _scheduleExpiry(a.sessionId);
   }
 
-  /// User tapped the card — clear alerts for that session and fire REST acks.
-  Future<void> acknowledgeSession(String sessionId) async {
+  void _scheduleExpiry(String sessionId) {
+    _expiryTimers.remove(sessionId)?.cancel();
+    _expiryTimers[sessionId] = Timer(pulseDuration, () {
+      _expiryTimers.remove(sessionId);
+      _expire(sessionId);
+    });
+  }
+
+  void _expire(String sessionId) {
     final pending = state.alertsFor(sessionId);
+    if (pending.isEmpty) return;
     state = state.removeSession(sessionId);
     final api = ref.read(apiClientProvider);
     for (final a in pending) {
-      try {
-        await api.ackAlert(a.id);
-      } catch (_) {
-        /* best-effort */
-      }
+      unawaited(api.ackAlert(a.id).catchError((_) => false));
     }
+  }
+
+  @override
+  void dispose() {
+    for (final t in _expiryTimers.values) {
+      t.cancel();
+    }
+    _expiryTimers.clear();
+    super.dispose();
   }
 }
 
@@ -261,3 +286,21 @@ final alertingSessionsProvider =
     StateNotifierProvider<AlertingNotifier, AlertingState>(
   (ref) => AlertingNotifier(ref),
 );
+
+/// True if any session with the given `cwd` has an unacknowledged alert.
+///
+/// Cards on the grid are keyed by cwd (freshest session per cwd wins — see
+/// `visibleSessionsByCwdProvider`). Alerts carry `session_id`, so a bare
+/// `session_id` match would miss an alert fired by an older, shadowed session
+/// in the same project. Matching on cwd keeps the highlight on the visible
+/// card no matter which `session_id` beeped.
+final cardAlertingProvider = Provider.family<bool, String>((ref, cwd) {
+  final alerts = ref.watch(alertingSessionsProvider);
+  if (alerts.sessionIds.isEmpty) return false;
+  final sessions = ref.watch(sessionsProvider);
+  for (final sid in alerts.sessionIds) {
+    final s = sessions[sid];
+    if (s != null && s.cwd == cwd) return true;
+  }
+  return false;
+});

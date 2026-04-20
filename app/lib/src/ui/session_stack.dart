@@ -368,7 +368,11 @@ class _ChipBody extends StatelessWidget {
       decoration: BoxDecoration(
         color: theme.canvasColor,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: theme.dividerColor, width: 0.5),
+        // Same border rule as grid cards — one source of truth on the enum.
+        border: Border.all(
+          color: session.state.borderColor(theme.dividerColor),
+          width: session.state.borderWidth,
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
