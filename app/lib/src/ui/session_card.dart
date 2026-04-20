@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../data/models/session.dart';
+import '../state/hidden_sessions.dart';
 import '../state/providers.dart';
 import 'common/prompt_line.dart';
 import 'common/relative_time.dart';
@@ -116,7 +117,18 @@ class SessionCard extends ConsumerWidget {
         RelativeTime(epochSecs: session.lastEventAt),
         if (expanded) ...[
           const SizedBox(width: 10),
-          _CloseButton(
+          _HeaderIconButton(
+            icon: CupertinoIcons.eye_slash,
+            tooltip: 'Hide until next activity',
+            onTap: () {
+              ref.read(hiddenSessionsProvider.notifier).hide(session.sessionId);
+              ref.read(expandedSessionIdProvider.notifier).state = null;
+            },
+          ),
+          const SizedBox(width: 6),
+          _HeaderIconButton(
+            icon: CupertinoIcons.xmark,
+            tooltip: 'Close',
             onTap: () =>
                 ref.read(expandedSessionIdProvider.notifier).state = null,
           ),
@@ -194,28 +206,34 @@ class SessionCard extends ConsumerWidget {
   }
 }
 
-class _CloseButton extends StatelessWidget {
+class _HeaderIconButton extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
   final VoidCallback onTap;
-  const _CloseButton({required this.onTap});
+  const _HeaderIconButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: Container(
-          width: 22,
-          height: 22,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: MacosColors.systemGrayColor.withValues(alpha: 0.15),
-            shape: BoxShape.circle,
-          ),
-          child: const MacosIcon(
-            CupertinoIcons.xmark,
-            size: 12,
+    return MacosTooltip(
+      message: tooltip,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: Container(
+            width: 22,
+            height: 22,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: MacosColors.systemGrayColor.withValues(alpha: 0.15),
+              shape: BoxShape.circle,
+            ),
+            child: MacosIcon(icon, size: 12),
           ),
         ),
       ),

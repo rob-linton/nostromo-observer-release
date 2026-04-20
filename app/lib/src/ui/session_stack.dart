@@ -1,5 +1,5 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart' show ReorderableListView;
-import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
@@ -12,9 +12,9 @@ class SessionStack extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final sessions = ref.watch(orderedSessionsProvider);
+    final theme = MacosTheme.of(context);
 
     if (sessions.isEmpty) {
-      final theme = MacosTheme.of(context);
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -23,12 +23,12 @@ class SessionStack extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Text(
-                'No Claude Code sessions yet',
+                'No visible sessions',
                 style: theme.typography.title2,
               ),
               const SizedBox(height: 8),
               Text(
-                'Start a `claude` CLI session on any project and it will appear here.',
+                'Start a `claude` CLI session on any project, or un-hide sessions from the toolbar.',
                 textAlign: TextAlign.center,
                 style: theme.typography.body.copyWith(
                   color: theme.typography.body.color?.withValues(alpha: 0.7),
@@ -40,8 +40,6 @@ class SessionStack extends ConsumerWidget {
       );
     }
 
-    // Snapshot of the id list exactly as we render — so `reorder()` receives
-    // the same indices the user was looking at.
     final renderedIds = [for (final s in sessions) s.sessionId];
 
     return ReorderableListView.builder(
@@ -59,12 +57,35 @@ class SessionStack extends ConsumerWidget {
         return Padding(
           key: ValueKey(s.sessionId),
           padding: const EdgeInsets.only(bottom: 10),
-          // ReorderableDelayedDragStartListener: press-and-hold to pick up a
-          // card. Tap still passes through to the card's GestureDetector for
-          // alert-ack, so quick taps don't initiate drags.
-          child: ReorderableDelayedDragStartListener(
-            index: i,
-            child: SessionCard(session: s),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Explicit drag handle: press-and-drag starts reorder
+              // immediately. The rest of the card keeps its tap-to-expand
+              // behaviour without fighting a long-press gate.
+              ReorderableDragStartListener(
+                index: i,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.grab,
+                  child: Container(
+                    width: 22,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: theme.dividerColor.withValues(alpha: 0.35),
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(8),
+                        bottomLeft: Radius.circular(8),
+                      ),
+                    ),
+                    child: const MacosIcon(
+                      CupertinoIcons.line_horizontal_3,
+                      size: 14,
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(child: SessionCard(session: s)),
+            ],
           ),
         );
       },
@@ -72,7 +93,6 @@ class SessionStack extends ConsumerWidget {
   }
 
   static Widget _proxyDecorator(Widget child, int _, Animation<double> anim) {
-    // Slight tilt + shadow while dragging; keeps native feel.
     return AnimatedBuilder(
       animation: anim,
       builder: (context, _) {

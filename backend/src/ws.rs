@@ -261,31 +261,24 @@ async fn last_prompts_for_session(
     session_id: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<Value>> {
-    let rows = sqlx::query_as::<_, (f64, String)>(
-        r#"SELECT ts, payload FROM events
-            WHERE session_id = ? AND hook_event = 'UserPromptSubmit'
+    // Resolve transcript path from the latest event for this session, then
+    // read prompts from the transcript JSONL.
+    let transcript_path: Option<String> = sqlx::query_scalar(
+        r#"SELECT transcript_path
+             FROM events
+            WHERE session_id = ? AND transcript_path IS NOT NULL
             ORDER BY ts DESC, id DESC
-            LIMIT ?"#,
+            LIMIT 1"#,
     )
     .bind(session_id)
-    .bind(limit)
-    .fetch_all(conn)
+    .fetch_optional(conn)
     .await?;
-    Ok(rows
+    let Some(tp) = transcript_path else { return Ok(Vec::new()); };
+    let prompts = crate::transcript::last_prompts(&tp, limit as usize)
+        .await
+        .unwrap_or_default();
+    Ok(prompts
         .into_iter()
-        .map(|(ts, payload)| {
-            let v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-            let text = extract_prompt_text(&v);
-            json!({ "ts": ts, "prompt": text })
-        })
+        .map(|(ts, text)| json!({ "ts": ts, "prompt": text }))
         .collect())
-}
-
-fn extract_prompt_text(v: &Value) -> Value {
-    for key in ["prompt", "user_prompt", "text", "message"] {
-        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-            return Value::String(s.to_string());
-        }
-    }
-    Value::Null
 }

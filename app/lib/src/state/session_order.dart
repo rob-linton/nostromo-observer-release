@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/models/session.dart';
+import 'hidden_sessions.dart';
 import 'providers.dart';
 
 /// Persisted per-user ordering of session cards.
@@ -113,12 +114,14 @@ final sessionOrderProvider =
 final orderedSessionsProvider = Provider<List<Session>>((ref) {
   final map = ref.watch(sessionsProvider);
   final order = ref.watch(sessionOrderProvider);
+  final hidden = ref.watch(hiddenSessionsProvider);
   if (map.isEmpty) return const [];
 
   final result = <Session>[];
   final seen = <String>{};
 
   for (final id in order) {
+    if (hidden.contains(id)) continue;
     final s = map[id];
     if (s == null) continue;
     result.add(s);
@@ -126,6 +129,7 @@ final orderedSessionsProvider = Provider<List<Session>>((ref) {
   }
   for (final entry in map.entries) {
     if (seen.contains(entry.key)) continue;
+    if (hidden.contains(entry.key)) continue;
     result.add(entry.value);
   }
   return result;

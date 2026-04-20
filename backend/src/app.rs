@@ -187,44 +187,35 @@ async fn list_session_prompts(
     Path(id): Path<String>,
     Query(q): Query<PromptsQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let limit = q.limit.unwrap_or(5).clamp(1, 50);
-    // UserPromptSubmit payload field name needs Phase 0.5 validation; try
-    // multiple known keys and gracefully fall back to null.
-    let rows = sqlx::query_as::<_, (f64, String)>(
-        r#"SELECT ts, payload
+    let limit = q.limit.unwrap_or(5).clamp(1, 50) as usize;
+
+    // Prompts come from the session's transcript file — works for both CLI
+    // and the VS Code extension (which doesn't fire UserPromptSubmit). The
+    // transcript_path is pulled from the most recent event for this session.
+    let transcript_path: Option<String> = sqlx::query_scalar(
+        r#"SELECT transcript_path
              FROM events
-            WHERE session_id = ?
-              AND hook_event = 'UserPromptSubmit'
+            WHERE session_id = ? AND transcript_path IS NOT NULL
             ORDER BY ts DESC, id DESC
-            LIMIT ?"#,
+            LIMIT 1"#,
     )
     .bind(&id)
-    .bind(limit)
-    .fetch_all(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     .map_err(server_err)?;
 
-    let prompts: Vec<Value> = rows
-        .into_iter()
-        .map(|(ts, payload)| {
-            let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-            let text = extract_prompt_text(&value);
-            json!({ "prompt": text, "ts": ts })
-        })
-        .collect();
+    let prompts: Vec<Value> = if let Some(tp) = transcript_path {
+        crate::transcript::last_prompts(&tp, limit)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(ts, text)| json!({ "ts": ts, "prompt": text }))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(Json(Value::Array(prompts)))
-}
-
-/// Try a small list of plausible field names for the user's prompt text.
-/// Real-field discovery is a Phase 0.5 follow-up.
-fn extract_prompt_text(v: &Value) -> Value {
-    for key in ["prompt", "user_prompt", "text", "message"] {
-        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-            return Value::String(s.to_string());
-        }
-    }
-    Value::Null
 }
 
 #[derive(Deserialize)]

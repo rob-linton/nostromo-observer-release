@@ -30,6 +30,9 @@ final connectionStatusProvider = StreamProvider<WsConnectionStatus>((ref) {
 class SessionsNotifier extends StateNotifier<Map<String, Session>> {
   final Ref ref;
   StreamSubscription? _sub;
+  // Coalesce per-session prompt refetches — at most one in flight at a time.
+  final Set<String> _promptFetchInFlight = {};
+
   SessionsNotifier(this.ref) : super(const {}) {
     _sub = ref.read(wsClientProvider).stream.listen(_onMsg);
   }
@@ -38,6 +41,34 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
   void dispose() {
     _sub?.cancel();
     super.dispose();
+  }
+
+  /// Async refetch of the last-5 prompts for a session. Used after any event
+  /// for that session arrives — the VS Code extension doesn't fire a
+  /// `UserPromptSubmit` hook, so the only reliable way to keep prompts fresh
+  /// is to re-read the session's transcript (which the backend does on
+  /// every `/sessions/:id/prompts` call).
+  Future<void> _refreshPrompts(String sessionId) async {
+    if (_promptFetchInFlight.contains(sessionId)) return;
+    _promptFetchInFlight.add(sessionId);
+    try {
+      final api = ref.read(apiClientProvider);
+      final fresh = await api.getPrompts(sessionId, limit: 5);
+      final existing = state[sessionId];
+      if (existing == null) return;
+      // Only update if something actually changed to avoid a rebuild storm.
+      final sameLen = existing.lastPrompts.length == fresh.length;
+      final sameTexts = sameLen &&
+          List.generate(fresh.length, (i) => i).every(
+            (i) => existing.lastPrompts[i].prompt == fresh[i].prompt,
+          );
+      if (sameTexts) return;
+      state = {...state, sessionId: existing.copyWith(lastPrompts: fresh)};
+    } catch (_) {
+      /* best-effort */
+    } finally {
+      _promptFetchInFlight.remove(sessionId);
+    }
   }
 
   void _onMsg(WsMessage m) {
@@ -70,6 +101,10 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
             resetCurrentTool: reset,
           ),
         };
+        // VS Code sessions don't fire UserPromptSubmit reliably, so we
+        // opportunistically refetch the prompt list (sourced from the
+        // transcript file) whenever any event arrives.
+        unawaited(_refreshPrompts(e.sessionId));
       case WsState st:
         final s = state[st.sessionId];
         if (s == null) return;

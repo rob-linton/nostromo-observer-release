@@ -5,4 +5,5 @@ pub mod hooks;
 pub mod ingest;
 pub mod models;
 pub mod state;
+pub mod transcript;
 pub mod ws;

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../data/ws_client.dart';
+import '../state/hidden_sessions.dart';
 import '../state/providers.dart';
 import 'alert_service.dart';
 import 'session_card.dart';
@@ -78,6 +79,7 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
     final conn = ref.watch(connectionStatusProvider);
     final connected = conn.whenOrNull(data: (s) => s == WsConnectionStatus.connected) ?? false;
     final muted = ref.watch(muteControllerProvider);
+    final hiddenCount = ref.watch(hiddenSessionsProvider).length;
 
     return ToolBar(
       leading: Padding(
@@ -87,6 +89,14 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
       title: const Text('Claude Observer'),
       titleWidth: 200,
       actions: [
+        if (hiddenCount > 0)
+          ToolBarIconButton(
+            label: 'Show $hiddenCount hidden',
+            icon: const MacosIcon(CupertinoIcons.eye),
+            showLabel: true,
+            onPressed: () =>
+                ref.read(hiddenSessionsProvider.notifier).clear(),
+          ),
         ToolBarIconButton(
           label: muted ? 'Unmute' : 'Mute bell',
           icon: MacosIcon(
