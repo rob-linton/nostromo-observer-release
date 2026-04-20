@@ -19,18 +19,61 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use dashmap::DashMap;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex};
 
-use crate::models::Event;
+use crate::alerts::{self, AlertConfig};
+use crate::models::{Event, SessionState};
+use crate::state::{self, StateCtx};
+use crate::ws::{self, WsMsg};
+
+/// Per-session mutable metadata held across compute+broadcast to avoid races.
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
+    pub state: SessionState,
+    pub entered_at: f64,
+}
+
+impl SessionMeta {
+    pub fn new() -> Self {
+        Self {
+            state: SessionState::Starting,
+            entered_at: 0.0,
+        }
+    }
+}
+
+impl Default for SessionMeta {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// App state shared by axum routes.
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub last_event_ingested_at: Arc<std::sync::RwLock<Option<f64>>>,
+    pub ws_tx: broadcast::Sender<WsMsg>,
+    pub session_meta: Arc<DashMap<String, Arc<Mutex<SessionMeta>>>>,
+    pub alert_config: Arc<AlertConfig>,
+}
+
+impl AppState {
+    pub fn new(pool: SqlitePool) -> Self {
+        let (tx, _rx) = broadcast::channel(ws::BROADCAST_CAPACITY);
+        Self {
+            pool,
+            last_event_ingested_at: Arc::new(std::sync::RwLock::new(None)),
+            ws_tx: tx,
+            session_meta: Arc::new(DashMap::new()),
+            alert_config: Arc::new(AlertConfig::default()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,37 +108,148 @@ struct KnownFields {
 /// 202 on success. 400 on non-object body. 413 on oversized body (handled by
 /// tower_http limit layer before we see it).
 pub async fn post_event(
-    State(state): State<AppState>,
+    State(app): State<AppState>,
     Query(q): Query<HookQuery>,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     if !body.is_object() {
         return Err((StatusCode::BAD_REQUEST, "body must be a JSON object".into()));
     }
-
     let hook_override = q.hook;
-    let pool = state.pool.clone();
-    let last_ts = state.last_event_ingested_at.clone();
 
-    // Ingest in background; return 202 immediately.
+    // Ingest pipeline in background; return 202 immediately.
     tokio::spawn(async move {
-        match ingest_event(&pool, body, hook_override).await {
-            Ok(Some(event)) => {
-                if let Ok(mut w) = last_ts.write() {
-                    *w = Some(event.received_at);
-                }
-                tracing::debug!(id = event.id, hook = %event.hook_event, "ingested");
-            }
-            Ok(None) => {
-                tracing::trace!("ingest dedup no-op");
-            }
-            Err(err) => {
-                tracing::error!(?err, "ingest failed");
-            }
+        if let Err(err) = ingest_and_broadcast(&app, body, hook_override).await {
+            tracing::error!(?err, "ingest pipeline failed");
         }
     });
 
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Full pipeline: persist → compute state → emit alert → broadcast. The
+/// per-session mutex serializes this entire sequence so two concurrent events
+/// for the same session can't double-alert or produce contradictory state
+/// broadcasts.
+pub async fn ingest_and_broadcast(
+    app: &AppState,
+    body: Value,
+    hook_override: Option<String>,
+) -> Result<()> {
+    let event = match ingest_event(&app.pool, body, hook_override).await? {
+        Some(e) => e,
+        None => return Ok(()), // dedupe no-op
+    };
+
+    if let Ok(mut w) = app.last_event_ingested_at.write() {
+        *w = Some(event.received_at);
+    }
+
+    let session_id = event.session_id.clone();
+    let cell = app
+        .session_meta
+        .entry(session_id.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(SessionMeta::new())))
+        .clone();
+    let mut meta = cell.lock().await;
+
+    let ctx = StateCtx::now();
+    let new_state = state::compute_state(&app.pool, &session_id, &ctx).await?;
+
+    // 1. Alert evaluation on state transition.
+    if meta.state != new_state {
+        if let Some(kind) = alerts::alert_for_transition(
+            meta.state.clone(),
+            &new_state,
+            meta.entered_at,
+            event.ts,
+            &app.alert_config,
+        ) {
+            if let Some(alert_id) = alerts::fire_alert(
+                &app.pool,
+                &session_id,
+                kind,
+                event.id,
+                event.ts,
+                &app.alert_config,
+            )
+            .await?
+            {
+                let _ = app
+                    .ws_tx
+                    .send(WsMsg::alert(alert_id, session_id.clone(), kind, event.ts));
+            }
+        }
+
+        // 2. Auto-ack alerts whose condition we've left.
+        alerts::auto_ack_on_state_leave(
+            &app.pool,
+            &session_id,
+            meta.state.clone(),
+            &new_state,
+        )
+        .await?;
+
+        meta.state = new_state.clone();
+        meta.entered_at = event.ts;
+
+        // 3. State-change broadcast.
+        let _ = app.ws_tx.send(WsMsg::state(
+            session_id.clone(),
+            new_state.clone(),
+            event.ts,
+        ));
+    }
+
+    // 4. Prompt broadcast for UserPromptSubmit so the Flutter ring buffer
+    //    can update without an API round-trip.
+    if event.hook_event == "UserPromptSubmit" {
+        if let Ok(v) = serde_json::from_str::<Value>(&event.payload) {
+            if let Some(text) = extract_prompt_text_str(&v) {
+                let _ = app.ws_tx.send(WsMsg::Prompt {
+                    session_id: session_id.clone(),
+                    prompt: text,
+                    ts: event.ts,
+                });
+            }
+        }
+    }
+
+    // 5. Always emit the raw event broadcast.
+    let event_json = event_as_json(&event);
+    let _ = app.ws_tx.send(WsMsg::Event {
+        session_id,
+        event: event_json,
+    });
+
+    tracing::debug!(id = event.id, hook = %event.hook_event, state = %new_state.as_str(), "processed");
+    Ok(())
+}
+
+fn extract_prompt_text_str(v: &Value) -> Option<String> {
+    for key in ["prompt", "user_prompt", "text", "message"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn event_as_json(ev: &Event) -> Value {
+    let payload: Value = serde_json::from_str(&ev.payload).unwrap_or(Value::Null);
+    serde_json::json!({
+        "id": ev.id,
+        "ts": ev.ts,
+        "session_id": ev.session_id,
+        "hook_event": ev.hook_event,
+        "notification_kind": ev.notification_kind,
+        "tool_name": ev.tool_name,
+        "tool_use_id": ev.tool_use_id,
+        "cwd": ev.cwd,
+        "transcript_path": ev.transcript_path,
+        "payload": payload,
+        "summary": ev.summary,
+    })
 }
 
 /// Ingest one event.
@@ -262,7 +416,7 @@ fn project_name_from_cwd(cwd: &str) -> String {
         .unwrap_or_else(|| cwd.to_string())
 }
 
-fn now_epoch_secs() -> f64 {
+pub fn now_epoch_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

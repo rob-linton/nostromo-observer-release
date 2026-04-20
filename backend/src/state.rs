@@ -1,0 +1,346 @@
+//! Session state derivation (PLAN.md §2 state machine).
+//!
+//! Pure function over the events table + a configurable "abandoned" threshold.
+
+use anyhow::Result;
+use serde_json::Value;
+use sqlx::SqlitePool;
+
+use crate::models::SessionState;
+
+pub const DEFAULT_ABANDONED_AFTER_SECS: f64 = 15.0 * 60.0;
+
+/// Context passed to compute_state. `now_epoch_secs` is injected so tests
+/// don't need to mock wall-clock time.
+pub struct StateCtx {
+    pub now_epoch_secs: f64,
+    pub abandoned_after_secs: f64,
+}
+
+impl StateCtx {
+    pub fn now() -> Self {
+        Self {
+            now_epoch_secs: crate::ingest::now_epoch_secs(),
+            abandoned_after_secs: DEFAULT_ABANDONED_AFTER_SECS,
+        }
+    }
+}
+
+/// Compute the current state of `session_id` from recent events.
+///
+/// Rules evaluated top-to-bottom:
+/// 1. No events OR SessionStart latest with nothing after → `Starting`.
+/// 2. SessionEnd is the latest event → `Ended` (terminal).
+/// 3. Notification with an attention-grabbing sub-kind → `WaitingInput`.
+/// 4. Latest Stop has a failure sub-field → `Error`.
+/// 5. Unmatched PreToolUse exists (no PostToolUse for same tool_use_id) → `BusyTool`.
+/// 6. Latest is PostToolUse (with no Stop since) → `BusyThinking`.
+/// 7. Latest is Stop → `Idle`.
+/// 8. Else, if wall-clock delta > abandoned threshold → `Abandoned`.
+/// 9. Else → `Starting` (shouldn't happen in practice).
+pub async fn compute_state(
+    pool: &SqlitePool,
+    session_id: &str,
+    ctx: &StateCtx,
+) -> Result<SessionState> {
+    let rows = sqlx::query_as::<_, (i64, f64, String, Option<String>, Option<String>, String)>(
+        r#"SELECT id, ts, hook_event, notification_kind, tool_use_id, payload
+             FROM events
+            WHERE session_id = ?
+            ORDER BY ts DESC, id DESC
+            LIMIT 50"#,
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(SessionState::Starting);
+    }
+
+    let latest_ts = rows[0].1;
+    let latest_hook = rows[0].2.as_str();
+    let latest_notif_kind = rows[0].3.as_deref();
+    let latest_payload = &rows[0].5;
+
+    // Rule 2: SessionEnd terminal.
+    if latest_hook == "SessionEnd" {
+        return Ok(SessionState::Ended);
+    }
+
+    // Rule 3: Notification with attention-grabbing sub-kind.
+    if latest_hook == "Notification" {
+        if let Some(kind) = latest_notif_kind {
+            if is_waiting_notification(kind) {
+                return Ok(SessionState::WaitingInput);
+            }
+        }
+        // Some payloads put the sub-kind at different keys; look into the raw
+        // payload as a fallback (Phase 0.5 confirms shape).
+        if let Ok(v) = serde_json::from_str::<Value>(latest_payload) {
+            if let Some(k) = v.get("kind").and_then(|x| x.as_str()) {
+                if is_waiting_notification(k) {
+                    return Ok(SessionState::WaitingInput);
+                }
+            }
+        }
+    }
+
+    // Rule 4: Stop with failure.
+    if latest_hook == "Stop" {
+        if let Ok(v) = serde_json::from_str::<Value>(latest_payload) {
+            if stop_payload_is_failure(&v) {
+                return Ok(SessionState::Error);
+            }
+        }
+        return Ok(SessionState::Idle);
+    }
+
+    // Rule 5: Unmatched PreToolUse (scan for any PreToolUse with no PostToolUse
+    // for the same tool_use_id within the fetched window).
+    if has_unmatched_pretooluse(&rows) {
+        return Ok(SessionState::BusyTool);
+    }
+
+    // Rule 6: Latest is PostToolUse with no Stop after.
+    if latest_hook == "PostToolUse" {
+        return Ok(SessionState::BusyThinking);
+    }
+
+    // Rule 8: too much time elapsed since the last event (checked BEFORE the
+    // SessionStart-only case so a long-idle just-started session flips to
+    // Abandoned instead of pretending it's still warming up).
+    if ctx.now_epoch_secs - latest_ts > ctx.abandoned_after_secs {
+        return Ok(SessionState::Abandoned);
+    }
+
+    // Rule 1: Only SessionStart seen (and recent).
+    if latest_hook == "SessionStart" {
+        return Ok(SessionState::Starting);
+    }
+
+    // Residual — UserPromptSubmit / SubagentStop / PreCompact within the
+    // freshness window: treat as Starting for now (UI renders it as starting).
+    Ok(SessionState::Starting)
+}
+
+fn is_waiting_notification(kind: &str) -> bool {
+    matches!(
+        kind,
+        "idle_prompt" | "permission_prompt" | "elicitation_dialog"
+    )
+}
+
+/// Look for failure hints in a Stop payload. Conservative: we'd rather miss
+/// a failure alert than fire false positives during a healthy Stop.
+fn stop_payload_is_failure(v: &Value) -> bool {
+    // Known keys to probe. Extend once real failure fixtures land.
+    if let Some(reason) = v.get("stop_reason").and_then(|x| x.as_str()) {
+        if matches!(
+            reason,
+            "error" | "failure" | "rate_limit" | "tool_error" | "turn_error"
+        ) {
+            return true;
+        }
+    }
+    if v.get("error").is_some() {
+        return true;
+    }
+    if let Some(b) = v.get("is_error").and_then(|x| x.as_bool()) {
+        return b;
+    }
+    false
+}
+
+/// Within the recent window, is there a PreToolUse whose tool_use_id has NO
+/// matching PostToolUse? Returns true only if we can affirmatively find a
+/// PreToolUse with a tool_use_id string AND no later matching Post.
+fn has_unmatched_pretooluse(
+    rows: &[(i64, f64, String, Option<String>, Option<String>, String)],
+) -> bool {
+    // rows are newest-first; walk chronologically (reverse) to track the
+    // set of open tool_use_ids.
+    let mut open: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (_, _, hook, _, tool_use_id, _) in rows.iter().rev() {
+        let Some(id) = tool_use_id.as_deref() else {
+            continue;
+        };
+        match hook.as_str() {
+            "PreToolUse" => {
+                open.insert(id);
+            }
+            "PostToolUse" => {
+                open.remove(id);
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db, ingest::ingest_event};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    async fn fresh_pool() -> (TempDir, SqlitePool) {
+        let tmp = TempDir::new().unwrap();
+        db::harden_umask();
+        let pool = db::open_pool_in(tmp.path()).await.unwrap();
+        (tmp, pool)
+    }
+
+    fn event_body(hook: &str, session: &str, ts: f64, extra: Value) -> Value {
+        let mut v = json!({
+            "session_id": session,
+            "cwd": "/tmp/p",
+            "hook_event_name": hook,
+            "_hook_event": hook,
+            "_ts": ts,
+        });
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(e) = extra.as_object() {
+                for (k, val) in e {
+                    obj.insert(k.clone(), val.clone());
+                }
+            }
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn empty_session_is_starting() {
+        let (_tmp, pool) = fresh_pool().await;
+        let s = compute_state(&pool, "nonexistent", &StateCtx::now())
+            .await
+            .unwrap();
+        assert_eq!(s, SessionState::Starting);
+    }
+
+    #[tokio::test]
+    async fn session_end_terminates() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(&pool, event_body("SessionStart", "s", 1.0, json!({})), None)
+            .await
+            .unwrap();
+        ingest_event(&pool, event_body("SessionEnd", "s", 2.0, json!({})), None)
+            .await
+            .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::Ended);
+    }
+
+    #[tokio::test]
+    async fn notification_permission_prompt_waits() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body("Notification", "s", 1.0, json!({"notification_kind":"permission_prompt"})),
+            None,
+        )
+        .await
+        .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::WaitingInput);
+    }
+
+    #[tokio::test]
+    async fn unmatched_pre_is_busy_tool() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body(
+                "PreToolUse",
+                "s",
+                1.0,
+                json!({"tool_name":"Bash","tool_use_id":"t1"}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::BusyTool);
+    }
+
+    #[tokio::test]
+    async fn matched_pre_post_with_stop_is_idle() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body(
+                "PreToolUse",
+                "s",
+                1.0,
+                json!({"tool_name":"Bash","tool_use_id":"t1"}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        ingest_event(
+            &pool,
+            event_body(
+                "PostToolUse",
+                "s",
+                2.0,
+                json!({"tool_name":"Bash","tool_use_id":"t1"}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        ingest_event(&pool, event_body("Stop", "s", 3.0, json!({})), None)
+            .await
+            .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn post_without_stop_is_busy_thinking() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body(
+                "PreToolUse",
+                "s",
+                1.0,
+                json!({"tool_name":"Bash","tool_use_id":"t1"}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        ingest_event(
+            &pool,
+            event_body(
+                "PostToolUse",
+                "s",
+                2.0,
+                json!({"tool_name":"Bash","tool_use_id":"t1"}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::BusyThinking);
+    }
+
+    #[tokio::test]
+    async fn old_stop_is_abandoned() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(&pool, event_body("SessionStart", "s", 100.0, json!({})), None)
+            .await
+            .unwrap();
+        let ctx = StateCtx {
+            now_epoch_secs: 100.0 + 60.0 * 60.0,  // 1 h later
+            abandoned_after_secs: 10.0 * 60.0,
+        };
+        let s = compute_state(&pool, "s", &ctx).await.unwrap();
+        assert_eq!(s, SessionState::Abandoned);
+    }
+}

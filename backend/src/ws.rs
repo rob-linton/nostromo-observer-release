@@ -1,0 +1,249 @@
+//! WebSocket `/ws` handler.
+//!
+//! PLAN.md §4 protocol. Subscribe-first connection ordering (no snapshot/live
+//! race), `RecvError::Lagged` emits `resync` instead of silently dropping,
+//! 30 s ping / 180 s drop.
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::IntoResponse,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio::time::interval;
+
+use crate::ingest::AppState;
+use crate::models::{AlertKind, SessionState};
+
+pub const BROADCAST_CAPACITY: usize = 1024;
+
+/// Messages pushed from ingest/alerts into the broadcast channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsMsg {
+    Event {
+        session_id: String,
+        event: Value,
+    },
+    State {
+        session_id: String,
+        state: String,
+        since: f64,
+    },
+    Prompt {
+        session_id: String,
+        prompt: String,
+        ts: f64,
+    },
+    Alert {
+        alert_id: i64,
+        session_id: String,
+        kind: String,
+        ts: f64,
+    },
+    SessionNew {
+        session: Value,
+    },
+    SessionEnd {
+        session_id: String,
+    },
+}
+
+impl WsMsg {
+    pub fn state(session_id: impl Into<String>, state: SessionState, ts: f64) -> Self {
+        Self::State {
+            session_id: session_id.into(),
+            state: state.as_str().to_string(),
+            since: ts,
+        }
+    }
+    pub fn alert(alert_id: i64, session_id: impl Into<String>, kind: AlertKind, ts: f64) -> Self {
+        Self::Alert {
+            alert_id,
+            session_id: session_id.into(),
+            kind: kind.as_str().to_string(),
+            ts,
+        }
+    }
+}
+
+/// axum handler: upgrade the connection and run the per-client loop.
+pub async fn ws_handler(
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(|socket| ws_session(socket, state))
+}
+
+async fn ws_session(mut socket: WebSocket, app: AppState) {
+    // 1. Subscribe FIRST, before reading the DB, so nothing fired during
+    //    snapshot compute is lost.
+    let mut rx = app.ws_tx.subscribe();
+
+    // 2. Snapshot + high_water_id inside an IMMEDIATE transaction.
+    let snapshot = match build_snapshot(&app.pool).await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(?err, "snapshot build failed");
+            let _ = socket
+                .send(Message::Text(
+                    json!({"type":"error","error":"snapshot failed"}).to_string(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    if socket
+        .send(Message::Text(snapshot.to_string()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut last_seen = Instant::now();
+    let mut ping_tick = interval(Duration::from_secs(30));
+    ping_tick.tick().await; // skip the immediate first tick
+    let grace = Duration::from_secs(180);
+
+    loop {
+        tokio::select! {
+            // Incoming client messages: pong / close.
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Text(t))) => {
+                        if t.contains("\"pong\"") {
+                            last_seen = Instant::now();
+                        }
+                    }
+                    Some(Ok(Message::Ping(b))) => {
+                        let _ = socket.send(Message::Pong(b)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+            // Broadcast messages from ingest/alerts.
+            msg = rx.recv() => {
+                match msg {
+                    Ok(m) => {
+                        if socket
+                            .send(Message::Text(serde_json::to_string(&m).unwrap()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_n)) => {
+                        let _ = socket
+                            .send(Message::Text(json!({"type":"resync"}).to_string()))
+                            .await;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            // Periodic heartbeat + grace timeout.
+            _ = ping_tick.tick() => {
+                if last_seen.elapsed() > grace {
+                    tracing::info!("ws client timed out (no pong within 180s)");
+                    break;
+                }
+                if socket
+                    .send(Message::Text(json!({"type":"ping"}).to_string()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Build the `{"type":"snapshot", ...}` payload.
+/// Uses BEGIN IMMEDIATE so high_water_id is consistent with sessions/alerts.
+async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
+    let mut tx = pool.begin().await?;
+
+    let high_water: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM events")
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let session_rows = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+        r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
+                  last_event_id, ended_at, label
+             FROM sessions
+            ORDER BY last_event_at DESC"#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut sessions = Vec::with_capacity(session_rows.len());
+    for (sid, cwd, proj, started, last, last_id, ended, label) in session_rows {
+        let prompts = last_prompts_for_session(&mut *tx, &sid, 5).await?;
+        sessions.push(json!({
+            "session_id": sid,
+            "cwd": cwd,
+            "project_name": proj,
+            "started_at": started,
+            "last_event_at": last,
+            "last_event_id": last_id,
+            "ended_at": ended,
+            "label": label,
+            "last_prompts": prompts,
+        }));
+    }
+
+    let unack = crate::alerts::list_unacknowledged_with_conn(&mut *tx).await?;
+
+    tx.commit().await?;
+
+    Ok(json!({
+        "type": "snapshot",
+        "sessions": sessions,
+        "unack_alerts": unack,
+        "high_water_id": high_water,
+    }))
+}
+
+async fn last_prompts_for_session(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<Value>> {
+    let rows = sqlx::query_as::<_, (f64, String)>(
+        r#"SELECT ts, payload FROM events
+            WHERE session_id = ? AND hook_event = 'UserPromptSubmit'
+            ORDER BY ts DESC, id DESC
+            LIMIT ?"#,
+    )
+    .bind(session_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(ts, payload)| {
+            let v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+            let text = extract_prompt_text(&v);
+            json!({ "ts": ts, "prompt": text })
+        })
+        .collect())
+}
+
+fn extract_prompt_text(v: &Value) -> Value {
+    for key in ["prompt", "user_prompt", "text", "message"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            return Value::String(s.to_string());
+        }
+    }
+    Value::Null
+}

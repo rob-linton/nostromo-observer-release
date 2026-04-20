@@ -12,38 +12,37 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::info;
 
+use crate::alerts;
 use crate::db;
 use crate::ingest::{post_event, AppState};
+use crate::state::{compute_state, StateCtx};
+use crate::ws::ws_handler;
 
 pub async fn serve(bind: &str) -> anyhow::Result<()> {
     db::harden_umask();
     let pool = db::open_pool().await?;
+    let state = AppState::new(pool);
 
-    // Replay any leftover per-PID JSONL fallback files.
-    replay_jsonl_fallback(&pool).await;
-
-    let state = AppState {
-        pool,
-        last_event_ingested_at: Arc::new(std::sync::RwLock::new(None)),
-    };
+    // Replay any leftover per-PID JSONL fallback files through the full
+    // ingest-broadcast pipeline so they participate in state derivation.
+    replay_jsonl_fallback(&state).await;
 
     let addr: SocketAddr = bind.parse()?;
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("observerd listening on {addr}");
 
-    // Write our pid file so emit.sh's fast-fail check works.
     write_pid_file();
 
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-fn router(state: AppState) -> Router {
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/event", post(post_event))
@@ -51,6 +50,10 @@ fn router(state: AppState) -> Router {
         .route("/sessions/:id", get(get_session))
         .route("/sessions/:id/events", get(list_session_events))
         .route("/sessions/:id/prompts", get(list_session_prompts))
+        .route("/state", get(get_state_snapshot))
+        .route("/alerts", get(list_alerts))
+        .route("/alerts/:id/ack", post(ack_alert_route))
+        .route("/ws", get(ws_handler))
         .layer(RequestBodyLimitLayer::new(256 * 1024))
         .with_state(state)
 }
@@ -224,6 +227,94 @@ fn extract_prompt_text(v: &Value) -> Value {
     Value::Null
 }
 
+#[derive(Deserialize)]
+struct AlertsQuery {
+    #[serde(default)]
+    unacknowledged: Option<u8>,
+}
+
+async fn list_alerts(
+    State(state): State<AppState>,
+    Query(q): Query<AlertsQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let only_unack = q.unacknowledged.unwrap_or(0) != 0;
+    let rows = if only_unack {
+        alerts::list_unacknowledged(&state.pool)
+            .await
+            .map_err(server_err)?
+    } else {
+        let all = sqlx::query_as::<_, (i64, f64, String, String, i64, i64)>(
+            r#"SELECT id, ts, session_id, kind, trigger_event_id, acknowledged
+                 FROM alerts
+                ORDER BY ts DESC, id DESC
+                LIMIT 200"#,
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(server_err)?;
+        all.into_iter()
+            .map(|(id, ts, sid, kind, tev, ack)| {
+                json!({
+                    "id": id,
+                    "ts": ts,
+                    "session_id": sid,
+                    "kind": kind,
+                    "trigger_event_id": tev,
+                    "acknowledged": ack != 0,
+                })
+            })
+            .collect()
+    };
+    Ok(Json(Value::Array(rows)))
+}
+
+async fn ack_alert_route(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let ok = alerts::ack_alert(&state.pool, id)
+        .await
+        .map_err(server_err)?;
+    Ok(Json(json!({ "ok": ok })))
+}
+
+async fn get_state_snapshot(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let session_rows = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+        r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
+                  last_event_id, ended_at, label
+             FROM sessions
+            ORDER BY last_event_at DESC"#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(server_err)?;
+
+    let ctx = StateCtx::now();
+    let mut sessions = Vec::with_capacity(session_rows.len());
+    for (sid, cwd, proj, started, last, last_id, ended, label) in session_rows {
+        let st = compute_state(&state.pool, &sid, &ctx)
+            .await
+            .map_err(server_err)?;
+        sessions.push(json!({
+            "session_id": sid,
+            "cwd": cwd,
+            "project_name": proj,
+            "started_at": started,
+            "last_event_at": last,
+            "last_event_id": last_id,
+            "ended_at": ended,
+            "label": label,
+            "state": st.as_str(),
+        }));
+    }
+    Ok(Json(json!({
+        "sessions": sessions,
+        "ts": crate::ingest::now_epoch_secs(),
+    })))
+}
+
 fn server_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
     tracing::error!(error=%err, "db error");
     (StatusCode::INTERNAL_SERVER_ERROR, "server error".into())
@@ -231,7 +322,7 @@ fn server_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
 
 // ---------- JSONL replay ----------
 
-async fn replay_jsonl_fallback(pool: &sqlx::SqlitePool) {
+async fn replay_jsonl_fallback(state: &AppState) {
     let dir = db::observer_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -254,7 +345,6 @@ async fn replay_jsonl_fallback(pool: &sqlx::SqlitePool) {
         let Ok(content) = std::fs::read_to_string(file) else {
             continue;
         };
-        // Parse all lines; sort by _ts; replay via ingest path.
         let mut rows: Vec<(f64, Value)> = Vec::new();
         for line in content.lines() {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -265,11 +355,13 @@ async fn replay_jsonl_fallback(pool: &sqlx::SqlitePool) {
         }
         rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for (_ts, body) in rows {
-            if crate::ingest::ingest_event(pool, body, None).await.is_ok() {
+            if crate::ingest::ingest_and_broadcast(state, body, None)
+                .await
+                .is_ok()
+            {
                 replayed_lines += 1;
             }
         }
-        // Delete only after successful replay of the whole file.
         let _ = std::fs::remove_file(file);
     }
 
@@ -304,11 +396,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         db::harden_umask();
         let pool = db::open_pool_in(tmp.path()).await.unwrap();
-        let state = AppState {
-            pool,
-            last_event_ingested_at: Arc::new(std::sync::RwLock::new(None)),
-        };
-        (tmp, router(state))
+        (tmp, router(AppState::new(pool)))
     }
 
     #[tokio::test]
