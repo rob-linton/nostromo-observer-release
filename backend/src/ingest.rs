@@ -136,13 +136,24 @@ pub async fn ingest_and_broadcast(
     body: Value,
     hook_override: Option<String>,
 ) -> Result<()> {
-    let event = match ingest_event(&app.pool, body, hook_override).await? {
-        Some(e) => e,
+    let Ingested {
+        event,
+        session_created,
+    } = match ingest_event(&app.pool, body, hook_override).await? {
+        Some(i) => i,
         None => return Ok(()), // dedupe no-op
     };
 
     if let Ok(mut w) = app.last_event_ingested_at.write() {
         *w = Some(event.received_at);
+    }
+
+    // Emit session_new on the first ever event for this session_id so the
+    // Flutter app can add a card without waiting for a reconnect snapshot.
+    if session_created {
+        if let Some(row) = fetch_session_row(&app.pool, &event.session_id).await? {
+            let _ = app.ws_tx.send(WsMsg::SessionNew { session: row });
+        }
     }
 
     let session_id = event.session_id.clone();
@@ -235,6 +246,32 @@ fn extract_prompt_text_str(v: &Value) -> Option<String> {
     None
 }
 
+/// Fetch a single session row as the JSON shape the WS `session_new` message
+/// expects.
+async fn fetch_session_row(pool: &SqlitePool, session_id: &str) -> Result<Option<Value>> {
+    let row = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+        r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
+                  last_event_id, ended_at, label
+             FROM sessions WHERE session_id = ?"#,
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(sid, cwd, proj, started, last, last_id, ended, label)| {
+        serde_json::json!({
+            "session_id": sid,
+            "cwd": cwd,
+            "project_name": proj,
+            "started_at": started,
+            "last_event_at": last,
+            "last_event_id": last_id,
+            "ended_at": ended,
+            "label": label,
+            "last_prompts": [],
+        })
+    }))
+}
+
 fn event_as_json(ev: &Event) -> Value {
     let payload: Value = serde_json::from_str(&ev.payload).unwrap_or(Value::Null);
     serde_json::json!({
@@ -252,14 +289,22 @@ fn event_as_json(ev: &Event) -> Value {
     })
 }
 
+/// Result of a successful (non-dedup) ingest.
+pub struct Ingested {
+    pub event: Event,
+    /// true when this event created the `sessions` row (i.e. first event we've
+    /// ever seen for this `session_id`).
+    pub session_created: bool,
+}
+
 /// Ingest one event.
 ///
-/// Returns `Ok(Some(event))` on fresh insert, `Ok(None)` on dedup no-op.
+/// Returns `Ok(Some(ingested))` on fresh insert, `Ok(None)` on dedup no-op.
 pub async fn ingest_event(
     pool: &SqlitePool,
     body: Value,
     hook_override: Option<String>,
-) -> Result<Option<Event>> {
+) -> Result<Option<Ingested>> {
     // serde_json::Value → typed view of known fields (infallible; uses defaults).
     let known: KnownFields = serde_json::from_value(body.clone())
         .unwrap_or_default();
@@ -324,6 +369,16 @@ pub async fn ingest_event(
 
     let id = res.last_insert_rowid();
 
+    // Track whether this is the first event for this session — drives the
+    // session_new WS broadcast so clients see new sessions live, not on
+    // reconnect.
+    let session_existed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)"
+    )
+    .bind(&session_id)
+    .fetch_one(pool)
+    .await?;
+
     // Upsert session row.
     let project_name = project_name_from_cwd(&cwd);
     sqlx::query(
@@ -355,20 +410,23 @@ pub async fn ingest_event(
     .execute(pool)
     .await?;
 
-    Ok(Some(Event {
-        id,
-        ts,
-        received_at,
-        session_id,
-        hook_event,
-        notification_kind,
-        tool_name: known.tool_name,
-        tool_use_id: known.tool_use_id,
-        cwd,
-        transcript_path: known.transcript_path,
-        payload: payload_json,
-        summary,
-        dedupe_key,
+    Ok(Some(Ingested {
+        session_created: !session_existed,
+        event: Event {
+            id,
+            ts,
+            received_at,
+            session_id,
+            hook_event,
+            notification_kind,
+            tool_name: known.tool_name,
+            tool_use_id: known.tool_use_id,
+            cwd,
+            transcript_path: known.transcript_path,
+            payload: payload_json,
+            summary,
+            dedupe_key,
+        },
     }))
 }
 
@@ -408,9 +466,27 @@ fn short_summary(hook: &str, tool: Option<&str>) -> Option<String> {
     })
 }
 
+/// Derive the human-facing project name for a session's cwd.
+///
+/// Walks up the directory tree looking for a `.git` entry (directory or file —
+/// submodules use a `.git` file). The first ancestor containing one is the
+/// "project root" and its basename is returned. Falls back to the last path
+/// component of `cwd` if no git root is found within 16 levels.
 fn project_name_from_cwd(cwd: &str) -> String {
-    std::path::Path::new(cwd)
-        .file_name()
+    let path = std::path::Path::new(cwd);
+    let mut current: Option<&std::path::Path> = Some(path);
+    for _ in 0..16 {
+        let Some(p) = current else { break };
+        if p.join(".git").exists() {
+            return p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| cwd.to_string());
+        }
+        current = p.parent();
+    }
+    path.file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| cwd.to_string())
@@ -461,9 +537,10 @@ mod tests {
             .await
             .unwrap()
             .expect("fresh insert");
-        assert_eq!(ev.hook_event, "PreToolUse");
-        assert_eq!(ev.session_id, "uuid-1");
-        assert_eq!(ev.tool_name.as_deref(), Some("Bash"));
+        assert_eq!(ev.event.hook_event, "PreToolUse");
+        assert_eq!(ev.event.session_id, "uuid-1");
+        assert_eq!(ev.event.tool_name.as_deref(), Some("Bash"));
+        assert!(ev.session_created, "first event should create a session");
     }
 
     #[tokio::test]
@@ -489,7 +566,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ev.hook_event, "PreToolUse");
+        assert_eq!(ev.event.hook_event, "PreToolUse");
     }
 
     #[tokio::test]
@@ -501,7 +578,7 @@ mod tests {
             .unwrap();
         let project: String =
             sqlx::query_scalar("SELECT project_name FROM sessions WHERE session_id = ?")
-                .bind(&ev.session_id)
+                .bind(&ev.event.session_id)
                 .fetch_one(&pool)
                 .await
                 .unwrap();

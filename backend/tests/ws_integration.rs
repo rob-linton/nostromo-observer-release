@@ -2,7 +2,8 @@
 //! ephemeral port, connects a client, pokes events, and verifies the expected
 //! `snapshot` / `event` / `state` / `alert` messages arrive in order.
 
-use futures_util::{SinkExt as _, StreamExt};
+use futures_util::StreamExt;
+use futures_util::sink::SinkExt as _;
 use observerd::{app::router, db, ingest::AppState};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -75,6 +76,7 @@ async fn ws_snapshot_then_event_and_alert() {
                 assert_eq!(v["event"]["hook_event"], "Notification");
                 got_event = true;
             }
+            "session_new" => { /* expected on first event for new session */ }
             "ping" => {}
             _ => panic!("unexpected frame: {v}"),
         }

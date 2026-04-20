@@ -27,9 +27,9 @@ async fn replays_synthetic_pretooluse_fixtures() {
         let ev = ingest_event(&pool, row.clone(), None).await.unwrap();
         assert!(ev.is_some(), "expected fresh insert for synthetic fixture");
         let ev = ev.unwrap();
-        assert_eq!(ev.hook_event, "PreToolUse");
-        assert!(!ev.session_id.is_empty());
-        assert!(!ev.cwd.is_empty());
+        assert_eq!(ev.event.hook_event, "PreToolUse");
+        assert!(!ev.event.session_id.is_empty());
+        assert!(!ev.event.cwd.is_empty());
     }
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
@@ -49,7 +49,7 @@ async fn replays_synthetic_posttooluse_fixtures() {
         let ev = ingest_event(&pool, row, None).await.unwrap();
         assert!(ev.is_some());
         let ev = ev.unwrap();
-        assert_eq!(ev.hook_event, "PostToolUse");
-        assert!(ev.tool_use_id.is_some(), "PostToolUse should pair via tool_use_id");
+        assert_eq!(ev.event.hook_event, "PostToolUse");
+        assert!(ev.event.tool_use_id.is_some(), "PostToolUse should pair via tool_use_id");
     }
 }
