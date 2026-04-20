@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
@@ -33,11 +32,6 @@ class SessionCard extends ConsumerWidget {
   final Session session;
   const SessionCard({super.key, required this.session});
 
-  /// Shimmer colour during the 5 s "just beeped" pulse. Distinct from every
-  /// `SessionState` colour so it's obvious which card beeped even when its
-  /// state is already orange / red / green.
-  static const Color _alertHighlight = Color(0xFFFFCC00); // systemYellow
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // Grid collapses multiple sessions per `cwd` to the freshest one; match
@@ -51,12 +45,7 @@ class SessionCard extends ConsumerWidget {
       decoration: BoxDecoration(
         color: theme.canvasColor,
         borderRadius: BorderRadius.circular(8),
-        // Border encodes urgency — static. See `SessionState.borderColor` /
-        // `borderWidth` for the mapping.
-        border: Border.all(
-          color: session.state.borderColor(theme.dividerColor),
-          width: session.state.borderWidth,
-        ),
+        border: Border.all(color: theme.dividerColor, width: 0.5),
       ),
       padding: const EdgeInsets.all(12),
       child: Column(
@@ -73,36 +62,14 @@ class SessionCard extends ConsumerWidget {
       ),
     );
 
-    // The only animation: a 5 s yellow pulse when a bell has rung. Lifetime
-    // is enforced by `AlertingNotifier.pulseDuration` flipping `alerting`
-    // false — tearing down this wrapper stops the animation. Do NOT move
-    // the timeout into `.animate(...)`.
-    final animated = (alerting && !reduceMotion)
-        ? card
-            .animate(onPlay: (c) => c.repeat())
-            .shimmer(
-              duration: 1400.ms,
-              color: _alertHighlight.withValues(alpha: 0.5),
-            )
-            .scaleXY(
-              begin: 1.0,
-              end: 1.02,
-              duration: 700.ms,
-              curve: Curves.easeInOut,
-            )
-            .then()
-            .scaleXY(
-              begin: 1.02,
-              end: 1.0,
-              duration: 700.ms,
-              curve: Curves.easeInOut,
-            )
-        : card;
-
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onDoubleTap: () => _surface(ref),
-      child: animated,
+      child: _AlertPulse(
+        pulsing: alerting && !reduceMotion,
+        borderRadius: BorderRadius.circular(8),
+        child: card,
+      ),
     );
   }
 
@@ -283,6 +250,102 @@ class _HeaderIconButton extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Bright yellow halo + bold border that breathes for as long as `pulsing`
+/// is true. The 5 s lifetime is owned by `AlertingNotifier.pulseDuration`,
+/// which flips `pulsing` back to false. The halo is drawn as a Stack
+/// overlay positioned slightly outside the card so it sits on top of (and
+/// around) the card's own border instead of being painted underneath it.
+class _AlertPulse extends StatefulWidget {
+  final bool pulsing;
+  final BorderRadius borderRadius;
+  final Widget child;
+  const _AlertPulse({
+    required this.pulsing,
+    required this.borderRadius,
+    required this.child,
+  });
+
+  @override
+  State<_AlertPulse> createState() => _AlertPulseState();
+}
+
+class _AlertPulseState extends State<_AlertPulse>
+    with SingleTickerProviderStateMixin {
+  static const _color = Color(0xFFFFCC00); // systemYellow
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 600),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.pulsing) _ctrl.repeat(reverse: true);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AlertPulse old) {
+    super.didUpdateWidget(old);
+    if (widget.pulsing && !_ctrl.isAnimating) {
+      _ctrl.repeat(reverse: true);
+    } else if (!widget.pulsing && _ctrl.isAnimating) {
+      _ctrl.stop();
+      _ctrl.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.pulsing) return widget.child;
+    final outerRadius = BorderRadius.circular(
+      (widget.borderRadius.topLeft.x) + 2,
+    );
+    return Stack(
+      clipBehavior: Clip.none,
+      fit: StackFit.passthrough,
+      children: [
+        widget.child,
+        Positioned(
+          left: -2,
+          top: -2,
+          right: -2,
+          bottom: -2,
+          child: IgnorePointer(
+            child: AnimatedBuilder(
+              animation: _ctrl,
+              builder: (context, _) {
+                final t = _ctrl.value;
+                return DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: outerRadius,
+                    border: Border.all(
+                      color: _color.withValues(alpha: 0.6 + 0.4 * t),
+                      width: 3,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: _color.withValues(alpha: 0.3 + 0.5 * t),
+                        blurRadius: 12 + 12 * t,
+                        spreadRadius: 1 + 2 * t,
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

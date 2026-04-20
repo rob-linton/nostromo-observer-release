@@ -60,39 +60,6 @@ enum SessionState {
         SessionState.ended => const Color(0xFF636366),        // systemGray2
       };
 
-  /// Card border colour.
-  ///
-  /// Visual hierarchy: neutral / past-tense states use the theme divider,
-  /// "calm working" (green) states get a thin tinted border, "needs
-  /// attention" (orange/red) states get a bold coloured border. `neutral` is
-  /// passed in because `theme.dividerColor` only resolves from a
-  /// `BuildContext` — keeps this file free of Flutter-theme imports.
-  Color borderColor(Color neutral) => switch (this) {
-        SessionState.starting ||
-        SessionState.idle ||
-        SessionState.abandoned ||
-        SessionState.ended =>
-          neutral,
-        SessionState.busyTool ||
-        SessionState.busyThinking =>
-          const Color(0xFF34C759).withValues(alpha: 0.8),
-        SessionState.waitingInput =>
-          const Color(0xFFFF9500).withValues(alpha: 0.9),
-        SessionState.error => const Color(0xFFFF3B30).withValues(alpha: 0.9),
-      };
-
-  /// Card border width. Pairs with [borderColor] to make the border encode
-  /// urgency: 0.5 = neutral, 1.0 = calm working, 2.0 = needs attention.
-  double get borderWidth => switch (this) {
-        SessionState.starting ||
-        SessionState.idle ||
-        SessionState.abandoned ||
-        SessionState.ended =>
-          0.5,
-        SessionState.busyTool || SessionState.busyThinking => 1.0,
-        SessionState.waitingInput || SessionState.error => 2.0,
-      };
-
   /// True for finished-or-forgotten sessions that should visually recede
   /// (dim the dot + state label, leave content legible).
   bool get isPastTense =>
