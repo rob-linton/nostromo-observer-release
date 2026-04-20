@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-mod app;
+use observerd::{app, db, hooks};
 
 #[derive(Parser, Debug)]
 #[command(name = "observerd", version, about = "Claude Code Session Observer")]
@@ -43,19 +43,29 @@ fn main() -> anyhow::Result<()> {
                 .build()?;
             rt.block_on(app::serve(&bind))
         }
-        Cmd::InstallHooks => {
-            eprintln!("install-hooks: not implemented yet (Phase 1)");
-            std::process::exit(2);
-        }
-        Cmd::UninstallHooks => {
-            eprintln!("uninstall-hooks: not implemented yet (Phase 1)");
-            std::process::exit(2);
-        }
-        Cmd::Status => {
-            eprintln!("status: not implemented yet (Phase 6)");
-            std::process::exit(2);
-        }
+        Cmd::InstallHooks => hooks::install::install(),
+        Cmd::UninstallHooks => hooks::install::uninstall(),
+        Cmd::Status => status_cmd(),
     }
+}
+
+fn status_cmd() -> anyhow::Result<()> {
+    let dir = db::observer_dir();
+    let pid_path = dir.join("daemon.pid");
+    let db_path = db::db_path();
+    let running = std::fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|pid| {
+            // kill 0 checks existence without signalling.
+            // SAFETY: no threading concerns; we're just asking the kernel.
+            unsafe { libc::kill(pid, 0) == 0 }
+        })
+        .unwrap_or(false);
+    println!("observer dir : {}", dir.display());
+    println!("pid file     : {} (running: {})", pid_path.display(), running);
+    println!("database     : {} (exists: {})", db_path.display(), db_path.exists());
+    Ok(())
 }
 
 fn init_tracing() {
