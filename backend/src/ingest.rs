@@ -26,9 +26,13 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
+use std::path::PathBuf;
+
 use crate::alerts::{self, AlertConfig};
 use crate::models::{Event, SessionState};
+use crate::prompt_log;
 use crate::state::{self, StateCtx};
+use crate::transcript;
 use crate::ws::{self, WsMsg};
 
 /// Per-session mutable metadata held across compute+broadcast to avoid races.
@@ -41,6 +45,11 @@ pub struct SessionMeta {
     /// has happened and we broadcast `CompactBoundary` so the frontend can
     /// flush its ring buffer.
     pub compact_count: usize,
+    /// How many prompts from this session's transcript we've already
+    /// appended to the daily prompt log. Scans after this index append new
+    /// ones. In-memory only, so a daemon restart may re-log prompts that
+    /// are still visible in the transcript — accepted for simplicity.
+    pub logged_prompt_count: usize,
 }
 
 impl SessionMeta {
@@ -49,6 +58,7 @@ impl SessionMeta {
             state: SessionState::Starting,
             entered_at: 0.0,
             compact_count: 0,
+            logged_prompt_count: 0,
         }
     }
 }
@@ -67,6 +77,9 @@ pub struct AppState {
     pub ws_tx: broadcast::Sender<WsMsg>,
     pub session_meta: Arc<DashMap<String, Arc<Mutex<SessionMeta>>>>,
     pub alert_config: Arc<AlertConfig>,
+    /// Directory for the daily-rolled prompt log. `None` disables logging.
+    /// Sourced from `NOSTROMO_REVIEW_PROMPT_LOG_DIR`; see `prompt_log`.
+    pub prompt_log_dir: Option<Arc<PathBuf>>,
 }
 
 impl AppState {
@@ -78,6 +91,7 @@ impl AppState {
             ws_tx: tx,
             session_meta: Arc::new(DashMap::new()),
             alert_config: Arc::new(AlertConfig::default()),
+            prompt_log_dir: prompt_log::dir_from_env().map(Arc::new),
         }
     }
 }
@@ -238,6 +252,25 @@ pub async fn ingest_and_broadcast(
                     prompt: text,
                     ts: event.ts,
                 });
+            }
+        }
+    }
+
+    // 4c. Daily prompt log: every prompt (regular + slash) that's appeared
+    //    in the transcript since the last event gets a line appended to
+    //    today's log file. Transcript-based so both UserPromptSubmit-fired
+    //    prompts AND slash commands (which don't always trigger the hook)
+    //    are captured. Same scan pattern as compact detection above.
+    if let (Some(dir), Some(tp)) = (
+        app.prompt_log_dir.as_deref(),
+        event.transcript_path.as_deref(),
+    ) {
+        if let Ok(prompts) = transcript::all_prompts_chronological(tp).await {
+            if prompts.len() > meta.logged_prompt_count {
+                for prompt in &prompts[meta.logged_prompt_count..] {
+                    prompt_log::log_prompt(dir, &event.cwd, &session_id, prompt, event.ts).await;
+                }
+                meta.logged_prompt_count = prompts.len();
             }
         }
     }

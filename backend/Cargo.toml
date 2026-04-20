@@ -23,7 +23,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 toml = "0.8"
-time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde", "local-offset", "macros"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 thiserror = "2"

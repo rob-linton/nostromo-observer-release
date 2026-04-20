@@ -78,9 +78,13 @@ load_env "$ENV_FILE"
 : "${OBSERVER_DIR:=$HOME/.observer}"
 : "${OBSERVER_LOG:=$OBSERVER_DIR/logs/daemon.log}"
 : "${OBSERVER_PROFILE:=debug}"    # debug | release
+# Daily-rolled prompt log lives inside the repo so the user can commit days
+# of history selectively. Override by exporting OBSERVER_PROMPT_LOG_DIR
+# before running this script, or unsetting it after to disable.
+: "${OBSERVER_PROMPT_LOG_DIR:=$REPO_ROOT/logs/prompts}"
 : "${RUST_LOG:=info,observerd=debug}"
 
-export OBSERVER_BIND OBSERVER_DIR RUST_LOG
+export OBSERVER_BIND OBSERVER_DIR OBSERVER_PROMPT_LOG_DIR RUST_LOG
 
 mkdir -p "$(dirname "$OBSERVER_LOG")"
 
@@ -101,17 +105,13 @@ sleep 0.3
 choose_daemon_bin() {
   case "$OBSERVER_PROFILE" in
     release)
-      if [ ! -x "$DAEMON_BIN_RELEASE" ]; then
-        echo "building backend (release)…"
-        (cd "$BACKEND_DIR" && cargo build --release --quiet)
-      fi
+      echo "building backend (release)…" >&2
+      (cd "$BACKEND_DIR" && cargo build --release --quiet)
       echo "$DAEMON_BIN_RELEASE"
       ;;
     debug|*)
-      if [ ! -x "$DAEMON_BIN_DEBUG" ]; then
-        echo "building backend (debug)…"
-        (cd "$BACKEND_DIR" && cargo build --quiet)
-      fi
+      echo "building backend (debug)…" >&2
+      (cd "$BACKEND_DIR" && cargo build --quiet)
       echo "$DAEMON_BIN_DEBUG"
       ;;
   esac
@@ -124,15 +124,18 @@ DAEMON_BIN="$(choose_daemon_bin)"
 # Ensure the app bundle is built. Prefer debug unless release exists newer.
 # --------------------------------------------------------------------------
 choose_app_bundle() {
-  if [ -d "$APP_BUNDLE_RELEASE" ]; then
-    echo "$APP_BUNDLE_RELEASE"
-    return
-  fi
-  if [ ! -d "$APP_BUNDLE_DEBUG" ]; then
-    echo "building Flutter app (debug)…"
-    (cd "$APP_DIR" && flutter build macos --debug >/dev/null)
-  fi
-  echo "$APP_BUNDLE_DEBUG"
+  case "$OBSERVER_PROFILE" in
+    release)
+      echo "building Flutter app (release)…" >&2
+      (cd "$APP_DIR" && flutter build macos --release >/dev/null)
+      echo "$APP_BUNDLE_RELEASE"
+      ;;
+    debug|*)
+      echo "building Flutter app (debug)…" >&2
+      (cd "$APP_DIR" && flutter build macos --debug >/dev/null)
+      echo "$APP_BUNDLE_DEBUG"
+      ;;
+  esac
 }
 
 APP_BUNDLE="$(choose_app_bundle)"

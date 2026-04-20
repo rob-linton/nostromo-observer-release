@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-use observerd::{app, db, hooks};
+use observerd::{app, db, hooks, prompt_log};
 
 #[derive(Parser, Debug)]
 #[command(name = "observerd", version, about = "Claude Code Session Observer")]
@@ -32,6 +32,10 @@ fn main() -> anyhow::Result<()> {
     }
     let cli = Cli::parse();
     init_tracing();
+
+    // Cache the local timezone offset before tokio spawns worker threads —
+    // `UtcOffset::current_local_offset` is unsound once threads exist.
+    prompt_log::init_local_offset();
 
     match cli.cmd {
         Cmd::Serve { bind } => {

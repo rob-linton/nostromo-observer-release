@@ -4,6 +4,7 @@ pub mod db;
 pub mod hooks;
 pub mod ingest;
 pub mod models;
+pub mod prompt_log;
 pub mod state;
 pub mod surface;
 pub mod transcript;
