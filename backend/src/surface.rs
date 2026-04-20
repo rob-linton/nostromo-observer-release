@@ -256,8 +256,22 @@ async fn vscode_raise(cwd: &str) -> Result<SurfaceOutcome> {
     ))
 }
 
-/// Try to raise a VS Code window whose title contains `folder_name`.
-/// Returns `Some("raised:...")` on success, `None` on no match / no perm.
+/// Try to bring a VS Code window to the front. The window title contains
+/// `folder_name` — VS Code titles its windows like
+/// `"<file> — <workspace-root-basename>"`, so a folder-name substring match
+/// is reliable.
+///
+/// Primary strategy: click the matching entry in VS Code's **Window menu**.
+/// That's the app's native "switch to this window" action — guaranteed to
+/// work regardless of the window's current focus state. Every open VS Code
+/// window appears as a menu item in `Window`.
+///
+/// Fallback: `AXRaise` on the matching window. Known to be a no-op for some
+/// Electron builds (Chromium manages its own window stack), but it's free
+/// to try before giving up.
+///
+/// Returns `Some(result)` if the script definitively switched a window;
+/// `None` if no window matched or Accessibility permission is missing.
 async fn applescript_raise_vscode_window(folder_name: &str) -> Option<String> {
     let script = r#"
         on run argv
@@ -268,12 +282,26 @@ async fn applescript_raise_vscode_window(folder_name: &str) -> Option<String> {
             try
                 tell application "System Events"
                     tell process "Code"
+                        -- Primary: click the Window-menu item for our target.
+                        try
+                            set windowMenu to menu "Window" of menu bar 1
+                            repeat with mi in menu items of windowMenu
+                                try
+                                    set mn to name of mi
+                                    if mn is not missing value and mn contains target then
+                                        click mi
+                                        return "menu-clicked:" & mn
+                                    end if
+                                end try
+                            end repeat
+                        end try
+                        -- Fallback: AXRaise the matching window.
                         repeat with w in windows
                             try
                                 set wn to name of w
                                 if wn contains target then
                                     perform action "AXRaise" of w
-                                    return "raised:" & wn
+                                    return "axraise:" & wn
                                 end if
                             end try
                         end repeat
@@ -292,7 +320,7 @@ async fn applescript_raise_vscode_window(folder_name: &str) -> Option<String> {
         return None;
     }
     let result = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if result.starts_with("raised:") {
+    if result.starts_with("menu-clicked:") || result.starts_with("axraise:") {
         Some(result)
     } else {
         None
