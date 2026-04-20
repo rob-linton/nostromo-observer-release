@@ -219,6 +219,24 @@ fn is_vscode_family(cmd: &str) -> bool {
 }
 
 async fn vscode_raise(cwd: &str) -> Result<SurfaceOutcome> {
+    let target = project_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    let folder_name = std::path::Path::new(&target)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&target)
+        .to_string();
+
+    // Preferred path: use System Events / Accessibility to iterate VS Code's
+    // windows and raise one whose title contains the folder name. `code
+    // <path>` alone is unreliable — it only reuses a window when the path
+    // matches the workspace root EXACTLY; multi-root workspaces,
+    // `.code-workspace` files, remote containers and symlinked paths all
+    // break that. AX window-matching handles all of these.
+    if let Some(raised) = applescript_raise_vscode_window(&folder_name).await {
+        return Ok(SurfaceOutcome::ok("vscode", raised));
+    }
+
+    // Fallback: CLI with the project root. Opens a new window if no match.
     let code = find_cli_on_path("code")
         .or_else(|| find_cli_on_path("cursor"))
         .or_else(|| find_cli_on_path("windsurf"))
@@ -226,17 +244,59 @@ async fn vscode_raise(cwd: &str) -> Result<SurfaceOutcome> {
     let Some(cli) = code else {
         return Ok(SurfaceOutcome::fail(
             "vscode",
-            "no code/cursor/windsurf CLI on PATH",
+            "no AX match and no code/cursor/windsurf CLI on PATH",
         ));
     };
-    // VS Code only reuses an existing window when the argument EXACTLY matches
-    // the workspace root — a subdir opens a new window. Walk cwd up looking
-    // for a .git entry; use that as the workspace-root target.
-    let target = project_root_for(cwd).unwrap_or_else(|| cwd.to_string());
     spawn(&cli, &[&target])
         .await
         .context("code <target> failed")?;
-    Ok(SurfaceOutcome::ok("vscode", format!("{cli} {target}")))
+    Ok(SurfaceOutcome::ok(
+        "vscode-cli",
+        format!("{cli} {target} (AX had no match)"),
+    ))
+}
+
+/// Try to raise a VS Code window whose title contains `folder_name`.
+/// Returns `Some("raised:...")` on success, `None` on no match / no perm.
+async fn applescript_raise_vscode_window(folder_name: &str) -> Option<String> {
+    let script = r#"
+        on run argv
+            set target to item 1 of argv
+            try
+                tell application "Visual Studio Code" to activate
+            end try
+            try
+                tell application "System Events"
+                    tell process "Code"
+                        repeat with w in windows
+                            try
+                                set wn to name of w
+                                if wn contains target then
+                                    perform action "AXRaise" of w
+                                    return "raised:" & wn
+                                end if
+                            end try
+                        end repeat
+                    end tell
+                end tell
+            end try
+            return "no-match"
+        end run
+    "#;
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", script, folder_name])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let result = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if result.starts_with("raised:") {
+        Some(result)
+    } else {
+        None
+    }
 }
 
 /// Walk up from `cwd` looking for a `.git` entry (directory OR file).
