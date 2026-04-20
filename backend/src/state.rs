@@ -43,6 +43,18 @@ pub async fn compute_state(
     session_id: &str,
     ctx: &StateCtx,
 ) -> Result<SessionState> {
+    let rows = fetch_recent(pool, session_id).await?;
+    compute_state_rows(&rows, ctx)
+}
+
+/// Variant that takes an in-flight SqliteConnection (e.g. inside a
+/// transaction) so the snapshot endpoint can compute state consistently with
+/// its other reads.
+pub async fn compute_state_tx(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    ctx: &StateCtx,
+) -> Result<SessionState> {
     let rows = sqlx::query_as::<_, (i64, f64, String, Option<String>, Option<String>, String)>(
         r#"SELECT id, ts, hook_event, notification_kind, tool_use_id, payload
              FROM events
@@ -51,8 +63,31 @@ pub async fn compute_state(
             LIMIT 50"#,
     )
     .bind(session_id)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
+    compute_state_rows(&rows, ctx)
+}
+
+async fn fetch_recent(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<Vec<(i64, f64, String, Option<String>, Option<String>, String)>> {
+    Ok(sqlx::query_as::<_, (i64, f64, String, Option<String>, Option<String>, String)>(
+        r#"SELECT id, ts, hook_event, notification_kind, tool_use_id, payload
+             FROM events
+            WHERE session_id = ?
+            ORDER BY ts DESC, id DESC
+            LIMIT 50"#,
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+fn compute_state_rows(
+    rows: &[(i64, f64, String, Option<String>, Option<String>, String)],
+    ctx: &StateCtx,
+) -> Result<SessionState> {
 
     if rows.is_empty() {
         return Ok(SessionState::Starting);
@@ -98,8 +133,18 @@ pub async fn compute_state(
 
     // Rule 5: Unmatched PreToolUse (scan for any PreToolUse with no PostToolUse
     // for the same tool_use_id within the fetched window).
-    if has_unmatched_pretooluse(&rows) {
-        return Ok(SessionState::BusyTool);
+    //
+    // Certain tools BLOCK Claude waiting for user input — ExitPlanMode (plan
+    // approval dialog), AskUserQuestion (question dialog) — so an unmatched
+    // Pre for those tools means the session is paused, not busy.
+    match unmatched_pretooluse_tool(&rows, latest_payload) {
+        Some(tool) if tool_blocks_for_user(&tool) => {
+            return Ok(SessionState::WaitingInput);
+        }
+        Some(_) => {
+            return Ok(SessionState::BusyTool);
+        }
+        None => {}
     }
 
     // Rule 6: Latest is PostToolUse with no Stop after.
@@ -152,22 +197,29 @@ fn stop_payload_is_failure(v: &Value) -> bool {
     false
 }
 
-/// Within the recent window, is there a PreToolUse whose tool_use_id has NO
-/// matching PostToolUse? Returns true only if we can affirmatively find a
-/// PreToolUse with a tool_use_id string AND no later matching Post.
-fn has_unmatched_pretooluse(
+/// Within the recent window, find a PreToolUse whose tool_use_id has NO
+/// matching PostToolUse, and return its tool_name so the caller can decide
+/// whether this Pre is a "working" Pre or a "blocking" (user-input) Pre.
+///
+/// Falls back to parsing `latest_payload` for `tool_name` when the matching
+/// row in the query projection doesn't surface it (the projection we use
+/// doesn't select tool_name — we rely on the latest event's payload when
+/// the latest event IS the unmatched Pre).
+fn unmatched_pretooluse_tool(
     rows: &[(i64, f64, String, Option<String>, Option<String>, String)],
-) -> bool {
-    // rows are newest-first; walk chronologically (reverse) to track the
-    // set of open tool_use_ids.
-    let mut open: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (_, _, hook, _, tool_use_id, _) in rows.iter().rev() {
+    latest_payload: &str,
+) -> Option<String> {
+    // Track open tool_use_ids in chronological order; map to the row index
+    // so we can recover the tool name by re-parsing that row's payload.
+    let mut open: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // rows[0] is newest; walk in reverse for chronological order.
+    for (i, (_, _, hook, _, tool_use_id, _)) in rows.iter().enumerate().rev() {
         let Some(id) = tool_use_id.as_deref() else {
             continue;
         };
         match hook.as_str() {
             "PreToolUse" => {
-                open.insert(id);
+                open.insert(id.to_string(), i);
             }
             "PostToolUse" => {
                 open.remove(id);
@@ -175,7 +227,30 @@ fn has_unmatched_pretooluse(
             _ => {}
         }
     }
-    !open.is_empty()
+    if open.is_empty() {
+        return None;
+    }
+    // Pick the most-recent open Pre (lowest index in our newest-first array).
+    let (_id, row_idx) = open.iter().min_by_key(|(_, &i)| i)?;
+    // Try the latest-payload fast path first (common case: the blocking
+    // Pre IS the latest event).
+    if *row_idx == 0 {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(latest_payload) {
+            if let Some(n) = v.get("tool_name").and_then(|x| x.as_str()) {
+                return Some(n.to_string());
+            }
+        }
+    }
+    // Fallback: we don't have the payload for non-latest rows in the
+    // projection. Return an empty placeholder — caller treats as "busy, not
+    // blocking" which is the safe default.
+    Some(String::new())
+}
+
+/// Tools that pause Claude Code waiting for user input. Unmatched Pre for any
+/// of these means the session is `WaitingInput`, not `BusyTool`.
+fn tool_blocks_for_user(tool: &str) -> bool {
+    matches!(tool, "ExitPlanMode" | "AskUserQuestion")
 }
 
 #[cfg(test)]

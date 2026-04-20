@@ -46,15 +46,17 @@ enum SessionState {
         SessionState.ended => 'ended',
       };
 
-  /// State-indicator colour (macOS system palette).
+  /// State-indicator colour.
+  /// Green = working, amber = paused waiting for input, red = error,
+  /// gray for neutral states (idle/starting/abandoned/ended).
   Color get color => switch (this) {
-        SessionState.starting => const Color(0xFFAF52DE), // systemPurple
-        SessionState.idle => const Color(0xFF34C759),     // systemGreen
-        SessionState.busyTool => const Color(0xFF007AFF), // systemBlue
-        SessionState.busyThinking => const Color(0xFF007AFF),
-        SessionState.waitingInput => const Color(0xFFFF9500), // systemOrange
-        SessionState.error => const Color(0xFFFF3B30),    // systemRed
-        SessionState.abandoned => const Color(0xFF8E8E93),// systemGray
-        SessionState.ended => const Color(0xFF636366),    // systemGray2
+        SessionState.starting => const Color(0xFF8E8E93),     // systemGray
+        SessionState.idle => const Color(0xFF8E8E93),         // systemGray (not working, not waiting)
+        SessionState.busyTool => const Color(0xFF34C759),     // systemGreen — working
+        SessionState.busyThinking => const Color(0xFF34C759), // systemGreen — working
+        SessionState.waitingInput => const Color(0xFFFF9500), // systemOrange — paused
+        SessionState.error => const Color(0xFFFF3B30),        // systemRed — error
+        SessionState.abandoned => const Color(0xFF636366),    // systemGray2
+        SessionState.ended => const Color(0xFF636366),        // systemGray2
       };
 }

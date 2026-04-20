@@ -186,9 +186,14 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
     .fetch_all(&mut *tx)
     .await?;
 
+    let state_ctx = crate::state::StateCtx::now();
     let mut sessions = Vec::with_capacity(session_rows.len());
     for (sid, cwd, proj, started, last, last_id, ended, label) in session_rows {
         let prompts = last_prompts_for_session(&mut *tx, &sid, 5).await?;
+        let current_tool = latest_active_tool(&mut *tx, &sid).await?;
+        // Compute state from this same transaction's view.
+        let computed_state =
+            crate::state::compute_state_tx(&mut *tx, &sid, &state_ctx).await?;
         sessions.push(json!({
             "session_id": sid,
             "cwd": cwd,
@@ -199,6 +204,8 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
             "ended_at": ended,
             "label": label,
             "last_prompts": prompts,
+            "state": computed_state.as_str(),
+            "current_tool": current_tool,
         }));
     }
 
@@ -212,6 +219,41 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
         "unack_alerts": unack,
         "high_water_id": high_water,
     }))
+}
+
+/// Inspect recent Pre/PostToolUse rows to surface the tool name for any
+/// PreToolUse not yet matched by a PostToolUse — that's what the UI calls
+/// "current tool". Returns `None` if no unmatched Pre is in the window.
+async fn latest_active_tool(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let rows = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        r#"SELECT hook_event, tool_name, tool_use_id
+             FROM events
+            WHERE session_id = ?
+              AND (hook_event = 'PreToolUse' OR hook_event = 'PostToolUse')
+            ORDER BY ts DESC, id DESC
+            LIMIT 50"#,
+    )
+    .bind(session_id)
+    .fetch_all(conn)
+    .await?;
+    // Walk chronologically tracking open (pre, no post) tool_use_ids.
+    let mut open: Vec<(String, String)> = Vec::new(); // (tool_use_id, tool_name)
+    for (hook, name, id) in rows.iter().rev() {
+        let Some(id) = id.as_deref() else { continue };
+        match hook.as_str() {
+            "PreToolUse" => {
+                open.push((id.to_string(), name.clone().unwrap_or_default()));
+            }
+            "PostToolUse" => {
+                open.retain(|(i, _)| i != id);
+            }
+            _ => {}
+        }
+    }
+    Ok(open.last().map(|(_, n)| n.clone()).filter(|s| !s.is_empty()))
 }
 
 async fn last_prompts_for_session(
