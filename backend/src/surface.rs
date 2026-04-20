@@ -86,12 +86,15 @@ pub async fn surface_session(pool: &SqlitePool, session_id: &str) -> Result<Surf
     }
 
     // 4. Fallback: no live claude matched — activate a folder window.
-    //    VS Code is the dominant path, so try it first.
+    //    VS Code is the dominant path, so try it first. Use the project
+    //    root (nearest .git ancestor) so we reuse an existing VS Code
+    //    window instead of opening a new one for a subdir.
     if let Some(code) = find_cli_on_path("code") {
-        if spawn(&code, &[&cwd]).await.is_ok() {
+        let target = project_root_for(&cwd).unwrap_or_else(|| cwd.clone());
+        if spawn(&code, &[&target]).await.is_ok() {
             return Ok(SurfaceOutcome::ok(
                 "fallback-vscode",
-                format!("opened/activated {cwd}"),
+                format!("opened/activated {target}"),
             ));
         }
     }
@@ -221,16 +224,36 @@ async fn vscode_raise(cwd: &str) -> Result<SurfaceOutcome> {
         .or_else(|| find_cli_on_path("windsurf"))
         .or_else(|| find_cli_on_path("codium"));
     let Some(cli) = code else {
-        // Fall back to app-activate.
         return Ok(SurfaceOutcome::fail(
             "vscode",
             "no code/cursor/windsurf CLI on PATH",
         ));
     };
-    spawn(&cli, &[cwd])
+    // VS Code only reuses an existing window when the argument EXACTLY matches
+    // the workspace root — a subdir opens a new window. Walk cwd up looking
+    // for a .git entry; use that as the workspace-root target.
+    let target = project_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    spawn(&cli, &[&target])
         .await
-        .context("code <cwd> failed")?;
-    Ok(SurfaceOutcome::ok("vscode", format!("{cli} {cwd}")))
+        .context("code <target> failed")?;
+    Ok(SurfaceOutcome::ok("vscode", format!("{cli} {target}")))
+}
+
+/// Walk up from `cwd` looking for a `.git` entry (directory OR file).
+/// Returns the first ancestor that has one — that's the project root, which
+/// is also the path VS Code will treat as a workspace match. Caps at 16 hops.
+fn project_root_for(cwd: &str) -> Option<String> {
+    let mut current = std::path::Path::new(cwd);
+    for _ in 0..16 {
+        if current.join(".git").exists() {
+            return Some(current.to_string_lossy().to_string());
+        }
+        match current.parent() {
+            Some(p) if p != current => current = p,
+            _ => return None,
+        }
+    }
+    None
 }
 
 async fn terminal_raise(tty: Option<&str>) -> Result<SurfaceOutcome> {
