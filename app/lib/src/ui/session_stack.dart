@@ -1,8 +1,9 @@
+import 'package:flutter/material.dart' show ReorderableListView;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
-import '../state/providers.dart';
+import '../state/session_order.dart';
 import 'session_card.dart';
 
 class SessionStack extends ConsumerWidget {
@@ -10,7 +11,7 @@ class SessionStack extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final sessions = ref.watch(sortedSessionsProvider);
+    final sessions = ref.watch(orderedSessionsProvider);
 
     if (sessions.isEmpty) {
       final theme = MacosTheme.of(context);
@@ -39,11 +40,49 @@ class SessionStack extends ConsumerWidget {
       );
     }
 
-    return ListView.separated(
+    // Snapshot of the id list exactly as we render — so `reorder()` receives
+    // the same indices the user was looking at.
+    final renderedIds = [for (final s in sessions) s.sessionId];
+
+    return ReorderableListView.builder(
       padding: const EdgeInsets.all(12),
       itemCount: sessions.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 10),
-      itemBuilder: (context, i) => SessionCard(session: sessions[i]),
+      buildDefaultDragHandles: false,
+      proxyDecorator: _proxyDecorator,
+      onReorder: (oldIndex, newIndex) {
+        ref
+            .read(sessionOrderProvider.notifier)
+            .reorder(renderedIds, oldIndex, newIndex);
+      },
+      itemBuilder: (context, i) {
+        final s = sessions[i];
+        return Padding(
+          key: ValueKey(s.sessionId),
+          padding: const EdgeInsets.only(bottom: 10),
+          // ReorderableDelayedDragStartListener: press-and-hold to pick up a
+          // card. Tap still passes through to the card's GestureDetector for
+          // alert-ack, so quick taps don't initiate drags.
+          child: ReorderableDelayedDragStartListener(
+            index: i,
+            child: SessionCard(session: s),
+          ),
+        );
+      },
+    );
+  }
+
+  static Widget _proxyDecorator(Widget child, int _, Animation<double> anim) {
+    // Slight tilt + shadow while dragging; keeps native feel.
+    return AnimatedBuilder(
+      animation: anim,
+      builder: (context, _) {
+        final t = Curves.easeInOut.transform(anim.value);
+        return Transform.scale(
+          scale: 1.0 + 0.02 * t,
+          child: Opacity(opacity: 1.0 - 0.05 * t, child: child),
+        );
+      },
+      child: child,
     );
   }
 }
