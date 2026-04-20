@@ -36,8 +36,7 @@ pub async fn open_pool() -> Result<SqlitePool> {
 
 /// Open the pool in an explicit directory — use for tests to avoid env-var races.
 pub async fn open_pool_in(dir: &std::path::Path) -> Result<SqlitePool> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("create_dir_all {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create_dir_all {}", dir.display()))?;
     chmod(dir, 0o700)?;
 
     let path = dir.join("events.db");

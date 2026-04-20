@@ -68,11 +68,12 @@ pub async fn compute_state_tx(
     compute_state_rows(&rows, ctx)
 }
 
-async fn fetch_recent(
-    pool: &SqlitePool,
-    session_id: &str,
-) -> Result<Vec<(i64, f64, String, Option<String>, Option<String>, String)>> {
-    Ok(sqlx::query_as::<_, (i64, f64, String, Option<String>, Option<String>, String)>(
+/// Projection of the `events` table used by state-derivation queries:
+/// `(id, ts, hook_event, notification_kind, tool_use_id, payload)`.
+type EventRow = (i64, f64, String, Option<String>, Option<String>, String);
+
+async fn fetch_recent(pool: &SqlitePool, session_id: &str) -> Result<Vec<EventRow>> {
+    Ok(sqlx::query_as::<_, EventRow>(
         r#"SELECT id, ts, hook_event, notification_kind, tool_use_id, payload
              FROM events
             WHERE session_id = ?
@@ -84,11 +85,7 @@ async fn fetch_recent(
     .await?)
 }
 
-fn compute_state_rows(
-    rows: &[(i64, f64, String, Option<String>, Option<String>, String)],
-    ctx: &StateCtx,
-) -> Result<SessionState> {
-
+fn compute_state_rows(rows: &[EventRow], ctx: &StateCtx) -> Result<SessionState> {
     if rows.is_empty() {
         return Ok(SessionState::Starting);
     }
@@ -137,7 +134,7 @@ fn compute_state_rows(
     // Certain tools BLOCK Claude waiting for user input — ExitPlanMode (plan
     // approval dialog), AskUserQuestion (question dialog) — so an unmatched
     // Pre for those tools means the session is paused, not busy.
-    match unmatched_pretooluse_tool(&rows, latest_payload) {
+    match unmatched_pretooluse_tool(rows, latest_payload) {
         Some(tool) if tool_blocks_for_user(&tool) => {
             return Ok(SessionState::WaitingInput);
         }
@@ -216,10 +213,7 @@ fn stop_payload_is_failure(v: &Value) -> bool {
 /// row in the query projection doesn't surface it (the projection we use
 /// doesn't select tool_name — we rely on the latest event's payload when
 /// the latest event IS the unmatched Pre).
-fn unmatched_pretooluse_tool(
-    rows: &[(i64, f64, String, Option<String>, Option<String>, String)],
-    latest_payload: &str,
-) -> Option<String> {
+fn unmatched_pretooluse_tool(rows: &[EventRow], latest_payload: &str) -> Option<String> {
     // Track open tool_use_ids in chronological order; map to the row index
     // so we can recover the tool name by re-parsing that row's payload.
     let mut open: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -323,7 +317,12 @@ mod tests {
         let (_tmp, pool) = fresh_pool().await;
         ingest_event(
             &pool,
-            event_body("Notification", "s", 1.0, json!({"notification_kind":"permission_prompt"})),
+            event_body(
+                "Notification",
+                "s",
+                1.0,
+                json!({"notification_kind":"permission_prompt"}),
+            ),
             None,
         )
         .await
@@ -508,11 +507,15 @@ mod tests {
     #[tokio::test]
     async fn old_stop_is_abandoned() {
         let (_tmp, pool) = fresh_pool().await;
-        ingest_event(&pool, event_body("SessionStart", "s", 100.0, json!({})), None)
-            .await
-            .unwrap();
+        ingest_event(
+            &pool,
+            event_body("SessionStart", "s", 100.0, json!({})),
+            None,
+        )
+        .await
+        .unwrap();
         let ctx = StateCtx {
-            now_epoch_secs: 100.0 + 60.0 * 60.0,  // 1 h later
+            now_epoch_secs: 100.0 + 60.0 * 60.0, // 1 h later
             abandoned_after_secs: 10.0 * 60.0,
         };
         let s = compute_state(&pool, "s", &ctx).await.unwrap();

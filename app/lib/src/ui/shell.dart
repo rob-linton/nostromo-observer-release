@@ -3,10 +3,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../data/ws_client.dart';
+import '../state/grid_layout.dart';
 import '../state/hidden_sessions.dart';
 import '../state/providers.dart';
 import 'alert_service.dart';
-import 'session_card.dart';
 import 'session_stack.dart';
 
 class ObserverShell extends ConsumerStatefulWidget {
@@ -45,39 +45,24 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
 
   @override
   Widget build(BuildContext context) {
+    // Mount the auto-place side-effect so brand-new cwds drop into the
+    // first empty cell automatically.
+    ref.watch(gridAutoPlaceObserverProvider);
     return MacosScaffold(
       toolBar: _toolBar(context),
       children: [
         ContentArea(
-          builder: (context, _) => _content(),
+          builder: (context, _) => const SessionGrid(),
         ),
       ],
     );
   }
 
-  Widget _content() {
-    final expandedId = ref.watch(expandedSessionIdProvider);
-    if (expandedId == null) return const SessionStack();
-
-    final session = ref.watch(sessionsProvider.select((m) => m[expandedId]));
-    if (session == null) {
-      // The session went away while expanded — fall back to the stack.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        ref.read(expandedSessionIdProvider.notifier).state = null;
-      });
-      return const SessionStack();
-    }
-    return Padding(
-      padding: const EdgeInsets.all(12),
-      child: SingleChildScrollView(
-        child: SessionCard(session: session, expanded: true),
-      ),
-    );
-  }
-
   ToolBar _toolBar(BuildContext context) {
     final conn = ref.watch(connectionStatusProvider);
-    final connected = conn.whenOrNull(data: (s) => s == WsConnectionStatus.connected) ?? false;
+    final connected =
+        conn.whenOrNull(data: (s) => s == WsConnectionStatus.connected) ??
+            false;
     final muted = ref.watch(muteControllerProvider);
     final hiddenCount = ref.watch(hiddenSessionsProvider).length;
 
@@ -87,8 +72,9 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
         child: _connectionDot(connected),
       ),
       title: const Text('Claude Observer'),
-      titleWidth: 200,
+      titleWidth: 180,
       actions: [
+        CustomToolbarItem(inToolbarBuilder: (_) => const _GridShapePicker()),
         if (hiddenCount > 0)
           ToolBarIconButton(
             label: 'Show $hiddenCount hidden',
@@ -132,6 +118,47 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
         const SizedBox(width: 6),
         Text(connected ? 'Connected' : 'Daemon offline — retrying…'),
       ],
+    );
+  }
+}
+
+class _GridShapePicker extends ConsumerWidget {
+  const _GridShapePicker();
+
+  // rows × cols. Keep 1×1 first for the single-session case, then common
+  // tiling-manager presets.
+  static const _shapes = <(int rows, int cols)>[
+    (1, 1),
+    (2, 1),
+    (1, 2),
+    (2, 2),
+    (3, 2),
+    (2, 3),
+    (3, 3),
+    (4, 3),
+  ];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final layout = ref.watch(gridLayoutProvider);
+    final current = (layout.rows, layout.cols);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: MacosPopupButton<(int, int)>(
+        value: _shapes.contains(current) ? current : null,
+        hint: Text('${layout.rows}×${layout.cols}'),
+        items: [
+          for (final s in _shapes)
+            MacosPopupMenuItem<(int, int)>(
+              value: s,
+              child: Text('${s.$1}×${s.$2}'),
+            ),
+        ],
+        onChanged: (v) {
+          if (v == null) return;
+          ref.read(gridLayoutProvider.notifier).resize(v.$1, v.$2);
+        },
+      ),
     );
   }
 }

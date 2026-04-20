@@ -4,6 +4,12 @@ import 'models/alert.dart';
 import 'models/event.dart';
 import 'models/session.dart';
 
+class PromptsResponse {
+  final String? headline;
+  final List<SessionPrompt> prompts;
+  const PromptsResponse({required this.headline, required this.prompts});
+}
+
 class ApiClient {
   final Dio _dio;
 
@@ -42,12 +48,17 @@ class ApiClient {
     return (r.data ?? []).cast<Map<String, dynamic>>().map(Event.fromJson).toList();
   }
 
-  Future<List<SessionPrompt>> getPrompts(String id, {int limit = 5}) async {
-    final r = await _dio.get<List<dynamic>>(
+  Future<PromptsResponse> getPrompts(String id, {int limit = 5}) async {
+    final r = await _dio.get<Map<String, dynamic>>(
       '/sessions/$id/prompts',
       queryParameters: {'limit': limit},
     );
-    return (r.data ?? []).cast<Map<String, dynamic>>().map(SessionPrompt.fromJson).toList();
+    final data = r.data ?? const {};
+    final list = (data['prompts'] as List? ?? const [])
+        .cast<Map<String, dynamic>>()
+        .map(SessionPrompt.fromJson)
+        .toList();
+    return PromptsResponse(headline: data['headline'] as String?, prompts: list);
   }
 
   Future<List<Alert>> getUnackAlerts() async {

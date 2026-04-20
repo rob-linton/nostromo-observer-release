@@ -52,6 +52,8 @@ sealed class WsMessage {
         );
       case 'session_end':
         return WsSessionEnd(sessionId: j['session_id'] as String);
+      case 'compact_boundary':
+        return WsCompactBoundary(sessionId: j['session_id'] as String);
       case 'resync':
         return const WsResync();
       case 'ping':
@@ -114,6 +116,14 @@ class WsSessionNew extends WsMessage {
 class WsSessionEnd extends WsMessage {
   final String sessionId;
   const WsSessionEnd({required this.sessionId});
+}
+
+/// Broadcast when `/compact` has written a new `compact_boundary` record to
+/// the transcript. The frontend flushes its ring buffer + headline for this
+/// session and refetches from the backend.
+class WsCompactBoundary extends WsMessage {
+  final String sessionId;
+  const WsCompactBoundary({required this.sessionId});
 }
 
 class WsResync extends WsMessage {

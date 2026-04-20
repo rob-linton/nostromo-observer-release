@@ -13,6 +13,10 @@ class Session {
   final SessionState state;
   final List<SessionPrompt> lastPrompts;
   final String? currentTool;
+  /// First user prompt since the last conversation reset (compact boundary
+  /// or session start). Rendered as the bold subtitle under the cwd on each
+  /// tile. `null` until the session has at least one prompt.
+  final String? headline;
 
   const Session({
     required this.sessionId,
@@ -26,6 +30,7 @@ class Session {
     this.label,
     this.lastPrompts = const [],
     this.currentTool,
+    this.headline,
   });
 
   String get displayName => label?.isNotEmpty == true ? label! : projectName;
@@ -38,7 +43,9 @@ class Session {
     String? label,
     List<SessionPrompt>? lastPrompts,
     String? currentTool,
+    String? headline,
     bool resetCurrentTool = false,
+    bool resetHeadline = false,
   }) {
     return Session(
       sessionId: sessionId,
@@ -52,6 +59,7 @@ class Session {
       state: state ?? this.state,
       lastPrompts: lastPrompts ?? this.lastPrompts,
       currentTool: resetCurrentTool ? null : (currentTool ?? this.currentTool),
+      headline: resetHeadline ? null : (headline ?? this.headline),
     );
   }
 
@@ -74,6 +82,7 @@ class Session {
       label: j['label'] as String?,
       state: stateStr != null ? SessionState.fromWire(stateStr) : SessionState.starting,
       lastPrompts: prompts,
+      headline: j['headline'] as String?,
     );
   }
 }

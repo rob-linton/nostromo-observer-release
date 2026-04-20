@@ -66,11 +66,7 @@ pub fn router(state: AppState) -> Router {
 // ---------- handlers ----------
 
 async fn healthz(State(state): State<AppState>) -> Json<Value> {
-    let last = state
-        .last_event_ingested_at
-        .read()
-        .ok()
-        .and_then(|r| *r);
+    let last = state.last_event_ingested_at.read().ok().and_then(|r| *r);
     Json(json!({
         "ok": true,
         "last_event_ingested_at": last,
@@ -88,10 +84,20 @@ struct PromptsQuery {
     limit: Option<i64>,
 }
 
-async fn list_sessions(
-    State(state): State<AppState>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let rows = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+async fn list_sessions(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            i64,
+            Option<f64>,
+            Option<String>,
+        ),
+    >(
         r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
                   last_event_id, ended_at, label
              FROM sessions
@@ -122,7 +128,19 @@ async fn get_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let row = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            i64,
+            Option<f64>,
+            Option<String>,
+        ),
+    >(
         r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
                   last_event_id, ended_at, label
              FROM sessions WHERE session_id = ?"#,
@@ -153,7 +171,21 @@ async fn list_session_events(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let since = q.since_id.unwrap_or(0);
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
-    let rows = sqlx::query_as::<_, (i64, f64, String, String, Option<String>, Option<String>, String, Option<String>, String, Option<String>)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            i64,
+            f64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        ),
+    >(
         r#"SELECT id, ts, session_id, hook_event, notification_kind,
                   tool_name, cwd, transcript_path, payload, summary
              FROM events
@@ -169,20 +201,22 @@ async fn list_session_events(
     .map_err(server_err)?;
     let events: Vec<Value> = rows
         .into_iter()
-        .map(|(id, ts, sid, hook, kind, tool, cwd, tp, payload, summary)| {
-            json!({
-                "id": id,
-                "ts": ts,
-                "session_id": sid,
-                "hook_event": hook,
-                "notification_kind": kind,
-                "tool_name": tool,
-                "cwd": cwd,
-                "transcript_path": tp,
-                "payload": serde_json::from_str::<Value>(&payload).unwrap_or(Value::Null),
-                "summary": summary,
-            })
-        })
+        .map(
+            |(id, ts, sid, hook, kind, tool, cwd, tp, payload, summary)| {
+                json!({
+                    "id": id,
+                    "ts": ts,
+                    "session_id": sid,
+                    "hook_event": hook,
+                    "notification_kind": kind,
+                    "tool_name": tool,
+                    "cwd": cwd,
+                    "transcript_path": tp,
+                    "payload": serde_json::from_str::<Value>(&payload).unwrap_or(Value::Null),
+                    "summary": summary,
+                })
+            },
+        )
         .collect();
     Ok(Json(Value::Array(events)))
 }
@@ -209,18 +243,24 @@ async fn list_session_prompts(
     .await
     .map_err(server_err)?;
 
-    let prompts: Vec<Value> = if let Some(tp) = transcript_path {
-        crate::transcript::last_prompts(&tp, limit)
+    let (headline, prompts): (Option<String>, Vec<Value>) = if let Some(tp) = transcript_path {
+        let p = crate::transcript::last_prompts(&tp, limit)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let arr = p
+            .recent
             .into_iter()
             .map(|(ts, text)| json!({ "ts": ts, "prompt": text }))
-            .collect()
+            .collect();
+        (p.headline, arr)
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
 
-    Ok(Json(Value::Array(prompts)))
+    Ok(Json(json!({
+        "headline": headline,
+        "prompts": prompts,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -291,7 +331,19 @@ async fn surface_session_route(
 async fn get_state_snapshot(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let session_rows = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+    let session_rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            i64,
+            Option<f64>,
+            Option<String>,
+        ),
+    >(
         r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
                   last_event_id, ended_at, label
              FROM sessions
@@ -413,7 +465,12 @@ mod tests {
     async fn healthz_returns_ok() {
         let (_tmp, app) = fresh_app().await;
         let response = app
-            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -425,7 +482,8 @@ mod tests {
         let body = serde_json::to_string(&json!({
             "session_id":"s1","cwd":"/tmp","hook_event_name":"PreToolUse",
             "tool_name":"Bash","tool_input":{"command":"ls"},"tool_use_id":"toolu_1"
-        })).unwrap();
+        }))
+        .unwrap();
         let req = Request::builder()
             .method("POST")
             .uri("/event?hook=PreToolUse")

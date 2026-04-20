@@ -10,34 +10,22 @@ use sqlx::SqlitePool;
 use crate::models::{AlertKind, SessionState};
 
 pub const DEBOUNCE_SECS: f64 = 30.0;
-pub const DEFAULT_IDLE_AFTER_WAIT_MIN_SECS: f64 = 5.0 * 60.0;
 
 #[derive(Debug, Clone)]
 pub struct AlertConfig {
-    pub idle_after_wait_min_secs: f64,
     pub debounce_secs: f64,
 }
 
 impl Default for AlertConfig {
     fn default() -> Self {
         Self {
-            idle_after_wait_min_secs: DEFAULT_IDLE_AFTER_WAIT_MIN_SECS,
             debounce_secs: DEBOUNCE_SECS,
         }
     }
 }
 
 /// Given a state transition, return the alert kind to fire (if any).
-///
-/// `prev_entered_at` is the timestamp when the session entered `prev` (used to
-/// measure the duration of a busy run for the idle_after_wait rule).
-pub fn alert_for_transition(
-    prev: SessionState,
-    new: &SessionState,
-    prev_entered_at: f64,
-    event_ts: f64,
-    config: &AlertConfig,
-) -> Option<AlertKind> {
+pub fn alert_for_transition(prev: SessionState, new: &SessionState) -> Option<AlertKind> {
     if prev == *new {
         return None;
     }
@@ -45,12 +33,13 @@ pub fn alert_for_transition(
         SessionState::WaitingInput => Some(AlertKind::WaitingInput),
         SessionState::Error => Some(AlertKind::Error),
         SessionState::Idle => {
-            let busy_for = event_ts - prev_entered_at;
+            // Fire on any busy → idle transition. 30 s debounce prevents
+            // rapid-fire spam; quick-turn sessions still get a single ding.
             let was_busy = matches!(
                 prev,
                 SessionState::BusyTool | SessionState::BusyThinking | SessionState::Starting
             );
-            if was_busy && busy_for >= config.idle_after_wait_min_secs {
+            if was_busy {
                 Some(AlertKind::IdleAfterWait)
             } else {
                 None
@@ -228,26 +217,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_after_wait_rule() {
-        let cfg = AlertConfig::default();
-        // 6 min busy → idle → fires.
-        let kind = alert_for_transition(
-            SessionState::BusyTool,
-            &SessionState::Idle,
-            0.0,
-            6.0 * 60.0,
-            &cfg,
+    async fn busy_to_idle_fires_regardless_of_duration() {
+        // Any busy → idle fires; debounce handles spam.
+        assert_eq!(
+            alert_for_transition(SessionState::BusyTool, &SessionState::Idle),
+            Some(AlertKind::IdleAfterWait),
         );
-        assert_eq!(kind, Some(AlertKind::IdleAfterWait));
-        // 2 min busy → idle → no alert.
-        let kind = alert_for_transition(
-            SessionState::BusyTool,
-            &SessionState::Idle,
-            0.0,
-            2.0 * 60.0,
-            &cfg,
+        assert_eq!(
+            alert_for_transition(SessionState::BusyThinking, &SessionState::Idle),
+            Some(AlertKind::IdleAfterWait),
         );
-        assert_eq!(kind, None);
+        // WaitingInput → Idle (user dismissed a prompt) does NOT fire.
+        assert_eq!(
+            alert_for_transition(SessionState::WaitingInput, &SessionState::Idle),
+            None,
+        );
     }
 
     #[tokio::test]
@@ -272,9 +256,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list_unacknowledged(&pool).await.unwrap().len(), 1);
-        auto_ack_on_state_leave(&pool, "s", SessionState::WaitingInput, &SessionState::BusyTool)
-            .await
-            .unwrap();
+        auto_ack_on_state_leave(
+            &pool,
+            "s",
+            SessionState::WaitingInput,
+            &SessionState::BusyTool,
+        )
+        .await
+        .unwrap();
         assert_eq!(list_unacknowledged(&pool).await.unwrap().len(), 0);
     }
 }

@@ -7,21 +7,31 @@ import 'package:macos_ui/macos_ui.dart';
 
 import '../data/models/session.dart';
 import '../data/models/session_state.dart';
+import '../state/grid_layout.dart';
 import '../state/hidden_sessions.dart';
 import '../state/providers.dart';
 import 'common/prompt_line.dart';
 import 'common/relative_time.dart';
 import 'common/state_indicator.dart';
 
-/// A session card. Two layouts:
-///   * compact: shown in the stack, limited to 3 prompts, tap to expand.
-///   * expanded: one card filling the content area, shows all prompts + close.
+/// A session tile rendered inside a grid cell.
+///
+/// Gesture map:
+///   * single-tap on an alerting tile → ack alerts
+///   * single-tap on a non-alerting tile → no-op
+///   * long-press → start drag (initiated by the enclosing `LongPressDraggable`
+///     in `SessionGrid`; this widget just renders)
+///   * double-tap → surface the terminal for this session
+///
+/// Each tile displays:
+///   * header: state dot, cwd basename, state label, relative time
+///   * headline: first user prompt since the last conversation reset (bold)
+///   * tool row: current tool name (if any)
+///   * scrollable prompt history (regular prompts + slash commands) below,
+///     newest-first, excluding the headline duplicate
 class SessionCard extends ConsumerWidget {
   final Session session;
-  final bool expanded;
-  const SessionCard({super.key, required this.session, this.expanded = false});
-
-  static const int _compactPromptLimit = 3;
+  const SessionCard({super.key, required this.session});
 
   /// Animation rule: only `waiting_input` (orange) and `error` (red) pulse.
   /// Green = "I'm busy, please ignore me" → no pulse.
@@ -31,14 +41,11 @@ class SessionCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final alerting =
-        ref.watch(alertingSessionsProvider.select((a) => a.isAlerting(session.sessionId)));
+    final alerting = ref.watch(alertingSessionsProvider
+        .select((a) => a.isAlerting(session.sessionId)));
     final theme = MacosTheme.of(context);
     final pulseColor = session.state.color;
     final shouldPulse = _pulseFor(session.state);
-
-    // Border: highlighted for anything that wants attention (pulsing states OR
-    // any alerting state), flat for neutral/green sessions.
     final highlighted = shouldPulse || alerting;
 
     final card = Container(
@@ -55,13 +62,14 @@ class SessionCard extends ConsumerWidget {
       padding: const EdgeInsets.all(12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
         children: [
           _header(context, ref, theme),
           const SizedBox(height: 8),
+          _headline(theme),
+          const SizedBox(height: 6),
           _toolRow(theme),
-          const SizedBox(height: 8),
-          _promptsBlock(theme),
+          const SizedBox(height: 6),
+          Expanded(child: _promptHistory(theme)),
         ],
       ),
     );
@@ -88,14 +96,6 @@ class SessionCard extends ConsumerWidget {
             )
         : card;
 
-    if (expanded) return animated;
-
-    // Collapsed: whole card is a tap target.
-    //   single click → expand + ack alerts
-    //   double click → raise the claude window behind this session
-    //
-    // Flutter delays `onTap` by ~300 ms when `onDoubleTap` is also set; that's
-    // standard behaviour and matches macOS double-click semantics.
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {
@@ -104,11 +104,8 @@ class SessionCard extends ConsumerWidget {
               .read(alertingSessionsProvider.notifier)
               .acknowledgeSession(session.sessionId);
         }
-        ref.read(expandedSessionIdProvider.notifier).state = session.sessionId;
       },
-      onDoubleTap: () {
-        _surface(ref);
-      },
+      onDoubleTap: () => _surface(ref),
       child: animated,
     );
   }
@@ -118,20 +115,24 @@ class SessionCard extends ConsumerWidget {
   }
 
   Widget _header(BuildContext context, WidgetRef ref, MacosThemeData theme) {
+    final cwdName = _lastPathSegment(session.cwd);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         StateIndicator(state: session.state),
         const SizedBox(width: 8),
         Expanded(
-          child: Text(
-            session.displayName,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.typography.headline.copyWith(fontSize: 14),
+          child: MacosTooltip(
+            message: session.cwd,
+            child: Text(
+              cwdName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.typography.headline.copyWith(fontSize: 13),
+            ),
           ),
         ),
-        const SizedBox(width: 8),
+        const SizedBox(width: 6),
         Text(
           session.state.label,
           style: theme.typography.caption1.copyWith(
@@ -139,38 +140,68 @@ class SessionCard extends ConsumerWidget {
             fontWeight: FontWeight.w600,
           ),
         ),
-        const SizedBox(width: 8),
+        const SizedBox(width: 6),
         RelativeTime(epochSecs: session.lastEventAt),
-        if (expanded) ...[
-          const SizedBox(width: 10),
-          _HeaderIconButton(
-            icon: CupertinoIcons.arrow_up_right_square,
-            tooltip: 'Raise the claude window',
-            onTap: () => _surface(ref),
-          ),
-          const SizedBox(width: 6),
-          _HeaderIconButton(
-            icon: CupertinoIcons.eye_slash,
-            tooltip: 'Hide until next activity',
-            onTap: () {
-              ref.read(hiddenSessionsProvider.notifier).hide(session.sessionId);
-              ref.read(expandedSessionIdProvider.notifier).state = null;
-            },
-          ),
-          const SizedBox(width: 6),
-          _HeaderIconButton(
-            icon: CupertinoIcons.xmark,
-            tooltip: 'Close',
-            onTap: () =>
-                ref.read(expandedSessionIdProvider.notifier).state = null,
-          ),
-        ],
+        const SizedBox(width: 6),
+        _HeaderIconButton(
+          icon: CupertinoIcons.arrow_up_right_square,
+          tooltip: 'Raise the claude window',
+          onTap: () => _surface(ref),
+        ),
+        const SizedBox(width: 4),
+        _HeaderIconButton(
+          icon: CupertinoIcons.xmark_circle,
+          tooltip: 'Return to tray',
+          onTap: () =>
+              ref.read(gridLayoutProvider.notifier).unplace(session.cwd),
+        ),
+        const SizedBox(width: 4),
+        _HeaderIconButton(
+          icon: CupertinoIcons.eye_slash,
+          tooltip: 'Hide until next activity',
+          onTap: () {
+            ref.read(hiddenSessionsProvider.notifier).hide(session.sessionId);
+          },
+        ),
       ],
     );
   }
 
+  /// First prompt since the last conversation reset — the "topic" line.
+  /// Falls back to the full cwd path (dim) when no headline exists yet.
+  Widget _headline(MacosThemeData theme) {
+    final h = session.headline;
+    if (h == null || h.isEmpty) {
+      return Text(
+        session.cwd,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.typography.body.copyWith(
+          fontSize: 12,
+          fontFamily: 'Menlo',
+          color: theme.typography.body.color?.withValues(alpha: 0.5),
+          fontStyle: FontStyle.italic,
+        ),
+      );
+    }
+    final single = h.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return MacosTooltip(
+      message: h,
+      child: Text(
+        single,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: theme.typography.body.copyWith(
+          fontSize: 13,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+
   Widget _toolRow(MacosThemeData theme) {
-    final tool = session.currentTool ?? '(none)';
+    final tool = session.currentTool;
+    if (tool == null || tool.isEmpty) return const SizedBox.shrink();
     return Row(
       children: [
         Text(
@@ -185,7 +216,7 @@ class SessionCard extends ConsumerWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.typography.body.copyWith(
-              fontSize: 12,
+              fontSize: 11,
               fontFamily: 'Menlo',
             ),
           ),
@@ -194,47 +225,30 @@ class SessionCard extends ConsumerWidget {
     );
   }
 
-  Widget _promptsBlock(MacosThemeData theme) {
-    final prompts = session.lastPrompts;
-    if (prompts.isEmpty) {
-      return Text(
-        'No prompts yet',
-        style: theme.typography.caption1.copyWith(
-          color: theme.typography.caption1.color?.withValues(alpha: 0.5),
-          fontStyle: FontStyle.italic,
-        ),
-      );
-    }
-    final shown = expanded ? prompts : prompts.take(_compactPromptLimit).toList();
-    final hidden = prompts.length - shown.length;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          expanded
-              ? 'Prompts (${prompts.length})'
-              : 'Last ${shown.length} prompt${shown.length == 1 ? '' : 's'}',
-          style: theme.typography.caption1.copyWith(
-            color: theme.typography.caption1.color?.withValues(alpha: 0.6),
-            fontWeight: FontWeight.w600,
-            letterSpacing: 0.5,
-          ),
-        ),
-        const SizedBox(height: 4),
-        ...shown.map((p) => PromptLine(text: p.prompt, expanded: expanded)),
-        if (!expanded && hidden > 0)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(
-              '+ $hidden more — click to expand',
-              style: theme.typography.caption1.copyWith(
-                color: theme.typography.caption1.color?.withValues(alpha: 0.55),
-                fontStyle: FontStyle.italic,
-              ),
-            ),
-          ),
-      ],
+  /// Full prompt history below the headline. The headline is already rendered
+  /// bold above, so any prompt whose text matches it is skipped here. The list
+  /// scrolls when it overflows the tile.
+  Widget _promptHistory(MacosThemeData theme) {
+    final headline = session.headline;
+    final items = [
+      for (final p in session.lastPrompts)
+        if (headline == null || p.prompt != headline) p,
+    ];
+    if (items.isEmpty) return const SizedBox.shrink();
+    return ListView.builder(
+      padding: EdgeInsets.zero,
+      itemCount: items.length,
+      itemBuilder: (_, i) => PromptLine(text: items[i].prompt),
     );
+  }
+
+  static String _lastPathSegment(String path) {
+    if (path.isEmpty) return '(unknown)';
+    final trimmed = path.endsWith('/')
+        ? path.substring(0, path.length - 1)
+        : path;
+    final i = trimmed.lastIndexOf('/');
+    return i < 0 ? trimmed : trimmed.substring(i + 1);
   }
 }
 
@@ -258,14 +272,14 @@ class _HeaderIconButton extends StatelessWidget {
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: Container(
-            width: 22,
-            height: 22,
+            width: 20,
+            height: 20,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: MacosColors.systemGrayColor.withValues(alpha: 0.15),
               shape: BoxShape.circle,
             ),
-            child: MacosIcon(icon, size: 12),
+            child: MacosIcon(icon, size: 11),
           ),
         ),
       ),

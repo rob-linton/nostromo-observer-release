@@ -56,7 +56,10 @@ pub async fn surface_session(pool: &SqlitePool, session_id: &str) -> Result<Surf
     .fetch_optional(pool)
     .await?;
     let Some(cwd) = cwd else {
-        return Ok(SurfaceOutcome::fail("none", "no events recorded for session"));
+        return Ok(SurfaceOutcome::fail(
+            "none",
+            "no events recorded for session",
+        ));
     };
 
     // 2. Find the claude PID at this session's cwd, walk parents to identify

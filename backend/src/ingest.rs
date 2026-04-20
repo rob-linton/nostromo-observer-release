@@ -36,6 +36,11 @@ use crate::ws::{self, WsMsg};
 pub struct SessionMeta {
     pub state: SessionState,
     pub entered_at: f64,
+    /// Number of `compact_boundary` records we've observed in this session's
+    /// transcript so far. When a fresh scan sees a higher count, a `/compact`
+    /// has happened and we broadcast `CompactBoundary` so the frontend can
+    /// flush its ring buffer.
+    pub compact_count: usize,
 }
 
 impl SessionMeta {
@@ -43,6 +48,7 @@ impl SessionMeta {
         Self {
             state: SessionState::Starting,
             entered_at: 0.0,
+            compact_count: 0,
         }
     }
 }
@@ -169,13 +175,7 @@ pub async fn ingest_and_broadcast(
 
     // 1. Alert evaluation on state transition.
     if meta.state != new_state {
-        if let Some(kind) = alerts::alert_for_transition(
-            meta.state.clone(),
-            &new_state,
-            meta.entered_at,
-            event.ts,
-            &app.alert_config,
-        ) {
+        if let Some(kind) = alerts::alert_for_transition(meta.state.clone(), &new_state) {
             if let Some(alert_id) = alerts::fire_alert(
                 &app.pool,
                 &session_id,
@@ -193,13 +193,8 @@ pub async fn ingest_and_broadcast(
         }
 
         // 2. Auto-ack alerts whose condition we've left.
-        alerts::auto_ack_on_state_leave(
-            &app.pool,
-            &session_id,
-            meta.state.clone(),
-            &new_state,
-        )
-        .await?;
+        alerts::auto_ack_on_state_leave(&app.pool, &session_id, meta.state.clone(), &new_state)
+            .await?;
 
         meta.state = new_state.clone();
         meta.entered_at = event.ts;
@@ -212,7 +207,28 @@ pub async fn ingest_and_broadcast(
         ));
     }
 
-    // 4. Prompt broadcast for UserPromptSubmit so the Flutter ring buffer
+    // 4a. Compact-boundary detection: /compact appends a
+    //     `compact_boundary` system record to the transcript. Count the
+    //     records on every event; if the count rose since the last event,
+    //     broadcast so the frontend flushes its ring buffer. This MUST
+    //     precede the Prompt broadcast (step 4b) — otherwise a new prompt
+    //     arriving just after a compact would land in the pre-flush buffer
+    //     and appear briefly duplicated.
+    //
+    //     O(file-size) on every event — fine for normal traffic; a future
+    //     optimization could track file-length/offset in SessionMeta and
+    //     scan only the delta.
+    if let Some(tp) = event.transcript_path.as_deref() {
+        let observed = count_compact_boundaries(tp).await;
+        if observed > meta.compact_count {
+            meta.compact_count = observed;
+            let _ = app.ws_tx.send(WsMsg::CompactBoundary {
+                session_id: session_id.clone(),
+            });
+        }
+    }
+
+    // 4b. Prompt broadcast for UserPromptSubmit so the Flutter ring buffer
     //    can update without an API round-trip.
     if event.hook_event == "UserPromptSubmit" {
         if let Ok(v) = serde_json::from_str::<Value>(&event.payload) {
@@ -247,9 +263,22 @@ fn extract_prompt_text_str(v: &Value) -> Option<String> {
 }
 
 /// Fetch a single session row as the JSON shape the WS `session_new` message
-/// expects.
+/// expects. Seeds `last_prompts` + `headline` by reading the transcript (best
+/// effort) so resumed sessions arrive with content already populated.
 async fn fetch_session_row(pool: &SqlitePool, session_id: &str) -> Result<Option<Value>> {
-    let row = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            i64,
+            Option<f64>,
+            Option<String>,
+        ),
+    >(
         r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
                   last_event_id, ended_at, label
              FROM sessions WHERE session_id = ?"#,
@@ -257,19 +286,66 @@ async fn fetch_session_row(pool: &SqlitePool, session_id: &str) -> Result<Option
     .bind(session_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(sid, cwd, proj, started, last, last_id, ended, label)| {
-        serde_json::json!({
-            "session_id": sid,
-            "cwd": cwd,
-            "project_name": proj,
-            "started_at": started,
-            "last_event_at": last,
-            "last_event_id": last_id,
-            "ended_at": ended,
-            "label": label,
-            "last_prompts": [],
-        })
-    }))
+    let Some((sid, cwd, proj, started, last, last_id, ended, label)) = row else {
+        return Ok(None);
+    };
+    // Best-effort transcript-path lookup for seeding prompts.
+    let transcript_path: Option<String> = sqlx::query_scalar(
+        r#"SELECT transcript_path
+             FROM events
+            WHERE session_id = ? AND transcript_path IS NOT NULL
+            ORDER BY ts DESC, id DESC
+            LIMIT 1"#,
+    )
+    .bind(&sid)
+    .fetch_optional(pool)
+    .await?;
+    let (last_prompts_json, headline) = if let Some(tp) = transcript_path {
+        let p = crate::transcript::last_prompts(&tp, 5)
+            .await
+            .unwrap_or_default();
+        let arr: Vec<Value> = p
+            .recent
+            .into_iter()
+            .map(|(ts, text)| serde_json::json!({ "ts": ts, "prompt": text }))
+            .collect();
+        (arr, p.headline)
+    } else {
+        (Vec::new(), None)
+    };
+    Ok(Some(serde_json::json!({
+        "session_id": sid,
+        "cwd": cwd,
+        "project_name": proj,
+        "started_at": started,
+        "last_event_at": last,
+        "last_event_id": last_id,
+        "ended_at": ended,
+        "label": label,
+        "last_prompts": last_prompts_json,
+        "headline": headline,
+    })))
+}
+
+/// Count `compact_boundary` records in a transcript file. Returns 0 on any
+/// error. Used to detect that a new `/compact` has been written since the
+/// last event this session handled.
+async fn count_compact_boundaries(path: &str) -> usize {
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return 0;
+    };
+    let needle = b"\"compact_boundary\"";
+    let mut count = 0;
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
 fn event_as_json(ev: &Event) -> Value {
@@ -306,8 +382,7 @@ pub async fn ingest_event(
     hook_override: Option<String>,
 ) -> Result<Option<Ingested>> {
     // serde_json::Value → typed view of known fields (infallible; uses defaults).
-    let known: KnownFields = serde_json::from_value(body.clone())
-        .unwrap_or_default();
+    let known: KnownFields = serde_json::from_value(body.clone()).unwrap_or_default();
 
     // Resolve hook name: query param > body._hook_event > body.hook_event_name.
     let hook_event = hook_override
@@ -372,12 +447,11 @@ pub async fn ingest_event(
     // Track whether this is the first event for this session — drives the
     // session_new WS broadcast so clients see new sessions live, not on
     // reconnect.
-    let session_existed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)"
-    )
-    .bind(&session_id)
-    .fetch_one(pool)
-    .await?;
+    let session_existed: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)")
+            .bind(&session_id)
+            .fetch_one(pool)
+            .await?;
 
     // Upsert session row.
     let project_name = project_name_from_cwd(&cwd);
@@ -449,7 +523,10 @@ fn compute_dedupe_key(session_id: &str, ts: f64, hook_event: &str, payload: &Val
 fn canonicalize(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
-            let mut entries: Vec<_> = map.iter().map(|(k, v)| (k.clone(), canonicalize(v))).collect();
+            let mut entries: Vec<_> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize(v)))
+                .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             Value::Object(entries.into_iter().collect())
         }

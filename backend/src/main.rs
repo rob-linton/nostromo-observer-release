@@ -63,8 +63,16 @@ fn status_cmd() -> anyhow::Result<()> {
         })
         .unwrap_or(false);
     println!("observer dir : {}", dir.display());
-    println!("pid file     : {} (running: {})", pid_path.display(), running);
-    println!("database     : {} (exists: {})", db_path.display(), db_path.exists());
+    println!(
+        "pid file     : {} (running: {})",
+        pid_path.display(),
+        running
+    );
+    println!(
+        "database     : {} (exists: {})",
+        db_path.display(),
+        db_path.exists()
+    );
     Ok(())
 }
 

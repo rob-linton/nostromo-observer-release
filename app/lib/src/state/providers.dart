@@ -11,6 +11,10 @@ import '../data/ws_client.dart';
 
 // ---------- singletons ----------
 
+/// Max prompt history kept per session (ring-buffer cap + refetch limit).
+/// The backend's `/sessions/:id/prompts` endpoint caps at 50 as well.
+const _kMaxPrompts = 50;
+
 final apiClientProvider = Provider<ApiClient>((ref) => ApiClient());
 
 final wsClientProvider = Provider<WsClient>((ref) {
@@ -70,17 +74,25 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
     _promptFetchInFlight.add(sessionId);
     try {
       final api = ref.read(apiClientProvider);
-      final fresh = await api.getPrompts(sessionId, limit: 5);
+      final resp = await api.getPrompts(sessionId, limit: _kMaxPrompts);
       final existing = state[sessionId];
       if (existing == null) return;
       // Only update if something actually changed to avoid a rebuild storm.
-      final sameLen = existing.lastPrompts.length == fresh.length;
+      final sameLen = existing.lastPrompts.length == resp.prompts.length;
       final sameTexts = sameLen &&
-          List.generate(fresh.length, (i) => i).every(
-            (i) => existing.lastPrompts[i].prompt == fresh[i].prompt,
+          List.generate(resp.prompts.length, (i) => i).every(
+            (i) => existing.lastPrompts[i].prompt == resp.prompts[i].prompt,
           );
-      if (sameTexts) return;
-      state = {...state, sessionId: existing.copyWith(lastPrompts: fresh)};
+      final sameHeadline = existing.headline == resp.headline;
+      if (sameTexts && sameHeadline) return;
+      state = {
+        ...state,
+        sessionId: existing.copyWith(
+          lastPrompts: resp.prompts,
+          headline: resp.headline,
+          resetHeadline: resp.headline == null,
+        ),
+      };
     } catch (_) {
       /* best-effort */
     } finally {
@@ -132,10 +144,31 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
           SessionPrompt(ts: p.ts, prompt: p.prompt),
           ...s.lastPrompts,
         ];
-        while (updated.length > 5) {
+        while (updated.length > _kMaxPrompts) {
           updated.removeLast();
         }
-        state = {...state, p.sessionId: s.copyWith(lastPrompts: updated)};
+        // First prompt since reset becomes the headline if one isn't set.
+        final nextHeadline = s.headline ?? p.prompt;
+        state = {
+          ...state,
+          p.sessionId: s.copyWith(
+            lastPrompts: updated,
+            headline: nextHeadline,
+          ),
+        };
+      case WsCompactBoundary cb:
+        final s = state[cb.sessionId];
+        if (s == null) return;
+        // Flush the ring buffer + headline; the 5 s poll will refetch, and
+        // an immediate refetch races in parallel for a faster update.
+        state = {
+          ...state,
+          cb.sessionId: s.copyWith(
+            lastPrompts: const [],
+            resetHeadline: true,
+          ),
+        };
+        unawaited(_refreshPrompts(cb.sessionId));
       case WsSessionNew n:
         state = {...state, n.session.sessionId: n.session};
       case WsSessionEnd e:
@@ -155,33 +188,6 @@ final sessionsProvider =
     StateNotifierProvider<SessionsNotifier, Map<String, Session>>(
   (ref) => SessionsNotifier(ref),
 );
-
-/// Sorted list view for the UI — alerting first, then waiting_input, then
-/// busy by recency, then idle/ended.
-final sortedSessionsProvider = Provider<List<Session>>((ref) {
-  final map = ref.watch(sessionsProvider);
-  final alerting = ref.watch(alertingSessionsProvider);
-  final list = map.values.toList();
-  list.sort((a, b) {
-    final aAlert = alerting.isAlerting(a.sessionId) ? 0 : 1;
-    final bAlert = alerting.isAlerting(b.sessionId) ? 0 : 1;
-    if (aAlert != bAlert) return aAlert - bAlert;
-    final aWait = a.state == SessionState.waitingInput ? 0 : 1;
-    final bWait = b.state == SessionState.waitingInput ? 0 : 1;
-    if (aWait != bWait) return aWait - bWait;
-    final aBusy = (a.state == SessionState.busyTool ||
-            a.state == SessionState.busyThinking)
-        ? 0
-        : 1;
-    final bBusy = (b.state == SessionState.busyTool ||
-            b.state == SessionState.busyThinking)
-        ? 0
-        : 1;
-    if (aBusy != bBusy) return aBusy - bBusy;
-    return b.lastEventAt.compareTo(a.lastEventAt);
-  });
-  return list;
-});
 
 // ---------- alerting sessions ----------
 
@@ -255,7 +261,3 @@ final alertingSessionsProvider =
     StateNotifierProvider<AlertingNotifier, AlertingState>(
   (ref) => AlertingNotifier(ref),
 );
-
-/// Which session (if any) the user has clicked to expand into fullscreen.
-/// `null` = render the stack of collapsed cards.
-final expandedSessionIdProvider = StateProvider<String?>((_) => null);

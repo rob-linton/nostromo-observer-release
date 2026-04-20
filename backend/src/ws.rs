@@ -53,6 +53,11 @@ pub enum WsMsg {
     SessionEnd {
         session_id: String,
     },
+    /// A `/compact` ran in this session's transcript. The frontend should
+    /// flush its prompt ring buffer + headline and refetch.
+    CompactBoundary {
+        session_id: String,
+    },
 }
 
 impl WsMsg {
@@ -74,10 +79,7 @@ impl WsMsg {
 }
 
 /// axum handler: upgrade the connection and run the per-client loop.
-pub async fn ws_handler(
-    State(state): State<AppState>,
-    ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+pub async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(|socket| ws_session(socket, state))
 }
 
@@ -177,7 +179,19 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
         .fetch_one(&mut *tx)
         .await?;
 
-    let session_rows = sqlx::query_as::<_, (String, String, String, f64, f64, i64, Option<f64>, Option<String>)>(
+    let session_rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            i64,
+            Option<f64>,
+            Option<String>,
+        ),
+    >(
         r#"SELECT session_id, cwd, project_name, started_at, last_event_at,
                   last_event_id, ended_at, label
              FROM sessions
@@ -189,11 +203,10 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
     let state_ctx = crate::state::StateCtx::now();
     let mut sessions = Vec::with_capacity(session_rows.len());
     for (sid, cwd, proj, started, last, last_id, ended, label) in session_rows {
-        let prompts = last_prompts_for_session(&mut *tx, &sid, 5).await?;
-        let current_tool = latest_active_tool(&mut *tx, &sid).await?;
+        let (prompts, headline) = last_prompts_for_session(&mut tx, &sid, 5).await?;
+        let current_tool = latest_active_tool(&mut tx, &sid).await?;
         // Compute state from this same transaction's view.
-        let computed_state =
-            crate::state::compute_state_tx(&mut *tx, &sid, &state_ctx).await?;
+        let computed_state = crate::state::compute_state_tx(&mut tx, &sid, &state_ctx).await?;
         sessions.push(json!({
             "session_id": sid,
             "cwd": cwd,
@@ -204,12 +217,13 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
             "ended_at": ended,
             "label": label,
             "last_prompts": prompts,
+            "headline": headline,
             "state": computed_state.as_str(),
             "current_tool": current_tool,
         }));
     }
 
-    let unack = crate::alerts::list_unacknowledged_with_conn(&mut *tx).await?;
+    let unack = crate::alerts::list_unacknowledged_with_conn(&mut tx).await?;
 
     tx.commit().await?;
 
@@ -253,14 +267,17 @@ async fn latest_active_tool(
             _ => {}
         }
     }
-    Ok(open.last().map(|(_, n)| n.clone()).filter(|s| !s.is_empty()))
+    Ok(open
+        .last()
+        .map(|(_, n)| n.clone())
+        .filter(|s| !s.is_empty()))
 }
 
 async fn last_prompts_for_session(
     conn: &mut sqlx::SqliteConnection,
     session_id: &str,
     limit: i64,
-) -> anyhow::Result<Vec<Value>> {
+) -> anyhow::Result<(Vec<Value>, Option<String>)> {
     // Resolve transcript path from the latest event for this session, then
     // read prompts from the transcript JSONL.
     let transcript_path: Option<String> = sqlx::query_scalar(
@@ -273,12 +290,16 @@ async fn last_prompts_for_session(
     .bind(session_id)
     .fetch_optional(conn)
     .await?;
-    let Some(tp) = transcript_path else { return Ok(Vec::new()); };
-    let prompts = crate::transcript::last_prompts(&tp, limit as usize)
+    let Some(tp) = transcript_path else {
+        return Ok((Vec::new(), None));
+    };
+    let p = crate::transcript::last_prompts(&tp, limit as usize)
         .await
         .unwrap_or_default();
-    Ok(prompts
+    let arr: Vec<Value> = p
+        .recent
         .into_iter()
         .map(|(ts, text)| json!({ "ts": ts, "prompt": text }))
-        .collect())
+        .collect();
+    Ok((arr, p.headline))
 }

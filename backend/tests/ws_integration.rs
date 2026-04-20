@@ -2,8 +2,8 @@
 //! ephemeral port, connects a client, pokes events, and verifies the expected
 //! `snapshot` / `event` / `state` / `alert` messages arrive in order.
 
-use futures_util::StreamExt;
 use futures_util::sink::SinkExt as _;
+use futures_util::StreamExt;
 use observerd::{app::router, db, ingest::AppState};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -139,7 +139,11 @@ async fn ws_snapshot_then_event_and_alert() {
     server.abort();
 }
 
-async fn recv_json(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
+async fn recv_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Value {
     loop {
         match ws.next().await {
             Some(Ok(Message::Text(t))) => return serde_json::from_str(&t).unwrap(),
@@ -151,7 +155,9 @@ async fn recv_json(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite
 }
 
 async fn recv_json_timeout(
-    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
     t: Duration,
 ) -> Option<Value> {
     match tokio::time::timeout(t, ws.next()).await {

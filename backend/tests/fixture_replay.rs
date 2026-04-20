@@ -50,6 +50,9 @@ async fn replays_synthetic_posttooluse_fixtures() {
         assert!(ev.is_some());
         let ev = ev.unwrap();
         assert_eq!(ev.event.hook_event, "PostToolUse");
-        assert!(ev.event.tool_use_id.is_some(), "PostToolUse should pair via tool_use_id");
+        assert!(
+            ev.event.tool_use_id.is_some(),
+            "PostToolUse should pair via tool_use_id"
+        );
     }
 }

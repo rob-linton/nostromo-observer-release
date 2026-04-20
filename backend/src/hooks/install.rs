@@ -35,7 +35,10 @@ pub fn install() -> Result<()> {
     if !settings.exists() {
         // Create a minimal settings.json with just our hooks.
         std::fs::create_dir_all(settings.parent().unwrap())?;
-        atomic_write(&settings, serde_json::to_string_pretty(&json!({}))?.as_bytes())?;
+        atomic_write(
+            &settings,
+            serde_json::to_string_pretty(&json!({}))?.as_bytes(),
+        )?;
     }
 
     let mut root: Value = read_json(&settings)?;
@@ -140,11 +143,7 @@ pub fn uninstall() -> Result<()> {
     };
 
     std::fs::copy(&newest, &settings)?;
-    println!(
-        "restored {} from {}",
-        settings.display(),
-        newest.display()
-    );
+    println!("restored {} from {}", settings.display(), newest.display());
     Ok(())
 }
 
@@ -172,10 +171,8 @@ fn backup(path: &Path) -> Result<PathBuf> {
 }
 
 fn read_json(path: &Path) -> Result<Value> {
-    let s = std::fs::read_to_string(path)
-        .with_context(|| format!("read {}", path.display()))?;
-    Ok(serde_json::from_str(&s)
-        .with_context(|| format!("parse JSON in {}", path.display()))?)
+    let s = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_str(&s).with_context(|| format!("parse JSON in {}", path.display()))
 }
 
 fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
