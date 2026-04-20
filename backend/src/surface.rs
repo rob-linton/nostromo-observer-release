@@ -13,10 +13,9 @@
 //! claude PID (only Spotlight/Virtualization indexers), so we can't use it.
 //! `pgrep -f 'native-binary/claude'` + cwd matching is the reliable path.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use sqlx::SqlitePool;
-use std::path::PathBuf;
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,16 +59,15 @@ pub async fn surface_session(pool: &SqlitePool, session_id: &str) -> Result<Surf
         return Ok(SurfaceOutcome::fail("none", "no events recorded for session"));
     };
 
-    // 2. Find claude PIDs whose cwd matches this session.
+    // 2. Find the claude PID at this session's cwd, walk parents to identify
+    //    the hosting app, and dispatch. Terminal-first by design: this
+    //    iteration of the project is focused on terminal workflows because
+    //    VS Code's Electron windows don't respond to any reliable
+    //    window-raise primitive.
     let matching = find_claude_pids_with_cwd(&cwd).await.unwrap_or_default();
-
     if let Some(pid) = matching.first().copied() {
-        // 3. Walk parents to identify the GUI app.
         if let Some(parent_cmd) = find_gui_ancestor_command(pid).await {
             tracing::info!(pid, parent = %parent_cmd, "found GUI ancestor");
-            if is_vscode_family(&parent_cmd) {
-                return vscode_raise(&cwd).await;
-            }
             if parent_cmd.contains("/Terminal.app/") {
                 let tty = tty_of(pid).await;
                 return terminal_raise(tty.as_deref()).await;
@@ -78,40 +76,20 @@ pub async fn surface_session(pool: &SqlitePool, session_id: &str) -> Result<Surf
                 let tty = tty_of(pid).await;
                 return iterm_raise(tty.as_deref()).await;
             }
-            // Unknown but identifiable — just activate the .app bundle.
+            // VS Code (or other non-terminal app): raising a specific window
+            // isn't reliable — just activate the app and let the user pick.
             if let Some(app) = app_name_from_path(&parent_cmd) {
                 return app_activate(&app).await;
             }
         }
     }
 
-    // 4. Fallback: no live claude matched — activate a folder window.
-    //    VS Code is the dominant path, so try it first. Use the project
-    //    root (nearest .git ancestor) so we reuse an existing VS Code
-    //    window instead of opening a new one for a subdir.
-    if let Some(code) = find_cli_on_path("code") {
-        let target = project_root_for(&cwd).unwrap_or_else(|| cwd.clone());
-        if spawn(&code, &[&target]).await.is_ok() {
-            return Ok(SurfaceOutcome::ok(
-                "fallback-vscode",
-                format!("opened/activated {target}"),
-            ));
-        }
-    }
-    // Last-ditch: open the folder in a new Terminal tab.
-    if spawn("/usr/bin/open", &["-a", "Terminal", &cwd])
-        .await
-        .is_ok()
-    {
-        return Ok(SurfaceOutcome::ok(
-            "fallback-terminal",
-            format!("spawned new Terminal tab at {cwd}"),
-        ));
-    }
-
+    // 3. No live claude PID matched the session's cwd. The session is
+    //    probably ended, or its claude process has drifted cwd. Don't
+    //    spawn a surprising new Terminal window — just report failure.
     Ok(SurfaceOutcome::fail(
         "none",
-        "no live claude process and no usable fallback",
+        format!("no live claude process at cwd {cwd}"),
     ))
 }
 
@@ -209,140 +187,6 @@ async fn ps_ppid_command(pid: u32) -> Option<(u32, String)> {
 }
 
 // ---------- raise strategies ----------
-
-fn is_vscode_family(cmd: &str) -> bool {
-    cmd.contains("/Visual Studio Code.app/")
-        || cmd.contains("/Code - Insiders.app/")
-        || cmd.contains("/Cursor.app/")
-        || cmd.contains("/Windsurf.app/")
-        || cmd.contains("/VSCodium.app/")
-}
-
-async fn vscode_raise(cwd: &str) -> Result<SurfaceOutcome> {
-    let target = project_root_for(cwd).unwrap_or_else(|| cwd.to_string());
-    let folder_name = std::path::Path::new(&target)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&target)
-        .to_string();
-
-    // Preferred path: use System Events / Accessibility to iterate VS Code's
-    // windows and raise one whose title contains the folder name. `code
-    // <path>` alone is unreliable — it only reuses a window when the path
-    // matches the workspace root EXACTLY; multi-root workspaces,
-    // `.code-workspace` files, remote containers and symlinked paths all
-    // break that. AX window-matching handles all of these.
-    if let Some(raised) = applescript_raise_vscode_window(&folder_name).await {
-        return Ok(SurfaceOutcome::ok("vscode", raised));
-    }
-
-    // Fallback: CLI with the project root. Opens a new window if no match.
-    let code = find_cli_on_path("code")
-        .or_else(|| find_cli_on_path("cursor"))
-        .or_else(|| find_cli_on_path("windsurf"))
-        .or_else(|| find_cli_on_path("codium"));
-    let Some(cli) = code else {
-        return Ok(SurfaceOutcome::fail(
-            "vscode",
-            "no AX match and no code/cursor/windsurf CLI on PATH",
-        ));
-    };
-    spawn(&cli, &[&target])
-        .await
-        .context("code <target> failed")?;
-    Ok(SurfaceOutcome::ok(
-        "vscode-cli",
-        format!("{cli} {target} (AX had no match)"),
-    ))
-}
-
-/// Try to bring a VS Code window to the front. The window title contains
-/// `folder_name` — VS Code titles its windows like
-/// `"<file> — <workspace-root-basename>"`, so a folder-name substring match
-/// is reliable.
-///
-/// Primary strategy: click the matching entry in VS Code's **Window menu**.
-/// That's the app's native "switch to this window" action — guaranteed to
-/// work regardless of the window's current focus state. Every open VS Code
-/// window appears as a menu item in `Window`.
-///
-/// Fallback: `AXRaise` on the matching window. Known to be a no-op for some
-/// Electron builds (Chromium manages its own window stack), but it's free
-/// to try before giving up.
-///
-/// Returns `Some(result)` if the script definitively switched a window;
-/// `None` if no window matched or Accessibility permission is missing.
-async fn applescript_raise_vscode_window(folder_name: &str) -> Option<String> {
-    let script = r#"
-        on run argv
-            set target to item 1 of argv
-            try
-                tell application "Visual Studio Code" to activate
-            end try
-            try
-                tell application "System Events"
-                    tell process "Code"
-                        -- Primary: click the Window-menu item for our target.
-                        try
-                            set windowMenu to menu "Window" of menu bar 1
-                            repeat with mi in menu items of windowMenu
-                                try
-                                    set mn to name of mi
-                                    if mn is not missing value and mn contains target then
-                                        click mi
-                                        return "menu-clicked:" & mn
-                                    end if
-                                end try
-                            end repeat
-                        end try
-                        -- Fallback: AXRaise the matching window.
-                        repeat with w in windows
-                            try
-                                set wn to name of w
-                                if wn contains target then
-                                    perform action "AXRaise" of w
-                                    return "axraise:" & wn
-                                end if
-                            end try
-                        end repeat
-                    end tell
-                end tell
-            end try
-            return "no-match"
-        end run
-    "#;
-    let out = Command::new("/usr/bin/osascript")
-        .args(["-e", script, folder_name])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let result = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if result.starts_with("menu-clicked:") || result.starts_with("axraise:") {
-        Some(result)
-    } else {
-        None
-    }
-}
-
-/// Walk up from `cwd` looking for a `.git` entry (directory OR file).
-/// Returns the first ancestor that has one — that's the project root, which
-/// is also the path VS Code will treat as a workspace match. Caps at 16 hops.
-fn project_root_for(cwd: &str) -> Option<String> {
-    let mut current = std::path::Path::new(cwd);
-    for _ in 0..16 {
-        if current.join(".git").exists() {
-            return Some(current.to_string_lossy().to_string());
-        }
-        match current.parent() {
-            Some(p) if p != current => current = p,
-            _ => return None,
-        }
-    }
-    None
-}
 
 async fn terminal_raise(tty: Option<&str>) -> Result<SurfaceOutcome> {
     let Some(tty) = tty else {
@@ -464,37 +308,6 @@ fn app_name_from_path(cmd: &str) -> Option<String> {
 }
 
 // ---------- helpers ----------
-
-async fn spawn(bin: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(bin).args(args).status().await?;
-    if !status.success() {
-        anyhow::bail!("{bin} exited with {status}");
-    }
-    Ok(())
-}
-
-fn find_cli_on_path(name: &str) -> Option<String> {
-    // Check well-known locations + $PATH.
-    for root in [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/opt/local/bin",
-    ] {
-        let p = PathBuf::from(root).join(name);
-        if p.is_file() {
-            return Some(p.to_string_lossy().to_string());
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p.to_string_lossy().to_string());
-        }
-    }
-    None
-}
 
 /// Prime macOS TCC prompts on daemon start — fire harmless osascripts against
 /// the common apps so users see the permission prompt up-front instead of on
