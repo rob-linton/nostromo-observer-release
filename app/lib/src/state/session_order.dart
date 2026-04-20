@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/models/session.dart';
+import '../data/models/session_state.dart';
 import 'hidden_sessions.dart';
 import 'providers.dart';
 
@@ -111,11 +112,32 @@ final sessionOrderProvider =
 /// If a session happens to be missing from the order list (extremely narrow
 /// race between first WS event and the order notifier's subscription firing),
 /// it's appended to the end as a fallback.
+/// "Stale" = unlikely to be the session the user currently cares about.
+/// Sessions in `starting` / `abandoned` / `ended` are only shown when they
+/// are the ONLY session for their cwd. If an active session exists in the
+/// same cwd, the stale ones are hidden automatically.
+bool _isStale(SessionState s) =>
+    s == SessionState.starting ||
+    s == SessionState.abandoned ||
+    s == SessionState.ended;
+
 final orderedSessionsProvider = Provider<List<Session>>((ref) {
   final map = ref.watch(sessionsProvider);
   final order = ref.watch(sessionOrderProvider);
   final hidden = ref.watch(hiddenSessionsProvider);
   if (map.isEmpty) return const [];
+
+  // Deduplicate: for each cwd group that has at least one non-stale session,
+  // drop the stale ones. This kills the "14-minute `starting` ghost" that
+  // shows up next to a live session for the same project.
+  final hasLiveInCwd = <String, bool>{};
+  for (final s in map.values) {
+    if (!_isStale(s.state)) {
+      hasLiveInCwd[s.cwd] = true;
+    }
+  }
+  bool shouldDrop(Session s) =>
+      _isStale(s.state) && (hasLiveInCwd[s.cwd] ?? false);
 
   final result = <Session>[];
   final seen = <String>{};
@@ -124,12 +146,14 @@ final orderedSessionsProvider = Provider<List<Session>>((ref) {
     if (hidden.contains(id)) continue;
     final s = map[id];
     if (s == null) continue;
+    if (shouldDrop(s)) continue;
     result.add(s);
     seen.add(id);
   }
   for (final entry in map.entries) {
     if (seen.contains(entry.key)) continue;
     if (hidden.contains(entry.key)) continue;
+    if (shouldDrop(entry.value)) continue;
     result.add(entry.value);
   }
   return result;
