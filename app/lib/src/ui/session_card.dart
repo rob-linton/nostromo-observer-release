@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../data/models/session.dart';
+import '../data/models/session_state.dart';
 import '../state/hidden_sessions.dart';
 import '../state/providers.dart';
 import 'common/prompt_line.dart';
@@ -20,22 +23,33 @@ class SessionCard extends ConsumerWidget {
 
   static const int _compactPromptLimit = 3;
 
+  /// Animation rule: only `waiting_input` (orange) and `error` (red) pulse.
+  /// Green = "I'm busy, please ignore me" → no pulse.
+  /// Gray = nothing to show → no pulse.
+  static bool _pulseFor(SessionState s) =>
+      s == SessionState.waitingInput || s == SessionState.error;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final alerting =
         ref.watch(alertingSessionsProvider.select((a) => a.isAlerting(session.sessionId)));
     final theme = MacosTheme.of(context);
     final pulseColor = session.state.color;
+    final shouldPulse = _pulseFor(session.state);
+
+    // Border: highlighted for anything that wants attention (pulsing states OR
+    // any alerting state), flat for neutral/green sessions.
+    final highlighted = shouldPulse || alerting;
 
     final card = Container(
       decoration: BoxDecoration(
         color: theme.canvasColor,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: alerting
+          color: highlighted
               ? pulseColor.withValues(alpha: 0.9)
               : theme.dividerColor,
-          width: alerting ? 2.0 : 0.5,
+          width: highlighted ? 2.0 : 0.5,
         ),
       ),
       padding: const EdgeInsets.all(12),
@@ -52,7 +66,7 @@ class SessionCard extends ConsumerWidget {
       ),
     );
 
-    final animated = alerting
+    final animated = shouldPulse
         ? card
             .animate(onPlay: (c) => c.repeat())
             .shimmer(
@@ -76,7 +90,12 @@ class SessionCard extends ConsumerWidget {
 
     if (expanded) return animated;
 
-    // Collapsed: whole card is a tap target. Tap → expand (and ack alerts).
+    // Collapsed: whole card is a tap target.
+    //   single click → expand + ack alerts
+    //   double click → raise the claude window behind this session
+    //
+    // Flutter delays `onTap` by ~300 ms when `onDoubleTap` is also set; that's
+    // standard behaviour and matches macOS double-click semantics.
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {
@@ -87,8 +106,15 @@ class SessionCard extends ConsumerWidget {
         }
         ref.read(expandedSessionIdProvider.notifier).state = session.sessionId;
       },
+      onDoubleTap: () {
+        _surface(ref);
+      },
       child: animated,
     );
+  }
+
+  void _surface(WidgetRef ref) {
+    unawaited(ref.read(apiClientProvider).surfaceSession(session.sessionId));
   }
 
   Widget _header(BuildContext context, WidgetRef ref, MacosThemeData theme) {
@@ -117,6 +143,12 @@ class SessionCard extends ConsumerWidget {
         RelativeTime(epochSecs: session.lastEventAt),
         if (expanded) ...[
           const SizedBox(width: 10),
+          _HeaderIconButton(
+            icon: CupertinoIcons.arrow_up_right_square,
+            tooltip: 'Raise the claude window',
+            onTap: () => _surface(ref),
+          ),
+          const SizedBox(width: 6),
           _HeaderIconButton(
             icon: CupertinoIcons.eye_slash,
             tooltip: 'Hide until next activity',

@@ -152,9 +152,18 @@ fn compute_state_rows(
         return Ok(SessionState::BusyThinking);
     }
 
-    // Rule 8: too much time elapsed since the last event (checked BEFORE the
-    // SessionStart-only case so a long-idle just-started session flips to
-    // Abandoned instead of pretending it's still warming up).
+    // Rule 7: these hooks mean claude is actively thinking / working even
+    // though no unmatched Pre exists yet — a submitted prompt before the
+    // first tool call, a subagent handoff, or a compaction prep. Previously
+    // fell through to `Starting` (gray dot), which was misleading.
+    if matches!(
+        latest_hook,
+        "UserPromptSubmit" | "SubagentStop" | "PreCompact"
+    ) {
+        return Ok(SessionState::BusyThinking);
+    }
+
+    // Rule 8: too much time elapsed since the last event.
     if ctx.now_epoch_secs - latest_ts > ctx.abandoned_after_secs {
         return Ok(SessionState::Abandoned);
     }
@@ -164,9 +173,11 @@ fn compute_state_rows(
         return Ok(SessionState::Starting);
     }
 
-    // Residual — UserPromptSubmit / SubagentStop / PreCompact within the
-    // freshness window: treat as Starting for now (UI renders it as starting).
-    Ok(SessionState::Starting)
+    // Residual default: we have a recent event that matched none of the
+    // specific rules — claude is doing *something*. Flipped from
+    // `Starting` (gray) to `BusyThinking` (green) so unknown-hook futures
+    // don't mis-classify active sessions as "not started".
+    Ok(SessionState::BusyThinking)
 }
 
 fn is_waiting_notification(kind: &str) -> bool {
@@ -403,6 +414,95 @@ mod tests {
         .unwrap();
         let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
         assert_eq!(s, SessionState::BusyThinking);
+    }
+
+    // Use a fresh-ish timestamp so the abandoned threshold doesn't trip.
+    fn recent_ts(offset: f64) -> f64 {
+        crate::ingest::now_epoch_secs() - 60.0 + offset
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_is_busy_thinking() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body("SessionStart", "s", recent_ts(0.0), json!({})),
+            None,
+        )
+        .await
+        .unwrap();
+        ingest_event(
+            &pool,
+            event_body(
+                "UserPromptSubmit",
+                "s",
+                recent_ts(1.0),
+                json!({"prompt": "hi"}),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::BusyThinking);
+    }
+
+    #[tokio::test]
+    async fn subagent_stop_is_busy_thinking() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body("SessionStart", "s", recent_ts(0.0), json!({})),
+            None,
+        )
+        .await
+        .unwrap();
+        ingest_event(
+            &pool,
+            event_body("SubagentStop", "s", recent_ts(1.0), json!({})),
+            None,
+        )
+        .await
+        .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::BusyThinking);
+    }
+
+    #[tokio::test]
+    async fn pre_compact_is_busy_thinking() {
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body("SessionStart", "s", recent_ts(0.0), json!({})),
+            None,
+        )
+        .await
+        .unwrap();
+        ingest_event(
+            &pool,
+            event_body("PreCompact", "s", recent_ts(1.0), json!({})),
+            None,
+        )
+        .await
+        .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::BusyThinking);
+    }
+
+    #[tokio::test]
+    async fn session_start_alone_still_starting() {
+        // Regression: flipping the residual default to BusyThinking must
+        // NOT affect the lone-SessionStart case.
+        let (_tmp, pool) = fresh_pool().await;
+        ingest_event(
+            &pool,
+            event_body("SessionStart", "s", recent_ts(0.0), json!({})),
+            None,
+        )
+        .await
+        .unwrap();
+        let s = compute_state(&pool, "s", &StateCtx::now()).await.unwrap();
+        assert_eq!(s, SessionState::Starting);
     }
 
     #[tokio::test]

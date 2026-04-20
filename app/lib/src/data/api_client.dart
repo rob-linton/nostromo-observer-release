@@ -62,4 +62,11 @@ class ApiClient {
     final r = await _dio.post<Map<String, dynamic>>('/alerts/$id/ack');
     return r.data?['ok'] == true;
   }
+
+  /// Ask the daemon to raise the window hosting this session. Returns the
+  /// raw response body (`{"ok", "via", "details"}`).
+  Future<Map<String, dynamic>> surfaceSession(String id) async {
+    final r = await _dio.post<Map<String, dynamic>>('/sessions/$id/surface');
+    return r.data ?? const {'ok': false, 'via': 'none', 'details': 'no response'};
+  }
 }

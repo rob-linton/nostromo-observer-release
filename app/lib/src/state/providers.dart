@@ -30,15 +30,32 @@ final connectionStatusProvider = StreamProvider<WsConnectionStatus>((ref) {
 class SessionsNotifier extends StateNotifier<Map<String, Session>> {
   final Ref ref;
   StreamSubscription? _sub;
+  Timer? _promptPoll;
   // Coalesce per-session prompt refetches — at most one in flight at a time.
   final Set<String> _promptFetchInFlight = {};
 
   SessionsNotifier(this.ref) : super(const {}) {
     _sub = ref.read(wsClientProvider).stream.listen(_onMsg);
+    // Poll active sessions for prompt-freshness every 5 s. VS Code sessions
+    // don't fire UserPromptSubmit hooks reliably, so we can't depend on an
+    // event-driven refresh.
+    _promptPoll = Timer.periodic(const Duration(seconds: 5), (_) {
+      for (final entry in state.entries) {
+        if (_isActive(entry.value.state)) {
+          unawaited(_refreshPrompts(entry.key));
+        }
+      }
+    });
   }
+
+  static bool _isActive(SessionState s) =>
+      s == SessionState.busyTool ||
+      s == SessionState.busyThinking ||
+      s == SessionState.waitingInput;
 
   @override
   void dispose() {
+    _promptPoll?.cancel();
     _sub?.cancel();
     super.dispose();
   }
@@ -101,10 +118,9 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
             resetCurrentTool: reset,
           ),
         };
-        // VS Code sessions don't fire UserPromptSubmit reliably, so we
-        // opportunistically refetch the prompt list (sourced from the
-        // transcript file) whenever any event arrives.
-        unawaited(_refreshPrompts(e.sessionId));
+        // Prompt freshness is driven by the 5 s poll above, not by per-event
+        // refetch — the VS Code extension doesn't fire UserPromptSubmit
+        // reliably, so individual events here wouldn't catch new prompts anyway.
       case WsState st:
         final s = state[st.sessionId];
         if (s == null) return;

@@ -38,6 +38,10 @@ pub async fn serve(bind: &str) -> anyhow::Result<()> {
 
     write_pid_file();
 
+    // Fire a no-op AppleScript against Terminal / iTerm so macOS TCC prompts
+    // (if any) appear now instead of blocking the user's first double-click.
+    tokio::spawn(async { crate::surface::prime_automation_permissions().await });
+
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -53,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/state", get(get_state_snapshot))
         .route("/alerts", get(list_alerts))
         .route("/alerts/:id/ack", post(ack_alert_route))
+        .route("/sessions/:id/surface", post(surface_session_route))
         .route("/ws", get(ws_handler))
         .layer(RequestBodyLimitLayer::new(256 * 1024))
         .with_state(state)
@@ -267,6 +272,20 @@ async fn ack_alert_route(
         .await
         .map_err(server_err)?;
     Ok(Json(json!({ "ok": ok })))
+}
+
+async fn surface_session_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let outcome = crate::surface::surface_session(&state.pool, &id)
+        .await
+        .map_err(server_err)?;
+    Ok(Json(json!({
+        "ok": outcome.ok,
+        "via": outcome.via,
+        "details": outcome.details,
+    })))
 }
 
 async fn get_state_snapshot(
