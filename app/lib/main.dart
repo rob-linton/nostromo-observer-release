@@ -4,6 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'src/ui/shell.dart';
+
 Future<void> main() async {
   if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) {
     runApp(const Directionality(
@@ -41,32 +43,18 @@ class ObserverApp extends StatelessWidget {
       darkTheme: MacosThemeData.dark(),
       themeMode: ThemeMode.system,
       debugShowCheckedModeBanner: false,
-      home: const _EmptyShell(),
+      home: const _Home(),
     );
   }
 }
 
-class _EmptyShell extends StatelessWidget {
-  const _EmptyShell();
+class _Home extends StatelessWidget {
+  const _Home();
 
   @override
   Widget build(BuildContext context) {
-    return MacosWindow(
-      child: MacosScaffold(
-        toolBar: ToolBar(
-          title: const Text('Claude Observer'),
-          titleWidth: 200,
-        ),
-        children: [
-          ContentArea(
-            builder: (context, _) => const Center(
-              child: Text(
-                'Phase 0 — scaffold ready. Daemon + data coming next.',
-              ),
-            ),
-          ),
-        ],
-      ),
+    return const MacosWindow(
+      child: ObserverShell(),
     );
   }
 }

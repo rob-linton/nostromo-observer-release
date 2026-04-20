@@ -1,0 +1,163 @@
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_animate/flutter_animate.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:macos_ui/macos_ui.dart';
+
+import '../data/models/session.dart';
+import '../state/providers.dart';
+import 'common/prompt_line.dart';
+import 'common/relative_time.dart';
+import 'common/state_indicator.dart';
+
+class SessionCard extends ConsumerWidget {
+  final Session session;
+  const SessionCard({super.key, required this.session});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final alerting =
+        ref.watch(alertingSessionsProvider.select((a) => a.isAlerting(session.sessionId)));
+    final theme = MacosTheme.of(context);
+    final pulseColor = session.state.color;
+
+    final card = Container(
+      decoration: BoxDecoration(
+        color: theme.canvasColor,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: alerting
+              ? pulseColor.withValues(alpha: 0.9)
+              : theme.dividerColor,
+          width: alerting ? 2.0 : 0.5,
+        ),
+      ),
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _header(theme),
+          const SizedBox(height: 8),
+          _toolRow(theme),
+          const SizedBox(height: 8),
+          _promptsBlock(theme),
+        ],
+      ),
+    );
+
+    final animated = alerting
+        ? card
+            .animate(onPlay: (c) => c.repeat())
+            .shimmer(
+              duration: 1400.ms,
+              color: pulseColor.withValues(alpha: 0.35),
+            )
+            .scaleXY(
+              begin: 1.0,
+              end: 1.01,
+              duration: 700.ms,
+              curve: Curves.easeInOut,
+            )
+            .then()
+            .scaleXY(
+              begin: 1.01,
+              end: 1.0,
+              duration: 700.ms,
+              curve: Curves.easeInOut,
+            )
+        : card;
+
+    return GestureDetector(
+      onTap: () {
+        if (alerting) {
+          ref
+              .read(alertingSessionsProvider.notifier)
+              .acknowledgeSession(session.sessionId);
+        }
+      },
+      behavior: HitTestBehavior.opaque,
+      child: animated,
+    );
+  }
+
+  Widget _header(MacosThemeData theme) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        StateIndicator(state: session.state),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            session.displayName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.typography.headline.copyWith(fontSize: 14),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          session.state.label,
+          style: theme.typography.caption1.copyWith(
+            color: session.state.color,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(width: 8),
+        RelativeTime(epochSecs: session.lastEventAt),
+      ],
+    );
+  }
+
+  Widget _toolRow(MacosThemeData theme) {
+    final tool = session.currentTool ?? '(none)';
+    return Row(
+      children: [
+        Text(
+          'Tool: ',
+          style: theme.typography.caption1.copyWith(
+            color: theme.typography.caption1.color?.withValues(alpha: 0.7),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            tool,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.typography.body.copyWith(
+              fontSize: 12,
+              fontFamily: 'Menlo',
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _promptsBlock(MacosThemeData theme) {
+    if (session.lastPrompts.isEmpty) {
+      return Text(
+        'No prompts yet',
+        style: theme.typography.caption1.copyWith(
+          color: theme.typography.caption1.color?.withValues(alpha: 0.5),
+          fontStyle: FontStyle.italic,
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Last prompts',
+          style: theme.typography.caption1.copyWith(
+            color: theme.typography.caption1.color?.withValues(alpha: 0.6),
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.5,
+          ),
+        ),
+        const SizedBox(height: 4),
+        ...session.lastPrompts.take(5).map((p) => PromptLine(text: p.prompt)),
+      ],
+    );
+  }
+}
