@@ -5,6 +5,7 @@ import 'package:macos_ui/macos_ui.dart';
 import '../data/ws_client.dart';
 import '../state/providers.dart';
 import 'alert_service.dart';
+import 'session_card.dart';
 import 'session_stack.dart';
 
 class ObserverShell extends ConsumerStatefulWidget {
@@ -47,9 +48,29 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
       toolBar: _toolBar(context),
       children: [
         ContentArea(
-          builder: (context, _) => const SessionStack(),
+          builder: (context, _) => _content(),
         ),
       ],
+    );
+  }
+
+  Widget _content() {
+    final expandedId = ref.watch(expandedSessionIdProvider);
+    if (expandedId == null) return const SessionStack();
+
+    final session = ref.watch(sessionsProvider.select((m) => m[expandedId]));
+    if (session == null) {
+      // The session went away while expanded — fall back to the stack.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        ref.read(expandedSessionIdProvider.notifier).state = null;
+      });
+      return const SessionStack();
+    }
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: SingleChildScrollView(
+        child: SessionCard(session: session, expanded: true),
+      ),
     );
   }
 

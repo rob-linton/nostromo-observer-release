@@ -3,7 +3,10 @@ import 'package:macos_ui/macos_ui.dart';
 
 class PromptLine extends StatelessWidget {
   final String? text;
-  const PromptLine({super.key, required this.text});
+  /// When true (fullscreen card), wrap the prompt across lines instead of
+  /// truncating. When false (collapsed card), one-line ellipsis.
+  final bool expanded;
+  const PromptLine({super.key, required this.text, this.expanded = false});
 
   @override
   Widget build(BuildContext context) {
@@ -27,15 +30,21 @@ class PromptLine extends StatelessWidget {
             ),
           ),
           Expanded(
-            child: MacosTooltip(
-              message: display,
-              child: Text(
-                single,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.typography.body.copyWith(fontSize: 12),
-              ),
-            ),
+            child: expanded
+                ? Text(
+                    display,
+                    softWrap: true,
+                    style: theme.typography.body.copyWith(fontSize: 13),
+                  )
+                : MacosTooltip(
+                    message: display,
+                    child: Text(
+                      single,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.typography.body.copyWith(fontSize: 12),
+                    ),
+                  ),
           ),
         ],
       ),

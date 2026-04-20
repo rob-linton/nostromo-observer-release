@@ -1,5 +1,4 @@
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
@@ -10,9 +9,15 @@ import 'common/prompt_line.dart';
 import 'common/relative_time.dart';
 import 'common/state_indicator.dart';
 
+/// A session card. Two layouts:
+///   * compact: shown in the stack, limited to 3 prompts, tap to expand.
+///   * expanded: one card filling the content area, shows all prompts + close.
 class SessionCard extends ConsumerWidget {
   final Session session;
-  const SessionCard({super.key, required this.session});
+  final bool expanded;
+  const SessionCard({super.key, required this.session, this.expanded = false});
+
+  static const int _compactPromptLimit = 3;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -37,7 +42,7 @@ class SessionCard extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          _header(theme),
+          _header(context, ref, theme),
           const SizedBox(height: 8),
           _toolRow(theme),
           const SizedBox(height: 8),
@@ -68,20 +73,24 @@ class SessionCard extends ConsumerWidget {
             )
         : card;
 
+    if (expanded) return animated;
+
+    // Collapsed: whole card is a tap target. Tap → expand (and ack alerts).
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: () {
         if (alerting) {
           ref
               .read(alertingSessionsProvider.notifier)
               .acknowledgeSession(session.sessionId);
         }
+        ref.read(expandedSessionIdProvider.notifier).state = session.sessionId;
       },
-      behavior: HitTestBehavior.opaque,
       child: animated,
     );
   }
 
-  Widget _header(MacosThemeData theme) {
+  Widget _header(BuildContext context, WidgetRef ref, MacosThemeData theme) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
@@ -105,6 +114,13 @@ class SessionCard extends ConsumerWidget {
         ),
         const SizedBox(width: 8),
         RelativeTime(epochSecs: session.lastEventAt),
+        if (expanded) ...[
+          const SizedBox(width: 10),
+          _CloseButton(
+            onTap: () =>
+                ref.read(expandedSessionIdProvider.notifier).state = null,
+          ),
+        ],
       ],
     );
   }
@@ -135,7 +151,8 @@ class SessionCard extends ConsumerWidget {
   }
 
   Widget _promptsBlock(MacosThemeData theme) {
-    if (session.lastPrompts.isEmpty) {
+    final prompts = session.lastPrompts;
+    if (prompts.isEmpty) {
       return Text(
         'No prompts yet',
         style: theme.typography.caption1.copyWith(
@@ -144,11 +161,15 @@ class SessionCard extends ConsumerWidget {
         ),
       );
     }
+    final shown = expanded ? prompts : prompts.take(_compactPromptLimit).toList();
+    final hidden = prompts.length - shown.length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          'Last prompts',
+          expanded
+              ? 'Prompts (${prompts.length})'
+              : 'Last ${shown.length} prompt${shown.length == 1 ? '' : 's'}',
           style: theme.typography.caption1.copyWith(
             color: theme.typography.caption1.color?.withValues(alpha: 0.6),
             fontWeight: FontWeight.w600,
@@ -156,8 +177,48 @@ class SessionCard extends ConsumerWidget {
           ),
         ),
         const SizedBox(height: 4),
-        ...session.lastPrompts.take(5).map((p) => PromptLine(text: p.prompt)),
+        ...shown.map((p) => PromptLine(text: p.prompt, expanded: expanded)),
+        if (!expanded && hidden > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              '+ $hidden more — click to expand',
+              style: theme.typography.caption1.copyWith(
+                color: theme.typography.caption1.color?.withValues(alpha: 0.55),
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+          ),
       ],
+    );
+  }
+}
+
+class _CloseButton extends StatelessWidget {
+  final VoidCallback onTap;
+  const _CloseButton({required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: Container(
+          width: 22,
+          height: 22,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: MacosColors.systemGrayColor.withValues(alpha: 0.15),
+            shape: BoxShape.circle,
+          ),
+          child: const MacosIcon(
+            CupertinoIcons.xmark,
+            size: 12,
+          ),
+        ),
+      ),
     );
   }
 }

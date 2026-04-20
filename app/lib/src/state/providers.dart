@@ -204,3 +204,7 @@ final alertingSessionsProvider =
     StateNotifierProvider<AlertingNotifier, AlertingState>(
   (ref) => AlertingNotifier(ref),
 );
+
+/// Which session (if any) the user has clicked to expand into fullscreen.
+/// `null` = render the stack of collapsed cards.
+final expandedSessionIdProvider = StateProvider<String?>((_) => null);
