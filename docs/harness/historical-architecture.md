@@ -1,0 +1,50 @@
+# Historical architecture notes
+
+These selected passages describe the design at this revision. They are quoted for reference. Operating instructions and private records are excluded.
+
+## Event flow and recovery
+
+~~~~text
+1. Claude Code fires a hook → POSTs to `/event?hook=<Name>` (or writes `~/.observer/events.jsonl.$$` if the daemon is down — replayed on boot by `app.rs::replay_jsonl_fallback`).
+2. `ingest.rs` canonicalizes the body, dedupes via BLAKE3 of canonical JSON, writes to `events` and upserts `sessions`.
+3. Per-session `Arc<Mutex<SessionMeta>>` in `AppState::session_meta: DashMap<SessionId, ...>` serializes compute+alert+broadcast so concurrent ingests can't double-alert.
+4. `state.rs::compute_state` re-derives the session state (machine documented in `PLAN.md §2`). Queries use `ORDER BY ts DESC, id DESC` for clock-skew safety.
+5. `alerts.rs` may create a persisted `alerts` row (`waiting_input` / `error` / `idle_after_wait` with ≥5 min busy threshold, 30 s debounce, auto-ack on state-leave).
+6. `ws.rs` broadcasts state + alerts. Subscribe-first ordering: client subscribes, then gets snapshot + `high_water_id` + `unack_alerts`, then lives on deltas. `RecvError::Lagged` triggers a `resync` message so the client re-fetches via REST.
+~~~~
+
+## Backend API
+
+~~~~text
+- `GET  /healthz`, `/sessions`, `/sessions/:id`, `/sessions/:id/events`, `/sessions/:id/prompts?limit=5`
+- `GET  /state`                                    — snapshot with per-session computed state
+- `GET  /alerts?unacknowledged=1`
+- `POST /alerts/:id/ack`, `POST /sessions/:id/surface`
+- `GET  /ws`                                       — subscribe-first protocol above
+
+256 KB request body limit via `tower_http::limit::RequestBodyLimitLayer`. Non-object JSON body → 400. Valid body → 202.
+~~~~
+
+## Persistence
+
+~~~~text
+`~/.observer/events.db` (SQLite WAL), schema in `backend/migrations/0001_init.sql`. Tables: `events`, `sessions`, `summaries`, `alerts`. DB file, `-wal`, `-shm` are chmod `0600` + `umask(0o077)` — see `db::harden_umask`.
+~~~~
+
+## Desktop application structure
+
+~~~~text
+- `data/` — `api_client.dart` (dio), `ws_client.dart` (exponential backoff+jitter 1s→30s, `high_water_id` guard, `resync` handler), `models/` (hand-written, no codegen yet).
+- `state/` — Riverpod providers; `SessionsNotifier` is the single source of truth for card UI. Bootstraps from WS snapshot, then applies incremental deltas.
+- `ui/` — `shell.dart` (toolbar + connection dot + mute toggle), `session_stack.dart`, `session_card.dart`, `alert_service.dart` (plays `Tink.aiff` / `Glass.aiff` / `Sosumi.aiff` via `audioplayers`).
+- `main.dart` — restores window bounds clamped to a visible display (external monitor could be gone since last run).
+- `AppLifecycleState.resumed` → `WsClient.forceReconnect()` on laptop-sleep wake.
+~~~~
+
+## Alerts
+
+~~~~text
+- Ring once per state *entry*, debounced 30 s, auto-ack when the session leaves that state.
+- `idle_after_wait` only fires when the session was busy ≥5 min — short turns must NOT ring (too noisy).
+- Tapping a pulsing card acks every alert on that session (pulse stops).
+~~~~

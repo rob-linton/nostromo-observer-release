@@ -26,6 +26,9 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
     ref.read(alertServiceProvider);
     // And the sessions notifier + WS client.
     ref.read(sessionsProvider);
+    // Subscribe sticky-alert tracking to WS from startup too, otherwise the
+    // provider would only wire up the first time a card reads it.
+    ref.read(stickyAlertCwdsProvider);
   }
 
   @override
@@ -40,6 +43,10 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
       // System wake / app foregrounded — force-reconnect WS so we don't sit on
       // a zombie socket.
       ref.read(wsClientProvider).forceReconnect();
+      // Focus returning to the app counts as "I've seen it"; drop any
+      // lingering attention markers. Redundant with the pointer listener
+      // below for click-to-focus, but covers keyboard/Mission-Control focus.
+      ref.read(stickyAlertCwdsProvider.notifier).clearAll();
     }
   }
 
@@ -48,13 +55,21 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
     // Mount the auto-place side-effect so brand-new cwds drop into the
     // first empty cell automatically.
     ref.watch(gridAutoPlaceObserverProvider);
-    return MacosScaffold(
-      toolBar: _toolBar(context),
-      children: [
-        ContentArea(
-          builder: (context, _) => const SessionGrid(),
-        ),
-      ],
+    // Any pointer landing inside the app window counts as the user noticing
+    // attention markers; clear them. Translucent so children still receive
+    // the event normally.
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) =>
+          ref.read(stickyAlertCwdsProvider.notifier).clearAll(),
+      child: MacosScaffold(
+        toolBar: _toolBar(context),
+        children: [
+          ContentArea(
+            builder: (context, _) => const SessionGrid(),
+          ),
+        ],
+      ),
     );
   }
 

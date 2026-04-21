@@ -304,3 +304,43 @@ final cardAlertingProvider = Provider.family<bool, String>((ref, cwd) {
   }
   return false;
 });
+
+// ---------- sticky attention markers ----------
+
+/// Per-cwd "you missed this" markers. A card joins this set when an alert
+/// arrives and stays until the app regains focus (any pointer in the window
+/// or an `AppLifecycleState.resumed`). Independent from the 5-second pulse:
+/// the pulse exists for users who are watching; the sticky dot exists for
+/// users who aren't.
+class StickyAlertNotifier extends StateNotifier<Set<String>> {
+  final Ref ref;
+  StreamSubscription? _sub;
+
+  StickyAlertNotifier(this.ref) : super(const {}) {
+    _sub = ref.read(wsClientProvider).stream.listen((m) {
+      if (m is WsAlert) _onAlert(m);
+    });
+  }
+
+  void _onAlert(WsAlert a) {
+    final cwd = ref.read(sessionsProvider)[a.sessionId]?.cwd;
+    if (cwd == null || state.contains(cwd)) return;
+    state = {...state, cwd};
+  }
+
+  void clearAll() {
+    if (state.isEmpty) return;
+    state = const {};
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+}
+
+final stickyAlertCwdsProvider =
+    StateNotifierProvider<StickyAlertNotifier, Set<String>>(
+  (ref) => StickyAlertNotifier(ref),
+);

@@ -19,8 +19,10 @@ import 'common/state_indicator.dart';
 ///     in `SessionGrid`; this widget just renders)
 ///   * double-tap → surface the terminal for this session
 ///
-/// Alerts pulse the tile for 5 s and auto-dismiss — there's nothing to click
-/// to clear.
+/// Alerts pulse the tile for 5 s and auto-dismiss. A small yellow corner dot
+/// also appears on alert and persists past the pulse, to catch your eye when
+/// you return to the desk; it clears when the app gets pointer focus again
+/// (see `stickyAlertCwdsProvider`).
 ///
 /// Each tile displays:
 ///   * header: state dot, cwd basename, state label, relative time
@@ -38,6 +40,7 @@ class SessionCard extends ConsumerWidget {
     // on cwd so the visible card pulses when any session in its project
     // beeps.
     final alerting = ref.watch(cardAlertingProvider(session.cwd));
+    final sticky = ref.watch(stickyAlertCwdsProvider).contains(session.cwd);
     final theme = MacosTheme.of(context);
     final reduceMotion = MediaQuery.of(context).disableAnimations;
 
@@ -62,13 +65,22 @@ class SessionCard extends ConsumerWidget {
       ),
     );
 
+    final cardWithMarker = Stack(
+      clipBehavior: Clip.none,
+      children: [
+        card,
+        if (sticky)
+          const Positioned(top: 4, right: 4, child: _StickyAttentionDot()),
+      ],
+    );
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onDoubleTap: () => _surface(ref),
       child: _AlertPulse(
         pulsing: alerting && !reduceMotion,
         borderRadius: BorderRadius.circular(8),
-        child: card,
+        child: cardWithMarker,
       ),
     );
   }
@@ -249,6 +261,33 @@ class _HeaderIconButton extends StatelessWidget {
             child: MacosIcon(icon, size: 11),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Tiny persistent yellow dot sitting in the card's top-right corner. Survives
+/// the pulse so a returning user can still tell which card beeped; cleared on
+/// next pointer event in the window (handled at the shell level).
+class _StickyAttentionDot extends StatelessWidget {
+  const _StickyAttentionDot();
+
+  @override
+  Widget build(BuildContext context) {
+    const yellow = Color(0xFFFFCC00);
+    return Container(
+      width: 9,
+      height: 9,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: yellow,
+        boxShadow: [
+          BoxShadow(
+            color: yellow.withValues(alpha: 0.55),
+            blurRadius: 4,
+            spreadRadius: 0.5,
+          ),
+        ],
       ),
     );
   }
