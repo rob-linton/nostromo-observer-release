@@ -132,6 +132,26 @@ fn leaving_alert_kind(prev: SessionState, new: &SessionState) -> Option<AlertKin
     None
 }
 
+/// One-time startup sweep: ack any unack alert whose session has had no
+/// events in the last hour. Such alerts almost always come from a daemon
+/// crash that prevented `auto_ack_on_state_leave` from running — without
+/// this sweep, the Flutter app's first snapshot.unack_alerts on next launch
+/// rings the bell for sessions that ended hours ago. Returns the number of
+/// rows acked.
+pub async fn ack_stale_unack_alerts(pool: &SqlitePool) -> Result<u64> {
+    let res = sqlx::query(
+        r#"UPDATE alerts SET acknowledged = 1
+            WHERE acknowledged = 0
+              AND session_id IN (
+                SELECT session_id FROM sessions
+                 WHERE last_event_at < (strftime('%s','now') - 3600)
+              )"#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// Ack a single alert row by id. Returns true if the row existed and was
 /// flipped from 0 → 1.
 pub async fn ack_alert(pool: &SqlitePool, id: i64) -> Result<bool> {
@@ -246,6 +266,47 @@ mod tests {
         assert!(ack_alert(&pool, id).await.unwrap());
         assert_eq!(list_unacknowledged(&pool).await.unwrap().len(), 0);
         assert!(!ack_alert(&pool, id).await.unwrap(), "second ack is no-op");
+    }
+
+    async fn insert_session(pool: &SqlitePool, id: &str, last_event_at: f64) {
+        sqlx::query(
+            r#"INSERT INTO sessions
+               (session_id, cwd, project_name, started_at, last_event_at, last_event_id)
+               VALUES (?, '/tmp', 'p', 0, ?, 0)"#,
+        )
+        .bind(id)
+        .bind(last_event_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_alert_sweep_acks_only_quiet_sessions() {
+        let (_tmp, pool) = fresh_pool().await;
+        let cfg = AlertConfig::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+
+        // recent session: last event 10 minutes ago — should NOT be swept.
+        insert_session(&pool, "fresh", now - 600.0).await;
+        let _ = fire_alert(&pool, "fresh", AlertKind::WaitingInput, 1, 0.0, &cfg)
+            .await
+            .unwrap();
+        // stale session: last event 2 hours ago — SHOULD be swept.
+        insert_session(&pool, "stale", now - 7200.0).await;
+        let _ = fire_alert(&pool, "stale", AlertKind::WaitingInput, 1, 0.0, &cfg)
+            .await
+            .unwrap();
+
+        assert_eq!(list_unacknowledged(&pool).await.unwrap().len(), 2);
+        let acked = ack_stale_unack_alerts(&pool).await.unwrap();
+        assert_eq!(acked, 1, "exactly one stale alert acked");
+        let remaining = list_unacknowledged(&pool).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["session_id"], "fresh");
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ These selected passages describe the design at this revision. They are quoted fo
 ## Event flow and recovery
 
 ~~~~text
-1. Claude Code fires a hook → POSTs to `/event?hook=<Name>` (or writes `~/.observer/events.jsonl.$$` if the daemon is down — replayed on boot by `app.rs::replay_jsonl_fallback`).
+1. Claude Code fires a hook → POSTs to `/event?hook=<Name>` (or writes `~/.observer/events.jsonl.$$` if the daemon is down — drained on boot by `app.rs::replay_jsonl_fallback_in`, which runs in a **background task spawned _after_ HTTP bind**. Do not move it back to synchronous startup: a large backlog will livelock the daemon, since it can't bind while replay is running and hooks keep adding new fallback files faster than replay drains them. Replay-sourced ingests skip alert-fire + WS broadcasts via `IngestSource::Replay`; a single `WsMsg::Resync` is broadcast at end-of-drain so any client connected mid-replay refetches via REST.).
 2. `ingest.rs` canonicalizes the body, dedupes via BLAKE3 of canonical JSON, writes to `events` and upserts `sessions`.
 3. Per-session `Arc<Mutex<SessionMeta>>` in `AppState::session_meta: DashMap<SessionId, ...>` serializes compute+alert+broadcast so concurrent ingests can't double-alert.
 4. `state.rs::compute_state` re-derives the session state (machine documented in `PLAN.md §2`). Queries use `ORDER BY ts DESC, id DESC` for clock-skew safety.

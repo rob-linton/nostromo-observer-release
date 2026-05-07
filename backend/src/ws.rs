@@ -58,6 +58,10 @@ pub enum WsMsg {
     CompactBoundary {
         session_id: String,
     },
+    /// Tells the client to discard cached state and refetch via REST. Sent
+    /// at end-of-replay so any client connected during the background drain
+    /// picks up sessions whose events arrived after their snapshot.
+    Resync,
 }
 
 impl WsMsg {
@@ -135,6 +139,17 @@ async fn ws_session(mut socket: WebSocket, app: AppState) {
             // Broadcast messages from ingest/alerts.
             msg = rx.recv() => {
                 match msg {
+                    // Resync is wire-identical to the lag-recovery resync below
+                    // so the client uses the same handler path.
+                    Ok(WsMsg::Resync) => {
+                        if socket
+                            .send(Message::Text(json!({"type":"resync"}).to_string()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Ok(m) => {
                         if socket
                             .send(Message::Text(serde_json::to_string(&m).unwrap()))

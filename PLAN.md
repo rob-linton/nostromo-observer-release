@@ -538,7 +538,7 @@ This phase exists because Phase 1 writes derivation code that depends on the exa
 - `GET /sessions`, `GET /sessions/{id}` working (no state derivation yet; return raw rows).
 - `GET /sessions/{id}/events?since_id=&limit=` — used by WS resync path.
 - `GET /healthz` returns `{"ok": true, "last_event_ingested_at": ts?}` — `last_event_ingested_at` lets a 2nd-order watchdog detect silent ingest failure.
-- **JSONL replay on startup**: scan `$HOME/.observer/events.jsonl.*`, sort union by `ts`, ingest each via the same `ingest_event` path (dedupe handles the retry case), delete per-PID files only after successful ingest.
+- **JSONL replay on startup**: scan `$HOME/.observer/events.jsonl.*`, sort union by `ts`, ingest each via the same `ingest_event` path (dedupe handles the retry case), delete per-PID files only after successful ingest. Replay runs in a **background task spawned after HTTP bind** with `IngestSource::Replay` so alerts and WS broadcasts are suppressed; a single `Resync` is broadcast at end-of-drain. (Synchronous replay before bind livelocks the daemon when the backlog is large — see app.rs `serve_on_listener`.)
 - `observerd install-hooks` subcommand:
   - Creates `~/.observer/`, `~/.observer/hook/` with mode 0700.
   - Writes `emit.sh` (see §3.2) with exec perms.

@@ -35,6 +35,16 @@ use crate::state::{self, StateCtx};
 use crate::transcript;
 use crate::ws::{self, WsMsg};
 
+/// Where an ingested event came from. `Replay` suppresses user-visible side
+/// effects (alerts, WS broadcasts, prompt-log writes) so a startup drain of
+/// stale fallback events doesn't ring the bell or flood connected clients —
+/// see app::serve_on_listener / replay_jsonl_fallback_in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IngestSource {
+    Live,
+    Replay,
+}
+
 /// Per-session mutable metadata held across compute+broadcast to avoid races.
 #[derive(Debug, Clone)]
 pub struct SessionMeta {
@@ -139,7 +149,8 @@ pub async fn post_event(
 
     // Ingest pipeline in background; return 202 immediately.
     tokio::spawn(async move {
-        if let Err(err) = ingest_and_broadcast(&app, body, hook_override).await {
+        if let Err(err) = ingest_and_broadcast(&app, body, hook_override, IngestSource::Live).await
+        {
             tracing::error!(?err, "ingest pipeline failed");
         }
     });
@@ -151,11 +162,20 @@ pub async fn post_event(
 /// per-session mutex serializes this entire sequence so two concurrent events
 /// for the same session can't double-alert or produce contradictory state
 /// broadcasts.
+///
+/// `source = IngestSource::Replay` skips alert-fire and all WS broadcasts so a
+/// startup drain of stale fallback events doesn't ring the bell or flood
+/// clients. DB writes, state-compute, `meta.state` mutation, and
+/// `auto_ack_on_state_leave` still run — the meta update keeps the per-session
+/// state baseline correct for the first subsequent live event, and auto-ack
+/// has no targets because no replay-fired alerts exist.
 pub async fn ingest_and_broadcast(
     app: &AppState,
     body: Value,
     hook_override: Option<String>,
+    source: IngestSource,
 ) -> Result<()> {
+    let is_replay = source == IngestSource::Replay;
     let Ingested {
         event,
         session_created,
@@ -170,7 +190,8 @@ pub async fn ingest_and_broadcast(
 
     // Emit session_new on the first ever event for this session_id so the
     // Flutter app can add a card without waiting for a reconnect snapshot.
-    if session_created {
+    // Suppressed under replay — the end-of-replay Resync broadcast is enough.
+    if session_created && !is_replay {
         if let Some(row) = fetch_session_row(&app.pool, &event.session_id).await? {
             let _ = app.ws_tx.send(WsMsg::SessionNew { session: row });
         }
@@ -189,36 +210,42 @@ pub async fn ingest_and_broadcast(
 
     // 1. Alert evaluation on state transition.
     if meta.state != new_state {
-        if let Some(kind) = alerts::alert_for_transition(meta.state.clone(), &new_state) {
-            if let Some(alert_id) = alerts::fire_alert(
-                &app.pool,
-                &session_id,
-                kind,
-                event.id,
-                event.ts,
-                &app.alert_config,
-            )
-            .await?
-            {
-                let _ = app
-                    .ws_tx
-                    .send(WsMsg::alert(alert_id, session_id.clone(), kind, event.ts));
+        if !is_replay {
+            if let Some(kind) = alerts::alert_for_transition(meta.state.clone(), &new_state) {
+                if let Some(alert_id) = alerts::fire_alert(
+                    &app.pool,
+                    &session_id,
+                    kind,
+                    event.id,
+                    event.ts,
+                    &app.alert_config,
+                )
+                .await?
+                {
+                    let _ =
+                        app.ws_tx
+                            .send(WsMsg::alert(alert_id, session_id.clone(), kind, event.ts));
+                }
             }
         }
 
-        // 2. Auto-ack alerts whose condition we've left.
+        // 2. Auto-ack alerts whose condition we've left. Runs under replay too
+        //    so a stale unack alert that the daemon missed at crash time gets
+        //    cleaned up as soon as a later replay event leaves that state.
         alerts::auto_ack_on_state_leave(&app.pool, &session_id, meta.state.clone(), &new_state)
             .await?;
 
         meta.state = new_state.clone();
         meta.entered_at = event.ts;
 
-        // 3. State-change broadcast.
-        let _ = app.ws_tx.send(WsMsg::state(
-            session_id.clone(),
-            new_state.clone(),
-            event.ts,
-        ));
+        // 3. State-change broadcast (suppressed under replay).
+        if !is_replay {
+            let _ = app.ws_tx.send(WsMsg::state(
+                session_id.clone(),
+                new_state.clone(),
+                event.ts,
+            ));
+        }
     }
 
     // 4a. Compact-boundary detection: /compact appends a
@@ -232,19 +259,24 @@ pub async fn ingest_and_broadcast(
     //     O(file-size) on every event — fine for normal traffic; a future
     //     optimization could track file-length/offset in SessionMeta and
     //     scan only the delta.
-    if let Some(tp) = event.transcript_path.as_deref() {
-        let observed = count_compact_boundaries(tp).await;
-        if observed > meta.compact_count {
-            meta.compact_count = observed;
-            let _ = app.ws_tx.send(WsMsg::CompactBoundary {
-                session_id: session_id.clone(),
-            });
+    //
+    //     Skipped entirely under replay: the transcript file probably no
+    //     longer exists for old sessions, and the broadcast would be noise.
+    if !is_replay {
+        if let Some(tp) = event.transcript_path.as_deref() {
+            let observed = count_compact_boundaries(tp).await;
+            if observed > meta.compact_count {
+                meta.compact_count = observed;
+                let _ = app.ws_tx.send(WsMsg::CompactBoundary {
+                    session_id: session_id.clone(),
+                });
+            }
         }
     }
 
     // 4b. Prompt broadcast for UserPromptSubmit so the Flutter ring buffer
-    //    can update without an API round-trip.
-    if event.hook_event == "UserPromptSubmit" {
+    //    can update without an API round-trip. Suppressed under replay.
+    if !is_replay && event.hook_event == "UserPromptSubmit" {
         if let Ok(v) = serde_json::from_str::<Value>(&event.payload) {
             if let Some(text) = extract_prompt_text_str(&v) {
                 let _ = app.ws_tx.send(WsMsg::Prompt {
@@ -261,28 +293,37 @@ pub async fn ingest_and_broadcast(
     //    today's log file. Transcript-based so both UserPromptSubmit-fired
     //    prompts AND slash commands (which don't always trigger the hook)
     //    are captured. Same scan pattern as compact detection above.
-    if let (Some(dir), Some(tp)) = (
-        app.prompt_log_dir.as_deref(),
-        event.transcript_path.as_deref(),
-    ) {
-        if let Ok(prompts) = transcript::all_prompts_chronological(tp).await {
-            if prompts.len() > meta.logged_prompt_count {
-                for prompt in &prompts[meta.logged_prompt_count..] {
-                    prompt_log::log_prompt(dir, &event.cwd, &session_id, prompt, event.ts).await;
+    //
+    //    Skipped under replay — the prompt log was already populated by the
+    //    live ingest (or by an earlier replay attempt) and the source
+    //    transcript files probably don't exist anymore.
+    if !is_replay {
+        if let (Some(dir), Some(tp)) = (
+            app.prompt_log_dir.as_deref(),
+            event.transcript_path.as_deref(),
+        ) {
+            if let Ok(prompts) = transcript::all_prompts_chronological(tp).await {
+                if prompts.len() > meta.logged_prompt_count {
+                    for prompt in &prompts[meta.logged_prompt_count..] {
+                        prompt_log::log_prompt(dir, &event.cwd, &session_id, prompt, event.ts)
+                            .await;
+                    }
+                    meta.logged_prompt_count = prompts.len();
                 }
-                meta.logged_prompt_count = prompts.len();
             }
         }
     }
 
-    // 5. Always emit the raw event broadcast.
-    let event_json = event_as_json(&event);
-    let _ = app.ws_tx.send(WsMsg::Event {
-        session_id,
-        event: event_json,
-    });
+    // 5. Always emit the raw event broadcast (suppressed under replay).
+    if !is_replay {
+        let event_json = event_as_json(&event);
+        let _ = app.ws_tx.send(WsMsg::Event {
+            session_id,
+            event: event_json,
+        });
+    }
 
-    tracing::debug!(id = event.id, hook = %event.hook_event, state = %new_state.as_str(), "processed");
+    tracing::debug!(id = event.id, hook = %event.hook_event, state = %new_state.as_str(), source = ?source, "processed");
     Ok(())
 }
 
