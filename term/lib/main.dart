@@ -633,7 +633,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // ignore: avoid_print
         print('[term] terminal.write failed: $e');
       }
-      _maybeStickyScrollToBottom();
+      // No manual scroll-to-bottom — xterm.dart's RenderTerminal has its
+      // own native _stickToBottom logic that does this correctly and
+      // disengages the moment the user scrolls up by 1px. A second
+      // sticky-bottom layered here just fights user scroll input.
       return;
     }
     _writeAsyncInChunks(processed);
@@ -661,29 +664,14 @@ class _TerminalScreenState extends State<TerminalScreen> {
       _flushing = false;
     }
     if (!mounted) return;
-    _maybeStickyScrollToBottom();
+    // No manual scroll-to-bottom — xterm.dart's RenderTerminal handles it
+    // natively (and yields to user scroll-up correctly). See the sync-path
+    // comment in _flushPendingWrite for the full reasoning.
     // Drain any bytes that arrived during this async flush — caller might
     // have hit the threshold and bounced off the _flushing guard.
     if (_pendingWrite.isNotEmpty) {
       _flushPendingWrite();
     }
-  }
-
-  /// "Sticky" auto-scroll: if the user is within 80px of the bottom we
-  /// snap to the bottom on the next frame. If they've scrolled up to read
-  /// history, leave them where they are.
-  void _maybeStickyScrollToBottom() {
-    if (!_scrollCtrl.hasClients) return;
-    final pos = _scrollCtrl.position;
-    final atBottom = pos.pixels >= pos.maxScrollExtent - 80;
-    if (!atBottom) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollCtrl.hasClients) return;
-      final p = _scrollCtrl.position;
-      if (p.pixels < p.maxScrollExtent) {
-        _scrollCtrl.jumpTo(p.maxScrollExtent);
-      }
-    });
   }
 
   void _onReady() {
