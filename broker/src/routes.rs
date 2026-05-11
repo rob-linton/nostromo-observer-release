@@ -1,0 +1,456 @@
+//! HTTP routes.
+
+use crate::audit::{blake3_hex, AuditKind, AuditRow};
+use crate::auth::bearer_and_host;
+use crate::error::{AppError, AppResult};
+use crate::mcp::TermBroker;
+use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};
+use crate::state::AppState;
+use crate::time_util::now_millis;
+use crate::ws::ws_handler;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    middleware,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use rand::RngCore;
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+pub fn build_router(state: AppState) -> Router {
+    // MCP service is a tower::Service. Wrap in same bearer + Host middleware
+    // via the authed router below.
+    let mcp_state = state.clone();
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(TermBroker::new(mcp_state.clone())),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default(),
+    );
+
+    // Routes that DO require auth.
+    let authed = Router::new()
+        .route("/panes/register", post(panes_register))
+        .route("/panes/reconnect", post(panes_reconnect))
+        .route("/panes", get(panes_list))
+        .route("/panes/:id", get(pane_get))
+        .route("/panes/:id/screen", get(pane_screen))
+        .route("/panes/:id/scrollback", get(pane_scrollback))
+        .route("/panes/:id/input", post(pane_input))
+        .route("/panes/:id/control", post(pane_control))
+        .route("/panes/:id/paused", post(pane_paused))
+        .route("/panes/:id/ws", get(ws_handler))
+        .nest_service("/mcp", mcp_service)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            bearer_and_host,
+        ));
+
+    // Public health endpoint (no auth).
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(authed)
+        .with_state(state)
+}
+
+/// Public health probe — no auth.
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let active = state
+        .registry
+        .active_controller()
+        .map(|p| p.pane_id.to_string());
+    Json(json!({
+        "ok": true,
+        "panes": state.registry.iter().count(),
+        "active_controller_pane_id": active,
+        "started_at_ms": state.started_at_ms,
+    }))
+}
+
+// ----- /panes/register ----------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RegisterBody {
+    label: String,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+    role: Role,
+}
+
+#[derive(Debug, Serialize)]
+struct RegisterResponse {
+    pane_id: String,
+    reconnect_token: String,
+}
+
+async fn panes_register(
+    State(state): State<AppState>,
+    Json(body): Json<RegisterBody>,
+) -> AppResult<Json<RegisterResponse>> {
+    let mut tok = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut tok);
+    let reconnect_token = hex::encode(tok);
+
+    let pane = PaneState::new(
+        body.role,
+        body.label,
+        body.cwd,
+        body.cols,
+        body.rows,
+        reconnect_token.clone(),
+    );
+    let pane_id = pane.pane_id;
+    state.registry.insert(pane.clone());
+
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind: AuditKind::Register,
+            caller_addr: "127.0.0.1",
+            caller_pane_id: None,
+            target_pane_id: Some(&pane_id.to_string()),
+            role: Some(role_str(body.role)),
+            payload_len: None,
+            payload_blake3: None,
+            guard_rejection: None,
+        })
+        .await;
+
+    Ok(Json(RegisterResponse {
+        pane_id: pane_id.to_string(),
+        reconnect_token,
+    }))
+}
+
+// ----- /panes/reconnect ---------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ReconnectBody {
+    reconnect_token: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ReconnectResponse {
+    pane_id: String,
+}
+
+async fn panes_reconnect(
+    State(state): State<AppState>,
+    Json(body): Json<ReconnectBody>,
+) -> AppResult<Json<ReconnectResponse>> {
+    let pane = state
+        .registry
+        .find_by_reconnect_token(&body.reconnect_token)
+        .ok_or(AppError::PaneNotFound)?;
+    // Reset the disconnected marker; the WS upgrade will fully revive it.
+    pane.disconnected_at_ms.store(0, Ordering::Relaxed);
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind: AuditKind::Reconnect,
+            caller_addr: "127.0.0.1",
+            caller_pane_id: None,
+            target_pane_id: Some(&pane.pane_id.to_string()),
+            role: Some(role_str(pane.role)),
+            payload_len: None,
+            payload_blake3: None,
+            guard_rejection: None,
+        })
+        .await;
+    Ok(Json(ReconnectResponse {
+        pane_id: pane.pane_id.to_string(),
+    }))
+}
+
+// ----- /panes (list) ------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    role: Option<String>,
+}
+
+async fn panes_list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> Json<Value> {
+    let filter = q.role.as_deref().and_then(|s| match s {
+        "worker" => Some(Role::Worker),
+        "controller" => Some(Role::Controller),
+        "all" => None,
+        _ => None,
+    });
+    // When role param is absent we list everything; when "all" same; when
+    // specific, filter.
+    let panes = if q.role.is_none() || matches!(q.role.as_deref(), Some("all")) {
+        state.registry.list_with_role(None)
+    } else {
+        state.registry.list_with_role(filter)
+    };
+    let arr: Vec<Value> = panes.iter().map(pane_summary_json).collect();
+    Json(Value::Array(arr))
+}
+
+// ----- /panes/:id ---------------------------------------------------------
+
+async fn pane_get(State(state): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+    Ok(Json(pane_summary_json(&pane)))
+}
+
+// ----- /panes/:id/screen --------------------------------------------------
+
+async fn pane_screen(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+    let text = pane.screen_text.lock().await.clone();
+    Ok(Json(json!({
+        "pane_id": pane.pane_id.to_string(),
+        "cols": pane.cols.load(Ordering::Relaxed),
+        "rows": pane.rows.load(Ordering::Relaxed),
+        "text": text,
+    })))
+}
+
+// ----- /panes/:id/scrollback ----------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ScrollbackQuery {
+    lines: Option<usize>,
+}
+
+async fn pane_scrollback(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ScrollbackQuery>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+    let want = q.lines.unwrap_or(200);
+    let ring = pane.ring_text.lock().await;
+    let total = ring.len();
+    let text = ring
+        .last_n(want)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Json(json!({
+        "pane_id": pane.pane_id.to_string(),
+        "text": text,
+        "total_lines_available": total,
+    })))
+}
+
+// ----- /panes/:id/input ---------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct InputBody {
+    text: String,
+    #[serde(default = "default_true")]
+    press_enter: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn pane_input(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<InputBody>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+
+    if let Err(g) = check_send_guards(&state.registry, &pane, None) {
+        state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::GuardRejection,
+                caller_addr: "127.0.0.1",
+                caller_pane_id: None,
+                target_pane_id: Some(&pane.pane_id.to_string()),
+                role: Some(role_str(pane.role)),
+                payload_len: Some(body.text.len()),
+                payload_blake3: Some(blake3_hex(body.text.as_bytes())),
+                guard_rejection: Some(&g.to_string()),
+            })
+            .await;
+        return Err(AppError::Guard(g));
+    }
+
+    let payload = body.text.clone();
+    let payload_hash = blake3_hex(payload.as_bytes());
+    let payload_len = payload.len();
+
+    pane.try_send(ServerToTerm::Input {
+        text: body.text,
+        press_enter: body.press_enter,
+    })
+    .map_err(|_| AppError::PaneGone)?;
+
+    pane.bump_activity();
+
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind: AuditKind::SendInput,
+            caller_addr: "127.0.0.1",
+            caller_pane_id: None,
+            target_pane_id: Some(&pane.pane_id.to_string()),
+            role: Some(role_str(pane.role)),
+            payload_len: Some(payload_len),
+            payload_blake3: Some(payload_hash),
+            guard_rejection: None,
+        })
+        .await;
+
+    Ok(Json(json!({ "ok": true, "bytes_written": payload_len })))
+}
+
+// ----- /panes/:id/control -------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ControlBody {
+    key: String,
+}
+
+async fn pane_control(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ControlBody>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+
+    if let Err(g) = check_send_guards(&state.registry, &pane, None) {
+        state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::GuardRejection,
+                caller_addr: "127.0.0.1",
+                caller_pane_id: None,
+                target_pane_id: Some(&pane.pane_id.to_string()),
+                role: Some(role_str(pane.role)),
+                payload_len: None,
+                payload_blake3: None,
+                guard_rejection: Some(&g.to_string()),
+            })
+            .await;
+        return Err(AppError::Guard(g));
+    }
+
+    let key = body.key.clone();
+    pane.try_send(ServerToTerm::Control { key: body.key })
+        .map_err(|_| AppError::PaneGone)?;
+    pane.bump_activity();
+
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind: AuditKind::SendControl,
+            caller_addr: "127.0.0.1",
+            caller_pane_id: None,
+            target_pane_id: Some(&pane.pane_id.to_string()),
+            role: Some(role_str(pane.role)),
+            payload_len: Some(key.len()),
+            payload_blake3: Some(blake3_hex(key.as_bytes())),
+            guard_rejection: None,
+        })
+        .await;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ----- /panes/:id/paused --------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct PausedBody {
+    paused: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn pane_paused(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PausedBody>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+    pane.paused.store(body.paused, Ordering::Relaxed);
+    // Push the state change to the term so its UI updates.
+    let _ = pane.try_send(ServerToTerm::Paused {
+        paused: body.paused,
+    });
+
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind: AuditKind::SetPaused,
+            caller_addr: "127.0.0.1",
+            caller_pane_id: None,
+            target_pane_id: Some(&pane.pane_id.to_string()),
+            role: Some(role_str(pane.role)),
+            payload_len: body.reason.as_ref().map(|r| r.len()),
+            payload_blake3: body.reason.as_ref().map(|r| blake3_hex(r.as_bytes())),
+            guard_rejection: None,
+        })
+        .await;
+    Ok(Json(json!({ "ok": true, "paused": body.paused })))
+}
+
+// ----- helpers ------------------------------------------------------------
+
+fn resolve_pane(state: &AppState, id: &str) -> Result<Arc<PaneState>, AppError> {
+    let parsed: PaneId = id.parse().map_err(|_| AppError::PaneNotFound)?;
+    state.registry.get(&parsed).ok_or(AppError::PaneNotFound)
+}
+
+fn role_str(r: Role) -> &'static str {
+    match r {
+        Role::Worker => "worker",
+        Role::Controller => "controller",
+    }
+}
+
+fn pane_summary_json(p: &Arc<PaneState>) -> Value {
+    let user_active_until_ms = p.user_active_until_ms.load(Ordering::Relaxed);
+    let user_active = user_active_until_ms > now_millis();
+    let dc_ms = p.disconnected_at_ms.load(Ordering::Relaxed);
+    json!({
+        "pane_id": p.pane_id.to_string(),
+        "role": role_str(p.role),
+        "label": p.label,
+        "cwd": p.cwd,
+        "cols": p.cols.load(Ordering::Relaxed),
+        "rows": p.rows.load(Ordering::Relaxed),
+        "ready": p.ready.load(Ordering::Relaxed),
+        "paused": p.paused.load(Ordering::Relaxed),
+        "user_active": user_active,
+        "user_active_until_ms": if user_active_until_ms > 0 { Some(user_active_until_ms) } else { None },
+        "started_at_ms": p.started_at_ms,
+        "last_activity_at_ms": p.last_activity_at_ms.load(Ordering::Relaxed),
+        "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
+        "disconnected_at_ms": if dc_ms > 0 { Some(dc_ms) } else { None },
+        "connected": p.is_connected(),
+        "dropped_output_frames": p.dropped_output_frames.load(Ordering::Relaxed),
+    })
+}
+
+// `(StatusCode, Json)` is the canonical error response shape from axum.
+#[allow(dead_code)]
+fn problem(status: StatusCode, body: Value) -> impl IntoResponse {
+    (status, Json(body))
+}

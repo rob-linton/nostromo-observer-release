@@ -1,0 +1,141 @@
+# Orchestrator v2 — security model
+
+This describes what the broker defends against, what it doesn't, and where
+the trust boundaries are. Read before exposing the broker to anything
+beyond your single-user macOS account.
+
+## Threat model
+
+The broker is a single-user, single-host tool. It assumes:
+
+- Only you have an interactive login on this Mac.
+- Your shell environment is trusted.
+- Anything inside your `~` (including `~/.local/`, `~/.config/`, etc.) is
+  trusted in the sense that the OS already grants those files to your user.
+
+The broker is hardened against:
+
+- **Any other localhost-accessible process** trying to puppeteer panes via
+  the HTTP/WS/MCP surface (other apps, browser pages via DNS-rebinding,
+  rogue dev servers, supply-chain compromise inside a tool installed in
+  one of your worker repos).
+
+It is **not** hardened against:
+
+- Root malware on the box.
+- A process running as your user that can `ptrace` the broker or read
+  `~/.observer-term/token`.
+- Physical access.
+- Network access from another host (broker binds 127.0.0.1 only; we don't
+  enforce this with anything stronger than bind selection).
+
+## Defenses
+
+### Bearer token + Host allowlist
+
+- All routes (HTTP + WS upgrade + MCP) require
+  `Authorization: Bearer <token>`. Token is 32 random bytes hex-encoded.
+- Token file `~/.observer-term/token` is created atomically with mode 0o600
+  under `umask(0o077)` at broker startup.
+- Bearer comparison is constant-time.
+- `Host` header allowlist (`127.0.0.1`, `localhost`, with or without port)
+  defends against DNS-rebinding from a malicious web page that resolves
+  `evil.com` to `127.0.0.1`. Bad `Host` → 403.
+
+### Role guards (server-side)
+
+The broker refuses any `send_input` / `send_control` whose target is a
+`role=controller` pane, irrespective of caller. The controller can't be
+puppeteered by itself or another controller; it can only be typed into by
+the human at the keyboard.
+
+### Active-controller enforcement
+
+When more than one `role=controller` pane is registered, only the oldest is
+"active". Non-active controllers receive an explicit
+`inactive-controller` error on any send. Prevents accidental double-injection
+when the user has two controller windows running with `/loop` in both.
+
+### Soft auto-pause
+
+After every local-user keystroke into a worker term, the broker marks that
+pane `user_active=true` for 60 seconds. Any `send_input` / `send_control`
+during that window is refused with `user-active`. This prevents the
+orchestrator from talking over you while you're actively diagnosing or
+typing.
+
+### Hard pause
+
+Cmd+P in any term window (or `/pause <label>` from the controller) sets
+`paused=true`. Sends refuse with `paused` until cleared. Title bar shows
+⏸.
+
+### Ready gate
+
+A pane is `ready=false` until the term-side detector sees stable prompt
+output (typically ~3 seconds post-spawn). Sends to non-ready panes are
+refused with `not-ready`. Prevents the orchestrator from typing into
+Claude's startup sequence.
+
+### Guard precedence
+
+When multiple guards apply, refusal returns the first match in this order:
+`role` → `inactive-controller` → `paused` → `user_active` → `ready`.
+Returns the most-actionable error first so the controller stops retrying
+on a clearly-blocked pane.
+
+### Audit log
+
+Every register / reconnect / send_input / send_control / set_pane_paused /
+guard-rejection appends a row to `~/.observer-term/audit-YYYY-MM-DD.jsonl`
+(daily-rolled, local timezone). Payload **bytes are not logged** — only
+length and BLAKE3 hash. So you can post-mortem who-sent-what-when without
+the audit log itself becoming a secret-leakage surface.
+
+### Anti-self-modification (MASTER_PLAN denylist)
+
+The orchestrator's master plan lists patterns that escalate rather than
+auto-approve, including anything under `/Users/reviewer/src/nostromo-observer`.
+This is policy enforced at the controller level (the controller refuses
+to inject approvals when a worker proposes such a write). It is NOT
+enforced server-side by the broker — the controller is trusted to honor
+its own denylist.
+
+### Reports & secrets
+
+- Ring buffers (raw bytes + plain-text lines per pane) are RAM-only. The
+  broker does not persist screen content to disk.
+- `reports/orchestrator/escalations.jsonl` contains `screen_excerpt`
+  truncated to 500 chars; the controller runs a redact pass against common
+  secret formats (`AKIA[0-9A-Z]{16,}`, `sk-[A-Za-z0-9]{32,}`,
+  `ghp_[A-Za-z0-9]{36,}`, `xox[bpa]-[A-Za-z0-9-]{20,}`).
+- `.gitignore` excludes `reports/orchestrator/` and `~/.observer-term/`.
+
+### Token in pty env (controller-only)
+
+The controller term window injects `OBSERVER_TERM_TOKEN` into the spawned
+pty's env so Claude's MCP client can authenticate. **Worker term windows
+do NOT pass the token** — workers have no need to talk to the broker
+themselves, so they don't get the credential.
+
+Caveat: any tool running inside the controller's `claude` session
+(`Bash`, child processes) can read `OBSERVER_TERM_TOKEN`. If the
+controller's Claude leaks its env (e.g., prints it to a file the worker
+later reads), the token is compromised. To rotate: `rm ~/.observer-term/token
+&& pkill -x broker && ./broker/startup.sh`, then relaunch term windows.
+
+## What you can do
+
+- Read `~/.observer-term/audit-*.jsonl` to see every privileged action.
+- Set `BROKER_BIND=127.0.0.1:N` to a non-default port if you want isolation
+  from a parallel broker.
+- Add patterns to MASTER_PLAN.md's denylist to expand escalation scope.
+
+## What you can't (and shouldn't try to) do
+
+- Don't expose the broker over the network. Bearer auth on localhost is
+  designed to keep local processes honest, not to defend against remote
+  attackers.
+- Don't run multiple controllers and expect both to act. Only the oldest
+  is "active" by design — single source of truth for orchestration.
+- Don't hand-edit `ORCHESTRATOR_STATUS.md`; it's clobbered every tick.

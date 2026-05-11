@@ -1,0 +1,394 @@
+//! MCP server. Exposes the same data as the HTTP routes but as typed MCP
+//! tools so the controller's Claude Code session gets first-class typed tool
+//! calls rather than `Bash + curl`. Mounted at `/mcp` (streamable HTTP).
+
+use crate::audit::{blake3_hex, AuditKind, AuditRow};
+use crate::error::GuardRejection;
+use crate::registry::{check_send_guards, PaneId, Role, ServerToTerm};
+use crate::state::AppState;
+use crate::time_util::now_millis;
+
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::*,
+    schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+
+#[derive(Clone)]
+pub struct TermBroker {
+    state: AppState,
+    // Populated and consumed by the `#[tool_router]` / `#[tool_handler]`
+    // macros via codegen; rustc can't see through the macro so it flags
+    // this as unread.
+    #[allow(dead_code)]
+    tool_router: ToolRouter<TermBroker>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ListPanesArgs {
+    /// Filter by role: "worker" (default), "controller", or "all".
+    #[serde(default)]
+    pub role_filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PaneIdArg {
+    pub pane_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ScrollbackArgs {
+    pub pane_id: String,
+    /// Number of lines to return (default 200).
+    #[serde(default)]
+    pub lines: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SendInputArgs {
+    pub pane_id: String,
+    pub text: String,
+    /// If true (default), append a newline after `text` so it's submitted.
+    #[serde(default = "default_true")]
+    pub press_enter: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SendControlArgs {
+    pub pane_id: String,
+    /// One of "C-c", "C-d", "esc", "enter".
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetPausedArgs {
+    pub pane_id: String,
+    pub paused: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[tool_router]
+impl TermBroker {
+    pub fn new(state: AppState) -> Self {
+        Self {
+            state,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "List active term panes. role_filter: 'worker' (default) | 'controller' | 'all'. Returns pane_id, role, label, cwd, cols, rows, ready, paused, user_active, last_activity_at, idle_for_secs, dropped_output_frames."
+    )]
+    async fn list_panes(
+        &self,
+        Parameters(args): Parameters<ListPanesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let filter = match args.role_filter.as_deref().unwrap_or("worker") {
+            "worker" => Some(Role::Worker),
+            "controller" => Some(Role::Controller),
+            "all" => None,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("unknown role_filter '{other}'"),
+                    None,
+                ));
+            }
+        };
+        let panes = self.state.registry.list_with_role(filter);
+        let arr: Vec<Value> = panes.iter().map(|p| {
+            let ua_until = p.user_active_until_ms.load(Ordering::Relaxed);
+            json!({
+                "pane_id": p.pane_id.to_string(),
+                "role": role_str(p.role),
+                "label": p.label,
+                "cwd": p.cwd,
+                "cols": p.cols.load(Ordering::Relaxed),
+                "rows": p.rows.load(Ordering::Relaxed),
+                "ready": p.ready.load(Ordering::Relaxed),
+                "paused": p.paused.load(Ordering::Relaxed),
+                "user_active": ua_until > now_millis(),
+                "last_activity_at_ms": p.last_activity_at_ms.load(Ordering::Relaxed),
+                "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
+                "dropped_output_frames": p.dropped_output_frames.load(Ordering::Relaxed),
+                "connected": p.is_connected(),
+            })
+        }).collect();
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()),
+        )]))
+    }
+
+    #[tool(
+        description = "Read the current viewport of a pane as plain text. Returns two content blocks: a JSON metadata header ({pane_id, cols, rows}) and the screen text itself, with REAL newlines (not JSON-escaped `\\n` literals)."
+    )]
+    async fn read_screen(
+        &self,
+        Parameters(args): Parameters<PaneIdArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        let text = pane.screen_text.lock().await.clone();
+        let meta = json!({
+            "pane_id": pane.pane_id.to_string(),
+            "cols": pane.cols.load(Ordering::Relaxed),
+            "rows": pane.rows.load(Ordering::Relaxed),
+        })
+        .to_string();
+        // Two content blocks so neither has to be JSON-escaped:
+        //   1. metadata (a small one-line JSON the controller can parse)
+        //   2. raw screen text (real \n bytes, box-drawing chars, etc.)
+        // Previously we wrapped both into one JSON-encoded string, which
+        // turned every actual newline into the literal `\n` sequence in
+        // the controller's display and similarly munged Latin-extended /
+        // box-drawing code points into `\uXXXX` escapes.
+        Ok(CallToolResult::success(vec![
+            Content::text(meta),
+            Content::text(text),
+        ]))
+    }
+
+    #[tool(
+        description = "Read the last N lines of a pane's scrollback (default 200). Returns two content blocks: JSON metadata ({pane_id, total_lines_available}) and the scrollback text with real newlines."
+    )]
+    async fn read_scrollback(
+        &self,
+        Parameters(args): Parameters<ScrollbackArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        let want = args.lines.unwrap_or(200);
+        let ring = pane.ring_text.lock().await;
+        let total = ring.len();
+        let text = ring
+            .last_n(want)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let meta = json!({
+            "pane_id": pane.pane_id.to_string(),
+            "total_lines_available": total,
+        })
+        .to_string();
+        Ok(CallToolResult::success(vec![
+            Content::text(meta),
+            Content::text(text),
+        ]))
+    }
+
+    #[tool(
+        description = "Send text into a worker pane (as if typed). press_enter defaults to true. Subject to server-side guards: refuses on controller target, inactive-controller caller, paused, user_active, or not-ready panes. Returns {ok, bytes_written} or {error, reason}."
+    )]
+    async fn send_input(
+        &self,
+        Parameters(args): Parameters<SendInputArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        if let Err(g) = check_send_guards(&self.state.registry, &pane, None) {
+            self.audit_guard(
+                &pane.pane_id.to_string(),
+                &pane.role,
+                args.text.as_bytes(),
+                &g,
+            )
+            .await;
+            return Ok(guard_to_result(g));
+        }
+        let payload_hash = blake3_hex(args.text.as_bytes());
+        let payload_len = args.text.len();
+        pane.try_send(ServerToTerm::Input {
+            text: args.text,
+            press_enter: args.press_enter,
+        })
+        .map_err(|e| McpError::internal_error(format!("send: {e}"), None))?;
+        pane.bump_activity();
+        self.state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::SendInput,
+                caller_addr: "127.0.0.1",
+                caller_pane_id: None,
+                target_pane_id: Some(&pane.pane_id.to_string()),
+                role: Some(role_str(pane.role)),
+                payload_len: Some(payload_len),
+                payload_blake3: Some(payload_hash),
+                guard_rejection: None,
+            })
+            .await;
+        Ok(CallToolResult::success(vec![Content::text(
+            json!({"ok": true, "bytes_written": payload_len}).to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Send a control key to a worker pane: 'C-c' | 'C-d' | 'esc' | 'enter'. Same guards as send_input."
+    )]
+    async fn send_control(
+        &self,
+        Parameters(args): Parameters<SendControlArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        if let Err(g) = check_send_guards(&self.state.registry, &pane, None) {
+            self.audit_guard(
+                &pane.pane_id.to_string(),
+                &pane.role,
+                args.key.as_bytes(),
+                &g,
+            )
+            .await;
+            return Ok(guard_to_result(g));
+        }
+        let key = args.key.clone();
+        pane.try_send(ServerToTerm::Control { key: args.key })
+            .map_err(|e| McpError::internal_error(format!("send: {e}"), None))?;
+        pane.bump_activity();
+        self.state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::SendControl,
+                caller_addr: "127.0.0.1",
+                caller_pane_id: None,
+                target_pane_id: Some(&pane.pane_id.to_string()),
+                role: Some(role_str(pane.role)),
+                payload_len: Some(key.len()),
+                payload_blake3: Some(blake3_hex(key.as_bytes())),
+                guard_rejection: None,
+            })
+            .await;
+        Ok(CallToolResult::success(vec![Content::text(
+            json!({"ok": true}).to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Set or clear hard-pause on a pane. The term UI title bar shows ⏸ while paused; send_input/send_control refuse on paused panes. Audited."
+    )]
+    async fn set_pane_paused(
+        &self,
+        Parameters(args): Parameters<SetPausedArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        pane.paused.store(args.paused, Ordering::Relaxed);
+        let _ = pane.try_send(ServerToTerm::Paused {
+            paused: args.paused,
+        });
+        self.state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::SetPaused,
+                caller_addr: "127.0.0.1",
+                caller_pane_id: None,
+                target_pane_id: Some(&pane.pane_id.to_string()),
+                role: Some(role_str(pane.role)),
+                payload_len: args.reason.as_ref().map(|r| r.len()),
+                payload_blake3: args.reason.as_ref().map(|r| blake3_hex(r.as_bytes())),
+                guard_rejection: None,
+            })
+            .await;
+        Ok(CallToolResult::success(vec![Content::text(
+            json!({"ok": true, "paused": args.paused}).to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Cheap pre-flight: returns the live state of a pane (ready, paused, user_active, user_active_until_ms, connected). Use before calling send_input to avoid unnecessary tool invocations on blocked panes."
+    )]
+    async fn get_pane_status(
+        &self,
+        Parameters(args): Parameters<PaneIdArg>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        let ua = pane.user_active_until_ms.load(Ordering::Relaxed);
+        let body = json!({
+            "pane_id": pane.pane_id.to_string(),
+            "role": role_str(pane.role),
+            "ready": pane.ready.load(Ordering::Relaxed),
+            "paused": pane.paused.load(Ordering::Relaxed),
+            "user_active": ua > now_millis(),
+            "user_active_until_ms": if ua > 0 { Some(ua) } else { None },
+            "connected": pane.is_connected(),
+            "label": pane.label,
+            "cwd": pane.cwd,
+        });
+        Ok(CallToolResult::success(vec![Content::text(
+            body.to_string(),
+        )]))
+    }
+
+    // ----- helpers --------------------------------------------------------
+
+    fn resolve_pane(
+        &self,
+        id: &str,
+    ) -> Result<std::sync::Arc<crate::registry::PaneState>, McpError> {
+        let parsed: PaneId = id
+            .parse()
+            .map_err(|_| McpError::invalid_params(format!("invalid pane_id: {id}"), None))?;
+        self.state
+            .registry
+            .get(&parsed)
+            .ok_or_else(|| McpError::invalid_params(format!("pane not found: {id}"), None))
+    }
+
+    async fn audit_guard(&self, pane_id: &str, role: &Role, payload: &[u8], g: &GuardRejection) {
+        self.state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::GuardRejection,
+                caller_addr: "127.0.0.1",
+                caller_pane_id: None,
+                target_pane_id: Some(pane_id),
+                role: Some(role_str(*role)),
+                payload_len: Some(payload.len()),
+                payload_blake3: Some(blake3_hex(payload)),
+                guard_rejection: Some(&g.to_string()),
+            })
+            .await;
+    }
+}
+
+fn role_str(r: Role) -> &'static str {
+    match r {
+        Role::Worker => "worker",
+        Role::Controller => "controller",
+    }
+}
+
+fn guard_to_result(g: GuardRejection) -> CallToolResult {
+    let body = json!({
+        "ok": false,
+        "error": g.to_string(),
+        "detail": &g,
+    });
+    // Use is_error so MCP clients can flag it without our reasoning agent
+    // needing to parse strings.
+    CallToolResult::error(vec![Content::text(body.to_string())])
+}
+
+#[tool_handler]
+impl ServerHandler for TermBroker {
+    fn get_info(&self) -> ServerInfo {
+        let mut impl_ = Implementation::new("term-broker", env!("CARGO_PKG_VERSION"));
+        impl_.title = Some("Term Broker (orchestrator v2)".into());
+        impl_.description = Some("Pty broker for Claude Code orchestrator v2".into());
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(impl_)
+            .with_instructions(
+                "Tools for the orchestrator controller: list_panes, read_screen, \
+                 read_scrollback, send_input, send_control, set_pane_paused, \
+                 get_pane_status. All send_* tools refuse on controller targets, \
+                 inactive-controller callers, paused panes, user-active panes, \
+                 and not-ready panes.",
+            )
+    }
+}

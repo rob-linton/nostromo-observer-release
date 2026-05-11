@@ -1,0 +1,925 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_pty/flutter_pty.dart';
+import 'package:xterm/xterm.dart';
+
+import 'src/auth.dart';
+import 'src/broker_client.dart';
+import 'src/env.dart';
+import 'src/ready_detector.dart';
+import 'src/recent_paths.dart';
+import 'src/screen_serializer.dart';
+
+const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
+const _brokerBaseUrl = 'http://127.0.0.1:8910';
+const _controllerCwd = '/Users/reviewer/src/nostromo-observer';
+
+Future<void> setWindowTitle(String title) async {
+  try {
+    await _windowChannel.invokeMethod('setTitle', title);
+  } catch (_) {}
+}
+
+String cwdLabel(String cwd) {
+  final home = Platform.environment['HOME'];
+  if (home != null && cwd.startsWith(home)) {
+    return '~${cwd.substring(home.length)}';
+  }
+  return cwd;
+}
+
+/// Strips ANSI SGR bold attribute (parameter `1` and the `22` "not-bold"
+/// reset) from a chunk of pty bytes before they reach xterm.dart. xterm.dart
+/// 4.0 hard-wires SGR-1 to FontWeight.bold with no override knob, and Claude
+/// Code emits SGR-1 on most of its output, so without this filter every
+/// line renders bold. Compound codes like `\x1b[1;31m` (bold red) are
+/// rewritten to `\x1b[31m` (just red) so color is preserved.
+///
+/// Bypass with `TERM_KEEP_BOLD=1` if you ever want raw weights back.
+final _sgrCsi = RegExp(r'\x1B\[([\d;]*)m');
+final _stripBold =
+    Platform.environment['TERM_KEEP_BOLD'] != '1'; // default: strip
+
+String stripSgrBold(String chunk) {
+  if (!_stripBold) return chunk;
+  return chunk.replaceAllMapped(_sgrCsi, (m) {
+    final raw = m.group(1) ?? '';
+    if (raw.isEmpty) return m.group(0)!; // `\x1b[m` = reset all, keep as-is
+    final kept = raw.split(';').where((p) => p != '1' && p != '22').toList();
+    if (kept.isEmpty) return ''; // pure bold/un-bold sequence → drop entirely
+    return '\x1B[${kept.join(';')}m';
+  });
+}
+
+/// Spawns another `term` instance as a sibling process. Inherits the current
+/// process env (so PATH still resolves `claude`), runs detached so this
+/// window stays independent. Cmd+T binding in both LaunchScreen and
+/// TerminalScreen invokes this.
+Future<void> spawnAnotherTerm() async {
+  try {
+    await Process.start(
+      Platform.resolvedExecutable,
+      const [],
+      mode: ProcessStartMode.detached,
+    );
+  } catch (e) {
+    // ignore: avoid_print
+    print('[term] failed to spawn another instance: $e');
+  }
+}
+
+class SpawnAnotherIntent extends Intent {
+  const SpawnAnotherIntent();
+}
+
+/// A `Sink&lt;String&gt;` that fires its callback synchronously on every `add` call.
+/// Used to bridge `Utf8Decoder.startChunkedConversion`'s incremental decode
+/// output to the terminal. Unlike `StringConversionSink.withCallback`
+/// (which accumulates and only emits on close), this passes through
+/// per-fragment so the terminal updates as bytes arrive.
+class _PerAddStringSink implements Sink<String> {
+  final void Function(String chunk) _onChunk;
+  _PerAddStringSink(this._onChunk);
+
+  @override
+  void add(String data) => _onChunk(data);
+
+  @override
+  void close() {}
+}
+
+void main() {
+  if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) {
+    runApp(const Directionality(
+      textDirection: TextDirection.ltr,
+      child: Center(child: Text('NOSTROMO review • Live connections disabled. See the README for the offline demo.')),
+    ));
+    return;
+  }
+  runApp(const TermApp());
+}
+
+class TermApp extends StatelessWidget {
+  const TermApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'term',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark(useMaterial3: true),
+      home: const LaunchScreen(),
+    );
+  }
+}
+
+// ============================================================================
+// Launch screen — pick role, pick cwd
+// ============================================================================
+
+class LaunchScreen extends StatefulWidget {
+  const LaunchScreen({super.key});
+
+  @override
+  State<LaunchScreen> createState() => _LaunchScreenState();
+}
+
+class _LaunchScreenState extends State<LaunchScreen> {
+  List<String> _recent = [];
+  String? _brokerWarning;
+  final _labelCtrl = TextEditingController();
+  String? _pickedCwd;
+
+  @override
+  void initState() {
+    super.initState();
+    setWindowTitle('term');
+    _bootstrap();
+  }
+
+  @override
+  void dispose() {
+    _labelCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _bootstrap() async {
+    final tok = await BrokerAuth.readToken();
+    final recent = await RecentPaths.load();
+    if (!mounted) return;
+    setState(() {
+      _recent = recent;
+      _brokerWarning = tok == null
+          ? 'broker token not found at ${BrokerAuth.tokenPathHint()} — '
+              'start broker first (./broker/startup.sh)'
+          : null;
+    });
+  }
+
+  Future<void> _pickWorkerCwd({String? presetCwd}) async {
+    final cwd = presetCwd ??
+        await FilePicker.getDirectoryPath(
+          dialogTitle: 'Pick a directory to run worker `claude` in',
+        );
+    if (cwd == null || !mounted) return;
+    setState(() {
+      _pickedCwd = cwd;
+      // Pre-fill label with basename(cwd) but only if the user hasn't
+      // typed something else.
+      if (_labelCtrl.text.isEmpty) {
+        _labelCtrl.text = cwd.split('/').last;
+      }
+    });
+  }
+
+  Future<void> _spawnWorker() async {
+    final cwd = _pickedCwd;
+    if (cwd == null) {
+      await _pickWorkerCwd();
+      if (_pickedCwd == null) return;
+      // After picking, the user can adjust the label; require an explicit
+      // second click to spawn.
+      return;
+    }
+    final label = _labelCtrl.text.trim().isEmpty
+        ? cwd.split('/').last
+        : _labelCtrl.text.trim();
+    await RecentPaths.push(cwd);
+    _go(Role.worker, cwd, label);
+  }
+
+  void _spawnController() {
+    final label = _labelCtrl.text.trim().isEmpty
+        ? 'ctrl'
+        : _labelCtrl.text.trim();
+    _go(Role.controller, _controllerCwd, label);
+  }
+
+  void _go(Role role, String cwd, String label) {
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) => TerminalScreen(role: role, cwd: cwd, label: label),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Shortcuts(
+      shortcuts: {
+        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyT):
+            const SpawnAnotherIntent(),
+      },
+      child: Actions(
+        actions: {
+          SpawnAnotherIntent: CallbackAction<SpawnAnotherIntent>(
+            onInvoke: (_) {
+              spawnAnotherTerm();
+              return null;
+            },
+          ),
+        },
+        child: Focus(
+          autofocus: true,
+          child: _buildScaffold(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildScaffold() {
+    return Scaffold(
+      bottomNavigationBar: const _ShortcutBar(shortcuts: [
+        (keys: '⌘T', label: 'new term'),
+        (keys: 'Enter', label: 'spawn worker'),
+      ]),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('term',
+                    style: TextStyle(fontSize: 28, fontWeight: FontWeight.w600),
+                    textAlign: TextAlign.center),
+                const SizedBox(height: 4),
+                const Text('orchestrator v2 pty pane',
+                    style: TextStyle(color: Colors.white70),
+                    textAlign: TextAlign.center),
+                if (_brokerWarning != null) ...[
+                  const SizedBox(height: 16),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.shade900.withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(_brokerWarning!),
+                  ),
+                ],
+                const SizedBox(height: 20),
+                TextField(
+                  controller: _labelCtrl,
+                  enabled: _brokerWarning == null,
+                  decoration: const InputDecoration(
+                    labelText: 'Label',
+                    hintText: 'e.g. w1, alpha, payments-fe',
+                    helperText:
+                        'How /tick will refer to this pane (e.g. /send w1 ...). '
+                        'Defaults to the directory basename if blank.',
+                    helperMaxLines: 2,
+                  ),
+                  style: const TextStyle(fontFamily: 'Menlo'),
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _spawnWorker(),
+                ),
+                const SizedBox(height: 12),
+                if (_pickedCwd != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white12,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Row(children: [
+                      const Icon(Icons.folder_outlined, size: 14),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(cwdLabel(_pickedCwd!),
+                            style: const TextStyle(fontFamily: 'Menlo', fontSize: 12)),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, size: 14),
+                        tooltip: 'Clear cwd',
+                        onPressed: () => setState(() => _pickedCwd = null),
+                      ),
+                    ]),
+                  ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _brokerWarning == null
+                            ? () => _pickWorkerCwd()
+                            : null,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 10),
+                          child: Text('Pick worker dir'),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: _brokerWarning == null && _pickedCwd != null
+                            ? _spawnWorker
+                            : null,
+                        icon: const Icon(Icons.work_outline),
+                        label: const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 10),
+                          child: Text('Spawn worker'),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.tonalIcon(
+                    onPressed:
+                        _brokerWarning == null ? _spawnController : null,
+                    icon: const Icon(Icons.gamepad),
+                    label: const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 10),
+                      child: Text('Spawn controller'),
+                    ),
+                  ),
+                ),
+                if (_recent.isNotEmpty) ...[
+                  const SizedBox(height: 24),
+                  const Text('Recent worker dirs',
+                      style: TextStyle(color: Colors.white60, fontSize: 12)),
+                  const SizedBox(height: 6),
+                  ..._recent.map((p) => ListTile(
+                        dense: true,
+                        title: Text(cwdLabel(p),
+                            style: const TextStyle(fontFamily: 'Menlo')),
+                        leading: const Icon(Icons.folder_outlined, size: 18),
+                        trailing: const Icon(Icons.arrow_forward_ios, size: 12),
+                        onTap: _brokerWarning == null
+                            ? () => _pickWorkerCwd(presetCwd: p)
+                            : null,
+                      )),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// Terminal screen — pty + broker wiring
+// ============================================================================
+
+class TerminalScreen extends StatefulWidget {
+  final Role role;
+  final String cwd;
+  final String label;
+  const TerminalScreen({
+    super.key,
+    required this.role,
+    required this.cwd,
+    required this.label,
+  });
+
+  @override
+  State<TerminalScreen> createState() => _TerminalScreenState();
+}
+
+class _TerminalScreenState extends State<TerminalScreen> {
+  late final Terminal _terminal;
+  late final TerminalController _termCtrl;
+  late final ScrollController _scrollCtrl;
+  late final ReadyDetector _ready;
+  BrokerClient? _broker;
+  Pty? _pty;
+  StreamSubscription? _outputSub;
+  StreamSubscription? _inboundSub;
+  StreamSubscription? _stateSub;
+  ByteConversionSink? _utf8ByteSink;
+  // Write-coalescing buffer. Under heavy output (Claude streaming long tool
+  // results), feeding every pty chunk straight to `_terminal.write` saturates
+  // the UI thread — ANSI parsing + buffer updates + repaint per chunk. We
+  // accumulate decoded strings into _pendingWrite and flush at most once
+  // per ~16 ms (~60 fps). To prevent unbounded growth during a session-
+  // resume flood, we also force-flush whenever the buffer exceeds 16 KB.
+  // Each flush splits large batches into ~8 KB sub-writes with event-loop
+  // yields between them, so the terminal stays responsive even when the
+  // total batch is in the megabytes.
+  final StringBuffer _pendingWrite = StringBuffer();
+  Timer? _writeFlushTimer;
+  static const _writeFlushInterval = Duration(milliseconds: 16);
+  static const _writeFlushThresholdBytes = 16 * 1024;
+  static const _maxSyncWriteBytes = 8 * 1024;
+  bool _flushing = false;
+  Timer? _screenDebounce;
+  int _cols = 100;
+  int _rows = 32;
+  bool _paused = false;
+  BrokerConnectionState _connState = BrokerConnectionState.offline;
+  String? _paneId;
+
+  @override
+  void initState() {
+    super.initState();
+    // Smaller maxLines than before (was 10000). At ~120 cols / 32 rows per
+    // viewport, 2500 lines = ~80 screens of scrollback — plenty. Smaller
+    // buffer = less per-write bookkeeping when xterm.dart trims old lines.
+    _terminal = Terminal(maxLines: 2500);
+    _termCtrl = TerminalController();
+    _scrollCtrl = ScrollController();
+    _ready = ReadyDetector(_onReady);
+    // Controllers start *paused* so the orchestrator loop doesn't auto-fire
+    // before the user is ready. Press Cmd+P (or type /orchestrate-start) to
+    // begin. Workers default to running.
+    if (widget.role == Role.controller) {
+      _paused = true;
+    }
+    setWindowTitle(_titleString());
+    _bootstrap();
+  }
+
+  String _titleString({String? oscTitle}) {
+    final roleStr = widget.role == Role.worker ? 'worker' : 'controller';
+    final pauseStr = _paused
+        ? (widget.role == Role.controller ? ' · ⏸ loop stopped' : ' · ⏸')
+        : (widget.role == Role.controller ? ' · ▶ loop running' : '');
+    final base =
+        '[$roleStr ${widget.label}] · ${cwdLabel(widget.cwd)}$pauseStr';
+    if (oscTitle != null && oscTitle.isNotEmpty) return '$base · $oscTitle';
+    return base;
+  }
+
+  Future<void> _bootstrap() async {
+    final token = await BrokerAuth.readToken();
+    if (token == null) {
+      _terminal.write(
+          '[term] broker token not found; cannot register. Start ./broker/startup.sh\r\n');
+      return;
+    }
+    final broker = BrokerClient(
+      baseUrl: _brokerBaseUrl,
+      token: token,
+      label: widget.label,
+      cwd: widget.cwd,
+      role: widget.role,
+      cols: _cols,
+      rows: _rows,
+    );
+    final ok = await broker.register();
+    if (!ok || !mounted) {
+      _terminal.write('[term] broker registration failed\r\n');
+      return;
+    }
+    setState(() {
+      _broker = broker;
+      _paneId = broker.paneId;
+      _connState = broker.currentState;
+    });
+    _stateSub = broker.state.listen((s) {
+      if (!mounted) return;
+      setState(() => _connState = s);
+      final connected = s == BrokerConnectionState.connected ||
+          s == BrokerConnectionState.reconnected;
+      // Re-assert ready on every connect: if we already saw a stable prompt
+      // locally but the broker just restarted (or we re-registered with a
+      // new pane_id), the broker's ready flag is back to false. markReady
+      // is idempotent on the broker side, so just re-send.
+      if (connected && _ready.isReady) {
+        _broker?.markReady();
+      }
+      // Sync initial paused state to the broker. Controllers default to
+      // paused=true (loop stopped); this keeps the broker's pane.paused
+      // mirror consistent. setPausedLocal is idempotent.
+      if (connected && _paused) {
+        _broker?.setPausedLocal(true);
+      }
+    });
+    _inboundSub = broker.inbound.listen(_onBrokerInbound);
+    setWindowTitle(_titleString());
+    _startPty(token);
+  }
+
+  void _startPty(String brokerToken) {
+    final paneId = _paneId ?? 'unset';
+    try {
+      _pty = Pty.start(
+        'claude',
+        arguments: widget.role == Role.worker
+            ? const ['--dangerously-skip-permissions']
+            : const [],
+        workingDirectory: widget.cwd,
+        environment: buildEnvAllowlist(
+          paneId: paneId,
+          isController: widget.role == Role.controller,
+          brokerToken: brokerToken,
+        ),
+        rows: _rows,
+        columns: _cols,
+      );
+    } catch (e) {
+      _terminal.write('[term] failed to spawn claude: $e\r\n');
+      _terminal.write(
+        '[term] PATH=${Platform.environment['PATH']}\r\n'
+        '[term] try: which claude\r\n',
+      );
+      return;
+    }
+
+    // Stateful UTF-8 decoder. `pty.output` arrives as `Stream<Uint8List>`
+    // with no guarantee that a multi-byte UTF-8 sequence (em-dash `—` = 3
+    // bytes E2 80 94, box-drawing chars, etc.) lands within a single chunk.
+    // A per-chunk `utf8.decode(...)` corrupts split sequences into
+    // replacement characters (the `???` smear in the term display).
+    // `Utf8Decoder.startChunkedConversion` returns a sink that buffers
+    // incomplete trailing bytes between chunks; we pair it with a
+    // per-add Sink<String> so each decoded fragment reaches the terminal
+    // immediately. (Dart's stdlib `StringConversionSink.withCallback`
+    // accumulates and only fires on close — wrong for a live stream.)
+    _utf8ByteSink = const Utf8Decoder(allowMalformed: true)
+        .startChunkedConversion(_PerAddStringSink((decoded) {
+      // Accumulate into the write buffer; flush at most once per frame so
+      // heavy output doesn't lock the UI thread. SGR-1 (bold) strip runs
+      // on the accumulated batch at flush time, not per chunk. Cap the
+      // buffer at _writeFlushThresholdBytes — when claude streams a huge
+      // burst (session resume can dump megabytes in one go), we don't
+      // want to grow _pendingWrite unbounded and then synchronously
+      // write the whole thing.
+      _pendingWrite.write(decoded);
+      if (_pendingWrite.length >= _writeFlushThresholdBytes) {
+        _writeFlushTimer?.cancel();
+        _writeFlushTimer = null;
+        _flushPendingWrite();
+      } else {
+        _writeFlushTimer ??= Timer(_writeFlushInterval, _flushPendingWrite);
+      }
+      _ready.observe(decoded);
+      _scheduleShipScreen();
+    }));
+    _outputSub = _pty!.output.listen((bytes) {
+      // Broker gets the original byte stream untouched.
+      _broker?.shipOutput(bytes);
+      // Terminal gets bytes through the stateful decoder.
+      _utf8ByteSink!.add(bytes);
+    }, onDone: () {
+      _utf8ByteSink?.close();
+    });
+
+    // LOCAL keystrokes — fan out to pty AND mark user-active on the broker.
+    _terminal.onOutput = (data) {
+      _pty?.write(Uint8List.fromList(utf8.encode(data)));
+      _broker?.shipUserInputMarker();
+    };
+
+    _terminal.onResize = (w, h, _, _) {
+      _cols = w;
+      _rows = h;
+      _pty?.resize(h, w);
+      _broker?.shipResize(w, h);
+    };
+
+    _terminal.onTitleChange = (t) {
+      setWindowTitle(_titleString(oscTitle: t));
+    };
+
+    _pty!.exitCode.then((code) {
+      if (!mounted) return;
+      _terminal.write('\r\n[term] claude exited with code $code\r\n');
+    });
+  }
+
+  void _scheduleShipScreen() {
+    _screenDebounce?.cancel();
+    _screenDebounce = Timer(const Duration(milliseconds: 100), () {
+      if (!mounted || _broker == null) return;
+      try {
+        final text = serializeViewport(_terminal);
+        _broker!.shipScreen(text, _terminal.viewWidth, _terminal.viewHeight);
+      } catch (_) {}
+    });
+  }
+
+  /// Drain the accumulated decoded string into xterm.dart in one or more
+  /// sub-writes, then keep the scroll position stuck to the bottom unless
+  /// the user has scrolled up to read history.
+  ///
+  /// For batches up to _maxSyncWriteBytes we write synchronously. For
+  /// larger batches (session resume can hand us megabytes in one go) we
+  /// split into ~8 KB chunks and yield to the event loop between each
+  /// so the UI thread doesn't block long enough for macOS to kill us.
+  void _flushPendingWrite() {
+    _writeFlushTimer = null;
+    if (_pendingWrite.isEmpty) return;
+    if (_flushing) {
+      // Re-entrant call (caller fired the threshold path and cancelled the
+      // pending timer, or the timer fired while we were inside an async
+      // flush). Schedule a retry timer — the in-flight async flush also
+      // checks _pendingWrite when it completes, but we belt-and-braces
+      // here so a stalled async write can never strand the buffer.
+      _writeFlushTimer ??= Timer(_writeFlushInterval, _flushPendingWrite);
+      return;
+    }
+    final batch = _pendingWrite.toString();
+    _pendingWrite.clear();
+    final processed = stripSgrBold(batch);
+    if (processed.length <= _maxSyncWriteBytes) {
+      try {
+        _terminal.write(processed);
+      } catch (e) {
+        // ignore: avoid_print
+        print('[term] terminal.write failed: $e');
+      }
+      _maybeStickyScrollToBottom();
+      return;
+    }
+    _writeAsyncInChunks(processed);
+  }
+
+  Future<void> _writeAsyncInChunks(String text) async {
+    _flushing = true;
+    try {
+      for (var i = 0; i < text.length; i += _maxSyncWriteBytes) {
+        if (!mounted) return;
+        final end = (i + _maxSyncWriteBytes < text.length)
+            ? i + _maxSyncWriteBytes
+            : text.length;
+        try {
+          _terminal.write(text.substring(i, end));
+        } catch (e) {
+          // ignore: avoid_print
+          print('[term] terminal.write chunk failed: $e');
+        }
+        // Yield to the event loop so we don't block the UI thread for the
+        // full duration of a multi-MB session-resume replay.
+        await Future<void>.delayed(Duration.zero);
+      }
+    } finally {
+      _flushing = false;
+    }
+    if (!mounted) return;
+    _maybeStickyScrollToBottom();
+    // Drain any bytes that arrived during this async flush — caller might
+    // have hit the threshold and bounced off the _flushing guard.
+    if (_pendingWrite.isNotEmpty) {
+      _flushPendingWrite();
+    }
+  }
+
+  /// "Sticky" auto-scroll: if the user is within 80px of the bottom we
+  /// snap to the bottom on the next frame. If they've scrolled up to read
+  /// history, leave them where they are.
+  void _maybeStickyScrollToBottom() {
+    if (!_scrollCtrl.hasClients) return;
+    final pos = _scrollCtrl.position;
+    final atBottom = pos.pixels >= pos.maxScrollExtent - 80;
+    if (!atBottom) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      final p = _scrollCtrl.position;
+      if (p.pixels < p.maxScrollExtent) {
+        _scrollCtrl.jumpTo(p.maxScrollExtent);
+      }
+    });
+  }
+
+  void _onReady() {
+    _broker?.markReady();
+  }
+
+  void _onBrokerInbound(BrokerInbound msg) {
+    if (msg is InputCmd) {
+      // Broker-injected — write to pty WITHOUT a user_input_marker.
+      final payload = msg.pressEnter ? '${msg.text}\r' : msg.text;
+      _pty?.write(Uint8List.fromList(utf8.encode(payload)));
+    } else if (msg is ControlCmd) {
+      _writeControl(msg.key);
+    } else if (msg is PausedCmd) {
+      if (!mounted) return;
+      setState(() => _paused = msg.paused);
+      setWindowTitle(_titleString());
+    } else if (msg is NotifyCmd) {
+      // v2 sidechannel; render as an inline banner row in the terminal.
+      _terminal.write('\r\n[orchestrator] ${msg.text}\r\n');
+    } else if (msg is ResizeCmd) {
+      _cols = msg.cols;
+      _rows = msg.rows;
+      _terminal.resize(msg.cols, msg.rows);
+      _pty?.resize(msg.rows, msg.cols);
+    }
+  }
+
+  void _writeControl(String key) {
+    String bytes;
+    switch (key.toUpperCase()) {
+      case 'C-C':
+        bytes = '';
+        break;
+      case 'C-D':
+        bytes = '';
+        break;
+      case 'ESC':
+        bytes = '';
+        break;
+      case 'ENTER':
+        bytes = '\r';
+        break;
+      default:
+        return;
+    }
+    _pty?.write(Uint8List.fromList(utf8.encode(bytes)));
+  }
+
+  void _togglePauseLocal() {
+    final next = !_paused;
+    setState(() => _paused = next);
+    setWindowTitle(_titleString());
+    _broker?.setPausedLocal(next);
+
+    // For controller panes, Cmd+P also drives the orchestrator loop by
+    // injecting the corresponding slash command into the controller's own
+    // pty. Claude inside the pty sees it as a typed user prompt and runs
+    // it. paused=true → stop the loop; paused=false → start it. Worker
+    // panes don't get this treatment — Cmd+P on a worker is purely a
+    // pause-guard for the broker's send_input/send_control routing.
+    if (widget.role == Role.controller) {
+      final cmd = next ? '/orchestrate-stop' : '/orchestrate-start';
+      _pty?.write(Uint8List.fromList(utf8.encode('$cmd\r')));
+    }
+  }
+
+  @override
+  void dispose() {
+    _writeFlushTimer?.cancel();
+    _screenDebounce?.cancel();
+    _outputSub?.cancel();
+    _utf8ByteSink?.close();
+    _inboundSub?.cancel();
+    _stateSub?.cancel();
+    _ready.dispose();
+    _broker?.close();
+    _pty?.kill();
+    _termCtrl.dispose();
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  Color _borderColor() {
+    return widget.role == Role.worker
+        ? const Color(0xFF3a6ea5)
+        : const Color(0xFFc05e0e);
+  }
+
+  String _connDot() {
+    switch (_connState) {
+      case BrokerConnectionState.offline:
+        return '○';
+      case BrokerConnectionState.connected:
+      case BrokerConnectionState.reconnected:
+        return '●';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Shortcuts(
+      shortcuts: {
+        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyP):
+            const _TogglePauseIntent(),
+        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyT):
+            const SpawnAnotherIntent(),
+      },
+      child: Actions(
+        actions: {
+          _TogglePauseIntent: CallbackAction<_TogglePauseIntent>(
+            onInvoke: (_) => _togglePauseLocal(),
+          ),
+          SpawnAnotherIntent: CallbackAction<SpawnAnotherIntent>(
+            onInvoke: (_) {
+              spawnAnotherTerm();
+              return null;
+            },
+          ),
+        },
+        child: Focus(
+          autofocus: true,
+          child: Scaffold(
+            body: Container(
+              decoration: BoxDecoration(
+                border:
+                    Border.all(color: _borderColor(), width: 2),
+              ),
+              child: Column(
+                children: [
+                  _Statusbar(
+                    text: '${_titleString()}  ${_connDot()}',
+                    paused: _paused,
+                    role: widget.role,
+                  ),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.all(2),
+                      child: TerminalView(
+                        _terminal,
+                        controller: _termCtrl,
+                        scrollController: _scrollCtrl,
+                        autofocus: true,
+                        backgroundOpacity: 1.0,
+                        padding: const EdgeInsets.all(4),
+                        theme: TerminalThemes.defaultTheme,
+                        textStyle: const TerminalStyle(
+                          fontFamily: 'SF Mono',
+                          fontFamilyFallback: [
+                            'Menlo',
+                            'Monaco',
+                            'Courier New',
+                          ],
+                          fontSize: 12,
+                          height: 1.1,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const _ShortcutBar(shortcuts: [
+                    (keys: '⌘T', label: 'new term'),
+                    (keys: '⌘P', label: 'pause'),
+                    (keys: '⌘C', label: 'copy'),
+                    (keys: '⌘V', label: 'paste'),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TogglePauseIntent extends Intent {
+  const _TogglePauseIntent();
+}
+
+class _Statusbar extends StatelessWidget {
+  final String text;
+  final bool paused;
+  final Role role;
+  const _Statusbar(
+      {required this.text, required this.paused, required this.role});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      color: paused
+          ? Colors.amber.shade900.withValues(alpha: 0.45)
+          : Colors.black.withValues(alpha: 0.3),
+      child: Text(
+        text,
+        style: const TextStyle(
+            fontFamily: 'Menlo', fontSize: 12, color: Colors.white),
+      ),
+    );
+  }
+}
+
+/// Bottom shortcut hint bar. Compact, low-contrast — designed to live with
+/// you without distracting from the terminal content above.
+class _ShortcutBar extends StatelessWidget {
+  final List<({String keys, String label})> shortcuts;
+  const _ShortcutBar({required this.shortcuts});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+      color: Colors.black.withValues(alpha: 0.35),
+      child: Wrap(
+        spacing: 14,
+        runSpacing: 2,
+        children: [
+          for (final s in shortcuts)
+            RichText(
+              text: TextSpan(
+                style: const TextStyle(
+                    fontFamily: 'Menlo', fontSize: 11, color: Colors.white60),
+                children: [
+                  TextSpan(
+                    text: s.keys,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  const TextSpan(text: '  '),
+                  TextSpan(text: s.label),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
