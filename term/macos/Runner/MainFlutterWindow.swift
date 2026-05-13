@@ -25,6 +25,22 @@ class MainFlutterWindow: NSWindow {
         } else {
           result(FlutterError(code: "bad_args", message: "expected String", details: nil))
         }
+      case "setDockIcon":
+        // Argument: "controller" | "worker" | nil.
+        // Swaps NSApp.applicationIconImage to a subtly different variant
+        // so the dock distinguishes a controller window from worker
+        // windows. Same-bundle multi-process behavior on macOS will
+        // coalesce icons; this is best-effort.
+        let variant = call.arguments as? String ?? "worker"
+        let name = variant == "controller" ? "ControllerIcon" : "WorkerIcon"
+        if let img = NSImage(named: name) {
+          NSApp.applicationIconImage = img
+          result(nil)
+        } else {
+          result(FlutterError(code: "missing_asset",
+                              message: "image \(name) not found in bundle",
+                              details: nil))
+        }
       default:
         result(FlutterMethodNotImplemented)
       }

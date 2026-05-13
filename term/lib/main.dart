@@ -25,6 +25,15 @@ Future<void> setWindowTitle(String title) async {
   } catch (_) {}
 }
 
+/// Swap the dock icon to a subtly different variant for controller windows.
+/// Called once on TerminalScreen init; the default app icon is the worker
+/// variant, so worker panes don't need to call this.
+Future<void> setDockIcon(String variant) async {
+  try {
+    await _windowChannel.invokeMethod('setDockIcon', variant);
+  } catch (_) {}
+}
+
 String cwdLabel(String cwd) {
   final home = Platform.environment['HOME'];
   if (home != null && cwd.startsWith(home)) {
@@ -37,10 +46,16 @@ String cwdLabel(String cwd) {
 /// reset) from a chunk of pty bytes before they reach xterm.dart. xterm.dart
 /// 4.0 hard-wires SGR-1 to FontWeight.bold with no override knob, and Claude
 /// Code emits SGR-1 on most of its output, so without this filter every
-/// line renders bold. Compound codes like `\x1b[1;31m` (bold red) are
-/// rewritten to `\x1b[31m` (just red) so color is preserved.
+/// line renders bold.
 ///
-/// Bypass with `TERM_KEEP_BOLD=1` if you ever want raw weights back.
+/// HOWEVER: in many terminals, SGR-1 also brightens the basic colors
+/// (30-37 → bright variants 90-97, 40-47 → 100-107). If we naively drop
+/// the `1`, sequences like `\x1b[1;33m` (bold yellow, which Claude uses
+/// for emphasis) decay to `\x1b[33m` (dim yellow), giving the whole UI a
+/// muted/washed-out look. So when `1` is present alongside a basic color,
+/// we PROMOTE the color to bright before dropping the `1`.
+///
+/// Bypass entirely with `TERM_KEEP_BOLD=1` if you ever want raw weights back.
 final _sgrCsi = RegExp(r'\x1B\[([\d;]*)m');
 final _stripBold =
     Platform.environment['TERM_KEEP_BOLD'] != '1'; // default: strip
@@ -50,7 +65,28 @@ String stripSgrBold(String chunk) {
   return chunk.replaceAllMapped(_sgrCsi, (m) {
     final raw = m.group(1) ?? '';
     if (raw.isEmpty) return m.group(0)!; // `\x1b[m` = reset all, keep as-is
-    final kept = raw.split(';').where((p) => p != '1' && p != '22').toList();
+    final params = raw.split(';');
+    final hasBold = params.contains('1');
+    final kept = <String>[];
+    for (final p in params) {
+      if (p == '1' || p == '22') continue; // drop bold + not-bold-reset
+      if (hasBold) {
+        final n = int.tryParse(p);
+        if (n != null) {
+          // Promote basic fg/bg to bright variants so the eye still
+          // perceives "this was meant to stand out".
+          if (n >= 30 && n <= 37) {
+            kept.add((n + 60).toString());
+            continue;
+          }
+          if (n >= 40 && n <= 47) {
+            kept.add((n + 60).toString());
+            continue;
+          }
+        }
+      }
+      kept.add(p);
+    }
     if (kept.isEmpty) return ''; // pure bold/un-bold sequence → drop entirely
     return '\x1B[${kept.join(';')}m';
   });
@@ -76,6 +112,41 @@ Future<void> spawnAnotherTerm() async {
 class SpawnAnotherIntent extends Intent {
   const SpawnAnotherIntent();
 }
+
+/// Terminal color theme — based on xterm.dart's `defaultTheme` but tuned
+/// brighter to match macOS Terminal.app's "Basic" profile readability.
+/// The stock defaultTheme uses #CCCCCC foreground (medium grey) which
+/// reads as washed-out against the #1E1E1E background — even ANSI "white"
+/// at #E5E5E5 is dimmer than what people expect from a terminal. Bumped:
+///   foreground:   #CCCCCC → #FFFFFF (pure white default text)
+///   white (37):   #E5E5E5 → #FFFFFF
+///   brightBlack:  #666666 → #999999 (more readable comments / hint text)
+/// Other ANSI colors stay at the standard VS-Code-derived palette.
+const _termTheme = TerminalTheme(
+  cursor: Color(0xAAAEAFAD),
+  selection: Color(0xAAAEAFAD),
+  foreground: Color(0xFFFFFFFF),
+  background: Color(0xFF000000),
+  black: Color(0xFF000000),
+  red: Color(0xFFCD3131),
+  green: Color(0xFF0DBC79),
+  yellow: Color(0xFFE5E510),
+  blue: Color(0xFF2472C8),
+  magenta: Color(0xFFBC3FBC),
+  cyan: Color(0xFF11A8CD),
+  white: Color(0xFFFFFFFF),
+  brightBlack: Color(0xFF999999),
+  brightRed: Color(0xFFF14C4C),
+  brightGreen: Color(0xFF23D18B),
+  brightYellow: Color(0xFFF5F543),
+  brightBlue: Color(0xFF3B8EEA),
+  brightMagenta: Color(0xFFD670D6),
+  brightCyan: Color(0xFF29B8DB),
+  brightWhite: Color(0xFFFFFFFF),
+  searchHitBackground: Color(0xFFFFFF2B),
+  searchHitBackgroundCurrent: Color(0xFF31FF26),
+  searchHitForeground: Color(0xFF000000),
+);
 
 /// A `Sink&lt;String&gt;` that fires its callback synchronously on every `add` call.
 /// Used to bridge `Utf8Decoder.startChunkedConversion`'s incremental decode
@@ -438,6 +509,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // begin. Workers default to running.
     if (widget.role == Role.controller) {
       _paused = true;
+      // Swap the dock icon to the subtly-different controller variant.
+      // (Workers keep the default app icon, no call needed.)
+      setDockIcon('controller');
     }
     setWindowTitle(_titleString());
     _bootstrap();
@@ -625,21 +699,22 @@ class _TerminalScreenState extends State<TerminalScreen> {
     }
     final batch = _pendingWrite.toString();
     _pendingWrite.clear();
-    final processed = stripSgrBold(batch);
-    if (processed.length <= _maxSyncWriteBytes) {
+    // No bold-strip — pass pty bytes through unchanged. xterm.dart renders
+    // SGR-1 as FontWeight.bold (heavier strokes), which gives Claude's
+    // emphasised text the same "stand out" treatment as macOS Terminal.app.
+    if (batch.length <= _maxSyncWriteBytes) {
       try {
-        _terminal.write(processed);
+        _terminal.write(batch);
       } catch (e) {
         // ignore: avoid_print
         print('[term] terminal.write failed: $e');
       }
       // No manual scroll-to-bottom — xterm.dart's RenderTerminal has its
       // own native _stickToBottom logic that does this correctly and
-      // disengages the moment the user scrolls up by 1px. A second
-      // sticky-bottom layered here just fights user scroll input.
+      // disengages the moment the user scrolls up by 1px.
       return;
     }
-    _writeAsyncInChunks(processed);
+    _writeAsyncInChunks(batch);
   }
 
   Future<void> _writeAsyncInChunks(String text) async {
@@ -817,17 +892,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
                         autofocus: true,
                         backgroundOpacity: 1.0,
                         padding: const EdgeInsets.all(4),
-                        theme: TerminalThemes.defaultTheme,
-                        textStyle: const TerminalStyle(
-                          fontFamily: 'SF Mono',
-                          fontFamilyFallback: [
-                            'Menlo',
-                            'Monaco',
-                            'Courier New',
-                          ],
-                          fontSize: 12,
-                          height: 1.1,
-                        ),
+                        theme: _termTheme,
+                        // Default xterm.dart text style — no font override,
+                        // no size override, no line-height override.
                       ),
                     ),
                   ),

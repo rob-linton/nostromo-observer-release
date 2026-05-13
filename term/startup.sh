@@ -33,8 +33,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$TERM_DIR"
 
 ENV_FILE="$REPO_ROOT/.env"
-APP_BUNDLE_DEBUG="$TERM_DIR/build/macos/Build/Products/Debug/term.app"
-APP_BUNDLE_RELEASE="$TERM_DIR/build/macos/Build/Products/Release/term.app"
+APP_BUNDLE_DEBUG="$TERM_DIR/build/macos/Build/Products/Debug/claudeterminal.app"
+APP_BUNDLE_RELEASE="$TERM_DIR/build/macos/Build/Products/Release/claudeterminal.app"
 
 # --------------------------------------------------------------------------
 # .env loader — same shape as the repo-root startup.sh.
@@ -109,10 +109,10 @@ fi
 # --------------------------------------------------------------------------
 # Optionally kill existing term instances (only if --restart).
 # --------------------------------------------------------------------------
-RUNNING_BEFORE=$(pgrep -fc "term.app/Contents/MacOS/term" 2>/dev/null || echo 0)
+RUNNING_BEFORE=$(pgrep -fc "claudeterminal.app/Contents/MacOS/claudeterminal" 2>/dev/null || echo 0)
 if [ "$RESTART" = "1" ] && [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "--restart: killing $RUNNING_BEFORE existing term instance(s)…"
-  pkill -f "term.app/Contents/MacOS/term" 2>/dev/null || true
+  pkill -f "claudeterminal.app/Contents/MacOS/claudeterminal" 2>/dev/null || true
   sleep 0.3
 elif [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "$RUNNING_BEFORE term instance(s) already running — spawning one more (use --restart to replace)."
@@ -143,7 +143,7 @@ APP_BUNDLE="$(choose_app_bundle)"
 # Launch the binary directly so it inherits this shell's env (PATH).
 # `open <app>` would route through launchd, which strips our PATH.
 # --------------------------------------------------------------------------
-BIN="$APP_BUNDLE/Contents/MacOS/term"
+BIN="$APP_BUNDLE/Contents/MacOS/claudeterminal"
 [ -x "$BIN" ] || { echo "term binary not executable at $BIN" >&2; exit 1; }
 
 echo "launching $BIN"
@@ -159,7 +159,7 @@ if kill -0 "$TERM_PID" 2>/dev/null; then
   echo "  bundle    : $APP_BUNDLE"
   echo "  PATH      : $PATH"
   echo
-  echo "stop:  pkill -f 'term.app/Contents/MacOS/term'"
+  echo "stop:  pkill -f 'claudeterminal.app/Contents/MacOS/claudeterminal'"
 else
   echo "term exited immediately. check Console.app for crash logs." >&2
   exit 1
