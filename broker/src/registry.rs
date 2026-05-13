@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use uuid::Uuid;
 
 const RING_RAW_MAX_BYTES: usize = 1024 * 1024; // 1 MB raw bytes
@@ -79,6 +79,13 @@ pub struct PaneState {
     /// Channel for messages broker -> term. The WS handler owns the receiver.
     /// Wrapped in ArcSwapOption so reconnection can swap in a fresh sender.
     pub ws_in_tx: ArcSwapOption<mpsc::Sender<ServerToTerm>>,
+
+    /// Fired by either the wedge-watchdog or `try_send`-on-channel-full to
+    /// signal the `run_socket` main loop that it should drop the WS and let
+    /// the term reconnect. Installed by `open_ws_channel` and cleared by
+    /// `mark_disconnected`. Wrapped in ArcSwapOption so a reconnect can
+    /// install a fresh Notify without racing the old one.
+    pub force_close: ArcSwapOption<Notify>,
 }
 
 impl PaneState {
@@ -112,6 +119,7 @@ impl PaneState {
             ring_text: Mutex::new(ByteRing::new(RING_TEXT_MAX_BYTES, RING_TEXT_MAX_LINES)),
             screen_text: Mutex::new(String::new()),
             ws_in_tx: ArcSwapOption::from(None),
+            force_close: ArcSwapOption::from(None),
         })
     }
 
@@ -140,18 +148,35 @@ impl PaneState {
             .store(now_millis(), Ordering::Relaxed);
     }
 
-    /// New WS channel; returns the receiver for the handler.
-    pub fn open_ws_channel(&self) -> mpsc::Receiver<ServerToTerm> {
+    /// New WS channel; returns the receiver for the handler. Also installs
+    /// a fresh `force_close` Notify on the pane so the watchdog and
+    /// channel-full path can signal this WS connection specifically.
+    pub fn open_ws_channel(&self) -> (mpsc::Receiver<ServerToTerm>, Arc<Notify>) {
         let (tx, rx) = mpsc::channel(WS_CHANNEL_BUFFER);
         self.ws_in_tx.store(Some(Arc::new(tx)));
+        let notify = Arc::new(Notify::new());
+        self.force_close.store(Some(notify.clone()));
         self.disconnected_at_ms.store(0, Ordering::Relaxed);
-        rx
+        // Reset the term-to-server timer so a freshly reconnected pane gets
+        // the full grace period before the watchdog even considers it stale.
+        self.last_term_to_server_at_ms
+            .store(now_millis(), Ordering::Relaxed);
+        (rx, notify)
     }
 
     pub fn mark_disconnected(&self) {
         self.ws_in_tx.store(None);
+        self.force_close.store(None);
         self.disconnected_at_ms
             .store(now_millis(), Ordering::Relaxed);
+    }
+
+    /// Signal the WS handler to drop the connection at the next select tick.
+    /// Idempotent and safe to call from any task. If no WS is open, no-op.
+    pub fn request_force_close(&self) {
+        if let Some(n) = self.force_close.load_full() {
+            n.notify_one();
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -188,7 +213,23 @@ impl PaneState {
                 pre_send_silence_ms / 1000
             );
         }
-        tx.try_send(msg).map_err(|_| "channel-full")
+        match tx.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Channel-full means the term has been wedged long enough
+                // that 1024 outbound messages have piled up unread. That's
+                // definitive — request a force-close so the WS layer drops
+                // the connection and the term (if its Dart isolate is still
+                // alive enough to notice) can reconnect.
+                tracing::error!(
+                    pane_id = %self.pane_id,
+                    "outbound channel full ({} buffered); force-closing WS so term can reconnect",
+                    WS_CHANNEL_BUFFER
+                );
+                self.request_force_close();
+                Err("channel-full")
+            }
+        }
     }
 }
 
@@ -196,7 +237,18 @@ impl PaneState {
 /// because Claude redraws its status line ~constantly, so an idle pty still
 /// produces continuous Output frames — any silence longer than this on a
 /// connected pane is suspicious.
-const SILENT_PANE_WARN_MS: i64 = 30_000;
+pub(crate) const SILENT_PANE_WARN_MS: i64 = 30_000;
+
+/// Threshold at which the watchdog stops warning and force-closes the WS,
+/// letting the term reconnect from scratch. Greater than `SILENT_PANE_WARN_MS`
+/// so the warn fires first as an early-detection signal; if silence persists
+/// past this, the broker assumes the Dart isolate is wedged and recovers.
+pub(crate) const WEDGE_FORCE_CLOSE_MS: i64 = 90_000;
+
+/// How often the watchdog wakes to evaluate per-pane silence. Cheap (one
+/// atomic load + one branch per pane per interval); 15s gives at most a
+/// ~15s detection latency past `WEDGE_FORCE_CLOSE_MS`.
+pub(crate) const WATCHDOG_INTERVAL_SECS: u64 = 15;
 
 pub struct Registry {
     panes: DashMap<PaneId, Arc<PaneState>>,

@@ -1,8 +1,11 @@
 //! WebSocket handler — bridges the broker registry to a `term` client.
 
 use crate::error::AppError;
-use crate::registry::{PaneId, PaneState, ServerToTerm};
+use crate::registry::{
+    PaneId, PaneState, ServerToTerm, WATCHDOG_INTERVAL_SECS, WEDGE_FORCE_CLOSE_MS,
+};
 use crate::state::AppState;
+use crate::time_util::now_millis;
 
 use axum::{
     extract::{
@@ -16,6 +19,7 @@ use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Message types the term sends to the broker.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -38,6 +42,12 @@ pub enum TermToServer {
     Ready,
     /// User typed a local keystroke (debounced on the term side).
     UserInputMarker,
+    /// Liveness probe sent by the term every ~8s. Has no payload action;
+    /// the act of *receiving* it proves the term's WS-receive isolate
+    /// is alive (i.e. not wedged). Term builds <= 2026-05-13 don't emit
+    /// this; the broker's watchdog falls back to silence-based detection
+    /// in that case, which works equally well for any kind of wedge.
+    Heartbeat,
     /// User toggled paused via Cmd+P. Broker echoes a Paused message back so
     /// the title bar reflects state changes from any source.
     Paused {
@@ -61,7 +71,7 @@ pub async fn ws_handler(
 
 async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, _state: AppState) {
     let (mut tx, mut rx) = socket.split();
-    let mut server_to_term = pane.open_ws_channel();
+    let (mut server_to_term, force_close) = pane.open_ws_channel();
 
     tracing::info!(pane_id=%pane.pane_id, "ws connected");
 
@@ -81,26 +91,68 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, _state: AppState) {
         }
     });
 
-    while let Some(frame) = rx.next().await {
-        let Ok(frame) = frame else {
-            break;
-        };
-        match frame {
-            Message::Text(s) => {
-                if let Err(e) = handle_term_message(&pane, &s).await {
-                    tracing::warn!(pane_id=%pane.pane_id, "ws msg err: {e}");
+    // Wedge watchdog: scans last_term_to_server_at_ms every WATCHDOG_INTERVAL_SECS.
+    // When silence exceeds WEDGE_FORCE_CLOSE_MS on a still-connected WS, the
+    // term's Dart isolate is wedged at the application layer (TCP is fine,
+    // upper layers have stopped). Force-close so the broker can recover; if
+    // the term is alive enough to notice the WS drop, it'll reconnect via
+    // broker_client.dart's `_onWsDone → _scheduleReconnect`. If the isolate
+    // is fully wedged, the broker at least stops wasting effort on a dead
+    // pane and reports it as disconnected.
+    let pane_for_watchdog = pane.clone();
+    let force_close_for_watchdog = force_close.clone();
+    let watchdog = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(WATCHDOG_INTERVAL_SECS));
+        // First tick fires immediately; skip it so we honour the grace
+        // period freshly-reconnected panes get from `open_ws_channel`.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let silence = now_millis().saturating_sub(
+                pane_for_watchdog
+                    .last_term_to_server_at_ms
+                    .load(Ordering::Relaxed),
+            );
+            if silence > WEDGE_FORCE_CLOSE_MS {
+                tracing::error!(
+                    pane_id = %pane_for_watchdog.pane_id,
+                    silent_ms = silence,
+                    threshold_ms = WEDGE_FORCE_CLOSE_MS,
+                    "wedge detected — force-closing WS so term can reconnect"
+                );
+                force_close_for_watchdog.notify_one();
+                return;
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            frame = rx.next() => {
+                let Some(Ok(frame)) = frame else { break; };
+                match frame {
+                    Message::Text(s) => {
+                        if let Err(e) = handle_term_message(&pane, &s).await {
+                            tracing::warn!(pane_id=%pane.pane_id, "ws msg err: {e}");
+                        }
+                    }
+                    Message::Binary(_) => { /* unused for now */ }
+                    Message::Ping(p) => {
+                        // axum handles auto-pongs by default; nothing to do.
+                        drop(p);
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
                 }
             }
-            Message::Binary(_) => { /* unused for now */ }
-            Message::Ping(p) => {
-                // axum handles auto-pongs by default; nothing to do.
-                drop(p);
+            _ = force_close.notified() => {
+                tracing::info!(pane_id=%pane.pane_id, "ws force-close requested (wedge or channel-full)");
+                break;
             }
-            Message::Pong(_) => {}
-            Message::Close(_) => break,
         }
     }
 
+    watchdog.abort();
     send_task.abort();
     pane.mark_disconnected();
     tracing::info!(pane_id=%pane.pane_id, "ws disconnected");
@@ -138,6 +190,12 @@ async fn handle_term_message(pane: &Arc<PaneState>, raw: &str) -> anyhow::Result
         }
         TermToServer::UserInputMarker => {
             pane.mark_user_active();
+        }
+        TermToServer::Heartbeat => {
+            // No-op beyond the bump_term_to_server() call at the top of
+            // this function. The point of the heartbeat is purely to reset
+            // the watchdog's silence timer when a pane has nothing else to
+            // ship (e.g. claude is fully idle and not redrawing).
         }
         TermToServer::Paused { paused } => {
             pane.paused.store(paused, Ordering::Relaxed);

@@ -60,10 +60,19 @@ class BrokerClient {
   WebSocketChannel? _channel;
   StreamSubscription? _wsSub;
   Timer? _reconnectTimer;
+  Timer? _heartbeatTimer;
   int _reconnectAttempt = 0;
   bool _stopped = false;
   DateTime? _lastUserInputAt;
   BrokerConnectionState _currentState = BrokerConnectionState.offline;
+
+  /// Bulletproofing: every `_kHeartbeatInterval` ship a `{type:heartbeat}` so
+  /// the broker's wedge-watchdog has *some* inbound traffic to reset its
+  /// silence timer on, even when claude is fully idle and not producing
+  /// output. If the Dart isolate is wedged, the timer doesn't fire — which
+  /// is exactly the signal the broker uses to decide a force-close is
+  /// warranted. See broker/src/ws.rs::run_socket watchdog.
+  static const Duration _kHeartbeatInterval = Duration(seconds: 8);
 
   final _state = StreamController<BrokerConnectionState>.broadcast();
   final _inbound = StreamController<BrokerInbound>.broadcast();
@@ -172,11 +181,52 @@ class BrokerClient {
         onDone: _onWsDone,
         cancelOnError: false,
       );
+      _startHeartbeat();
     } catch (e) {
       // ignore: avoid_print
       print('[broker] ws connect error: $e');
       _scheduleReconnect();
     }
+  }
+
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(_kHeartbeatInterval, (_) {
+      // No early-return on `_channel == null`: if the channel is gone we
+      // want the underlying `_trySend` to surface that and trigger reconnect.
+      _trySendJson('{"type":"heartbeat"}', 'heartbeat');
+    });
+  }
+
+  /// Single ship-to-WS path. Centralised so any sink failure routes through
+  /// the same reconnect path — preventing the silent-swallow pattern that
+  /// allowed the 2026-05-13 wedge to persist for 26 hours.
+  void _trySendJson(String json, String label) {
+    final ch = _channel;
+    if (ch == null) return;
+    try {
+      ch.sink.add(json);
+    } catch (e) {
+      // ignore: avoid_print
+      print('[broker] sink.add($label) threw: $e — forcing reconnect');
+      _forceLocalReconnect();
+    }
+  }
+
+  /// Local reconnect: cancel current subscription + channel + heartbeat,
+  /// schedule a fresh connect attempt. Called when our outbound sink
+  /// is broken even though `_channel != null` — symptom of a half-broken
+  /// WS that the OS-level TCP doesn't notice.
+  void _forceLocalReconnect() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    _wsSub?.cancel();
+    _wsSub = null;
+    try {
+      _channel?.sink.close();
+    } catch (_) {/* already closed */}
+    _channel = null;
+    if (!_stopped) _scheduleReconnect();
   }
 
   void _onWsMessage(dynamic data) {
@@ -220,6 +270,8 @@ class BrokerClient {
   }
 
   void _onWsDone() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
     _wsSub?.cancel();
     _wsSub = null;
     _channel = null;
@@ -229,35 +281,21 @@ class BrokerClient {
   // ----- Outbound ---------------------------------------------------------
 
   void shipOutput(Uint8List bytes) {
-    final ch = _channel;
-    if (ch == null) return;
-    try {
-      ch.sink.add(jsonEncode({
-        'type': 'output',
-        'bytes_b64': base64.encode(bytes),
-      }));
-    } catch (_) {/* WS drop; reconnect path will fire */}
+    _trySendJson(
+      jsonEncode({'type': 'output', 'bytes_b64': base64.encode(bytes)}),
+      'output',
+    );
   }
 
   void shipScreen(String text, int cols, int rows) {
-    final ch = _channel;
-    if (ch == null) return;
-    try {
-      ch.sink.add(jsonEncode({
-        'type': 'screen',
-        'cols': cols,
-        'rows': rows,
-        'text': text,
-      }));
-    } catch (_) {}
+    _trySendJson(
+      jsonEncode({'type': 'screen', 'cols': cols, 'rows': rows, 'text': text}),
+      'screen',
+    );
   }
 
   void markReady() {
-    final ch = _channel;
-    if (ch == null) return;
-    try {
-      ch.sink.add(jsonEncode({'type': 'ready'}));
-    } catch (_) {}
+    _trySendJson('{"type":"ready"}', 'ready');
   }
 
   /// Debounced on the caller side; we still rate-limit here to avoid
@@ -269,36 +307,31 @@ class BrokerClient {
       return;
     }
     _lastUserInputAt = now;
-    final ch = _channel;
-    if (ch == null) return;
-    try {
-      ch.sink.add(jsonEncode({'type': 'user_input_marker'}));
-    } catch (_) {}
+    _trySendJson('{"type":"user_input_marker"}', 'user_input_marker');
   }
 
   /// Pushes a paused toggle to the broker. Broker stores authoritative state
   /// and echoes back via a Paused inbound — UI listens to that to update.
   void setPausedLocal(bool paused) {
-    final ch = _channel;
-    if (ch == null) return;
-    try {
-      ch.sink.add(jsonEncode({'type': 'paused', 'paused': paused}));
-    } catch (_) {}
+    _trySendJson(
+      jsonEncode({'type': 'paused', 'paused': paused}),
+      'paused',
+    );
   }
 
   void shipResize(int cols, int rows) {
     this.cols = cols;
     this.rows = rows;
-    final ch = _channel;
-    if (ch == null) return;
-    try {
-      ch.sink.add(jsonEncode({'type': 'resize', 'cols': cols, 'rows': rows}));
-    } catch (_) {}
+    _trySendJson(
+      jsonEncode({'type': 'resize', 'cols': cols, 'rows': rows}),
+      'resize',
+    );
   }
 
   Future<void> close() async {
     _stopped = true;
     _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
     await _wsSub?.cancel();
     await _channel?.sink.close();
     await _state.close();
