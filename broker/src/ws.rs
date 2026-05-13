@@ -108,6 +108,9 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, _state: AppState) {
 
 async fn handle_term_message(pane: &Arc<PaneState>, raw: &str) -> anyhow::Result<()> {
     let msg: TermToServer = serde_json::from_str(raw)?;
+    // Any message at all = the term is alive on the WS. Distinct from
+    // `bump_activity` because that's also called after broker→term sends.
+    pane.bump_term_to_server();
     match msg {
         TermToServer::Output { bytes_b64, .. } => {
             use base64::Engine as _;

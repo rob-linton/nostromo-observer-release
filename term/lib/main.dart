@@ -573,7 +573,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _broker?.setPausedLocal(true);
       }
     });
-    _inboundSub = broker.inbound.listen(_onBrokerInbound);
+    _inboundSub = broker.inbound.listen(
+      _onBrokerInbound,
+      // Don't let a thrown handler kill the subscription silently. Without
+      // this, an unhandled exception during pty.write would cancel the
+      // inbound listener while the WS stays connected — broker keeps logging
+      // successful sends and nothing ever reaches the pty. See diagnosis in
+      // broker/src/registry.rs::try_send.
+      onError: (Object e, StackTrace st) {
+        // ignore: avoid_print
+        print('[term] inbound stream error (continuing): $e\n$st');
+        _terminal.write('\r\n[term] inbound stream error: $e\r\n');
+      },
+      cancelOnError: false,
+    );
     setWindowTitle(_titleString());
     _startPty(token);
   }
@@ -754,24 +767,44 @@ class _TerminalScreenState extends State<TerminalScreen> {
   }
 
   void _onBrokerInbound(BrokerInbound msg) {
-    if (msg is InputCmd) {
-      // Broker-injected — write to pty WITHOUT a user_input_marker.
-      final payload = msg.pressEnter ? '${msg.text}\r' : msg.text;
-      _pty?.write(Uint8List.fromList(utf8.encode(payload)));
-    } else if (msg is ControlCmd) {
-      _writeControl(msg.key);
-    } else if (msg is PausedCmd) {
-      if (!mounted) return;
-      setState(() => _paused = msg.paused);
-      setWindowTitle(_titleString());
-    } else if (msg is NotifyCmd) {
-      // v2 sidechannel; render as an inline banner row in the terminal.
-      _terminal.write('\r\n[orchestrator] ${msg.text}\r\n');
-    } else if (msg is ResizeCmd) {
-      _cols = msg.cols;
-      _rows = msg.rows;
-      _terminal.resize(msg.cols, msg.rows);
-      _pty?.resize(msg.rows, msg.cols);
+    // Every branch wrapped because flutter_pty's `write` can throw on a
+    // broken slave fd (EBADF after pty death, EPIPE if the child collected
+    // SIGPIPE, etc). Without the wrap, a throw escapes into the broadcast
+    // stream subscription and we end up in the "broker sending, term not
+    // receiving" state diagnosed in the 2026-05-13 sampleproject2 incident.
+    try {
+      if (msg is InputCmd) {
+        if (_pty == null) {
+          // ignore: avoid_print
+          print('[term] InputCmd received but _pty is null '
+              '(len=${msg.text.length}); pane is connected to broker but pty is dead');
+          _terminal.write(
+              '\r\n[term] dropped broker input: pty is gone — restart this pane\r\n');
+          return;
+        }
+        // Broker-injected — write to pty WITHOUT a user_input_marker.
+        final payload = msg.pressEnter ? '${msg.text}\r' : msg.text;
+        _pty!.write(Uint8List.fromList(utf8.encode(payload)));
+      } else if (msg is ControlCmd) {
+        _writeControl(msg.key);
+      } else if (msg is PausedCmd) {
+        if (!mounted) return;
+        setState(() => _paused = msg.paused);
+        setWindowTitle(_titleString());
+      } else if (msg is NotifyCmd) {
+        // v2 sidechannel; render as an inline banner row in the terminal.
+        _terminal.write('\r\n[orchestrator] ${msg.text}\r\n');
+      } else if (msg is ResizeCmd) {
+        _cols = msg.cols;
+        _rows = msg.rows;
+        _terminal.resize(msg.cols, msg.rows);
+        _pty?.resize(msg.rows, msg.cols);
+      }
+    } catch (e, st) {
+      // ignore: avoid_print
+      print('[term] _onBrokerInbound handler threw: $e\n$st');
+      _terminal.write(
+          '\r\n[term] broker message handler error: $e — restart this pane if input is stuck\r\n');
     }
   }
 
@@ -793,7 +826,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
       default:
         return;
     }
-    _pty?.write(Uint8List.fromList(utf8.encode(bytes)));
+    if (_pty == null) {
+      // ignore: avoid_print
+      print('[term] ControlCmd $key received but _pty is null');
+      return;
+    }
+    _pty!.write(Uint8List.fromList(utf8.encode(bytes)));
   }
 
   void _togglePauseLocal() {

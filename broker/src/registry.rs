@@ -58,6 +58,13 @@ pub struct PaneState {
     pub user_active_until_ms: AtomicI64,
 
     pub last_activity_at_ms: AtomicI64,
+    /// Last time the broker received ANY message from the term over the
+    /// WS. Distinct from `last_activity_at_ms` because that field is bumped
+    /// by outbound sends too (see routes.rs after try_send), so it can't tell
+    /// us whether the term is actually still alive on the other end.
+    /// Used by `try_send` to flag the "WS connected but term not consuming"
+    /// failure mode where the Flutter app's inbound handler has wedged.
+    pub last_term_to_server_at_ms: AtomicI64,
     /// 0 = connected, otherwise epoch ms when WS dropped.
     pub disconnected_at_ms: AtomicI64,
     pub dropped_output_frames: AtomicU64,
@@ -97,6 +104,7 @@ impl PaneState {
             paused: AtomicBool::new(false),
             user_active_until_ms: AtomicI64::new(0),
             last_activity_at_ms: AtomicI64::new(now),
+            last_term_to_server_at_ms: AtomicI64::new(now),
             disconnected_at_ms: AtomicI64::new(0),
             dropped_output_frames: AtomicU64::new(0),
             seq: AtomicU64::new(0),
@@ -123,6 +131,15 @@ impl PaneState {
             .store(now_millis(), Ordering::Relaxed);
     }
 
+    /// Called from the WS receive path (`ws.rs::handle_term_message`) on
+    /// every message the term sends us. Separate from `bump_activity` so
+    /// `try_send` can detect a one-way-flow wedge (broker sending, term not
+    /// responding with anything — neither output nor user-input markers).
+    pub fn bump_term_to_server(&self) {
+        self.last_term_to_server_at_ms
+            .store(now_millis(), Ordering::Relaxed);
+    }
+
     /// New WS channel; returns the receiver for the handler.
     pub fn open_ws_channel(&self) -> mpsc::Receiver<ServerToTerm> {
         let (tx, rx) = mpsc::channel(WS_CHANNEL_BUFFER);
@@ -145,9 +162,41 @@ impl PaneState {
         let Some(tx) = self.ws_in_tx.load_full() else {
             return Err("disconnected");
         };
+        // Diagnostic: if we're about to push an Input or Control to a pane
+        // that's been silent on its inbound WS for a long time, that's the
+        // signature of a wedged Flutter receive/pty-write path — WS is open
+        // (TCP) but the term isn't actually consuming. Audit log shows the
+        // send "succeeded" while in practice no bytes reach the pty. Naturally
+        // rate-limited by the orchestrator's tick cadence (~2 min), so no
+        // explicit debounce.
+        let pre_send_silence_ms =
+            now_millis().saturating_sub(self.last_term_to_server_at_ms.load(Ordering::Relaxed));
+        if matches!(
+            msg,
+            ServerToTerm::Input { .. } | ServerToTerm::Control { .. }
+        ) && pre_send_silence_ms > SILENT_PANE_WARN_MS
+        {
+            tracing::warn!(
+                pane_id = %self.pane_id,
+                silent_ms = pre_send_silence_ms,
+                kind = match &msg {
+                    ServerToTerm::Input { .. } => "input",
+                    ServerToTerm::Control { .. } => "control",
+                    _ => unreachable!(),
+                },
+                "broker→term send to a pane that hasn't sent any WS message in {}s; term-side may be wedged (restart this pane if input never appears)",
+                pre_send_silence_ms / 1000
+            );
+        }
         tx.try_send(msg).map_err(|_| "channel-full")
     }
 }
+
+/// Threshold for the wedged-term diagnostic in `try_send`. Picked at 30s
+/// because Claude redraws its status line ~constantly, so an idle pty still
+/// produces continuous Output frames — any silence longer than this on a
+/// connected pane is suspicious.
+const SILENT_PANE_WARN_MS: i64 = 30_000;
 
 pub struct Registry {
     panes: DashMap<PaneId, Arc<PaneState>>,
