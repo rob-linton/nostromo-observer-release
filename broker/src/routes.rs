@@ -30,9 +30,24 @@ pub fn build_router(state: AppState) -> Router {
     // MCP service is a tower::Service. Wrap in same bearer + Host middleware
     // via the authed router below.
     let mcp_state = state.clone();
+
+    // rmcp default SessionConfig.keep_alive is 300 s (5 minutes). That's
+    // shorter than `/super-tick`'s 10-minute worst-case runtime, so the
+    // session gets killed mid-/super-tick and the next `/tick` lands a
+    // "Session not found" error. Bump to 1 hour: covers /super-tick with
+    // generous margin and aligns with the hourly /super-tick loop interval.
+    // Side effect: dead clients linger up to 1 h in broker memory before
+    // GC. For single-user local setup this is negligible (a few KB per
+    // dead session).
+    let session_manager = {
+        let mut mgr = LocalSessionManager::default();
+        mgr.session_config.keep_alive = Some(std::time::Duration::from_secs(3600));
+        mgr
+    };
+
     let mcp_service = StreamableHttpService::new(
         move || Ok(TermBroker::new(mcp_state.clone())),
-        LocalSessionManager::default().into(),
+        session_manager.into(),
         StreamableHttpServerConfig::default(),
     );
 
