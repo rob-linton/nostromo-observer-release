@@ -596,9 +596,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
     try {
       _pty = Pty.start(
         'claude',
-        arguments: widget.role == Role.worker
-            ? const ['--dangerously-skip-permissions']
-            : const [],
+        // Both workers and the controller spawn in bypass-permissions mode
+        // so the orchestrator's /tick loop never stalls on a permission prompt.
+        arguments: const ['--dangerously-skip-permissions'],
         workingDirectory: widget.cwd,
         environment: buildEnvAllowlist(
           paneId: paneId,
