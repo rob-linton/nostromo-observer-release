@@ -438,7 +438,10 @@ class _BusSidebarState extends State<BusSidebar>
               style: _style(color: isSelf ? _bright : _base, size: 11),
               children: [
                 TextSpan(text: ' $glyph ', style: _style(color: color, size: 11, glow: 6)),
-                TextSpan(text: e.label.padRight(10).substring(0, 10)),
+                TextSpan(
+                    text: e.label.length > 16
+                        ? e.label.substring(0, 16)
+                        : e.label.padRight(13)),
                 TextSpan(text: ' $st ', style: _style(color: _dim, size: 11)),
                 TextSpan(text: 'ack#${e.lastBusAckId}', style: _style(color: _dim, size: 10)),
                 if (e.busQueueLen > 0)
