@@ -794,6 +794,22 @@ class _TerminalScreenState extends State<TerminalScreen> {
       } else if (msg is NotifyCmd) {
         // v2 sidechannel; render as an inline banner row in the terminal.
         _terminal.write('\r\n[orchestrator] ${msg.text}\r\n');
+      } else if (msg is BusEventCmd) {
+        // Broker-native bus coordination event. Inject as a `[bus]`-prefixed
+        // line so the receiving Claude session knows it's a coordination
+        // message (not operator input), submitted like an InputCmd. Then ack
+        // so the broker marks it delivered and stops re-queuing it.
+        if (_pty == null) {
+          // ignore: avoid_print
+          print('[term] BusEventCmd received but _pty is null '
+              '(id=${msg.id}); cannot inject — broker will keep it queued until reack');
+          // Do NOT ack: leaving it unacked lets the broker redeliver after a
+          // pty/pane restart rather than silently losing the event.
+          return;
+        }
+        final line = '[bus] ${msg.from}/${msg.kind}: ${msg.payload}';
+        _pty!.write(Uint8List.fromList(utf8.encode('$line\r')));
+        _broker?.sendBusAck(msg.id);
       } else if (msg is ResizeCmd) {
         _cols = msg.cols;
         _rows = msg.rows;

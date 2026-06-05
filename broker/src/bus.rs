@@ -1,0 +1,477 @@
+//! Broker-native push bus.
+//!
+//! Replaces the old crude "shared file each term polls with a Claude shell
+//! monitor" coordination channel (which silently missed events — see the
+//! `feedback_orchestrator_handoff_relay` memory) with reliable server-side
+//! delivery over the WebSocket the broker already holds to every term.
+//!
+//! Flow: the controller calls `publish_bus_event` (MCP) → the broker stamps a
+//! monotonic `id` + `from`, records the event to a durable jsonl + an in-memory
+//! ring (for `read_bus`), then pushes a `ServerToTerm::BusEvent` down each
+//! target worker pane's existing channel. If a pane is disconnected or blocked
+//! by a send-guard, the event is **queued** per-pane and flushed by the sweeper
+//! once the pane clears its guards / reconnects — so events are never silently
+//! missed. The term replies `TermToServer::BusAck { id }`; the broker advances
+//! `last_bus_ack_id` and drops acked events from the queue.
+//!
+//! Injection safety: delivering a bus event into a pane's pty is functionally a
+//! `send_input`, so it inherits the exact same `check_send_guards` precedence
+//! (role / inactive-controller / paused / user_active / ready) and is audited.
+//! Only the controller has MCP access, so only the controller can publish;
+//! workers receive deliveries but cannot inject into each other. The term
+//! prefixes every delivered line with a literal `[bus]` token so the receiving
+//! Claude session knows it's a coordination message, not operator input.
+
+use crate::audit::{blake3_hex, AuditKind, AuditRow};
+use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};
+use crate::state::AppState;
+use crate::time_util::{local_date_yyyy_mm_dd, now_millis};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Per-pane undelivered-queue cap. Oldest dropped (with a logged warning) when
+/// exceeded — a wedged pane can't grow broker memory without bound.
+pub const BUS_QUEUE_MAX: usize = 200;
+/// Queued events older than this are discarded on the next flush — a pane that
+/// has been gone for a day doesn't get a stale flood when it returns.
+pub const BUS_QUEUE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// How many recent events `read_bus` can surface from the in-memory ring.
+pub const BUS_RING_MAX: usize = 1000;
+/// Sweeper cadence: how often the broker retries queued deliveries.
+pub const BUS_SWEEP_INTERVAL_SECS: u64 = 3;
+
+/// One coordination event. `id` is broker-assigned and strictly monotonic so a
+/// reconnecting pane can dedup by comparing against its `last_bus_ack_id`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BusEnvelope {
+    pub id: u64,
+    pub from: String,
+    pub kind: String,
+    pub payload: String,
+    pub ts_ms: i64,
+}
+
+/// Where a publish should be delivered.
+pub enum BusTarget {
+    /// Every connected/queued worker pane.
+    Broadcast,
+    /// A single pane by id.
+    Pane(PaneId),
+    /// Every worker pane whose `label` matches (handles sibling clones sharing
+    /// a label, though labels are normally unique).
+    Label(String),
+}
+
+impl BusTarget {
+    /// Parse the MCP `to` argument: `"broadcast"` | a pane UUID | a label.
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("broadcast") {
+            BusTarget::Broadcast
+        } else if let Ok(id) = s.parse::<PaneId>() {
+            BusTarget::Pane(id)
+        } else {
+            BusTarget::Label(s.to_string())
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            BusTarget::Broadcast => "broadcast".to_string(),
+            BusTarget::Pane(id) => id.to_string(),
+            BusTarget::Label(l) => format!("label:{l}"),
+        }
+    }
+}
+
+pub struct Bus {
+    next_id: AtomicU64,
+    ring: Mutex<VecDeque<BusEnvelope>>,
+    log: BusLog,
+}
+
+impl Bus {
+    pub fn new(base_dir: PathBuf) -> Self {
+        Self {
+            // Start at 1 so 0 is a sentinel meaning "no event acked yet".
+            next_id: AtomicU64::new(1),
+            ring: Mutex::new(VecDeque::new()),
+            log: BusLog::new(base_dir),
+        }
+    }
+
+    /// Allocate an id, append to the durable log + in-memory ring, return the
+    /// stamped envelope. Does not deliver — that's `publish`.
+    async fn record(&self, from: String, kind: String, payload: String) -> BusEnvelope {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let env = BusEnvelope {
+            id,
+            from,
+            kind,
+            payload,
+            ts_ms: now_millis(),
+        };
+        {
+            let mut ring = self.ring.lock().await;
+            ring.push_back(env.clone());
+            while ring.len() > BUS_RING_MAX {
+                ring.pop_front();
+            }
+        }
+        self.log.append(&env).await;
+        env
+    }
+
+    /// Events in the ring with `id > since_id`, oldest first.
+    pub async fn read_since(&self, since_id: u64) -> Vec<BusEnvelope> {
+        self.ring
+            .lock()
+            .await
+            .iter()
+            .filter(|e| e.id > since_id)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Publish + best-effort immediate delivery. Returns a JSON summary the MCP
+/// tool hands back to the controller.
+pub async fn publish(
+    state: &AppState,
+    from: String,
+    to: BusTarget,
+    kind: String,
+    payload: String,
+) -> Value {
+    let env = state.bus.record(from.clone(), kind.clone(), payload.clone()).await;
+
+    let target_desc = to.describe();
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind: AuditKind::BusPublish,
+            caller_addr: "127.0.0.1",
+            caller_pane_id: None,
+            target_pane_id: Some(&target_desc),
+            role: None,
+            payload_len: Some(env.payload.len()),
+            payload_blake3: Some(blake3_hex(env.payload.as_bytes())),
+            guard_rejection: None,
+        })
+        .await;
+
+    // Resolve targets. Bus events are worker coordination only — never inject
+    // into a controller (check_send_guards would reject role=controller anyway,
+    // but skipping here avoids queueing-forever on a controller target).
+    let targets: Vec<Arc<PaneState>> = match &to {
+        BusTarget::Broadcast => state
+            .registry
+            .iter()
+            .filter(|p| p.role == Role::Worker)
+            .collect(),
+        BusTarget::Pane(id) => state.registry.get(id).into_iter().collect(),
+        BusTarget::Label(l) => state
+            .registry
+            .iter()
+            .filter(|p| p.role == Role::Worker && &p.label == l)
+            .collect(),
+    };
+
+    let mut delivered = Vec::new();
+    let mut queued = Vec::new();
+    let mut skipped = Vec::new();
+    for pane in targets {
+        if pane.role == Role::Controller {
+            skipped.push(pane.label.clone());
+            continue;
+        }
+        if try_deliver(state, &pane, &env).await {
+            delivered.push(pane.label.clone());
+        } else {
+            enqueue(&pane, &env).await;
+            queued.push(pane.label.clone());
+        }
+    }
+
+    json!({
+        "id": env.id,
+        "from": env.from,
+        "kind": env.kind,
+        "delivered": delivered,
+        "queued": queued,
+        "skipped": skipped,
+    })
+}
+
+/// Attempt a single immediate delivery. Returns true if the event reached the
+/// pane's channel (or was already acked); false if it should be queued.
+async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope) -> bool {
+    if check_send_guards(&state.registry, pane, None).is_err() {
+        return false;
+    }
+    // Already handled by this pane (e.g. a duplicate publish path) — nothing to do.
+    if env.id <= pane.last_bus_ack_id.load(Ordering::Relaxed) {
+        return true;
+    }
+    match pane.try_send(ServerToTerm::BusEvent {
+        id: env.id,
+        from: env.from.clone(),
+        kind: env.kind.clone(),
+        payload: env.payload.clone(),
+    }) {
+        Ok(()) => {
+            pane.bump_activity();
+            audit_deliver(state, pane, env).await;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Append to the pane's undelivered queue, deduped by id and bounded.
+async fn enqueue(pane: &Arc<PaneState>, env: &BusEnvelope) {
+    let mut q = pane.bus_queue.lock().await;
+    if q.iter().any(|e| e.id == env.id) {
+        return;
+    }
+    q.push_back(env.clone());
+    while q.len() > BUS_QUEUE_MAX {
+        if let Some(dropped) = q.pop_front() {
+            tracing::warn!(
+                pane_id = %pane.pane_id,
+                dropped_id = dropped.id,
+                "bus queue full ({BUS_QUEUE_MAX}); dropping oldest undelivered event"
+            );
+        }
+    }
+}
+
+/// Flush one pane's queue: drop acked/expired events, then deliver in order
+/// until the channel rejects or the queue empties. Called by the sweeper.
+pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
+    let acked = pane.last_bus_ack_id.load(Ordering::Relaxed);
+    let now = now_millis();
+    {
+        let mut q = pane.bus_queue.lock().await;
+        q.retain(|e| e.id > acked && (now - e.ts_ms) < BUS_QUEUE_TTL_MS);
+        if q.is_empty() {
+            return;
+        }
+    }
+    // Re-check guards once before draining; if blocked, leave the queue intact.
+    if check_send_guards(&state.registry, pane, None).is_err() {
+        return;
+    }
+    loop {
+        let next = {
+            let q = pane.bus_queue.lock().await;
+            q.front().cloned()
+        };
+        let Some(env) = next else { break };
+        match pane.try_send(ServerToTerm::BusEvent {
+            id: env.id,
+            from: env.from.clone(),
+            kind: env.kind.clone(),
+            payload: env.payload.clone(),
+        }) {
+            Ok(()) => {
+                pane.bump_activity();
+                audit_deliver(state, pane, &env).await;
+                let mut q = pane.bus_queue.lock().await;
+                // Pop only if it's still the front (it will be — single sweeper).
+                if q.front().map(|e| e.id) == Some(env.id) {
+                    q.pop_front();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn audit_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope) {
+    let target = pane.pane_id.to_string();
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind: AuditKind::BusDeliver,
+            caller_addr: "127.0.0.1",
+            caller_pane_id: None,
+            target_pane_id: Some(&target),
+            role: Some(match pane.role {
+                Role::Worker => "worker",
+                Role::Controller => "controller",
+            }),
+            payload_len: Some(env.payload.len()),
+            payload_blake3: Some(blake3_hex(env.payload.as_bytes())),
+            guard_rejection: None,
+        })
+        .await;
+}
+
+// ----- durable jsonl ------------------------------------------------------
+
+/// `~/.nostromo-review-term/bus-YYYY-MM-DD.jsonl`, one event per line, daily rollover.
+/// Created under the global `umask(0o077)` so the file is mode 0600 like the
+/// other broker state files.
+struct BusLog {
+    base_dir: PathBuf,
+    handle: Mutex<Option<(String, tokio::fs::File)>>,
+}
+
+impl BusLog {
+    fn new(base_dir: PathBuf) -> Self {
+        Self {
+            base_dir,
+            handle: Mutex::new(None),
+        }
+    }
+
+    async fn append(&self, env: &BusEnvelope) {
+        let line = match serde_json::to_string(env) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("bus log: serialize failed: {e}");
+                return;
+            }
+        };
+        if let Err(e) = self.append_line(line).await {
+            tracing::warn!("bus log: write failed: {e}");
+        }
+    }
+
+    async fn append_line(&self, line: String) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let date = local_date_yyyy_mm_dd();
+        let mut guard = self.handle.lock().await;
+        let need_open = !matches!(guard.as_ref(), Some((d, _)) if d == &date);
+        if need_open {
+            let path = self.base_dir.join(format!("bus-{date}.jsonl"));
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let f = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .await?;
+            *guard = Some((date.clone(), f));
+        }
+        let (_, file) = guard.as_mut().unwrap();
+        file.write_all(line.as_bytes()).await?;
+        file.write_all(b"\n").await?;
+        file.flush().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Role;
+
+    fn test_state() -> AppState {
+        AppState::for_test()
+    }
+
+    fn mk_worker(state: &AppState, label: &str) -> Arc<PaneState> {
+        let pane = PaneState::new(Role::Worker, label.into(), "/tmp".into(), 80, 24, "tok".into());
+        state.registry.insert(pane.clone());
+        pane
+    }
+
+    #[tokio::test]
+    async fn publish_queues_when_pane_disconnected_and_flushes_on_connect() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed); // ready, but no WS channel open
+
+        // No WS open → try_send fails → event queues.
+        let res = publish(
+            &state,
+            "controller".into(),
+            BusTarget::Pane(w.pane_id),
+            "git_pull".into(),
+            "pull please".into(),
+        )
+        .await;
+        assert_eq!(res["queued"].as_array().unwrap().len(), 1);
+        assert_eq!(res["delivered"].as_array().unwrap().len(), 0);
+        assert_eq!(w.bus_queue.lock().await.len(), 1);
+
+        // Open a channel (simulating WS connect) and flush.
+        let (mut rx, _notify) = w.open_ws_channel();
+        flush_pane(&state, &w).await;
+        assert_eq!(w.bus_queue.lock().await.len(), 0, "queue drained on connect");
+        let got = rx.try_recv().expect("event delivered to channel");
+        assert!(matches!(got, ServerToTerm::BusEvent { .. }));
+    }
+
+    #[tokio::test]
+    async fn acked_event_not_redelivered() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        let (_rx, _n) = w.open_ws_channel();
+
+        let res = publish(
+            &state,
+            "controller".into(),
+            BusTarget::Pane(w.pane_id),
+            "k".into(),
+            "p".into(),
+        )
+        .await;
+        let id = res["id"].as_u64().unwrap();
+        // Term acks.
+        w.last_bus_ack_id.store(id, Ordering::Relaxed);
+
+        // A stale re-queue of the same id must not redeliver.
+        enqueue(&w, &BusEnvelope { id, from: "c".into(), kind: "k".into(), payload: "p".into(), ts_ms: now_millis() }).await;
+        flush_pane(&state, &w).await;
+        assert_eq!(w.bus_queue.lock().await.len(), 0, "acked event dropped on flush");
+    }
+
+    #[tokio::test]
+    async fn guarded_pane_queues_not_delivers() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        // ready=false → NotReady guard → must queue, never deliver.
+        let (_rx, _n) = w.open_ws_channel();
+        let res = publish(
+            &state,
+            "controller".into(),
+            BusTarget::Broadcast,
+            "k".into(),
+            "p".into(),
+        )
+        .await;
+        assert_eq!(res["delivered"].as_array().unwrap().len(), 0);
+        assert_eq!(res["queued"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn queue_is_bounded() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        for i in 0..(BUS_QUEUE_MAX + 50) {
+            enqueue(
+                &w,
+                &BusEnvelope {
+                    id: i as u64 + 1,
+                    from: "c".into(),
+                    kind: "k".into(),
+                    payload: "p".into(),
+                    ts_ms: now_millis(),
+                },
+            )
+            .await;
+        }
+        assert_eq!(w.bus_queue.lock().await.len(), BUS_QUEUE_MAX);
+    }
+}

@@ -1,6 +1,7 @@
 //! `AppState` — shared state injected into every axum handler.
 
 use crate::audit::AuditLog;
+use crate::bus::Bus;
 use crate::registry::Registry;
 use crate::time_util::now_millis;
 
@@ -18,6 +19,7 @@ pub struct AppState {
 pub struct AppStateInner {
     pub registry: Registry,
     pub audit: AuditLog,
+    pub bus: Bus,
     pub token: String,
     pub token_path: PathBuf,
     pub started_at_ms: i64,
@@ -47,16 +49,35 @@ impl AppState {
         let token = load_or_generate_token(&token_path)?;
 
         let audit = AuditLog::new(dir.clone());
+        let bus = Bus::new(dir.clone());
 
         Ok(AppState {
             inner: Arc::new(AppStateInner {
                 registry: Registry::new(),
                 audit,
+                bus,
                 token,
                 token_path,
                 started_at_ms: now_millis(),
             }),
         })
+    }
+
+    /// In-memory state for unit tests — writes audit/bus logs under a temp dir
+    /// (never the real `~/.nostromo-review-term`). No token file is created.
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        let dir = std::env::temp_dir().join("observer-term-test");
+        AppState {
+            inner: Arc::new(AppStateInner {
+                registry: Registry::new(),
+                audit: AuditLog::new(dir.clone()),
+                bus: Bus::new(dir),
+                token: "test-token".into(),
+                token_path: PathBuf::from("/dev/null"),
+                started_at_ms: now_millis(),
+            }),
+        }
     }
 }
 

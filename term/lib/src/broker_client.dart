@@ -46,6 +46,17 @@ class ResizeCmd extends BrokerInbound {
   ResizeCmd(this.cols, this.rows);
 }
 
+/// A broker-native bus coordination event. The term injects it into the pty as
+/// a `[bus]`-prefixed line and replies with a bus_ack so the broker marks it
+/// delivered (and stops re-queuing it on reconnect).
+class BusEventCmd extends BrokerInbound {
+  final int id;
+  final String from;
+  final String kind;
+  final String payload;
+  BusEventCmd(this.id, this.from, this.kind, this.payload);
+}
+
 class BrokerClient {
   final String baseUrl;
   final String token;
@@ -257,6 +268,14 @@ class BrokerClient {
             (msg['rows'] as num?)?.toInt() ?? rows,
           ));
           break;
+        case 'bus_event':
+          _inbound.add(BusEventCmd(
+            (msg['id'] as num?)?.toInt() ?? 0,
+            (msg['from'] as String?) ?? '',
+            (msg['kind'] as String?) ?? '',
+            (msg['payload'] as String?) ?? '',
+          ));
+          break;
       }
     } catch (e) {
       // ignore: avoid_print
@@ -317,6 +336,12 @@ class BrokerClient {
       jsonEncode({'type': 'paused', 'paused': paused}),
       'paused',
     );
+  }
+
+  /// Acknowledge a delivered bus event so the broker advances last_bus_ack_id
+  /// and drops it from this pane's undelivered queue.
+  void sendBusAck(int id) {
+    _trySendJson(jsonEncode({'type': 'bus_ack', 'id': id}), 'bus_ack');
   }
 
   void shipResize(int cols, int rows) {

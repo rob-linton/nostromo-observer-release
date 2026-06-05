@@ -3,6 +3,7 @@
 //! calls rather than `Bash + curl`. Mounted at `/mcp` (streamable HTTP).
 
 use crate::audit::{blake3_hex, AuditKind, AuditRow};
+use crate::bus::{self, BusTarget};
 use crate::error::GuardRejection;
 use crate::registry::{check_send_guards, PaneId, Role, ServerToTerm};
 use crate::state::AppState;
@@ -71,6 +72,24 @@ pub struct SetPausedArgs {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PublishBusArgs {
+    /// Target: "broadcast" (all worker panes), a pane_id, or a label.
+    pub to: String,
+    /// Short event kind, e.g. "git_push", "memory_new", "heads_up".
+    pub kind: String,
+    /// The coordination message. Delivered into the target pane(s) as a
+    /// `[bus]`-prefixed line and submitted, so the receiving Claude reads it.
+    pub payload: String,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ReadBusArgs {
+    /// Return only events with id greater than this (default 0 = all in ring).
+    #[serde(default)]
+    pub since_id: Option<u64>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -119,6 +138,8 @@ impl TermBroker {
                 "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
                 "dropped_output_frames": p.dropped_output_frames.load(Ordering::Relaxed),
                 "connected": p.is_connected(),
+                "bus_subscribed": p.is_connected(),
+                "last_bus_ack_id": p.last_bus_ack_id.load(Ordering::Relaxed),
             })
         }).collect();
         Ok(CallToolResult::success(vec![Content::text(
@@ -316,11 +337,46 @@ impl TermBroker {
             "user_active": ua > now_millis(),
             "user_active_until_ms": if ua > 0 { Some(ua) } else { None },
             "connected": pane.is_connected(),
+            "bus_subscribed": pane.is_connected(),
+            "last_bus_ack_id": pane.last_bus_ack_id.load(Ordering::Relaxed),
             "label": pane.label,
             "cwd": pane.cwd,
         });
         Ok(CallToolResult::success(vec![Content::text(
             body.to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Publish a coordination event onto the broker-native bus. to: 'broadcast' | pane_id | label. The event is pushed over each target worker's live WebSocket and injected as a '[bus]'-prefixed line (same guards as send_input: skips controller/paused/user_active/not-ready targets — those get QUEUED and delivered when the pane clears/reconnects, never silently dropped). Controller-only (workers have no MCP). Returns {id, delivered:[labels], queued:[labels], skipped:[labels]}."
+    )]
+    async fn publish_bus_event(
+        &self,
+        Parameters(args): Parameters<PublishBusArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let from = self
+            .state
+            .registry
+            .active_controller()
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| "controller".into());
+        let target = BusTarget::parse(&args.to);
+        let res = bus::publish(&self.state, from, target, args.kind, args.payload).await;
+        Ok(CallToolResult::success(vec![Content::text(
+            res.to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Read recent bus events from the broker's in-memory ring (newest publishes last). since_id filters to events newer than a given id. Returns a JSON array of {id, from, kind, payload, ts_ms}. Use to inspect what coordination events have been published; workers receive their own deliveries directly over the WS."
+    )]
+    async fn read_bus(
+        &self,
+        Parameters(args): Parameters<ReadBusArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let events = self.state.bus.read_since(args.since_id.unwrap_or(0)).await;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&events).unwrap_or_else(|_| "[]".into()),
         )]))
     }
 
@@ -386,9 +442,11 @@ impl ServerHandler for TermBroker {
             .with_instructions(
                 "Tools for the orchestrator controller: list_panes, read_screen, \
                  read_scrollback, send_input, send_control, set_pane_paused, \
-                 get_pane_status. All send_* tools refuse on controller targets, \
+                 get_pane_status, publish_bus_event, read_bus. All send_* tools \
+                 and bus deliveries refuse on controller targets, \
                  inactive-controller callers, paused panes, user-active panes, \
-                 and not-ready panes.",
+                 and not-ready panes (bus events queue instead of dropping). \
+                 list_panes/get_pane_status report bus_subscribed + last_bus_ack_id.",
             )
     }
 }

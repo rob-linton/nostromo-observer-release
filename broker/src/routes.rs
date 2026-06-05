@@ -460,6 +460,8 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
         "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
         "disconnected_at_ms": if dc_ms > 0 { Some(dc_ms) } else { None },
         "connected": p.is_connected(),
+        "bus_subscribed": p.is_connected(),
+        "last_bus_ack_id": p.last_bus_ack_id.load(Ordering::Relaxed),
         "dropped_output_frames": p.dropped_output_frames.load(Ordering::Relaxed),
     })
 }

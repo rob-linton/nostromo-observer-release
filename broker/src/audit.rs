@@ -17,6 +17,10 @@ pub enum AuditKind {
     SendControl,
     SetPaused,
     GuardRejection,
+    /// A bus event was published by the controller (one row per publish).
+    BusPublish,
+    /// A bus event was delivered into a pane's channel (one row per pane).
+    BusDeliver,
 }
 
 #[derive(Debug, Serialize)]

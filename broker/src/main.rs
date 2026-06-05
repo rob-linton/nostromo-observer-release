@@ -6,6 +6,7 @@
 
 mod audit;
 mod auth;
+mod bus;
 mod error;
 mod mcp;
 mod registry;
@@ -84,6 +85,26 @@ async fn async_main() -> anyhow::Result<()> {
             let purged = purge_state.registry.purge_stale();
             if purged > 0 {
                 tracing::info!("purged {purged} stale pane(s)");
+            }
+        }
+    });
+
+    // Background task: every few seconds, retry delivery of any queued bus
+    // events to panes that were disconnected or guard-blocked when the event
+    // was published. This is the reliability win over the old file-poll bus —
+    // a pane that reconnects/clears its guards gets its backlog, in order,
+    // exactly once (deduped by last_bus_ack_id). Cheap: a no-op lock+retain
+    // per pane when the queue is empty.
+    let bus_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(bus::BUS_SWEEP_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            for pane in bus_state.registry.iter() {
+                bus::flush_pane(&bus_state, &pane).await;
             }
         }
     });

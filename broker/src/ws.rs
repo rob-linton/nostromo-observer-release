@@ -57,6 +57,11 @@ pub enum TermToServer {
         cols: u16,
         rows: u16,
     },
+    /// Term confirms it received + injected a bus event. Advances the pane's
+    /// `last_bus_ack_id` so the broker stops considering that event undelivered.
+    BusAck {
+        id: u64,
+    },
 }
 
 pub async fn ws_handler(
@@ -206,6 +211,15 @@ async fn handle_term_message(pane: &Arc<PaneState>, raw: &str) -> anyhow::Result
         TermToServer::Resize { cols, rows } => {
             pane.cols.store(cols as i64, Ordering::Relaxed);
             pane.rows.store(rows as i64, Ordering::Relaxed);
+        }
+        TermToServer::BusAck { id } => {
+            // Advance the high-water mark (monotonic; ignore out-of-order/dup
+            // acks) and drop everything acked from the undelivered queue.
+            let prev = pane.last_bus_ack_id.load(Ordering::Relaxed);
+            if id > prev {
+                pane.last_bus_ack_id.store(id, Ordering::Relaxed);
+            }
+            pane.bus_queue.lock().await.retain(|e| e.id > id);
         }
     }
     Ok(())

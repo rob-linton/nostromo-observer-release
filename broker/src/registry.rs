@@ -1,5 +1,6 @@
 //! Pane registry. Owns the in-memory state for every active term pane.
 
+use crate::bus::BusEnvelope;
 use crate::error::GuardRejection;
 use crate::storage::ByteRing;
 use crate::time_util::now_millis;
@@ -8,6 +9,7 @@ use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -36,6 +38,14 @@ pub enum ServerToTerm {
     Paused { paused: bool },
     Notify { text: String },
     Resize { cols: u16, rows: u16 },
+    /// A coordination event from the broker-native bus. The term injects it
+    /// into the pty as a `[bus]`-prefixed line and replies with `BusAck { id }`.
+    BusEvent {
+        id: u64,
+        from: String,
+        kind: String,
+        payload: String,
+    },
 }
 
 pub type PaneId = Uuid;
@@ -71,6 +81,14 @@ pub struct PaneState {
     /// Reserved for ordering output frames; not used yet by any consumer.
     #[allow(dead_code)]
     pub seq: AtomicU64,
+
+    /// Highest bus-event `id` this pane has acked. 0 = none yet. Used to dedup
+    /// queue flushes so a reconnect never redelivers an already-handled event.
+    pub last_bus_ack_id: AtomicU64,
+    /// Per-pane undelivered bus events: pushed when delivery is blocked
+    /// (disconnected or guard-rejected), drained by the sweeper once the pane
+    /// clears. Bounded by `bus::BUS_QUEUE_MAX` + TTL.
+    pub bus_queue: Mutex<VecDeque<BusEnvelope>>,
 
     pub ring_raw: Mutex<ByteRing<Bytes>>,
     pub ring_text: Mutex<ByteRing<String>>,
@@ -115,6 +133,8 @@ impl PaneState {
             disconnected_at_ms: AtomicI64::new(0),
             dropped_output_frames: AtomicU64::new(0),
             seq: AtomicU64::new(0),
+            last_bus_ack_id: AtomicU64::new(0),
+            bus_queue: Mutex::new(VecDeque::new()),
             ring_raw: Mutex::new(ByteRing::new(RING_RAW_MAX_BYTES, RING_RAW_MAX_ITEMS)),
             ring_text: Mutex::new(ByteRing::new(RING_TEXT_MAX_BYTES, RING_TEXT_MAX_LINES)),
             screen_text: Mutex::new(String::new()),
