@@ -21,6 +21,22 @@
 //! workers receive deliveries but cannot inject into each other. The term
 //! prefixes every delivered line with a literal `[bus]` token so the receiving
 //! Claude session knows it's a coordination message, not operator input.
+//!
+//! Delivery semantics (deliberate, per the design):
+//! - A pane that is **connected + clears guards** at publish time gets a direct
+//!   push (the event is NOT queued). This is at-most-once for that pane: if its
+//!   WS drops in the sub-millisecond window after the channel accepts the frame
+//!   but before the term writes+acks, the event is not redelivered. This matches
+//!   the plan (push-direct-on-connected); the dominant failure mode — pane
+//!   disconnected/blocked at publish time — IS covered by the queue below.
+//! - A pane that is **disconnected or guard-blocked** gets the event queued and
+//!   redelivered on the next sweep once it clears (at-least-once until acked,
+//!   deduped by `last_bus_ack_id` so a reconnect never replays an acked event).
+//! - No publish rate limit: publishing is controller-only (the trusted
+//!   orchestrator), so throttling its own coordination broadcasts would only
+//!   risk dropping legitimate events. The injection vector the plan worried
+//!   about (worker→worker) is closed structurally by controller-only access,
+//!   not by a limiter.
 
 use crate::audit::{blake3_hex, AuditKind, AuditRow};
 use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};

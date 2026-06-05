@@ -802,9 +802,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
         if (_pty == null) {
           // ignore: avoid_print
           print('[term] BusEventCmd received but _pty is null '
-              '(id=${msg.id}); cannot inject — broker will keep it queued until reack');
-          // Do NOT ack: leaving it unacked lets the broker redeliver after a
-          // pty/pane restart rather than silently losing the event.
+              '(id=${msg.id}); cannot inject — pane is being torn down');
+          // Do NOT ack: we never injected it, so advancing the broker's
+          // last_bus_ack_id would be a false positive. The event is preserved
+          // in the broker's durable bus log (inspectable via read_bus); a
+          // dead pty can't be revived from here anyway (operator restarts the
+          // pane), so there's nothing more to do.
           return;
         }
         final line = '[bus] ${msg.from}/${msg.kind}: ${msg.payload}';
