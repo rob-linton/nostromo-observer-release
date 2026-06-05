@@ -14,6 +14,7 @@ import 'src/env.dart';
 import 'src/ready_detector.dart';
 import 'src/recent_paths.dart';
 import 'src/screen_serializer.dart';
+import 'src/ui/bus_sidebar.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
 const _brokerBaseUrl = 'http://127.0.0.1:8910';
@@ -493,6 +494,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
   bool _paused = false;
   BrokerConnectionState _connState = BrokerConnectionState.offline;
   String? _paneId;
+  final BusSidebarModel _busModel = BusSidebarModel();
+  bool _sidebarVisible = true;
 
   @override
   void initState() {
@@ -554,9 +557,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
       _paneId = broker.paneId;
       _connState = broker.currentState;
     });
+    _busModel.setSelfPaneId(broker.paneId);
+    _busModel.setLink(broker.currentState);
     _stateSub = broker.state.listen((s) {
       if (!mounted) return;
       setState(() => _connState = s);
+      _busModel.setSelfPaneId(_broker?.paneId);
+      _busModel.setLink(s);
       final connected = s == BrokerConnectionState.connected ||
           s == BrokerConnectionState.reconnected;
       // Re-assert ready on every connect: if we already saw a stable prompt
@@ -773,6 +780,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // stream subscription and we end up in the "broker sending, term not
     // receiving" state diagnosed in the 2026-05-13 sampleproject2 incident.
     try {
+      if (msg is GlobalBusFeedCmd) {
+        // SIDEBAR-ONLY telemetry: feed the NOSTROMO-LINK rail. Never written to
+        // the pty, never acked — the pane's Claude session must not see it.
+        _busModel.ingestFeed(msg);
+        return;
+      }
       if (msg is InputCmd) {
         if (_pty == null) {
           // ignore: avoid_print
@@ -813,6 +826,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
         final line = '[bus] ${msg.from}/${msg.kind}: ${msg.payload}';
         _pty!.write(Uint8List.fromList(utf8.encode('$line\r')));
         _broker?.sendBusAck(msg.id);
+        // Flash this pane's row in the sidebar log.
+        _busModel.ingestOwnEvent(msg);
       } else if (msg is ResizeCmd) {
         _cols = msg.cols;
         _rows = msg.rows;
@@ -882,6 +897,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _ready.dispose();
     _broker?.close();
     _pty?.kill();
+    _busModel.dispose();
     _termCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
@@ -911,11 +927,19 @@ class _TerminalScreenState extends State<TerminalScreen> {
             const _TogglePauseIntent(),
         LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyT):
             const SpawnAnotherIntent(),
+        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyB):
+            const _ToggleSidebarIntent(),
       },
       child: Actions(
         actions: {
           _TogglePauseIntent: CallbackAction<_TogglePauseIntent>(
             onInvoke: (_) => _togglePauseLocal(),
+          ),
+          _ToggleSidebarIntent: CallbackAction<_ToggleSidebarIntent>(
+            onInvoke: (_) {
+              setState(() => _sidebarVisible = !_sidebarVisible);
+              return null;
+            },
           ),
           SpawnAnotherIntent: CallbackAction<SpawnAnotherIntent>(
             onInvoke: (_) {
@@ -940,24 +964,40 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     role: widget.role,
                   ),
                   Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.all(2),
-                      child: TerminalView(
-                        _terminal,
-                        controller: _termCtrl,
-                        scrollController: _scrollCtrl,
-                        autofocus: true,
-                        backgroundOpacity: 1.0,
-                        padding: const EdgeInsets.all(4),
-                        theme: _termTheme,
-                        // Default xterm.dart text style — no font override,
-                        // no size override, no line-height override.
-                      ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.all(2),
+                            child: TerminalView(
+                              _terminal,
+                              controller: _termCtrl,
+                              scrollController: _scrollCtrl,
+                              autofocus: true,
+                              backgroundOpacity: 1.0,
+                              padding: const EdgeInsets.all(4),
+                              theme: _termTheme,
+                              // Default xterm.dart text style — no font override,
+                              // no size override, no line-height override.
+                            ),
+                          ),
+                        ),
+                        if (_sidebarVisible)
+                          SizedBox(
+                            width: 260,
+                            child: BusSidebar(
+                              model: _busModel,
+                              role: widget.role,
+                              label: widget.label,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                   const _ShortcutBar(shortcuts: [
                     (keys: '⌘T', label: 'new term'),
                     (keys: '⌘P', label: 'pause'),
+                    (keys: '⌘B', label: 'bus rail'),
                     (keys: '⌘C', label: 'copy'),
                     (keys: '⌘V', label: 'paste'),
                   ]),
@@ -973,6 +1013,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
 class _TogglePauseIntent extends Intent {
   const _TogglePauseIntent();
+}
+
+class _ToggleSidebarIntent extends Intent {
+  const _ToggleSidebarIntent();
 }
 
 class _Statusbar extends StatelessWidget {

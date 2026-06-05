@@ -1,0 +1,513 @@
+/// NOSTROMO-LINK — a retro-CRT phosphor "mission control" sidebar that renders
+/// fleet-wide bus telemetry (the broker's `GlobalBusFeed`) to the right of the
+/// terminal. Pure Flutter — `ChangeNotifier` + `CustomPainter` + animation
+/// controllers, no new packages.
+library;
+
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../broker_client.dart';
+import 'nostromo_art.dart';
+
+// ---- phosphor palette ------------------------------------------------------
+const _bg = Color(0xFF02160A);
+const _bright = Color(0xFF00FF66);
+const _base = Color(0xFF33CC55);
+const _dim = Color(0xFF1E7A38);
+const _amber = Color(0xFFE5C100);
+const _ackFlash = Color(0xFF9CFFB8);
+const _red = Color(0xFFFF5C5C);
+
+/// One row in the TRAFFIC LOG. Identity is the **target** pane(s) — every bus
+/// event is controller-published, so `from` is ~always the controller.
+class BusLogRow {
+  final int id;
+  final String target;
+  final String kind;
+  final String payload; // already sanitized
+  final int tsMs;
+  final List<String> queuedTargets;
+  String tag; // 'OK' | 'QUEUED' | 'ACK'
+  bool flash;
+  BusLogRow({
+    required this.id,
+    required this.target,
+    required this.kind,
+    required this.payload,
+    required this.tsMs,
+    required this.queuedTargets,
+    required this.tag,
+    this.flash = false,
+  });
+}
+
+/// Sidebar state. Persists `log`/`roster`/`booted` across WS reconnects (the
+/// stream survives; we never clear on offline→reconnected).
+class BusSidebarModel extends ChangeNotifier {
+  static const int _logCap = 14;
+
+  final List<BusLogRow> log = [];
+  List<PaneRosterEntry> roster = const [];
+  BrokerConnectionState link = BrokerConnectionState.offline;
+  bool booted = false;
+  String? selfPaneId;
+
+  /// Monotonic counter bumped on each new event — the widget watches it to
+  /// trigger the typewriter reveal of the newest row.
+  int eventSeq = 0;
+
+  final Set<int> _seen = {};
+  final Map<int, Timer> _flashTimers = {};
+
+  void setSelfPaneId(String? id) {
+    selfPaneId = id;
+  }
+
+  void setLink(BrokerConnectionState s) {
+    if (s == link) return;
+    link = s;
+    notifyListeners();
+  }
+
+  void markBooted() {
+    booted = true;
+  }
+
+  void ingestFeed(GlobalBusFeedCmd feed) {
+    roster = feed.roster;
+    final ev = feed.event;
+    if (ev != null && !_seen.contains(ev.id)) {
+      _seen.add(ev.id);
+      final targets = <String>{...ev.delivered, ...ev.queued}.toList();
+      log.add(BusLogRow(
+        id: ev.id,
+        target: targets.isEmpty ? ev.from : targets.join('/'),
+        kind: ev.kind,
+        payload: sanitize(ev.payload),
+        tsMs: ev.tsMs,
+        queuedTargets: ev.queued,
+        tag: ev.queued.isEmpty ? 'OK' : 'QUEUED',
+      ));
+      while (log.length > _logCap) {
+        log.removeAt(0);
+      }
+      eventSeq++;
+    }
+    _recomputeTags();
+    notifyListeners();
+  }
+
+  /// This pane received its own targeted bus event → flash its row's tag.
+  void ingestOwnEvent(BusEventCmd ev) {
+    for (final row in log) {
+      if (row.id == ev.id) {
+        row.tag = 'ACK';
+        row.flash = true;
+        _flashTimers[ev.id]?.cancel();
+        _flashTimers[ev.id] = Timer(const Duration(milliseconds: 700), () {
+          row.flash = false;
+          row.tag = 'OK';
+          notifyListeners();
+        });
+      }
+    }
+    notifyListeners();
+  }
+
+  void _recomputeTags() {
+    final ackByLabel = <String, int>{};
+    for (final r in roster) {
+      ackByLabel[r.label] = r.lastBusAckId;
+    }
+    for (final row in log) {
+      if (row.tag == 'QUEUED' && row.queuedTargets.isNotEmpty) {
+        final allCaught =
+            row.queuedTargets.every((t) => (ackByLabel[t] ?? 0) >= row.id);
+        if (allCaught) row.tag = 'OK';
+      }
+    }
+  }
+
+  /// Collapse whitespace/control chars and truncate — bus payloads can be long
+  /// and multi-line (e.g. the git-pull nudge); the log shows one tidy line.
+  static String sanitize(String s, {int max = 80}) {
+    var out = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (out.length > max) out = '${out.substring(0, max - 1)}…';
+    return out;
+  }
+
+  @override
+  void dispose() {
+    for (final t in _flashTimers.values) {
+      t.cancel();
+    }
+    super.dispose();
+  }
+}
+
+/// The CRT instrument widget.
+class BusSidebar extends StatefulWidget {
+  final BusSidebarModel model;
+  final Role role;
+  final String label;
+  const BusSidebar(
+      {super.key,
+      required this.model,
+      required this.role,
+      required this.label});
+
+  @override
+  State<BusSidebar> createState() => _BusSidebarState();
+}
+
+class _BusSidebarState extends State<BusSidebar>
+    with TickerProviderStateMixin {
+  late final AnimationController _flicker;
+  late final AnimationController _cursor;
+  late final AnimationController _type;
+  late final AnimationController _boot;
+  Timer? _clock;
+  int _typedSeq = -1;
+  bool _bootStarted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _flicker = AnimationController(
+        vsync: this, duration: const Duration(milliseconds: 90))
+      ..repeat();
+    _cursor = AnimationController(
+        vsync: this, duration: const Duration(milliseconds: 530))
+      ..repeat(reverse: true);
+    _type = AnimationController(
+        vsync: this, duration: const Duration(milliseconds: 600));
+    _boot = AnimationController(
+        vsync: this, duration: const Duration(milliseconds: 2600));
+    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+    widget.model.addListener(_onModel);
+    _maybeBoot();
+  }
+
+  void _onModel() {
+    if (!mounted) return;
+    _maybeBoot();
+    final m = widget.model;
+    if (m.eventSeq != _typedSeq) {
+      _typedSeq = m.eventSeq;
+      _type.forward(from: 0);
+    }
+    setState(() {});
+  }
+
+  void _maybeBoot() {
+    final m = widget.model;
+    final connected = m.link == BrokerConnectionState.connected ||
+        m.link == BrokerConnectionState.reconnected;
+    if (!_bootStarted && !m.booted && connected) {
+      _bootStarted = true;
+      final reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+      if (reduceMotion) {
+        _boot.value = 1.0;
+        m.markBooted();
+      } else {
+        _boot.forward().whenComplete(m.markBooted);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.model.removeListener(_onModel);
+    _clock?.cancel();
+    _flicker.dispose();
+    _cursor.dispose();
+    _type.dispose();
+    _boot.dispose();
+    super.dispose();
+  }
+
+  bool get _booting => widget.model.booted == false && _boot.value < 1.0;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: Container(
+        color: _bg,
+        child: Stack(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 6),
+              child: _booting ? _bootView() : _dashboardView(),
+            ),
+            // CRT overlay (scanlines + flicker wash) — non-interactive.
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedBuilder(
+                  animation: _flicker,
+                  builder: (_, _) => CustomPaint(
+                    painter: _CrtOverlayPainter(_flicker.value),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---- boot view -----------------------------------------------------------
+  Widget _bootView() {
+    return AnimatedBuilder(
+      animation: _boot,
+      builder: (_, _) {
+        final t = _boot.value;
+        // First ~40% reveals the crawl lines, then the ship draws in.
+        final crawlN = (kBootCrawl.length * (t / 0.4).clamp(0.0, 1.0)).ceil();
+        final shipT = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
+        final shipN = (kNostromoShip.length * shipT).ceil();
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (int i = 0; i < crawlN && i < kBootCrawl.length; i++)
+              _line(kBootCrawl[i],
+                  color: i == kBootCrawl.length - 1 ? _bright : _base),
+            const SizedBox(height: 6),
+            for (int i = 0; i < shipN && i < kNostromoShip.length; i++)
+              _line(kNostromoShip[i], color: _base, glow: 8),
+            _line(_cursorChar(), color: _bright),
+          ],
+        );
+      },
+    );
+  }
+
+  // ---- dashboard view ------------------------------------------------------
+  Widget _dashboardView() {
+    final m = widget.model;
+    final connected = m.link == BrokerConnectionState.connected ||
+        m.link == BrokerConnectionState.reconnected;
+    final roleStr = widget.role == Role.worker ? 'WORKER' : 'CONTROLLER';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // header emblem
+        for (final l in kNostromoEmblem) _line(l, color: _dim, size: 10),
+        _rule(),
+        _line('NODE ${widget.label} · $roleStr', color: _base),
+        _uplink(connected),
+        _rule(),
+        _line('> TRAFFIC LOG', color: _bright, size: 10),
+        Expanded(child: _logView()),
+        _rule(),
+        _line('ROSTER · ${m.roster.length} NODES', color: _bright, size: 10),
+        ..._rosterRows(),
+        _rule(),
+        _line(kWeylandYutani,
+            color: _dim, size: 8, glow: 0),
+        Row(children: [
+          _line(connected ? 'LINK ● ONLINE' : 'LINK ○ OFFLINE',
+              color: connected ? _bright : _red),
+          const Spacer(),
+          _line('${_clockStr()} ${_cursorChar()}', color: _base),
+        ]),
+      ],
+    );
+  }
+
+  Widget _uplink(bool connected) {
+    // Link-strength bar driven by this pane's idle_for_secs (fresher = fuller).
+    final self = _selfEntry();
+    final idle = self?.idleForSecs ?? 999;
+    final fill = connected ? (1.0 - (idle / 60).clamp(0.0, 1.0)) : 0.0;
+    const cells = 10;
+    final on = (fill * cells).round();
+    final bar = '█' * on + '░' * (cells - on);
+    return _line('UPLINK $bar', color: connected ? _base : _red);
+  }
+
+  Widget _logView() {
+    final m = widget.model;
+    if (m.log.isEmpty) {
+      return _line('  ...awaiting bus traffic...', color: _dim);
+    }
+    final rows = m.log.reversed.toList(); // newest first
+    return ListView.builder(
+      padding: EdgeInsets.zero,
+      itemCount: rows.length,
+      itemBuilder: (_, i) {
+        final r = rows[i];
+        final isNewest = i == 0 && r.id == _newestId();
+        return _logRow(r, isNewest);
+      },
+    );
+  }
+
+  int _newestId() => widget.model.log.isEmpty ? -1 : widget.model.log.last.id;
+
+  Widget _logRow(BusLogRow r, bool newest) {
+    final tagColor = switch (r.tag) {
+      'QUEUED' => _amber,
+      'ACK' => _ackFlash,
+      _ => _base,
+    };
+    var payload = r.payload;
+    if (newest) {
+      // typewriter reveal of the newest row's payload
+      final n = (payload.length * _type.value).round();
+      payload = payload.substring(0, n.clamp(0, payload.length));
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        RichText(
+          maxLines: 1,
+          overflow: TextOverflow.clip,
+          text: TextSpan(
+            style: _style(color: newest ? _bright : _base, size: 11),
+            children: [
+              TextSpan(text: '${_hhmmss(r.tsMs)} '),
+              TextSpan(
+                  text: '→${r.target} ',
+                  style: _style(color: newest ? _bright : _base, size: 11)),
+              TextSpan(text: r.kind),
+              const TextSpan(text: ' '),
+              TextSpan(
+                  text: '[${r.tag}]',
+                  style: _style(color: tagColor, size: 11, glow: r.flash ? 10 : 4)),
+            ],
+          ),
+        ),
+        if (payload.isNotEmpty)
+          _line('└ $payload', color: _dim, size: 10),
+      ],
+    );
+  }
+
+  List<Widget> _rosterRows() {
+    final m = widget.model;
+    return [
+      for (final e in m.roster)
+        Builder(builder: (_) {
+          final (glyph, color) = _ledFor(e);
+          final isSelf = e.paneId == m.selfPaneId;
+          final st = e.ready
+              ? 'RDY'
+              : (e.paused ? 'PAU' : (e.connected ? '...' : 'OFF'));
+          final idle = e.idleForSecs > 90
+              ? '${(e.idleForSecs / 60).floor()}m'
+              : '${e.idleForSecs}s';
+          return RichText(
+            maxLines: 1,
+            overflow: TextOverflow.clip,
+            text: TextSpan(
+              style: _style(color: isSelf ? _bright : _base, size: 11),
+              children: [
+                TextSpan(text: ' $glyph ', style: _style(color: color, size: 11, glow: 6)),
+                TextSpan(text: e.label.padRight(10).substring(0, 10)),
+                TextSpan(text: ' $st ', style: _style(color: _dim, size: 11)),
+                TextSpan(text: 'ack#${e.lastBusAckId}', style: _style(color: _dim, size: 10)),
+                if (e.busQueueLen > 0)
+                  TextSpan(text: ' q${e.busQueueLen}', style: _style(color: _amber, size: 10)),
+                TextSpan(text: ' ${idle.padLeft(3)}', style: _style(color: _dim, size: 10)),
+              ],
+            ),
+          );
+        }),
+    ];
+  }
+
+  (String, Color) _ledFor(PaneRosterEntry e) {
+    if (!e.connected) return ('○', _red);
+    if (e.paused) return ('◍', _dim);
+    if (e.role == 'controller') return ('◉', _bright);
+    if (e.userActive) return ('◐', _amber);
+    if (e.ready) return ('●', _bright);
+    return ('·', _dim);
+  }
+
+  PaneRosterEntry? _selfEntry() {
+    for (final e in widget.model.roster) {
+      if (e.paneId == widget.model.selfPaneId) return e;
+    }
+    return null;
+  }
+
+  // ---- text helpers --------------------------------------------------------
+  String _cursorChar() => _cursor.value > 0.5 ? '▮' : ' ';
+
+  String _clockStr() {
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(now.hour)}:${two(now.minute)}:${two(now.second)}';
+  }
+
+  String _hhmmss(int tsMs) {
+    final d = DateTime.fromMillisecondsSinceEpoch(tsMs);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  }
+
+  TextStyle _style({required Color color, double size = 11, double glow = 4}) {
+    return TextStyle(
+      fontFamily: 'Menlo',
+      fontSize: size,
+      color: color,
+      height: 1.25,
+      shadows: glow > 0
+          ? [Shadow(color: color.withValues(alpha: 0.6), blurRadius: glow)]
+          : null,
+    );
+  }
+
+  Widget _line(String text,
+      {required Color color, double size = 11, double glow = 4}) {
+    return Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.clip,
+      softWrap: false,
+      style: _style(color: color, size: size, glow: glow),
+    );
+  }
+
+  Widget _rule() => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: _line('+${'-' * 26}+', color: _dim, glow: 0),
+      );
+}
+
+/// Scanlines + a faint flickering wash. Cheap: a few `drawRect`s + one alpha
+/// from the flicker controller. Painted (not an `Opacity` widget) so it never
+/// forces an offscreen layer or dims the phosphor text.
+class _CrtOverlayPainter extends CustomPainter {
+  _CrtOverlayPainter(this.flicker);
+  final double flicker; // 0..1
+
+  @override
+  void paint(Canvas c, Size s) {
+    final line = Paint()..color = Colors.black.withValues(alpha: 0.10);
+    for (double y = 0; y < s.height; y += 3) {
+      c.drawRect(Rect.fromLTWH(0, y, s.width, 1), line);
+    }
+    // subtle brightness flicker: a translucent black wash, alpha ~0.00..0.05
+    final a = 0.02 + 0.03 * (0.5 + 0.5 * math.sin(flicker * math.pi * 2));
+    c.drawRect(Offset.zero & s, Paint()..color = Colors.black.withValues(alpha: a));
+    // top phosphor bloom band
+    final bloom = Paint()
+      ..shader = const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0x1A00FF66), Color(0x0000FF66)],
+      ).createShader(Rect.fromLTWH(0, 0, s.width, 40));
+    c.drawRect(Rect.fromLTWH(0, 0, s.width, 40), bloom);
+  }
+
+  @override
+  bool shouldRepaint(_CrtOverlayPainter o) => o.flicker != flicker;
+}

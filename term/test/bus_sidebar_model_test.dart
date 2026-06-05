@@ -1,0 +1,88 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:term/src/broker_client.dart';
+import 'package:term/src/ui/bus_sidebar.dart';
+
+GlobalBusFeedCmd feed({
+  BusEventSummary? event,
+  List<PaneRosterEntry> roster = const [],
+}) =>
+    GlobalBusFeedCmd(event, roster);
+
+BusEventSummary ev(
+  int id, {
+  String kind = 'k',
+  String payload = 'p',
+  List<String> delivered = const [],
+  List<String> queued = const [],
+}) =>
+    BusEventSummary(id, 'ctrl', kind, payload, 1700000000000, delivered, queued);
+
+PaneRosterEntry pane(String label, {int ack = 0, int qlen = 0}) =>
+    PaneRosterEntry('id-$label', label, 'worker', true, false, false, true, ack,
+        qlen, 0, '');
+
+void main() {
+  test('log is capped and deduped by event id', () {
+    final m = BusSidebarModel();
+    for (var i = 1; i <= 30; i++) {
+      m.ingestFeed(feed(event: ev(i, delivered: ['w1'])));
+    }
+    expect(m.log.length, 14); // _logCap
+    // re-ingesting an already-seen id does not append a duplicate.
+    final before = m.log.length;
+    m.ingestFeed(feed(event: ev(30, delivered: ['w1'])));
+    expect(m.log.length, before);
+  });
+
+  test('roster is replaced wholesale on each feed', () {
+    final m = BusSidebarModel();
+    m.ingestFeed(feed(roster: [pane('w1'), pane('w2')]));
+    expect(m.roster.length, 2);
+    m.ingestFeed(feed(roster: [pane('w1')]));
+    expect(m.roster.length, 1);
+  });
+
+  test('QUEUED flips to OK once the target catches up in the roster', () {
+    final m = BusSidebarModel();
+    // event 5 queued for w1, w1 has not acked it yet.
+    m.ingestFeed(feed(
+      event: ev(5, queued: ['w1']),
+      roster: [pane('w1', ack: 4, qlen: 1)],
+    ));
+    expect(m.log.single.tag, 'QUEUED');
+    // roster update: w1 now acked through 5 → tag settles to OK.
+    m.ingestFeed(feed(roster: [pane('w1', ack: 5, qlen: 0)]));
+    expect(m.log.single.tag, 'OK');
+  });
+
+  test('payload is sanitized (newlines collapsed, truncated)', () {
+    final messy = 'line one\nline two\t\tmore   spaces';
+    expect(BusSidebarModel.sanitize(messy), 'line one line two more spaces');
+    final long = 'x' * 200;
+    final out = BusSidebarModel.sanitize(long, max: 20);
+    expect(out.length, 20);
+    expect(out.endsWith('…'), true);
+  });
+
+  test('boot latch is set once and survives reconnect semantics', () {
+    final m = BusSidebarModel();
+    expect(m.booted, false);
+    m.markBooted();
+    expect(m.booted, true);
+    // a later link drop/restore does not clear the latch or the log.
+    m.ingestFeed(feed(event: ev(1, delivered: ['w1'])));
+    m.setLink(BrokerConnectionState.offline);
+    m.setLink(BrokerConnectionState.reconnected);
+    expect(m.booted, true);
+    expect(m.log.length, 1);
+  });
+
+  test('own-event ingest flashes the matching row to ACK', () {
+    final m = BusSidebarModel();
+    m.ingestFeed(feed(event: ev(7, queued: ['w1'])));
+    expect(m.log.single.tag, 'QUEUED');
+    m.ingestOwnEvent(BusEventCmd(7, 'ctrl', 'k', 'p'));
+    expect(m.log.single.tag, 'ACK');
+    expect(m.log.single.flash, true);
+  });
+}
