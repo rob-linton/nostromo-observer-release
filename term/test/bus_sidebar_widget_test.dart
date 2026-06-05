@@ -51,21 +51,22 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('ActivityBanner renders (empty + with OSC) without exceptions',
+  testWidgets('ActivityBanner renders (empty + with directive) without exceptions',
       (tester) async {
     // empty → STANDING BY fallback
     await tester.pumpWidget(MaterialApp(
-      home: Scaffold(body: ActivityBanner(osc: '', model: BusSidebarModel())),
+      home: Scaffold(body: ActivityBanner(directive: '', model: BusSidebarModel())),
     ));
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);
     expect(find.byType(ActivityBanner), findsOneWidget);
 
-    // with an OSC title
+    // with a directive
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: ActivityBanner(
-            osc: 'Editing broker/src/bus.rs', model: BusSidebarModel()),
+            directive: 'Refactor the bus broadcast path',
+            model: BusSidebarModel()),
       ),
     ));
     await tester.pump(const Duration(seconds: 1));

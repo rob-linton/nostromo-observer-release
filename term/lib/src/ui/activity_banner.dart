@@ -1,7 +1,9 @@
 /// CURRENT DIRECTIVE — a full-width retro-CRT strip above the terminal that
 /// narrates, in clear English wrapped in Nostromo phrasing, what this pane is
-/// currently working on. Source: the live OSC terminal title (primary), with
-/// the orchestrator's per-pane `topic` from the bus roster as the fallback.
+/// currently working on. Source: the latest PROMPT submitted to the pane
+/// (orchestrator-injected or human-typed, captured in main.dart), with the
+/// orchestrator's per-pane `topic` from the bus roster as the fallback. The
+/// text only changes on a new prompt, so the typewriter reveals once then holds.
 library;
 
 import 'package:flutter/material.dart';
@@ -21,10 +23,11 @@ const _flavorLabels = [
 ];
 
 class ActivityBanner extends StatefulWidget {
-  /// Live OSC terminal title (raw, already role/cwd-chrome-free).
-  final String osc;
+  /// The latest prompt submitted to this pane (already prompt-derived).
+  final String directive;
   final BusSidebarModel model;
-  const ActivityBanner({super.key, required this.osc, required this.model});
+  const ActivityBanner(
+      {super.key, required this.directive, required this.model});
 
   @override
   State<ActivityBanner> createState() => _ActivityBannerState();
@@ -53,7 +56,7 @@ class _ActivityBannerState extends State<ActivityBanner>
   @override
   void didUpdateWidget(ActivityBanner old) {
     super.didUpdateWidget(old);
-    if (old.osc != widget.osc) _maybeRetype();
+    if (old.directive != widget.directive) _maybeRetype();
   }
 
   void _maybeRetype() {
@@ -71,10 +74,10 @@ class _ActivityBannerState extends State<ActivityBanner>
     }
   }
 
-  /// OSC title (primary) → orchestrator topic (fallback) → standing by.
+  /// Latest prompt (primary) → orchestrator topic (fallback) → standing by.
   String _resolve() {
-    final osc = _clean(widget.osc);
-    if (osc.isNotEmpty) return osc;
+    final directive = _clean(widget.directive);
+    if (directive.isNotEmpty) return directive;
     final topic = _clean(_selfTopic());
     if (topic.isNotEmpty) return topic;
     return 'STANDING BY — AWAITING ORDERS';

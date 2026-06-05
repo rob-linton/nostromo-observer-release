@@ -497,7 +497,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
   String? _paneId;
   final BusSidebarModel _busModel = BusSidebarModel();
   bool _sidebarVisible = true;
-  String _activity = ''; // latest raw OSC title — feeds the CURRENT DIRECTIVE banner
+  // The CURRENT DIRECTIVE banner shows the latest PROMPT submitted to this pane
+  // (orchestrator-injected or human-typed), NOT the OSC title — the OSC title
+  // ticks every second (spinner/elapsed-time) and would re-animate constantly.
+  String _activity = '';
+  final StringBuffer _inputBuf = StringBuffer(); // accumulates local keystrokes until Enter
 
   @override
   void initState() {
@@ -669,6 +673,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _terminal.onOutput = (data) {
       _pty?.write(Uint8List.fromList(utf8.encode(data)));
       _broker?.shipUserInputMarker();
+      _captureLocalPrompt(data);
     };
 
     _terminal.onResize = (w, h, _, _) {
@@ -680,9 +685,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
     _terminal.onTitleChange = (t) {
       setWindowTitle(_titleString(oscTitle: t));
-      // Feed the CURRENT DIRECTIVE banner with the raw OSC title (real-time
-      // "what is this pane working on"), separate from the composed window title.
-      if (mounted) setState(() => _activity = t);
+      // NOTE: deliberately NOT fed to the activity banner — the OSC title ticks
+      // every second (spinner/elapsed-time) and would re-animate the banner
+      // constantly. The banner is prompt-driven instead (see _updateDirective).
     };
 
     _pty!.exitCode.then((code) {
@@ -778,6 +783,41 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _broker?.markReady();
   }
 
+  /// Accumulate local keystrokes into a line; on Enter, treat the line as a new
+  /// prompt and update the CURRENT DIRECTIVE banner. Best-effort: ESC sequences
+  /// (arrow keys, paste brackets) abandon the in-progress line rather than
+  /// polluting it. Injected prompts arrive via _onBrokerInbound, not here.
+  void _captureLocalPrompt(String data) {
+    for (final cu in data.codeUnits) {
+      if (cu == 13 || cu == 10) {
+        final line = _inputBuf.toString().trim();
+        _inputBuf.clear();
+        if (line.isNotEmpty) _updateDirective(line);
+      } else if (cu == 127 || cu == 8) {
+        final s = _inputBuf.toString();
+        _inputBuf.clear();
+        if (s.isNotEmpty) _inputBuf.write(s.substring(0, s.length - 1));
+      } else if (cu == 27) {
+        _inputBuf.clear(); // ESC: navigation/paste — not prompt text
+        return;
+      } else if (cu >= 32) {
+        _inputBuf.writeCharCode(cu);
+      }
+    }
+    if (_inputBuf.length > 2000) _inputBuf.clear(); // safety bound
+  }
+
+  /// Set the banner directive from a submitted prompt. Sanitizes + dedups so the
+  /// banner only re-animates when the prompt actually changes.
+  void _updateDirective(String raw) {
+    var s = raw
+        .replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (s.length < 3 || s == _activity) return;
+    if (mounted) setState(() => _activity = s);
+  }
+
   void _onBrokerInbound(BrokerInbound msg) {
     // Every branch wrapped because flutter_pty's `write` can throw on a
     // broken slave fd (EBADF after pty death, EPIPE if the child collected
@@ -803,6 +843,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // Broker-injected — write to pty WITHOUT a user_input_marker.
         final payload = msg.pressEnter ? '${msg.text}\r' : msg.text;
         _pty!.write(Uint8List.fromList(utf8.encode(payload)));
+        // An injected prompt (orchestrator send_input) IS a new directive.
+        _updateDirective(msg.text);
       } else if (msg is ControlCmd) {
         _writeControl(msg.key);
       } else if (msg is PausedCmd) {
@@ -969,7 +1011,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     role: widget.role,
                   ),
                   if (_sidebarVisible)
-                    ActivityBanner(osc: _activity, model: _busModel),
+                    ActivityBanner(directive: _activity, model: _busModel),
                   Expanded(
                     child: Row(
                       children: [
