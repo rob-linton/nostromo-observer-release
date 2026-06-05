@@ -74,11 +74,18 @@ pub async fn ws_handler(
     Ok(ws.on_upgrade(move |socket| run_socket(socket, pane, state)))
 }
 
-async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, _state: AppState) {
+async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
     let (mut tx, mut rx) = socket.split();
     let (mut server_to_term, force_close) = pane.open_ws_channel();
 
     tracing::info!(pane_id=%pane.pane_id, "ws connected");
+
+    // Seed the freshly-connected sidebar with the current fleet roster so its
+    // STATUS BOARD populates immediately (events stream in from here forward).
+    let _ = pane.try_send(crate::registry::ServerToTerm::GlobalBusFeed {
+        event: None,
+        roster: crate::bus::build_roster(&state.registry),
+    });
 
     let pane_for_send = pane.clone();
     let send_task = tokio::spawn(async move {
@@ -137,7 +144,7 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, _state: AppState) {
                 let Some(Ok(frame)) = frame else { break; };
                 match frame {
                     Message::Text(s) => {
-                        if let Err(e) = handle_term_message(&pane, &s).await {
+                        if let Err(e) = handle_term_message(&state, &pane, &s).await {
                             tracing::warn!(pane_id=%pane.pane_id, "ws msg err: {e}");
                         }
                     }
@@ -163,7 +170,11 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, _state: AppState) {
     tracing::info!(pane_id=%pane.pane_id, "ws disconnected");
 }
 
-async fn handle_term_message(pane: &Arc<PaneState>, raw: &str) -> anyhow::Result<()> {
+async fn handle_term_message(
+    state: &AppState,
+    pane: &Arc<PaneState>,
+    raw: &str,
+) -> anyhow::Result<()> {
     let msg: TermToServer = serde_json::from_str(raw)?;
     // Any message at all = the term is alive on the WS. Distinct from
     // `bump_activity` because that's also called after broker→term sends.
@@ -219,7 +230,14 @@ async fn handle_term_message(pane: &Arc<PaneState>, raw: &str) -> anyhow::Result
             if id > prev {
                 pane.last_bus_ack_id.store(id, Ordering::Relaxed);
             }
-            pane.bus_queue.lock().await.retain(|e| e.id > id);
+            {
+                let mut q = pane.bus_queue.lock().await;
+                q.retain(|e| e.id > id);
+                pane.bus_queue_len.store(q.len(), Ordering::Relaxed);
+            } // drop the bus_queue guard BEFORE building the roster (build_roster
+              // is lock-free, but this keeps the no-reentrant-lock rule explicit).
+            // Roster-only refresh so every sidebar flips this pane's row QUEUED→ACK.
+            crate::bus::broadcast_global_feed(state, None, crate::bus::build_roster(&state.registry));
         }
     }
     Ok(())

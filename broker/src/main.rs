@@ -103,8 +103,16 @@ async fn async_main() -> anyhow::Result<()> {
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            let mut any = false;
             for pane in bus_state.registry.iter() {
                 bus::flush_pane(&bus_state, &pane).await;
+                any = true;
+            }
+            // Roster-only refresh each tick so sidebars keep idle counters,
+            // connect/disconnect LEDs, and queue depth live even with zero bus
+            // traffic. Cheap (lock-free roster + try_send) at single-user scale.
+            if any {
+                bus::broadcast_global_feed(&bus_state, None, bus::build_roster(&bus_state.registry));
             }
         }
     });

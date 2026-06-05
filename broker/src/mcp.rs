@@ -90,6 +90,13 @@ pub struct ReadBusArgs {
     pub since_id: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetTopicArgs {
+    pub pane_id: String,
+    /// A short clear-English description of what this pane is working on.
+    pub topic: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -377,6 +384,20 @@ impl TermBroker {
         let events = self.state.bus.read_since(args.since_id.unwrap_or(0)).await;
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&events).unwrap_or_else(|_| "[]".into()),
+        )]))
+    }
+
+    #[tool(
+        description = "Set a pane's current-activity topic: a short clear-English description of what it's working on. Surfaced in the GlobalBusFeed roster and shown in each term's CURRENT DIRECTIVE banner (as the fallback when the live OSC title is empty). The orchestrator (/tick) calls this per pane each cycle. Returns {ok}."
+    )]
+    async fn set_pane_topic(
+        &self,
+        Parameters(args): Parameters<SetTopicArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        pane.topic.store(std::sync::Arc::new(args.topic));
+        Ok(CallToolResult::success(vec![Content::text(
+            json!({"ok": true}).to_string(),
         )]))
     }
 

@@ -1,16 +1,16 @@
 //! Pane registry. Owns the in-memory state for every active term pane.
 
-use crate::bus::BusEnvelope;
+use crate::bus::{BusEnvelope, BusEnvelopeSummary, PaneRosterSnapshot};
 use crate::error::GuardRejection;
 use crate::storage::ByteRing;
 use crate::time_util::now_millis;
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, Notify};
 use uuid::Uuid;
@@ -45,6 +45,15 @@ pub enum ServerToTerm {
         from: String,
         kind: String,
         payload: String,
+    },
+    /// Fleet-wide bus telemetry for the NOSTROMO-LINK sidebar — broadcast to
+    /// every connected pane. `event` is `Some` for a newly-published event,
+    /// `None` for a roster-only refresh (ack / sweeper / connect). The term
+    /// renders it in the sidebar and **must not** inject it into the pty or ack
+    /// it (it is display-only telemetry, not a coordination injection).
+    GlobalBusFeed {
+        event: Option<BusEnvelopeSummary>,
+        roster: Vec<PaneRosterSnapshot>,
     },
 }
 
@@ -89,6 +98,15 @@ pub struct PaneState {
     /// (disconnected or guard-rejected), drained by the sweeper once the pane
     /// clears. Bounded by `bus::BUS_QUEUE_MAX` + TTL.
     pub bus_queue: Mutex<VecDeque<BusEnvelope>>,
+    /// Lock-free mirror of `bus_queue.len()`, kept in sync at every queue
+    /// mutation (under the queue lock). Lets `bus::build_roster` report queue
+    /// depth WITHOUT locking `bus_queue` — which is what keeps roster-building
+    /// synchronous and free of the reentrant-lock deadlock (see `bus.rs`).
+    pub bus_queue_len: AtomicUsize,
+    /// The orchestrator's clean-English description of what this pane is working
+    /// on, set via the `set_pane_topic` MCP tool and surfaced in the roster for
+    /// the activity banner. `ArcSwap` so reads are lock-free.
+    pub topic: ArcSwap<String>,
 
     pub ring_raw: Mutex<ByteRing<Bytes>>,
     pub ring_text: Mutex<ByteRing<String>>,
@@ -135,6 +153,8 @@ impl PaneState {
             seq: AtomicU64::new(0),
             last_bus_ack_id: AtomicU64::new(0),
             bus_queue: Mutex::new(VecDeque::new()),
+            bus_queue_len: AtomicUsize::new(0),
+            topic: ArcSwap::from_pointee(String::new()),
             ring_raw: Mutex::new(ByteRing::new(RING_RAW_MAX_BYTES, RING_RAW_MAX_ITEMS)),
             ring_text: Mutex::new(ByteRing::new(RING_TEXT_MAX_BYTES, RING_TEXT_MAX_LINES)),
             screen_text: Mutex::new(String::new()),

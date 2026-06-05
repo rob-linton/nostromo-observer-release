@@ -62,6 +62,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/panes/:id/input", post(pane_input))
         .route("/panes/:id/control", post(pane_control))
         .route("/panes/:id/paused", post(pane_paused))
+        .route("/panes/:id/topic", post(pane_topic))
         .route("/panes/:id/ws", get(ws_handler))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
@@ -424,6 +425,23 @@ async fn pane_paused(
         })
         .await;
     Ok(Json(json!({ "ok": true, "paused": body.paused })))
+}
+
+// ----- /panes/:id/topic ---------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct TopicBody {
+    topic: String,
+}
+
+async fn pane_topic(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TopicBody>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+    pane.topic.store(Arc::new(body.topic));
+    Ok(Json(json!({ "ok": true })))
 }
 
 // ----- helpers ------------------------------------------------------------

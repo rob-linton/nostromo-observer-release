@@ -57,6 +57,72 @@ class BusEventCmd extends BrokerInbound {
   BusEventCmd(this.id, this.from, this.kind, this.payload);
 }
 
+/// A published event, as projected into the fleet-wide GlobalBusFeed. Keyed for
+/// the sidebar log by its TARGET (`delivered` ∪ `queued`) — `from` is ~always
+/// the controller.
+class BusEventSummary {
+  final int id;
+  final String from;
+  final String kind;
+  final String payload;
+  final int tsMs;
+  final List<String> delivered;
+  final List<String> queued;
+  BusEventSummary(this.id, this.from, this.kind, this.payload, this.tsMs,
+      this.delivered, this.queued);
+
+  static BusEventSummary fromJson(Map<String, dynamic> j) => BusEventSummary(
+        (j['id'] as num?)?.toInt() ?? 0,
+        (j['from'] as String?) ?? '',
+        (j['kind'] as String?) ?? '',
+        (j['payload'] as String?) ?? '',
+        (j['ts_ms'] as num?)?.toInt() ?? 0,
+        ((j['delivered'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        ((j['queued'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      );
+}
+
+/// One pane's state in the GlobalBusFeed roster.
+class PaneRosterEntry {
+  final String paneId;
+  final String label;
+  final String role;
+  final bool ready;
+  final bool paused;
+  final bool userActive;
+  final bool connected;
+  final int lastBusAckId;
+  final int busQueueLen;
+  final int idleForSecs;
+  final String topic;
+  PaneRosterEntry(this.paneId, this.label, this.role, this.ready, this.paused,
+      this.userActive, this.connected, this.lastBusAckId, this.busQueueLen,
+      this.idleForSecs, this.topic);
+
+  static PaneRosterEntry fromJson(Map<String, dynamic> j) => PaneRosterEntry(
+        (j['pane_id'] as String?) ?? '',
+        (j['label'] as String?) ?? '',
+        (j['role'] as String?) ?? 'worker',
+        (j['ready'] as bool?) ?? false,
+        (j['paused'] as bool?) ?? false,
+        (j['user_active'] as bool?) ?? false,
+        (j['connected'] as bool?) ?? false,
+        (j['last_bus_ack_id'] as num?)?.toInt() ?? 0,
+        (j['bus_queue_len'] as num?)?.toInt() ?? 0,
+        (j['idle_for_secs'] as num?)?.toInt() ?? 0,
+        (j['topic'] as String?) ?? '',
+      );
+}
+
+/// Fleet-wide bus telemetry for the NOSTROMO-LINK sidebar. `event` is non-null
+/// for a newly-published event, null for a roster-only refresh. SIDEBAR-ONLY —
+/// it is never injected into the pty and never acked.
+class GlobalBusFeedCmd extends BrokerInbound {
+  final BusEventSummary? event;
+  final List<PaneRosterEntry> roster;
+  GlobalBusFeedCmd(this.event, this.roster);
+}
+
 class BrokerClient {
   final String baseUrl;
   final String token;
@@ -274,6 +340,16 @@ class BrokerClient {
             (msg['from'] as String?) ?? '',
             (msg['kind'] as String?) ?? '',
             (msg['payload'] as String?) ?? '',
+          ));
+          break;
+        case 'global_bus_feed':
+          final ev = msg['event'];
+          _inbound.add(GlobalBusFeedCmd(
+            ev is Map<String, dynamic> ? BusEventSummary.fromJson(ev) : null,
+            ((msg['roster'] as List?) ?? const [])
+                .whereType<Map<String, dynamic>>()
+                .map(PaneRosterEntry.fromJson)
+                .toList(),
           ));
           break;
       }

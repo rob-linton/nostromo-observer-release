@@ -39,11 +39,11 @@
 //!   not by a limiter.
 
 use crate::audit::{blake3_hex, AuditKind, AuditRow};
-use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};
+use crate::registry::{check_send_guards, PaneId, PaneState, Registry, Role, ServerToTerm};
 use crate::state::AppState;
 use crate::time_util::{local_date_yyyy_mm_dd, now_millis};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -71,6 +71,39 @@ pub struct BusEnvelope {
     pub kind: String,
     pub payload: String,
     pub ts_ms: i64,
+}
+
+/// A published event projected for the fleet-wide `GlobalBusFeed`. Carries the
+/// publish-time **target** labels (`delivered`/`queued`) because every bus event
+/// is published by the controller — so `from` is ~always the controller and the
+/// meaningful identity for the sidebar log is which pane(s) it was for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusEnvelopeSummary {
+    pub id: u64,
+    pub from: String,
+    pub kind: String,
+    pub payload: String,
+    pub ts_ms: i64,
+    pub delivered: Vec<String>,
+    pub queued: Vec<String>,
+}
+
+/// Per-pane snapshot for the `GlobalBusFeed` roster. All fields are read
+/// lock-free (atomics / arc-swap / the `bus_queue_len` mirror) so building a
+/// roster never locks `bus_queue` — see the deadlock note on `build_roster`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaneRosterSnapshot {
+    pub pane_id: String,
+    pub label: String,
+    pub role: String,
+    pub ready: bool,
+    pub paused: bool,
+    pub user_active: bool,
+    pub connected: bool,
+    pub last_bus_ack_id: u64,
+    pub bus_queue_len: usize,
+    pub idle_for_secs: i64,
+    pub topic: String,
 }
 
 /// Where a publish should be delivered.
@@ -215,6 +248,18 @@ pub async fn publish(
         }
     }
 
+    // Fleet telemetry: the event entered the log exactly once, here at publish.
+    let summary = BusEnvelopeSummary {
+        id: env.id,
+        from: env.from.clone(),
+        kind: env.kind.clone(),
+        payload: env.payload.clone(),
+        ts_ms: env.ts_ms,
+        delivered: delivered.clone(),
+        queued: queued.clone(),
+    };
+    broadcast_global_feed(state, Some(summary), build_roster(&state.registry));
+
     json!({
         "id": env.id,
         "from": env.from,
@@ -223,6 +268,53 @@ pub async fn publish(
         "queued": queued,
         "skipped": skipped,
     })
+}
+
+/// Build a lock-free snapshot of every pane for the fleet feed.
+///
+/// **Synchronous + lock-free** (atomics + arc-swap `is_connected` + the
+/// `bus_queue_len` mirror) — it deliberately does NOT lock `bus_queue`. That is
+/// what lets it be called from inside a `bus_queue`-locked section (e.g. the
+/// `BusAck` handler) without a reentrant-`Mutex` self-deadlock.
+pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
+    let now = now_millis();
+    registry
+        .iter()
+        .map(|p| {
+            let ua = p.user_active_until_ms.load(Ordering::Relaxed);
+            PaneRosterSnapshot {
+                pane_id: p.pane_id.to_string(),
+                label: p.label.clone(),
+                role: match p.role {
+                    Role::Worker => "worker",
+                    Role::Controller => "controller",
+                }
+                .to_string(),
+                ready: p.ready.load(Ordering::Relaxed),
+                paused: p.paused.load(Ordering::Relaxed),
+                user_active: ua > now,
+                connected: p.is_connected(),
+                last_bus_ack_id: p.last_bus_ack_id.load(Ordering::Relaxed),
+                bus_queue_len: p.bus_queue_len.load(Ordering::Relaxed),
+                idle_for_secs: ((now - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
+                topic: p.topic.load_full().to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Broadcast a `GlobalBusFeed` to EVERY connected pane (fleet-wide). Uses the
+/// synchronous, non-blocking `try_send`; per-pane send errors are ignored (a
+/// wedged pane just misses a telemetry frame). NOT audited — high volume.
+pub fn broadcast_global_feed(
+    state: &AppState,
+    event: Option<BusEnvelopeSummary>,
+    roster: Vec<PaneRosterSnapshot>,
+) {
+    let feed = ServerToTerm::GlobalBusFeed { event, roster };
+    for pane in state.registry.iter() {
+        let _ = pane.try_send(feed.clone());
+    }
 }
 
 /// Attempt a single immediate delivery. Returns true if the event reached the
@@ -266,6 +358,7 @@ async fn enqueue(pane: &Arc<PaneState>, env: &BusEnvelope) {
             );
         }
     }
+    pane.bus_queue_len.store(q.len(), Ordering::Relaxed);
 }
 
 /// Flush one pane's queue: drop acked/expired events, then deliver in order
@@ -276,6 +369,7 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
     {
         let mut q = pane.bus_queue.lock().await;
         q.retain(|e| e.id > acked && (now - e.ts_ms) < BUS_QUEUE_TTL_MS);
+        pane.bus_queue_len.store(q.len(), Ordering::Relaxed);
         if q.is_empty() {
             return;
         }
@@ -304,6 +398,7 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
                 if q.front().map(|e| e.id) == Some(env.id) {
                     q.pop_front();
                 }
+                pane.bus_queue_len.store(q.len(), Ordering::Relaxed);
             }
             Err(_) => break,
         }
@@ -489,5 +584,86 @@ mod tests {
             .await;
         }
         assert_eq!(w.bus_queue.lock().await.len(), BUS_QUEUE_MAX);
+    }
+
+    fn mk_role(state: &AppState, role: Role, label: &str) -> Arc<PaneState> {
+        let pane = PaneState::new(role, label.into(), "/tmp".into(), 80, 24, "tok".into());
+        state.registry.insert(pane.clone());
+        pane
+    }
+
+    #[tokio::test]
+    async fn publish_broadcasts_global_feed_to_other_panes() {
+        let state = test_state();
+        let target = mk_worker(&state, "w-target");
+        target.ready.store(true, Ordering::Relaxed);
+        let (_rxt, _nt) = target.open_ws_channel();
+        // A second, NON-target pane (a controller) should still see the feed.
+        let observer = mk_role(&state, Role::Controller, "ctrl");
+        let (mut rxo, _no) = observer.open_ws_channel();
+
+        publish(
+            &state,
+            "ctrl".into(),
+            BusTarget::Pane(target.pane_id),
+            "git_push".into(),
+            "pull please".into(),
+        )
+        .await;
+
+        let mut saw_feed = false;
+        while let Ok(msg) = rxo.try_recv() {
+            if let ServerToTerm::GlobalBusFeed { event, roster } = msg {
+                saw_feed = true;
+                let ev = event.expect("publish carries Some(event)");
+                assert!(
+                    ev.delivered.contains(&"w-target".to_string()),
+                    "summary carries the publish-time target label"
+                );
+                assert_eq!(roster.len(), 2, "roster covers both panes");
+            }
+        }
+        assert!(saw_feed, "a non-target pane still receives the fleet GlobalBusFeed");
+    }
+
+    #[tokio::test]
+    async fn roster_reflects_queue_len_and_ack() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        for id in 1..=2u64 {
+            enqueue(
+                &w,
+                &BusEnvelope { id, from: "c".into(), kind: "k".into(), payload: "p".into(), ts_ms: now_millis() },
+            )
+            .await;
+        }
+        let r1 = build_roster(&state.registry);
+        let e1 = r1.iter().find(|r| r.label == "w1").unwrap();
+        assert_eq!(e1.bus_queue_len, 2, "atomic mirror tracks queue depth");
+        assert_eq!(e1.last_bus_ack_id, 0);
+
+        // Mimic the ws BusAck path: retain id>2 + update the mirror + ack id.
+        {
+            let mut q = w.bus_queue.lock().await;
+            q.retain(|e| e.id > 2);
+            w.bus_queue_len.store(q.len(), Ordering::Relaxed);
+        }
+        w.last_bus_ack_id.store(2, Ordering::Relaxed);
+
+        let r2 = build_roster(&state.registry);
+        let e2 = r2.iter().find(|r| r.label == "w1").unwrap();
+        assert_eq!(e2.bus_queue_len, 0, "mirror updated after retain");
+        assert_eq!(e2.last_bus_ack_id, 2);
+    }
+
+    #[tokio::test]
+    async fn roster_carries_topic() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.topic.store(std::sync::Arc::new("refactoring the bus".to_string()));
+        let r = build_roster(&state.registry);
+        let e = r.iter().find(|r| r.label == "w1").unwrap();
+        assert_eq!(e.topic, "refactoring the bus");
     }
 }
