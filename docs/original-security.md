@@ -124,6 +124,24 @@ controller's Claude leaks its env (e.g., prints it to a file the worker
 later reads), the token is compromised. To rotate: `rm ~/.observer-term/token
 && pkill -x broker && ./broker/startup.sh`, then relaunch term windows.
 
+### Fleet-wide bus telemetry (NOSTROMO-LINK sidebar; posture change 2026-06-05)
+
+The NOSTROMO-LINK mission-control UI is fed by a `GlobalBusFeed` frame the
+broker broadcasts to **every connected pane**, not just a coordination
+event's target. So a **worker** window's sidebar now receives, and displays,
+**all panes' bus payloads** — whereas previously only the controller could
+read the bus (`read_bus`/`publish_bus_event` are controller-only MCP; workers
+have no MCP). This is an **explicit operator choice** for the single-user /
+localhost deployment: bus payloads are cross-worker coordination nudges
+(git-pull, memory-promote, heads-ups), not secrets, and every window is on the
+same operator's screen. It does **not** widen the injection surface — the feed
+is display-only telemetry (the term never writes it to the pty or acks it), and
+publishing is still controller-only. To restrict the full feed to the
+controller again, add a `role==Controller` filter in the single
+`broadcast_global_feed` fan-out (`broker/src/bus.rs`); workers keep their own
+targeted `BusEvent` deliveries either way. The activity banner shows only the
+pane's **own** OSC title / topic — no cross-pane exposure there.
+
 ## What you can do
 
 - Read `~/.observer-term/audit-*.jsonl` to see every privileged action.

@@ -14,6 +14,7 @@ import 'src/env.dart';
 import 'src/ready_detector.dart';
 import 'src/recent_paths.dart';
 import 'src/screen_serializer.dart';
+import 'src/ui/activity_banner.dart';
 import 'src/ui/bus_sidebar.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
@@ -496,6 +497,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   String? _paneId;
   final BusSidebarModel _busModel = BusSidebarModel();
   bool _sidebarVisible = true;
+  String _activity = ''; // latest raw OSC title — feeds the CURRENT DIRECTIVE banner
 
   @override
   void initState() {
@@ -678,6 +680,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
     _terminal.onTitleChange = (t) {
       setWindowTitle(_titleString(oscTitle: t));
+      // Feed the CURRENT DIRECTIVE banner with the raw OSC title (real-time
+      // "what is this pane working on"), separate from the composed window title.
+      if (mounted) setState(() => _activity = t);
     };
 
     _pty!.exitCode.then((code) {
@@ -963,6 +968,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     paused: _paused,
                     role: widget.role,
                   ),
+                  if (_sidebarVisible)
+                    ActivityBanner(osc: _activity, model: _busModel),
                   Expanded(
                     child: Row(
                       children: [
