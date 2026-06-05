@@ -5,11 +5,18 @@ if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
 fi
 
 #
-# startup.sh — build and launch the term pseudo-terminal app.
+# startup.sh — (re)start the broker, then build and launch the term app.
 #
-#   * By default ADDITIVE: each invocation builds (if stale) and launches a
-#     NEW term window, leaving existing windows intact. This is how you spawn
-#     multiple workers / a controller alongside.
+#   * BROKER FIRST: by default this kills, rebuilds and restarts the broker
+#     (via broker/startup.sh) before launching the term, so the term always
+#     connects to a fresh broker on the latest binary. Skip with --no-broker.
+#   * By default ADDITIVE for the term app: each invocation builds (if stale)
+#     and launches a NEW term window, leaving existing windows intact. This is
+#     how you spawn multiple workers / a controller alongside.
+#       NOTE: the broker is a singleton — bouncing it disconnects every
+#       already-running term pane (they auto-reconnect on WS, but the broker's
+#       in-memory pane state resets). When adding a window to a live session you
+#       usually want `--no-broker` so you don't disturb the running panes.
 #   * With --restart: kills every running term instance first, then launches
 #     one fresh. Use this after pulling new code, when you want everyone on
 #     the latest binary.
@@ -19,8 +26,9 @@ fi
 #     shell's PATH — required for `claude` to be found when spawned in the pty.
 #
 # Usage:
-#   ./term/startup.sh            # add another window (default)
-#   ./term/startup.sh --restart  # kill all, launch one fresh
+#   ./term/startup.sh             # bounce broker, then add another window (default)
+#   ./term/startup.sh --restart   # bounce broker, kill all term windows, launch one fresh
+#   ./term/startup.sh --no-broker # leave the running broker alone; just add a window
 
 set -euo pipefail
 
@@ -71,16 +79,18 @@ load_env "$ENV_FILE"
 # Flags.
 # --------------------------------------------------------------------------
 RESTART=0
+BOUNCE_BROKER=1
 for arg in "$@"; do
   case "$arg" in
-    --restart) RESTART=1 ;;
-    --add)     RESTART=0 ;;   # alias for the default; here for clarity
+    --restart)   RESTART=1 ;;
+    --add)       RESTART=0 ;;        # alias for the default; here for clarity
+    --no-broker) BOUNCE_BROKER=0 ;;  # leave the running broker untouched
     -h|--help)
-      sed -n '2,20p' "$0"
+      sed -n '2,26p' "$SCRIPT_DIR/startup.sh"
       exit 0
       ;;
     *)
-      echo "unknown flag: $arg (use --restart or --add)" >&2
+      echo "unknown flag: $arg (use --restart, --add or --no-broker)" >&2
       exit 2
       ;;
   esac
@@ -116,6 +126,24 @@ if [ "$RESTART" = "1" ] && [ "$RUNNING_BEFORE" -gt 0 ]; then
   sleep 0.3
 elif [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "$RUNNING_BEFORE term instance(s) already running — spawning one more (use --restart to replace)."
+fi
+
+# --------------------------------------------------------------------------
+# Kill, build and restart the broker (default; skip with --no-broker).
+# Delegates to broker/startup.sh, which already does kill -> build ->
+# start -> wait-for-/healthz. The term connects to the fresh broker below.
+# --------------------------------------------------------------------------
+BROKER_STARTUP="$REPO_ROOT/broker/startup.sh"
+if [ "$BOUNCE_BROKER" = "1" ]; then
+  if [ -x "$BROKER_STARTUP" ] || [ -f "$BROKER_STARTUP" ]; then
+    echo "==> restarting broker (kill + build + start) via broker/startup.sh…"
+    bash "$BROKER_STARTUP"
+    echo "==> broker ready; continuing with term."
+  else
+    echo "warning: $BROKER_STARTUP not found; skipping broker restart." >&2
+  fi
+else
+  echo "--no-broker: leaving the running broker untouched."
 fi
 
 # --------------------------------------------------------------------------
