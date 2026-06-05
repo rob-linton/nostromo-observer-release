@@ -85,4 +85,27 @@ void main() {
     expect(m.log.single.tag, 'ACK');
     expect(m.log.single.flash, true);
   });
+
+  test('own-event before its feed row still flashes when the row appears', () {
+    final m = BusSidebarModel();
+    // BusEvent is delivered to the target BEFORE the fleet GlobalBusFeed.
+    m.ingestOwnEvent(BusEventCmd(9, 'ctrl', 'k', 'p'));
+    expect(m.log, isEmpty);
+    m.ingestFeed(feed(event: ev(9, delivered: ['w1'])));
+    expect(m.log.single.tag, 'ACK');
+    expect(m.log.single.flash, true);
+  });
+
+  test('dedup survives a broker id reset (no stale seen-set)', () {
+    final m = BusSidebarModel();
+    // Fill past the cap so old low ids age out of the log.
+    for (var i = 1; i <= 20; i++) {
+      m.ingestFeed(feed(event: ev(i, delivered: ['w1'])));
+    }
+    expect(m.log.length, 14);
+    // Broker restarts → ids reset to 1. The fresh id=1 must NOT be dropped.
+    m.ingestFeed(feed(event: ev(1, kind: 'after_restart', delivered: ['w1'])));
+    expect(m.log.last.id, 1);
+    expect(m.log.last.kind, 'after_restart');
+  });
 }

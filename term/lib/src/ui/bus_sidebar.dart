@@ -59,7 +59,10 @@ class BusSidebarModel extends ChangeNotifier {
   /// trigger the typewriter reveal of the newest row.
   int eventSeq = 0;
 
-  final Set<int> _seen = {};
+  /// Ids whose own-event arrived before the GlobalBusFeed row existed — the
+  /// flash is applied when the row is appended (BusEvent is delivered to the
+  /// target before the fleet broadcast, so the row may not exist yet).
+  final Set<int> _pendingFlash = {};
   final Map<int, Timer> _flashTimers = {};
 
   void setSelfPaneId(String? id) {
@@ -79,10 +82,12 @@ class BusSidebarModel extends ChangeNotifier {
   void ingestFeed(GlobalBusFeedCmd feed) {
     roster = feed.roster;
     final ev = feed.event;
-    if (ev != null && !_seen.contains(ev.id)) {
-      _seen.add(ev.id);
+    // Dedup against the CURRENT log (not an unbounded seen-set): bounds memory
+    // AND survives a broker restart, which resets the broker's monotonic id back
+    // to 1 — an old seen-set would wrongly drop those fresh post-restart events.
+    if (ev != null && !log.any((r) => r.id == ev.id)) {
       final targets = <String>{...ev.delivered, ...ev.queued}.toList();
-      log.add(BusLogRow(
+      final row = BusLogRow(
         id: ev.id,
         target: targets.isEmpty ? ev.from : targets.join('/'),
         kind: ev.kind,
@@ -90,31 +95,48 @@ class BusSidebarModel extends ChangeNotifier {
         tsMs: ev.tsMs,
         queuedTargets: ev.queued,
         tag: ev.queued.isEmpty ? 'OK' : 'QUEUED',
-      ));
+      );
+      log.add(row);
       while (log.length > _logCap) {
         log.removeAt(0);
       }
+      // An own-event for this id may have arrived first — apply its flash now.
+      if (_pendingFlash.remove(ev.id)) _flashRow(row);
       eventSeq++;
     }
     _recomputeTags();
     notifyListeners();
   }
 
-  /// This pane received its own targeted bus event → flash its row's tag.
+  /// This pane received its own targeted bus event → flash its row's tag. The
+  /// BusEvent is delivered to the target BEFORE the fleet broadcast, so the row
+  /// may not exist yet; if so, remember the id and flash on append.
   void ingestOwnEvent(BusEventCmd ev) {
-    for (final row in log) {
-      if (row.id == ev.id) {
-        row.tag = 'ACK';
-        row.flash = true;
-        _flashTimers[ev.id]?.cancel();
-        _flashTimers[ev.id] = Timer(const Duration(milliseconds: 700), () {
-          row.flash = false;
-          row.tag = 'OK';
-          notifyListeners();
-        });
-      }
+    final row = _rowFor(ev.id);
+    if (row != null) {
+      _flashRow(row);
+    } else {
+      _pendingFlash.add(ev.id);
     }
     notifyListeners();
+  }
+
+  BusLogRow? _rowFor(int id) {
+    for (final row in log) {
+      if (row.id == id) return row;
+    }
+    return null;
+  }
+
+  void _flashRow(BusLogRow row) {
+    row.tag = 'ACK';
+    row.flash = true;
+    _flashTimers[row.id]?.cancel();
+    _flashTimers[row.id] = Timer(const Duration(milliseconds: 700), () {
+      row.flash = false;
+      row.tag = 'OK';
+      notifyListeners();
+    });
   }
 
   void _recomputeTags() {
@@ -190,6 +212,12 @@ class _BusSidebarState extends State<BusSidebar>
       if (mounted) setState(() {});
     });
     widget.model.addListener(_onModel);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // MediaQuery (reduce-motion) must be read here, NOT in initState.
     _maybeBoot();
   }
 
@@ -311,9 +339,10 @@ class _BusSidebarState extends State<BusSidebar>
         _line(kWeylandYutani,
             color: _dim, size: 8, glow: 0),
         Row(children: [
-          _line(connected ? 'LINK ● ONLINE' : 'LINK ○ OFFLINE',
-              color: connected ? _bright : _red),
-          const Spacer(),
+          Expanded(
+            child: _line(connected ? 'LINK ● ONLINE' : 'LINK ○ OFFLINE',
+                color: connected ? _bright : _red),
+          ),
           _line('${_clockStr()} ${_cursorChar()}', color: _base),
         ]),
       ],
