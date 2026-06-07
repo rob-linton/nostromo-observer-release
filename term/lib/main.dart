@@ -525,6 +525,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
     } else {
       setDockIcon('worker');
     }
+    // Controller's TRAFFIC LOG shows the whole fleet; a worker's shows only its
+    // own bus traffic. (ROSTER stays fleet-wide for both.)
+    _busModel.configureView(
+        label: widget.label, fleet: widget.role == Role.controller);
     setWindowTitle(_titleString());
     _bootstrap();
   }

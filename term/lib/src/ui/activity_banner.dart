@@ -110,10 +110,12 @@ class _ActivityBannerState extends State<ActivityBanner>
     _scroll.duration = Duration(milliseconds: ms);
     _scroll.forward(from: 0).then((_) {
       if (!mounted) return;
-      // Hold at the end briefly so the tail is readable, then scroll back.
+      // Hold at the end so the tail is readable, then SNAP back to the start —
+      // do NOT reverse (sliding the text rightward reads as scrolling the wrong
+      // way). All visible motion is a single leftward reveal, like a ticker.
       _holdTimer?.cancel();
-      _holdTimer = Timer(const Duration(milliseconds: 1200), () {
-        if (mounted && _scroll.value == 1.0) _scroll.reverse();
+      _holdTimer = Timer(const Duration(milliseconds: 1400), () {
+        if (mounted && _scroll.value == 1.0) _scroll.value = 0;
       });
     });
   }

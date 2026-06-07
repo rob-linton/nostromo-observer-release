@@ -34,6 +34,20 @@ void main() {
     expect(m.log.length, before);
   });
 
+  test('worker log is filtered to its own events; controller sees all', () {
+    final worker = BusSidebarModel()
+      ..configureView(label: 'sampleproject3', fleet: false);
+    worker.ingestFeed(feed(event: ev(1, delivered: ['sampleproject3']))); // mine
+    worker.ingestFeed(feed(event: ev(2, delivered: ['sampleproject2']))); // not mine
+    worker.ingestFeed(feed(event: ev(3, delivered: ['sampleproject3', 'sampleproject4']))); // broadcast incl me
+    expect(worker.log.map((r) => r.id).toList(), [1, 3]);
+
+    final ctrl = BusSidebarModel()..configureView(label: 'ctrl', fleet: true);
+    ctrl.ingestFeed(feed(event: ev(4, delivered: ['sampleproject3'])));
+    ctrl.ingestFeed(feed(event: ev(5, delivered: ['sampleproject2'])));
+    expect(ctrl.log.length, 2);
+  });
+
   test('roster is replaced wholesale on each feed', () {
     final m = BusSidebarModel();
     m.ingestFeed(feed(roster: [pane('w1'), pane('w2')]));

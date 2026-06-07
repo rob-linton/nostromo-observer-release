@@ -307,6 +307,8 @@ async fn pane_input(
     let payload = body.text.clone();
     let payload_hash = blake3_hex(payload.as_bytes());
     let payload_len = payload.len();
+    let feed_text = body.text.clone();
+    let target_label = pane.label.clone();
 
     pane.try_send(ServerToTerm::Input {
         text: body.text,
@@ -330,6 +332,14 @@ async fn pane_input(
             guard_rejection: None,
         })
         .await;
+
+    // Surface the nudge in the NOSTROMO-LINK traffic log (parity with MCP send_input).
+    let from = state
+        .registry
+        .active_controller()
+        .map(|c| c.label.clone())
+        .unwrap_or_else(|| "controller".into());
+    crate::bus::record_injection(&state, from, "nudge".into(), feed_text, target_label).await;
 
     Ok(Json(json!({ "ok": true, "bytes_written": payload_len })))
 }

@@ -317,6 +317,32 @@ pub fn broadcast_global_feed(
     }
 }
 
+/// Surface a controller→pane INJECTION (a `send_input` nudge) on the bus feed so
+/// it shows in the NOSTROMO-LINK traffic log. The vast majority of orchestrator
+/// activity is `send_input`, NOT `publish_bus_event`, so without this the log
+/// looks empty even while nudges fly every few minutes. Assigns an id + records
+/// to the ring/durable log (history persists), then broadcasts — but does NOT
+/// re-inject (the caller already wrote it to the pty).
+pub async fn record_injection(
+    state: &AppState,
+    from: String,
+    kind: String,
+    payload: String,
+    target_label: String,
+) {
+    let env = state.bus.record(from, kind, payload).await;
+    let summary = BusEnvelopeSummary {
+        id: env.id,
+        from: env.from.clone(),
+        kind: env.kind.clone(),
+        payload: env.payload.clone(),
+        ts_ms: env.ts_ms,
+        delivered: vec![target_label],
+        queued: vec![],
+    };
+    broadcast_global_feed(state, Some(summary), build_roster(&state.registry));
+}
+
 /// Attempt a single immediate delivery. Returns true if the event reached the
 /// pane's channel (or was already acked); false if it should be queued.
 async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope) -> bool {

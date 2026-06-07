@@ -54,6 +54,19 @@ class BusSidebarModel extends ChangeNotifier {
   bool booted = false;
   String? selfPaneId;
 
+  /// This pane's label + whether to show fleet-wide traffic. The controller
+  /// sees EVERY event (`fleetView = true`); a worker's TRAFFIC LOG shows only
+  /// events targeting itself. (The ROSTER is always fleet-wide regardless.)
+  /// Defaults to fleet view — fail OPEN (show events) until a worker opts into
+  /// filtering via configureView, so nothing is silently hidden.
+  String selfLabel = '';
+  bool fleetView = true;
+
+  void configureView({required String label, required bool fleet}) {
+    selfLabel = label;
+    fleetView = fleet;
+  }
+
   /// Monotonic counter bumped on each new event — the widget watches it to
   /// trigger the typewriter reveal of the newest row.
   int eventSeq = 0;
@@ -84,8 +97,10 @@ class BusSidebarModel extends ChangeNotifier {
     // Dedup against the CURRENT log (not an unbounded seen-set): bounds memory
     // AND survives a broker restart, which resets the broker's monotonic id back
     // to 1 — an old seen-set would wrongly drop those fresh post-restart events.
-    if (ev != null && !log.any((r) => r.id == ev.id)) {
-      final targets = <String>{...ev.delivered, ...ev.queued}.toList();
+    final targetSet = ev == null ? const <String>{} : {...ev.delivered, ...ev.queued};
+    final forMe = fleetView || targetSet.contains(selfLabel);
+    if (ev != null && forMe && !log.any((r) => r.id == ev.id)) {
+      final targets = targetSet.toList();
       final row = BusLogRow(
         id: ev.id,
         target: targets.isEmpty ? ev.from : targets.join('/'),

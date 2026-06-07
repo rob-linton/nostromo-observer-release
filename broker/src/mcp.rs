@@ -230,6 +230,8 @@ impl TermBroker {
         }
         let payload_hash = blake3_hex(args.text.as_bytes());
         let payload_len = args.text.len();
+        let feed_text = args.text.clone();
+        let target_label = pane.label.clone();
         pane.try_send(ServerToTerm::Input {
             text: args.text,
             press_enter: args.press_enter,
@@ -250,6 +252,15 @@ impl TermBroker {
                 guard_rejection: None,
             })
             .await;
+        // Surface the nudge in the NOSTROMO-LINK traffic log (most orchestrator
+        // activity is send_input, not publish_bus_event).
+        let from = self
+            .state
+            .registry
+            .active_controller()
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| "controller".into());
+        bus::record_injection(&self.state, from, "nudge".into(), feed_text, target_label).await;
         Ok(CallToolResult::success(vec![Content::text(
             json!({"ok": true, "bytes_written": payload_len}).to_string(),
         )]))
