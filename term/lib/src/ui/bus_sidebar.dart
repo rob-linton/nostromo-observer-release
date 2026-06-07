@@ -421,9 +421,12 @@ class _BusSidebarState extends State<BusSidebar>
             style: _style(color: newest ? _bright : _base, size: 11),
             children: [
               TextSpan(text: '${_hhmmss(r.tsMs)} '),
-              TextSpan(
-                  text: '→${r.target} ',
-                  style: _style(color: newest ? _bright : _base, size: 11)),
+              // Target only matters in the controller's fleet view — on a worker
+              // every row is for itself, so the prefix is just noise.
+              if (widget.model.fleetView)
+                TextSpan(
+                    text: '→${r.target} ',
+                    style: _style(color: newest ? _bright : _base, size: 11)),
               TextSpan(text: r.kind),
               const TextSpan(text: ' '),
               TextSpan(
