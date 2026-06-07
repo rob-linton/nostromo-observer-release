@@ -122,7 +122,7 @@ Caveat: any tool running inside the controller's `claude` session
 (`Bash`, child processes) can read `OBSERVER_TERM_TOKEN`. If the
 controller's Claude leaks its env (e.g., prints it to a file the worker
 later reads), the token is compromised. To rotate: `rm ~/.observer-term/token
-&& pkill -x broker && ./broker/startup.sh`, then relaunch term windows.
+&& pkill -x nostromo-broker && ./broker/startup.sh`, then relaunch term windows.
 
 ### Fleet-wide bus telemetry (NOSTROMO-LINK sidebar; posture change 2026-06-05)
 
