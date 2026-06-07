@@ -73,7 +73,7 @@ mkdir -p "$(dirname "$BROKER_LOG")" "$HOME/.observer-term-review"
 # Kill any existing broker.
 # --------------------------------------------------------------------------
 echo "killing existing broker instances…"
-pkill -x broker 2>/dev/null || true
+pkill -x nostromo-broker 2>/dev/null || true
 sleep 0.3
 
 # --------------------------------------------------------------------------
@@ -83,12 +83,12 @@ case "$BROKER_PROFILE" in
   release)
     echo "building broker (release)…"
     cargo build --release --quiet
-    BIN="$BROKER_DIR/target/release/broker"
+    BIN="$BROKER_DIR/target/release/nostromo-broker"
     ;;
   debug|*)
     echo "building broker (debug)…"
     cargo build --quiet
-    BIN="$BROKER_DIR/target/debug/broker"
+    BIN="$BROKER_DIR/target/debug/nostromo-broker"
     ;;
 esac
 
@@ -135,4 +135,4 @@ echo "  log       : $BROKER_LOG"
 echo "  token     : $HOME/.observer-term-review/token"
 echo "  health    : $HEALTH_URL"
 echo
-echo "stop:  pkill -x broker"
+echo "stop:  pkill -x nostromo-broker"

@@ -5,8 +5,10 @@ edition = "2021"
 description = "Pseudo-terminal broker for Claude Code orchestrator v2"
 license = "MIT"
 
+# Binary named `nostromo-broker` so it's identifiable in ps / Activity Monitor.
+# (Package/crate name stays `broker` — keeps the `broker=debug` log target etc.)
 [[bin]]
-name = "broker"
+name = "nostromo-broker"
 path = "src/main.rs"
 
 [dependencies]

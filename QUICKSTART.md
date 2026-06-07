@@ -93,7 +93,7 @@ While `/orchestrate` is running, you can:
 
 In the controller: `/orchestrate-stop` (or Ctrl+C). Workers and term
 windows keep running; you can take over typing directly. To stop the broker
-itself: `pkill -x broker`.
+itself: `pkill -x nostromo-broker`.
 
 ## Files
 
@@ -114,7 +114,7 @@ itself: `pkill -x broker`.
 
 - **Token mismatch** ("controller can't see panes"): the broker token
   rotated or the controller term started before the broker. Restart both:
-  `pkill -x broker; ./broker/startup.sh` then `./term/startup.sh` and spawn
+  `pkill -x nostromo-broker; ./broker/startup.sh` then `./term/startup.sh` and spawn
   a fresh controller window.
 - **Port 8910 in use**: `lsof -ti:8910 | xargs kill -9` then re-run
   `./broker/startup.sh`.
