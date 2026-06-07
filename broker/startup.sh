@@ -74,6 +74,7 @@ mkdir -p "$(dirname "$BROKER_LOG")" "$HOME/.observer-term-review"
 # --------------------------------------------------------------------------
 echo "killing existing broker instances…"
 pkill -x nostromo-broker 2>/dev/null || true
+pkill -x broker 2>/dev/null || true   # legacy name (pre-rename); harmless once gone
 sleep 0.3
 
 # --------------------------------------------------------------------------
