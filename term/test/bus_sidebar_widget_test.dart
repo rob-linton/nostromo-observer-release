@@ -71,5 +71,11 @@ void main() {
     ));
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);
+
+    // Dispose the banner so its periodic/marquee timers are cancelled (no
+    // pending-timer teardown failure), then drain any in-flight one-shots.
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
+    expect(tester.takeException(), isNull);
   });
 }
