@@ -5,7 +5,6 @@
 library;
 
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -98,7 +97,10 @@ class BusSidebarModel extends ChangeNotifier {
       );
       log.add(row);
       while (log.length > _logCap) {
-        log.removeAt(0);
+        // Cancel + drop the evicted row's flash timer so _flashTimers stays
+        // bounded to the live log (it was leaking one entry per flashed event).
+        final evicted = log.removeAt(0);
+        _flashTimers.remove(evicted.id)?.cancel();
       }
       // An own-event for this id may have arrived first — apply its flash now.
       if (_pendingFlash.remove(ev.id)) _flashRow(row);
@@ -117,6 +119,11 @@ class BusSidebarModel extends ChangeNotifier {
       _flashRow(row);
     } else {
       _pendingFlash.add(ev.id);
+      // Bound it: if the matching feed never arrives (dropped frame / restart),
+      // drop the oldest so this can't grow without limit.
+      while (_pendingFlash.length > 64) {
+        _pendingFlash.remove(_pendingFlash.first);
+      }
     }
     notifyListeners();
   }
@@ -135,6 +142,7 @@ class BusSidebarModel extends ChangeNotifier {
     _flashTimers[row.id] = Timer(const Duration(milliseconds: 700), () {
       row.flash = false;
       row.tag = 'OK';
+      _flashTimers.remove(row.id); // don't leak the fired timer entry
       notifyListeners();
     });
   }
@@ -187,27 +195,29 @@ class BusSidebar extends StatefulWidget {
 
 class _BusSidebarState extends State<BusSidebar>
     with TickerProviderStateMixin {
-  late final AnimationController _flicker;
-  late final AnimationController _cursor;
   late final AnimationController _type;
   late final AnimationController _boot;
   Timer? _clock;
+  Timer? _cursorTimer;
+  bool _cursorOn = false;
   int _typedSeq = -1;
   bool _bootStarted = false;
 
   @override
   void initState() {
     super.initState();
-    _flicker = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 90))
-      ..repeat();
-    _cursor = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 530))
-      ..repeat(reverse: true);
     _type = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 600));
     _boot = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 2600));
+    // Low-frequency TIMERS only for the steady-state UI — NOT forever-repeating
+    // AnimationControllers. A repeating controller keeps a 60fps vsync frame
+    // pump alive permanently, continuously re-rasterizing the blurred phosphor
+    // text on Metal — the term never idles and GPU/raster memory climbs over
+    // time. Timers fire one frame each; the engine idles in between.
+    _cursorTimer = Timer.periodic(const Duration(milliseconds: 600), (_) {
+      if (mounted) setState(() => _cursorOn = !_cursorOn);
+    });
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });
@@ -252,8 +262,7 @@ class _BusSidebarState extends State<BusSidebar>
   void dispose() {
     widget.model.removeListener(_onModel);
     _clock?.cancel();
-    _flicker.dispose();
-    _cursor.dispose();
+    _cursorTimer?.cancel();
     _type.dispose();
     _boot.dispose();
     super.dispose();
@@ -272,15 +281,11 @@ class _BusSidebarState extends State<BusSidebar>
               padding: const EdgeInsets.fromLTRB(8, 8, 8, 6),
               child: _booting ? _bootView() : _dashboardView(),
             ),
-            // CRT overlay (scanlines + flicker wash) — non-interactive.
-            Positioned.fill(
+            // CRT overlay (scanlines + bloom) — STATIC (painted once, cached).
+            // No per-frame flicker: that would force a 60fps repaint loop.
+            const Positioned.fill(
               child: IgnorePointer(
-                child: AnimatedBuilder(
-                  animation: _flicker,
-                  builder: (_, _) => CustomPaint(
-                    painter: _CrtOverlayPainter(_flicker.value),
-                  ),
-                ),
+                child: CustomPaint(painter: _CrtOverlayPainter()),
               ),
             ),
           ],
@@ -471,7 +476,7 @@ class _BusSidebarState extends State<BusSidebar>
   }
 
   // ---- text helpers --------------------------------------------------------
-  String _cursorChar() => _cursor.value > 0.5 ? '▮' : ' ';
+  String _cursorChar() => _cursorOn ? '▮' : ' ';
 
   String _clockStr() {
     final now = DateTime.now();
@@ -518,8 +523,7 @@ class _BusSidebarState extends State<BusSidebar>
 /// from the flicker controller. Painted (not an `Opacity` widget) so it never
 /// forces an offscreen layer or dims the phosphor text.
 class _CrtOverlayPainter extends CustomPainter {
-  _CrtOverlayPainter(this.flicker);
-  final double flicker; // 0..1
+  const _CrtOverlayPainter();
 
   @override
   void paint(Canvas c, Size s) {
@@ -527,10 +531,7 @@ class _CrtOverlayPainter extends CustomPainter {
     for (double y = 0; y < s.height; y += 3) {
       c.drawRect(Rect.fromLTWH(0, y, s.width, 1), line);
     }
-    // subtle brightness flicker: a translucent black wash, alpha ~0.00..0.05
-    final a = 0.02 + 0.03 * (0.5 + 0.5 * math.sin(flicker * math.pi * 2));
-    c.drawRect(Offset.zero & s, Paint()..color = Colors.black.withValues(alpha: a));
-    // top phosphor bloom band
+    // Static top phosphor bloom band (no per-frame flicker animation).
     final bloom = Paint()
       ..shader = const LinearGradient(
         begin: Alignment.topCenter,
@@ -541,5 +542,5 @@ class _CrtOverlayPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_CrtOverlayPainter o) => o.flicker != flicker;
+  bool shouldRepaint(_CrtOverlayPainter o) => false;
 }
