@@ -70,6 +70,23 @@ pub async fn serve_on_listener(
         tokio::spawn(async { crate::surface::prime_automation_permissions().await });
     }
 
+    // Periodic sweep: evict idle `session_meta` entries (every 10 min) so the
+    // in-memory map can't grow unbounded for sessions that never fire
+    // SessionEnd (e.g. VS Code sessions). See ingest::sweep_stale_session_meta.
+    let sweep_state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // skip the immediate first tick
+        loop {
+            tick.tick().await;
+            let n = crate::ingest::sweep_stale_session_meta(&sweep_state);
+            if n > 0 {
+                tracing::info!("session_meta sweep evicted {n} idle entries");
+            }
+        }
+    });
+
     // Background replay with a supervisor wrapper that surfaces panics —
     // bare tokio::spawn would swallow them silently.
     let replay_state = state;

@@ -60,6 +60,11 @@ pub struct SessionMeta {
     /// ones. In-memory only, so a daemon restart may re-log prompts that
     /// are still visible in the transcript — accepted for simplicity.
     pub logged_prompt_count: usize,
+    /// Wall-clock unix seconds of the last event processed for this session.
+    /// Drives the idle-sweep that evicts this entry (see `sweep_stale_session_meta`)
+    /// so the `session_meta` map can't grow unbounded for sessions that never
+    /// fire `SessionEnd` (e.g. VS Code sessions).
+    pub last_touch_unix: f64,
 }
 
 impl SessionMeta {
@@ -69,8 +74,49 @@ impl SessionMeta {
             entered_at: 0.0,
             compact_count: 0,
             logged_prompt_count: 0,
+            last_touch_unix: now_unix(),
         }
     }
+}
+
+/// Wall-clock unix seconds (for the session_meta idle sweep — independent of
+/// the event's own `ts`, which can come from the hook payload).
+pub fn now_unix() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// How long a session_meta entry may sit untouched before the sweep evicts it.
+pub const SESSION_META_TTL_SECS: f64 = 3600.0;
+
+/// Evict `session_meta` entries untouched for longer than `SESSION_META_TTL_SECS`.
+/// This is the backstop for sessions that never reach `Ended` (e.g. VS Code
+/// sessions that don't fire `SessionEnd`) so the map stays bounded. Non-blocking:
+/// an entry currently locked (mid-ingest) is skipped and caught next sweep.
+/// Returns the count evicted.
+pub fn sweep_stale_session_meta(app: &AppState) -> usize {
+    let now = now_unix();
+    // Snapshot (key, Arc) so we don't hold DashMap shard guards while probing.
+    let entries: Vec<(String, Arc<Mutex<SessionMeta>>)> = app
+        .session_meta
+        .iter()
+        .map(|kv| (kv.key().clone(), kv.value().clone()))
+        .collect();
+    let mut stale = Vec::new();
+    for (k, cell) in entries {
+        if let Ok(m) = cell.try_lock() {
+            if now - m.last_touch_unix > SESSION_META_TTL_SECS {
+                stale.push(k);
+            }
+        }
+    }
+    let n = stale.len();
+    for k in stale {
+        app.session_meta.remove(&k);
+    }
+    n
 }
 
 impl Default for SessionMeta {
@@ -204,6 +250,7 @@ pub async fn ingest_and_broadcast(
         .or_insert_with(|| Arc::new(Mutex::new(SessionMeta::new())))
         .clone();
     let mut meta = cell.lock().await;
+    meta.last_touch_unix = now_unix();
 
     let ctx = StateCtx::now();
     let new_state = state::compute_state(&app.pool, &session_id, &ctx).await?;
@@ -312,6 +359,17 @@ pub async fn ingest_and_broadcast(
                 }
             }
         }
+    }
+
+    // Evict this session's meta once it reaches the terminal `Ended` state —
+    // without this the `session_meta` DashMap grows monotonically (one entry per
+    // unique session_id, never removed). Drop the lock guard first; the `cell`
+    // Arc keeps our copy alive for the rest of this fn. (Idle sessions that
+    // never fire SessionEnd are caught by the periodic sweep instead.)
+    let ended = new_state == SessionState::Ended;
+    drop(meta);
+    if ended {
+        app.session_meta.remove(&session_id);
     }
 
     // 5. Always emit the raw event broadcast (suppressed under replay).
@@ -661,6 +719,28 @@ mod tests {
         db::harden_umask();
         let pool = db::open_pool_in(tmp.path()).await.unwrap();
         (tmp, pool)
+    }
+
+    #[tokio::test]
+    async fn sweep_evicts_only_idle_session_meta() {
+        let (_tmp, pool) = fresh_pool().await;
+        let app = AppState::new(pool);
+        // Recently-touched entry survives.
+        app.session_meta
+            .insert("live".into(), Arc::new(Mutex::new(SessionMeta::new())));
+        // Entry untouched past the TTL is evicted.
+        let stale = SessionMeta {
+            last_touch_unix: now_unix() - (SESSION_META_TTL_SECS + 60.0),
+            ..SessionMeta::new()
+        };
+        app.session_meta
+            .insert("stale".into(), Arc::new(Mutex::new(stale)));
+        assert_eq!(app.session_meta.len(), 2);
+
+        let evicted = sweep_stale_session_meta(&app);
+        assert_eq!(evicted, 1);
+        assert!(app.session_meta.contains_key("live"));
+        assert!(!app.session_meta.contains_key("stale"));
     }
 
     fn pretooluse_fixture() -> Value {
