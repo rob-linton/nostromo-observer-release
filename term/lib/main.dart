@@ -518,9 +518,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // begin. Workers default to running.
     if (widget.role == Role.controller) {
       _paused = true;
-      // Swap the dock icon to the subtly-different controller variant.
-      // (Workers keep the default app icon, no call needed.)
+      // Nostromo dock icons: amber for the controller, phosphor-green for
+      // workers (the green variant is also the static AppIcon, but set it
+      // explicitly so the role is unambiguous in the dock).
       setDockIcon('controller');
+    } else {
+      setDockIcon('worker');
     }
     setWindowTitle(_titleString());
     _bootstrap();
