@@ -30,8 +30,9 @@ fi
 # attached to a running `flutter build`/`run`/`test` (live parent) is never
 # touched. No memory threshold — an orphan is pure waste.
 #
-# Everything is killed with SIGTERM (graceful); the owning tool respawns on
-# demand, so a kill only costs a re-index / re-spawn.
+# Everything is killed with SIGTERM, then SIGKILL for any survivor after a 2s
+# grace — a heavily-swapped rust-analyzer ignores/is-slow on SIGTERM. The owning
+# tool respawns on demand, so a kill only costs a re-index / re-spawn.
 #
 # Usage:
 #   bin/reap-rust-analyzer.sh                 # reap using the default caps
@@ -83,6 +84,7 @@ fp_mb() {
 }
 
 killed=0
+victims=""   # collected pids; killed in one TERM→SIGKILL pass at the end
 
 # ---- rust-analyzer ---------------------------------------------------------
 list="$(printf '%s\n' "$TOPOUT" | awk '
@@ -107,7 +109,7 @@ else
     [ -z "${pid:-}" ] && continue
     if [ "$mb" -ge "$MAX_MB" ]; then
       echo "reap: pid=$pid mem=${mb}MB  (rust-analyzer over per-process cap ${MAX_MB}MB)"
-      [ "$DRY" = 0 ] && kill "$pid" 2>/dev/null || true
+      victims="$victims $pid"
       killed=$((killed + 1))
     else
       survivors="${survivors}${pid} ${mb}"$'\n'
@@ -123,7 +125,7 @@ EOF
       read -r pid mb <<< "$(printf '%s\n' "$sorted" | head -1)"
       [ -z "${pid:-}" ] && break
       echo "reap: pid=$pid mem=${mb}MB  (rust-analyzer trimming aggregate to under ${MAX_TOTAL_MB}MB)"
-      [ "$DRY" = 0 ] && kill "$pid" 2>/dev/null || true
+      victims="$victims $pid"
       killed=$((killed + 1))
       total=$((total - mb))
       sorted="$(printf '%s\n' "$sorted" | tail -n +2)"
@@ -142,8 +144,23 @@ if [ "$DART" = 1 ]; then
     [ -z "$pid" ] && continue
     mb="$(fp_mb "$pid")"
     echo "reap: pid=$pid mem=${mb}MB  (orphaned dart tooling daemon, ppid=1)"
-    [ "$DRY" = 0 ] && kill "$pid" 2>/dev/null || true
+    victims="$victims $pid"
     killed=$((killed + 1))
+  done
+fi
+
+# ---- kill pass: SIGTERM, then SIGKILL survivors ---------------------------
+# A heavily-swapped rust-analyzer (multi-GB compressed) is slow to handle — or
+# outright ignores — SIGTERM, so a graceful-only kill leaves it running (observed
+# live). Send SIGTERM, give a short grace, then SIGKILL anything still alive.
+if [ "$DRY" = 0 ] && [ -n "${victims// /}" ]; then
+  for pid in $victims; do kill "$pid" 2>/dev/null || true; done
+  sleep 2
+  for pid in $victims; do
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "  pid=$pid survived SIGTERM → SIGKILL"
+      kill -9 "$pid" 2>/dev/null || true
+    fi
   done
 fi
 
