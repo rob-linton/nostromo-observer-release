@@ -7,7 +7,7 @@ fi
 #
 # startup.sh — start the Claude Code Session Observer (daemon + Flutter app).
 #
-#   * Kills any already-running observerd / session_observer processes.
+#   * Kills any already-running nostromo-observer / session_observer processes.
 #   * Sources .env (at repo root) if present — any KEY=VALUE there becomes an
 #     exported env var.
 #   * Builds the backend and Flutter app in debug if they haven't been built.
@@ -29,8 +29,8 @@ cd "$REPO_ROOT"
 ENV_FILE="$REPO_ROOT/.env"
 BACKEND_DIR="$REPO_ROOT/backend"
 APP_DIR="$REPO_ROOT/app"
-DAEMON_BIN_DEBUG="$BACKEND_DIR/target/debug/observerd"
-DAEMON_BIN_RELEASE="$BACKEND_DIR/target/release/observerd"
+DAEMON_BIN_DEBUG="$BACKEND_DIR/target/debug/nostromo-observer"
+DAEMON_BIN_RELEASE="$BACKEND_DIR/target/release/nostromo-observer"
 APP_BUNDLE_DEBUG="$APP_DIR/build/macos/Build/Products/Debug/session_observer.app"
 APP_BUNDLE_RELEASE="$APP_DIR/build/macos/Build/Products/Release/session_observer.app"
 
@@ -92,8 +92,9 @@ mkdir -p "$(dirname "$OBSERVER_LOG")"
 # Stop any existing instances. Best-effort; don't fail the script if pkill
 # has nothing to kill (exit 1 from pkill means "no processes matched").
 # --------------------------------------------------------------------------
-echo "killing existing observerd / session_observer instances…"
-pkill -x observerd         2>/dev/null || true
+echo "killing existing nostromo-observer / session_observer instances…"
+pkill -x nostromo-observer 2>/dev/null || true
+pkill -x observerd         2>/dev/null || true  # legacy pre-rename binary
 pkill -x session_observer  2>/dev/null || true
 # Give the OS a moment to release the TCP port + reap children.
 sleep 0.3
@@ -118,7 +119,7 @@ choose_daemon_bin() {
 }
 
 DAEMON_BIN="$(choose_daemon_bin)"
-[ -x "$DAEMON_BIN" ] || { echo "observerd binary not built at $DAEMON_BIN" >&2; exit 1; }
+[ -x "$DAEMON_BIN" ] || { echo "nostromo-observer binary not built at $DAEMON_BIN" >&2; exit 1; }
 
 # --------------------------------------------------------------------------
 # Ensure the app bundle is built. Prefer debug unless release exists newer.
@@ -192,4 +193,4 @@ echo "  daemon log   : $OBSERVER_LOG"
 echo "  health       : $HEALTH_URL"
 echo "  app bundle   : $APP_BUNDLE"
 echo
-echo "stop everything:  pkill -x observerd ; pkill -x session_observer"
+echo "stop everything:  pkill -x nostromo-observer ; pkill -x session_observer"

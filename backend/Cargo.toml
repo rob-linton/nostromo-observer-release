@@ -5,8 +5,11 @@ edition = "2021"
 description = "Claude Code Session Observer daemon"
 license = "MIT"
 
+# Binary is prefixed `nostromo-` so it's identifiable in `ps` / Activity Monitor
+# alongside nostromo-broker / nostromo-term. The crate/package name stays
+# `observerd` so the `observerd=debug` log target and `cargo run` are unchanged.
 [[bin]]
-name = "observerd"
+name = "nostromo-observer"
 path = "src/main.rs"
 
 [dependencies]
