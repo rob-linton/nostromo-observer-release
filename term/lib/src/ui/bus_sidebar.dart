@@ -77,6 +77,17 @@ class BusSidebarModel extends ChangeNotifier {
   final Set<int> _pendingFlash = {};
   final Map<int, Timer> _flashTimers = {};
 
+  /// Receive-times (epoch ms) of events shown to THIS pane, for the UPLINK
+  /// throughput meter. Pruned to a 60s window so it stays tiny.
+  final List<int> _eventTimes = [];
+
+  /// Events shown to this pane in the last 60s == the events/min rate.
+  int eventsPerMinute() {
+    final cut = DateTime.now().millisecondsSinceEpoch - 60000;
+    _eventTimes.removeWhere((t) => t < cut);
+    return _eventTimes.length;
+  }
+
   void setSelfPaneId(String? id) {
     selfPaneId = id;
   }
@@ -119,6 +130,7 @@ class BusSidebarModel extends ChangeNotifier {
       }
       // An own-event for this id may have arrived first — apply its flash now.
       if (_pendingFlash.remove(ev.id)) _flashRow(row);
+      _eventTimes.add(DateTime.now().millisecondsSinceEpoch);
       eventSeq++;
     }
     _recomputeTags();
@@ -370,14 +382,15 @@ class _BusSidebarState extends State<BusSidebar>
   }
 
   Widget _uplink(bool connected) {
-    // Link-strength bar driven by this pane's idle_for_secs (fresher = fuller).
-    final self = _selfEntry();
-    final idle = self?.idleForSecs ?? 999;
-    final fill = connected ? (1.0 - (idle / 60).clamp(0.0, 1.0)) : 0.0;
+    // BUS throughput: events/min shown to this pane (fleet-wide on the
+    // controller). A bar that fills toward ~12/min, plus the raw rate.
+    final rate = widget.model.eventsPerMinute();
     const cells = 10;
-    final on = (fill * cells).round();
+    const full = 12; // events/min that fills the bar
+    final on = ((rate / full).clamp(0.0, 1.0) * cells).round();
     final bar = '█' * on + '░' * (cells - on);
-    return _line('UPLINK $bar', color: connected ? _base : _red);
+    return _line('BUS $bar ${rate.toString().padLeft(2)}/m',
+        color: connected ? _base : _red);
   }
 
   Widget _logView() {
@@ -484,13 +497,6 @@ class _BusSidebarState extends State<BusSidebar>
     if (e.userActive) return ('◐', _amber);
     if (e.ready) return ('●', _bright);
     return ('·', _dim);
-  }
-
-  PaneRosterEntry? _selfEntry() {
-    for (final e in widget.model.roster) {
-      if (e.paneId == widget.model.selfPaneId) return e;
-    }
-    return null;
   }
 
   // ---- text helpers --------------------------------------------------------

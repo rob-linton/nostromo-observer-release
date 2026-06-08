@@ -502,6 +502,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
   // ticks every second (spinner/elapsed-time) and would re-animate constantly.
   String _activity = '';
   final StringBuffer _inputBuf = StringBuffer(); // accumulates local keystrokes until Enter
+  // Freeze/hold: ⌘S pauses output to the terminal so you can scroll/read history
+  // without the buffer trimming under you. Buffered output flushes on resume.
+  bool _held = false;
+  final StringBuffer _heldBuffer = StringBuffer();
+  static const _heldBufferCap = 1024 * 1024; // keep at most ~1MB while held
+  Timer? _heldKeepalive;
 
   @override
   void initState() {
@@ -656,6 +662,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // burst (session resume can dump megabytes in one go), we don't
       // want to grow _pendingWrite unbounded and then synchronously
       // write the whole thing.
+      _ready.observe(decoded);
+      // Frozen for reading: buffer output (bounded) instead of writing it to the
+      // terminal, so the scrollback doesn't trim/shift under the user. The broker
+      // still gets the raw bytes via _outputSub, so it stays current.
+      if (_held) {
+        _heldBuffer.write(decoded);
+        if (_heldBuffer.length > _heldBufferCap) {
+          final s = _heldBuffer.toString();
+          _heldBuffer
+            ..clear()
+            ..write(s.substring(s.length - _heldBufferCap));
+        }
+        return;
+      }
       _pendingWrite.write(decoded);
       if (_pendingWrite.length >= _writeFlushThresholdBytes) {
         _writeFlushTimer?.cancel();
@@ -664,7 +684,6 @@ class _TerminalScreenState extends State<TerminalScreen> {
       } else {
         _writeFlushTimer ??= Timer(_writeFlushInterval, _flushPendingWrite);
       }
-      _ready.observe(decoded);
       _scheduleShipScreen();
     }));
     _outputSub = _pty!.output.listen((bytes) {
@@ -922,6 +941,30 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _pty!.write(Uint8List.fromList(utf8.encode(bytes)));
   }
 
+  /// Freeze/unfreeze terminal output so the user can scroll back and read
+  /// history without it trimming under them. While held, output is buffered and
+  /// the pane is kept user-active so the orchestrator leaves it alone.
+  void _toggleHold() {
+    setState(() => _held = !_held);
+    setWindowTitle(_titleString());
+    if (_held) {
+      _broker?.shipUserInputMarker(); // mark active so /tick skips us while reading
+      _heldKeepalive =
+          Timer.periodic(const Duration(seconds: 30), (_) {
+        _broker?.shipUserInputMarker();
+      });
+    } else {
+      _heldKeepalive?.cancel();
+      _heldKeepalive = null;
+      if (_heldBuffer.isNotEmpty) {
+        _pendingWrite.write(_heldBuffer.toString());
+        _heldBuffer.clear();
+        _flushPendingWrite();
+      }
+      _scheduleShipScreen();
+    }
+  }
+
   void _togglePauseLocal() {
     final next = !_paused;
     setState(() => _paused = next);
@@ -949,6 +992,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _inboundSub?.cancel();
     _stateSub?.cancel();
     _ready.dispose();
+    _heldKeepalive?.cancel();
     _broker?.close();
     _pty?.kill();
     _busModel.dispose();
@@ -983,6 +1027,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
             const SpawnAnotherIntent(),
         LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyB):
             const _ToggleSidebarIntent(),
+        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyS):
+            const _ToggleHoldIntent(),
       },
       child: Actions(
         actions: {
@@ -992,6 +1038,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
           _ToggleSidebarIntent: CallbackAction<_ToggleSidebarIntent>(
             onInvoke: (_) {
               setState(() => _sidebarVisible = !_sidebarVisible);
+              return null;
+            },
+          ),
+          _ToggleHoldIntent: CallbackAction<_ToggleHoldIntent>(
+            onInvoke: (_) {
+              _toggleHold();
               return null;
             },
           ),
@@ -1013,7 +1065,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
               child: Column(
                 children: [
                   _Statusbar(
-                    text: '${_titleString()}  ${_connDot()}',
+                    text:
+                        '${_titleString()}  ${_connDot()}${_held ? '  ⏸ HELD (⌘S)' : ''}',
                     paused: _paused,
                     role: widget.role,
                   ),
@@ -1054,6 +1107,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     (keys: '⌘T', label: 'new term'),
                     (keys: '⌘P', label: 'pause'),
                     (keys: '⌘B', label: 'bus rail'),
+                    (keys: '⌘S', label: 'hold'),
                     (keys: '⌘C', label: 'copy'),
                     (keys: '⌘V', label: 'paste'),
                   ]),
@@ -1073,6 +1127,10 @@ class _TogglePauseIntent extends Intent {
 
 class _ToggleSidebarIntent extends Intent {
   const _ToggleSidebarIntent();
+}
+
+class _ToggleHoldIntent extends Intent {
+  const _ToggleHoldIntent();
 }
 
 class _Statusbar extends StatelessWidget {
