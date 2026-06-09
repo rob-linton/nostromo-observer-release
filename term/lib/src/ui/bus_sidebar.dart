@@ -370,16 +370,15 @@ class _BusSidebarState extends State<BusSidebar>
     final connected = m.link == BrokerConnectionState.connected ||
         m.link == BrokerConnectionState.reconnected;
     final roleStr = widget.role == Role.worker ? 'WORKER' : 'CONTROLLER';
-    final expanded = widget.expanded;
     // stretch → children fill the full width; in fullscreen this is what makes
-    // the rules, traffic log and roster actually use the whole screen instead
-    // of staying pinned at the 260px rail width.
+    // the logo, rules, traffic log and roster actually use the whole screen
+    // instead of staying pinned at the 260px rail width.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // WEYLAND-YUTANI emblem, scaled to fill the rail (docked) / a centered
-        // banner (fullscreen).
-        _logo(expanded),
+        // WEYLAND-YUTANI emblem — body-size box filling the width (edges align
+        // with the rules below).
+        _logo(),
         _ruleW(),
         _line('NODE ${widget.label} · $roleStr', color: _base),
         _uplink(connected),
@@ -572,48 +571,86 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  /// Horizontal rule sized to FILL the available width (LayoutBuilder), so the
-  /// dashed frame spans the full sidebar in both docked and fullscreen — the
-  /// logo and the rules then share the same left/right edges and read as one
-  /// aligned column instead of a narrow text block next to a centered logo.
+  /// Exact width (px) of one Menlo glyph at the body size — measured once and
+  /// cached. Used to count how many monospace chars fill a given pixel width so
+  /// the rules and the logo box span the rail at the SAME (body) font size with
+  /// no scaling.
+  double? _charW;
+  double _charWidth() {
+    return _charW ??= (TextPainter(
+      text: const TextSpan(
+          text: '0', style: TextStyle(fontFamily: 'Menlo', fontSize: 11)),
+      textDirection: TextDirection.ltr,
+    )..layout())
+        .width;
+  }
+
+  /// Interior char count for a `+--+` / `| |` frame filling [maxWidth] at the
+  /// body font size. `floor(maxWidth / charW)` total chars (incl. the two
+  /// corners) never overflows; subtract the 2 corners for the interior.
+  int _frameInner(double maxWidth) {
+    final n = (maxWidth / _charWidth()).floor() - 2;
+    return n < 2 ? 2 : n;
+  }
+
+  /// Centre [s] inside a [width]-column field with spaces (truncate if longer).
+  String _centreIn(String s, int width) {
+    if (s.length >= width) return s.substring(0, width);
+    final pad = width - s.length;
+    final left = pad ~/ 2;
+    return '${' ' * left}$s${' ' * (pad - left)}';
+  }
+
+  /// Horizontal rule `+----+` filling the available width at the body font size
+  /// (no scaling), so it shares the logo box's exact left/right edges.
   Widget _ruleW() {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: LayoutBuilder(
-        builder: (_, c) {
-          // ~7px per Menlo glyph at size 11; underestimate to avoid overflow.
-          final inner = (c.maxWidth / 7.0).floor() - 2;
-          return _line('+${'-' * (inner < 2 ? 2 : inner)}+',
-              color: _dim, glow: 0);
-        },
+        builder: (_, c) => _line('+${'-' * _frameInner(c.maxWidth)}+',
+            color: _dim, glow: 0),
       ),
     );
   }
 
-  /// WEYLAND-YUTANI header emblem, FittedBox-scaled to FILL the width. Docked:
-  /// the stretched column child gives a tight full-width constraint, so
-  /// fitWidth upscales the ASCII art to span the whole rail (aligned with the
-  /// full-width rules). Fullscreen: a centered, capped banner. The fixed-width
-  /// art keeps its aspect because every line in [kWeylandYutaniLogo] is equal.
-  Widget _logo(bool expanded) {
-    final art = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        for (final l in kWeylandYutaniLogo)
-          Text(l,
-              softWrap: false,
-              style: _style(color: _dim, size: 11, glow: 6)),
-      ],
-    );
-    final fitted = FittedBox(fit: BoxFit.fitWidth, child: art);
+  /// WEYLAND-YUTANI emblem — a `+--+` / `| |` box drawn at the BODY font size
+  /// (same glyph size as every other line; no FittedBox scaling) and sized by
+  /// character count to fill the rail, so its borders land on the exact same
+  /// edges as [_ruleW]. The winged-pillar rows are centred inside the box.
+  Widget _logo() {
     return Padding(
-      padding: const EdgeInsets.only(top: 6, bottom: 2),
-      // Docked: `fitted` directly under a stretched Column child → tight
-      // full-width → upscales to fill the rail. Fullscreen: capped + centered.
-      child: expanded
-          ? Center(child: SizedBox(width: 460, child: fitted))
-          : fitted,
+      padding: const EdgeInsets.only(top: 2, bottom: 2),
+      child: LayoutBuilder(
+        builder: (_, c) {
+          final inner = _frameInner(c.maxWidth);
+          final border = '+${'-' * inner}+';
+          final rows = <String>[
+            border,
+            for (final r in kWeylandYutaniRows) '|${_centreIn(r, inner)}|',
+            border,
+          ];
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final r in rows)
+                Text(r,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(
+                      fontFamily: 'Menlo',
+                      fontSize: 11,
+                      height: 1.1, // tight rows so the box isn't loose
+                      color: _dim,
+                      shadows: [
+                        Shadow(
+                            color: _dim.withValues(alpha: 0.6), blurRadius: 6)
+                      ],
+                    )),
+            ],
+          );
+        },
+      ),
     );
   }
 }

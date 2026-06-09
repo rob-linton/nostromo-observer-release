@@ -25,17 +25,16 @@ const List<String> kNostromoEmblem = [
   r'  \____________/',
 ];
 
-/// WEYLAND-YUTANI emblem for the persistent sidebar header — a boxed
-/// winged-pillar mark over the corporate name. Rendered FittedBox-scaled by the
-/// sidebar so it spans the full rail width when docked and scales up (centered)
-/// when the sidebar is fullscreen. Every line is the SAME length so the frame
-/// stays rectangular under uniform scaling.
-const List<String> kWeylandYutaniLogo = [
-  r'+--------------------+',
-  r'|   \\\\  ||  ////   |',
-  r'|     \\\\||////     |',
-  r'|   WEYLAND-YUTANI   |',
-  r'+--------------------+',
+/// Interior rows of the WEYLAND-YUTANI sidebar emblem — a winged-pillar mark
+/// over the corporate name, WITHOUT borders or pipes. The sidebar frames these
+/// in a procedural `+--+` / `| |` box sized to the rail width and rendered at
+/// the SAME body font size as the rest of the sidebar (no scaling), centring
+/// each row inside the box. Keep each row narrow (<= ~16 cols) so it centres
+/// cleanly even in the docked rail.
+const List<String> kWeylandYutaniRows = [
+  r'\\\\  ||  ////',
+  r'\\\\||////',
+  r'WEYLAND-YUTANI',
 ];
 
 /// Weyland-Yutani corporate tag — pinned faint in the footer.
