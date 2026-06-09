@@ -20,14 +20,21 @@ fi
 #   * With --restart: kills every running term instance first, then launches
 #     one fresh. Use this after pulling new code, when you want everyone on
 #     the latest binary.
+#   * With --run (attached dev mode): kills every running term instance, then
+#     runs `flutter run -d macos` in the FOREGROUND so the console stays open —
+#     press `r` to hot-reload, `R` to hot-restart (needed for const/logo
+#     changes), `q` to quit. This is the loop to use while iterating on the UI.
 #   * Sources repo-root .env if present.
 #   * Builds debug by default; TERM_PROFILE=release for the optimized build.
+#     (--run is always debug — hot reload requires the debug runtime.)
 #   * Launches the .app binary directly (not via `open`) so it inherits this
 #     shell's PATH — required for `claude` to be found when spawned in the pty.
+#     (--run inherits PATH the same way: the app is a child of `flutter run`.)
 #
 # Usage:
 #   ./term/startup.sh             # bounce broker, then add another window (default)
 #   ./term/startup.sh --restart   # bounce broker, kill all term windows, launch one fresh
+#   ./term/startup.sh --run       # bounce broker, kill all term windows, attached flutter run (r/R/q)
 #   ./term/startup.sh --no-broker # leave the running broker alone; just add a window
 
 set -euo pipefail
@@ -80,21 +87,30 @@ load_env "$ENV_FILE"
 # --------------------------------------------------------------------------
 RESTART=0
 BOUNCE_BROKER=1
+RUN_ATTACHED=0
 for arg in "$@"; do
   case "$arg" in
     --restart)   RESTART=1 ;;
     --add)       RESTART=0 ;;        # alias for the default; here for clarity
+    --run|--attach|--dev)
+      RUN_ATTACHED=1 ;;              # foreground `flutter run` with hot reload
     --no-broker) BOUNCE_BROKER=0 ;;  # leave the running broker untouched
     -h|--help)
-      sed -n '2,26p' "$SCRIPT_DIR/startup.sh"
+      sed -n '2,32p' "$SCRIPT_DIR/startup.sh"
       exit 0
       ;;
     *)
-      echo "unknown flag: $arg (use --restart, --add or --no-broker)" >&2
+      echo "unknown flag: $arg (use --restart, --run, --add or --no-broker)" >&2
       exit 2
       ;;
   esac
 done
+
+# --run is an attached restart: it always replaces the running window(s) so the
+# foreground console drives a single fresh instance.
+if [ "$RUN_ATTACHED" = "1" ]; then
+  RESTART=1
+fi
 
 # --------------------------------------------------------------------------
 # Defaults.
@@ -144,6 +160,21 @@ if [ "$BOUNCE_BROKER" = "1" ]; then
   fi
 else
   echo "--no-broker: leaving the running broker untouched."
+fi
+
+# --------------------------------------------------------------------------
+# Attached dev mode: foreground `flutter run` with hot reload (r / R / q).
+# Replaces this shell via exec so the keystrokes reach flutter directly.
+# Always debug — hot reload requires the debug runtime. PATH is already
+# exported above, and the launched app is a child of `flutter run`, so the
+# pty child still finds `claude`.
+# --------------------------------------------------------------------------
+if [ "$RUN_ATTACHED" = "1" ]; then
+  echo
+  echo "==> attached dev mode: flutter run -d macos (debug)"
+  echo "    r = hot reload   R = hot restart (use this for logo/const changes)   q = quit"
+  echo
+  exec flutter run -d macos --debug
 fi
 
 # --------------------------------------------------------------------------
