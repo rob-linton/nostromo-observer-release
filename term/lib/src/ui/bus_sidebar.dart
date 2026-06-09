@@ -380,16 +380,16 @@ class _BusSidebarState extends State<BusSidebar>
         // WEYLAND-YUTANI emblem, scaled to fill the rail (docked) / a centered
         // banner (fullscreen).
         _logo(expanded),
-        _ruleW(expanded),
+        _ruleW(),
         _line('NODE ${widget.label} · $roleStr', color: _base),
         _uplink(connected),
-        _ruleW(expanded),
+        _ruleW(),
         _line('> TRAFFIC LOG', color: _bright, size: 10),
         Expanded(child: _logView()),
-        _ruleW(expanded),
+        _ruleW(),
         _line('ROSTER · ${m.roster.length} NODES', color: _bright, size: 10),
         ..._rosterRows(),
-        _ruleW(expanded),
+        _ruleW(),
         _line(kWeylandYutani,
             color: _dim, size: 8, glow: 0),
         Row(children: [
@@ -572,16 +572,11 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  Widget _rule() => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
-        child: _line('+${'-' * 26}+', color: _dim, glow: 0),
-      );
-
-  /// Full-width horizontal rule for fullscreen; the fixed +----+ mark docked.
-  /// The dashed rule is sized to the available width via LayoutBuilder so it
-  /// stretches across the whole screen in fullscreen mode.
-  Widget _ruleW(bool expanded) {
-    if (!expanded) return _rule();
+  /// Horizontal rule sized to FILL the available width (LayoutBuilder), so the
+  /// dashed frame spans the full sidebar in both docked and fullscreen — the
+  /// logo and the rules then share the same left/right edges and read as one
+  /// aligned column instead of a narrow text block next to a centered logo.
+  Widget _ruleW() {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: LayoutBuilder(
@@ -595,10 +590,11 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  /// WEYLAND-YUTANI header emblem, FittedBox-scaled to fill the sidebar width.
-  /// Docked: fills the ~260px rail. Fullscreen: a larger centered banner (capped
-  /// so it doesn't swallow the whole screen). The fixed-width ASCII art keeps
-  /// its aspect because every line in [kWeylandYutaniLogo] is the same length.
+  /// WEYLAND-YUTANI header emblem, FittedBox-scaled to FILL the width. Docked:
+  /// the stretched column child gives a tight full-width constraint, so
+  /// fitWidth upscales the ASCII art to span the whole rail (aligned with the
+  /// full-width rules). Fullscreen: a centered, capped banner. The fixed-width
+  /// art keeps its aspect because every line in [kWeylandYutaniLogo] is equal.
   Widget _logo(bool expanded) {
     final art = Column(
       mainAxisSize: MainAxisSize.min,
@@ -610,14 +606,14 @@ class _BusSidebarState extends State<BusSidebar>
               style: _style(color: _dim, size: 11, glow: 6)),
       ],
     );
+    final fitted = FittedBox(fit: BoxFit.fitWidth, child: art);
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 2),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: expanded ? 460 : 248),
-          child: FittedBox(fit: BoxFit.fitWidth, child: art),
-        ),
-      ),
+      // Docked: `fitted` directly under a stretched Column child → tight
+      // full-width → upscales to fill the rail. Fullscreen: capped + centered.
+      child: expanded
+          ? Center(child: SizedBox(width: 460, child: fitted))
+          : fitted,
     );
   }
 }
