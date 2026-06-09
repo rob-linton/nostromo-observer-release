@@ -76,6 +76,28 @@ void main() {
     final out = BusSidebarModel.sanitize(long, max: 20);
     expect(out.length, 20);
     expect(out.endsWith('…'), true);
+    // No max → full collapsed text is preserved (fullscreen shows it all).
+    expect(BusSidebarModel.sanitize(long).length, 200);
+  });
+
+  test('truncate is render-time only (docked compact view)', () {
+    expect(BusSidebarModel.truncate('short'), 'short');
+    final long = 'y' * 200;
+    final out = BusSidebarModel.truncate(long, max: 20);
+    expect(out.length, 20);
+    expect(out.endsWith('…'), true);
+    // Boundary: exactly max chars is not truncated.
+    final exact = 'z' * 80;
+    expect(BusSidebarModel.truncate(exact), exact);
+  });
+
+  test('full (untruncated) payload is stored on the row for fullscreen', () {
+    final m = BusSidebarModel();
+    final longText = 'w' * 300;
+    m.ingestFeed(feed(event: ev(1, payload: longText, delivered: ['w1'])));
+    // Whitespace-collapsed but NOT truncated at ingest — the docked view
+    // truncates at render via truncate(); fullscreen shows the full text.
+    expect(m.log.single.payload.length, 300);
   });
 
   test('boot latch is set once and survives reconnect semantics', () {

@@ -78,4 +78,42 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('BusSidebar fullscreen (expanded) wraps a long payload',
+      (tester) async {
+    final longPayload =
+        'pull please everyone, this is a deliberately long bus payload that '
+        'must wrap onto multiple lines in fullscreen mode so the full message '
+        'is readable rather than clipped to one line';
+    final model = BusSidebarModel()
+      ..markBooted()
+      ..setSelfPaneId('id-w1')
+      ..ingestFeed(GlobalBusFeedCmd(
+          BusEventSummary(1, 'ctrl', 'git_push', longPayload, 1700000000000,
+              const ['w1'], const []),
+          [_pane('w1')]))
+      // A newer event so the long-payload row is NOT the newest — the newest
+      // row uses a typewriter reveal driven by a post-mount model change, which
+      // wouldn't have fired in a static pump. Non-newest rows render in full.
+      ..ingestFeed(GlobalBusFeedCmd(
+          BusEventSummary(2, 'ctrl', 'k', 'newer', 1700000001000,
+              const ['w1'], const []),
+          [_pane('w1')]));
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          // Full-width content area (terminal hidden) — fullscreen layout.
+          width: 800,
+          height: 600,
+          child: BusSidebar(
+              model: model, role: Role.worker, label: 'w1', expanded: true),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(tester.takeException(), isNull);
+    // The full payload (untruncated) is present and wrapped (no '…' ellipsis).
+    expect(find.textContaining('readable rather than clipped'), findsOneWidget);
+  });
 }

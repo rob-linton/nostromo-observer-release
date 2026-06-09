@@ -78,12 +78,12 @@ class BusSidebarModel extends ChangeNotifier {
   final Map<int, Timer> _flashTimers = {};
 
   /// Receive-times (epoch ms) of events shown to THIS pane, for the UPLINK
-  /// throughput meter. Pruned to a 60s window so it stays tiny.
+  /// throughput meter. Pruned to a rolling 60-minute window so it stays small.
   final List<int> _eventTimes = [];
 
-  /// Events shown to this pane in the last 60s == the events/min rate.
-  int eventsPerMinute() {
-    final cut = DateTime.now().millisecondsSinceEpoch - 60000;
+  /// Events shown to this pane in the last 60 min == the events/hour rate.
+  int eventsPerHour() {
+    final cut = DateTime.now().millisecondsSinceEpoch - 3600000;
     _eventTimes.removeWhere((t) => t < cut);
     return _eventTimes.length;
   }
@@ -188,12 +188,23 @@ class BusSidebarModel extends ChangeNotifier {
     }
   }
 
-  /// Collapse whitespace/control chars and truncate — bus payloads can be long
-  /// and multi-line (e.g. the git-pull nudge); the log shows one tidy line.
-  static String sanitize(String s, {int max = 80}) {
-    var out = s.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (out.length > max) out = '${out.substring(0, max - 1)}…';
-    return out;
+  /// Collapse whitespace/control chars to a single tidy line — bus payloads can
+  /// be long and multi-line (e.g. the git-pull nudge). The FULL collapsed text
+  /// is stored on the row so fullscreen mode can show it all; the docked
+  /// (compact) view truncates at render time via [truncate].
+  static String sanitize(String s, {int? max}) {
+    final collapsed = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (max != null && collapsed.length > max) {
+      return '${collapsed.substring(0, max - 1)}…';
+    }
+    return collapsed;
+  }
+
+  /// Render-time truncation for the docked (compact) log view. Fullscreen mode
+  /// shows the full (un-truncated) payload instead.
+  static String truncate(String s, {int max = 80}) {
+    if (s.length > max) return '${s.substring(0, max - 1)}…';
+    return s;
   }
 
   @override
@@ -210,11 +221,17 @@ class BusSidebar extends StatefulWidget {
   final BusSidebarModel model;
   final Role role;
   final String label;
+
+  /// When true the sidebar fills the whole content area (Cmd+B fullscreen): the
+  /// TRAFFIC LOG wraps payloads onto multiple lines and shows the full text.
+  /// When false (docked) the log rows stay compact single-line clipped.
+  final bool expanded;
   const BusSidebar(
       {super.key,
       required this.model,
       required this.role,
-      required this.label});
+      required this.label,
+      this.expanded = false});
 
   @override
   State<BusSidebar> createState() => _BusSidebarState();
@@ -353,21 +370,26 @@ class _BusSidebarState extends State<BusSidebar>
     final connected = m.link == BrokerConnectionState.connected ||
         m.link == BrokerConnectionState.reconnected;
     final roleStr = widget.role == Role.worker ? 'WORKER' : 'CONTROLLER';
+    final expanded = widget.expanded;
+    // stretch → children fill the full width; in fullscreen this is what makes
+    // the rules, traffic log and roster actually use the whole screen instead
+    // of staying pinned at the 260px rail width.
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // header emblem
-        for (final l in kNostromoEmblem) _line(l, color: _dim, size: 10),
-        _rule(),
+        // WEYLAND-YUTANI emblem, scaled to fill the rail (docked) / a centered
+        // banner (fullscreen).
+        _logo(expanded),
+        _ruleW(expanded),
         _line('NODE ${widget.label} · $roleStr', color: _base),
         _uplink(connected),
-        _rule(),
+        _ruleW(expanded),
         _line('> TRAFFIC LOG', color: _bright, size: 10),
         Expanded(child: _logView()),
-        _rule(),
+        _ruleW(expanded),
         _line('ROSTER · ${m.roster.length} NODES', color: _bright, size: 10),
         ..._rosterRows(),
-        _rule(),
+        _ruleW(expanded),
         _line(kWeylandYutani,
             color: _dim, size: 8, glow: 0),
         Row(children: [
@@ -382,14 +404,15 @@ class _BusSidebarState extends State<BusSidebar>
   }
 
   Widget _uplink(bool connected) {
-    // BUS throughput: events/min shown to this pane (fleet-wide on the
-    // controller). A bar that fills toward ~12/min, plus the raw rate.
-    final rate = widget.model.eventsPerMinute();
+    // BUS throughput: events/hour shown to this pane (fleet-wide on the
+    // controller) over a rolling 60-minute window. The bar is FULL at 10 events
+    // (one filled cell per event), plus the raw rate.
+    final rate = widget.model.eventsPerHour();
     const cells = 10;
-    const full = 12; // events/min that fills the bar
+    const full = 10; // events/hour that fills the bar (one cell per event)
     final on = ((rate / full).clamp(0.0, 1.0) * cells).round();
     final bar = '█' * on + '░' * (cells - on);
-    return _line('BUS $bar ${rate.toString().padLeft(2)}/m',
+    return _line('BUS $bar ${rate.toString().padLeft(2)}/h',
         color: connected ? _base : _red);
   }
 
@@ -418,7 +441,10 @@ class _BusSidebarState extends State<BusSidebar>
       'ACK' => _ackFlash,
       _ => _base,
     };
-    var payload = r.payload;
+    final expanded = widget.expanded;
+    // Full collapsed payload is stored on the row; the docked view truncates
+    // here at render, fullscreen shows it all (and wraps).
+    var payload = expanded ? r.payload : BusSidebarModel.truncate(r.payload);
     if (newest) {
       // typewriter reveal of the newest row's payload
       final n = (payload.length * _type.value).round();
@@ -428,8 +454,11 @@ class _BusSidebarState extends State<BusSidebar>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         RichText(
-          maxLines: 1,
+          // In fullscreen the title line may wrap (long target lists); docked
+          // stays a single clipped line.
+          maxLines: expanded ? null : 1,
           overflow: TextOverflow.clip,
+          softWrap: expanded,
           text: TextSpan(
             style: _style(color: newest ? _bright : _base, size: 11),
             children: [
@@ -449,7 +478,13 @@ class _BusSidebarState extends State<BusSidebar>
           ),
         ),
         if (payload.isNotEmpty)
-          _line('└ $payload', color: _dim, size: 10),
+          expanded
+              ? Text(
+                  '└ $payload',
+                  softWrap: true,
+                  style: _style(color: _dim, size: 10),
+                )
+              : _line('└ $payload', color: _dim, size: 10),
       ],
     );
   }
@@ -541,6 +576,50 @@ class _BusSidebarState extends State<BusSidebar>
         padding: const EdgeInsets.symmetric(vertical: 3),
         child: _line('+${'-' * 26}+', color: _dim, glow: 0),
       );
+
+  /// Full-width horizontal rule for fullscreen; the fixed +----+ mark docked.
+  /// The dashed rule is sized to the available width via LayoutBuilder so it
+  /// stretches across the whole screen in fullscreen mode.
+  Widget _ruleW(bool expanded) {
+    if (!expanded) return _rule();
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: LayoutBuilder(
+        builder: (_, c) {
+          // ~7px per Menlo glyph at size 11; underestimate to avoid overflow.
+          final inner = (c.maxWidth / 7.0).floor() - 2;
+          return _line('+${'-' * (inner < 2 ? 2 : inner)}+',
+              color: _dim, glow: 0);
+        },
+      ),
+    );
+  }
+
+  /// WEYLAND-YUTANI header emblem, FittedBox-scaled to fill the sidebar width.
+  /// Docked: fills the ~260px rail. Fullscreen: a larger centered banner (capped
+  /// so it doesn't swallow the whole screen). The fixed-width ASCII art keeps
+  /// its aspect because every line in [kWeylandYutaniLogo] is the same length.
+  Widget _logo(bool expanded) {
+    final art = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        for (final l in kWeylandYutaniLogo)
+          Text(l,
+              softWrap: false,
+              style: _style(color: _dim, size: 11, glow: 6)),
+      ],
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 6, bottom: 2),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: expanded ? 460 : 248),
+          child: FittedBox(fit: BoxFit.fitWidth, child: art),
+        ),
+      ),
+    );
+  }
 }
 
 /// Scanlines + a faint flickering wash. Cheap: a few `drawRect`s + one alpha

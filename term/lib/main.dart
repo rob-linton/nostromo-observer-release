@@ -496,7 +496,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
   BrokerConnectionState _connState = BrokerConnectionState.offline;
   String? _paneId;
   final BusSidebarModel _busModel = BusSidebarModel();
-  bool _sidebarVisible = true;
+  // Cmd+B cycles the NOSTROMO-LINK sidebar through three modes:
+  //   docked     — 260px rail beside the terminal (default)
+  //   fullscreen — sidebar fills the content area; terminal kept ALIVE at its
+  //                docked size underneath (no pty resize churn)
+  //   hidden     — terminal full-width, no sidebar
+  _SidebarMode _sidebarMode = _SidebarMode.docked;
   // The CURRENT DIRECTIVE banner shows the latest PROMPT submitted to this pane
   // (orchestrator-injected or human-typed), NOT the OSC title — the OSC title
   // ticks every second (spinner/elapsed-time) and would re-animate constantly.
@@ -809,6 +814,112 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _broker?.markReady();
   }
 
+  /// Intercept key events BEFORE xterm.dart's keytab / shortcut handlers.
+  /// `TerminalView.onKeyEvent` is consulted first in `_handleKeyEvent`, so
+  /// returning [KeyEventResult.handled] short-circuits the default pipeline;
+  /// returning [KeyEventResult.ignored] lets the default keytab / shortcut
+  /// handlers run unchanged.
+  ///
+  /// Handles:
+  ///  - Option(Alt)+Enter / Shift+Enter → insert a line feed in Claude's input
+  ///    box (ESC+CR for Alt, LF for Shift). Plain Enter is NOT intercepted, so
+  ///    it still submits via the default keytab (`\r`).
+  ///  - Cmd+C with an active selection → copy with space-compensation so empty
+  ///    / styled-blank cells (cp==0) emit a literal space and word boundaries
+  ///    survive. (xterm's default copy collapses these, running words together.)
+  KeyEventResult _handleTerminalKeyEvent(FocusNode focusNode, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final kb = HardwareKeyboard.instance;
+    final isAlt = kb.isAltPressed;
+    final isShift = kb.isShiftPressed;
+    final isCtrl = kb.isControlPressed;
+    final isMeta = kb.isMetaPressed;
+
+    // ---- line feed: Option+Enter (ESC+CR) / Shift+Enter (LF) ----------------
+    if (event.logicalKey == LogicalKeyboardKey.enter) {
+      if (isAlt && !isCtrl && !isShift && !isMeta) {
+        // Option(Alt)+Enter → ESC then CR so Claude's input inserts a newline.
+        if (_pty != null) {
+          _pty!.write(Uint8List.fromList(utf8.encode('\x1b\r')));
+          _broker?.shipUserInputMarker();
+          return KeyEventResult.handled;
+        }
+      }
+      if (isShift && !isCtrl && !isAlt && !isMeta) {
+        // Shift+Enter → LF newline.
+        if (_pty != null) {
+          _pty!.write(Uint8List.fromList(utf8.encode('\n')));
+          _broker?.shipUserInputMarker();
+          return KeyEventResult.handled;
+        }
+      }
+      // Plain Enter (or other combos) → let the default handler submit `\r`.
+      return KeyEventResult.ignored;
+    }
+
+    // ---- copy with space compensation: Cmd+C --------------------------------
+    if (event.logicalKey == LogicalKeyboardKey.keyC &&
+        isMeta &&
+        !isCtrl &&
+        !isAlt) {
+      final selection = _termCtrl.selection;
+      if (selection == null) {
+        return KeyEventResult.ignored; // nothing selected — let default run
+      }
+      final text = _buildClipboardTextFromSelection(_terminal, selection);
+      // Fire-and-forget; clipboard write is async but the key is handled now.
+      Clipboard.setData(ClipboardData(text: text));
+      return KeyEventResult.handled;
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  /// Reads the selected buffer range and builds plain text with space
+  /// compensation for empty cells. Mirrors `screen_serializer.dart`: a cell
+  /// with codePoint==0 (empty or styled-blank) becomes a literal space so word
+  /// boundaries survive (xterm's `getText` drops them, running words together).
+  /// Continuation cells of wide chars (cp!=0, width==0) are skipped.
+  String _buildClipboardTextFromSelection(
+      Terminal terminal, BufferRange selection) {
+    final buffer = terminal.buffer;
+    final range = selection.normalized;
+    final lines = <String>[];
+
+    for (final segment in range.toSegments()) {
+      if (segment.line < 0 || segment.line >= buffer.lines.length) {
+        continue;
+      }
+      final line = buffer.lines[segment.line];
+      final startCol = segment.start ?? 0;
+      final endCol = segment.end ?? buffer.viewWidth;
+
+      final sb = StringBuffer();
+      for (var col = startCol; col < endCol; col++) {
+        final codePoint = line.getCodePoint(col);
+        final cellWidth = line.getWidth(col);
+        // Skip continuation cells of wide chars (cp != 0, width == 0).
+        if (codePoint != 0 && cellWidth == 0) {
+          continue;
+        }
+        // Empty or styled-blank cell → emit a literal space (compensation).
+        if (codePoint == 0) {
+          sb.write(' ');
+        } else {
+          sb.writeCharCode(codePoint);
+        }
+      }
+      // Trim trailing compensation spaces per line — terminals drop trailing
+      // whitespace on copy, and this matches screen_serializer.dart. Without it
+      // every copied line is padded with spaces out to the terminal width.
+      lines.add(sb.toString().trimRight());
+    }
+
+    return lines.join('\n');
+  }
+
   /// Accumulate local keystrokes into a line; on Enter, treat the line as a new
   /// prompt and update the CURRENT DIRECTIVE banner. Best-effort: ESC sequences
   /// (arrow keys, paste brackets) abandon the in-progress line rather than
@@ -1037,7 +1148,14 @@ class _TerminalScreenState extends State<TerminalScreen> {
           ),
           _ToggleSidebarIntent: CallbackAction<_ToggleSidebarIntent>(
             onInvoke: (_) {
-              setState(() => _sidebarVisible = !_sidebarVisible);
+              setState(() {
+                // Cycle docked → fullscreen → hidden → docked.
+                _sidebarMode = switch (_sidebarMode) {
+                  _SidebarMode.docked => _SidebarMode.fullscreen,
+                  _SidebarMode.fullscreen => _SidebarMode.hidden,
+                  _SidebarMode.hidden => _SidebarMode.docked,
+                };
+              });
               return null;
             },
           ),
@@ -1070,46 +1188,82 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     paused: _paused,
                     role: widget.role,
                   ),
-                  if (_sidebarVisible)
+                  // ActivityBanner is terminal-related — hidden in fullscreen.
+                  if (_sidebarMode == _SidebarMode.docked)
                     ActivityBanner(directive: _activity, model: _busModel),
+                  // A single live TerminalView underneath, with the sidebar
+                  // composited per mode:
+                  //  - docked: terminal Expanded beside the 260px rail.
+                  //  - fullscreen: the docked layout stays laid out underneath
+                  //    (so the terminal/pty keep their real docked cols/rows —
+                  //    no resize churn) and the expanded sidebar overlays it.
+                  //  - hidden: terminal full-width, no rail (a genuine resize —
+                  //    the terminal really does get the extra width).
                   Expanded(
-                    child: Row(
+                    child: Stack(
+                      fit: StackFit.expand,
                       children: [
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.all(2),
-                            child: TerminalView(
-                              _terminal,
-                              controller: _termCtrl,
-                              scrollController: _scrollCtrl,
-                              autofocus: true,
-                              backgroundOpacity: 1.0,
-                              padding: const EdgeInsets.all(4),
-                              theme: _termTheme,
-                              // Default xterm.dart text style — no font override,
-                              // no size override, no line-height override.
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Padding(
+                                padding: const EdgeInsets.all(2),
+                                child: TerminalView(
+                                  _terminal,
+                                  controller: _termCtrl,
+                                  scrollController: _scrollCtrl,
+                                  autofocus: true,
+                                  backgroundOpacity: 1.0,
+                                  padding: const EdgeInsets.all(4),
+                                  theme: _termTheme,
+                                  onKeyEvent: _handleTerminalKeyEvent,
+                                  // Default xterm.dart text style — no font
+                                  // override, size, or line-height override.
+                                ),
+                              ),
                             ),
-                          ),
+                            // Reserve the 260px rail in docked AND fullscreen so
+                            // the terminal width (and pty size) doesn't change
+                            // when overlaying the expanded sidebar.
+                            if (_sidebarMode != _SidebarMode.hidden)
+                              SizedBox(
+                                width: 260,
+                                child: BusSidebar(
+                                  model: _busModel,
+                                  role: widget.role,
+                                  label: widget.label,
+                                ),
+                              ),
+                          ],
                         ),
-                        if (_sidebarVisible)
-                          SizedBox(
-                            width: 260,
+                        // fullscreen: expanded sidebar overlays the whole area.
+                        if (_sidebarMode == _SidebarMode.fullscreen)
+                          Positioned.fill(
                             child: BusSidebar(
                               model: _busModel,
                               role: widget.role,
                               label: widget.label,
+                              expanded: true,
                             ),
                           ),
                       ],
                     ),
                   ),
-                  const _ShortcutBar(shortcuts: [
-                    (keys: '⌘T', label: 'new term'),
-                    (keys: '⌘P', label: 'pause'),
-                    (keys: '⌘B', label: 'bus rail'),
-                    (keys: '⌘S', label: 'hold'),
-                    (keys: '⌘C', label: 'copy'),
-                    (keys: '⌘V', label: 'paste'),
+                  _ShortcutBar(shortcuts: [
+                    const (keys: '⌘T', label: 'new term'),
+                    const (keys: '⌘P', label: 'pause'),
+                    (
+                      // Label shows what ⌘B does NEXT in the cycle.
+                      keys: '⌘B',
+                      label: switch (_sidebarMode) {
+                        _SidebarMode.docked => 'bus full',
+                        _SidebarMode.fullscreen => 'bus hide',
+                        _SidebarMode.hidden => 'bus dock',
+                      }
+                    ),
+                    const (keys: '⌘S', label: 'hold'),
+                    const (keys: '⌘C', label: 'copy'),
+                    const (keys: '⌘V', label: 'paste'),
                   ]),
                 ],
               ),
@@ -1120,6 +1274,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
     );
   }
 }
+
+/// Cmd+B sidebar layout mode, cycled docked → fullscreen → hidden → docked.
+/// `docked` = terminal + 260px rail; `fullscreen` = the NOSTROMO-LINK sidebar
+/// overlays the content area (terminal kept alive at its docked size beneath);
+/// `hidden` = terminal full-width, no sidebar.
+enum _SidebarMode { docked, fullscreen, hidden }
 
 class _TogglePauseIntent extends Intent {
   const _TogglePauseIntent();
