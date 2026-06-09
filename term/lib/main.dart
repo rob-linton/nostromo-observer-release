@@ -625,11 +625,19 @@ class _TerminalScreenState extends State<TerminalScreen> {
   void _startPty(String brokerToken) {
     final paneId = _paneId ?? 'unset';
     try {
+      final ultracode = _ultracodeEnabled();
       _pty = Pty.start(
         'claude',
         // Both workers and the controller spawn in bypass-permissions mode
         // so the orchestrator's /tick loop never stalls on a permission prompt.
-        arguments: const ['--dangerously-skip-permissions'],
+        // When ultracode is enabled (default), also spawn at xhigh reasoning —
+        // the base of ultracode — from the first token; _onReady then injects
+        // `/effort ultracode` to add the dynamic workflow-orchestration layer.
+        // (There is no launch flag for ultracode itself: `--effort` tops out at
+        // `max` and rejects `ultracode`, which is a session-only mode.)
+        arguments: [
+                  if (ultracode) ...['--effort', 'xhigh'],
+        ],
         workingDirectory: widget.cwd,
         environment: buildEnvAllowlist(
           paneId: paneId,
@@ -668,6 +676,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // want to grow _pendingWrite unbounded and then synchronously
       // write the whole thing.
       _ready.observe(decoded);
+      // Watch the CONTROLLER pane for an unrecoverable context-overflow error
+      // ("Prompt too long"); auto-recover with /clear + a re-orientation prompt.
+      _watchControllerFatalError(decoded);
       // Frozen for reading: buffer output (bounded) instead of writing it to the
       // terminal, so the scrollback doesn't trim/shift under the user. The broker
       // still gets the raw bytes via _outputSub, so it stays current.
@@ -812,6 +823,155 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _onReady() {
     _broker?.markReady();
+    _maybeInjectUltracode();
+  }
+
+  /// Whether spawned sessions should default to effort=ultracode. On by
+  /// default; set `OBSERVER_TERM_ULTRACODE=0` (in repo-root `.env`) to fall
+  /// back to the session's normal effort (and skip the `--effort xhigh` spawn
+  /// flag).
+  bool _ultracodeEnabled() {
+    final v =
+        Platform.environment['OBSERVER_TERM_ULTRACODE']?.trim().toLowerCase();
+    if (v == null) return true;
+    return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
+  }
+
+  bool _effortInjected = false;
+
+  /// Put the session into effort=ultracode once the prompt is ready. ultracode
+  /// (xhigh reasoning + dynamic workflow orchestration) is a session-only mode
+  /// that cannot be set at launch — `--effort` accepts only up to `max` and
+  /// rejects `ultracode` — so we inject the `/effort ultracode` command the same
+  /// way an operator would type it, exactly once. Applies to BOTH the
+  /// controller and worker panes.
+  void _maybeInjectUltracode() {
+    if (_effortInjected || !_ultracodeEnabled()) return;
+    _effortInjected = true;
+    // The ready detector already waits ~2.5 s after the prompt marker; a short
+    // extra beat ensures the input box is interactive before we type.
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (!mounted || _pty == null) return;
+      _pty!.write(Uint8List.fromList(utf8.encode('/effort ultracode')));
+      // Submit as a SEPARATE keystroke after a beat — mirrors the broker's
+      // send_input + send_control(enter) pattern, which submits more reliably
+      // than a CR glued to the text (Claude Code's slash-command autocomplete
+      // can otherwise swallow a same-write Enter).
+      Future.delayed(const Duration(milliseconds: 150), () {
+        if (!mounted || _pty == null) return;
+        _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+      });
+    });
+  }
+
+  // ---- controller fatal-context-error watchdog ----------------------------
+  // The orchestrator can't recover its own overflowed context — a "Prompt too
+  // long" / context-overflow error is terminal for the conversation. The term,
+  // as an external observer, detects it and drives the recovery: /clear, then a
+  // kickstarter prompt that re-orients the freshly-cleared controller from disk.
+  final StringBuffer _fatalTail = StringBuffer();
+  bool _fatalRecovering = false;
+
+  /// True if [s] (a rolling tail of recent pty output) shows the unrecoverable
+  /// context-overflow error. Requires the "too long" phrase AND a corroborating
+  /// error signal so prose merely mentioning it never triggers a destructive
+  /// /clear (the API form is `prompt is too long: N tokens > M maximum`).
+  bool _isFatalContextError(String s) {
+    final l = s.toLowerCase();
+    final tooLong = l.contains('prompt is too long') ||
+        l.contains('prompt too long') ||
+        l.contains('input is too long');
+    if (!tooLong) return false;
+    return l.contains('tokens >') ||
+        l.contains('error') ||
+        l.contains('maximum');
+  }
+
+  void _watchControllerFatalError(String decoded) {
+    // Controller only (the kickstarter is orchestrator-specific), and never
+    // re-enter while a recovery is already in flight / cooling down.
+    if (widget.role != Role.controller || _fatalRecovering) return;
+    _fatalTail.write(decoded);
+    if (_fatalTail.length > 4096) {
+      final s = _fatalTail.toString();
+      _fatalTail
+        ..clear()
+        ..write(s.substring(s.length - 4096));
+    }
+    if (!_isFatalContextError(_fatalTail.toString())) return;
+    _fatalRecovering = true;
+    _fatalTail.clear();
+    _terminal.write(
+        '\r\n[term] PRIORITY ONE: context-overflow error detected — '
+        'auto-recovering (/clear + re-orient)…\r\n');
+    // Let the error finish painting, then drive the recovery sequence.
+    Future.delayed(const Duration(seconds: 2), _recoverFromFatalContext);
+  }
+
+  /// Recovery: /clear (drop the dead context) → re-assert effort=ultracode →
+  /// kickstarter re-orientation prompt. Each command's submitting Enter is a
+  /// separate keystroke (slash-command autocomplete can swallow a glued CR).
+  void _recoverFromFatalContext() {
+    if (!mounted || _pty == null) {
+      _fatalRecovering = false;
+      return;
+    }
+    void send(String text) =>
+        _pty!.write(Uint8List.fromList(utf8.encode(text)));
+    void enter() => send('\r');
+
+    // 1. /clear — wipe the overflowed conversation.
+    send('/clear');
+    Future.delayed(const Duration(milliseconds: 200), () {
+      if (!mounted || _pty == null) return;
+      enter();
+      // 2. Re-assert ultracode (the controller should resume at max effort).
+      Future.delayed(const Duration(seconds: 3), () {
+        if (!mounted || _pty == null) return;
+        send('/effort ultracode');
+        Future.delayed(const Duration(milliseconds: 150), () {
+          if (!mounted || _pty == null) return;
+          enter();
+          // 3. Kickstarter: re-orient the freshly-cleared controller from disk.
+          Future.delayed(const Duration(seconds: 2), () {
+            if (!mounted || _pty == null) return;
+            send(_kickstarterPrompt());
+            Future.delayed(const Duration(milliseconds: 200), () {
+              if (!mounted || _pty == null) return;
+              enter();
+              // Cooldown before the watchdog can fire again (also long enough
+              // for the kickstarter's own echo to leave the 4 KB scan tail).
+              Future.delayed(const Duration(minutes: 2),
+                  () => _fatalRecovering = false);
+            });
+          });
+        });
+      });
+    });
+  }
+
+  /// Single-line (no embedded newlines — Claude Code treats `\n` as multi-line,
+  /// not submit) re-orientation prompt for a controller whose context was just
+  /// cleared. Drives it to rebuild situational awareness from disk + the broker
+  /// before acting, then resume the orchestration loops.
+  String _kickstarterPrompt() {
+    return '[recovery] Your conversation context was just auto-cleared by the '
+        'term after an unrecoverable context-overflow error (the context window '
+        'filled and could not be compacted). You are NOSTROMO, the orchestrator '
+        'for this repo, and you have LOST all in-conversation memory of what you '
+        'were doing — the files on disk are now your only source of truth. '
+        'Before taking ANY orchestration action, rebuild situational awareness: '
+        '(1) read CLAUDE.md for your full operating doctrine; '
+        '(2) read MASTER_PLAN.md and ORCHESTRATOR_STATUS.md; '
+        '(3) read the most recent files under reports/orchestrator/ '
+        '(orchestrator-*.jsonl, super-tick-*.md, coordination-hints.json, '
+        'pane-state.json) to recover recent decisions and per-pane state; '
+        '(4) inspect every worker pane via the broker MCP tools (list_panes, '
+        'get_pane_status, read_screen) to see what each worker is doing right '
+        'now; (5) reconcile what you find, update ORCHESTRATOR_STATUS.md, then '
+        'resume management by restarting the loops: run /orchestrate then '
+        '/loop 5m /tick (and /super-orchestrate + /loop 1h /super-tick if it was '
+        'running). Do not skip the disk read — your in-memory plan is gone.';
   }
 
   /// Intercept key events BEFORE xterm.dart's keytab / shortcut handlers.
