@@ -1168,7 +1168,19 @@ class _TerminalScreenState extends State<TerminalScreen> {
           return;
         }
         final line = '[bus] ${msg.from}/${msg.kind}: ${msg.payload}';
-        _pty!.write(Uint8List.fromList(utf8.encode('$line\r')));
+        _pty!.write(Uint8List.fromList(utf8.encode(line)));
+        // Submit as a SEPARATE keystroke after a beat — mirrors the
+        // _maybeInjectUltracode pattern and the orchestrator's send_input +
+        // send_control(enter) pairing. A CR glued into the same write is
+        // unreliably treated as a submit by Claude Code's input box
+        // (autocomplete / multiline-paste swallowing), which left delivered
+        // bus lines parked unsubmitted ("BusAck ≠ consumed"). The broker also
+        // sends a belt-and-braces Control{enter} ~300 ms after delivery; the
+        // duplicate Enter lands on an empty prompt and is a no-op.
+        Future.delayed(const Duration(milliseconds: 150), () {
+          if (!mounted || _pty == null) return;
+          _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+        });
         _broker?.sendBusAck(msg.id);
         // Flash this pane's row in the sidebar log.
         _busModel.ingestOwnEvent(msg);

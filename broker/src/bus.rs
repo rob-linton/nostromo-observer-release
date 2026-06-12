@@ -61,6 +61,12 @@ pub const BUS_QUEUE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const BUS_RING_MAX: usize = 1000;
 /// Sweeper cadence: how often the broker retries queued deliveries.
 pub const BUS_SWEEP_INTERVAL_SECS: u64 = 3;
+/// Delay before the follow-up `Control{enter}` that submits a just-delivered
+/// bus line. Long enough for the term to have written the text into the pty
+/// and for Claude Code's input box to register it as typed text; short enough
+/// that the line never visibly "sits". Mirrors the 150 ms text→Enter beat the
+/// term uses for the ultracode inject, with headroom for the WS hop.
+pub const BUS_ENTER_FLUSH_DELAY_MS: u64 = 300;
 
 /// One coordination event. `id` is broker-assigned and strictly monotonic so a
 /// reconnecting pane can dedup by comparing against its `last_bus_ack_id`.
@@ -362,10 +368,46 @@ async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope)
         Ok(()) => {
             pane.bump_activity();
             audit_deliver(state, pane, env).await;
+            schedule_enter_flush(state, pane);
             true
         }
         Err(_) => false,
     }
+}
+
+/// Submit a just-delivered `[bus]` line with a SEPARATE Enter keystroke, a beat
+/// after the text frame. Claude Code's input box unreliably treats a CR glued
+/// into the same pty write as a submit (autocomplete / multiline-paste
+/// swallowing — the same failure mode behind the orchestrator's
+/// `send_input` + `send_control(enter)` pairing and the term's 150 ms-separated
+/// ultracode inject), so a delivered-and-acked bus event could still sit parked
+/// in the input box ("BusAck ≠ consumed"). Guards are re-checked at fire time so
+/// we never type over an operator who grabbed the keyboard mid-beat; if blocked
+/// we skip silently (the parked line is harmless and a human Enter clears it).
+/// Idempotent with the term-side fix (a separated CR of its own): a second bare
+/// Enter lands on an empty prompt and is a no-op. Not audited — the delivery
+/// already produced a `bus_deliver` row and this frame carries no payload.
+fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
+    let state = state.clone();
+    let pane = pane.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS)).await;
+        if check_send_guards(&state.registry, &pane, None).is_err() {
+            tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
+                "bus enter-flush skipped: guard blocked at fire time");
+            return;
+        }
+        match pane.try_send(ServerToTerm::Control { key: "enter".into() }) {
+            Ok(()) => {
+                pane.bump_activity();
+                tracing::debug!(pane_id = %pane.pane_id, label = %pane.label, "bus enter-flush sent");
+            }
+            Err(_) => {
+                tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
+                    "bus enter-flush skipped: channel closed");
+            }
+        }
+    });
 }
 
 /// Append to the pane's undelivered queue, deduped by id and bounded.
@@ -404,6 +446,7 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
     if check_send_guards(&state.registry, pane, None).is_err() {
         return;
     }
+    let mut delivered_any = false;
     loop {
         let next = {
             let q = pane.bus_queue.lock().await;
@@ -419,6 +462,7 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
             Ok(()) => {
                 pane.bump_activity();
                 audit_deliver(state, pane, &env).await;
+                delivered_any = true;
                 let mut q = pane.bus_queue.lock().await;
                 // Pop only if it's still the front (it will be — single sweeper).
                 if q.front().map(|e| e.id) == Some(env.id) {
@@ -428,6 +472,10 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
             }
             Err(_) => break,
         }
+    }
+    // ONE Enter after the whole drain — it submits every line injected above.
+    if delivered_any {
+        schedule_enter_flush(state, pane);
     }
 }
 
@@ -691,5 +739,135 @@ mod tests {
         let r = build_roster(&state.registry);
         let e = r.iter().find(|r| r.label == "w1").unwrap();
         assert_eq!(e.topic, "refactoring the bus");
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::Receiver<ServerToTerm>) -> Vec<ServerToTerm> {
+        let mut frames = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            frames.push(m);
+        }
+        frames
+    }
+
+    fn is_enter(m: &ServerToTerm) -> bool {
+        matches!(m, ServerToTerm::Control { key } if key == "enter")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivered_event_followed_by_separate_enter_flush() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = w.open_ws_channel();
+
+        publish(
+            &state,
+            "controller".into(),
+            BusTarget::Pane(w.pane_id),
+            "k".into(),
+            "p".into(),
+        )
+        .await;
+
+        // Cross the flush delay (virtual time) and let the spawned task run.
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+
+        let frames = drain(&mut rx);
+        let bus_idx = frames
+            .iter()
+            .position(|m| matches!(m, ServerToTerm::BusEvent { .. }))
+            .expect("bus event delivered");
+        let enter_idx = frames
+            .iter()
+            .position(is_enter)
+            .expect("separated enter follows the delivery");
+        assert!(enter_idx > bus_idx, "enter arrives AFTER the bus text frame");
+        assert_eq!(
+            frames.iter().filter(|m| is_enter(m)).count(),
+            1,
+            "exactly one enter per delivery"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enter_flush_skipped_when_user_grabs_keyboard_mid_beat() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = w.open_ws_channel();
+
+        publish(
+            &state,
+            "controller".into(),
+            BusTarget::Pane(w.pane_id),
+            "k".into(),
+            "p".into(),
+        )
+        .await;
+        // Operator starts typing inside the beat (wall-clock user_active —
+        // independent of the paused tokio clock).
+        w.user_active_until_ms
+            .store(now_millis() + 60_000, Ordering::Relaxed);
+
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+
+        let frames = drain(&mut rx);
+        assert!(
+            frames.iter().any(|m| matches!(m, ServerToTerm::BusEvent { .. })),
+            "text frame was delivered before the user grabbed the keyboard"
+        );
+        assert!(
+            !frames.iter().any(is_enter),
+            "no enter injected while the user is typing"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweeper_drain_sends_exactly_one_enter() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed); // ready but no WS yet → events queue
+
+        for (k, p) in [("k1", "p1"), ("k2", "p2")] {
+            publish(
+                &state,
+                "controller".into(),
+                BusTarget::Pane(w.pane_id),
+                k.into(),
+                p.into(),
+            )
+            .await;
+        }
+        assert_eq!(w.bus_queue.lock().await.len(), 2);
+
+        // Pane connects; sweeper drains the backlog.
+        let (mut rx, _n) = w.open_ws_channel();
+        flush_pane(&state, &w).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+
+        let frames = drain(&mut rx);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|m| matches!(m, ServerToTerm::BusEvent { .. }))
+                .count(),
+            2,
+            "both queued events delivered"
+        );
+        assert_eq!(
+            frames.iter().filter(|m| is_enter(m)).count(),
+            1,
+            "ONE enter submits the whole drained batch"
+        );
+        let last_bus = frames
+            .iter()
+            .rposition(|m| matches!(m, ServerToTerm::BusEvent { .. }))
+            .unwrap();
+        let enter = frames.iter().position(is_enter).unwrap();
+        assert!(enter > last_bus, "enter arrives after the last drained line");
     }
 }
