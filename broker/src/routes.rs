@@ -273,6 +273,12 @@ struct InputBody {
     text: String,
     #[serde(default = "default_true")]
     press_enter: bool,
+    /// Opt-in: permit sending to a controller pane (answering its picker from an
+    /// operator/watchdog session). Bypasses ONLY the role guard; paused /
+    /// user_active / ready still apply. Default false — the orchestration loop
+    /// (via MCP) never sets this, so it still cannot inject into a controller.
+    #[serde(default)]
+    allow_controller: bool,
 }
 
 fn default_true() -> bool {
@@ -286,7 +292,7 @@ async fn pane_input(
 ) -> AppResult<Json<Value>> {
     let pane = resolve_pane(&state, &id)?;
 
-    if let Err(g) = check_send_guards(&state.registry, &pane, None) {
+    if let Err(g) = check_send_guards(&state.registry, &pane, None, body.allow_controller) {
         state
             .audit
             .write(AuditRow {
@@ -349,6 +355,11 @@ async fn pane_input(
 #[derive(Debug, Deserialize)]
 struct ControlBody {
     key: String,
+    /// Opt-in: permit sending to a controller pane (e.g. Enter to select the
+    /// highlighted option in its picker). Bypasses ONLY the role guard; paused /
+    /// user_active / ready still apply. Default false.
+    #[serde(default)]
+    allow_controller: bool,
 }
 
 async fn pane_control(
@@ -358,7 +369,7 @@ async fn pane_control(
 ) -> AppResult<Json<Value>> {
     let pane = resolve_pane(&state, &id)?;
 
-    if let Err(g) = check_send_guards(&state.registry, &pane, None) {
+    if let Err(g) = check_send_guards(&state.registry, &pane, None, body.allow_controller) {
         state
             .audit
             .write(AuditRow {

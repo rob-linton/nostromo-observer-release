@@ -380,9 +380,14 @@ pub fn check_send_guards(
     registry: &Registry,
     target: &PaneState,
     caller_pane_id: Option<PaneId>,
+    allow_controller: bool,
 ) -> Result<(), GuardRejection> {
-    // 1. role
-    if target.role == Role::Controller {
+    // 1. role — the orchestration loop (MCP send_input/send_control) and bus
+    // delivery must NEVER inject into a controller, so refusing role=Controller is
+    // the default. `allow_controller` is an explicit opt-in wired ONLY to the
+    // raw-HTTP /panes/:id/input + /control endpoints, for an operator/watchdog
+    // answering a controller's AskUserQuestion picker.
+    if target.role == Role::Controller && !allow_controller {
         return Err(GuardRejection::Role {
             reason: "target-is-controller",
         });
@@ -401,11 +406,17 @@ pub fn check_send_guards(
             }
         }
     }
-    // 3. paused
-    if target.paused.load(Ordering::Relaxed) {
+    // 3. paused — also bypassed by `allow_controller`. A controller pane is
+    // routinely left paused (the operator's "orchestrator, don't manage this
+    // pane" signal aimed at the /tick loop), so refusing on paused would make the
+    // picker-answer path dead-on-arrival. The operator/watchdog opt-in overrides
+    // it. `user_active` below is NOT bypassed — that is the real "a human has the
+    // keyboard right now" guard, so the watchdog still steps aside if the operator
+    // is actively answering the picker themselves.
+    if target.paused.load(Ordering::Relaxed) && !allow_controller {
         return Err(GuardRejection::Paused);
     }
-    // 4. user-active
+    // 4. user-active (always enforced — never type over a live human)
     if target.is_user_active() {
         return Err(GuardRejection::UserActive {
             until_ms: target.user_active_until_ms.load(Ordering::Relaxed),
@@ -448,8 +459,45 @@ mod tests {
         r.insert(w.clone());
         r.insert(c.clone());
         // send_input target=controller -> role rejection
-        let res = check_send_guards(&r, &c, None);
+        let res = check_send_guards(&r, &c, None, false);
         assert!(matches!(res, Err(GuardRejection::Role { .. })));
+    }
+
+    #[test]
+    fn guards_allow_controller_bypasses_role_and_paused_not_useractive() {
+        let r = Registry::new();
+        let c = mk_pane(Role::Controller, "c1");
+        r.insert(c.clone());
+        // allow_controller bypasses role — but readiness still applies
+        // (ready=false by default), so it must NOT pass yet.
+        assert!(
+            matches!(
+                check_send_guards(&r, &c, None, true),
+                Err(GuardRejection::NotReady)
+            ),
+            "allow_controller must NOT bypass the readiness guard"
+        );
+        c.ready.store(true, Ordering::Relaxed);
+        // ready + not paused + not user-active -> passes through to the controller.
+        assert!(check_send_guards(&r, &c, None, true).is_ok());
+        // paused IS bypassed by allow_controller (a controller is routinely paused).
+        c.paused.store(true, Ordering::Relaxed);
+        assert!(
+            check_send_guards(&r, &c, None, true).is_ok(),
+            "allow_controller must bypass the paused guard"
+        );
+        // ...but without the flag, the controller is still refused (role fires first).
+        assert!(check_send_guards(&r, &c, None, false).is_err());
+        c.paused.store(false, Ordering::Relaxed);
+        // user_active is NEVER bypassed — never type over a live human.
+        c.mark_user_active();
+        assert!(
+            matches!(
+                check_send_guards(&r, &c, None, true),
+                Err(GuardRejection::UserActive { .. })
+            ),
+            "allow_controller must NOT bypass user_active"
+        );
     }
 
     #[test]
@@ -459,7 +507,7 @@ mod tests {
         r.insert(w.clone());
         w.ready.store(true, Ordering::Relaxed);
         w.paused.store(true, Ordering::Relaxed);
-        let res = check_send_guards(&r, &w, None);
+        let res = check_send_guards(&r, &w, None, false);
         assert!(matches!(res, Err(GuardRejection::Paused)));
     }
 
@@ -470,7 +518,7 @@ mod tests {
         r.insert(w.clone());
         w.ready.store(true, Ordering::Relaxed);
         w.mark_user_active();
-        let res = check_send_guards(&r, &w, None);
+        let res = check_send_guards(&r, &w, None, false);
         assert!(matches!(res, Err(GuardRejection::UserActive { .. })));
     }
 
@@ -480,7 +528,7 @@ mod tests {
         let w = mk_pane(Role::Worker, "w1");
         r.insert(w.clone());
         // ready=false by default
-        let res = check_send_guards(&r, &w, None);
+        let res = check_send_guards(&r, &w, None, false);
         assert!(matches!(res, Err(GuardRejection::NotReady)));
     }
 
@@ -490,7 +538,7 @@ mod tests {
         let w = mk_pane(Role::Worker, "w1");
         r.insert(w.clone());
         w.ready.store(true, Ordering::Relaxed);
-        let res = check_send_guards(&r, &w, None);
+        let res = check_send_guards(&r, &w, None, false);
         assert!(res.is_ok());
     }
 }

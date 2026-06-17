@@ -218,7 +218,7 @@ impl TermBroker {
         Parameters(args): Parameters<SendInputArgs>,
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
-        if let Err(g) = check_send_guards(&self.state.registry, &pane, None) {
+        if let Err(g) = check_send_guards(&self.state.registry, &pane, None, false) {
             self.audit_guard(
                 &pane.pane_id.to_string(),
                 &pane.role,
@@ -274,7 +274,7 @@ impl TermBroker {
         Parameters(args): Parameters<SendControlArgs>,
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
-        if let Err(g) = check_send_guards(&self.state.registry, &pane, None) {
+        if let Err(g) = check_send_guards(&self.state.registry, &pane, None, false) {
             self.audit_guard(
                 &pane.pane_id.to_string(),
                 &pane.role,

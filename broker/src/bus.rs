@@ -352,7 +352,7 @@ pub async fn record_injection(
 /// Attempt a single immediate delivery. Returns true if the event reached the
 /// pane's channel (or was already acked); false if it should be queued.
 async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope) -> bool {
-    if check_send_guards(&state.registry, pane, None).is_err() {
+    if check_send_guards(&state.registry, pane, None, false).is_err() {
         return false;
     }
     // Already handled by this pane (e.g. a duplicate publish path) — nothing to do.
@@ -392,7 +392,7 @@ fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
     let pane = pane.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS)).await;
-        if check_send_guards(&state.registry, &pane, None).is_err() {
+        if check_send_guards(&state.registry, &pane, None, false).is_err() {
             tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
                 "bus enter-flush skipped: guard blocked at fire time");
             return;
@@ -443,7 +443,7 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
         }
     }
     // Re-check guards once before draining; if blocked, leave the queue intact.
-    if check_send_guards(&state.registry, pane, None).is_err() {
+    if check_send_guards(&state.registry, pane, None, false).is_err() {
         return;
     }
     let mut delivered_any = false;
