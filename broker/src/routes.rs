@@ -7,7 +7,7 @@ use crate::mcp::TermBroker;
 use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};
 use crate::state::AppState;
 use crate::time_util::now_millis;
-use crate::ws::ws_handler;
+use crate::ws::{observe_handler, ws_handler};
 
 use axum::{
     extract::{Path, Query, State},
@@ -64,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/panes/:id/paused", post(pane_paused))
         .route("/panes/:id/topic", post(pane_topic))
         .route("/panes/:id/ws", get(ws_handler))
+        .route("/panes/:id/output", get(observe_handler))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

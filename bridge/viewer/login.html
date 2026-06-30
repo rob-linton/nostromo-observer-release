@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="NOSTROMO">
+<link rel="manifest" href="/assets/manifest.webmanifest">
+<link rel="icon" href="/assets/icon.svg">
+<link rel="stylesheet" href="/assets/style.css">
+<title>NOSTROMO · AUTHORIZATION</title>
+</head>
+<body>
+<div class="login-wrap">
+  <form class="login" id="form" autocomplete="off">
+    <pre class="emblem">      //// \\\\
+     ////   \\\\
+    ///  ||  \\\
+   //|   ||   |\\
+      WEYLAND-YUTANI</pre>
+    <h1>NOSTROMO</h1>
+    <div class="tagline">INTERFACE 2037 · AUTHORIZATION REQUIRED</div>
+    <label for="user">OPERATOR ID</label>
+    <input id="user" name="user" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+    <label for="pass">CLEARANCE CODE</label>
+    <input id="pass" name="pass" type="password" required>
+    <button type="submit">AUTHENTICATE</button>
+    <div class="err" id="err">&nbsp;</div>
+  </form>
+</div>
+<script>
+const form = document.getElementById('form');
+const err = document.getElementById('err');
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  err.className = 'err'; err.textContent = ' ';
+  try {
+    const r = await fetch('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user: document.getElementById('user').value,
+        pass: document.getElementById('pass').value,
+      }),
+    });
+    if (r.ok) {
+      err.className = 'err ok'; err.textContent = 'NOSTROMO LINK ESTABLISHED';
+      setTimeout(() => { location.href = '/'; }, 350);
+    } else {
+      err.textContent = 'ACCESS DENIED';
+      form.classList.remove('shake'); void form.offsetWidth; form.classList.add('shake');
+    }
+  } catch (_) {
+    err.textContent = 'LINK ERROR — BRIDGE UNREACHABLE';
+  }
+});
+</script>
+</body>
+</html>

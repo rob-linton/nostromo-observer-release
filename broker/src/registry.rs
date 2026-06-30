@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 use uuid::Uuid;
 
 const RING_RAW_MAX_BYTES: usize = 1024 * 1024; // 1 MB raw bytes
@@ -22,6 +22,13 @@ const RING_TEXT_MAX_LINES: usize = 5000;
 const USER_ACTIVE_WINDOW_MS: i64 = 60_000;
 const PANE_PURGE_AFTER_DISCONNECT_MS: i64 = 5 * 60 * 1000;
 const WS_CHANNEL_BUFFER: usize = 1024;
+/// Capacity of the per-pane raw-output broadcast channel. Each item is one
+/// decoded pty Output chunk. Read-only observers (e.g. `nostromo-bridge`'s
+/// remote viewer) subscribe via `GET /panes/:id/output`. A slow observer that
+/// falls this far behind gets `RecvError::Lagged` and resyncs from a fresh
+/// `ring_raw` snapshot — the publisher (the term ingest path) is NEVER blocked
+/// or slowed, so this cannot affect the live fleet.
+const OUTPUT_BROADCAST_CAP: usize = 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -122,6 +129,16 @@ pub struct PaneState {
     /// `mark_disconnected`. Wrapped in ArcSwapOption so a reconnect can
     /// install a fresh Notify without racing the old one.
     pub force_close: ArcSwapOption<Notify>,
+
+    /// Read-only fan-out of raw pty Output chunks. The term-ingest path
+    /// (`ws.rs::handle_term_message`) publishes every decoded Output chunk here
+    /// IN ADDITION to pushing it onto `ring_raw`. Any number of observers can
+    /// `subscribe()` and stream the live coloured bytes via `GET
+    /// /panes/:id/output` WITHOUT touching `ws_in_tx` — so the remote viewer
+    /// can mirror the exact screen (full ANSI/colour) while the one true term
+    /// connection, keystroke injection, and the bus are completely unaffected.
+    /// `send` never blocks; with no subscribers it's a cheap no-op.
+    pub output_tx: broadcast::Sender<Bytes>,
 }
 
 impl PaneState {
@@ -134,6 +151,9 @@ impl PaneState {
         reconnect_token: String,
     ) -> Arc<Self> {
         let now = now_millis();
+        // Receiver dropped immediately; observers create their own via
+        // `subscribe()`. The sender is retained so it's always live.
+        let (output_tx, _) = broadcast::channel(OUTPUT_BROADCAST_CAP);
         Arc::new(Self {
             pane_id: Uuid::now_v7(),
             role,
@@ -160,6 +180,7 @@ impl PaneState {
             screen_text: Mutex::new(String::new()),
             ws_in_tx: ArcSwapOption::from(None),
             force_close: ArcSwapOption::from(None),
+            output_tx,
         })
     }
 

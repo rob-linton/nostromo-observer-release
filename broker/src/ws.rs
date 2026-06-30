@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast;
 
 /// Message types the term sends to the broker.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -185,7 +186,11 @@ async fn handle_term_message(
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(bytes_b64.as_bytes())
                 .unwrap_or_default();
-            pane.ring_raw.lock().await.push(Bytes::from(decoded));
+            let chunk = Bytes::from(decoded);
+            pane.ring_raw.lock().await.push(chunk.clone());
+            // Fan the raw coloured bytes out to any read-only observers
+            // (the remote-viewer bridge). Never blocks; no subscribers = no-op.
+            let _ = pane.output_tx.send(chunk);
             pane.bump_activity();
         }
         TermToServer::Screen {
@@ -241,4 +246,82 @@ async fn handle_term_message(
         }
     }
     Ok(())
+}
+
+/// Cap on the initial raw-output snapshot sent to a freshly-connected observer.
+/// `ring_raw` holds up to 1 MB; replaying the last 256 KB is enough for an
+/// xterm to converge to the current screen (Claude's TUI uses absolute cursor
+/// positioning + clears) while keeping first paint snappy over the tunnel.
+const OBSERVE_SNAPSHOT_CAP: usize = 256 * 1024;
+
+/// `GET /panes/:id/output` — read-only WebSocket that mirrors a pane's raw pty
+/// output (full ANSI/colour) to any number of observers. It snapshots the
+/// recent `ring_raw`, then streams live bytes from the pane's broadcast
+/// channel. It NEVER calls `open_ws_channel` / touches `ws_in_tx`, so it cannot
+/// hijack the pane's single term channel or disturb keystroke injection, the
+/// bus, or the orchestrator. Used by the remote-viewer bridge.
+pub async fn observe_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, AppError> {
+    let parsed: PaneId = id.parse().map_err(|_| AppError::PaneNotFound)?;
+    let pane = state.registry.get(&parsed).ok_or(AppError::PaneNotFound)?;
+    Ok(ws.on_upgrade(move |socket| run_observe(socket, pane)))
+}
+
+async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
+    let (mut tx, mut rx) = socket.split();
+    let mut sub = pane.output_tx.subscribe();
+
+    tracing::info!(pane_id=%pane.pane_id, "observe ws connected (read-only)");
+
+    // Initial paint: replay the tail of the raw ring so the observer's terminal
+    // converges to the current screen immediately.
+    let snapshot = raw_snapshot(&pane).await;
+    if !snapshot.is_empty() && tx.send(Message::Binary(snapshot)).await.is_err() {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            recv = sub.recv() => match recv {
+                Ok(chunk) => {
+                    if tx.send(Message::Binary(chunk.to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                // Observer fell behind: skip the gap and resync with a fresh
+                // snapshot so the screen stays correct.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let snap = raw_snapshot(&pane).await;
+                    if tx.send(Message::Binary(snap)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            // Drain/ignore anything the observer sends (it's read-only) and
+            // notice a client-side close promptly.
+            inbound = rx.next() => match inbound {
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    tracing::info!(pane_id=%pane.pane_id, "observe ws disconnected");
+}
+
+/// Concatenate the tail (up to `OBSERVE_SNAPSHOT_CAP` bytes) of the pane's raw
+/// ring into a single buffer for an observer's initial paint / resync.
+async fn raw_snapshot(pane: &Arc<PaneState>) -> Vec<u8> {
+    let ring = pane.ring_raw.lock().await;
+    let full: Vec<u8> = ring.iter().flat_map(|b| b.iter().copied()).collect();
+    if full.len() > OBSERVE_SNAPSHOT_CAP {
+        full[full.len() - OBSERVE_SNAPSHOT_CAP..].to_vec()
+    } else {
+        full
+    }
 }

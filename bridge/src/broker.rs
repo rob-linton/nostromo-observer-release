@@ -1,0 +1,77 @@
+//! Thin reqwest client for the live broker's read-only + input surface.
+//! Every call injects the broker bearer token (never exposed to the browser).
+//! The bridge talks to the broker over loopback, so the broker's Host allowlist
+//! and localhost bind are satisfied with zero broker config change.
+
+use crate::AppState;
+
+use axum::{
+    body::Bytes,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::Value;
+
+/// Forward a POST (input / control) to the broker and relay its status + body
+/// back to the browser verbatim, so guard rejections (paused / user_active /
+/// not-ready) surface with the broker's own message.
+pub async fn proxy_post(state: &AppState, path: &str, body: Value) -> Response {
+    let url = format!("{}{}", state.broker_http, path);
+    match state
+        .http
+        .post(&url)
+        .bearer_auth(&state.broker_token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Bytes::from(format!("{{\"error\":\"broker unreachable: {e}\"}}")),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /panes — the fleet roster as raw JSON values.
+pub async fn get_panes(state: &AppState) -> anyhow::Result<Vec<Value>> {
+    let url = format!("{}/panes", state.broker_http);
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(&state.broker_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(resp.json::<Vec<Value>>().await?)
+}
+
+/// Current plain-text viewport for a pane (used by the colour-less fallback
+/// path before the broker has the `/output` endpoint). The roster already
+/// carries cols/rows, so only the text is needed here.
+pub async fn get_screen(state: &AppState, pane_id: &str) -> anyhow::Result<String> {
+    let url = format!("{}/panes/{}/screen", state.broker_http, pane_id);
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(&state.broker_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let v: Value = resp.json().await?;
+    Ok(v.get("text")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string())
+}

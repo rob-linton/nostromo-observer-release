@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="NOSTROMO">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/assets/manifest.webmanifest">
+<link rel="icon" href="/assets/icon.svg">
+<link rel="apple-touch-icon" href="/assets/icon.svg">
+<link rel="stylesheet" href="/assets/xterm.css">
+<link rel="stylesheet" href="/assets/style.css">
+<title>NOSTROMO · REMOTE BRIDGE</title>
+</head>
+<body>
+<div class="app" id="app">
+  <div class="topbar">
+    <pre class="emblem"> //\\ </pre>
+    <div class="brand">NOSTROMO <span class="sub">· REMOTE BRIDGE</span></div>
+    <div class="spacer"></div>
+    <div class="cols-ctl" id="cols-ctl">
+      <span class="lbl">COLS</span>
+      <button data-cols="1">1</button><button data-cols="2">2</button><button data-cols="3">3</button><button data-cols="4">4</button>
+    </div>
+    <button class="btn-ghost pausebtn" id="pause">&#9208; PAUSE <span class="pausebadge" id="pausebadge"></span></button>
+    <button class="btn-ghost" id="rail-toggle">&#9707; LINK</button>
+    <div class="link-led" id="led"><span class="dot"></span><span id="ledtext">LINK</span></div>
+    <button class="btn-ghost" id="logout">LOG OUT</button>
+  </div>
+
+  <!-- connected viewers (yellow boxes) — who is watching the bridge -->
+  <div class="clients-bar" id="clients"></div>
+
+  <div class="workspace">
+    <div class="content">
+      <!-- laptop: all panes at once, operator-chosen columns; click a tile to
+           SELECT it (controls below target it) — the zoom button enlarges it -->
+      <main class="grid" id="grid"></main>
+
+      <!-- focus mode: one pane large (always on phone) -->
+      <section class="focus-area">
+        <div class="focus-head">
+          <button class="btn-ghost" id="back">&lsaquo; GRID</button>
+          <span class="label" id="focus-label">&mdash;</span>
+          <span class="stat" id="focus-stat"></span>
+          <div class="view-ctl">
+            <button id="zoomout">A&minus;</button><button id="zoomin">A+</button>
+            <button id="fitw">FIT W</button><button id="tobottom">&#11015; LIVE</button>
+          </div>
+        </div>
+        <div class="focus-stage" id="focus-stage"></div>
+      </section>
+
+      <nav class="switcher" id="switcher"></nav>
+
+      <div class="dock">
+        <div class="dock-row">
+          <input class="cmd" id="cmd" type="text" placeholder="type to inject into the selected pane…  (Send = Enter)"
+                 autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off">
+          <button class="key send" id="send">SEND &#9166;</button>
+        </div>
+        <div class="keys qk-row">
+          <span class="qk-lbl">PICK</span>
+          <button class="key qk" data-char="1">1</button>
+          <button class="key qk" data-char="2">2</button>
+          <button class="key qk" data-char="3">3</button>
+          <button class="key qk" data-char="4">4</button>
+          <button class="key qk" data-char="5">5</button>
+          <button class="key qk" data-char="6">6</button>
+          <button class="key qk" data-char="7">7</button>
+          <button class="key qk" data-char="8">8</button>
+          <button class="key qk" data-char="9">9</button>
+          <button class="key qk" data-char="y">y</button>
+          <button class="key qk" data-char="n">n</button>
+        </div>
+        <div class="keys">
+          <button class="key" data-ctl="enter">&#9166; Enter</button>
+          <button class="key" data-ctl="esc">Esc</button>
+          <button class="key" data-seq="tab">Tab</button>
+          <button class="key" data-seq="up">&uarr;</button>
+          <button class="key" data-seq="down">&darr;</button>
+          <button class="key danger" data-ctl="C-c">Ctrl-C</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- NOSTROMO-LINK rail (right edge): bus traffic + roster, like the terms -->
+    <aside class="rail" id="rail">
+      <button class="rail-close" id="rail-close" title="hide">&times;</button>
+      <pre class="rail-emblem">  \\\   |   ///
+   \\\  |  ///
+    \\\ | ///
+  WEYLAND-YUTANI</pre>
+      <div class="rail-bus">
+        <div class="rail-h">NOSTROMO-LINK</div>
+        <div class="bus-meter">
+          <span class="bus-lbl">BUS</span>
+          <div class="bus-track"><div class="bus-fill" id="bus-fill"></div></div>
+          <span class="bus-rate" id="bus-rate">0/h</span>
+        </div>
+      </div>
+      <div class="rail-sec rail-traffic">
+        <div class="rail-h">&gt; TRAFFIC LOG</div>
+        <div class="traffic" id="traffic"></div>
+      </div>
+      <div class="rail-sec rail-roster">
+        <div class="rail-h" id="roster-h">ROSTER</div>
+        <div class="roster" id="roster"></div>
+      </div>
+      <div class="rail-foot">
+        <span id="rail-link">LINK · ONLINE</span>
+        <span id="rail-clock"></span>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script src="/assets/xterm.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>

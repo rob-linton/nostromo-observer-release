@@ -1,0 +1,13 @@
+{
+  "name": "NOSTROMO Remote Bridge",
+  "short_name": "NOSTROMO",
+  "description": "Remote bridge console for the NOSTROMO orchestrator fleet.",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#02060a",
+  "theme_color": "#02060a",
+  "start_url": "/",
+  "icons": [
+    { "src": "/assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
