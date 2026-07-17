@@ -5,17 +5,51 @@ if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
 fi
 
 #
-# startup.sh — start the Claude Code Session Observer (daemon + Flutter app).
+# startup.sh — bring up the ENTIRE NOSTROMO stack in one command.
 #
-#   * Kills any already-running nostromo-observer / session_observer processes.
-#   * Sources .env (at repo root) if present — any KEY=VALUE there becomes an
-#     exported env var.
-#   * Builds the backend and Flutter app in debug if they haven't been built.
-#   * Starts the daemon in the background, waits for /healthz, then opens the
-#     Flutter .app.
-#   * Logs daemon stdout/stderr to $OBSERVER_LOG (default ~/.observer-review/logs/daemon.log).
+# Components (in start order):
+#   1. nostromo-broker    (broker/startup.sh)                          :8910
+#   2. observerd daemon   (nostromo-observer; DAEMON ONLY, no frontend) :8787
+#   3. one nostromo-term  (term/startup.sh)
+#   4. nostromo-bridge    (bridge/startup.sh)                           :8911
 #
-# Exit non-zero on failure. Safe to re-run at any time.
+# Two modes:
+#
+#   (default, no flags) — FRESH RESTART.
+#       Tear down any already-running instances and restart all four fresh.
+#       You end up with exactly one of each, on the latest binary.
+#
+#   --restart  (aliases: --ensure, --no-teardown) — FILL THE GAPS.
+#       Do NOT tear down anything already running. Only start the components
+#       that are NOT currently running. If ANY nostromo-term window is already
+#       running, do not launch another one. Use this to top up a partially-up
+#       stack (e.g. broker + terms are live but the observerd daemon died)
+#       without disturbing the live fleet.
+#       NOTE: the name is deliberately as requested; despite "restart" it is the
+#       *non-destructive* mode — it never restarts a running service.
+#
+# Why the observerd daemon matters: it ingests Claude Code hook events AND
+# writes the daily prompt-log mirror ($OBSERVER_PROMPT_LOG_DIR, default
+# logs/prompts/). If it isn't running, that mirror is silently NOT written —
+# which is why `/daily-summary` had to fall back to the orchestration run logs.
+#
+# The observer FRONTEND (session_observer.app) is intentionally NOT launched —
+# only the backend daemon. (Run ./app via flutter separately for the card UI.)
+#
+# Ordering matters:
+#   * broker FIRST — the term and the bridge both attach to it.
+#   * term with --no-broker so it uses the running broker instead of bouncing
+#     it (a term-driven bounce would reset the broker's pane state).
+#   * bridge LAST — it reverse-proxies the live broker, so the broker must
+#     already be up.
+#
+# Component profiles come from repo-root .env (each sub-script re-reads it):
+#   OBSERVER_PROFILE / BROKER_PROFILE / TERM_PROFILE / BRIDGE_PROFILE = debug|release
+#
+# Stop everything:
+#   pkill -x nostromo-broker ; pkill -x nostromo-observer \
+#     ; pkill -f 'nostromo-term.app/Contents/MacOS/nostromo-term' \
+#     ; pkill -x nostromo-bridge
 
 set -euo pipefail
 
@@ -28,169 +62,238 @@ cd "$REPO_ROOT"
 
 ENV_FILE="$REPO_ROOT/.env"
 BACKEND_DIR="$REPO_ROOT/backend"
-APP_DIR="$REPO_ROOT/app"
 DAEMON_BIN_DEBUG="$BACKEND_DIR/target/debug/nostromo-observer"
 DAEMON_BIN_RELEASE="$BACKEND_DIR/target/release/nostromo-observer"
-APP_BUNDLE_DEBUG="$APP_DIR/build/macos/Build/Products/Debug/session_observer.app"
-APP_BUNDLE_RELEASE="$APP_DIR/build/macos/Build/Products/Release/session_observer.app"
+
+BROKER_STARTUP="$REPO_ROOT/broker/startup.sh"
+TERM_STARTUP="$REPO_ROOT/term/startup.sh"
+BRIDGE_STARTUP="$REPO_ROOT/bridge/startup.sh"
+
+TERM_PROC_PATTERN="nostromo-term.app/Contents/MacOS/nostromo-term"
+TERM_BUNDLE_ID="net.ExampleCompany.claudeterminal"   # nostromo-term's macOS bundle id
 
 # --------------------------------------------------------------------------
-# .env loader — safe, explicit, no `set -a` tricks. Strips inline `#` comments,
-# ignores blank lines, tolerates unquoted or quoted values.
+# .env loader — safe, explicit, no `set -a` tricks. Same shape as sub-scripts.
 # --------------------------------------------------------------------------
 load_env() {
   local file="$1"
   [ -f "$file" ] || return 0
   echo "loading env: $file"
   while IFS= read -r raw || [ -n "$raw" ]; do
-    # Strip trailing CR (Windows-ish line endings).
     raw="${raw%$'\r'}"
-    # Skip comments / blanks.
     case "$raw" in
       '' | \#* ) continue ;;
       'export '* ) raw="${raw#export }" ;;
     esac
-    # Must contain '='.
     case "$raw" in
       *=* ) ;;
       *  ) continue ;;
     esac
     local key="${raw%%=*}"
     local val="${raw#*=}"
-    # Trim surrounding single or double quotes.
     case "$val" in
       \"*\") val="${val#\"}"; val="${val%\"}" ;;
       \'*\') val="${val#\'}"; val="${val%\'}" ;;
     esac
-    # Reject weird keys (must start with letter/underscore).
     case "$key" in
       [A-Za-z_][A-Za-z0-9_]* ) export "$key=$val" ;;
     esac
   done < "$file"
 }
 
+# --------------------------------------------------------------------------
+# Flags.  TEARDOWN=1 (default): fresh restart all.  --restart flips to 0
+# (fill-the-gaps / non-destructive).
+# --------------------------------------------------------------------------
+TEARDOWN=1
+show_help() { sed -n '2,45p' "${BASH_SOURCE[0]}"; }
+for arg in "$@"; do
+  case "$arg" in
+    --restart|--ensure|--no-teardown) TEARDOWN=0 ;;
+    -h|--help) show_help; exit 0 ;;
+    *) echo "unknown flag: $arg (use --restart / --ensure, or -h)" >&2; exit 2 ;;
+  esac
+done
+
 load_env "$ENV_FILE"
 
 # --------------------------------------------------------------------------
-# Defaults. Env vars override.
+# observerd daemon defaults. Env vars (or .env) override.
 # --------------------------------------------------------------------------
 : "${OBSERVER_BIND:=127.0.0.1:8787}"
 : "${OBSERVER_DIR:=$HOME/.observer}"
 : "${OBSERVER_LOG:=$OBSERVER_DIR/logs/daemon.log}"
 : "${OBSERVER_PROFILE:=debug}"    # debug | release
-# Daily-rolled prompt log lives inside the repo so the user can commit days
-# of history selectively. Override by exporting OBSERVER_PROMPT_LOG_DIR
-# before running this script, or unsetting it after to disable.
 : "${OBSERVER_PROMPT_LOG_DIR:=$REPO_ROOT/logs/prompts}"
-: "${RUST_LOG:=info,observerd=debug}"
+# RUST_LOG for the daemon is applied INLINE on its command below, not exported,
+# so it can't leak into the broker/term/bridge sub-scripts (whose own defaults
+# would otherwise be overridden by an inherited value).
+: "${OBSERVER_RUST_LOG:=info,observerd=debug}"
 
-export OBSERVER_BIND OBSERVER_DIR OBSERVER_PROMPT_LOG_DIR RUST_LOG
+export OBSERVER_BIND OBSERVER_DIR OBSERVER_PROMPT_LOG_DIR
 
+HEALTH_URL="http://$OBSERVER_BIND/healthz"
 mkdir -p "$(dirname "$OBSERVER_LOG")"
 
-# --------------------------------------------------------------------------
-# Stop any existing instances. Best-effort; don't fail the script if pkill
-# has nothing to kill (exit 1 from pkill means "no processes matched").
-# --------------------------------------------------------------------------
-echo "killing existing nostromo-observer / session_observer instances…"
-pkill -x nostromo-observer 2>/dev/null || true
-pkill -x observerd         2>/dev/null || true  # legacy pre-rename binary
-pkill -x session_observer  2>/dev/null || true
-# Give the OS a moment to release the TCP port + reap children.
-sleep 0.3
-
-# --------------------------------------------------------------------------
-# Ensure the backend is built. Prefer whatever profile OBSERVER_PROFILE asks
-# for; fall back to the other profile's binary if present.
-# --------------------------------------------------------------------------
-choose_daemon_bin() {
-  case "$OBSERVER_PROFILE" in
-    release)
-      echo "building backend (release)…" >&2
-      (cd "$BACKEND_DIR" && cargo build --release --quiet)
-      echo "$DAEMON_BIN_RELEASE"
-      ;;
-    debug|*)
-      echo "building backend (debug)…" >&2
-      (cd "$BACKEND_DIR" && cargo build --quiet)
-      echo "$DAEMON_BIN_DEBUG"
-      ;;
-  esac
-}
-
-DAEMON_BIN="$(choose_daemon_bin)"
-[ -x "$DAEMON_BIN" ] || { echo "nostromo-observer binary not built at $DAEMON_BIN" >&2; exit 1; }
-
-# --------------------------------------------------------------------------
-# Ensure the app bundle is built. Prefer debug unless release exists newer.
-# --------------------------------------------------------------------------
-choose_app_bundle() {
-  case "$OBSERVER_PROFILE" in
-    release)
-      echo "building Flutter app (release)…" >&2
-      (cd "$APP_DIR" && flutter build macos --release >/dev/null)
-      echo "$APP_BUNDLE_RELEASE"
-      ;;
-    debug|*)
-      echo "building Flutter app (debug)…" >&2
-      (cd "$APP_DIR" && flutter build macos --debug >/dev/null)
-      echo "$APP_BUNDLE_DEBUG"
-      ;;
-  esac
-}
-
-APP_BUNDLE="$(choose_app_bundle)"
-[ -d "$APP_BUNDLE" ] || { echo "app bundle not found at $APP_BUNDLE" >&2; exit 1; }
-
-# --------------------------------------------------------------------------
-# Start the daemon.
-# --------------------------------------------------------------------------
-echo "starting daemon: $DAEMON_BIN serve --bind $OBSERVER_BIND"
-echo "  OBSERVER_DIR = $OBSERVER_DIR"
-echo "  log          = $OBSERVER_LOG"
-
-# nohup + disown so the daemon survives this shell exit.
-nohup "$DAEMON_BIN" serve --bind "$OBSERVER_BIND" \
-  >>"$OBSERVER_LOG" 2>&1 &
-DAEMON_PID=$!
-disown $DAEMON_PID 2>/dev/null || true
-
-# Wait for /healthz (max 10 s).
-HEALTH_URL="http://$OBSERVER_BIND/healthz"
-echo -n "waiting for $HEALTH_URL "
-for i in $(seq 1 40); do
-  if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
-    echo "✓"
-    break
-  fi
-  echo -n "."
-  sleep 0.25
-  if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
-    echo " ✗"
-    echo "daemon exited before /healthz came up. last log lines:" >&2
-    tail -20 "$OBSERVER_LOG" >&2 || true
-    exit 1
-  fi
-done
-
-if ! curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
-  echo " ✗"
-  echo "daemon not responding after 10s. last log lines:" >&2
-  tail -20 "$OBSERVER_LOG" >&2 || true
-  exit 1
+if [ "$TEARDOWN" = "1" ]; then
+  echo "mode: FRESH RESTART (tear down running instances, restart all fresh)"
+else
+  echo "mode: FILL THE GAPS (--restart: leave running services alone, start only what's missing)"
 fi
 
 # --------------------------------------------------------------------------
-# Start the Flutter app.
+# Helpers.
 # --------------------------------------------------------------------------
-echo "opening $APP_BUNDLE"
-open "$APP_BUNDLE"
+proc_up()   { pgrep -x "$1" >/dev/null 2>&1; }
 
+# Count REAL term windows the way the operator sees them: app instances that
+# Launch Services has registered (i.e. have a live UI). A bare `pgrep -f` on the
+# executable path OVERCOUNTS — when a term window is closed the process can
+# linger as a windowless "husk" that keeps the same executable path (seen: 5
+# live windows + 5 three-day-old husks = pgrep reports 10). Launch Services
+# drops husks, so lsappinfo counts only the real windows. Falls back to the
+# pgrep count if lsappinfo is somehow unavailable (it's standard on macOS).
+term_count() {
+  if command -v lsappinfo >/dev/null 2>&1; then
+    local n
+    n=$(lsappinfo list 2>/dev/null | grep -c "$TERM_BUNDLE_ID" || true)
+    echo "${n:-0}"
+  else
+    pgrep -f "$TERM_PROC_PATTERN" 2>/dev/null | wc -l | tr -d ' '
+  fi
+}
+
+# Build + start + wait-for-/healthz the observerd daemon. Does NOT kill first;
+# the caller decides whether a teardown is needed.
+start_observerd_daemon() {
+  case "$OBSERVER_PROFILE" in
+    release)
+      echo "building backend (release)…"
+      (cd "$BACKEND_DIR" && cargo build --release --quiet)
+      DAEMON_BIN="$DAEMON_BIN_RELEASE"
+      ;;
+    debug|*)
+      echo "building backend (debug)…"
+      (cd "$BACKEND_DIR" && cargo build --quiet)
+      DAEMON_BIN="$DAEMON_BIN_DEBUG"
+      ;;
+  esac
+  [ -x "$DAEMON_BIN" ] || { echo "nostromo-observer binary not built at $DAEMON_BIN" >&2; exit 1; }
+
+  echo "starting daemon: $DAEMON_BIN serve --bind $OBSERVER_BIND"
+  echo "  OBSERVER_DIR            = $OBSERVER_DIR"
+  echo "  OBSERVER_PROMPT_LOG_DIR = $OBSERVER_PROMPT_LOG_DIR"
+  echo "  log                     = $OBSERVER_LOG"
+
+  # nohup + disown so the daemon survives this shell exit. RUST_LOG scoped inline.
+  RUST_LOG="$OBSERVER_RUST_LOG" nohup "$DAEMON_BIN" serve --bind "$OBSERVER_BIND" \
+    >>"$OBSERVER_LOG" 2>&1 &
+  local pid=$!
+  disown "$pid" 2>/dev/null || true
+
+  echo -n "waiting for $HEALTH_URL "
+  for _ in $(seq 1 40); do
+    if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then echo "✓"; return 0; fi
+    echo -n "."
+    sleep 0.25
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo " ✗"
+      echo "daemon exited before /healthz came up. last log lines:" >&2
+      tail -20 "$OBSERVER_LOG" >&2 || true
+      exit 1
+    fi
+  done
+  if ! curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
+    echo " ✗"
+    echo "daemon not responding after 10s. last log lines:" >&2
+    tail -20 "$OBSERVER_LOG" >&2 || true
+    exit 1
+  fi
+}
+
+# ==========================================================================
+# Step 1 / 4 — nostromo-broker.
+# ==========================================================================
 echo
-echo "Claude Code Session Observer is up."
-echo "  daemon PID   : $DAEMON_PID"
-echo "  daemon log   : $OBSERVER_LOG"
-echo "  health       : $HEALTH_URL"
-echo "  app bundle   : $APP_BUNDLE"
+echo "==> [1/4] nostromo-broker"
+[ -f "$BROKER_STARTUP" ] || { echo "broker startup script not found at $BROKER_STARTUP" >&2; exit 1; }
+if [ "$TEARDOWN" = "1" ]; then
+  bash "$BROKER_STARTUP"                       # kills + rebuilds + restarts
+elif proc_up nostromo-broker; then
+  echo "broker already running — leaving it untouched."
+else
+  echo "broker not running — starting it."
+  bash "$BROKER_STARTUP"
+fi
+
+# ==========================================================================
+# Step 2 / 4 — observerd daemon (DAEMON ONLY, no frontend).
+# ==========================================================================
 echo
-echo "stop everything:  pkill -x nostromo-observer ; pkill -x session_observer"
+echo "==> [2/4] observerd daemon (nostromo-observer; frontend NOT started)"
+if [ "$TEARDOWN" = "1" ]; then
+  echo "killing existing nostromo-observer instances…"
+  pkill -x nostromo-observer 2>/dev/null || true
+  pkill -x observerd         2>/dev/null || true  # legacy pre-rename binary
+  sleep 0.3
+  start_observerd_daemon
+elif proc_up nostromo-observer; then
+  echo "observerd already running — leaving it untouched."
+else
+  echo "observerd not running — starting it."
+  start_observerd_daemon
+fi
+
+# ==========================================================================
+# Step 3 / 4 — one nostromo-term. Always --no-broker so the broker started in
+# step 1 is left untouched (no double-bounce).
+# ==========================================================================
+echo
+echo "==> [3/4] nostromo-term (broker left as-is)"
+[ -f "$TERM_STARTUP" ] || { echo "term startup script not found at $TERM_STARTUP" >&2; exit 1; }
+if [ "$TEARDOWN" = "1" ]; then
+  # Kill any stray term windows, launch exactly ONE fresh.
+  bash "$TERM_STARTUP" --no-broker --restart
+else
+  TC="$(term_count)"
+  if [ "${TC:-0}" -gt 0 ]; then
+    echo "$TC term window(s) already running — NOT launching another."
+  else
+    echo "no term windows running — launching one."
+    bash "$TERM_STARTUP" --no-broker            # additive: launches exactly one
+  fi
+fi
+
+# ==========================================================================
+# Step 4 / 4 — nostromo-bridge (standalone sidecar; reverse-proxies the broker).
+# ==========================================================================
+echo
+echo "==> [4/4] nostromo-bridge"
+[ -f "$BRIDGE_STARTUP" ] || { echo "bridge startup script not found at $BRIDGE_STARTUP" >&2; exit 1; }
+if [ "$TEARDOWN" = "1" ]; then
+  bash "$BRIDGE_STARTUP"                        # kills + rebuilds + restarts
+elif proc_up nostromo-bridge; then
+  echo "bridge already running — leaving it untouched."
+else
+  echo "bridge not running — starting it."
+  bash "$BRIDGE_STARTUP"
+fi
+
+# ==========================================================================
+# Summary.
+# ==========================================================================
+echo
+echo "=========================================================================="
+echo "NOSTROMO stack ready."
+echo "  broker    : http://127.0.0.1:8910   (nostromo-broker)"
+echo "  observerd : $HEALTH_URL   (nostromo-observer; daemon only)"
+echo "              prompt log -> $OBSERVER_PROMPT_LOG_DIR"
+echo "              daemon log -> $OBSERVER_LOG"
+echo "  term      : $(term_count) window(s) running"
+echo "  bridge    : http://127.0.0.1:8911   (nostromo-bridge)"
+echo
+echo "stop everything:"
+echo "  pkill -x nostromo-broker ; pkill -x nostromo-observer \\"
+echo "    ; pkill -f 'nostromo-term.app/Contents/MacOS/nostromo-term' \\"
+echo "    ; pkill -x nostromo-bridge"
+echo "=========================================================================="
