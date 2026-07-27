@@ -91,9 +91,18 @@ nohup "$BIN" >>"$BRIDGE_LOG" 2>&1 &
 BRIDGE_PID=$!
 disown $BRIDGE_PID 2>/dev/null || true
 
-# /healthz is on the bind host; probe via 127.0.0.1 with the bound port.
+# /healthz is served ON THE BIND ADDRESS. Probe 127.0.0.1 only when the bridge
+# is bound to a wildcard — with a SPECIFIC bind host (e.g. a WireGuard IP such
+# as BRIDGE_BIND=192.0.2.101:8911) the socket does NOT listen on loopback, so
+# probing 127.0.0.1 reports a false failure for a perfectly healthy bridge and
+# this script exits 1 after having successfully started it.
 PORT="${BRIDGE_BIND##*:}"
-HEALTH_URL="http://127.0.0.1:$PORT/healthz"
+BIND_HOST="${BRIDGE_BIND%:*}"
+case "$BIND_HOST" in
+  0.0.0.0|''|'::'|'[::]'|'*') HEALTH_HOST="127.0.0.1" ;;
+  *)                          HEALTH_HOST="$BIND_HOST" ;;
+esac
+HEALTH_URL="http://$HEALTH_HOST:$PORT/healthz"
 echo -n "waiting for $HEALTH_URL "
 for _ in $(seq 1 20); do
   if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then echo "ok"; break; fi
