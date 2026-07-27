@@ -38,7 +38,9 @@ observerd daemon + one terminal + remote bridge) in one command.
 
 **Platform: macOS only.** The stack uses macOS app bundles, Launch Services
 (`lsappinfo`), `osascript`, and the Flutter macOS desktop target. There is no
-Linux/Windows path.
+Linux/Windows path today. The Rust daemons are portable and run anywhere; the
+UX is what's macOS-bound — see [Running on Linux (porting notes)](#running-on-linux-porting-notes)
+if you're on Linux.
 
 Install these before first run:
 
@@ -221,3 +223,70 @@ Each subdir also has its own `startup.sh` (`./broker/startup.sh`,
 `./term/startup.sh`, `./bridge/startup.sh`) that builds and launches just that piece.
 `term/startup.sh` bounces the broker by default; pass `--no-broker` to attach to a
 running one.
+
+---
+
+## Running on Linux (porting notes)
+
+The repo is complete and self-contained, but **Nostromo does not run end-to-end on
+Linux today** — the interactive layer is macOS-only. This is an **OS** limitation,
+not a CPU one: **x86_64 vs ARM makes no difference** (the Rust side has no
+arch-specific or `target_os = "macos"` code, and the macOS front-end wouldn't build
+on Linux regardless of CPU).
+
+### What already works on Linux (x86_64 or ARM)
+
+The three **Rust daemons** are portable (axum / tokio / sqlx, no macOS-specific
+code) and build + run natively:
+
+```bash
+cd broker  && cargo run            # nostromo-broker  -> 127.0.0.1:8910
+cd backend && cargo run -- serve   # nostromo-observer -> 127.0.0.1:8787
+cd bridge  && cargo run            # nostromo-bridge   -> 0.0.0.0:8911
+```
+
+`cargo run -- install-hooks`, the auto-generated token / `events.db`, and the
+`.env` config all work the same on Linux. You can drive the broker over its
+HTTP / MCP / WebSocket API and view the fleet through the bridge in a browser.
+
+### What does NOT work on Linux yet (the whole UX)
+
+- **`term/` and `app/` are Flutter _macOS desktop_ apps.** Only `term/macos` and
+  `app/macos` targets exist — there is no `linux/` target. They build with
+  `flutter build macos` (Xcode + CocoaPods, macOS-only) and depend on macOS-native
+  Swift (`term/macos/Runner/MainFlutterWindow.swift` window sizing,
+  `AppDelegate.swift`, the `net.ExampleCompany.term/window` platform channel).
+- **The startup scripts are macOS-specific** where they touch the term: `startup.sh`
+  and `term/startup.sh` use `lsappinfo`, launch the `.app/Contents/MacOS/…` binary
+  directly, and use `osascript` for notifications.
+
+Because the `term` app is the **only** thing that forks a pty, spawns `claude`, and
+lets you create worker/controller panes and run the `/tick` loop, a Linux box can
+run the daemons but has **no way to spawn or drive panes** — i.e. no operable
+orchestrator — until the front-end is ported.
+
+### Porting the front-end to Linux (the actual work)
+
+This is real work, not a config flag. Rough order:
+
+1. **Add a Linux desktop target** to `term/` (and optionally `app/`):
+   `flutter create --platforms=linux .` from inside the app dir. Confirm
+   `flutter build linux` succeeds.
+2. **Reimplement the macOS-native pieces for GTK/Linux.** The window sizing +
+   dock-icon + title logic currently lives in macOS Swift
+   (`MainFlutterWindow.swift`, `AppDelegate.swift`) behind the
+   `net.ExampleCompany.term/window` `MethodChannel`; provide a Linux (GTK) implementation
+   of that channel, or stub it so the app runs without native window control.
+3. **Port the startup scripts.** Replace `lsappinfo` window-counting, the
+   `.app/Contents/MacOS/…` launch path, and `osascript` notifications in
+   `startup.sh` / `term/startup.sh` with Linux equivalents (`pgrep`/`pkill` on the
+   Linux binary path, `notify-send` or nothing for notifications). The Rust
+   sub-scripts (`broker/`, `bridge/`) are already portable.
+4. **Verify the Flutter plugins have Linux implementations.** `flutter_pty` and
+   `xterm` do support Linux (so the core pty + terminal render should port), but
+   `app/`'s `window_manager` / `screen_retriever` / `tray_manager` need their Linux
+   backends confirmed (or the features gated off on Linux).
+
+Once the `term` app builds and launches on Linux and can spawn a pty running
+`claude`, the rest of the stack (broker, bus, orchestrator loop) is platform-neutral
+and should work as-is.
