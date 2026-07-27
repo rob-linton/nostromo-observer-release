@@ -1,7 +1,7 @@
 # NOSTROMO — observer + orchestrator for parallel Claude Code sessions
 
-A local, macOS-only toolkit for **running and watching many Claude Code CLI
-sessions in parallel**. It has two independent stacks that share this repo:
+A local toolkit for **running and watching many Claude Code CLI sessions in
+parallel**, on macOS or Linux. It has two independent stacks that share this repo:
 
 1. **observerd (v1)** — a passive, hook-driven observability daemon. Claude Code
    fires hooks → the daemon ingests them → a desktop card UI shows every session's
@@ -36,27 +36,30 @@ observerd daemon + one terminal + remote bridge) in one command.
 
 ## Prerequisites
 
-**Platform: macOS only.** The stack uses macOS app bundles, Launch Services
-(`lsappinfo`), `osascript`, and the Flutter macOS desktop target. There is no
-Linux/Windows path today. The Rust daemons are portable and run anywhere; the
-UX is what's macOS-bound — see [Running on Linux (porting notes)](#running-on-linux-porting-notes)
-if you're on Linux.
+**Platform: macOS or Linux.** The orchestrator (v2) runs on both — the startup
+scripts detect the host and pick the right build target, launch path and process
+matching. Windows has no path today. The one remaining macOS-only piece is the
+observerd **card UI** (`app/`); its daemon is portable. See
+[Running on Linux](#running-on-linux) for the Linux prerequisites and the handful
+of platform differences (shortcut modifier, window icon, fonts).
 
 Install these before first run:
 
 | Tool | Why | Install |
 |---|---|---|
-| **Xcode** + Command Line Tools | Flutter macOS builds (`xcodebuild`); deployment target 10.15 | Xcode from the App Store, then `xcode-select --install` |
+| **Xcode** + Command Line Tools *(macOS)* | Flutter macOS builds (`xcodebuild`); deployment target 10.15 | Xcode from the App Store, then `xcode-select --install` |
+| **CocoaPods** *(macOS)* | pulled in by `flutter build macos` | `sudo gem install cocoapods` or `brew install cocoapods` |
+| **GTK + build tools** *(Linux)* | Flutter Linux desktop builds | `sudo apt install clang cmake ninja-build pkg-config libgtk-3-dev` |
 | **Rust 1.93+** | builds `broker`, `backend`, `bridge` | install via [rustup.rs](https://service.invalid/reference) |
 | **Flutter** (stable; Dart SDK `^3.11.4`) | builds `term` (and `app`) | see flutter.dev/get-started; put `flutter` on `PATH` |
-| **CocoaPods** | pulled in by `flutter build macos` | `sudo gem install cocoapods` or `brew install cocoapods` |
 | **`claude` CLI** | **hard runtime dep** — spawned inside every terminal pty | install Claude Code and ensure `claude` is on `PATH` |
 
 **Optional** (only needed if you drive the orchestrator workflows, not to run the
 stack): `gh` (GitHub CLI — PR/issue slash commands), `jq` (JSON in helper scripts),
-`blake3` CLI (notification dedup in `/tick`/`/super-tick`). `osascript`, `curl`,
-`pkill`/`pgrep`, `git` are already on macOS. `aws`/`az` are **not** required by this
-repo.
+`blake3` CLI (notification dedup in `/tick`/`/super-tick`). `curl`, `pkill`/`pgrep`
+and `git` ship with both macOS and Linux; `osascript` is macOS-only (its
+notification calls simply no-op on Linux). On Linux also install `zenity` for the
+directory picker. `aws`/`az` are **not** required by this repo.
 
 **Rust version note:** there is no `rust-toolchain.toml`; the toolchain is pinned by
 doctrine to **1.93** (`blake3` is hard-pinned to `=1.5.5` in `broker/` because 1.8+
@@ -226,67 +229,74 @@ running one.
 
 ---
 
-## Running on Linux (porting notes)
+## Running on Linux
 
-The repo is complete and self-contained, but **Nostromo does not run end-to-end on
-Linux today** — the interactive layer is macOS-only. This is an **OS** limitation,
-not a CPU one: **x86_64 vs ARM makes no difference** (the Rust side has no
-arch-specific or `target_os = "macos"` code, and the macOS front-end wouldn't build
-on Linux regardless of CPU).
+**The orchestrator (v2) runs end-to-end on Linux.** The three Rust daemons and the
+`term` front-end all build and run natively; `startup.sh` and `term/startup.sh`
+detect the host platform and do the right thing, so the same commands work on both
+macOS and Linux. Verified on Ubuntu 24.04 / x86_64 (GTK 3.24, X11): term builds,
+forks a pty, spawns `claude`, registers with the broker and drives the bus.
 
-### What already works on Linux (x86_64 or ARM)
+CPU architecture makes no difference — there is no arch-specific code anywhere in
+the repo. `term/startup.sh` derives the Flutter output path from `uname -m`, so
+x86_64 (`build/linux/x64/…`) and aarch64 (`build/linux/arm64/…`) both work.
 
-The three **Rust daemons** are portable (axum / tokio / sqlx, no macOS-specific
-code) and build + run natively:
+### Prerequisites (Linux)
+
+Instead of Xcode + CocoaPods:
 
 ```bash
-cd broker  && cargo run            # nostromo-broker  -> 127.0.0.1:8910
-cd backend && cargo run -- serve   # nostromo-observer -> 127.0.0.1:8787
-cd bridge  && cargo run            # nostromo-bridge   -> 0.0.0.0:8911
+sudo apt install clang cmake ninja-build pkg-config libgtk-3-dev \
+                 curl git unzip xz-utils zip
+sudo apt install zenity          # directory picker used by file_picker
 ```
 
-`cargo run -- install-hooks`, the auto-generated token / `events.db`, and the
-`.env` config all work the same on Linux. You can drive the broker over its
-HTTP / MCP / WebSocket API and view the fleet through the bridge in a browser.
+Plus Rust (rustup) and the Flutter SDK on `PATH`, same as macOS. Confirm with
+`flutter doctor` that **"Linux toolchain — develop for Linux desktop"** is green.
 
-### What does NOT work on Linux yet (the whole UX)
+### Running it
 
-- **`term/` and `app/` are Flutter _macOS desktop_ apps.** Only `term/macos` and
-  `app/macos` targets exist — there is no `linux/` target. They build with
-  `flutter build macos` (Xcode + CocoaPods, macOS-only) and depend on macOS-native
-  Swift (`term/macos/Runner/MainFlutterWindow.swift` window sizing,
-  `AppDelegate.swift`, the `net.ExampleCompany.term/window` platform channel).
-- **The startup scripts are macOS-specific** where they touch the term: `startup.sh`
-  and `term/startup.sh` use `lsappinfo`, launch the `.app/Contents/MacOS/…` binary
-  directly, and use `osascript` for notifications.
+Identical to macOS:
 
-Because the `term` app is the **only** thing that forks a pty, spawns `claude`, and
-lets you create worker/controller panes and run the `/tick` loop, a Linux box can
-run the daemons but has **no way to spawn or drive panes** — i.e. no operable
-orchestrator — until the front-end is ported.
+```bash
+./broker/startup.sh     # nostromo-broker  -> 127.0.0.1:8910
+./term/startup.sh       # builds `flutter build linux`, launches a term window
+./startup.sh            # or bring up the whole stack
+```
 
-### Porting the front-end to Linux (the actual work)
+A GUI app needs a display — make sure `DISPLAY` (X11) or `WAYLAND_DISPLAY` is set.
+Window placement uses `gtk_window_move`, which X11 honours and Wayland ignores by
+design (the app still runs; the compositor just chooses the position).
 
-This is real work, not a config flag. Rough order:
+**Stop everything on Linux** — note `-x`, *not* `-f`. A `pkill -f nostromo-term`
+also matches the shell running that very command and kills the caller:
 
-1. **Add a Linux desktop target** to `term/` (and optionally `app/`):
-   `flutter create --platforms=linux .` from inside the app dir. Confirm
-   `flutter build linux` succeeds.
-2. **Reimplement the macOS-native pieces for GTK/Linux.** The window sizing +
-   dock-icon + title logic currently lives in macOS Swift
-   (`MainFlutterWindow.swift`, `AppDelegate.swift`) behind the
-   `net.ExampleCompany.term/window` `MethodChannel`; provide a Linux (GTK) implementation
-   of that channel, or stub it so the app runs without native window control.
-3. **Port the startup scripts.** Replace `lsappinfo` window-counting, the
-   `.app/Contents/MacOS/…` launch path, and `osascript` notifications in
-   `startup.sh` / `term/startup.sh` with Linux equivalents (`pgrep`/`pkill` on the
-   Linux binary path, `notify-send` or nothing for notifications). The Rust
-   sub-scripts (`broker/`, `bridge/`) are already portable.
-4. **Verify the Flutter plugins have Linux implementations.** `flutter_pty` and
-   `xterm` do support Linux (so the core pty + terminal render should port), but
-   `app/`'s `window_manager` / `screen_retriever` / `tray_manager` need their Linux
-   backends confirmed (or the features gated off on Linux).
+```bash
+pkill -x nostromo-broker ; pkill -x nostromo-observer \
+  ; pkill -x nostromo-term ; pkill -x nostromo-bridge
+```
 
-Once the `term` app builds and launches on Linux and can spawn a pty running
-`claude`, the rest of the stack (broker, bus, orchestrator loop) is platform-neutral
-and should work as-is.
+### Platform differences you will notice
+
+- **Shortcut modifier.** macOS uses ⌘; Linux uses **Ctrl+Shift** (⌘T → Ctrl+Shift+T,
+  and so on). Linux has no free modifier — Super is grabbed by the window manager,
+  and bare Ctrl combos must reach the pty, since **Ctrl+C has to stay SIGINT** for
+  both you and the orchestrator's `send_control(C-c)` hang recovery. Ctrl+Shift is
+  what GNOME Terminal / Konsole / xfce4-terminal use for the same reason. The
+  on-screen shortcut bar relabels itself per platform. See `term/lib/src/shortcuts.dart`.
+- **Dock icon → window icon.** Linux has no per-window dock icon, so `setDockIcon`
+  sets the window/taskbar icon (amber = controller, green = worker) — the same
+  at-a-glance role cue in the switcher.
+- **Fonts.** `Menlo` is macOS-only; the sidebar falls back to DejaVu/Liberation Sans
+  Mono via `term/lib/src/ui/mono_font.dart`. This matters because the NOSTROMO-LINK
+  emblem and rules are built by counting monospace character widths — a proportional
+  fallback visibly misaligns them.
+
+### Still macOS-only
+
+- **`app/` (the observerd card UI)** has no `linux/` target yet. Its
+  `window_manager` / `screen_retriever` / `tray_manager` deps need their Linux
+  backends confirmed (or gating) first. The observerd *daemon* itself is portable
+  and runs fine — only the card UI is macOS-bound.
+- **`osascript` notifications** in the orchestrator slash-commands. On Linux these
+  simply no-op; `notify-send` is the drop-in if you want them.
