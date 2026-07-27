@@ -19,7 +19,13 @@ import 'src/ui/bus_sidebar.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
 const _brokerBaseUrl = 'http://127.0.0.1:8910';
-const _controllerCwd = '/Users/reviewer/src/nostromo-observer';
+
+/// Where a controller pane spawns `claude` — this observer repo, where CLAUDE.md
+/// and the slash commands live. `term/startup.sh` exports OBSERVER_REPO_ROOT with
+/// the repo root; fall back to the process cwd for a bare `flutter run` launched
+/// from the checkout.
+String _controllerCwd() =>
+    Platform.environment['OBSERVER_REPO_ROOT'] ?? Directory.current.path;
 
 Future<void> setWindowTitle(String title) async {
   try {
@@ -270,7 +276,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
     final label = _labelCtrl.text.trim().isEmpty
         ? 'ctrl'
         : _labelCtrl.text.trim();
-    _go(Role.controller, _controllerCwd, label);
+    _go(Role.controller, _controllerCwd(), label);
   }
 
   void _go(Role role, String cwd, String label) {
@@ -1120,7 +1126,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // broken slave fd (EBADF after pty death, EPIPE if the child collected
     // SIGPIPE, etc). Without the wrap, a throw escapes into the broadcast
     // stream subscription and we end up in the "broker sending, term not
-    // receiving" state diagnosed in the 2026-05-13 sampleproject2 incident.
+    // receiving" state diagnosed during development.
     try {
       if (msg is GlobalBusFeedCmd) {
         // SIDEBAR-ONLY telemetry: feed the NOSTROMO-LINK rail. Never written to

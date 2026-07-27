@@ -17,8 +17,8 @@ void main() {
     final model = BusSidebarModel()
       ..markBooted()
       ..setSelfPaneId('id-w1')
-      ..ingestFeed(GlobalBusFeedCmd(_ev(1), [_pane('w1'), _pane('sampleproject2')]))
-      ..ingestFeed(GlobalBusFeedCmd(_ev(2), [_pane('w1'), _pane('sampleproject2')]));
+      ..ingestFeed(GlobalBusFeedCmd(_ev(1), [_pane('w1'), _pane('w2')]))
+      ..ingestFeed(GlobalBusFeedCmd(_ev(2), [_pane('w1'), _pane('w2')]));
 
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(

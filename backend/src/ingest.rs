@@ -747,7 +747,7 @@ mod tests {
         serde_json::from_str(
             r#"{
                 "session_id": "uuid-1",
-                "cwd": "/Users/reviewer/src/foo",
+                "cwd": "/home/user/src/foo",
                 "transcript_path": "/t.jsonl",
                 "tool_name": "Bash",
                 "tool_input": {"command":"ls"},

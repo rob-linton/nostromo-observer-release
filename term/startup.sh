@@ -127,6 +127,12 @@ for extra in "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
 done
 export PATH
 
+# The controller pane spawns `claude` in THIS observer repo (where CLAUDE.md and
+# the slash commands live). The term app reads OBSERVER_REPO_ROOT to find it;
+# export it so both the `flutter run` dev path and the direct .app launch below
+# inherit the real repo root instead of a hardcoded path.
+export OBSERVER_REPO_ROOT="$REPO_ROOT"
+
 if ! command -v claude >/dev/null 2>&1; then
   echo "warning: 'claude' not found on PATH; pty spawns will fail." >&2
   echo "         PATH=$PATH" >&2

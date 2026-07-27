@@ -10,7 +10,7 @@ fi
 #
 # Run by hand for now: ./broker/scripts/rotate-logs.sh
 # Add to cron (or launchd) once stable. Example daily cron entry at 03:30:
-#   30 3 * * * /Users/reviewer/src/nostromo-observer/broker/scripts/rotate-logs.sh >/dev/null 2>&1
+#   30 3 * * * /path/to/nostromo-observer/broker/scripts/rotate-logs.sh >/dev/null 2>&1
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

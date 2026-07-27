@@ -95,7 +95,8 @@ the audit log itself becoming a secret-leakage surface.
 ### Anti-self-modification (MASTER_PLAN denylist)
 
 The orchestrator's master plan lists patterns that escalate rather than
-auto-approve, including anything under `/Users/reviewer/src/nostromo-observer`.
+auto-approve, including anything under this repo's own working tree (so a
+worker can't rewrite the orchestrator that manages it).
 This is policy enforced at the controller level (the controller refuses
 to inject approvals when a worker proposes such a write). It is NOT
 enforced server-side by the broker — the controller is trusted to honor

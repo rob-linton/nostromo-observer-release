@@ -36,15 +36,15 @@ void main() {
 
   test('worker log is filtered to its own events; controller sees all', () {
     final worker = BusSidebarModel()
-      ..configureView(label: 'sampleproject3', fleet: false);
-    worker.ingestFeed(feed(event: ev(1, delivered: ['sampleproject3']))); // mine
-    worker.ingestFeed(feed(event: ev(2, delivered: ['sampleproject2']))); // not mine
-    worker.ingestFeed(feed(event: ev(3, delivered: ['sampleproject3', 'sampleproject4']))); // broadcast incl me
+      ..configureView(label: 'w3', fleet: false);
+    worker.ingestFeed(feed(event: ev(1, delivered: ['w3']))); // mine
+    worker.ingestFeed(feed(event: ev(2, delivered: ['w2']))); // not mine
+    worker.ingestFeed(feed(event: ev(3, delivered: ['w3', 'w4']))); // broadcast incl me
     expect(worker.log.map((r) => r.id).toList(), [1, 3]);
 
     final ctrl = BusSidebarModel()..configureView(label: 'ctrl', fleet: true);
-    ctrl.ingestFeed(feed(event: ev(4, delivered: ['sampleproject3'])));
-    ctrl.ingestFeed(feed(event: ev(5, delivered: ['sampleproject2'])));
+    ctrl.ingestFeed(feed(event: ev(4, delivered: ['w3'])));
+    ctrl.ingestFeed(feed(event: ev(5, delivered: ['w2'])));
     expect(ctrl.log.length, 2);
   });
 
