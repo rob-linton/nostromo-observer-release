@@ -16,6 +16,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'bus_sidebar.dart' show BusSidebarModel;
+import 'mono_font.dart';
 
 const _bg = Color(0xFF02160A);
 const _bright = Color(0xFF00FF66);
@@ -214,7 +215,8 @@ class _ActivityBannerState extends State<ActivityBanner>
   }
 
   TextStyle _style(Color c) => TextStyle(
-        fontFamily: 'Menlo',
+        fontFamily: kMonoFontFamily,
+        fontFamilyFallback: kMonoFontFallback,
         fontSize: 12,
         color: c,
         shadows: [Shadow(color: c.withValues(alpha: 0.55), blurRadius: 4)],

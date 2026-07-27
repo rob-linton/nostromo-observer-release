@@ -14,8 +14,10 @@ import 'src/env.dart';
 import 'src/ready_detector.dart';
 import 'src/recent_paths.dart';
 import 'src/screen_serializer.dart';
+import 'src/shortcuts.dart';
 import 'src/ui/activity_banner.dart';
 import 'src/ui/bus_sidebar.dart';
+import 'src/ui/mono_font.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
 const _brokerBaseUrl = 'http://127.0.0.1:8910';
@@ -291,8 +293,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
   Widget build(BuildContext context) {
     return Shortcuts(
       shortcuts: {
-        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyT):
-            const SpawnAnotherIntent(),
+        appShortcut(LogicalKeyboardKey.keyT): const SpawnAnotherIntent(),
       },
       child: Actions(
         actions: {
@@ -313,8 +314,8 @@ class _LaunchScreenState extends State<LaunchScreen> {
 
   Widget _buildScaffold() {
     return Scaffold(
-      bottomNavigationBar: const _ShortcutBar(shortcuts: [
-        (keys: '⌘T', label: 'new term'),
+      bottomNavigationBar: _ShortcutBar(shortcuts: [
+        (keys: appShortcutLabel('T'), label: 'new term'),
         (keys: 'Enter', label: 'spawn worker'),
       ]),
       body: Center(
@@ -356,7 +357,9 @@ class _LaunchScreenState extends State<LaunchScreen> {
                         'Defaults to the directory basename if blank.',
                     helperMaxLines: 2,
                   ),
-                  style: const TextStyle(fontFamily: 'Menlo'),
+                  style: const TextStyle(
+                      fontFamily: kMonoFontFamily,
+                      fontFamilyFallback: kMonoFontFallback),
                   textInputAction: TextInputAction.done,
                   onSubmitted: (_) => _spawnWorker(),
                 ),
@@ -373,7 +376,9 @@ class _LaunchScreenState extends State<LaunchScreen> {
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(cwdLabel(_pickedCwd!),
-                            style: const TextStyle(fontFamily: 'Menlo', fontSize: 12)),
+                            style: const TextStyle(fontFamily: kMonoFontFamily,
+                                fontFamilyFallback: kMonoFontFallback,
+                                fontSize: 12)),
                       ),
                       IconButton(
                         icon: const Icon(Icons.close, size: 14),
@@ -433,7 +438,9 @@ class _LaunchScreenState extends State<LaunchScreen> {
                   ..._recent.map((p) => ListTile(
                         dense: true,
                         title: Text(cwdLabel(p),
-                            style: const TextStyle(fontFamily: 'Menlo')),
+                            style: const TextStyle(
+                      fontFamily: kMonoFontFamily,
+                      fontFamilyFallback: kMonoFontFallback)),
                         leading: const Icon(Icons.folder_outlined, size: 18),
                         trailing: const Icon(Icons.arrow_forward_ios, size: 12),
                         onTap: _brokerWarning == null
@@ -1025,11 +1032,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
       return KeyEventResult.ignored;
     }
 
-    // ---- copy with space compensation: Cmd+C --------------------------------
+    // ---- copy with space compensation: ⌘C (macOS) / Ctrl+Shift+C (Linux) ----
+    // On Linux this MUST require Shift: bare Ctrl+C has to stay SIGINT so it
+    // still reaches `claude` (and so the orchestrator's send_control(C-c) hang
+    // recovery keeps working). See src/shortcuts.dart.
     if (event.logicalKey == LogicalKeyboardKey.keyC &&
-        isMeta &&
-        !isCtrl &&
-        !isAlt) {
+        isAppModifierPressed(kb)) {
       final selection = _termCtrl.selection;
       if (selection == null) {
         return KeyEventResult.ignored; // nothing selected — let default run
@@ -1310,14 +1318,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
   Widget build(BuildContext context) {
     return Shortcuts(
       shortcuts: {
-        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyP):
-            const _TogglePauseIntent(),
-        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyT):
-            const SpawnAnotherIntent(),
-        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyB):
-            const _ToggleSidebarIntent(),
-        LogicalKeySet(LogicalKeyboardKey.meta, LogicalKeyboardKey.keyS):
-            const _ToggleHoldIntent(),
+        appShortcut(LogicalKeyboardKey.keyP): const _TogglePauseIntent(),
+        appShortcut(LogicalKeyboardKey.keyT): const SpawnAnotherIntent(),
+        appShortcut(LogicalKeyboardKey.keyB): const _ToggleSidebarIntent(),
+        appShortcut(LogicalKeyboardKey.keyS): const _ToggleHoldIntent(),
       },
       child: Actions(
         actions: {
@@ -1362,7 +1366,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
                 children: [
                   _Statusbar(
                     text:
-                        '${_titleString()}  ${_connDot()}${_held ? '  ⏸ HELD (⌘S)' : ''}',
+                        '${_titleString()}  ${_connDot()}'
+                        '${_held ? '  ⏸ HELD (${appShortcutLabel('S')})' : ''}',
                     paused: _paused,
                     role: widget.role,
                   ),
@@ -1428,20 +1433,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     ),
                   ),
                   _ShortcutBar(shortcuts: [
-                    const (keys: '⌘T', label: 'new term'),
-                    const (keys: '⌘P', label: 'pause'),
+                    (keys: appShortcutLabel('T'), label: 'new term'),
+                    (keys: appShortcutLabel('P'), label: 'pause'),
                     (
-                      // Label shows what ⌘B does NEXT in the cycle.
-                      keys: '⌘B',
+                      // Label shows what the sidebar key does NEXT in the cycle.
+                      keys: appShortcutLabel('B'),
                       label: switch (_sidebarMode) {
                         _SidebarMode.docked => 'bus full',
                         _SidebarMode.fullscreen => 'bus hide',
                         _SidebarMode.hidden => 'bus dock',
                       }
                     ),
-                    const (keys: '⌘S', label: 'hold'),
-                    const (keys: '⌘C', label: 'copy'),
-                    const (keys: '⌘V', label: 'paste'),
+                    (keys: appShortcutLabel('S'), label: 'hold'),
+                    (keys: appShortcutLabel('C'), label: 'copy'),
+                    (keys: appShortcutLabel('V'), label: 'paste'),
                   ]),
                 ],
               ),
@@ -1489,7 +1494,10 @@ class _Statusbar extends StatelessWidget {
       child: Text(
         text,
         style: const TextStyle(
-            fontFamily: 'Menlo', fontSize: 12, color: Colors.white),
+            fontFamily: kMonoFontFamily,
+            fontFamilyFallback: kMonoFontFallback,
+            fontSize: 12,
+            color: Colors.white),
       ),
     );
   }
@@ -1515,7 +1523,10 @@ class _ShortcutBar extends StatelessWidget {
             RichText(
               text: TextSpan(
                 style: const TextStyle(
-                    fontFamily: 'Menlo', fontSize: 11, color: Colors.white60),
+                    fontFamily: kMonoFontFamily,
+                    fontFamilyFallback: kMonoFontFallback,
+                    fontSize: 11,
+                    color: Colors.white60),
                 children: [
                   TextSpan(
                     text: s.keys,

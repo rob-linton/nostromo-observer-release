@@ -9,6 +9,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../broker_client.dart';
+import 'mono_font.dart';
 import 'nostromo_art.dart';
 
 // ---- phosphor palette ------------------------------------------------------
@@ -550,7 +551,8 @@ class _BusSidebarState extends State<BusSidebar>
 
   TextStyle _style({required Color color, double size = 11, double glow = 4}) {
     return TextStyle(
-      fontFamily: 'Menlo',
+      fontFamily: kMonoFontFamily,
+      fontFamilyFallback: kMonoFontFallback,
       fontSize: size,
       color: color,
       height: 1.25,
@@ -571,15 +573,20 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  /// Exact width (px) of one Menlo glyph at the body size — measured once and
-  /// cached. Used to count how many monospace chars fill a given pixel width so
+  /// Exact width (px) of one monospace glyph at the body size — measured once
+  /// and cached, using the same family+fallback stack the text renders with so
+  /// the measurement matches what is actually drawn (see mono_font.dart). Used to count how many monospace chars fill a given pixel width so
   /// the rules and the logo box span the rail at the SAME (body) font size with
   /// no scaling.
   double? _charW;
   double _charWidth() {
     return _charW ??= (TextPainter(
       text: const TextSpan(
-          text: '0', style: TextStyle(fontFamily: 'Menlo', fontSize: 11)),
+          text: '0',
+          style: TextStyle(
+              fontFamily: kMonoFontFamily,
+              fontFamilyFallback: kMonoFontFallback,
+              fontSize: 11)),
       textDirection: TextDirection.ltr,
     )..layout())
         .width;
@@ -626,7 +633,7 @@ class _BusSidebarState extends State<BusSidebar>
           final border = '+${'-' * inner}+';
           final rows = <String>[
             border,
-            for (final r in kWeylandYutaniRows) '|${_centreIn(r, inner)}|',
+            for (final r in kEmblemRows) '|${_centreIn(r, inner)}|',
             border,
           ];
           return Column(
@@ -638,7 +645,8 @@ class _BusSidebarState extends State<BusSidebar>
                     maxLines: 1,
                     softWrap: false,
                     style: TextStyle(
-                      fontFamily: 'Menlo',
+                      fontFamily: kMonoFontFamily,
+      fontFamilyFallback: kMonoFontFallback,
                       fontSize: 11,
                       height: 1.1, // tight rows so the box isn't loose
                       color: _dim,

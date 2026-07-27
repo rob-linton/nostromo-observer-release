@@ -25,16 +25,20 @@ const List<String> kNostromoEmblem = [
   r'  \____________/',
 ];
 
-/// Interior rows of the WEYLAND-YUTANI sidebar emblem — a winged-pillar mark
-/// over the corporate name, WITHOUT borders or pipes. The sidebar frames these
+/// Interior rows of the sidebar header emblem — a winged-pillar mark over the
+/// SHIP name, WITHOUT borders or pipes. The sidebar frames these
 /// in a procedural `+--+` / `| |` box sized to the rail width and rendered at
 /// the SAME body font size as the rest of the sidebar (no scaling), centring
 /// each row inside the box. Keep each row narrow (<= ~16 cols) so it centres
 /// cleanly even in the docked rail.
-const List<String> kWeylandYutaniRows = [
+///
+/// The caption is the ship, not the corporation (operator directive
+/// 2026-07-27) — the corporate tag still appears faint in the footer via
+/// [kWeylandYutani], so the rail reads NOSTROMO first.
+const List<String> kEmblemRows = [
   r'\\\\  ||  ////',
   r'\\\\||////',
-  r'WEYLAND-YUTANI',
+  r'NOSTROMO',
 ];
 
 /// Weyland-Yutani corporate tag — pinned faint in the footer.
