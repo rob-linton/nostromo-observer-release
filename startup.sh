@@ -46,10 +46,22 @@ fi
 # Component profiles come from repo-root .env (each sub-script re-reads it):
 #   OBSERVER_PROFILE / BROKER_PROFILE / TERM_PROFILE / BRIDGE_PROFILE = debug|release
 #
-# Stop everything:
+# Runs on macOS (Apple Silicon) and Linux (x86_64); the platform is detected
+# automatically and only affects how the Flutter `term` front-end is built,
+# counted and killed. The summary printed at the end shows the correct
+# stop-everything line for the platform you are on.
+#
+# Stop everything (macOS):
 #   pkill -x nostromo-broker ; pkill -x nostromo-observer \
 #     ; pkill -f 'nostromo-term.app/Contents/MacOS/nostromo-term' \
 #     ; pkill -x nostromo-bridge
+#
+# Stop everything (Linux) — two Linux-only gotchas: use `-x`, NOT `-f` (a `-f`
+# match also matches the shell running the pkill and kills the caller), and the
+# observer's name is TRUNCATED to 15 chars in /proc/<pid>/comm, which is what
+# `-x` compares against — so it is `nostromo-observ`, not `nostromo-observer`:
+#   pkill -x nostromo-broker ; pkill -x nostromo-observ \
+#     ; pkill -x nostromo-term ; pkill -x nostromo-bridge
 
 set -euo pipefail
 
@@ -69,8 +81,41 @@ BROKER_STARTUP="$REPO_ROOT/broker/startup.sh"
 TERM_STARTUP="$REPO_ROOT/term/startup.sh"
 BRIDGE_STARTUP="$REPO_ROOT/bridge/startup.sh"
 
-TERM_PROC_PATTERN="nostromo-term.app/Contents/MacOS/nostromo-term"
 TERM_BUNDLE_ID="net.ExampleCompany.claudeterminal"   # nostromo-term's macOS bundle id
+
+# --------------------------------------------------------------------------
+# Platform detection.
+#
+# The stack runs on macOS (Apple Silicon) and Linux (x86_64). The three Rust
+# daemons are byte-for-byte portable, so ONLY the Flutter `term` front-end
+# differs: macOS ships an .app bundle launched via its Contents/MacOS path,
+# Linux ships a plain ELF binary in a `bundle/` directory. Everything that
+# names, counts or kills a term process therefore goes through the variables
+# and helpers set here rather than hardcoding either layout.
+#
+# NOTE the kill/count style difference. On macOS the executable path is
+# distinctive enough for `pgrep -f`. On Linux `pgrep -f nostromo-term` also
+# matches the command line of any SHELL that merely mentions the string —
+# including this script and the very command doing the pkill — so a `-f` match
+# there self-terminates the caller. Linux uses exact-name matching (`-x`),
+# which is unambiguous because the binary really is named `nostromo-term`.
+# --------------------------------------------------------------------------
+case "$(uname -s)" in
+  Darwin)
+    OBSERVER_OS="macos"
+    TERM_PROC_PATTERN="nostromo-term.app/Contents/MacOS/nostromo-term"
+    TERM_PGREP_OPT="-f"
+    ;;
+  Linux)
+    OBSERVER_OS="linux"
+    TERM_PROC_PATTERN="nostromo-term"
+    TERM_PGREP_OPT="-x"
+    ;;
+  *)
+    echo "unsupported platform: $(uname -s) (expected Darwin or Linux)" >&2
+    exit 1
+    ;;
+esac
 
 # --------------------------------------------------------------------------
 # .env loader — safe, explicit, no `set -a` tricks. Same shape as sub-scripts.
@@ -144,22 +189,50 @@ fi
 # --------------------------------------------------------------------------
 # Helpers.
 # --------------------------------------------------------------------------
-proc_up()   { pgrep -x "$1" >/dev/null 2>&1; }
+# Linux stores only the first 15 chars of a process name in /proc/<pid>/comm
+# (TASK_COMM_LEN = 16, NUL included), and that truncated value is what
+# `pgrep -x` / `pkill -x` compare against. `nostromo-observer` is 17 chars, so
+# an exact match on the FULL name silently never matches on Linux — pgrep even
+# warns "pattern that searches for process name longer than 15 characters will
+# result in zero matches". Left unhandled this is a live bug, not cosmetic:
+# teardown would fail to kill the daemon and the restart would then fail to
+# bind :8787. Verified: /proc/<pid>/comm == "nostromo-observ".
+#
+# macOS has no such limit, so this is a no-op there. The other three binaries
+# (nostromo-broker / nostromo-bridge = 15, nostromo-term = 13) are unaffected.
+proc_name() {
+  if [ "$OBSERVER_OS" = "linux" ]; then printf '%.15s' "$1"; else printf '%s' "$1"; fi
+}
 
-# Count REAL term windows the way the operator sees them: app instances that
-# Launch Services has registered (i.e. have a live UI). A bare `pgrep -f` on the
-# executable path OVERCOUNTS — when a term window is closed the process can
-# linger as a windowless "husk" that keeps the same executable path (seen: 5
-# live windows + 5 three-day-old husks = pgrep reports 10). Launch Services
-# drops husks, so lsappinfo counts only the real windows. Falls back to the
-# pgrep count if lsappinfo is somehow unavailable (it's standard on macOS).
+proc_up()   { pgrep -x "$(proc_name "$1")" >/dev/null 2>&1; }
+proc_kill() { pkill  -x "$(proc_name "$1")" 2>/dev/null || true; }
+
+# Count REAL term windows the way the operator sees them.
+#
+# macOS: app instances that Launch Services has registered (i.e. have a live
+# UI). A bare `pgrep -f` on the executable path OVERCOUNTS — when a term window
+# is closed the process can linger as a windowless "husk" that keeps the same
+# executable path (seen: 5 live windows + 5 three-day-old husks = pgrep reports
+# 10). Launch Services drops husks, so lsappinfo counts only the real windows.
+#
+# Linux: no Launch Services, but there IS an analogous over-count. Spawning a
+# term from another term (Ctrl+Shift+T) uses a detached double-fork, whose
+# intermediate process is left as a ZOMBIE ("[nostromo-term] <defunct>") in the
+# parent's process table until that parent exits. A plain pgrep counts those
+# zombies as live windows — measured: 2 real windows reported as 3. Filter on
+# process state so only live processes count.
 term_count() {
-  if command -v lsappinfo >/dev/null 2>&1; then
+  if [ "$OBSERVER_OS" = "macos" ] && command -v lsappinfo >/dev/null 2>&1; then
     local n
     n=$(lsappinfo list 2>/dev/null | grep -c "$TERM_BUNDLE_ID" || true)
     echo "${n:-0}"
+  elif [ "$OBSERVER_OS" = "linux" ]; then
+    # `grep -c` prints 0 but EXITS 1 when nothing matches; `|| true` keeps the
+    # single "0" (a `|| echo 0` would emit "0\n0" and break integer tests).
+    ps -o stat= -C "$TERM_PROC_PATTERN" 2>/dev/null \
+      | grep -cv '^[[:space:]]*Z' || true
   else
-    pgrep -f "$TERM_PROC_PATTERN" 2>/dev/null | wc -l | tr -d ' '
+    pgrep "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null | wc -l | tr -d ' '
   fi
 }
 
@@ -233,8 +306,8 @@ echo
 echo "==> [2/4] observerd daemon (nostromo-observer; frontend NOT started)"
 if [ "$TEARDOWN" = "1" ]; then
   echo "killing existing nostromo-observer instances…"
-  pkill -x nostromo-observer 2>/dev/null || true
-  pkill -x observerd         2>/dev/null || true  # legacy pre-rename binary
+  proc_kill nostromo-observer
+  proc_kill observerd                             # legacy pre-rename binary
   sleep 0.3
   start_observerd_daemon
 elif proc_up nostromo-observer; then
@@ -293,7 +366,7 @@ echo "  term      : $(term_count) window(s) running"
 echo "  bridge    : http://127.0.0.1:8911   (nostromo-bridge)"
 echo
 echo "stop everything:"
-echo "  pkill -x nostromo-broker ; pkill -x nostromo-observer \\"
-echo "    ; pkill -f 'nostromo-term.app/Contents/MacOS/nostromo-term' \\"
+echo "  pkill -x nostromo-broker ; pkill -x $(proc_name nostromo-observer) \\"
+echo "    ; pkill $TERM_PGREP_OPT '$TERM_PROC_PATTERN' \\"
 echo "    ; pkill -x nostromo-bridge"
 echo "=========================================================================="

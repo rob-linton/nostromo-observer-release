@@ -21,7 +21,8 @@ fi
 #     one fresh. Use this after pulling new code, when you want everyone on
 #     the latest binary.
 #   * With --run (attached dev mode): kills every running term instance, then
-#     runs `flutter run -d macos` in the FOREGROUND so the console stays open —
+#     runs `flutter run` for the host platform (-d macos | -d linux) in the
+#     FOREGROUND so the console stays open —
 #     press `r` to hot-reload, `R` to hot-restart (needed for const/logo
 #     changes), `q` to quit. This is the loop to use while iterating on the UI.
 #   * Sources repo-root .env if present.
@@ -48,8 +49,65 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$TERM_DIR"
 
 ENV_FILE="$REPO_ROOT/.env"
-APP_BUNDLE_DEBUG="$TERM_DIR/build/macos/Build/Products/Debug/nostromo-term.app"
-APP_BUNDLE_RELEASE="$TERM_DIR/build/macos/Build/Products/Release/nostromo-term.app"
+
+# --------------------------------------------------------------------------
+# Platform detection.
+#
+# The term is a Flutter DESKTOP app with two targets: macOS (term/macos, an
+# .app bundle) and Linux (term/linux, a GTK binary in a bundle/ dir). Pick the
+# flutter device, build output layout and process-matching style to match the
+# host. Everything below refers to these variables instead of hardcoding a
+# platform.
+#
+#   TERM_BIN_*        absolute path to the launchable executable
+#   TERM_FLUTTER_DEV  `flutter run -d <dev>` / `flutter build <target>`
+#   TERM_PGREP_OPT    how to match a running term (see the warning below)
+#
+# WARNING (Linux): use `pgrep -x` / `pkill -x`, NEVER `-f`. A `-f` match tests
+# the whole command line, so `pkill -f nostromo-term` also matches the shell
+# running that very command — it kills the caller mid-script. Exact-name
+# matching is safe because the Linux binary is literally named nostromo-term
+# (set via BINARY_NAME in term/linux/CMakeLists.txt). macOS keeps `-f` because
+# there the match target is a distinctive .app executable PATH, not a bare name.
+# --------------------------------------------------------------------------
+case "$(uname -s)" in
+  Darwin)
+    TERM_OS="macos"
+    TERM_FLUTTER_DEV="macos"
+    TERM_BUNDLE_DEBUG="$TERM_DIR/build/macos/Build/Products/Debug/nostromo-term.app"
+    TERM_BUNDLE_RELEASE="$TERM_DIR/build/macos/Build/Products/Release/nostromo-term.app"
+    TERM_BIN_DEBUG="$TERM_BUNDLE_DEBUG/Contents/MacOS/nostromo-term"
+    TERM_BIN_RELEASE="$TERM_BUNDLE_RELEASE/Contents/MacOS/nostromo-term"
+    TERM_PROC_PATTERN="nostromo-term.app/Contents/MacOS/nostromo-term"
+    TERM_PGREP_OPT="-f"
+    ;;
+  Linux)
+    TERM_OS="linux"
+    TERM_FLUTTER_DEV="linux"
+    # `flutter build linux` emits build/linux/<arch>/<mode>/bundle. The arch
+    # segment is the HOST arch (x64 on amd64, arm64 on aarch64), so derive it
+    # rather than hardcoding — this is what lets the same script serve an
+    # amd64 workstation and an arm64 box.
+    case "$(uname -m)" in
+      x86_64|amd64)  TERM_LINUX_ARCH="x64"   ;;
+      aarch64|arm64) TERM_LINUX_ARCH="arm64" ;;
+      *)
+        echo "unsupported Linux arch: $(uname -m) (expected x86_64 or aarch64)" >&2
+        exit 1
+        ;;
+    esac
+    TERM_BUNDLE_DEBUG="$TERM_DIR/build/linux/$TERM_LINUX_ARCH/debug/bundle"
+    TERM_BUNDLE_RELEASE="$TERM_DIR/build/linux/$TERM_LINUX_ARCH/release/bundle"
+    TERM_BIN_DEBUG="$TERM_BUNDLE_DEBUG/nostromo-term"
+    TERM_BIN_RELEASE="$TERM_BUNDLE_RELEASE/nostromo-term"
+    TERM_PROC_PATTERN="nostromo-term"
+    TERM_PGREP_OPT="-x"
+    ;;
+  *)
+    echo "unsupported platform: $(uname -s) (expected Darwin or Linux)" >&2
+    exit 1
+    ;;
+esac
 
 # --------------------------------------------------------------------------
 # .env loader — same shape as the repo-root startup.sh.
@@ -118,7 +176,9 @@ fi
 : "${TERM_PROFILE:=debug}"   # debug | release
 
 # Make sure the pty child can find `claude`. Prepend common bin dirs that
-# launchd/Finder doesn't include by default.
+# launchd/Finder (macOS) or a desktop launcher (Linux) doesn't include by
+# default. Non-existent dirs are skipped, so the macOS-only Homebrew paths are
+# simply ignored on Linux and vice versa.
 for extra in "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
   case ":$PATH:" in
     *":$extra:"*) ;;
@@ -141,10 +201,22 @@ fi
 # --------------------------------------------------------------------------
 # Optionally kill existing term instances (only if --restart).
 # --------------------------------------------------------------------------
-RUNNING_BEFORE=$(pgrep -fc "nostromo-term.app/Contents/MacOS/nostromo-term" 2>/dev/null || echo 0)
+# Count live term processes. On Linux, exclude ZOMBIES: spawning a term from
+# another term (Ctrl+Shift+T) detach-double-forks, leaving the intermediate as
+# "[nostromo-term] <defunct>" in its parent's table until that parent exits, so
+# a plain pgrep over-reports live windows (measured: 2 windows counted as 3).
+if [ "$TERM_OS" = "linux" ]; then
+  # `grep -c` already prints 0 when nothing matches but EXITS 1, so use
+  # `|| true` — a `|| echo 0` here would emit a SECOND 0 and the resulting
+  # "0\n0" breaks the `-gt` test below with "integer expression expected".
+  RUNNING_BEFORE=$(ps -o stat= -C "$TERM_PROC_PATTERN" 2>/dev/null \
+    | grep -cv '^[[:space:]]*Z' || true)
+else
+  RUNNING_BEFORE=$(pgrep "${TERM_PGREP_OPT}c" "$TERM_PROC_PATTERN" 2>/dev/null || echo 0)
+fi
 if [ "$RESTART" = "1" ] && [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "--restart: killing $RUNNING_BEFORE existing term instance(s)…"
-  pkill -f "nostromo-term.app/Contents/MacOS/nostromo-term" 2>/dev/null || true
+  pkill "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null || true
   sleep 0.3
 elif [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "$RUNNING_BEFORE term instance(s) already running — spawning one more (use --restart to replace)."
@@ -177,38 +249,45 @@ fi
 # --------------------------------------------------------------------------
 if [ "$RUN_ATTACHED" = "1" ]; then
   echo
-  echo "==> attached dev mode: flutter run -d macos (debug)"
+  echo "==> attached dev mode: flutter run -d $TERM_FLUTTER_DEV (debug)"
   echo "    r = hot reload   R = hot restart (use this for logo/const changes)   q = quit"
   echo
-  exec flutter run -d macos --debug
+  exec flutter run -d "$TERM_FLUTTER_DEV" --debug
 fi
 
 # --------------------------------------------------------------------------
 # Build the app bundle.
 # --------------------------------------------------------------------------
+# Builds for the host platform and echoes the bundle dir (stdout) — build
+# chatter goes to stderr so it doesn't pollute the captured value.
 choose_app_bundle() {
   case "$TERM_PROFILE" in
     release)
-      echo "building term (release)…" >&2
-      flutter build macos --release >/dev/null
-      echo "$APP_BUNDLE_RELEASE"
+      echo "building term ($TERM_OS, release)…" >&2
+      flutter build "$TERM_FLUTTER_DEV" --release >/dev/null
+      echo "$TERM_BUNDLE_RELEASE"
       ;;
     debug|*)
-      echo "building term (debug)…" >&2
-      flutter build macos --debug >/dev/null
-      echo "$APP_BUNDLE_DEBUG"
+      echo "building term ($TERM_OS, debug)…" >&2
+      flutter build "$TERM_FLUTTER_DEV" --debug >/dev/null
+      echo "$TERM_BUNDLE_DEBUG"
       ;;
   esac
 }
 
 APP_BUNDLE="$(choose_app_bundle)"
-[ -d "$APP_BUNDLE" ] || { echo "term .app not found at $APP_BUNDLE" >&2; exit 1; }
+[ -d "$APP_BUNDLE" ] || { echo "term bundle not found at $APP_BUNDLE" >&2; exit 1; }
 
 # --------------------------------------------------------------------------
 # Launch the binary directly so it inherits this shell's env (PATH).
-# `open <app>` would route through launchd, which strips our PATH.
+# On macOS `open <app>` would route through launchd, which strips our PATH; on
+# Linux the bundle's binary is already the thing to exec. Either way the pty
+# child inherits the PATH resolved above, which is how `claude` is found.
 # --------------------------------------------------------------------------
-BIN="$APP_BUNDLE/Contents/MacOS/nostromo-term"
+case "$TERM_PROFILE" in
+  release) BIN="$TERM_BIN_RELEASE" ;;
+  debug|*) BIN="$TERM_BIN_DEBUG"   ;;
+esac
 [ -x "$BIN" ] || { echo "term binary not executable at $BIN" >&2; exit 1; }
 
 echo "launching $BIN"
@@ -224,8 +303,14 @@ if kill -0 "$TERM_PID" 2>/dev/null; then
   echo "  bundle    : $APP_BUNDLE"
   echo "  PATH      : $PATH"
   echo
-  echo "stop:  pkill -f 'nostromo-term.app/Contents/MacOS/nostromo-term'"
+  echo "stop:  pkill $TERM_PGREP_OPT '$TERM_PROC_PATTERN'"
 else
-  echo "term exited immediately. check Console.app for crash logs." >&2
+  if [ "$TERM_OS" = "macos" ]; then
+    echo "term exited immediately. check Console.app for crash logs." >&2
+  else
+    echo "term exited immediately. run it in the foreground to see why:" >&2
+    echo "  $BIN" >&2
+    echo "(a GUI app needs a display — check DISPLAY / WAYLAND_DISPLAY is set)" >&2
+  fi
   exit 1
 fi
