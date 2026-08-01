@@ -1,0 +1,116 @@
+// Static source excerpt. The review omits the private prompts, operational
+// instructions and local paths. The agent runtime is not included.
+export const meta = {
+  name: 'adversary-panel',
+  description: 'Multi-lens adversarial audit of the orchestrator: blind diverse lenses, adversarial verify, completeness critic',
+  whenToUse: 'Static review copy.',
+  phases: [
+    { title: 'Lenses', detail: 'five blind adversaries, each a different failure mode' },
+    { title: 'Verify', detail: 'independent refutation of every major finding' },
+    { title: 'Critic', detail: 'what did all five lenses miss' },
+  ],
+}
+
+const OBS = "/home/reviewer/observer"
+const SD = "/home/reviewer/sample-project"
+
+const FINDINGS = {
+  type: 'object',
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          claim: { type: 'string' },
+          citation: { type: 'string', description: 'file + line/row that proves it' },
+          consequence: { type: 'string', description: 'concrete cost if left alone' },
+          severity: { type: 'string', enum: ['critical', 'major', 'minor'] },
+          could_be_read_artifact: { type: 'boolean', description: 'true if this might be a broken reader rather than real behaviour' },
+        },
+        required: ['claim', 'citation', 'consequence', 'severity'],
+      },
+    },
+    scanned: { type: 'string', description: 'exactly what was examined and how much — honest counts' },
+    could_not_check: { type: 'string' },
+  },
+  required: ['findings', 'scanned'],
+}
+
+const VERDICT = {
+  type: 'object',
+  properties: {
+    holds: { type: 'boolean' },
+    why: { type: 'string' },
+    is_read_artifact: { type: 'boolean' },
+    corrected_claim: { type: 'string' },
+  },
+  required: ['holds', 'why'],
+}
+
+const COMMON = "[agent prompt omitted]"
+
+phase('Lenses')
+
+const LENSES = [
+  { key: 'intent', q: "[agent prompt omitted]" },
+
+  { key: 'instrument', q: "[agent prompt omitted]" },
+
+  { key: 'money', q: "[agent prompt omitted]" },
+
+  { key: 'evidence', q: "[agent prompt omitted]" },
+
+  { key: 'omission', q: "[agent prompt omitted]" },
+]
+
+const lensResults = await parallel(LENSES.map(l => () =>
+  agent(`${COMMON}\n\n${l.q}`, { label: `lens:${l.key}`, phase: 'Lenses', schema: FINDINGS })
+    .then(r => ({ lens: l.key, ...(r || {}) }))
+))
+
+const all = lensResults.filter(Boolean).flatMap(r => (r.findings || []).map(f => ({ ...f, lens: r.lens })))
+log(`${LENSES.length} lenses returned ${all.length} raw findings`)
+
+if (all.length === 0) {
+  return { vacuous: true, note: 'ALL FIVE LENSES RETURNED ZERO FINDINGS — treat as suspicious, not clean.',
+           coverage: lensResults.filter(Boolean).map(r => ({ lens: r.lens, scanned: r.scanned })) }
+}
+
+const seen = new Set()
+const unique = all.filter(f => {
+  const k = (f.citation || '').split(/[:\s]/)[0] + '|' + (f.claim || '').slice(0, 60).toLowerCase()
+  if (seen.has(k)) return false
+  seen.add(k); return true
+})
+const major = unique.filter(f => f.severity !== 'minor').slice(0, 10)
+log(`${unique.length} unique; ${major.length} major/critical going to adversarial verify`)
+
+phase('Verify')
+
+const verified = await parallel(major.map(f => () =>
+  agent("[agent prompt omitted]",
+    { label: `verify:${f.lens}`, phase: 'Verify', schema: VERDICT })
+    .then(v => ({ ...f, verdict: v }))
+))
+
+const confirmed = verified.filter(Boolean).filter(v => v.verdict?.holds)
+const refuted = verified.filter(Boolean).filter(v => !v.verdict?.holds)
+log(`verify: ${confirmed.length} confirmed, ${refuted.length} refuted`)
+
+phase('Critic')
+
+const critic = await agent("[agent prompt omitted]",
+  { label: 'critic:completeness', phase: 'Critic', schema: FINDINGS })
+
+return {
+  lenses_run: LENSES.length,
+  raw: all.length,
+  unique: unique.length,
+  confirmed,
+  refuted: refuted.map(f => ({ claim: f.claim, why: f.verdict?.why, read_artifact: f.verdict?.is_read_artifact })),
+  minor: unique.filter(f => f.severity === 'minor'),
+  critic: critic?.findings || [],
+  critic_scanned: critic?.scanned,
+  coverage: lensResults.filter(Boolean).map(r => ({ lens: r.lens, scanned: r.scanned, could_not_check: r.could_not_check })),
+}
