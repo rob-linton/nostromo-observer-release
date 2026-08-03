@@ -31,9 +31,31 @@ fi
 #   C1 PIPE-THEN-READ   `cmd | filter` and the status is consumed — `$?` on the next line.
 #   C2 PIPE-OR          `cmd | filter || fallback` — `||` binds to the LAST pipeline element,
 #                       so the fallback fires on the FILTER's failure, not the command's.
-#   C3 EMPTY-VAR SUBJECT `git log/show/rev-parse "$VAR"` where VAR can be empty: git silently
-#                       falls back to HEAD, so the check reports about the WRONG SUBJECT while
-#                       succeeding. Not an exit-status bug at all — a subject bug wearing one.
+#   C3 EMPTY-VAR SUBJECT — REMOVED 2026-08-03, DELIBERATELY.
+#
+#   "A gate that has cost four false-positive rounds and produced nothing is one that gets
+#    switched off, and the cut should be a DECISION rather than an EROSION."
+#
+#   FOUR ROUNDS, ZERO TRUE POSITIVES. Each round fixed a REAL bug in the detector and produced a
+#   NEW false-positive family — inverted (it matched the SAFE quoted form while missing the
+#   dangerous bare one), then blind to command substitution resetting the quote context (23 of 27
+#   hits), then unable to tell a revision from a `--` pathspec or a `-C` directory. The final two
+#   survivors were false too: `pre-push-gates.sh` sets `BASE="${1:-origin/main}"`, and `:-`
+#   substitutes on EMPTY as well as unset, so $BASE is non-empty by construction AND verified by
+#   `rev-parse --verify` before use. A detector that keeps getting genuinely better while its
+#   output keeps being wrong in a NEW way is MIS-SPECIFIED, not immature.
+#
+#   WHY IT IS NOT MERELY HARD: deciding "is this $VAR a REVISION argument" requires git's own
+#   per-verb argument grammar — where `--` ends revisions, which flags take values, that `-C`
+#   takes a path. That is a shell-and-git parser, not a gate.
+#
+#   THE HAZARD IS REAL AND IS NOW DELIBERATELY UNDETECTED. Do not read this as a claim that it
+#   does not exist. Worked example, sampleproject's own: `git log -1 $GUARD` with GUARD blank — the
+#   empty word vanishes before git sees it, git resolves HEAD, and the command SUCCEEDS against
+#   the wrong subject (measured, git 2.52.0: rc=0, prints HEAD's sha). It reported the
+#   controller's own commit as the guard commit, caught only because the answer was implausible.
+#   THE REMEDY IS TO QUOTE IT — `"$GUARD"` aborts with rc=128 rather than lying — which is a
+#   REVIEW RULE and a shellcheck concern (SC2086), not something this gate can carry.
 #   C5 LOCAL SWALLOW    `local x=$(cmd)` — `local` returns its OWN status (0), discarding the
 #                       command's. `local x; x=$(cmd)` preserves it.
 #   C6 TRAILING-PIPE    the script's LAST command is a filtered pipeline, so the SCRIPT's own exit
@@ -112,9 +134,6 @@ READS_STATUS   = re.compile(r"(^|\s|;)(\w+=)?\$\?")
 # FAIL / exit / fail / return), which is where the defect actually lives: a fallback that
 # looks like it fires on failure and cannot.
 PIPE_OR        = re.compile(r"\|\s*" + FILTERS + r"\b[^|;]*?(\|\||&&)\s*(?!true\b|:\s*$|:\s*;)\S")
-GIT_VAR        = re.compile(r"git\s+(log|show|rev-parse|cat-file|diff)\b[^|#]*"
-                            r'"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"')
-GUARDED_VAR    = re.compile(r':[-?=]')          # "${VAR:?}" / "${VAR:-x}" is proven non-empty
 LOCAL_SWALLOW  = re.compile(r"\blocal\s+\w+=\$\(")
 PIPEFAIL       = re.compile(r"^\s*set\s+[-a-z]*o?\s*.*\bpipefail\b")
 EXPLICIT_EXIT  = re.compile(r"^\s*exit\b")
@@ -214,10 +233,6 @@ for d in dirs:
                     if PIPE_OR.search(seg):
                         hits.append((p, i + 1, "C2 PIPE-OR", seg.strip()[:96]))
                         break
-                # C3 — git with a variable subject that is not proven non-empty
-                m = GIT_VAR.search(ln)
-                if m and not GUARDED_VAR.search(ln):
-                    hits.append((p, i + 1, f"C3 EMPTY-VAR SUBJECT (${m.group(2)})", ln.strip()[:96]))
                 # C5 — local swallows the command's status, but ONLY matters if something
                 # then reads it. `local x=$(cmd)` with no status check is ordinary code; 59 of
                 # the first version's hits were that, and none was a defect.
@@ -256,9 +271,6 @@ if [ "${SELFTEST}" = "1" ]; then
     # C2 — || binding to the filter.
     printf 'rg -q x file | head -1 || echo FAIL\n' > "$t/a.sh"
     _arm "C2: || after a pipe into head is caught" 1 "C2 PIPE-OR"
-    # C3 — git with an unguarded variable subject.
-    printf 'git log -1 "$GUARD"\n' > "$t/a.sh"
-    _arm "C3: git log with an unguarded var is caught" 1 "C3 EMPTY-VAR"
     # C5 — local swallowing the status.
     # The status must actually be READ for this to mask anything — the fixture originally
     # omitted that and stopped firing when C5 was narrowed, which is the fixture going stale,
@@ -308,29 +320,29 @@ if [ "${SELFTEST}" = "1" ]; then
     _arm "BASELINE: pipefail suppresses C1 too" 0 "0 masking"
     # GAP 1 — a heredoc body is DATA. This is sampleproject3's own gate fixture, verbatim, which
     # this detector reported as a live defect and which was relayed to the operator.
-    # The fixture body uses C3, NOT a pipe: an earlier version put `cargo test | tail` in a
-    # pipefail file, so pipefail suppressed it and the arm passed WITHOUT heredoc tracking doing
-    # anything — it survived the "heredoc tracking removed" mutation, which is an arm passing for
-    # the wrong reason. C3 is unaffected by pipefail, so only the heredoc exclusion can clear it.
+    # The fixture body uses C1 in a file WITHOUT pipefail: an earlier version put a pipefail
+    # file here, so pipefail suppressed the construction and the arm passed WITHOUT heredoc
+    # tracking doing anything — an arm passing for the wrong reason, which survived the
+    # "heredoc tracking removed" mutation.
     { printf '#!/usr/bin/env bash\ncat > "$d/a2" <<%s\n' "<<'XEOF'" ;
-      printf 'git log -1 "$GUARD"\nXEOF\n' ; } > "$t/a.sh"
+      printf 'bash g.sh | sed "s/^/ /"\nrc=$?\nXEOF\n' ; } > "$t/a.sh"
     _arm "GAP1: a heredoc body is DATA, not a defect" 0 "0 masking"
     # ...and the CONTROL, so the suppression is not blanket: real code AFTER the heredoc closes
     # must still be caught, or this arm would pass by switching the detector off.
     { printf '#!/usr/bin/env bash\ncat > "$d/a2" <<%s\n' "<<'XEOF'" ;
-      printf 'harmless\nXEOF\ngit log -1 "$GUARD"\n' ; } > "$t/a.sh"
-    _arm "CONTROL: code AFTER a heredoc closes is still caught" 1 "C3 EMPTY-VAR"
+      printf 'harmless\nXEOF\nbash g.sh | sed "s/^/ /"\nrc=$?\n' ; } > "$t/a.sh"
+    _arm "CONTROL: code AFTER a heredoc closes is still caught" 1 "C1 PIPE-THEN-READ"
     # GAP 2 — a quoted literal redirected into a file is a fixture being written. This is the
     # shape THIS file's own arms use, and it is now excluded STRUCTURALLY rather than by the
     # `masking-ok` magic string, which only ever excluded one author's convention.
-    printf '#!/usr/bin/env bash\nprintf %s > "$t/x.sh"\n' "'git log -1 \"\$V\"'" > "$t/a.sh"
+    printf '#!/usr/bin/env bash\nprintf %s > "$t/x.sh"\n' "'bash g.sh | sed s/a/b/'" > "$t/a.sh"
     _arm "GAP2: a literal written to a file is DATA, not a defect" 0 "0 masking"
     # NON-VACUITY on the scan itself.
     rm -f "$t"/*.sh
     _arm "CANNOT-TELL: an empty corpus is not a pass" 2 "CANNOT-TELL"
 
     rm -rf "$t"
-    [ "$arms" -ge 23 ] || { echo "VACUOUS self-test: $arms arms" >&2; exit 2; }
+    [ "$arms" -ge 21 ] || { echo "VACUOUS self-test: $arms arms" >&2; exit 2; }
     echo "$arms arms, $fails failed"
     [ "$fails" -eq 0 ] && exit 0 || exit 1
 fi
