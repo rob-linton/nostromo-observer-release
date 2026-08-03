@@ -22,7 +22,22 @@ roster=json.loads(sys.argv[1])
 # check fail 100% of the time since it was written — it could never pass. Fixed 2026-08-02.
 ids={p['pane_id'] for p in roster if p.get('role')!='controller'}
 labels={p['label'] for p in roster if p.get('role')!='controller'}
-h=json.load(open('/Users/reviewer/src/nostromo-observer/reports/orchestrator/coordination-hints.json'))
+# AN UNREADABLE HINTS FILE IS "CANNOT VERIFY", NOT "DEAD KEYS". This was a bare
+# json.load(): a missing or corrupt file raised, python exited 1, and the caller read that
+# as the VIOLATED branch below — "N hint keys name NO live pane" — sending a reader to
+# debug pane identity when the channel file simply was not there. Both halves of this
+# script already distinguish could-not-look (exit 2) from a finding; the file read was the
+# one path that did not.
+p='/Users/reviewer/src/nostromo-observer/reports/orchestrator/coordination-hints.json'
+try:
+    h=json.load(open(p))
+except FileNotFoundError:
+    print(f"hints file absent ({p}) — cannot verify the channel, not passing and not "
+          f"reporting dead keys"); sys.exit(2)
+except (ValueError, OSError) as e:
+    print(f"hints file unreadable/unparseable ({e}) — cannot verify, not passing"); sys.exit(2)
+if not isinstance(h, dict):
+    print("hints file is not a JSON object — cannot verify, not passing"); sys.exit(2)
 keys=[k for k in h if not k.startswith('_')]
 if not ids: print("roster has ZERO worker panes — premise empty, refusing to pass"); sys.exit(2)
 if not keys:   print("hints file has ZERO keys — the channel is empty, not healthy"); sys.exit(1)

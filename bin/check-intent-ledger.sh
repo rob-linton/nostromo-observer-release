@@ -80,7 +80,15 @@ for e in d.get("directives", []):
     elif p.returncode == 1:
         status = "VIOLATED"
     else:
-        status = "UNKNOWN"
+        # NOT "UNKNOWN". A directive whose check RAN and BROKE is a different fact from one
+        # that never had a check, and pooling them is what hid this for a day: on 2026-08-03
+        # an uncommitted edit to bin/adh-best-artifact.sh broke FIVE checks at once —
+        # including goal-is-the-artifact, the operator's most-repeated directive — and every
+        # one of them was filed as UNKNOWN, indistinguishable from the 15 that never had an
+        # observable. The summary then told the operator those UNKNOWNs "have no runnable
+        # observable", which was false for 5 of 20. A broken check is a REGRESSION IN THE
+        # INSTRUMENT and has to be nameable as one.
+        status = "CHECK_BROKEN"
         out = f"CHECK ITSELF FAILED (exit {p.returncode}): {out}"
 
     e["status"] = status
@@ -119,11 +127,40 @@ if want_json:
 else:
     print(f"ledger: {summary}   coverage: {d['_coverage']}")
     for r in rows:
-        mark = {"MET": "ok  ", "VIOLATED": "FAIL", "UNKNOWN": "??  "}[r["status"]]
+        mark = {"MET": "ok  ", "VIOLATED": "FAIL",
+                "UNKNOWN": "??  ", "CHECK_BROKEN": "BROK"}[r["status"]]
         print(f"  {mark} {r['id']}")
         if r["status"] != "MET" and r["out"]:
             print(f"        {r['out'].splitlines()[0][:150]}")
 
-# Exit non-zero if anything is violated, so this can be a gate rather than a report.
-sys.exit(1 if summary.get("VIOLATED") else 0)
+# EXIT ORDERING IS LOAD-BEARING, and this line used to read
+#     sys.exit(1 if summary.get("VIOLATED") else 0)
+# which folded UNKNOWN into the PASS bucket at the one point anybody reads. This file's
+# own header says a directive with no runnable observable is "UNKNOWN, permanently and
+# visibly — never MET by default"; the per-row status honoured that and the VERDICT threw
+# it away. Measured 2026-08-02: 23 MET / 20 UNKNOWN / 5 VIOLATED against 48 directives —
+# so the moment those 5 were fixed this exited 0 and reported the programme COMPLIANT on
+# an instrument that could not see 42% of its own scope. That is the same defect the
+# ledger exists to catch, committed in the ledger's own summary line.
+#
+# A measured violation still dominates: hiding a proven failure behind "some of this was
+# unmeasurable" would be strictly worse. UNKNOWN outranks MET only.
+if summary.get("VIOLATED"):
+    sys.exit(1)
+# A BROKEN check outranks an absent one. An absent observable is a known hole we chose to
+# leave; a broken observable is a capability we HAD and silently lost, and it is usually
+# lost by our own edit — so it is the more urgent of the two and must be named separately.
+if summary.get("CHECK_BROKEN"):
+    ids = [r["id"] for r in rows if r["status"] == "CHECK_BROKEN"]
+    print(f"INSTRUMENT REGRESSION: {len(ids)} check(s) RAN AND BROKE — these directives had a "
+          f"working observable and no longer do: {', '.join(ids)}. This is not the same as "
+          f"'no observable'; something changed under them. Fix the check, do not re-file it "
+          f"as UNKNOWN.", file=sys.stderr)
+    sys.exit(2)
+if summary.get("UNKNOWN"):
+    print(f"NOT COMPLIANT-BY-DEFAULT: {summary['UNKNOWN']} of {total} directives are "
+          f"UNKNOWN — they have NO check_cmd at all, so this run cannot say the "
+          f"programme is compliant. Could-not-tell is not a pass.", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)
 PYEOF
