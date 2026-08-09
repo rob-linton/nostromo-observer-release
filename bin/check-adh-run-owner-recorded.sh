@@ -19,20 +19,34 @@ fi
 # restarts and ~90 minutes. MASTER_PLAN.md line ~199 held the answer the whole time.
 set -uo pipefail
 MP="/Users/reviewer/src/nostromo-observer/MASTER_PLAN.md"
+# ORCHESTRATOR_STATUS.md is the loop's authoritative recovery-memory of the fleet (CLAUDE.md: "the
+# orchestrator's memory of the fleet"; the fatal-context recovery kickstarter reads it FIRST). The
+# current MASTER_PLAN is a lean "current plan only" doc that no longer carries lane blocks, so
+# ownership is recorded in the STATUS file — that is where the loop actually reads it back after a
+# compaction, which is the exact failure mode this check guards. Read it as the primary source.
+ST="/Users/reviewer/src/nostromo-observer/ORCHESTRATOR_STATUS.md"
 [ -f "$MP" ] || { echo "MASTER_PLAN.md absent — cannot verify ownership is recorded"; exit 2; }
 
-# Non-vacuity: the file must actually contain a lane block, else we are grepping a stub.
-LANES=$(grep -cE '^- \*\*sampleproject[0-9]? —' "$MP" 2>/dev/null || echo 0)
-[ "${LANES:-0}" -ge 3 ] || { echo "only ${LANES:-0} lane entries in MASTER_PLAN — too few to be the real lane block"; exit 2; }
+# Non-vacuity: at least one of the two record files must exist and be non-trivial, else we are
+# grepping a stub. (Historical bug fixed 2026-08-06 per adversary panel: `grep -c ... || echo 0`
+# double-emitted "0\n0" on zero matches — grep -c ALREADY prints "0" AND exits 1 — so the `[ 0\n0
+# -ge 3 ]` test threw "integer expression expected" → permanent CHECK_BROKEN. grep -c always writes
+# a clean count; strip any stray non-digits and default empty→0, never chain `|| echo`.)
+SRC_LINES=$(cat "$MP" "$ST" 2>/dev/null | wc -l | tr -d ' ')
+SRC_LINES=${SRC_LINES//[^0-9]/}; SRC_LINES=${SRC_LINES:-0}
+[ "$SRC_LINES" -ge 10 ] || { echo "record files too small (${SRC_LINES} lines) — not the real record"; exit 2; }
 
-# The ADH run owner must be NAMED against a lane, not merely mentioned somewhere in the prose.
-#
-# THE PATTERN WAS DATE-BOMBED. `run-1[0-9] driver` matches runs 10-19 ONLY, so it went blind
-# the moment the corpus reached run 20 — and, worse, kept reporting a clean pass off whatever
-# run-1x line happened to survive. Widened to any run number.
-OWNER=$(grep -nE '^- \*\*sampleproject[0-9]? —.*(run-[0-9]+ driver|ADH run owner|run owner|launcher hold)' "$MP" | head -1)
+# The ADH run owner must be NAMED where the loop reads it, not merely mentioned in prose.
+# Read the explicit STATUS ownership line FIRST ("ADH run owner: sampleprojectN"), then the plan's
+# ownership section, then the legacy lane format. (Previously MASTER_PLAN-only, which is why it went
+# CHECK_BROKEN once the plan dropped the lane block — the owner now lives in the STATUS file.)
+OWNER=$(grep -nE '^ADH run owner: *sampleproject[0-9]?' "$ST" 2>/dev/null | head -1)
+[ -n "$OWNER" ] || OWNER=$(grep -nE '^sampleproject[0-9]? owns ADH runs.*latest scored: run [0-9]+' "$MP" | head -1)
 if [ -z "$OWNER" ]; then
-  echo "NO lane line names the ADH run owner — the loop would have to infer it from activity again"
+  OWNER=$(grep -nE '^- \*\*sampleproject[0-9]? —.*(run-[0-9]+ driver|ADH run owner|run owner|launcher hold)' "$MP" | head -1)
+fi
+if [ -z "$OWNER" ]; then
+  echo "NO line names the ADH run owner — the loop would have to infer it from activity again"
   exit 1
 fi
 
@@ -44,7 +58,9 @@ fi
 # this check reported a clean pass on a record nineteen runs out of date.
 LATEST=$(ls -d "$HOME"/src/sampleproject*/adh-clusters/run[0-9]* 2>/dev/null \
            | sed 's/.*run//' | sort -n | tail -1)
-NAMED=$(printf '%s' "$OWNER" | grep -oE 'run-[0-9]+' | head -1 | sed 's/run-//')
+# Prefer "latest scored: run NN" (ownership section, space form); fall back to "run-NN" (lane).
+NAMED=$(printf '%s' "$OWNER" | grep -oE 'latest scored: run [0-9]+' | grep -oE '[0-9]+$' | head -1)
+[ -n "$NAMED" ] || NAMED=$(printf '%s' "$OWNER" | grep -oE 'run-[0-9]+' | head -1 | sed 's/run-//')
 case "${NAMED:-x}${LATEST:-x}" in
   *[!0-9]*) ;;                                   # one of them is not a plain number — skip
   *) if [ "$NAMED" -lt "$LATEST" ]; then

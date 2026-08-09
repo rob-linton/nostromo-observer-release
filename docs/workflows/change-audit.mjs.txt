@@ -5,11 +5,13 @@ export const meta = {
   description: 'Multi-lens adversarial audit of the orchestrator: blind diverse lenses, adversarial verify, completeness critic',
   whenToUse: 'Static review copy.',
   phases: [
-    { title: 'Lenses', detail: 'five blind adversaries, each a different failure mode' },
-    { title: 'Verify', detail: 'independent refutation of every major finding' },
-    { title: 'Critic', detail: 'what did all five lenses miss' },
+    { title: 'Lenses', detail: 'three rotating blind adversaries (of five defined lenses)' },
+    { title: 'Verify', detail: 'ONE batch adversarial verifier over all major findings' },
+    { title: 'Critic', detail: 'what did the lenses miss' },
   ],
 }
+
+const MAX_AGENTS_TOTAL = 5
 
 const OBS = "/home/reviewer/observer"
 const SD = "/home/reviewer/sample-project"
@@ -64,16 +66,22 @@ const LENSES = [
   { key: 'omission', q: "[agent prompt omitted]" },
 ]
 
-const lensResults = await parallel(LENSES.map(l => () =>
+const _args = (typeof args === 'string') ? (() => { try { return JSON.parse(args) } catch { return {} } })() : (args || {})
+const off = (typeof _args.lensOffset === 'number') ? _args.lensOffset : (parseInt(_args.lensOffset, 10) || 0)
+const CHOSEN = [0, 1, 2].map(i => LENSES[(off + i) % LENSES.length])
+log(`agent cap ${MAX_AGENTS_TOTAL}: running lenses [${CHOSEN.map(l => l.key).join(', ')}] (offset ${off}); skipped [${LENSES.filter(l => !CHOSEN.includes(l)).map(l => l.key).join(', ')}] — next run rotates`)
+
+const lensResults = await parallel(CHOSEN.map(l => () =>
   agent(`${COMMON}\n\n${l.q}`, { label: `lens:${l.key}`, phase: 'Lenses', schema: FINDINGS })
     .then(r => ({ lens: l.key, ...(r || {}) }))
 ))
 
 const all = lensResults.filter(Boolean).flatMap(r => (r.findings || []).map(f => ({ ...f, lens: r.lens })))
-log(`${LENSES.length} lenses returned ${all.length} raw findings`)
+log(`${CHOSEN.length} lenses returned ${all.length} raw findings`)
 
 if (all.length === 0) {
-  return { vacuous: true, note: 'ALL FIVE LENSES RETURNED ZERO FINDINGS — treat as suspicious, not clean.',
+  return { vacuous: true, note: 'ALL LENSES THIS RUN RETURNED ZERO FINDINGS — treat as suspicious, not clean.',
+           lenses_run: CHOSEN.map(l => l.key), lenses_skipped: LENSES.filter(l => !CHOSEN.includes(l)).map(l => l.key),
            coverage: lensResults.filter(Boolean).map(r => ({ lens: r.lens, scanned: r.scanned })) }
 }
 
@@ -88,14 +96,34 @@ log(`${unique.length} unique; ${major.length} major/critical going to adversaria
 
 phase('Verify')
 
-const verified = await parallel(major.map(f => () =>
-  agent("[agent prompt omitted]",
-    { label: `verify:${f.lens}`, phase: 'Verify', schema: VERDICT })
-    .then(v => ({ ...f, verdict: v }))
-))
+const BATCH_VERDICTS = {
+  type: 'object',
+  properties: {
+    verdicts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          index: { type: 'number', description: '0-based index into the finding list as given' },
+          holds: { type: 'boolean' },
+          why: { type: 'string' },
+          is_read_artifact: { type: 'boolean' },
+          corrected_claim: { type: 'string' },
+        },
+        required: ['index', 'holds', 'why'],
+      },
+    },
+  },
+  required: ['verdicts'],
+}
 
-const confirmed = verified.filter(Boolean).filter(v => v.verdict?.holds)
-const refuted = verified.filter(Boolean).filter(v => !v.verdict?.holds)
+const batch = major.length === 0 ? { verdicts: [] } : await agent("[agent prompt omitted]",
+  { label: 'verify:batch', phase: 'Verify', schema: BATCH_VERDICTS })
+
+const vmap = new Map(((batch && batch.verdicts) || []).map(v => [v.index, v]))
+const verified = major.map((f, i) => ({ ...f, verdict: vmap.get(i) || { holds: false, why: 'verifier returned no verdict for this index', is_read_artifact: false } }))
+const confirmed = verified.filter(v => v.verdict?.holds)
+const refuted = verified.filter(v => !v.verdict?.holds)
 log(`verify: ${confirmed.length} confirmed, ${refuted.length} refuted`)
 
 phase('Critic')
@@ -104,7 +132,9 @@ const critic = await agent("[agent prompt omitted]",
   { label: 'critic:completeness', phase: 'Critic', schema: FINDINGS })
 
 return {
-  lenses_run: LENSES.length,
+  agent_cap: MAX_AGENTS_TOTAL,
+  lenses_run: CHOSEN.map(l => l.key),
+  lenses_skipped_this_rotation: LENSES.filter(l => !CHOSEN.includes(l)).map(l => l.key),
   raw: all.length,
   unique: unique.length,
   confirmed,

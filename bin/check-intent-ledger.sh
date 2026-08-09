@@ -39,7 +39,14 @@ if [ "${SELF_TEST:-0}" = "1" ]; then
   _arm() { arms=$((arms+1)); if eval "$2" >/dev/null 2>&1; then echo "  RED ARM PASSED (bad): $1"; fails=$((fails+1)); else echo "  ok red arm: $1"; fi; }
   _arm "missing ledger refused"        "LEDGER=/nonexistent/x.json bash $0"
   _arm "unknown flag refused"          "bash $0 --not-a-real-flag"
-  _arm "violated directive exits 1"    "LEDGER=/dev/null bash $0"
+  # The old arm used LEDGER=/dev/null, which dies at the line-48 file guard (a char device is
+  # not -f), i.e. exit 2 (missing-ledger) — a DUPLICATE of arm 1, mislabelled. It never reached
+  # the VIOLATED→exit-1 branch (line ~148), so the one exit path the ledger's verdict turns on
+  # was UNTESTED. Point it at a fixture with a genuinely-violated directive (check_cmd exit 1)
+  # so this arm proves the real thing: a VIOLATED directive makes the whole check exit 1.
+  _vfix=$(mktemp); printf '%s' '{"directives":[{"id":"selftest-forced-violation","check_cmd":"exit 1"}]}' > "$_vfix"
+  _arm "violated directive exits 1"    "LEDGER=$_vfix bash $0"
+  rm -f "$_vfix"
   echo "self-test: $arms red arms, $fails passed-when-they-should-have-failed"
   [ "$arms" -gt 0 ] || { echo "VACUOUS self-test: zero arms exercised" >&2; exit 2; }
   exit $([ "$fails" -eq 0 ] && echo 0 || echo 1)
