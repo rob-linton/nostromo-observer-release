@@ -17,7 +17,16 @@ ceil=e.get('ceiling_usd',1000); spent=e.get('spent_to_date_usd',0); rows=e.get('
 uncosted=[r for r in rows if not (r.get('actual_usd') or r.get('est_usd'))]
 if uncosted:
     print(f'VIOLATED: {len(uncosted)} launched resource row(s) carry no cost figure — meter is going dark again'); sys.exit(1)
-proj=spent+sum(r.get('committed_remaining_usd',0) for r in rows)
+committed=sum(r.get('committed_remaining_usd',0) for r in rows)
+planned=sum(r.get('planned_usd',0) for r in e.get('planned_rows',[]))
+real=spent+committed
+proj=max(real, spent+committed+planned) if planned else real
+# HARD ceiling on real money (spent + committed): any breach is VIOLATED.
+if real>ceil:
+    print(f'VIOLATED: spent ${spent} + committed ${committed} = ${real} > ceiling ${ceil}'); sys.exit(1)
+# Planned estimates within 5% over ceiling: AT-CEILING warning (operator accepted ~$1.0k ≈ ceiling), still MET.
+if proj>ceil*1.05:
+    print(f'VIOLATED: projection ${proj} (spent ${spent} + committed ${committed} + planned ${planned}) exceeds ceiling ${ceil} beyond 5% estimate band'); sys.exit(1)
 if proj>ceil:
-    print(f'VIOLATED: spent ${spent} + committed ${proj-spent} = ${proj} > ceiling ${ceil}'); sys.exit(1)
-print(f'MET: spent ${spent}, projection ${proj} of ${ceil} ceiling ({len(rows)} rows)'); sys.exit(0)
+    print(f'MET-AT-CEILING: projection ${proj} vs ceiling ${ceil} — NO SLACK; any overrun breaches. (spent ${spent}, committed ${committed}, planned ${planned})'); sys.exit(0)
+print(f'MET: spent ${spent}, committed ${committed}, planned ${planned} → projection ${proj} of ${ceil} ceiling ({len(rows)} rows)'); sys.exit(0)
