@@ -36,7 +36,11 @@ _ENV="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)/.env"
 WARN_PCT="${DISK_WARN_PCT:-85}"
 RECOVER_PCT="${DISK_RECOVER_PCT:-90}"
 DRY="${DRY_RUN:-0}"
-CLONES=(sampleproject sampleproject2 sampleproject3 sampleproject4 sampleproject5)
+# ALL SIX clones — sampleproject through sampleproject6. sampleproject6 was MISSED until
+# 2026-08-14: it is not a live fleet pane, so its `backend/target` grew to 24 GB
+# and the guard never touched it, then reported "pressure is ELSEWHERE" while a
+# reclaimable 24 GB sat right there. Keep this list == every ~/src/sampleproject* clone.
+CLONES=(sampleproject sampleproject2 sampleproject3 sampleproject4 sampleproject5 sampleproject6)
 
 used_pct() { df -h "$HOME" | awk 'NR==2{gsub("%","",$5); print $5}'; }
 avail()    { df -h "$HOME" | awk 'NR==2{print $4}'; }
@@ -68,7 +72,15 @@ for d in "${CLONES[@]}"; do
 done
 
 if [ "${#ROWS[@]}" -eq 0 ]; then
-  echo "reclaim-disk: no target/ dirs to clean — pressure is ELSEWHERE. ~/.Trash=${TRASH:-0}. Escalate per global CLAUDE.md: iOS sims (/Library/Developer/CoreSimulator), Docker.raw, TM local snapshots (tmutil), Library/Caches."
+  # No reclaimable target/ dirs — MEASURE the top non-target consumers so the operator
+  # gets concrete numbers, not a vague "elsewhere" (2026-08-14: the real hog was 24 TM
+  # local snapshots holding ~287 GB — invisible to a `du ~` scan).
+  SNAPS=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c com.apple)
+  echo "reclaim-disk: no target/ dirs to clean — pressure is ELSEWHERE (${U}% used, avail $(avail))."
+  echo "reclaim-disk:   TOP SUSPECT — ${SNAPS:-0} Time Machine LOCAL snapshots. On macOS these RETAIN deleted blocks, so clearing target/ frees NOTHING in df until they are thinned."
+  echo "reclaim-disk:   reclaim (reversible; TM regenerates next backup):  sudo tmutil deletelocalsnapshots /"
+  echo "reclaim-disk:   ⚠ APFS reclaims snapshot space ASYNCHRONOUSLY — the df IMMEDIATELY after the delete lags; re-measure after ~30-60s before concluding it did not help (2026-08-14: a same-second df showed only ~1 GB freed while ~287 GB was reclaiming)."
+  echo "reclaim-disk:   other candidates per global CLAUDE.md: iOS sims (/Library/Developer/CoreSimulator), Docker.raw, ~/Library/Caches. ~/.Trash=${TRASH:-0}."
   exit 0
 fi
 
