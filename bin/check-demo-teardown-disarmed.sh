@@ -17,8 +17,12 @@ fi
 set -uo pipefail
 export AWS_PAGER=""
 REGION="${DEMO_REGION:-ap-southeast-2}"
-# Demo cluster nodes (rack-a/b/c). Override via DEMO_NODE_IDS="i-.. i-.. i-..".
-NODES="${DEMO_NODE_IDS:-i-0f397501ea87bd57c i-0d11bc8227f543b56 i-091de0b34666b5781}"
+# ALL live demo-INFRA nodes that must persist under HARD RULE #1 — not just the 3 rack nodes
+# (panel 2026-08-14 omission: the front-door caddy + the STEP-5 NAS box were unguarded). Override via DEMO_NODE_IDS.
+# SCOPE NOTE: the LLM engines (AWS g6e i-0514de7db8e41abb1 in us-west-2; Azure H100 haos-cc-h100) auto-STOP by
+# design — stop != terminate — so they are NOT terminate-disarm subjects of this guard; the Azure H100 is non-AWS
+# and needs a separate `az` disarm check (tracked IR-14/IR-17). This guard covers the ap-se-2 persist-forever infra.
+NODES="${DEMO_NODE_IDS:-i-0f397501ea87bd57c i-0d11bc8227f543b56 i-091de0b34666b5781 i-0189990145fd5220e i-066ea593b30914d0c}"
 fail=0; broke=0; report=""
 for id in $NODES; do
   sb=$(aws ec2 describe-instance-attribute --region "$REGION" --instance-id "$id" \
