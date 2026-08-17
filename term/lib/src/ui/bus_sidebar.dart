@@ -600,14 +600,6 @@ class _BusSidebarState extends State<BusSidebar>
     return n < 2 ? 2 : n;
   }
 
-  /// Centre [s] inside a [width]-column field with spaces (truncate if longer).
-  String _centreIn(String s, int width) {
-    if (s.length >= width) return s.substring(0, width);
-    final pad = width - s.length;
-    final left = pad ~/ 2;
-    return '${' ' * left}$s${' ' * (pad - left)}';
-  }
-
   /// Horizontal rule `+----+` filling the available width at the body font size
   /// (no scaling), so it shares the logo box's exact left/right edges.
   Widget _ruleW() {
@@ -620,47 +612,75 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  /// WEYLAND-YUTANI emblem — a `+--+` / `| |` box drawn at the BODY font size
-  /// (same glyph size as every other line; no FittedBox scaling) and sized by
-  /// character count to fill the rail, so its borders land on the exact same
-  /// edges as [_ruleW]. The winged-pillar rows are centred inside the box.
+  /// NOSTROMO wordmark — big phosphor letters with a CRT scanline stripe
+  /// (operator directive 2026-08-17, replacing the old winged-pillar ASCII
+  /// emblem; the flashing block cursor was dropped as too distracting). Scaled
+  /// to the rail width via [FittedBox]; no animation, so nothing to leak.
   Widget _logo() {
     return Padding(
-      padding: const EdgeInsets.only(top: 2, bottom: 2),
-      child: LayoutBuilder(
-        builder: (_, c) {
-          final inner = _frameInner(c.maxWidth);
-          final border = '+${'-' * inner}+';
-          final rows = <String>[
-            border,
-            for (final r in kEmblemRows) '|${_centreIn(r, inner)}|',
-            border,
-          ];
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (final r in rows)
-                Text(r,
-                    maxLines: 1,
-                    softWrap: false,
-                    style: TextStyle(
-                      fontFamily: kMonoFontFamily,
-      fontFamilyFallback: kMonoFontFallback,
-                      fontSize: 11,
-                      height: 1.1, // tight rows so the box isn't loose
-                      color: _dim,
-                      shadows: [
-                        Shadow(
-                            color: _dim.withValues(alpha: 0.6), blurRadius: 6)
-                      ],
-                    )),
-            ],
-          );
-        },
+      padding: const EdgeInsets.only(top: 6, bottom: 6),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.center,
+        child: Stack(
+          children: [
+            RichText(
+              text: TextSpan(
+                style: const TextStyle(
+                  fontFamily: kMonoFontFamily,
+                  fontFamilyFallback: kMonoFontFallback,
+                  fontSize: 46,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 7,
+                  height: 1.0,
+                  color: _bright,
+                  shadows: [
+                    Shadow(color: Color(0xE600FF66), blurRadius: 14),
+                    Shadow(color: Color(0x8000FF66), blurRadius: 30),
+                  ],
+                ),
+                children: [
+                  const TextSpan(text: 'NOSTROMO'),
+                ],
+              ),
+            ),
+            // CRT scanline stripe cutting across the glyphs (the segmented look).
+            const Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter:
+                      _WordmarkScanlines(gap: 7, thickness: 2, color: _bg),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
+}
+
+/// Horizontal scanline stripe drawn over the NOSTROMO wordmark so the phosphor
+/// letters read as stacked CRT segments. Opaque [_bg] bars = the ground showing
+/// through the glyphs. Static (no animation) — repainted only on relayout.
+class _WordmarkScanlines extends CustomPainter {
+  final double gap;
+  final double thickness;
+  final Color color;
+  const _WordmarkScanlines(
+      {required this.gap, required this.thickness, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = Paint()..color = color;
+    for (double y = 0; y < size.height; y += gap) {
+      canvas.drawRect(Rect.fromLTWH(0, y, size.width, thickness), p);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WordmarkScanlines old) =>
+      old.gap != gap || old.thickness != thickness || old.color != color;
 }
 
 /// Scanlines + a faint flickering wash. Cheap: a few `drawRect`s + one alpha
