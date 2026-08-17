@@ -2,14 +2,18 @@
 
 use crate::audit::AuditLog;
 use crate::bus::Bus;
+use crate::layout::{GeometryReply, LayoutStore};
 use crate::registry::Registry;
 use crate::time_util::now_millis;
 
 use anyhow::Context;
+use dashmap::DashMap;
 use rand::RngCore;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -23,6 +27,14 @@ pub struct AppStateInner {
     pub token: String,
     pub token_path: PathBuf,
     pub started_at_ms: i64,
+    /// Window-layout presets, persisted to `~/.nostromo-review-term/layouts.json`.
+    /// Behind a Mutex so save/apply serialize cleanly (writes are infrequent).
+    pub layouts: Mutex<LayoutStore>,
+    /// In-flight `save`-layout requests, keyed by req_id. Each pane's
+    /// `TermToServer::Geometry` reply is forwarded to the matching collector.
+    pub geometry_pending: DashMap<u64, mpsc::UnboundedSender<GeometryReply>>,
+    /// Monotonic source of `QueryGeometry` request ids.
+    pub geometry_req_seq: AtomicU64,
 }
 
 impl std::ops::Deref for AppState {
@@ -50,6 +62,7 @@ impl AppState {
 
         let audit = AuditLog::new(dir.clone());
         let bus = Bus::new(dir.clone());
+        let layouts = LayoutStore::load();
 
         Ok(AppState {
             inner: Arc::new(AppStateInner {
@@ -59,6 +72,9 @@ impl AppState {
                 token,
                 token_path,
                 started_at_ms: now_millis(),
+                layouts: Mutex::new(layouts),
+                geometry_pending: DashMap::new(),
+                geometry_req_seq: AtomicU64::new(1),
             }),
         })
     }
@@ -76,6 +92,9 @@ impl AppState {
                 token: "test-token".into(),
                 token_path: PathBuf::from("/dev/null"),
                 started_at_ms: now_millis(),
+                layouts: Mutex::new(LayoutStore::default()),
+                geometry_pending: DashMap::new(),
+                geometry_req_seq: AtomicU64::new(1),
             }),
         }
     }

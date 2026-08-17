@@ -17,6 +17,7 @@ import 'src/screen_serializer.dart';
 import 'src/shortcuts.dart';
 import 'src/ui/activity_banner.dart';
 import 'src/ui/bus_sidebar.dart';
+import 'src/ui/layout_picker.dart';
 import 'src/ui/mono_font.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
@@ -48,6 +49,25 @@ Future<void> setWindowTitle(String title) async {
 Future<void> setDockIcon(String variant) async {
   try {
     await _windowChannel.invokeMethod('setDockIcon', variant);
+  } catch (_) {}
+}
+
+/// Read this window's current geometry (frame + display fingerprint + all
+/// connected displays) for "save layout". Returns null if the native side isn't
+/// available. Coordinates are top-left global (native normalizes them).
+Future<Map<String, dynamic>?> getWindowGeometry() async {
+  try {
+    final res = await _windowChannel.invokeMethod('getGeometry');
+    if (res is Map) return Map<String, dynamic>.from(res);
+  } catch (_) {}
+  return null;
+}
+
+/// Move/resize this window to a saved geometry for "apply layout". `args` is the
+/// camelCase map the native `applyGeometry` method expects.
+Future<void> applyWindowGeometry(Map<String, dynamic> args) async {
+  try {
+    await _windowChannel.invokeMethod('applyGeometry', args);
   } catch (_) {}
 }
 
@@ -128,6 +148,11 @@ Future<void> spawnAnotherTerm() async {
 
 class SpawnAnotherIntent extends Intent {
   const SpawnAnotherIntent();
+}
+
+/// Open the window-layout preset picker (save / apply named arrangements).
+class LayoutIntent extends Intent {
+  const LayoutIntent();
 }
 
 /// Terminal color theme — based on xterm.dart's `defaultTheme` but tuned
@@ -301,12 +326,19 @@ class _LaunchScreenState extends State<LaunchScreen> {
     return Shortcuts(
       shortcuts: {
         appShortcut(LogicalKeyboardKey.keyT): const SpawnAnotherIntent(),
+        appShortcut(LogicalKeyboardKey.keyL): const LayoutIntent(),
       },
       child: Actions(
         actions: {
           SpawnAnotherIntent: CallbackAction<SpawnAnotherIntent>(
             onInvoke: (_) {
               spawnAnotherTerm();
+              return null;
+            },
+          ),
+          LayoutIntent: CallbackAction<LayoutIntent>(
+            onInvoke: (_) {
+              _openLayoutPicker();
               return null;
             },
           ),
@@ -319,10 +351,36 @@ class _LaunchScreenState extends State<LaunchScreen> {
     );
   }
 
+  /// Open the layout picker. The launch screen has no registered pane, so it
+  /// builds a throwaway `BrokerClient` purely to reach the layout HTTP calls
+  /// (they only need the base URL + token; no pane registration happens).
+  Future<void> _openLayoutPicker() async {
+    final token = await BrokerAuth.readToken();
+    if (token == null || !mounted) return;
+    final api = BrokerClient(
+      baseUrl: _brokerBaseUrl,
+      token: token,
+      label: '',
+      cwd: '',
+      role: Role.worker,
+      cols: 0,
+      rows: 0,
+    );
+    if (!mounted) return;
+    await showLayoutPicker(
+      context,
+      list: api.listLayouts,
+      save: api.saveLayout,
+      apply: api.applyLayout,
+      remove: api.deleteLayout,
+    );
+  }
+
   Widget _buildScaffold() {
     return Scaffold(
       bottomNavigationBar: _ShortcutBar(shortcuts: [
         (keys: appShortcutLabel('T'), label: 'new term'),
+        (keys: appShortcutLabel('L'), label: 'layouts'),
         (keys: 'Enter', label: 'spawn worker'),
       ]),
       body: Center(
@@ -1238,6 +1296,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _busModel.ingestFeed(msg);
         return;
       }
+      if (msg is QueryGeometryCmd) {
+        // Window-layout "save": report this window's native geometry. Never
+        // touches the pty — pure window telemetry.
+        final reqId = msg.reqId;
+        getWindowGeometry().then((g) => _broker?.sendGeometry(reqId, g));
+        return;
+      }
+      if (msg is ApplyGeometryCmd) {
+        // Window-layout "apply": snap this window to the saved frame. The
+        // native side resolves the display and clamps on-screen; a missing
+        // display degrades gracefully. Never touches the pty.
+        applyWindowGeometry(msg.args);
+        return;
+      }
       if (msg is InputCmd) {
         if (_pty == null) {
           // ignore: avoid_print
@@ -1306,6 +1378,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
       _terminal.write(
           '\r\n[term] broker message handler error: $e — restart this pane if input is stuck\r\n');
     }
+  }
+
+  /// Open the layout picker from a running terminal, driving the broker's
+  /// layout endpoints via this pane's registered `BrokerClient`.
+  Future<void> _openLayoutPicker() async {
+    final b = _broker;
+    if (b == null || !mounted) return;
+    await showLayoutPicker(
+      context,
+      list: b.listLayouts,
+      save: b.saveLayout,
+      apply: b.applyLayout,
+      remove: b.deleteLayout,
+    );
   }
 
   void _writeControl(String key) {
@@ -1418,6 +1504,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         appShortcut(LogicalKeyboardKey.keyT): const SpawnAnotherIntent(),
         appShortcut(LogicalKeyboardKey.keyB): const _ToggleSidebarIntent(),
         appShortcut(LogicalKeyboardKey.keyS): const _ToggleHoldIntent(),
+        appShortcut(LogicalKeyboardKey.keyL): const LayoutIntent(),
       },
       child: Actions(
         actions: {
@@ -1446,6 +1533,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
           SpawnAnotherIntent: CallbackAction<SpawnAnotherIntent>(
             onInvoke: (_) {
               spawnAnotherTerm();
+              return null;
+            },
+          ),
+          LayoutIntent: CallbackAction<LayoutIntent>(
+            onInvoke: (_) {
+              _openLayoutPicker();
               return null;
             },
           ),
@@ -1541,6 +1634,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                       }
                     ),
                     (keys: appShortcutLabel('S'), label: 'hold'),
+                    (keys: appShortcutLabel('L'), label: 'layouts'),
                     (keys: appShortcutLabel('C'), label: 'copy'),
                     (keys: appShortcutLabel('V'), label: 'paste'),
                   ]),

@@ -3,6 +3,7 @@
 use crate::audit::{blake3_hex, AuditKind, AuditRow};
 use crate::auth::bearer_and_host;
 use crate::error::{AppError, AppResult};
+use crate::layout::{plan_apply, GeometryReply};
 use crate::mcp::TermBroker;
 use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};
 use crate::state::AppState;
@@ -14,7 +15,7 @@ use axum::{
     http::StatusCode,
     middleware,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use rand::RngCore;
@@ -65,6 +66,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/panes/:id/topic", post(pane_topic))
         .route("/panes/:id/ws", get(ws_handler))
         .route("/panes/:id/output", get(observe_handler))
+        .route("/layouts", get(layouts_list))
+        .route("/layouts/:name/save", post(layout_save))
+        .route("/layouts/:name/apply", post(layout_apply))
+        .route("/layouts/:name", delete(layout_delete))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -464,6 +469,139 @@ async fn pane_topic(
     let pane = resolve_pane(&state, &id)?;
     pane.topic.store(Arc::new(body.topic));
     Ok(Json(json!({ "ok": true })))
+}
+
+// ----- /layouts -----------------------------------------------------------
+//
+// Window-layout presets. These endpoints coordinate the WHOLE fleet from a
+// single window's shortcut: `save` asks every connected pane for its geometry
+// and writes `layouts.json`; `apply` pushes each saved geometry to the matching
+// live pane. Geometry frames are display-only telemetry, so they bypass the
+// send guards (a controller pane is positioned like any other).
+
+/// How long `save` waits for panes to report their geometry before persisting
+/// whatever arrived. A local round-trip to a Flutter window is a few ms; 750 ms
+/// is generous headroom and keeps the endpoint snappy when a pane is wedged.
+const GEOMETRY_SAVE_TIMEOUT_MS: u64 = 750;
+
+async fn layouts_list(State(state): State<AppState>) -> Json<Value> {
+    let store = state.layouts.lock().await;
+    Json(json!({
+        "presets": store.preset_names(),
+        "active": store.active,
+    }))
+}
+
+async fn layout_save(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<Value>> {
+    // Register an in-flight collector, then broadcast the query.
+    let req_id = state.geometry_req_seq.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<GeometryReply>();
+    state.geometry_pending.insert(req_id, tx);
+
+    let connected: Vec<Arc<PaneState>> =
+        state.registry.iter().filter(|p| p.is_connected()).collect();
+    let expected = connected.len();
+    for pane in &connected {
+        let _ = pane.try_send(ServerToTerm::QueryGeometry { req_id });
+    }
+
+    // Collect replies until every connected pane answered or the deadline hits.
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(GEOMETRY_SAVE_TIMEOUT_MS);
+    let mut by_pane: std::collections::HashMap<PaneId, GeometryReply> =
+        std::collections::HashMap::new();
+    while by_pane.len() < expected {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(reply)) => {
+                by_pane.insert(reply.pane.pane_id, reply);
+            }
+            Ok(None) => break, // all senders dropped (shouldn't happen)
+            Err(_) => break,   // timed out
+        }
+    }
+    // Drop the collector so any late replies are silently ignored.
+    state.geometry_pending.remove(&req_id);
+
+    let entries: Vec<_> = by_pane.into_values().map(|r| r.into_entry()).collect();
+    let saved = entries.len();
+
+    {
+        let mut store = state.layouts.lock().await;
+        store.presets.insert(name.clone(), entries);
+        store.active = Some(name.clone());
+        store.save()?;
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "preset": name,
+        "saved": saved,
+        "panes_seen": expected,
+    })))
+}
+
+async fn layout_apply(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<Value>> {
+    // Snapshot the preset's entries and mark it active.
+    let entries = {
+        let mut store = state.layouts.lock().await;
+        let Some(entries) = store.presets.get(&name).cloned() else {
+            return Err(AppError::PaneNotFound); // 404: no such preset
+        };
+        store.active = Some(name.clone());
+        store.save()?;
+        entries
+    };
+
+    let panes: Vec<Arc<PaneState>> = state.registry.iter().filter(|p| p.is_connected()).collect();
+    let plan = plan_apply(&entries, &panes);
+    let mut applied = 0;
+    for (pane, entry) in &plan {
+        let ok = pane
+            .try_send(ServerToTerm::ApplyGeometry {
+                display: entry.display.clone(),
+                x_rel: entry.x_rel,
+                y_rel: entry.y_rel,
+                w: entry.w,
+                h: entry.h,
+                abs_x: entry.abs_x,
+                abs_y: entry.abs_y,
+            })
+            .is_ok();
+        if ok {
+            applied += 1;
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "preset": name,
+        "applied": applied,
+        "entries": entries.len(),
+        "panes_present": panes.len(),
+    })))
+}
+
+async fn layout_delete(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<Value>> {
+    let mut store = state.layouts.lock().await;
+    let removed = store.presets.remove(&name).is_some();
+    if store.active.as_deref() == Some(name.as_str()) {
+        store.active = None;
+    }
+    store.save()?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 
 // ----- helpers ------------------------------------------------------------

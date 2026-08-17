@@ -186,6 +186,228 @@ static FlMethodResponse* handle_set_dock_icon(MyApplication* self,
   return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
 }
 
+// ---- Window-layout geometry (net.ExampleCompany.term/window) --------------------
+//
+// GDK is already TOP-LEFT origin (the wire format the broker's layout store
+// uses), so — unlike the macOS runner — no coordinate flip is needed here.
+// Monitor geometry origins are top-left global directly.
+
+// A stable-ish fingerprint of one monitor, as a Dart map. `id` is
+// "manufacturer:model" (the Linux analogue of the macOS CGDisplay UUID); name +
+// dimensions are the fallback match when a replug changes the id.
+static FlValue* monitor_fingerprint(GdkMonitor* monitor) {
+  FlValue* m = fl_value_new_map();
+  const gchar* manuf = gdk_monitor_get_manufacturer(monitor);
+  const gchar* model = gdk_monitor_get_model(monitor);
+  gchar* id = g_strdup_printf("%s:%s", manuf ? manuf : "", model ? model : "");
+  fl_value_set_string_take(m, "id", fl_value_new_string(id));
+  g_free(id);
+  fl_value_set_string_take(m, "name",
+                           fl_value_new_string(model ? model : "display"));
+  GdkRectangle geo;
+  gdk_monitor_get_geometry(monitor, &geo);
+  fl_value_set_string_take(m, "width", fl_value_new_int(geo.width));
+  fl_value_set_string_take(m, "height", fl_value_new_int(geo.height));
+  fl_value_set_string_take(m, "originX", fl_value_new_int(geo.x));
+  fl_value_set_string_take(m, "originY", fl_value_new_int(geo.y));
+  return m;
+}
+
+static int fl_map_int(FlValue* map, const char* key) {
+  FlValue* v = fl_value_lookup_string(map, key);
+  if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_INT) {
+    return static_cast<int>(fl_value_get_int(v));
+  }
+  return 0;
+}
+
+static const char* fl_map_str(FlValue* map, const char* key) {
+  FlValue* v = fl_value_lookup_string(map, key);
+  if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_STRING) {
+    return fl_value_get_string(v);
+  }
+  return "";
+}
+
+static gboolean rect_on_any_monitor(GdkDisplay* display, int x, int y, int w,
+                                    int h) {
+  int n = gdk_display_get_n_monitors(display);
+  for (int i = 0; i < n; i++) {
+    GdkMonitor* m = gdk_display_get_monitor(display, i);
+    if (m == nullptr) {
+      continue;
+    }
+    GdkRectangle g;
+    gdk_monitor_get_geometry(m, &g);
+    if (x < g.x + g.width && x + w > g.x && y < g.y + g.height &&
+        y + h > g.y) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static FlMethodResponse* handle_get_geometry(MyApplication* self) {
+  GdkDisplay* display = gdk_display_get_default();
+  if (self->window == nullptr || display == nullptr) {
+    return FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "no_window", "window not ready", nullptr));
+  }
+  int x = 0, y = 0, w = 0, h = 0;
+  gtk_window_get_position(self->window, &x, &y);
+  gtk_window_get_size(self->window, &w, &h);
+
+  // g_autoptr: fl_method_success_response_new() takes its own ref on the value,
+  // so our creating ref must be dropped when this function returns.
+  g_autoptr(FlValue) map = fl_value_new_map();
+  fl_value_set_string_take(map, "w", fl_value_new_int(w));
+  fl_value_set_string_take(map, "h", fl_value_new_int(h));
+  fl_value_set_string_take(map, "absX", fl_value_new_int(x));
+  fl_value_set_string_take(map, "absY", fl_value_new_int(y));
+
+  // The monitor the window is (mostly) on.
+  GdkWindow* gdk_window = gtk_widget_get_window(GTK_WIDGET(self->window));
+  GdkMonitor* monitor =
+      gdk_window != nullptr
+          ? gdk_display_get_monitor_at_window(display, gdk_window)
+          : nullptr;
+  if (monitor == nullptr) {
+    monitor = gdk_display_get_primary_monitor(display);
+  }
+  if (monitor == nullptr && gdk_display_get_n_monitors(display) > 0) {
+    monitor = gdk_display_get_monitor(display, 0);
+  }
+  if (monitor != nullptr) {
+    GdkRectangle geo;
+    gdk_monitor_get_geometry(monitor, &geo);
+    fl_value_set_string_take(map, "display", monitor_fingerprint(monitor));
+    fl_value_set_string_take(map, "xRel", fl_value_new_int(x - geo.x));
+    fl_value_set_string_take(map, "yRel", fl_value_new_int(y - geo.y));
+  } else {
+    FlValue* empty = fl_value_new_map();
+    fl_value_set_string_take(empty, "id", fl_value_new_string(""));
+    fl_value_set_string_take(empty, "name", fl_value_new_string("display"));
+    fl_value_set_string_take(empty, "width", fl_value_new_int(0));
+    fl_value_set_string_take(empty, "height", fl_value_new_int(0));
+    fl_value_set_string_take(empty, "originX", fl_value_new_int(0));
+    fl_value_set_string_take(empty, "originY", fl_value_new_int(0));
+    fl_value_set_string_take(map, "display", empty);
+    fl_value_set_string_take(map, "xRel", fl_value_new_int(x));
+    fl_value_set_string_take(map, "yRel", fl_value_new_int(y));
+  }
+
+  // All connected displays, for the store to validate later.
+  FlValue* displays = fl_value_new_list();
+  int n = gdk_display_get_n_monitors(display);
+  for (int i = 0; i < n; i++) {
+    GdkMonitor* m = gdk_display_get_monitor(display, i);
+    if (m != nullptr) {
+      fl_value_append_take(displays, monitor_fingerprint(m));
+    }
+  }
+  fl_value_set_string_take(map, "displays", displays);
+
+  return FL_METHOD_RESPONSE(fl_method_success_response_new(map));
+}
+
+static FlMethodResponse* handle_apply_geometry(MyApplication* self,
+                                               FlValue* args) {
+  if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+    return FL_METHOD_RESPONSE(
+        fl_method_error_response_new("bad_args", "expected map", nullptr));
+  }
+  GdkDisplay* display = gdk_display_get_default();
+  if (self->window == nullptr || display == nullptr) {
+    return FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "no_window", "window not ready", nullptr));
+  }
+
+  int x_rel = fl_map_int(args, "xRel");
+  int y_rel = fl_map_int(args, "yRel");
+  int w = fl_map_int(args, "w");
+  int h = fl_map_int(args, "h");
+  int abs_x = fl_map_int(args, "absX");
+  int abs_y = fl_map_int(args, "absY");
+  const char* d_id = fl_map_str(args, "displayId");
+  const char* d_name = fl_map_str(args, "displayName");
+  int d_w = fl_map_int(args, "displayWidth");
+  int d_h = fl_map_int(args, "displayHeight");
+
+  // Resolve the target monitor: by stable id first, then by name+dimensions.
+  GdkMonitor* chosen = nullptr;
+  int n = gdk_display_get_n_monitors(display);
+  if (d_id != nullptr && d_id[0] != '\0') {
+    for (int i = 0; i < n && chosen == nullptr; i++) {
+      GdkMonitor* m = gdk_display_get_monitor(display, i);
+      if (m == nullptr) {
+        continue;
+      }
+      const gchar* manuf = gdk_monitor_get_manufacturer(m);
+      const gchar* model = gdk_monitor_get_model(m);
+      gchar* id = g_strdup_printf("%s:%s", manuf ? manuf : "",
+                                  model ? model : "");
+      if (g_strcmp0(id, d_id) == 0) {
+        chosen = m;
+      }
+      g_free(id);
+    }
+  }
+  if (chosen == nullptr && d_name != nullptr && d_name[0] != '\0') {
+    for (int i = 0; i < n && chosen == nullptr; i++) {
+      GdkMonitor* m = gdk_display_get_monitor(display, i);
+      if (m == nullptr) {
+        continue;
+      }
+      const gchar* model = gdk_monitor_get_model(m);
+      GdkRectangle geo;
+      gdk_monitor_get_geometry(m, &geo);
+      if (g_strcmp0(model ? model : "display", d_name) == 0 &&
+          geo.width == d_w && geo.height == d_h) {
+        chosen = m;
+      }
+    }
+  }
+
+  int target_x, target_y;
+  if (chosen != nullptr) {
+    GdkRectangle geo;
+    gdk_monitor_get_geometry(chosen, &geo);
+    target_x = geo.x + x_rel;
+    target_y = geo.y + y_rel;
+  } else {
+    // Display absent → fall back to the absolute frame from capture time.
+    target_x = abs_x;
+    target_y = abs_y;
+  }
+
+  // Keep the window visible: if it lands entirely off every monitor, re-anchor
+  // it to the primary monitor's usable-area top-left with the saved size.
+  if (!rect_on_any_monitor(display, target_x, target_y, w, h)) {
+    GdkMonitor* primary = gdk_display_get_primary_monitor(display);
+    if (primary == nullptr && n > 0) {
+      primary = gdk_display_get_monitor(display, 0);
+    }
+    if (primary != nullptr) {
+      GdkRectangle wa;
+      gdk_monitor_get_workarea(primary, &wa);
+      target_x = wa.x;
+      target_y = wa.y;
+      if (w > wa.width) {
+        w = wa.width;
+      }
+      if (h > wa.height) {
+        h = wa.height;
+      }
+    }
+  }
+
+  if (w > 0 && h > 0) {
+    gtk_window_resize(self->window, w, h);
+  }
+  gtk_window_move(self->window, target_x, target_y);
+  return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+}
+
 static void window_method_call_cb(FlMethodChannel* channel,
                                   FlMethodCall* method_call,
                                   gpointer user_data) {
@@ -198,6 +420,10 @@ static void window_method_call_cb(FlMethodChannel* channel,
     response = handle_set_title(self, args);
   } else if (g_strcmp0(method, "setDockIcon") == 0) {
     response = handle_set_dock_icon(self, args);
+  } else if (g_strcmp0(method, "getGeometry") == 0) {
+    response = handle_get_geometry(self);
+  } else if (g_strcmp0(method, "applyGeometry") == 0) {
+    response = handle_apply_geometry(self, args);
   } else {
     response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
   }

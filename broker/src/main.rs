@@ -8,6 +8,7 @@ mod audit;
 mod auth;
 mod bus;
 mod error;
+mod layout;
 mod mcp;
 mod registry;
 mod routes;
