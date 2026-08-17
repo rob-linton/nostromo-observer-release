@@ -539,6 +539,16 @@ async fn layout_save(
         store.save()?;
     }
 
+    // Instrumentation: a save that captures fewer windows than are connected is
+    // the fleet-is-partial/stale symptom — make it visible in broker.log rather
+    // than needing a code audit to explain "only one window got saved".
+    tracing::info!(
+        preset = %name,
+        queried_panes = expected,
+        replied = saved,
+        "layout save"
+    );
+
     Ok(Json(json!({
         "ok": true,
         "preset": name,
@@ -582,6 +592,18 @@ async fn layout_apply(
         }
     }
 
+    // Instrumentation: `applied` < `entries` means saved windows have no live
+    // pane (killed/relaunched/stale binary); `applied` < live matching panes is
+    // impossible by construction. Logging both makes the partial-fleet cause of
+    // "apply didn't move all windows" self-evident.
+    tracing::info!(
+        preset = %name,
+        saved_entries = entries.len(),
+        live_panes = panes.len(),
+        applied,
+        "layout apply"
+    );
+
     Ok(Json(json!({
         "ok": true,
         "preset": name,
@@ -601,6 +623,7 @@ async fn layout_delete(
         store.active = None;
     }
     store.save()?;
+    tracing::info!(preset = %name, removed, "layout delete");
     Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 

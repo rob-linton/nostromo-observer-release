@@ -11,7 +11,9 @@ library;
 import 'package:flutter/material.dart';
 
 typedef LayoutList = Future<Map<String, dynamic>> Function();
-typedef LayoutAction = Future<bool> Function(String name);
+
+/// Returns the broker's JSON response (with fleet counts), or null on failure.
+typedef LayoutAction = Future<Map<String, dynamic>?> Function(String name);
 
 Future<void> showLayoutPicker(
   BuildContext context, {
@@ -87,12 +89,21 @@ class _LayoutPickerDialogState extends State<_LayoutPickerDialog> {
       _busy = true;
       _status = 'Saving “$name”…';
     });
-    final ok = await widget.save(name);
+    final res = await widget.save(name);
     if (!mounted) return;
     _nameCtrl.clear();
     setState(() {
       _busy = false;
-      _status = ok ? 'Saved “$name”.' : 'Save failed.';
+      if (res == null) {
+        _status = 'Save failed.';
+      } else {
+        // Surface the fan-out counts: captured < live means some windows didn't
+        // reply (stale binary / mid-relaunch / wedged) — the usual reason a
+        // save "only grabbed one window".
+        final saved = res['saved'] ?? 0;
+        final seen = res['panes_seen'] ?? 0;
+        _status = 'Saved “$name” — captured $saved of $seen live window(s).';
+      }
     });
     await _reload();
   }
@@ -103,23 +114,34 @@ class _LayoutPickerDialogState extends State<_LayoutPickerDialog> {
       _busy = true;
       _status = 'Applying “$name”…';
     });
-    final ok = await widget.apply(name);
+    final res = await widget.apply(name);
     if (!mounted) return;
     setState(() {
       _busy = false;
-      _status = ok ? 'Applied “$name”.' : 'Apply failed.';
-      if (ok) _active = name;
+      if (res == null) {
+        _status = 'Apply failed.';
+      } else {
+        // moved < saved-entries means some saved windows have no live pane
+        // (killed / relaunched / stale binary) — the usual reason apply
+        // "didn't move all the windows".
+        final applied = res['applied'] ?? 0;
+        final entries = res['entries'] ?? 0;
+        final present = res['panes_present'] ?? 0;
+        _status = 'Applied “$name” — moved $applied of $entries saved '
+            'window(s); $present live.';
+        _active = name;
+      }
     });
   }
 
   Future<void> _doDelete(String name) async {
     if (_busy) return;
     setState(() => _busy = true);
-    await widget.remove(name);
+    final res = await widget.remove(name);
     if (!mounted) return;
     setState(() {
       _busy = false;
-      _status = 'Deleted “$name”.';
+      _status = res == null ? 'Delete failed.' : 'Deleted “$name”.';
     });
     await _reload();
   }

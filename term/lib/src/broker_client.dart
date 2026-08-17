@@ -507,48 +507,56 @@ class BrokerClient {
   }
 
   /// Save the whole fleet's current arrangement as `name`. The broker asks
-  /// every connected pane for its geometry and writes the preset.
-  Future<bool> saveLayout(String name) async {
+  /// every connected pane for its geometry and writes the preset. Returns the
+  /// broker's JSON (`saved` = windows captured, `panes_seen` = windows queried),
+  /// or null on failure — the picker surfaces the counts so a partial/stale
+  /// fleet (fewer captured than live) is obvious.
+  Future<Map<String, dynamic>?> saveLayout(String name) async {
     try {
       final res = await http.post(
         Uri.parse('$baseUrl/layouts/${Uri.encodeComponent(name)}/save'),
         headers: _jsonHeaders(),
       );
-      return res.statusCode == 200;
+      if (res.statusCode != 200) return null;
+      return jsonDecode(res.body) as Map<String, dynamic>;
     } catch (e) {
       // ignore: avoid_print
       print('[broker] saveLayout error: $e');
-      return false;
+      return null;
     }
   }
 
   /// Apply preset `name` to the whole fleet — matching windows snap to their
-  /// saved display + position + size.
-  Future<bool> applyLayout(String name) async {
+  /// saved display + position + size. Returns the broker's JSON (`applied` =
+  /// windows moved, `entries` = windows in the preset, `panes_present` = live
+  /// windows), or null on failure.
+  Future<Map<String, dynamic>?> applyLayout(String name) async {
     try {
       final res = await http.post(
         Uri.parse('$baseUrl/layouts/${Uri.encodeComponent(name)}/apply'),
         headers: _jsonHeaders(),
       );
-      return res.statusCode == 200;
+      if (res.statusCode != 200) return null;
+      return jsonDecode(res.body) as Map<String, dynamic>;
     } catch (e) {
       // ignore: avoid_print
       print('[broker] applyLayout error: $e');
-      return false;
+      return null;
     }
   }
 
-  Future<bool> deleteLayout(String name) async {
+  Future<Map<String, dynamic>?> deleteLayout(String name) async {
     try {
       final res = await http.delete(
         Uri.parse('$baseUrl/layouts/${Uri.encodeComponent(name)}'),
         headers: _jsonHeaders(),
       );
-      return res.statusCode == 200;
+      if (res.statusCode != 200) return null;
+      return jsonDecode(res.body) as Map<String, dynamic>;
     } catch (e) {
       // ignore: avoid_print
       print('[broker] deleteLayout error: $e');
-      return false;
+      return null;
     }
   }
 
