@@ -174,8 +174,22 @@ load_env "$ENV_FILE"
 # so it can't leak into the broker/term/bridge sub-scripts (whose own defaults
 # would otherwise be overridden by an inherited value).
 : "${OBSERVER_RUST_LOG:=info,observerd=debug}"
+# Broker + bridge binds are consumed by their own sub-scripts; mirror the
+# defaults here only so the final summary reports the ACTUAL session ports
+# (set per session in .env by setup.sh) instead of a hardcoded 8910/8911.
+: "${BROKER_BIND:=127.0.0.1:8910}"
+: "${BRIDGE_BIND:=0.0.0.0:8911}"
+: "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:=$HOME/.observer-term}"
 
-export OBSERVER_BIND OBSERVER_DIR OBSERVER_PROMPT_LOG_DIR
+export OBSERVER_BIND OBSERVER_DIR OBSERVER_PROMPT_LOG_DIR NOSTROMO_REVIEW_OBSERVER_TERM_DIR
+
+# Render a "host:port" bind as a loopback-reachable display URL (a wildcard or
+# empty host is reached on 127.0.0.1).
+bind_url() {
+  local host="${1%:*}" port="${1##*:}"
+  case "$host" in 0.0.0.0|''|'::'|'[::]'|'*') host="127.0.0.1" ;; esac
+  echo "http://$host:$port"
+}
 
 HEALTH_URL="http://$OBSERVER_BIND/healthz"
 mkdir -p "$(dirname "$OBSERVER_LOG")"
@@ -357,13 +371,13 @@ fi
 # ==========================================================================
 echo
 echo "=========================================================================="
-echo "NOSTROMO stack ready."
-echo "  broker    : http://127.0.0.1:8910   (nostromo-broker)"
+echo "NOSTROMO stack ready.   (session runtime dir: $NOSTROMO_REVIEW_OBSERVER_TERM_DIR)"
+echo "  broker    : $(bind_url "$BROKER_BIND")   (nostromo-broker)"
 echo "  observerd : $HEALTH_URL   (nostromo-observer; daemon only)"
 echo "              prompt log -> $OBSERVER_PROMPT_LOG_DIR"
 echo "              daemon log -> $OBSERVER_LOG"
 echo "  term      : $(term_count) window(s) running"
-echo "  bridge    : http://127.0.0.1:8911   (nostromo-bridge)"
+echo "  bridge    : $(bind_url "$BRIDGE_BIND")   (nostromo-bridge)"
 echo
 echo "stop everything:"
 echo "  pkill -x nostromo-broker ; pkill -x $(proc_name nostromo-observer) \\"

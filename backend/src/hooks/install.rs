@@ -151,10 +151,27 @@ fn write_emit_sh() -> Result<()> {
     let dir = observer_hook_dir();
     std::fs::create_dir_all(&dir)?;
     let path = emit_sh_path();
-    std::fs::write(&path, EMIT_SH)?;
+    // Bake this session's data dir + daemon URL into the hook so multiple
+    // logged-in observerd instances (on distinct ports) don't cross-talk.
+    let observer_dir = super::super::db::observer_dir();
+    let script = EMIT_SH
+        .replace("__OBSERVER_DIR__", &observer_dir.display().to_string())
+        .replace("__OBSERVER_EVENT_URL__", &observer_event_url());
+    std::fs::write(&path, script)?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
+}
+
+/// Base URL this session's observerd serves `/event` on, derived from
+/// `NOSTROMO_REVIEW_BIND` (`host:port`). A wildcard / empty bind host is reached over
+/// loopback. Defaults to `http://127.0.0.1:8787` when `NOSTROMO_REVIEW_BIND` is unset.
+fn observer_event_url() -> String {
+    let addr = std::env::var("NOSTROMO_REVIEW_BIND").ok()
+        .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
+        .filter(|addr| addr.ip().is_loopback())
+        .unwrap_or_else(|| ([127, 0, 0, 1], 8787).into());
+    format!("http://{addr}")
 }
 
 fn backup(path: &Path) -> Result<PathBuf> {

@@ -17,8 +17,13 @@
 ///   vt100           → near-minimal, no colors
 ///   dumb            → most TUIs fall back to plain-text mode
 ///
-/// For role=controller, also injects OBSERVER_TERM_TOKEN so the controller's
-/// `claude` session can authenticate to the broker's MCP server.
+/// For role=controller, also injects OBSERVER_TERM_TOKEN (broker bearer auth)
+/// plus OBSERVER_TERM_BROKER_URL and NOSTROMO_BROKER_MCP_URL — the broker's own
+/// URL for THIS session. `.mcp.json` expands `${NOSTROMO_BROKER_MCP_URL}` and the
+/// controller-side curl tooling (nostromo-watchdog, coordination-hints checks)
+/// reads `$OBSERVER_TERM_BROKER_URL`, so a controller reaches its own broker port
+/// rather than a hardcoded 8910 — this is what lets multiple logged-in NOSTROMO
+/// instances run on one host (see repo-root setup.sh / CLAUDE.md).
 library;
 
 import 'dart:io';
@@ -27,6 +32,7 @@ Map<String, String> buildEnvAllowlist({
   required String paneId,
   required bool isController,
   String? brokerToken,
+  String? brokerBaseUrl,
 }) {
   final termOverride = Platform.environment['TERM_FORCE'] ?? 'xterm';
   final out = <String, String>{
@@ -52,6 +58,16 @@ Map<String, String> buildEnvAllowlist({
   }
   if (isController && brokerToken != null && brokerToken.isNotEmpty) {
     out['OBSERVER_TERM_TOKEN'] = brokerToken;
+  }
+  // Controller-only: hand the session its own broker URL so `.mcp.json`
+  // (`${NOSTROMO_BROKER_MCP_URL}`) and controller-side curl tooling target THIS
+  // broker's port. Workers have no MCP, so they don't need it.
+  if (isController && brokerBaseUrl != null && brokerBaseUrl.isNotEmpty) {
+    final base = brokerBaseUrl.endsWith('/')
+        ? brokerBaseUrl.substring(0, brokerBaseUrl.length - 1)
+        : brokerBaseUrl;
+    out['OBSERVER_TERM_BROKER_URL'] = base;
+    out['NOSTROMO_BROKER_MCP_URL'] = '$base/mcp';
   }
   final agent = '${source['HOME'] ?? '/tmp'}/.nostromo-review-agent';
   out['CLAUDE_CONFIG_DIR'] = agent;

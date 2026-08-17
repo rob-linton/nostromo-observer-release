@@ -20,7 +20,14 @@ import 'src/ui/bus_sidebar.dart';
 import 'src/ui/mono_font.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
-const _brokerBaseUrl = 'http://127.0.0.1:8910';
+
+/// Broker base URL. Session-aware so multiple logged-in NOSTROMO instances can
+/// coexist on one host: `term/startup.sh` derives `OBSERVER_TERM_BROKER_URL`
+/// from `BROKER_BIND` (see repo-root `setup.sh` / `.env`), so each session's
+/// term talks to its own broker port instead of a shared 8910. Falls back to
+/// the single-instance default when the env var is absent (bare `flutter run`).
+final String _brokerBaseUrl =
+    Platform.environment['OBSERVER_TERM_BROKER_URL'] ?? 'http://127.0.0.1:8910';
 
 /// Where a controller pane spawns `claude` — this observer repo, where CLAUDE.md
 /// and the slash commands live. `term/startup.sh` exports OBSERVER_REPO_ROOT with
@@ -656,6 +663,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
           paneId: paneId,
           isController: widget.role == Role.controller,
           brokerToken: brokerToken,
+          brokerBaseUrl: _brokerBaseUrl,
         ),
         rows: _rows,
         columns: _cols,

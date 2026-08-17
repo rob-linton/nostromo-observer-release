@@ -175,6 +175,28 @@ fi
 # --------------------------------------------------------------------------
 : "${TERM_PROFILE:=debug}"   # debug | release
 
+# --------------------------------------------------------------------------
+# Session-aware broker URL (multi-instance support — see repo-root setup.sh).
+#
+# The term connects to the broker at OBSERVER_TERM_BROKER_URL and, for the
+# controller pane, injects it (+ NOSTROMO_BROKER_MCP_URL) into the pty env so
+# `.mcp.json` resolves THIS session's broker port rather than a hardcoded 8910.
+# Derive it from BROKER_BIND (which .env sets per session) unless explicitly set.
+# A wildcard / empty bind host is reached over loopback.
+# --------------------------------------------------------------------------
+: "${BROKER_BIND:=127.0.0.1:8910}"
+_broker_host="${BROKER_BIND%:*}"
+_broker_port="${BROKER_BIND##*:}"
+case "$_broker_host" in
+  0.0.0.0|''|'::'|'[::]'|'*') _broker_host="127.0.0.1" ;;
+esac
+: "${OBSERVER_TERM_BROKER_URL:=http://$_broker_host:$_broker_port}"
+export OBSERVER_TERM_BROKER_URL
+# Pass the broker runtime dir through to the term (token + recent.json live here)
+# when a per-session instance overrides it; harmless when unset.
+[ -n "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-}" ] && export NOSTROMO_REVIEW_OBSERVER_TERM_DIR
+echo "term → broker at $OBSERVER_TERM_BROKER_URL"
+
 # Make sure the pty child can find `claude`. Prepend common bin dirs that
 # launchd/Finder (macOS) or a desktop launcher (Linux) doesn't include by
 # default. Non-existent dirs are skipped, so the macOS-only Homebrew paths are
