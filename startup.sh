@@ -218,8 +218,19 @@ proc_name() {
   if [ "$OBSERVER_OS" = "linux" ]; then printf '%.15s' "$1"; else printf '%s' "$1"; fi
 }
 
-proc_up()   { pgrep -x "$(proc_name "$1")" >/dev/null 2>&1; }
-proc_kill() { pkill  -x "$(proc_name "$1")" 2>/dev/null || true; }
+# Scope every process match to OUR effective uid. On a shared multi-user host
+# (several logged-in operators each running a full stack — see setup.sh) a bare
+# `pgrep`/`pkill` matches ALL users' processes. The kernel already stops a
+# non-root `pkill` from SIGNALLING another user's process, so a cross-user kill
+# never actually lands — but the COUNT is still wrong (it tallies other users'
+# terms), and worse, `proc_up` in --restart mode would see another operator's
+# daemon on a DIFFERENT port and wrongly conclude ours is already up, so we'd
+# skip starting it. `-u "$MY_UID"` makes both the count and the kill see only
+# our own processes. (Numeric euid, so no name-resolution edge cases.)
+MY_UID="$(id -u)"
+
+proc_up()   { pgrep -u "$MY_UID" -x "$(proc_name "$1")" >/dev/null 2>&1; }
+proc_kill() { pkill  -u "$MY_UID" -x "$(proc_name "$1")" 2>/dev/null || true; }
 
 # Count REAL term windows the way the operator sees them.
 #
@@ -241,12 +252,14 @@ term_count() {
     n=$(lsappinfo list 2>/dev/null | grep -c "$TERM_BUNDLE_ID" || true)
     echo "${n:-0}"
   elif [ "$OBSERVER_OS" = "linux" ]; then
-    # `grep -c` prints 0 but EXITS 1 when nothing matches; `|| true` keeps the
-    # single "0" (a `|| echo 0` would emit "0\n0" and break integer tests).
-    ps -o stat= -C "$TERM_PROC_PATTERN" 2>/dev/null \
-      | grep -cv '^[[:space:]]*Z' || true
+    # Own-uid live windows only. NOTE: `ps` treats multiple selectors as a
+    # UNION, so `ps -u "$MY_UID" -C "$TERM_PROC_PATTERN"` would OR the two and
+    # over-select — select by uid alone, then match the comm exactly in awk and
+    # drop zombies (comm is truncated to 15 chars, but "nostromo-term" is 13).
+    ps -u "$MY_UID" -o stat=,comm= 2>/dev/null \
+      | awk -v p="$TERM_PROC_PATTERN" '$2==p && $1 !~ /^Z/' | wc -l | tr -d ' '
   else
-    pgrep "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null | wc -l | tr -d ' '
+    pgrep -u "$MY_UID" "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null | wc -l | tr -d ' '
   fi
 }
 

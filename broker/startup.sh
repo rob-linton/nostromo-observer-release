@@ -76,9 +76,12 @@ mkdir -p "$(dirname "$BROKER_LOG")" "$NOSTROMO_REVIEW_OBSERVER_TERM_DIR"
 # --------------------------------------------------------------------------
 # Kill any existing broker.
 # --------------------------------------------------------------------------
+# Scope to our own euid: on a shared multi-user host the kernel already blocks
+# a non-root kill from crossing users, but `-u "$(id -u)"` makes that explicit
+# so this can never even attempt to signal another operator's broker.
 echo "killing existing broker instances…"
-pkill -x nostromo-broker 2>/dev/null || true
-pkill -x broker 2>/dev/null || true   # legacy name (pre-rename); harmless once gone
+pkill -u "$(id -u)" -x nostromo-broker 2>/dev/null || true
+pkill -u "$(id -u)" -x broker 2>/dev/null || true   # legacy name (pre-rename); harmless once gone
 sleep 0.3
 
 # --------------------------------------------------------------------------

@@ -82,8 +82,11 @@ export BRIDGE_USER BRIDGE_PASS BRIDGE_SECURE_COOKIE 2>/dev/null || true
 
 mkdir -p "$(dirname "$BRIDGE_LOG")" "$NOSTROMO_REVIEW_OBSERVER_TERM_DIR"
 
+# Scope to our own euid: the kernel already blocks a non-root cross-user kill,
+# but `-u "$(id -u)"` makes it explicit so a shared host can never even attempt
+# to signal another operator's bridge.
 echo "killing existing bridge instance…"
-pkill -x nostromo-bridge 2>/dev/null || true
+pkill -u "$(id -u)" -x nostromo-bridge 2>/dev/null || true
 sleep 0.3
 
 case "$BRIDGE_PROFILE" in
