@@ -62,19 +62,26 @@ load_env "$ENV_FILE"
 # --------------------------------------------------------------------------
 : "${BROKER_PROFILE:=debug}"
 : "${BROKER_BIND:=127.0.0.1:8910}"
-: "${BROKER_LOG:=$HOME/.observer-term-review/broker.log}"
+# NOSTROMO_REVIEW_OBSERVER_TERM_DIR holds the broker token, logs, bus + audit jsonl. Honored by
+# the broker binary (state.rs) AND the term (auth.dart / recent_paths.dart), so
+# a per-session instance can isolate its runtime state. Defaults per-user.
+: "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:=$HOME/.observer-term}"
+: "${BROKER_LOG:=$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/broker.log}"
 : "${RUST_LOG:=info,broker=debug}"
 
-export BROKER_BIND RUST_LOG
+export BROKER_BIND NOSTROMO_REVIEW_OBSERVER_TERM_DIR RUST_LOG
 
-mkdir -p "$(dirname "$BROKER_LOG")" "$HOME/.observer-term-review"
+mkdir -p "$(dirname "$BROKER_LOG")" "$NOSTROMO_REVIEW_OBSERVER_TERM_DIR"
 
 # --------------------------------------------------------------------------
 # Kill any existing broker.
 # --------------------------------------------------------------------------
+# Scope to our own euid: on a shared multi-user host the kernel already blocks
+# a non-root kill from crossing users, but `-u "$(id -u)"` makes that explicit
+# so this can never even attempt to signal another operator's broker.
 echo "killing existing broker instances…"
-pkill -x nostromo-broker 2>/dev/null || true
-pkill -x broker 2>/dev/null || true   # legacy name (pre-rename); harmless once gone
+pkill -u "$(id -u)" -x nostromo-broker 2>/dev/null || true
+pkill -u "$(id -u)" -x broker 2>/dev/null || true   # legacy name (pre-rename); harmless once gone
 sleep 0.3
 
 # --------------------------------------------------------------------------
@@ -133,7 +140,7 @@ echo "broker is up."
 echo "  pid       : $BROKER_PID"
 echo "  bind      : $BROKER_BIND"
 echo "  log       : $BROKER_LOG"
-echo "  token     : $HOME/.observer-term-review/token"
+echo "  token     : $NOSTROMO_REVIEW_OBSERVER_TERM_DIR/token"
 echo "  health    : $HEALTH_URL"
 echo
 echo "stop:  pkill -x nostromo-broker"

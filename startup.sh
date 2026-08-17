@@ -174,8 +174,22 @@ load_env "$ENV_FILE"
 # so it can't leak into the broker/term/bridge sub-scripts (whose own defaults
 # would otherwise be overridden by an inherited value).
 : "${OBSERVER_RUST_LOG:=info,observerd=debug}"
+# Broker + bridge binds are consumed by their own sub-scripts; mirror the
+# defaults here only so the final summary reports the ACTUAL session ports
+# (set per session in .env by setup.sh) instead of a hardcoded 8910/8911.
+: "${BROKER_BIND:=127.0.0.1:8910}"
+: "${BRIDGE_BIND:=0.0.0.0:8911}"
+: "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:=$HOME/.observer-term}"
 
-export OBSERVER_BIND OBSERVER_DIR OBSERVER_PROMPT_LOG_DIR
+export OBSERVER_BIND OBSERVER_DIR OBSERVER_PROMPT_LOG_DIR NOSTROMO_REVIEW_OBSERVER_TERM_DIR
+
+# Render a "host:port" bind as a loopback-reachable display URL (a wildcard or
+# empty host is reached on 127.0.0.1).
+bind_url() {
+  local host="${1%:*}" port="${1##*:}"
+  case "$host" in 0.0.0.0|''|'::'|'[::]'|'*') host="127.0.0.1" ;; esac
+  echo "http://$host:$port"
+}
 
 HEALTH_URL="http://$OBSERVER_BIND/healthz"
 mkdir -p "$(dirname "$OBSERVER_LOG")"
@@ -204,8 +218,19 @@ proc_name() {
   if [ "$OBSERVER_OS" = "linux" ]; then printf '%.15s' "$1"; else printf '%s' "$1"; fi
 }
 
-proc_up()   { pgrep -x "$(proc_name "$1")" >/dev/null 2>&1; }
-proc_kill() { pkill  -x "$(proc_name "$1")" 2>/dev/null || true; }
+# Scope every process match to OUR effective uid. On a shared multi-user host
+# (several logged-in operators each running a full stack — see setup.sh) a bare
+# `pgrep`/`pkill` matches ALL users' processes. The kernel already stops a
+# non-root `pkill` from SIGNALLING another user's process, so a cross-user kill
+# never actually lands — but the COUNT is still wrong (it tallies other users'
+# terms), and worse, `proc_up` in --restart mode would see another operator's
+# daemon on a DIFFERENT port and wrongly conclude ours is already up, so we'd
+# skip starting it. `-u "$MY_UID"` makes both the count and the kill see only
+# our own processes. (Numeric euid, so no name-resolution edge cases.)
+MY_UID="$(id -u)"
+
+proc_up()   { pgrep -u "$MY_UID" -x "$(proc_name "$1")" >/dev/null 2>&1; }
+proc_kill() { pkill  -u "$MY_UID" -x "$(proc_name "$1")" 2>/dev/null || true; }
 
 # Count REAL term windows the way the operator sees them.
 #
@@ -227,12 +252,14 @@ term_count() {
     n=$(lsappinfo list 2>/dev/null | grep -c "$TERM_BUNDLE_ID" || true)
     echo "${n:-0}"
   elif [ "$OBSERVER_OS" = "linux" ]; then
-    # `grep -c` prints 0 but EXITS 1 when nothing matches; `|| true` keeps the
-    # single "0" (a `|| echo 0` would emit "0\n0" and break integer tests).
-    ps -o stat= -C "$TERM_PROC_PATTERN" 2>/dev/null \
-      | grep -cv '^[[:space:]]*Z' || true
+    # Own-uid live windows only. NOTE: `ps` treats multiple selectors as a
+    # UNION, so `ps -u "$MY_UID" -C "$TERM_PROC_PATTERN"` would OR the two and
+    # over-select — select by uid alone, then match the comm exactly in awk and
+    # drop zombies (comm is truncated to 15 chars, but "nostromo-term" is 13).
+    ps -u "$MY_UID" -o stat=,comm= 2>/dev/null \
+      | awk -v p="$TERM_PROC_PATTERN" '$2==p && $1 !~ /^Z/' | wc -l | tr -d ' '
   else
-    pgrep "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null | wc -l | tr -d ' '
+    pgrep -u "$MY_UID" "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null | wc -l | tr -d ' '
   fi
 }
 
@@ -357,13 +384,13 @@ fi
 # ==========================================================================
 echo
 echo "=========================================================================="
-echo "NOSTROMO stack ready."
-echo "  broker    : http://127.0.0.1:8910   (nostromo-broker)"
+echo "NOSTROMO stack ready.   (session runtime dir: $NOSTROMO_REVIEW_OBSERVER_TERM_DIR)"
+echo "  broker    : $(bind_url "$BROKER_BIND")   (nostromo-broker)"
 echo "  observerd : $HEALTH_URL   (nostromo-observer; daemon only)"
 echo "              prompt log -> $OBSERVER_PROMPT_LOG_DIR"
 echo "              daemon log -> $OBSERVER_LOG"
 echo "  term      : $(term_count) window(s) running"
-echo "  bridge    : http://127.0.0.1:8911   (nostromo-bridge)"
+echo "  bridge    : $(bind_url "$BRIDGE_BIND")   (nostromo-bridge)"
 echo
 echo "stop everything:"
 echo "  pkill -x nostromo-broker ; pkill -x $(proc_name nostromo-observer) \\"

@@ -58,17 +58,35 @@ load_env "$BRIDGE_DIR/.env"
 
 : "${BRIDGE_PROFILE:=debug}"
 : "${BRIDGE_BIND:=0.0.0.0:8911}"
-: "${BRIDGE_LOG:=$HOME/.observer-term-review/bridge.log}"
+: "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:=$HOME/.observer-term}"
+: "${BRIDGE_LOG:=$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/bridge.log}"
 : "${RUST_LOG:=info,bridge=debug}"
 
-export BRIDGE_BIND RUST_LOG
-# Pass through optional knobs if set (creds, broker location, secure cookie).
-export BRIDGE_USER BRIDGE_PASS BROKER_HTTP BROKER_WS BRIDGE_SECURE_COOKIE 2>/dev/null || true
+# The bridge reverse-proxies the live broker. For multi-instance support, derive
+# the broker location from BROKER_BIND (set per session in .env) when BROKER_HTTP
+# / BROKER_WS aren't given explicitly, so the bridge proxies THIS session's broker
+# port rather than the 8910 default baked into bridge/src/main.rs. A wildcard /
+# empty bind host is reached over loopback.
+: "${BROKER_BIND:=127.0.0.1:8910}"
+_bhost="${BROKER_BIND%:*}"
+_bport="${BROKER_BIND##*:}"
+case "$_bhost" in
+  0.0.0.0|''|'::'|'[::]'|'*') _bhost="127.0.0.1" ;;
+esac
+: "${BROKER_HTTP:=http://$_bhost:$_bport}"
+: "${BROKER_WS:=ws://$_bhost:$_bport}"
 
-mkdir -p "$(dirname "$BRIDGE_LOG")" "$HOME/.observer-term-review"
+export BRIDGE_BIND RUST_LOG BROKER_HTTP BROKER_WS
+# Pass through optional knobs if set (creds, secure cookie).
+export BRIDGE_USER BRIDGE_PASS BRIDGE_SECURE_COOKIE 2>/dev/null || true
 
+mkdir -p "$(dirname "$BRIDGE_LOG")" "$NOSTROMO_REVIEW_OBSERVER_TERM_DIR"
+
+# Scope to our own euid: the kernel already blocks a non-root cross-user kill,
+# but `-u "$(id -u)"` makes it explicit so a shared host can never even attempt
+# to signal another operator's bridge.
 echo "killing existing bridge instance…"
-pkill -x nostromo-bridge 2>/dev/null || true
+pkill -u "$(id -u)" -x nostromo-bridge 2>/dev/null || true
 sleep 0.3
 
 case "$BRIDGE_PROFILE" in

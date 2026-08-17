@@ -109,6 +109,13 @@ case "$(uname -s)" in
     ;;
 esac
 
+# Scope process matching to OUR effective uid. On a shared multi-user host a
+# bare `pgrep`/`pkill`/`ps` matches every user's processes, so the term COUNT
+# would tally other operators' windows (the kernel already blocks a non-root
+# kill from crossing users, so no cross-user kill ever lands — but the count is
+# wrong). Numeric euid, matched by both pgrep/pkill (-u) and ps (-u) below.
+MY_UID="$(id -u)"
+
 # --------------------------------------------------------------------------
 # .env loader — same shape as the repo-root startup.sh.
 # --------------------------------------------------------------------------
@@ -175,6 +182,28 @@ fi
 # --------------------------------------------------------------------------
 : "${TERM_PROFILE:=debug}"   # debug | release
 
+# --------------------------------------------------------------------------
+# Session-aware broker URL (multi-instance support — see repo-root setup.sh).
+#
+# The term connects to the broker at OBSERVER_TERM_BROKER_URL and, for the
+# controller pane, injects it (+ NOSTROMO_BROKER_MCP_URL) into the pty env so
+# `.mcp.json` resolves THIS session's broker port rather than a hardcoded 8910.
+# Derive it from BROKER_BIND (which .env sets per session) unless explicitly set.
+# A wildcard / empty bind host is reached over loopback.
+# --------------------------------------------------------------------------
+: "${BROKER_BIND:=127.0.0.1:8910}"
+_broker_host="${BROKER_BIND%:*}"
+_broker_port="${BROKER_BIND##*:}"
+case "$_broker_host" in
+  0.0.0.0|''|'::'|'[::]'|'*') _broker_host="127.0.0.1" ;;
+esac
+: "${OBSERVER_TERM_BROKER_URL:=http://$_broker_host:$_broker_port}"
+export OBSERVER_TERM_BROKER_URL
+# Pass the broker runtime dir through to the term (token + recent.json live here)
+# when a per-session instance overrides it; harmless when unset.
+[ -n "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-}" ] && export NOSTROMO_REVIEW_OBSERVER_TERM_DIR
+echo "term → broker at $OBSERVER_TERM_BROKER_URL"
+
 # Make sure the pty child can find `claude`. Prepend common bin dirs that
 # launchd/Finder (macOS) or a desktop launcher (Linux) doesn't include by
 # default. Non-existent dirs are skipped, so the macOS-only Homebrew paths are
@@ -206,17 +235,17 @@ fi
 # "[nostromo-term] <defunct>" in its parent's table until that parent exits, so
 # a plain pgrep over-reports live windows (measured: 2 windows counted as 3).
 if [ "$TERM_OS" = "linux" ]; then
-  # `grep -c` already prints 0 when nothing matches but EXITS 1, so use
-  # `|| true` — a `|| echo 0` here would emit a SECOND 0 and the resulting
-  # "0\n0" breaks the `-gt` test below with "integer expression expected".
-  RUNNING_BEFORE=$(ps -o stat= -C "$TERM_PROC_PATTERN" 2>/dev/null \
-    | grep -cv '^[[:space:]]*Z' || true)
+  # Own-uid live windows only. `ps` unions its selectors, so `-u "$MY_UID" -C
+  # pattern` would OR (over-select) — select by uid, then match comm exactly in
+  # awk and drop zombies. (comm truncates to 15 chars; "nostromo-term" is 13.)
+  RUNNING_BEFORE=$(ps -u "$MY_UID" -o stat=,comm= 2>/dev/null \
+    | awk -v p="$TERM_PROC_PATTERN" '$2==p && $1 !~ /^Z/' | wc -l | tr -d ' ')
 else
-  RUNNING_BEFORE=$(pgrep "${TERM_PGREP_OPT}c" "$TERM_PROC_PATTERN" 2>/dev/null || echo 0)
+  RUNNING_BEFORE=$(pgrep -u "$MY_UID" "${TERM_PGREP_OPT}c" "$TERM_PROC_PATTERN" 2>/dev/null || echo 0)
 fi
 if [ "$RESTART" = "1" ] && [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "--restart: killing $RUNNING_BEFORE existing term instance(s)…"
-  pkill "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null || true
+  pkill -u "$MY_UID" "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null || true
   sleep 0.3
 elif [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "$RUNNING_BEFORE term instance(s) already running — spawning one more (use --restart to replace)."

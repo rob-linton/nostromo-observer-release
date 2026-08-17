@@ -20,7 +20,14 @@ import 'src/ui/bus_sidebar.dart';
 import 'src/ui/mono_font.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
-const _brokerBaseUrl = 'http://127.0.0.1:8910';
+
+/// Broker base URL. Session-aware so multiple logged-in NOSTROMO instances can
+/// coexist on one host: `term/startup.sh` derives `OBSERVER_TERM_BROKER_URL`
+/// from `BROKER_BIND` (see repo-root `setup.sh` / `.env`), so each session's
+/// term talks to its own broker port instead of a shared 8910. Falls back to
+/// the single-instance default when the env var is absent (bare `flutter run`).
+final String _brokerBaseUrl =
+    Platform.environment['OBSERVER_TERM_BROKER_URL'] ?? 'http://127.0.0.1:8910';
 
 /// Where a controller pane spawns `claude` — this observer repo, where CLAUDE.md
 /// and the slash commands live. `term/startup.sh` exports OBSERVER_REPO_ROOT with
@@ -656,6 +663,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
           paneId: paneId,
           isController: widget.role == Role.controller,
           brokerToken: brokerToken,
+          brokerBaseUrl: _brokerBaseUrl,
         ),
         rows: _rows,
         columns: _cols,
@@ -1048,6 +1056,32 @@ class _TerminalScreenState extends State<TerminalScreen> {
       return KeyEventResult.handled;
     }
 
+    // ---- image paste: clipboard image → temp PNG → inject its path ----------
+    // xterm.dart's paste is text-only (it reads Clipboard.kTextPlain), so an
+    // IMAGE on the clipboard pastes nothing. Claude Code attaches a pasted /
+    // typed file path (identical to a Finder drag-drop), so on the paste combo
+    // we read the clipboard image ourselves, drop it to a temp PNG, and inject
+    // that path into the pty. macOS convention for image paste is Ctrl+V; we
+    // also accept ⌘V. When the clipboard holds NO image we return ignored so
+    // normal TEXT paste (⌘V) or the pty's own literal Ctrl+V runs unchanged.
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.keyV &&
+        (isCtrl || isMeta) &&
+        !isAlt &&
+        _pty != null) {
+      final imgPath = _extractClipboardImageToTempFile();
+      if (imgPath != null) {
+        // Inject the path (trailing space finalises the token) — do NOT submit,
+        // mirroring drag-drop so the user can add text before Enter.
+        _pty!.write(Uint8List.fromList(utf8.encode('$imgPath ')));
+        _broker?.shipUserInputMarker();
+        return KeyEventResult.handled;
+      }
+      // No image on the clipboard — let the default handler run (⌘V text paste
+      // on macOS, or the pty's own Ctrl+V on Linux).
+      return KeyEventResult.ignored;
+    }
+
     return KeyEventResult.ignored;
   }
 
@@ -1092,6 +1126,68 @@ class _TerminalScreenState extends State<TerminalScreen> {
     }
 
     return lines.join('\n');
+  }
+
+  /// If the OS clipboard holds an image, write it to a temp PNG and return the
+  /// absolute path; otherwise return null. Deliberately SYNCHRONOUS (runs a
+  /// short `osascript` / `xclip` probe) so the key handler can decide
+  /// handled-vs-ignored in the same turn — an async probe would let the default
+  /// text-paste fire first and double-paste. macOS is fully supported; Linux is
+  /// best-effort via xclip (X11) then wl-paste (Wayland). Any failure → null,
+  /// so paste silently falls back to the normal text path.
+  String? _extractClipboardImageToTempFile() {
+    try {
+      final path =
+          '${Directory.systemTemp.path}/observer-paste-${DateTime.now().millisecondsSinceEpoch}.png';
+      if (Platform.isMacOS) {
+        // Coerce the pasteboard to PNG and write it; `on error` fires when the
+        // clipboard has no image representation, leaving stdout != "OK".
+        final r = Process.runSync('osascript', [
+          '-e', 'try',
+          '-e', 'set pngData to (the clipboard as «class PNGf»)',
+          '-e',
+          'set fh to open for access (POSIX file "$path") with write permission',
+          '-e', 'set eof fh to 0',
+          '-e', 'write pngData to fh',
+          '-e', 'close access fh',
+          '-e', 'return "OK"',
+          '-e', 'on error',
+          '-e', 'try',
+          '-e', 'close access (POSIX file "$path")',
+          '-e', 'end try',
+          '-e', 'return "NOIMAGE"',
+          '-e', 'end try',
+        ]);
+        if (r.stdout.toString().trim() == 'OK') {
+          final f = File(path);
+          if (f.existsSync() && f.lengthSync() > 0) return path;
+        }
+        return null;
+      }
+      if (Platform.isLinux) {
+        // Raw bytes (stdoutEncoding: null) — a String decode corrupts the PNG.
+        for (final probe in <List<String>>[
+          ['xclip', '-selection', 'clipboard', '-t', 'image/png', '-o'],
+          ['wl-paste', '--type', 'image/png'],
+        ]) {
+          try {
+            final r = Process.runSync(probe.first, probe.sublist(1),
+                stdoutEncoding: null);
+            final out = r.stdout;
+            if (r.exitCode == 0 && out is List<int> && out.isNotEmpty) {
+              File(path).writeAsBytesSync(out);
+              return path;
+            }
+          } catch (_) {
+            // probe tool not installed — try the next one
+          }
+        }
+        return null;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Accumulate local keystrokes into a line; on Enter, treat the line as a new

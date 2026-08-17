@@ -12,8 +12,10 @@ fi
 # class it was written to catch. Keys are now LABELS (they survive restarts); this asserts every
 # key resolves to a pane the broker is actually holding.
 set -uo pipefail
-TOK=$(cat "$HOME/.observer-term-review/token" 2>/dev/null) || { echo "no broker token — cannot verify"; exit 2; }
-ROSTER=$(curl -s -m 6 -H "Authorization: Bearer $TOK" http://127.0.0.1:8910/panes 2>/dev/null) || true
+# Session-aware: honor the per-instance broker dir + URL (multi-instance support).
+TOK=$(cat "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-$HOME/.observer-term}/token" 2>/dev/null) || { echo "no broker token — cannot verify"; exit 2; }
+BROKER_URL="${OBSERVER_TERM_BROKER_URL:-http://127.0.0.1:8910}"
+ROSTER=$(curl -s -m 6 -H "Authorization: Bearer $TOK" "$BROKER_URL/panes" 2>/dev/null) || true
 [ -n "$ROSTER" ] || { echo "broker unreachable — cannot verify, not passing"; exit 2; }
 python3 - "$ROSTER" <<'PY'
 import json,sys
