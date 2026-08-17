@@ -123,6 +123,21 @@ class GlobalBusFeedCmd extends BrokerInbound {
   GlobalBusFeedCmd(this.event, this.roster);
 }
 
+/// Window-layout: the broker is saving a preset and wants this window's current
+/// geometry. The term reads it natively and replies via `sendGeometry(reqId)`.
+class QueryGeometryCmd extends BrokerInbound {
+  final int reqId;
+  QueryGeometryCmd(this.reqId);
+}
+
+/// Window-layout: apply a saved geometry to this window. `args` is already in
+/// the camelCase shape the native `applyGeometry` method expects, so main.dart
+/// can pass it straight through the window channel.
+class ApplyGeometryCmd extends BrokerInbound {
+  final Map<String, dynamic> args;
+  ApplyGeometryCmd(this.args);
+}
+
 class BrokerClient {
   final String baseUrl;
   final String token;
@@ -352,6 +367,24 @@ class BrokerClient {
                 .toList(),
           ));
           break;
+        case 'query_geometry':
+          _inbound.add(QueryGeometryCmd((msg['req_id'] as num?)?.toInt() ?? 0));
+          break;
+        case 'apply_geometry':
+          final d = (msg['display'] as Map?) ?? const {};
+          _inbound.add(ApplyGeometryCmd({
+            'displayId': (d['id'] as String?) ?? '',
+            'displayName': (d['name'] as String?) ?? '',
+            'displayWidth': (d['width'] as num?)?.toInt() ?? 0,
+            'displayHeight': (d['height'] as num?)?.toInt() ?? 0,
+            'xRel': (msg['x_rel'] as num?)?.toInt() ?? 0,
+            'yRel': (msg['y_rel'] as num?)?.toInt() ?? 0,
+            'w': (msg['w'] as num?)?.toInt() ?? 0,
+            'h': (msg['h'] as num?)?.toInt() ?? 0,
+            'absX': (msg['abs_x'] as num?)?.toInt() ?? 0,
+            'absY': (msg['abs_y'] as num?)?.toInt() ?? 0,
+          }));
+          break;
       }
     } catch (e) {
       // ignore: avoid_print
@@ -418,6 +451,105 @@ class BrokerClient {
   /// and drops it from this pane's undelivered queue.
   void sendBusAck(int id) {
     _trySendJson(jsonEncode({'type': 'bus_ack', 'id': id}), 'bus_ack');
+  }
+
+  /// Reply to a `QueryGeometry` with this window's native geometry. `nativeGeom`
+  /// is the map returned by the `getGeometry` window-channel method (camelCase);
+  /// this translates it to the broker's snake_case wire shape.
+  void sendGeometry(int reqId, Map<String, dynamic>? nativeGeom) {
+    final g = nativeGeom ?? const {};
+    Map<String, dynamic> fp(Object? v) {
+      final m = (v is Map) ? v : const {};
+      return {
+        'id': (m['id'] ?? '').toString(),
+        'name': (m['name'] ?? 'display').toString(),
+        'width': (m['width'] as num?)?.toInt() ?? 0,
+        'height': (m['height'] as num?)?.toInt() ?? 0,
+        'origin_x': (m['originX'] as num?)?.toInt() ?? 0,
+        'origin_y': (m['originY'] as num?)?.toInt() ?? 0,
+      };
+    }
+
+    _trySendJson(
+      jsonEncode({
+        'type': 'geometry',
+        'req_id': reqId,
+        'display': fp(g['display']),
+        'x_rel': (g['xRel'] as num?)?.toInt() ?? 0,
+        'y_rel': (g['yRel'] as num?)?.toInt() ?? 0,
+        'w': (g['w'] as num?)?.toInt() ?? 0,
+        'h': (g['h'] as num?)?.toInt() ?? 0,
+        'abs_x': (g['absX'] as num?)?.toInt() ?? 0,
+        'abs_y': (g['absY'] as num?)?.toInt() ?? 0,
+      }),
+      'geometry',
+    );
+  }
+
+  // ----- Window-layout presets (HTTP) -------------------------------------
+
+  /// List saved preset names + the active one:
+  /// `{ "presets": [..], "active": "work" | null }`.
+  Future<Map<String, dynamic>> listLayouts() async {
+    try {
+      final res =
+          await http.get(Uri.parse('$baseUrl/layouts'), headers: _jsonHeaders());
+      if (res.statusCode != 200) {
+        _logHttp('layouts', res);
+        return {'presets': <String>[], 'active': null};
+      }
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (e) {
+      // ignore: avoid_print
+      print('[broker] listLayouts error: $e');
+      return {'presets': <String>[], 'active': null};
+    }
+  }
+
+  /// Save the whole fleet's current arrangement as `name`. The broker asks
+  /// every connected pane for its geometry and writes the preset.
+  Future<bool> saveLayout(String name) async {
+    try {
+      final res = await http.post(
+        Uri.parse('$baseUrl/layouts/${Uri.encodeComponent(name)}/save'),
+        headers: _jsonHeaders(),
+      );
+      return res.statusCode == 200;
+    } catch (e) {
+      // ignore: avoid_print
+      print('[broker] saveLayout error: $e');
+      return false;
+    }
+  }
+
+  /// Apply preset `name` to the whole fleet — matching windows snap to their
+  /// saved display + position + size.
+  Future<bool> applyLayout(String name) async {
+    try {
+      final res = await http.post(
+        Uri.parse('$baseUrl/layouts/${Uri.encodeComponent(name)}/apply'),
+        headers: _jsonHeaders(),
+      );
+      return res.statusCode == 200;
+    } catch (e) {
+      // ignore: avoid_print
+      print('[broker] applyLayout error: $e');
+      return false;
+    }
+  }
+
+  Future<bool> deleteLayout(String name) async {
+    try {
+      final res = await http.delete(
+        Uri.parse('$baseUrl/layouts/${Uri.encodeComponent(name)}'),
+        headers: _jsonHeaders(),
+      );
+      return res.statusCode == 200;
+    } catch (e) {
+      // ignore: avoid_print
+      print('[broker] deleteLayout error: $e');
+      return false;
+    }
   }
 
   void shipResize(int cols, int rows) {

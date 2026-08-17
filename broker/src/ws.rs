@@ -63,6 +63,19 @@ pub enum TermToServer {
     BusAck {
         id: u64,
     },
+    /// Reply to `ServerToTerm::QueryGeometry`: this pane's current window
+    /// geometry. All coordinates are top-left global (native normalizes them).
+    /// Forwarded to the in-flight `save`-layout collector keyed by `req_id`.
+    Geometry {
+        req_id: u64,
+        display: crate::layout::DisplayFingerprint,
+        x_rel: i32,
+        y_rel: i32,
+        w: i32,
+        h: i32,
+        abs_x: i32,
+        abs_y: i32,
+    },
 }
 
 pub async fn ws_handler(
@@ -241,8 +254,38 @@ async fn handle_term_message(
                 pane.bus_queue_len.store(q.len(), Ordering::Relaxed);
             } // drop the bus_queue guard BEFORE building the roster (build_roster
               // is lock-free, but this keeps the no-reentrant-lock rule explicit).
-            // Roster-only refresh so every sidebar flips this pane's row QUEUED→ACK.
-            crate::bus::broadcast_global_feed(state, None, crate::bus::build_roster(&state.registry));
+              // Roster-only refresh so every sidebar flips this pane's row QUEUED→ACK.
+            crate::bus::broadcast_global_feed(
+                state,
+                None,
+                crate::bus::build_roster(&state.registry),
+            );
+        }
+        TermToServer::Geometry {
+            req_id,
+            display,
+            x_rel,
+            y_rel,
+            w,
+            h,
+            abs_x,
+            abs_y,
+        } => {
+            // Forward to the in-flight save collector, if one is still waiting.
+            // A reply that arrives after the collector's timeout finds nothing
+            // registered and is dropped — harmless.
+            if let Some(tx) = state.geometry_pending.get(&req_id) {
+                let _ = tx.send(crate::layout::GeometryReply {
+                    pane: pane.clone(),
+                    display,
+                    x_rel,
+                    y_rel,
+                    w,
+                    h,
+                    abs_x,
+                    abs_y,
+                });
+            }
         }
     }
     Ok(())

@@ -62,6 +62,24 @@ pub enum ServerToTerm {
         event: Option<BusEnvelopeSummary>,
         roster: Vec<PaneRosterSnapshot>,
     },
+    /// Window-layout: ask this pane to report its current window geometry. The
+    /// term replies `TermToServer::Geometry { req_id, .. }`. Display-only — the
+    /// term must NOT inject this into the pty.
+    QueryGeometry {
+        req_id: u64,
+    },
+    /// Window-layout: move/resize this pane's window to the saved frame. The
+    /// term resolves `display` against currently-connected displays (falling
+    /// back to `abs_x/abs_y` clamped on-screen if it's gone) and sets its frame.
+    ApplyGeometry {
+        display: crate::layout::DisplayFingerprint,
+        x_rel: i32,
+        y_rel: i32,
+        w: i32,
+        h: i32,
+        abs_x: i32,
+        abs_y: i32,
+    },
 }
 
 pub type PaneId = Uuid;
