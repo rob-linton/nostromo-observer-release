@@ -65,13 +65,6 @@ body::before {
   white-space: nowrap;
 }
 .brand .sub { color: var(--green-dim); letter-spacing: 2px; font-weight: 400; font-size: 12px; }
-.emblem {
-  color: var(--green-dim);
-  font-size: 10px;
-  line-height: 1;
-  white-space: pre;
-  text-shadow: var(--glow);
-}
 
 /* NOSTROMO scanline wordmark — the same treatment as the term sidebar logo:
    bright phosphor glyphs cut by dark horizontal scanlines, with a green glow.
@@ -168,10 +161,12 @@ body::before {
 .rail { display: none; }
 .app.rail-show .rail { display: flex; }
 .rail-close { display: none; }   /* desktop: use the topbar toggle */
-.rail-emblem {
-  margin: 0; padding: 8px 8px 4px;
-  color: var(--green-dim); font-size: 9px; line-height: 1.05;
-  white-space: pre; text-align: center; text-shadow: var(--glow);
+.rail-wordmark {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  margin: 10px auto 6px;
+  font-size: 26px;
 }
 .rail-h { color: var(--green-dim); letter-spacing: 2px; font-size: 10px; padding: 4px 10px; }
 .rail-bus { border-top: 1px solid var(--green-deep); border-bottom: 1px solid var(--green-deep); padding-bottom: 6px; }
@@ -445,7 +440,6 @@ body::before {
   padding: 26px 26px 22px;
   box-shadow: 0 0 30px rgba(51,255,102,.06), inset 0 0 60px rgba(51,255,102,.03);
 }
-.login .emblem { display: block; text-align: center; margin-bottom: 14px; }
 .login h1 { text-align: center; margin: 0 0 6px; }
 .login .wordmark { font-size: 38px; }
 .login .tagline { text-align: center; color: var(--green-dim); font-size: 11px; letter-spacing: 2px; margin-bottom: 20px; }
