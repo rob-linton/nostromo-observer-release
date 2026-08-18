@@ -116,21 +116,17 @@ class _LayoutPickerDialogState extends State<_LayoutPickerDialog> {
     });
     final res = await widget.apply(name);
     if (!mounted) return;
+    if (res != null) {
+      // Success — the windows have snapped; dismiss the picker so the operator
+      // sees the result immediately (the moved/saved/live counts are still
+      // logged broker-side for a partial-fleet diagnosis).
+      Navigator.of(context).pop();
+      return;
+    }
+    // Failure — keep the dialog open so the operator can retry.
     setState(() {
       _busy = false;
-      if (res == null) {
-        _status = 'Apply failed.';
-      } else {
-        // moved < saved-entries means some saved windows have no live pane
-        // (killed / relaunched / stale binary) — the usual reason apply
-        // "didn't move all the windows".
-        final applied = res['applied'] ?? 0;
-        final entries = res['entries'] ?? 0;
-        final present = res['panes_present'] ?? 0;
-        _status = 'Applied “$name” — moved $applied of $entries saved '
-            'window(s); $present live.';
-        _active = name;
-      }
+      _status = 'Apply failed.';
     });
   }
 
