@@ -20,6 +20,10 @@ const ledtext = $('ledtext');
 const clientsBar = $('clients');
 const traffic = $('traffic');
 const roster = $('roster');
+// Focus view: fit at most this many rows to the stage height at a readable
+// font; taller panes (the forced-tall ~200-row terminal) overflow and the stage
+// scrolls vertically instead of shrinking the font to an unreadable size.
+const FOCUS_TARGET_ROWS = 42;
 const busFill = $('bus-fill');
 const busRate = $('bus-rate');
 const rosterH = $('roster-h');
@@ -321,12 +325,18 @@ function updatePauseBadge() {
 
 // ---- view / layout ----------------------------------------------------
 
-function focusPane(id) { activeId = id; focusMode = true; userFont = null; applyView(); }
+function focusPane(id) { activeId = id; focusMode = true; userFont = null; applyView(); scheduleFocusToLive(); }
 function backToGrid() { focusMode = false; applyView(); }
 function setActive(id) {
   activeId = id; userFont = null; applyView();
   const p = panes.get(id);
   if (p) try { p.term.refresh(0, p.term.rows - 1); } catch (_) {}
+  scheduleFocusToLive();
+}
+// After a focus (re)layout settles, pin the view to the bottom (live) so a
+// tall pane opens on the input/latest, not the banner at the top.
+function scheduleFocusToLive() {
+  requestAnimationFrame(() => requestAnimationFrame(() => { try { focusToLive(); } catch (_) {} }));
 }
 function nextPane() { cyclePane(1); }
 function prevPane() { cyclePane(-1); }
@@ -435,7 +445,9 @@ function layoutFocus(p) {
     const availH = focusStage.clientHeight;
     const renderedH = elem.offsetHeight;
     if (!availH || !renderedH) { retryLayout(); return; }
-    fs = clamp(Math.round(cur * availH / renderedH), 7, 28);
+    const rows = p.term.rows || 24;
+    const visRows = Math.min(rows, FOCUS_TARGET_ROWS);
+    fs = clamp(Math.round(cur * availH / renderedH * rows / visRows), 7, 28);
   }
   if (p.term.options.fontSize !== fs) { p.term.options.fontSize = fs; retryLayout(); return; }
   // Give the wrapper a DEFINITE size matching the terminal so the scroll extent
