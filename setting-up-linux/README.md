@@ -470,7 +470,88 @@ pkill -x nostromo-broker ; pkill -x nostromo-observ ; pkill -x nostromo-term ; p
 
 ---
 
-## 9. Final verification checklist
+## 9. XFCE desktop — panel + background color
+
+This login runs an **XFCE** desktop (over X11/xrdp). Two deliberate customizations:
+a solid dark desktop background and a two-panel layout. Both live in xfconf under
+`~/.config/xfce4/xfconf/xfce-perchannel-xml/` and need a running XFCE session
+(`export DISPLAY=:1.0` first).
+
+### 9a. Desktop background — solid `#1E1E1E`
+
+Background style is **solid color, no image**: `color-style=0` (solid),
+`image-style=0` (None), `color1 = #1E1E1E` (RGBA `0.117647, 0.117647, 0.117647,
+1.0` — i.e. RGB 30,30,30, a dark grey matching the dark theme).
+
+**GUI way:** right-click desktop → *Desktop Settings* → *Background* tab → set
+*Style* to **None** (solid color) and the color to `#1E1E1E`.
+
+**Scripted way** (applies to every monitor/workspace backdrop that exists):
+```bash
+export DISPLAY=:1.0
+for cs in $(xfconf-query -c xfce4-desktop -l | grep -E '/color-style$'); do
+  base=${cs%/color-style}
+  xfconf-query -c xfce4-desktop -p "$base/color-style" -s 0            # solid
+  xfconf-query -c xfce4-desktop -p "$base/image-style" -s 0            # no image
+  xfconf-query -c xfce4-desktop -p "$base/color1" \
+    -t double -t double -t double -t double \
+    -s 0.117647 -s 0.117647 -s 0.117647 -s 1.0 2>/dev/null || true     # #1E1E1E
+done
+```
+Verify: `xfconf-query -c xfce4-desktop -p /backdrop/screen0/<monitor>/workspace0/color1`
+returns the four `0.117647…/1.0` values (list monitors with
+`xfconf-query -c xfce4-desktop -l | grep color1`).
+
+### 9b. Panel layout — top bar + bottom autohide dock
+
+`dark-mode = true`, and **two panels**:
+
+- **panel-1 — top bar:** `position p=6` (top edge), `length=100` (full width),
+  `size=43`px, `icon-size=24`, `nrows=1`, position-locked. Plugins, left→right:
+  applications-menu, tasklist (window buttons), workspace pager, PulseAudio,
+  power-manager, notifications, clock, and **system monitors** — systemload,
+  cpugraph, fsguard — plus a screenshooter and the actions (log-out) button.
+- **panel-2 — bottom dock:** `position p=10` (bottom, centered), `autohide-behavior=1`
+  (intelligent autohide), `length=1` (shrinks to content), `size=48`px. Holds
+  show-desktop, a row of app launchers, and a directory menu.
+
+**Panel geometry** (the non-default choices) via xfconf-query:
+```bash
+export DISPLAY=:1.0
+xfconf-query -c xfce4-panel -p /panels/dark-mode          -s true
+# panel-1 (top bar)
+xfconf-query -c xfce4-panel -p /panels/panel-1/position   -s 'p=6;x=0;y=0'
+xfconf-query -c xfce4-panel -p /panels/panel-1/length     -t uint -s 100
+xfconf-query -c xfce4-panel -p /panels/panel-1/size       -t uint -s 43
+xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size  -t uint -s 24
+# panel-2 (bottom autohide dock)
+xfconf-query -c xfce4-panel -p /panels/panel-2/position          -s 'p=10;x=0;y=0'
+xfconf-query -c xfce4-panel -p /panels/panel-2/size              -t uint -s 48
+xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -t uint -s 1
+xfce4-panel -r     # reload the panel to apply
+```
+
+**Exact layout (plugins + launcher targets):** the reliable way to reproduce the
+*full* arrangement (all ~27 plugins in order, plus the launchers' app targets) is
+to replicate the two config locations from a reference login and reload — do this
+as yourself, matching your own launcher apps:
+```bash
+# on the REFERENCE login: tar czf /tmp/xfce-panel.tgz \
+#   -C ~/.config/xfce4 panel xfconf/xfce-perchannel-xml/xfce4-panel.xml
+# on the NEW login: extract into ~/.config/xfce4/ then:  xfce4-panel -r
+```
+The `panel/` dir holds each launcher's `.desktop` — the referenced apps must be
+installed for those icons to work. Otherwise just rebuild via right-click panel →
+*Panel* → *Preferences* following the layout above. (These are non-secret desktop
+config; the guide describes them rather than shipping the files — copy them
+yourself if you want a byte-exact panel.)
+
+Verify: the top bar shows the system-monitor plugins (CPU graph, load, disk
+guard); the bottom dock autohides and reveals launchers on hover.
+
+---
+
+## 10. Final verification checklist
 
 [Operational commands omitted from the review edition.]
 
