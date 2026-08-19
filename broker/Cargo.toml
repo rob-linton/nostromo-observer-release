@@ -37,10 +37,15 @@ hex = "0.4"
 rmcp = { version = "1", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
 tokio-util = "0.7"
 schemars = "0.8"
+# HTTP client for the OAuth usage/profile/refresh endpoints (account-usage panel
+# + failover). Kept on the default (native-tls) backend it already used as a
+# dev-dependency so the resolved dep tree — which already builds on this Rust
+# 1.93 toolchain — is unchanged (avoids the MSRV surprise a TLS-backend swap
+# could introduce).
+reqwest = { version = "0.12", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3"
-reqwest = { version = "0.12", features = ["json"] }
 tokio-tungstenite = "0.24"
 # test-util enables tokio::time::pause / start_paused for the bus enter-flush tests.
 tokio = { version = "1", features = ["full", "test-util"] }

@@ -70,6 +70,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/layouts/:name/save", post(layout_save))
         .route("/layouts/:name/apply", post(layout_apply))
         .route("/layouts/:name", delete(layout_delete))
+        .route("/usage", get(usage_get))
+        .route("/usage/swap", post(usage_swap))
+        .route("/usage/autoswap", post(usage_autoswap))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -625,6 +628,48 @@ async fn layout_delete(
     store.save()?;
     tracing::info!(preset = %name, removed, "layout delete");
     Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+// ----- /usage -------------------------------------------------------------
+//
+// Per-account Max-plan usage + failover controls. The poller (`usage.rs`) keeps
+// `state.usage` fresh; these endpoints expose it (derived numbers only, never
+// tokens) and let the controller trigger a manual swap / toggle auto-swap.
+
+async fn usage_get(State(state): State<AppState>) -> Json<Value> {
+    let accounts = (*state.usage.load_full()).clone();
+    Json(json!({
+        "autoswap": state.usage_autoswap.load(Ordering::Relaxed),
+        "accounts": accounts,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SwapBody {
+    target_key: String,
+}
+
+async fn usage_swap(
+    State(state): State<AppState>,
+    Json(body): Json<SwapBody>,
+) -> AppResult<Json<Value>> {
+    crate::usage::perform_swap(&state, &body.target_key).await?;
+    crate::usage::broadcast_usage_feed(&state);
+    Ok(Json(json!({ "ok": true, "active": body.target_key })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoswapBody {
+    enabled: bool,
+}
+
+async fn usage_autoswap(
+    State(state): State<AppState>,
+    Json(body): Json<AutoswapBody>,
+) -> Json<Value> {
+    state.usage_autoswap.store(body.enabled, Ordering::Relaxed);
+    crate::usage::broadcast_usage_feed(&state);
+    Json(json!({ "ok": true, "autoswap": body.enabled }))
 }
 
 // ----- helpers ------------------------------------------------------------

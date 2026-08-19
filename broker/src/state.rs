@@ -6,12 +6,14 @@ use crate::layout::{GeometryReply, LayoutStore};
 use crate::registry::Registry;
 use crate::time_util::now_millis;
 
+use crate::usage::{UsageConfig, UsageStore, Vault};
+
 use anyhow::Context;
 use dashmap::DashMap;
 use rand::RngCore;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
@@ -35,6 +37,24 @@ pub struct AppStateInner {
     pub geometry_pending: DashMap<u64, mpsc::UnboundedSender<GeometryReply>>,
     /// Monotonic source of `QueryGeometry` request ids.
     pub geometry_req_seq: AtomicU64,
+
+    // ---- account usage / failover (see `usage.rs`) ----
+    /// Latest per-account usage snapshot, broadcast to the controller sidebar.
+    /// Lock-free swap so the poller, the `/usage` route, and the broadcaster
+    /// share it without contention.
+    pub usage: UsageStore,
+    /// Immutable (post-load) usage/failover config.
+    pub usage_config: UsageConfig,
+    /// Per-account OAuth vault (holds refresh tokens — 0600 on disk, never
+    /// serialized outward). Behind a Mutex so the poller and swap handlers
+    /// serialize cleanly.
+    pub usage_vault: Mutex<Vault>,
+    /// Failover toggle. Default = `usage_config.autoswap_default` (false).
+    pub usage_autoswap: AtomicBool,
+    /// Epoch ms of the last credential swap (anti-thrash cooldown).
+    pub usage_last_swap_ms: AtomicI64,
+    /// Shared HTTP client for the OAuth endpoints.
+    pub usage_http: reqwest::Client,
 }
 
 impl std::ops::Deref for AppState {
@@ -64,6 +84,11 @@ impl AppState {
         let bus = Bus::new(dir.clone());
         let layouts = LayoutStore::load();
 
+        let usage_config = UsageConfig::load();
+        let usage_vault = Vault::load();
+        let usage_autoswap = AtomicBool::new(usage_config.autoswap_default);
+        let usage_http = crate::usage::build_client();
+
         Ok(AppState {
             inner: Arc::new(AppStateInner {
                 registry: Registry::new(),
@@ -75,6 +100,12 @@ impl AppState {
                 layouts: Mutex::new(layouts),
                 geometry_pending: DashMap::new(),
                 geometry_req_seq: AtomicU64::new(1),
+                usage: UsageStore::from_pointee(Vec::new()),
+                usage_config,
+                usage_vault: Mutex::new(usage_vault),
+                usage_autoswap,
+                usage_last_swap_ms: AtomicI64::new(0),
+                usage_http,
             }),
         })
     }
@@ -95,6 +126,12 @@ impl AppState {
                 layouts: Mutex::new(LayoutStore::default()),
                 geometry_pending: DashMap::new(),
                 geometry_req_seq: AtomicU64::new(1),
+                usage: UsageStore::from_pointee(Vec::new()),
+                usage_config: UsageConfig::default(),
+                usage_vault: Mutex::new(Vault::default()),
+                usage_autoswap: AtomicBool::new(false),
+                usage_last_swap_ms: AtomicI64::new(0),
+                usage_http: crate::usage::build_client(),
             }),
         }
     }

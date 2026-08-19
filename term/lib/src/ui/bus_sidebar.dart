@@ -55,6 +55,11 @@ class BusSidebarModel extends ChangeNotifier {
   bool booted = false;
   String? selfPaneId;
 
+  /// Per-account Max usage for the ACCOUNTS panel (controller window only) and
+  /// the current failover-toggle state. Fed by `UsageFeedCmd`.
+  List<AccountUsage> usage = const [];
+  bool autoswap = false;
+
   /// This pane's label + whether to show fleet-wide traffic. The controller
   /// sees EVERY event (`fleetView = true`); a worker's TRAFFIC LOG shows only
   /// events targeting itself. (The ROSTER is always fleet-wide regardless.)
@@ -135,6 +140,14 @@ class BusSidebarModel extends ChangeNotifier {
       eventSeq++;
     }
     _recomputeTags();
+    notifyListeners();
+  }
+
+  /// Ingest a per-account usage snapshot (controller ACCOUNTS panel). Display
+  /// only — nothing is written to the pty.
+  void ingestUsage(UsageFeedCmd feed) {
+    usage = feed.accounts;
+    autoswap = feed.autoswap;
     notifyListeners();
   }
 
@@ -227,12 +240,23 @@ class BusSidebar extends StatefulWidget {
   /// TRAFFIC LOG wraps payloads onto multiple lines and shows the full text.
   /// When false (docked) the log rows stay compact single-line clipped.
   final bool expanded;
+
+  /// Controller-only failover controls (ACCOUNTS panel). Null on worker panes.
+  final ValueChanged<bool>? onSetAutoSwap;
+  final ValueChanged<String>? onSwapAccount;
+
+  /// Toggle an account's auto-swap eligibility: `(accountKey, enabled)`.
+  final void Function(String accountKey, bool enabled)? onSetAccountEnabled;
+
   const BusSidebar(
       {super.key,
       required this.model,
       required this.role,
       required this.label,
-      this.expanded = false});
+      this.expanded = false,
+      this.onSetAutoSwap,
+      this.onSwapAccount,
+      this.onSetAccountEnabled});
 
   @override
   State<BusSidebar> createState() => _BusSidebarState();
@@ -383,6 +407,7 @@ class _BusSidebarState extends State<BusSidebar>
         _ruleW(),
         _line('NODE ${widget.label} · $roleStr', color: _base),
         _uplink(connected),
+        ..._accountsSection(),
         _ruleW(),
         _line('> TRAFFIC LOG', color: _bright, size: 10),
         Expanded(child: _logView()),
@@ -414,6 +439,187 @@ class _BusSidebarState extends State<BusSidebar>
     final bar = '█' * on + '░' * (cells - on);
     return _line('BUS $bar ${rate.toString().padLeft(2)}/h',
         color: connected ? _base : _red);
+  }
+
+  // ---- ACCOUNTS / USAGE panel (controller window only) ---------------------
+
+  /// Utilization threshold at which a swap is suggested. Display-only — the
+  /// broker owns the authoritative trigger (usage_config.swap_threshold_pct).
+  static const double _swapThreshold = 90.0;
+
+  List<Widget> _accountsSection() {
+    final m = widget.model;
+    // Controller-only, and only once we have data. Workers never see it.
+    if (widget.role != Role.controller || m.usage.isEmpty) return const [];
+
+    AccountUsage? active;
+    for (final a in m.usage) {
+      if (a.isActive) active = a;
+    }
+    final activeUtil = active == null ? 0.0 : _maxUtil(active);
+    final suggest = activeUtil >= _swapThreshold;
+
+    final rows = <Widget>[
+      _ruleW(),
+      Row(
+        children: [
+          Expanded(child: _line('> ACCOUNTS', color: _bright, size: 10)),
+          // Same pill style + width as the ACTIVATE buttons. Color-coded so the
+          // current failover mode is obvious: green = MANUAL (safe default),
+          // amber = AUTO (armed — will swap on its own).
+          _pillButton(
+            label: m.autoswap ? 'AUTO' : 'MANUAL',
+            color: m.autoswap ? _amber : _base,
+            onTap: () => widget.onSetAutoSwap?.call(!m.autoswap),
+          ),
+        ],
+      ),
+    ];
+    if (suggest && !m.autoswap) {
+      rows.add(_line(
+          '  ! active ${activeUtil.toStringAsFixed(0)}% — tap ACTIVATE below',
+          color: _red,
+          size: 10));
+    }
+    for (var i = 0; i < m.usage.length; i++) {
+      // A dotted rule BETWEEN accounts — not above the first (the ACCOUNTS
+      // header sits there) and not after the last (a rule already precedes the
+      // TRAFFIC LOG section below).
+      if (i > 0) rows.add(_ruleW());
+      rows.add(_accountRow(m.usage[i]));
+    }
+    return rows;
+  }
+
+  double _maxUtil(AccountUsage a) =>
+      a.fiveHour.utilization > a.sevenDay.utilization
+          ? a.fiveHour.utilization
+          : a.sevenDay.utilization;
+
+  Widget _accountRow(AccountUsage a) {
+    final marker = a.isActive ? '◉' : '·';
+    final markerColor = a.isActive ? _bright : _dim;
+    // Every account except the currently-active one (and dead-token ones that
+    // need a re-login) gets ENABLED/DISABLED + ACTIVATE buttons.
+    final canActivate = !a.isActive && a.state != 'needs_login';
+    // Minimal top padding — the dotted rule between accounts (added in
+    // _accountsSection) provides the separation now.
+    return Padding(
+      padding: const EdgeInsets.only(top: 3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              // The ◉ marker (bright) + top-of-list position already mark the
+              // active account, so no separate "active" label is needed.
+              _line(' $marker ', color: markerColor, size: 11),
+              Expanded(
+                child: _line(a.label,
+                    color: a.isActive ? _bright : _base, size: 11)),
+              _stateChip(a),
+            ],
+          ),
+          // Buttons on their own line, right-justified, between the email and
+          // the usage bars: ENABLED/DISABLED (auto eligibility) then ACTIVATE.
+          if (canActivate)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  _enabledButton(a),
+                  const SizedBox(width: 6),
+                  _activateButton(a),
+                ],
+              ),
+            ),
+          _usageBar('5h', a.fiveHour),
+          _usageBar('7d', a.sevenDay),
+        ],
+      ),
+    );
+  }
+
+  /// Auto-swap eligibility toggle. DISABLED excludes this account from auto
+  /// target selection; manual ACTIVATE still works either way.
+  Widget _enabledButton(AccountUsage a) => _pillButton(
+        label: a.autoEnabled ? 'ENABLED' : 'DISABLED',
+        color: a.autoEnabled ? _base : _dim,
+        onTap: () =>
+            widget.onSetAccountEnabled?.call(a.accountKey, !a.autoEnabled),
+      );
+
+  Widget _activateButton(AccountUsage a) => _pillButton(
+        label: 'ACTIVATE',
+        color: _amber,
+        onTap: () => widget.onSwapAccount?.call(a.accountKey),
+      );
+
+  /// A fixed-width, bordered, opaque-hit, cursor-changing pill button. Shared by
+  /// the ACTIVATE buttons and the AUTO/MANUAL toggle so they match in width and
+  /// style. The opaque hit area (not a bare GestureDetector-around-Text) makes
+  /// the WHOLE box clickable — the fix for the original "not clickable" bug where
+  /// default deferToChild hit-testing only registered taps on a 9px text's ink.
+  Widget _pillButton({
+    required String label,
+    required Color color,
+    required VoidCallback? onTap,
+  }) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          width: 76,
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(border: Border.all(color: color, width: 1)),
+          child: Text(label, style: _style(color: color, size: 9, glow: 4)),
+        ),
+      ),
+    );
+  }
+
+  Widget _stateChip(AccountUsage a) {
+    switch (a.state) {
+      case 'needs_login':
+        return _line('LOGIN?', color: _red, size: 10);
+      case 'stale':
+        return _line('~stale', color: _amber, size: 10);
+      case 'error':
+        return _line('!err', color: _red, size: 10);
+      default:
+        return const SizedBox.shrink();
+    }
+  }
+
+  Widget _usageBar(String tag, UsageWindow w) {
+    const cells = 8;
+    final on = ((w.utilization / 100).clamp(0.0, 1.0) * cells).round();
+    final bar = '█' * on + '░' * (cells - on);
+    final color = w.utilization >= 90
+        ? _red
+        : (w.utilization >= 70 ? _amber : _base);
+    final reset = _countdown(w.resetsAtMs);
+    final pct = w.utilization.toStringAsFixed(0).padLeft(3);
+    return _line('   $tag $bar $pct% $reset', color: color, size: 10);
+  }
+
+  /// Compact "time until reset" from an epoch-ms instant. Re-rendered every
+  /// second by the existing `_clock` timer, so it counts down live.
+  String _countdown(int? ms) {
+    if (ms == null) return '';
+    final rem = ms - DateTime.now().millisecondsSinceEpoch;
+    if (rem <= 0) return 'now';
+    final mins = rem ~/ 60000;
+    final d = mins ~/ 1440;
+    final h = (mins % 1440) ~/ 60;
+    final mm = mins % 60;
+    if (d > 0) return '${d}d${h}h';
+    if (h > 0) return '${h}h${mm}m';
+    return '${mm}m';
   }
 
   Widget _logView() {

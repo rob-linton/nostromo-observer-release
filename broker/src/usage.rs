@@ -1,0 +1,1444 @@
+//! Per-account Max-plan usage tracking + global account failover.
+//!
+//! Two capabilities, one module:
+//!
+//! 1. **Usage readout** (read-only): a background poller reads the OAuth token
+//!    from `~/.nostromo-review-agent/.credentials.json`, calls the (undocumented, beta)
+//!    `GET /api/oauth/usage` endpoint, and derives a per-account
+//!    [`AccountUsage`] (5-hour + weekly utilization + reset times). Accounts are
+//!    deduped by their real account identity (from `GET /api/oauth/profile`) so
+//!    several logins that resolve to the same account collapse to one row. The
+//!    result is broadcast to the controller's NOSTROMO-LINK sidebar.
+//!
+//! 2. **Account failover** (Phase 2): when the active account crosses a
+//!    threshold on the 5h or weekly window, swap the shared credentials file to
+//!    an account with headroom. Claude Code 2.1.235 re-reads the file on each
+//!    token acquisition, so every running session transparently moves to the new
+//!    account at its next turn (in-flight turns are unaffected). Default MANUAL:
+//!    the poller only *suggests* a swap; the operator taps to confirm. Automatic
+//!    mode performs it. Writes use Claude's own `proper-lockfile` mkdir-lock at
+//!    `${configDir}.lock` (an `flock` would NOT interlock).
+//!
+//! ## Safety invariants (see CLAUDE.md / the plan)
+//! - Determine the active login FRESH every cycle; **never refresh the active
+//!   account** (that would rotate Claude Code's live token dead). Only refresh
+//!   *inactive* accounts, whose refresh token the vault alone holds.
+//! - The vault ([`Vault`], `~/.nostromo-review-term/usage-accounts.json`, 0600) holds
+//!   secrets and is NEVER serialized outward. [`AccountUsage`] carries only
+//!   derived numbers + labels.
+
+use crate::state::{observer_term_dir, AppState};
+use crate::time_util::now_millis;
+
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+// ---- constants -----------------------------------------------------------
+
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
+/// Refresh endpoint: console is the classic host (still answers); platform is
+/// the newer one. We try console first, platform as fallback.
+const TOKEN_URL_PRIMARY: &str = "https://console.anthropic.com/v1/oauth/token";
+const TOKEN_URL_FALLBACK: &str = "https://platform.claude.com/v1/oauth/token";
+/// Claude Code's public OAuth client id (unanimous across community sources).
+const OAUTH_CLIENT_ID: &str = "review-client";
+/// Beta header required on the resource endpoints (usage/profile). NOT sent on
+/// the token endpoint.
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+/// A browser-ish UA — the token host Cloudflare-blocks obviously-headless UAs.
+const USER_AGENT: &str = "claude-cli/2.1.235 (nostromo-usage)";
+
+/// proper-lockfile default staleness: an existing lock dir older than this is
+/// assumed abandoned and stolen. Matches proper-lockfile's 10s default.
+const LOCK_STALE_MS: i64 = 10_000;
+const LOCK_MAX_TRIES: u32 = 6;
+
+// ---- config --------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct UsageConfig {
+    /// Master enable for the whole feature (poller + panel).
+    pub enabled: bool,
+    /// How often to poll the usage endpoint. The endpoint itself rate-limits, so
+    /// keep this modest (default 180s).
+    pub usage_poll_interval_secs: u64,
+    /// Refresh an inactive account's access token when it's within this many
+    /// seconds of expiry (default 40 min).
+    pub refresh_margin_secs: i64,
+    /// Override the active-login credentials path. When absent, computed from
+    /// `CLAUDE_SECURESTORAGE_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` / `$HOME/.claude`.
+    pub credential_path: Option<String>,
+    /// Additional credential files to scan (rarely needed in the single-login
+    /// model — the active file is auto-captured).
+    pub extra_credential_paths: Vec<String>,
+    /// Per-account display-label overrides, keyed by `account_key` (account uuid).
+    pub labels: BTreeMap<String, String>,
+    /// Failover: swap when the active account crosses this utilization percent
+    /// on any `swap_windows` window.
+    pub swap_threshold_pct: f64,
+    /// Which windows arm the failover trigger.
+    pub swap_windows: Vec<String>,
+    /// Minimum seconds between swaps (anti-thrash).
+    pub swap_cooldown_secs: i64,
+    /// Initial value of the auto-swap toggle. Default false (manual).
+    pub autoswap_default: bool,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            usage_poll_interval_secs: 180,
+            refresh_margin_secs: 40 * 60,
+            credential_path: None,
+            extra_credential_paths: Vec::new(),
+            labels: BTreeMap::new(),
+            swap_threshold_pct: 90.0,
+            swap_windows: vec!["five_hour".into(), "seven_day".into()],
+            swap_cooldown_secs: 900,
+            autoswap_default: false,
+        }
+    }
+}
+
+impl UsageConfig {
+    fn path() -> anyhow::Result<PathBuf> {
+        Ok(observer_term_dir()?.join("usage-config.json"))
+    }
+
+    /// Load config from `~/.nostromo-review-term/usage-config.json`, falling back to
+    /// defaults, then apply env overrides. A corrupt file is treated as
+    /// defaults — usage config is convenience state, never worth crashing over.
+    pub fn load() -> Self {
+        let mut cfg = match Self::path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            Some(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                tracing::warn!("usage-config.json unreadable ({e}); using defaults");
+                Self::default()
+            }),
+            None => Self::default(),
+        };
+        if let Ok(v) = std::env::var("NOSTROMO_USAGE_ENABLED") {
+            cfg.enabled = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(v) = std::env::var("NOSTROMO_USAGE_POLL_SECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                cfg.usage_poll_interval_secs = n.max(10);
+            }
+        }
+        cfg
+    }
+
+    fn credential_path(&self) -> PathBuf {
+        if let Some(p) = &self.credential_path {
+            return expand_tilde(p);
+        }
+        claude_config_dir().join(".credentials.json")
+    }
+}
+
+/// Claude Code's config dir, computed the same way the binary does:
+/// `CLAUDE_SECURESTORAGE_CONFIG_DIR` (creds-only override) → `CLAUDE_CONFIG_DIR`
+/// → `$HOME/.claude`.
+fn claude_config_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("NOSTROMO_REVIEW_SECURE_DIR") {
+        return PathBuf::from(p);
+    }
+    if let Ok(p) = std::env::var("NOSTROMO_REVIEW_AGENT_DIR") {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(".nostromo-review-agent")
+}
+
+fn expand_tilde(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(p)
+}
+
+// ---- wire / display shape (SAFE — no secrets) ----------------------------
+
+/// One rate-limit window (5h or weekly).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// Utilization as a PERCENT (0..100). The endpoint returns e.g. `10.0` = 10%.
+    pub utilization: f64,
+    /// When this window resets, epoch ms (parsed from the endpoint's ISO string).
+    pub resets_at_ms: Option<i64>,
+}
+
+impl UsageWindow {
+    fn empty() -> Self {
+        Self {
+            utilization: 0.0,
+            resets_at_ms: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageState {
+    /// Freshly fetched this cycle.
+    Fresh,
+    /// Last fetch failed / token near expiry; showing last-known.
+    Stale,
+    /// The last call errored (auth/network); showing last-known if any.
+    Error,
+    /// The refresh token is dead/expired — the operator must log into this
+    /// account again to re-seed it.
+    NeedsLogin,
+}
+
+/// The per-account, deduped, outward-facing usage record. Serialized to the
+/// term over `ServerToTerm::UsageFeed` and exposed at `GET /usage`. Contains
+/// NO tokens — only derived numbers + labels.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountUsage {
+    /// Stable dedup key = account uuid from `/api/oauth/profile`.
+    pub account_key: String,
+    /// Human label: config override → display name → email → key prefix.
+    pub label: String,
+    pub email: Option<String>,
+    pub five_hour: UsageWindow,
+    pub seven_day: UsageWindow,
+    pub subscription_type: String,
+    /// True when this is the account currently in the live credentials file.
+    pub is_active: bool,
+    /// False when the operator has excluded this account from auto-swap target
+    /// selection (manual ACTIVATE still works). Positive sense for the UI.
+    pub auto_enabled: bool,
+    /// When these numbers were last successfully refreshed, epoch ms.
+    pub updated_at_ms: i64,
+    pub state: UsageState,
+}
+
+pub type UsageStore = ArcSwap<Vec<AccountUsage>>;
+
+// ---- vault (persisted, holds SECRETS — never serialized outward) ---------
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct VaultEntry {
+    pub account_key: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// The full `claudeAiOauth` object exactly as Claude Code stores it, so a
+    /// swap can write it back faithfully. SECRET.
+    #[serde(default)]
+    pub raw_oauth: serde_json::Value,
+    #[serde(default)]
+    pub expires_at_ms: i64,
+    #[serde(default)]
+    pub refresh_token_expires_at_ms: i64,
+    #[serde(default)]
+    pub subscription_type: String,
+    #[serde(default)]
+    pub last_seen_active_ms: i64,
+    #[serde(default)]
+    pub last_ok_ms: i64,
+    /// Operator opt-out: when true, auto-swap never selects this account as a
+    /// failover target (it's still usable via manual ACTIVATE). Stored in the
+    /// negative sense so the derived `Default`/absent-in-JSON value (false =
+    /// NOT excluded = enabled) keeps every account in the pool by default.
+    #[serde(default)]
+    pub excluded_from_auto: bool,
+}
+
+impl VaultEntry {
+    fn access_token(&self) -> Option<String> {
+        self.raw_oauth
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+    fn refresh_token(&self) -> Option<String> {
+        self.raw_oauth
+            .get("refreshToken")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Vault {
+    #[serde(default)]
+    pub accounts: BTreeMap<String, VaultEntry>,
+}
+
+impl Vault {
+    fn path() -> anyhow::Result<PathBuf> {
+        Ok(observer_term_dir()?.join("usage-accounts.json"))
+    }
+
+    pub fn load() -> Self {
+        match Self::path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            Some(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                tracing::warn!("usage-accounts.json unreadable ({e}); starting empty");
+                Self::default()
+            }),
+            None => Self::default(),
+        }
+    }
+
+    /// Atomic 0600 persist (tmp + fsync + rename), mirroring `LayoutStore::save`.
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = Self::path()?;
+        let dir = path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&dir)?;
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_string_pretty(self)?;
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+// ---- credentials-file parsing --------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CredsFile {
+    #[serde(rename = "claudeAiOauth")]
+    claude_ai_oauth: serde_json::Value,
+}
+
+/// The subset of `claudeAiOauth` we read directly. Never serialized outward.
+struct OAuthView {
+    access_token: String,
+    expires_at_ms: i64,
+    refresh_token_expires_at_ms: i64,
+    subscription_type: String,
+    raw: serde_json::Value,
+}
+
+fn read_creds(path: &std::path::Path) -> Option<OAuthView> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let parsed: CredsFile = serde_json::from_str(&s).ok()?;
+    let raw = parsed.claude_ai_oauth;
+    let access_token = raw.get("accessToken")?.as_str()?.to_string();
+    if access_token.is_empty() {
+        return None;
+    }
+    Some(OAuthView {
+        access_token,
+        expires_at_ms: raw.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0),
+        refresh_token_expires_at_ms: raw
+            .get("refreshTokenExpiresAt")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        subscription_type: raw
+            .get("subscriptionType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        raw,
+    })
+}
+
+// ---- HTTP responses ------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct UsageResponse {
+    #[serde(default)]
+    five_hour: Option<WindowRaw>,
+    #[serde(default)]
+    seven_day: Option<WindowRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowRaw {
+    #[serde(default)]
+    utilization: Option<f64>,
+    #[serde(default)]
+    resets_at: Option<String>,
+}
+
+impl WindowRaw {
+    fn to_window(&self) -> UsageWindow {
+        UsageWindow {
+            utilization: self.utilization.unwrap_or(0.0),
+            resets_at_ms: self.resets_at.as_deref().and_then(parse_rfc3339_ms),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileResponse {
+    #[serde(default)]
+    account: Option<ProfileAccount>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileAccount {
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    full_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefreshResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+}
+
+/// Parse an ISO-8601 / RFC3339 timestamp (with fractional seconds + offset, as
+/// the usage endpoint returns) into epoch milliseconds.
+fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    let dt = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
+    Some((dt.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+// ---- HTTP client ---------------------------------------------------------
+
+pub fn build_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_default()
+}
+
+async fn fetch_usage(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> anyhow::Result<UsageResponse> {
+    let resp = client
+        .get(USAGE_URL)
+        .bearer_auth(access_token)
+        .header("anthropic-beta", OAUTH_BETA)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("usage endpoint {}", resp.status());
+    }
+    Ok(resp.json::<UsageResponse>().await?)
+}
+
+async fn fetch_profile(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> anyhow::Result<ProfileAccount> {
+    let resp = client
+        .get(PROFILE_URL)
+        .bearer_auth(access_token)
+        .header("anthropic-beta", OAUTH_BETA)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("profile endpoint {}", resp.status());
+    }
+    let p = resp.json::<ProfileResponse>().await?;
+    p.account
+        .ok_or_else(|| anyhow::anyhow!("profile: no account"))
+}
+
+/// Refresh an access token from a refresh token. Tries the primary (console)
+/// host, then the fallback (platform). On success returns the refreshed
+/// response; the caller MUST persist any rotated `refresh_token`.
+async fn refresh_access(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> anyhow::Result<RefreshResponse> {
+    let body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": std::env::var("NOSTROMO_REVIEW_CLIENT_ID").unwrap_or_else(|_| OAUTH_CLIENT_ID.to_owned()),
+    });
+    let mut last_err = anyhow::anyhow!("no attempt");
+    for url in [TOKEN_URL_PRIMARY, TOKEN_URL_FALLBACK] {
+        match client.post(url).json(&body).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(resp.json::<RefreshResponse>().await?);
+                }
+                // 400 invalid_grant = a dead/rotated refresh token: no point
+                // trying the other host with the same token.
+                if status == reqwest::StatusCode::BAD_REQUEST {
+                    anyhow::bail!("refresh invalid_grant ({url})");
+                }
+                last_err = anyhow::anyhow!("refresh {status} ({url})");
+            }
+            Err(e) => last_err = anyhow::anyhow!("refresh transport {e} ({url})"),
+        }
+    }
+    Err(last_err)
+}
+
+// ---- account identity ----------------------------------------------------
+
+struct Identity {
+    account_key: String,
+    email: Option<String>,
+    display_name: Option<String>,
+}
+
+fn account_from_profile(p: ProfileAccount) -> Option<Identity> {
+    let account_key = p.uuid?;
+    Some(Identity {
+        account_key,
+        email: p.email,
+        display_name: p.display_name.or(p.full_name),
+    })
+}
+
+fn label_for(cfg: &UsageConfig, entry: &VaultEntry) -> String {
+    if let Some(l) = cfg.labels.get(&entry.account_key) {
+        return l.clone();
+    }
+    // Email is the account identity the operator recognizes — prefer it over the
+    // display name (which is often just a first name and ambiguous across
+    // accounts). Config override still wins above.
+    if let Some(e) = &entry.email {
+        if !e.is_empty() {
+            return e.clone();
+        }
+    }
+    if let Some(d) = &entry.display_name {
+        if !d.is_empty() {
+            return d.clone();
+        }
+    }
+    // Short key prefix as a last resort.
+    entry.account_key.chars().take(8).collect()
+}
+
+// ---- the poller ----------------------------------------------------------
+
+/// Background task: poll usage for every known account each interval, dedup by
+/// account, broadcast to the fleet, and (Phase 2) suggest/perform failover.
+pub async fn run_poller(state: AppState) {
+    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_ACCOUNTS").as_deref() == Ok("1")) { return; }
+    if !state.usage_config.enabled {
+        tracing::info!("usage poller disabled (usage_config.enabled=false)");
+        return;
+    }
+    let interval_secs = state.usage_config.usage_poll_interval_secs.max(10);
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Cache access_token → identity so we don't call /profile every cycle for a
+    // token we already resolved (identity is stable; the token rotates ~8h).
+    let mut ident_cache: std::collections::HashMap<String, Identity> =
+        std::collections::HashMap::new();
+    // First tick fires immediately — poll right away so the panel populates.
+    loop {
+        ticker.tick().await;
+        if let Err(e) = run_cycle(&state, &mut ident_cache).await {
+            tracing::warn!("usage poll cycle error: {e}");
+        }
+    }
+}
+
+async fn run_cycle(
+    state: &AppState,
+    ident_cache: &mut std::collections::HashMap<String, Identity>,
+) -> anyhow::Result<()> {
+    // 1. FRESH read of the active login + auto-capture into the vault.
+    let active_key = capture_active(state, ident_cache).await;
+
+    // 2. Poll usage for every known account, deduped by account_key.
+    let keys: Vec<String> = {
+        let vault = state.usage_vault.lock().await;
+        vault.accounts.keys().cloned().collect()
+    };
+
+    let mut results: Vec<AccountUsage> = Vec::new();
+    for key in keys {
+        let is_active = active_key.as_deref() == Some(key.as_str());
+        let usage = poll_one(state, &key, is_active, ident_cache).await;
+        results.push(usage);
+    }
+    // Deterministic order: active first, then by label (shared with the instant
+    // post-swap update so the ordering never jumps between the two).
+    sort_accounts(&mut results);
+
+    state.usage.store(std::sync::Arc::new(results.clone()));
+    broadcast_usage_feed(state);
+
+    // 3. Phase 2 — failover suggestion / auto-swap.
+    maybe_swap(state, &results, active_key.as_deref()).await;
+
+    Ok(())
+}
+
+/// Read the live credentials file fresh, resolve its account identity, and
+/// upsert it into the vault (the active account always gets the freshest
+/// tokens). Returns the active `account_key`, or None if no readable login.
+async fn capture_active(
+    state: &AppState,
+    ident_cache: &mut std::collections::HashMap<String, Identity>,
+) -> Option<String> {
+    let cfg = &state.usage_config;
+    let creds = read_creds(&cfg.credential_path())?;
+    let ident = resolve_identity(&state.usage_http, &creds.access_token, ident_cache).await?;
+    let account_key = ident.account_key.clone();
+
+    let mut vault = state.usage_vault.lock().await;
+    let entry = vault
+        .accounts
+        .entry(account_key.clone())
+        .or_insert_with(VaultEntry::default);
+    entry.account_key = account_key.clone();
+    entry.raw_oauth = creds.raw.clone();
+    entry.expires_at_ms = creds.expires_at_ms;
+    entry.refresh_token_expires_at_ms = creds.refresh_token_expires_at_ms;
+    entry.subscription_type = creds.subscription_type.clone();
+    entry.last_seen_active_ms = now_millis();
+    if entry.email.is_none() {
+        entry.email = ident.email.clone();
+    }
+    if entry.display_name.is_none() {
+        entry.display_name = ident.display_name.clone();
+    }
+    let _ = vault.save();
+    Some(account_key)
+}
+
+/// Resolve an access token to a stable account identity, caching the result.
+async fn resolve_identity(
+    client: &reqwest::Client,
+    access_token: &str,
+    cache: &mut std::collections::HashMap<String, Identity>,
+) -> Option<Identity> {
+    if let Some(id) = cache.get(access_token) {
+        return Some(Identity {
+            account_key: id.account_key.clone(),
+            email: id.email.clone(),
+            display_name: id.display_name.clone(),
+        });
+    }
+    let acct = fetch_profile(client, access_token).await.ok()?;
+    let ident = account_from_profile(acct)?;
+    cache.insert(
+        access_token.to_string(),
+        Identity {
+            account_key: ident.account_key.clone(),
+            email: ident.email.clone(),
+            display_name: ident.display_name.clone(),
+        },
+    );
+    Some(ident)
+}
+
+/// Poll usage for a single vaulted account. Uses the file token for the active
+/// account (never refreshes it); refreshes inactive accounts when near expiry.
+async fn poll_one(
+    state: &AppState,
+    account_key: &str,
+    is_active: bool,
+    ident_cache: &mut std::collections::HashMap<String, Identity>,
+) -> AccountUsage {
+    let cfg = &state.usage_config;
+    let client = &state.usage_http;
+
+    // Snapshot the vault entry (label/last-known) without holding the lock over
+    // the network calls.
+    let (entry, mut token) = {
+        let vault = state.usage_vault.lock().await;
+        let entry = vault.accounts.get(account_key).cloned().unwrap_or_default();
+        let token = entry.access_token();
+        (entry, token)
+    };
+    let last_known = last_known_usage(state, account_key).await;
+
+    // Decide which token to use.
+    let mut needs_login = false;
+    if is_active {
+        // Active account: use the file's token directly (never refresh here).
+        if let Some(creds) = read_creds(&cfg.credential_path()) {
+            token = Some(creds.access_token);
+        }
+    } else {
+        // Inactive: refresh if the cached access token is missing or near expiry.
+        let near_expiry = entry.expires_at_ms <= now_millis() + cfg.refresh_margin_secs * 1000;
+        if token.is_none() || near_expiry {
+            // Belt-and-braces: re-read the live file and resolve its identity
+            // RIGHT NOW — if this account just became the active login (operator
+            // switched mid-cycle), never refresh it; use the file token.
+            let live = read_creds(&cfg.credential_path());
+            let live_key = match &live {
+                Some(c) => resolve_identity(client, &c.access_token, ident_cache)
+                    .await
+                    .map(|i| i.account_key),
+                None => None,
+            };
+            if live_key.as_deref() == Some(account_key) {
+                token = live.map(|c| c.access_token);
+            } else if let Some(rt) = entry.refresh_token() {
+                match refresh_access(client, &rt).await {
+                    Ok(r) => {
+                        persist_refresh(state, account_key, &r).await;
+                        token = Some(r.access_token);
+                    }
+                    Err(e) => {
+                        tracing::debug!("refresh failed for {account_key}: {e}");
+                        needs_login = true;
+                    }
+                }
+            } else {
+                needs_login = true;
+            }
+        }
+    }
+
+    let label = label_for(cfg, &entry);
+    let email = entry.email.clone();
+    let subscription_type = entry.subscription_type.clone();
+    let auto_enabled = !entry.excluded_from_auto;
+
+    if needs_login {
+        return AccountUsage {
+            account_key: account_key.to_string(),
+            label,
+            email,
+            five_hour: last_known
+                .as_ref()
+                .map(|u| u.five_hour.clone())
+                .unwrap_or_else(UsageWindow::empty),
+            seven_day: last_known
+                .as_ref()
+                .map(|u| u.seven_day.clone())
+                .unwrap_or_else(UsageWindow::empty),
+            subscription_type,
+            is_active,
+            auto_enabled,
+            updated_at_ms: entry.last_ok_ms,
+            state: UsageState::NeedsLogin,
+        };
+    }
+
+    let Some(token) = token else {
+        return degraded(
+            account_key,
+            label,
+            email,
+            subscription_type,
+            is_active,
+            auto_enabled,
+            &last_known,
+        );
+    };
+
+    match fetch_usage(client, &token).await {
+        Ok(u) => {
+            let five = u
+                .five_hour
+                .map(|w| w.to_window())
+                .unwrap_or_else(UsageWindow::empty);
+            let seven = u
+                .seven_day
+                .map(|w| w.to_window())
+                .unwrap_or_else(UsageWindow::empty);
+            let now = now_millis();
+            {
+                let mut vault = state.usage_vault.lock().await;
+                if let Some(e) = vault.accounts.get_mut(account_key) {
+                    e.last_ok_ms = now;
+                }
+                let _ = vault.save();
+            }
+            AccountUsage {
+                account_key: account_key.to_string(),
+                label,
+                email,
+                five_hour: five,
+                seven_day: seven,
+                subscription_type,
+                is_active,
+                auto_enabled,
+                updated_at_ms: now,
+                state: UsageState::Fresh,
+            }
+        }
+        Err(e) => {
+            tracing::debug!("usage fetch failed for {account_key}: {e}");
+            degraded(
+                account_key,
+                label,
+                email,
+                subscription_type,
+                is_active,
+                auto_enabled,
+                &last_known,
+            )
+        }
+    }
+}
+
+/// Apply a successful refresh to the vault: patch the account's stored
+/// `raw_oauth` with the new access token, rotated refresh token, and new expiry,
+/// then persist. Shared by the poller and `perform_swap`.
+async fn persist_refresh(state: &AppState, account_key: &str, r: &RefreshResponse) {
+    let mut vault = state.usage_vault.lock().await;
+    if let Some(e) = vault.accounts.get_mut(account_key) {
+        if let Some(obj) = e.raw_oauth.as_object_mut() {
+            obj.insert(
+                "accessToken".into(),
+                serde_json::Value::String(r.access_token.clone()),
+            );
+            if let Some(new_rt) = &r.refresh_token {
+                obj.insert(
+                    "refreshToken".into(),
+                    serde_json::Value::String(new_rt.clone()),
+                );
+            }
+            if let Some(exp) = r.expires_in {
+                let new_exp = now_millis() + exp * 1000;
+                obj.insert(
+                    "expiresAt".into(),
+                    serde_json::Value::Number(new_exp.into()),
+                );
+                e.expires_at_ms = new_exp;
+            }
+        }
+    }
+    let _ = vault.save();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn degraded(
+    account_key: &str,
+    label: String,
+    email: Option<String>,
+    subscription_type: String,
+    is_active: bool,
+    auto_enabled: bool,
+    last_known: &Option<AccountUsage>,
+) -> AccountUsage {
+    AccountUsage {
+        account_key: account_key.to_string(),
+        label,
+        email,
+        five_hour: last_known
+            .as_ref()
+            .map(|u| u.five_hour.clone())
+            .unwrap_or_else(UsageWindow::empty),
+        seven_day: last_known
+            .as_ref()
+            .map(|u| u.seven_day.clone())
+            .unwrap_or_else(UsageWindow::empty),
+        subscription_type,
+        is_active,
+        auto_enabled,
+        updated_at_ms: last_known.as_ref().map(|u| u.updated_at_ms).unwrap_or(0),
+        state: UsageState::Stale,
+    }
+}
+
+async fn last_known_usage(state: &AppState, account_key: &str) -> Option<AccountUsage> {
+    state
+        .usage
+        .load()
+        .iter()
+        .find(|u| u.account_key == account_key)
+        .cloned()
+}
+
+// ---- broadcast -----------------------------------------------------------
+
+/// Push the current usage snapshot to EVERY connected pane (the term renders it
+/// only in the controller window). Modeled on `bus::broadcast_global_feed`:
+/// synchronous, non-blocking `try_send`, per-pane errors ignored.
+pub fn broadcast_usage_feed(state: &AppState) {
+    let accounts = (*state.usage.load_full()).clone();
+    let autoswap = state.usage_autoswap.load(Ordering::Relaxed);
+    let feed = crate::registry::ServerToTerm::UsageFeed { accounts, autoswap };
+    for pane in state.registry.iter() {
+        let _ = pane.try_send(feed.clone());
+    }
+}
+
+// ---- Phase 2: failover ---------------------------------------------------
+
+fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
+    let mut m = 0.0f64;
+    for w in windows {
+        let v = match w.as_str() {
+            "five_hour" => u.five_hour.utilization,
+            "seven_day" => u.seven_day.utilization,
+            _ => 0.0,
+        };
+        if v > m {
+            m = v;
+        }
+    }
+    m
+}
+
+/// Pick the auto-swap target for the current snapshot, or `None` for "no swap".
+/// Eligible = not the active account, not NeedsLogin (dead token), and not
+/// operator-DISABLED (`auto_enabled`). Two priorities:
+///
+/// 1. **PRIME a freshly-reset account.** If any eligible account has its WEEKLY
+///    (7d) window at 0%, swap to it IMMEDIATELY — even while the active account
+///    is well under the threshold. A Max weekly window starts ticking from the
+///    first use after a reset (not from the reset instant), so touching a 0%
+///    account as soon as its cap resets starts its clock while it holds a full
+///    weekly allowance (and staggers the fleet's reset times). Among several,
+///    the one with the most 5h headroom wins.
+/// 2. **RELIEVE the active account.** Otherwise, only when the active account is
+///    at/over the threshold, pick the MOST-EMPTY eligible account still below
+///    the threshold (lowest max utilization = most % free). As accounts fill
+///    past the threshold they drop out, so successive swaps work up from
+///    most-empty to least-empty automatically.
+fn select_swap_target<'a>(
+    results: &'a [AccountUsage],
+    active_key: &str,
+    threshold: f64,
+    windows: &[String],
+) -> Option<&'a AccountUsage> {
+    let eligible = |u: &&AccountUsage| {
+        u.account_key != active_key && u.state != UsageState::NeedsLogin && u.auto_enabled
+    };
+
+    // 1. Prime any freshly-reset (0% weekly) account, regardless of the active
+    //    account's utilization. Most 5h headroom wins among ties.
+    if let Some(t) = results
+        .iter()
+        .filter(eligible)
+        .filter(|u| u.seven_day.utilization <= 0.0)
+        .min_by(|a, b| {
+            a.five_hour
+                .utilization
+                .partial_cmp(&b.five_hour.utilization)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        return Some(t);
+    }
+
+    // 2. Relieve the active account only if it is at/over the threshold.
+    let active_util = results
+        .iter()
+        .find(|u| u.account_key == active_key)
+        .map(|a| max_util_over_windows(a, windows))
+        .unwrap_or(0.0);
+    if active_util < threshold {
+        return None;
+    }
+    results
+        .iter()
+        .filter(eligible)
+        .filter(|u| max_util_over_windows(u, windows) < threshold)
+        .min_by(|a, b| {
+            max_util_over_windows(a, windows)
+                .partial_cmp(&max_util_over_windows(b, windows))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+/// Evaluate the failover trigger. In manual mode we only surface a suggestion
+/// (via the log); in auto mode we perform the swap (cooldown-gated).
+async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Option<&str>) {
+    let cfg = &state.usage_config;
+    let Some(active_key) = active_key else { return };
+    let Some(target) = select_swap_target(
+        results,
+        active_key,
+        cfg.swap_threshold_pct,
+        &cfg.swap_windows,
+    ) else {
+        return;
+    };
+    let target_key = target.account_key.clone();
+    let target_label = target.label.clone();
+    let priming = target.seven_day.utilization <= 0.0;
+
+    if !state.usage_autoswap.load(Ordering::Relaxed) {
+        tracing::info!(
+            "manual mode — swap to {} suggested ({})",
+            target_label,
+            if priming {
+                "prime 0% weekly"
+            } else {
+                "relieve active"
+            }
+        );
+        return;
+    }
+
+    // Cooldown gate (anti-thrash).
+    let now = now_millis();
+    let last = state.usage_last_swap_ms.load(Ordering::Relaxed);
+    if last > 0 && now - last < cfg.swap_cooldown_secs * 1000 {
+        return;
+    }
+    match perform_swap(state, &target_key).await {
+        Ok(()) => tracing::info!(
+            "auto-swapped active account → {} ({})",
+            target_key,
+            if priming {
+                "prime 0% weekly"
+            } else {
+                "relieve active"
+            }
+        ),
+        Err(e) => tracing::warn!("auto-swap failed: {e}"),
+    }
+}
+
+/// Swap the live credentials file to `target_key`'s account, under Claude's own
+/// mkdir-lock, so every running session moves to it at its next turn. Callable
+/// from the poller (auto) and the route/WS handlers (manual).
+pub async fn perform_swap(state: &AppState, target_key: &str) -> anyhow::Result<()> {
+    let cfg = &state.usage_config;
+    let client = &state.usage_http;
+
+    // 1. Make sure the target has a fresh access token (it's inactive → safe to
+    //    refresh). We refresh outside the lock to keep the lock window tiny.
+    {
+        let entry = {
+            let vault = state.usage_vault.lock().await;
+            vault.accounts.get(target_key).cloned()
+        };
+        let Some(entry) = entry else {
+            anyhow::bail!("unknown target account {target_key}");
+        };
+        let near_expiry = entry.expires_at_ms <= now_millis() + cfg.refresh_margin_secs * 1000;
+        if near_expiry {
+            let Some(rt) = entry.refresh_token() else {
+                anyhow::bail!("target {target_key} has no refresh token — needs login");
+            };
+            let r = refresh_access(client, &rt).await?;
+            persist_refresh(state, target_key, &r).await;
+        }
+    }
+
+    // 2. Under Claude's mkdir-lock: capture the outgoing account fresh, then
+    //    atomically write the target's credentials.
+    let creds_path = cfg.credential_path();
+    let config_dir = claude_config_dir();
+    let target_oauth = {
+        let vault = state.usage_vault.lock().await;
+        vault
+            .accounts
+            .get(target_key)
+            .map(|e| e.raw_oauth.clone())
+            .ok_or_else(|| anyhow::anyhow!("target vanished from vault"))?
+    };
+
+    let lock = ClaudeLock::acquire(&config_dir)?;
+
+    // Capture the outgoing active account's freshest tokens into the vault
+    // BEFORE overwriting (so we never lose its rotated refresh token).
+    if let Some(outgoing) = read_creds(&creds_path) {
+        // We can only key it if we already know its identity; if not, we still
+        // keep the previous vault entry for it (captured while it was active).
+        let mut ident_cache = std::collections::HashMap::new();
+        if let Some(ident) =
+            resolve_identity(client, &outgoing.access_token, &mut ident_cache).await
+        {
+            let mut vault = state.usage_vault.lock().await;
+            let e = vault
+                .accounts
+                .entry(ident.account_key.clone())
+                .or_insert_with(VaultEntry::default);
+            e.account_key = ident.account_key.clone();
+            e.raw_oauth = outgoing.raw.clone();
+            e.expires_at_ms = outgoing.expires_at_ms;
+            e.refresh_token_expires_at_ms = outgoing.refresh_token_expires_at_ms;
+            e.subscription_type = outgoing.subscription_type.clone();
+            let _ = vault.save();
+        }
+    }
+
+    // Write the target credentials atomically at 0600.
+    let new_file = serde_json::json!({ "claudeAiOauth": target_oauth });
+    write_creds_atomic(&creds_path, &new_file)?;
+    drop(lock);
+
+    state
+        .usage_last_swap_ms
+        .store(now_millis(), Ordering::Relaxed);
+    // IMMEDIATE feedback: flip `is_active` on the current snapshot + rebroadcast
+    // so the panel's "active" tag jumps to the new account (and its ACTIVATE
+    // button disappears) right away, instead of looking dead until the next
+    // usage poll (up to `usage_poll_interval_secs` later — the "clicking does
+    // nothing" symptom). The next poll re-derives everything from the live file
+    // and confirms.
+    mark_active_now(state, target_key);
+    tracing::info!("swapped credentials → account {target_key}");
+    Ok(())
+}
+
+/// Flip `is_active` on the current usage snapshot to `active_key`, re-sort the
+/// SAME way the poll does (active first, then by label), and rebroadcast — so the
+/// just-activated account jumps to the top immediately instead of staying wherever
+/// it was until the next poll (which looked "weird": active account at the bottom).
+fn mark_active_now(state: &AppState, active_key: &str) {
+    let mut v = (*state.usage.load_full()).clone();
+    for a in v.iter_mut() {
+        a.is_active = a.account_key == active_key;
+    }
+    sort_accounts(&mut v);
+    state.usage.store(std::sync::Arc::new(v));
+    broadcast_usage_feed(state);
+}
+
+/// Set an account's auto-swap eligibility (the ENABLED/DISABLED toggle): persist
+/// `excluded_from_auto` in the vault, then flip `auto_enabled` on the current
+/// snapshot + rebroadcast so the pill updates instantly (ahead of the next poll).
+pub async fn set_account_auto(state: &AppState, account_key: &str, enabled: bool) {
+    {
+        let mut vault = state.usage_vault.lock().await;
+        if let Some(e) = vault.accounts.get_mut(account_key) {
+            e.excluded_from_auto = !enabled;
+        }
+        let _ = vault.save();
+    }
+    let mut v = (*state.usage.load_full()).clone();
+    for a in v.iter_mut() {
+        if a.account_key == account_key {
+            a.auto_enabled = enabled;
+        }
+    }
+    state.usage.store(std::sync::Arc::new(v));
+    broadcast_usage_feed(state);
+}
+
+/// The canonical account ordering: active first, then alphabetical by label.
+/// Shared by the poll cycle and `mark_active_now` so the list order never jumps
+/// between an instant swap update and the next full poll.
+fn sort_accounts(v: &mut [AccountUsage]) {
+    v.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+}
+
+fn write_creds_atomic(path: &std::path::Path, value: &serde_json::Value) -> anyhow::Result<()> {
+    // `with_extension` yields a sibling tmp file in the same directory, so the
+    // rename is atomic on the same filesystem.
+    let tmp = path.with_extension("json.nostromo.tmp");
+    let json = serde_json::to_string(value)?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// A cooperating replica of Claude Code's `proper-lockfile` mutex: an atomic
+/// `mkdir` of `${configDir}.lock`. `flock` would NOT interlock with Claude's
+/// refresh (orthogonal lock domains), so we must use the same mkdir directory.
+struct ClaudeLock {
+    path: PathBuf,
+}
+
+impl ClaudeLock {
+    fn acquire(config_dir: &std::path::Path) -> anyhow::Result<Self> {
+        // proper-lockfile uses `${realpath(configDir)}.lock`.
+        let canon = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+        let mut s = canon.into_os_string();
+        s.push(".lock");
+        let path = PathBuf::from(s);
+        for attempt in 0..LOCK_MAX_TRIES {
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Steal a stale lock (older than LOCK_STALE_MS).
+                    if let Ok(md) = std::fs::metadata(&path) {
+                        if let Ok(modified) = md.modified() {
+                            if let Ok(age) = modified.elapsed() {
+                                if age.as_millis() as i64 > LOCK_STALE_MS {
+                                    let _ = std::fs::remove_dir(&path);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // Back off (1s + attempt jitter) and retry.
+                    std::thread::sleep(Duration::from_millis(300 + 200 * attempt as u64));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("could not acquire claude credential lock at {:?}", path)
+    }
+}
+
+impl Drop for ClaudeLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+// ---- tests ---------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USAGE_SAMPLE: &str = include_str!("../tests/fixtures/oauth_usage.sample.json");
+    const PROFILE_SAMPLE: &str = include_str!("../tests/fixtures/oauth_profile.sample.json");
+
+    #[test]
+    fn parses_synthetic_usage_response() {
+        let u: UsageResponse = serde_json::from_str(USAGE_SAMPLE).expect("deserialize usage");
+        let five = u.five_hour.expect("five_hour present").to_window();
+        // utilization is a percent (0..100), resets_at parses to epoch ms.
+        assert!(five.utilization >= 0.0 && five.utilization <= 100.0);
+        assert!(five.resets_at_ms.is_some());
+        let seven = u.seven_day.expect("seven_day present").to_window();
+        assert!(seven.resets_at_ms.is_some());
+    }
+
+    #[test]
+    fn parses_synthetic_profile_response() {
+        let p: ProfileResponse = serde_json::from_str(PROFILE_SAMPLE).expect("deserialize profile");
+        let acct = account_from_profile(p.account.expect("account")).expect("identity");
+        assert!(!acct.account_key.is_empty(), "account_key = uuid");
+    }
+
+    #[test]
+    fn parses_rfc3339_with_micros_and_offset() {
+        let ms = parse_rfc3339_ms("2026-08-19T12:19:59.694650+00:00").expect("parse");
+        assert!(ms > 1_700_000_000_000, "epoch ms in the right ballpark");
+    }
+
+    #[test]
+    fn account_usage_never_serializes_a_token() {
+        // The outward shape must NEVER contain access/refresh tokens.
+        let u = AccountUsage {
+            account_key: "acc-uuid".into(),
+            label: "primary".into(),
+            email: Some("x@example.com".into()),
+            five_hour: UsageWindow {
+                utilization: 10.0,
+                resets_at_ms: Some(1_787_000_000_000),
+            },
+            seven_day: UsageWindow::empty(),
+            subscription_type: "max".into(),
+            is_active: true,
+            auto_enabled: true,
+            updated_at_ms: 1_787_000_000_000,
+            state: UsageState::Fresh,
+        };
+        let s = serde_json::to_string(&u).unwrap();
+        assert!(!s.contains("accessToken") && !s.contains("access_token"));
+        assert!(!s.contains("refreshToken") && !s.contains("refresh_token"));
+        assert!(!s.contains("sk-ant"));
+    }
+
+    #[test]
+    fn vault_entry_reads_tokens_from_raw_oauth() {
+        let mut e = VaultEntry::default();
+        e.raw_oauth = serde_json::json!({
+            "accessToken": "synthetic-account-access",
+            "refreshToken": "synthetic-account-refresh",
+        });
+        assert_eq!(e.access_token().as_deref(), Some("synthetic-account-access"));
+        assert_eq!(e.refresh_token().as_deref(), Some("synthetic-account-refresh"));
+    }
+
+    #[test]
+    fn label_prefers_config_override_then_email_then_display() {
+        let mut cfg = UsageConfig::default();
+        let mut e = VaultEntry {
+            account_key: concat!("abcdef12", "34567890").into(),
+            display_name: Some("Reviewer".into()),
+            email: Some("reviewer@example.com".into()),
+            ..Default::default()
+        };
+        // Email wins over the display name by default.
+        assert_eq!(label_for(&cfg, &e), "reviewer@example.com");
+        // Config override still wins above email.
+        cfg.labels
+            .insert(concat!("abcdef12", "34567890").into(), "primary".into());
+        assert_eq!(label_for(&cfg, &e), "primary");
+        cfg.labels.clear();
+        // No email → fall back to the display name.
+        e.email = None;
+        assert_eq!(label_for(&cfg, &e), "Reviewer");
+        // Neither → short key prefix.
+        e.display_name = None;
+        assert_eq!(label_for(&cfg, &e), "abcdef12");
+    }
+
+    fn mk_usage(key: &str, active: bool) -> AccountUsage {
+        AccountUsage {
+            account_key: key.into(),
+            label: key.into(),
+            email: None,
+            five_hour: UsageWindow::empty(),
+            seven_day: UsageWindow::empty(),
+            subscription_type: "max".into(),
+            is_active: active,
+            auto_enabled: true,
+            updated_at_ms: 0,
+            state: UsageState::Fresh,
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_active_now_moves_the_flag_to_exactly_one_account() {
+        let state = crate::state::AppState::for_test();
+        state.usage.store(std::sync::Arc::new(vec![
+            mk_usage("a", true),
+            mk_usage("b", false),
+            mk_usage("c", false),
+        ]));
+        // Swap makes "b" active — the old active "a" must drop the flag, and
+        // exactly one account ends up active (the UI's "active" tag + which row
+        // shows an ACTIVATE button both derive from this).
+        mark_active_now(&state, "b");
+        let v = state.usage.load_full();
+        // Exactly one active, and it is sorted to the TOP (the just-activated
+        // account jumps to the front, not left wherever it was).
+        assert_eq!(v.iter().filter(|x| x.is_active).count(), 1);
+        assert!(v[0].is_active, "active account is first");
+        assert_eq!(v[0].account_key, "b");
+        assert!(!v[1].is_active && !v[2].is_active);
+    }
+
+    // (key, 5h%, 7d%, active, state, auto_enabled)
+    fn mk_acct(
+        k: &str,
+        five: f64,
+        seven: f64,
+        active: bool,
+        st: UsageState,
+        auto: bool,
+    ) -> AccountUsage {
+        AccountUsage {
+            account_key: k.into(),
+            label: k.into(),
+            email: None,
+            five_hour: UsageWindow {
+                utilization: five,
+                resets_at_ms: None,
+            },
+            seven_day: UsageWindow {
+                utilization: seven,
+                resets_at_ms: None,
+            },
+            subscription_type: "max".into(),
+            is_active: active,
+            auto_enabled: auto,
+            updated_at_ms: 0,
+            state: st,
+        }
+    }
+
+    #[test]
+    fn relieve_picks_lowest_util_skipping_capped_needslogin_disabled() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("b", 60.0, 60.0, false, UsageState::Fresh, true),
+            mk_acct("c", 20.0, 20.0, false, UsageState::Fresh, true),
+            mk_acct("dead", 5.0, 5.0, false, UsageState::NeedsLogin, true),
+            // Lowest util but DISABLED — must be skipped.
+            mk_acct("excluded", 1.0, 1.0, false, UsageState::Fresh, false),
+        ];
+        // No 0%-weekly account, active over threshold → relieve to the
+        // most-empty eligible = "c" (20%), never the NeedsLogin/DISABLED ones.
+        let t = select_swap_target(&results, "active", 90.0, &w).unwrap();
+        assert_eq!(t.account_key, "c");
+    }
+
+    #[test]
+    fn no_swap_when_active_healthy_and_no_fresh_weekly() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
+            mk_acct("b", 20.0, 25.0, false, UsageState::Fresh, true),
+        ];
+        // Active well under threshold and no 0%-weekly account → no swap.
+        assert!(select_swap_target(&results, "active", 90.0, &w).is_none());
+    }
+
+    #[test]
+    fn primes_zero_weekly_account_even_when_active_is_healthy() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
+            // Freshly reset (7d = 0%) — must be primed immediately even though
+            // the active account is healthy.
+            mk_acct("fresh", 5.0, 0.0, false, UsageState::Fresh, true),
+            mk_acct("other", 10.0, 10.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w).unwrap();
+        assert_eq!(t.account_key, "fresh", "0%-weekly account is primed first");
+    }
+
+    #[test]
+    fn prime_respects_eligibility_and_5h_tiebreak() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 10.0, 10.0, true, UsageState::Fresh, true),
+            // 0%-weekly but DISABLED — not primed.
+            mk_acct("fresh_disabled", 1.0, 0.0, false, UsageState::Fresh, false),
+            // 0%-weekly but NeedsLogin — not primed.
+            mk_acct("fresh_dead", 1.0, 0.0, false, UsageState::NeedsLogin, true),
+            // Two eligible 0%-weekly: more 5h headroom (lower 5h) wins.
+            mk_acct("fresh_hi5h", 70.0, 0.0, false, UsageState::Fresh, true),
+            mk_acct("fresh_lo5h", 15.0, 0.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w).unwrap();
+        assert_eq!(t.account_key, "fresh_lo5h");
+    }
+
+    #[tokio::test]
+    async fn set_account_auto_toggles_the_flag_on_the_snapshot() {
+        let state = crate::state::AppState::for_test();
+        state
+            .usage
+            .store(std::sync::Arc::new(vec![mk_usage("a", false)]));
+        set_account_auto(&state, "a", false).await;
+        assert!(!state.usage.load_full()[0].auto_enabled, "disabled");
+        set_account_auto(&state, "a", true).await;
+        assert!(state.usage.load_full()[0].auto_enabled, "re-enabled");
+    }
+}

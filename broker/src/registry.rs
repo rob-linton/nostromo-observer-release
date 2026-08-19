@@ -40,11 +40,23 @@ pub enum Role {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerToTerm {
-    Input { text: String, press_enter: bool },
-    Control { key: String },
-    Paused { paused: bool },
-    Notify { text: String },
-    Resize { cols: u16, rows: u16 },
+    Input {
+        text: String,
+        press_enter: bool,
+    },
+    Control {
+        key: String,
+    },
+    Paused {
+        paused: bool,
+    },
+    Notify {
+        text: String,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     /// A coordination event from the broker-native bus. The term injects it
     /// into the pty as a `[bus]`-prefixed line and replies with `BusAck { id }`.
     BusEvent {
@@ -61,6 +73,15 @@ pub enum ServerToTerm {
     GlobalBusFeed {
         event: Option<BusEnvelopeSummary>,
         roster: Vec<PaneRosterSnapshot>,
+    },
+    /// Per-account Max-plan usage snapshot for the controller's ACCOUNTS / USAGE
+    /// panel. Broadcast fleet-wide but rendered only in the controller window.
+    /// Display-only telemetry (like `GlobalBusFeed`) — the term must NOT inject
+    /// it into the pty or ack it. `autoswap` mirrors the failover toggle so the
+    /// sidebar can render AUTO/MANUAL correctly.
+    UsageFeed {
+        accounts: Vec<crate::usage::AccountUsage>,
+        autoswap: bool,
     },
     /// Window-layout: ask this pane to report its current window geometry. The
     /// term replies `TermToServer::Geometry { req_id, .. }`. Display-only — the

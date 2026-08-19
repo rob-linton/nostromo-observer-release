@@ -143,6 +143,36 @@ controller again, add a `role==Controller` filter in the single
 targeted `BusEvent` deliveries either way. The activity banner shows only the
 pane's **own** OSC title / topic — no cross-pane exposure there.
 
+### Account-usage vault + failover (`usage.rs`; added 2026-08-19)
+
+The per-account Max-usage panel + failover (see `broker/src/usage.rs`) touches
+OAuth credentials, so it carries its own invariants:
+
+- **The usage vault holds secrets.** `~/.observer-term/usage-accounts.json`
+  stores each seen account's full `claudeAiOauth` object (access + rotating
+  refresh tokens). It is written `0600` (atomic tmp+rename) and is **never**
+  serialized outward: the `UsageFeed` frame, the `GET /usage` route, and the
+  vault type's outward `AccountUsage` shape carry only derived numbers + labels
+  (a unit test asserts no `access_token`/`refresh_token` can appear). Tokens
+  never leave the machine and never reach a worker pane.
+- **Never refreshes the active login.** The poller reads
+  `~/.claude/.credentials.json` fresh every cycle to identify the *current*
+  login and uses that account's file token directly — it only ever mints tokens
+  (via the OAuth refresh grant) for *inactive* accounts, whose rotating refresh
+  token the vault alone holds. This is what prevents rotating Claude Code's live
+  token dead (the concurrent-refresh forced-`/login` failure).
+- **Failover writes the credentials file under Claude's own lock.** A swap
+  overwrites `~/.claude/.credentials.json` (atomic, `0600`) while holding a
+  `proper-lockfile`-compatible mkdir lock at `${configDir}.lock` — the same
+  mutex Claude Code takes for its refresh, so a swap can't interleave with a
+  concurrent token rotation. A plain `flock` would NOT interlock and is not used.
+- **Failover is controller-gated and default-manual.** `set_auto_swap` /
+  `swap_account` (WS) and `POST /usage/autoswap|swap` are honored only from the
+  controller pane; auto-swap defaults **off** (`autoswap_default: false`). The
+  operator flips AUTO/MANUAL from the controller's ACCOUNTS panel.
+- **Trigger is quota-exhaustion, not rate-limit blips**, with a cooldown, so it
+  can't thrash between accounts.
+
 ## What you can do
 
 - Read `~/.observer-term/audit-*.jsonl` to see every privileged action.

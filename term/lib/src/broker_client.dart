@@ -123,6 +123,66 @@ class GlobalBusFeedCmd extends BrokerInbound {
   GlobalBusFeedCmd(this.event, this.roster);
 }
 
+/// One rate-limit window (5h or weekly) for an account. `utilization` is a
+/// percent (0..100); `resetsAtMs` is epoch ms (may be null).
+class UsageWindow {
+  final double utilization;
+  final int? resetsAtMs;
+  UsageWindow(this.utilization, this.resetsAtMs);
+
+  static UsageWindow fromJson(Map<String, dynamic> j) => UsageWindow(
+        (j['utilization'] as num?)?.toDouble() ?? 0.0,
+        (j['resets_at_ms'] as num?)?.toInt(),
+      );
+}
+
+/// One account's Max-plan usage, as projected into the ACCOUNTS panel. Carries
+/// NO tokens — only derived numbers + labels.
+class AccountUsage {
+  final String accountKey;
+  final String label;
+  final String? email;
+  final UsageWindow fiveHour;
+  final UsageWindow sevenDay;
+  final String subscriptionType;
+  final bool isActive;
+
+  /// False when the operator excluded this account from auto-swap target
+  /// selection (the ENABLED/DISABLED toggle). Manual ACTIVATE still works.
+  final bool autoEnabled;
+  final int updatedAtMs;
+
+  /// One of: fresh | stale | error | needs_login.
+  final String state;
+  AccountUsage(this.accountKey, this.label, this.email, this.fiveHour,
+      this.sevenDay, this.subscriptionType, this.isActive, this.autoEnabled,
+      this.updatedAtMs, this.state);
+
+  static AccountUsage fromJson(Map<String, dynamic> j) => AccountUsage(
+        (j['account_key'] as String?) ?? '',
+        (j['label'] as String?) ?? '',
+        j['email'] as String?,
+        UsageWindow.fromJson(
+            (j['five_hour'] as Map<String, dynamic>?) ?? const {}),
+        UsageWindow.fromJson(
+            (j['seven_day'] as Map<String, dynamic>?) ?? const {}),
+        (j['subscription_type'] as String?) ?? '',
+        (j['is_active'] as bool?) ?? false,
+        (j['auto_enabled'] as bool?) ?? true,
+        (j['updated_at_ms'] as num?)?.toInt() ?? 0,
+        (j['state'] as String?) ?? 'fresh',
+      );
+}
+
+/// Fleet-wide per-account usage snapshot for the controller's ACCOUNTS panel.
+/// SIDEBAR-ONLY — never injected into the pty, never acked. `autoswap` mirrors
+/// the broker's failover toggle.
+class UsageFeedCmd extends BrokerInbound {
+  final List<AccountUsage> accounts;
+  final bool autoswap;
+  UsageFeedCmd(this.accounts, this.autoswap);
+}
+
 /// Window-layout: the broker is saving a preset and wants this window's current
 /// geometry. The term reads it natively and replies via `sendGeometry(reqId)`.
 class QueryGeometryCmd extends BrokerInbound {
@@ -367,6 +427,15 @@ class BrokerClient {
                 .toList(),
           ));
           break;
+        case 'usage_feed':
+          _inbound.add(UsageFeedCmd(
+            ((msg['accounts'] as List?) ?? const [])
+                .whereType<Map<String, dynamic>>()
+                .map(AccountUsage.fromJson)
+                .toList(),
+            (msg['autoswap'] as bool?) ?? false,
+          ));
+          break;
         case 'query_geometry':
           _inbound.add(QueryGeometryCmd((msg['req_id'] as num?)?.toInt() ?? 0));
           break;
@@ -451,6 +520,36 @@ class BrokerClient {
   /// and drops it from this pane's undelivered queue.
   void sendBusAck(int id) {
     _trySendJson(jsonEncode({'type': 'bus_ack', 'id': id}), 'bus_ack');
+  }
+
+  /// Controller-only: toggle usage-failover auto-swap (broker ignores it from a
+  /// worker pane). The broker echoes the new state back via `UsageFeedCmd`.
+  void setAutoSwap(bool enabled) {
+    _trySendJson(
+      jsonEncode({'type': 'set_auto_swap', 'enabled': enabled}),
+      'set_auto_swap',
+    );
+  }
+
+  /// Controller-only: swap the active login to `targetKey`'s account now.
+  void swapAccount(String targetKey) {
+    _trySendJson(
+      jsonEncode({'type': 'swap_account', 'target_key': targetKey}),
+      'swap_account',
+    );
+  }
+
+  /// Controller-only: include/exclude an account from auto-swap target selection
+  /// (the per-account ENABLED/DISABLED toggle).
+  void setAccountAutoEnabled(String accountKey, bool enabled) {
+    _trySendJson(
+      jsonEncode({
+        'type': 'set_account_auto_enabled',
+        'account_key': accountKey,
+        'enabled': enabled,
+      }),
+      'set_account_auto_enabled',
+    );
   }
 
   /// Reply to a `QueryGeometry` with this window's native geometry. `nativeGeom`

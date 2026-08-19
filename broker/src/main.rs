@@ -15,6 +15,7 @@ mod routes;
 mod state;
 mod storage;
 mod time_util;
+mod usage;
 mod ws;
 
 use std::net::SocketAddr;
@@ -113,9 +114,22 @@ async fn async_main() -> anyhow::Result<()> {
             // connect/disconnect LEDs, and queue depth live even with zero bus
             // traffic. Cheap (lock-free roster + try_send) at single-user scale.
             if any {
-                bus::broadcast_global_feed(&bus_state, None, bus::build_roster(&bus_state.registry));
+                bus::broadcast_global_feed(
+                    &bus_state,
+                    None,
+                    bus::build_roster(&bus_state.registry),
+                );
             }
         }
+    });
+
+    // Background task: poll per-account Max usage (5h + weekly windows) and, when
+    // armed, fail the active login over to an account with headroom. Reads the
+    // OAuth token from ~/.nostromo-review-agent/.credentials.json, calls the beta usage
+    // endpoint, dedups by account, and broadcasts to the controller sidebar.
+    let usage_state = state.clone();
+    tokio::spawn(async move {
+        usage::run_poller(usage_state).await;
     });
 
     tracing::info!(

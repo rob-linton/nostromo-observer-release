@@ -11,6 +11,12 @@ BusEventSummary _ev(int id, {List<String> delivered = const ['w1']}) =>
 PaneRosterEntry _pane(String label) => PaneRosterEntry(
     'id-$label', label, 'worker', true, false, false, true, 5, 0, 0, 'doing work');
 
+AccountUsage _acct(String key,
+        {required bool active, String state = 'fresh', bool autoEnabled = true}) =>
+    AccountUsage(key, key, key, UsageWindow(10, 1700000000000),
+        UsageWindow(5, 1700000000000), 'max', active, autoEnabled, 1700000000000,
+        state);
+
 void main() {
   testWidgets('BusSidebar renders dashboard without layout exceptions',
       (tester) async {
@@ -77,6 +83,126 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 3));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ACTIVATE button fires onSwapAccount with the account key',
+      (tester) async {
+    String? swapped;
+    final model = BusSidebarModel()
+      ..markBooted()
+      ..setLink(BrokerConnectionState.connected)
+      ..autoswap = false
+      ..usage = [
+        _acct('acc-active', active: true),
+        _acct('acc-other', active: false),
+      ];
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 300,
+          height: 700,
+          child: BusSidebar(
+            model: model,
+            role: Role.controller,
+            label: 'ctrl',
+            onSwapAccount: (k) => swapped = k,
+            onSetAutoSwap: (_) {},
+          ),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+    // Exactly one ACTIVATE button — on the inactive account (the active one has
+    // no button; the redundant "active" label was removed).
+    expect(find.text('ACTIVATE'), findsOneWidget);
+    expect(find.text('active'), findsNothing);
+
+    await tester.tap(find.text('ACTIVATE'));
+    await tester.pump();
+    expect(swapped, 'acc-other',
+        reason: 'tapping ACTIVATE must call onSwapAccount with that pane key');
+
+    await tester.pumpWidget(const SizedBox()); // dispose → cancel timers
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('ENABLED/DISABLED toggle fires onSetAccountEnabled', (tester) async {
+    String? toggledKey;
+    bool? toggledTo;
+    final model = BusSidebarModel()
+      ..markBooted()
+      ..setLink(BrokerConnectionState.connected)
+      ..autoswap = false
+      ..usage = [
+        _acct('acc-active', active: true),
+        _acct('acc-other', active: false, autoEnabled: true),
+      ];
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 300,
+          height: 700,
+          child: BusSidebar(
+            model: model,
+            role: Role.controller,
+            label: 'ctrl',
+            onSwapAccount: (_) {},
+            onSetAutoSwap: (_) {},
+            onSetAccountEnabled: (k, e) {
+              toggledKey = k;
+              toggledTo = e;
+            },
+          ),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    // The inactive account shows ENABLED (default); tapping requests DISABLE.
+    expect(find.text('ENABLED'), findsOneWidget);
+    await tester.tap(find.text('ENABLED'));
+    await tester.pump();
+    expect(toggledKey, 'acc-other');
+    expect(toggledTo, false, reason: 'ENABLED → tap requests enabled=false');
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('AUTO/MANUAL toggle fires onSetAutoSwap', (tester) async {
+    bool? set;
+    final model = BusSidebarModel()
+      ..markBooted()
+      ..setLink(BrokerConnectionState.connected)
+      ..autoswap = false
+      ..usage = [_acct('a', active: true)];
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 300,
+          height: 700,
+          child: BusSidebar(
+            model: model,
+            role: Role.controller,
+            label: 'ctrl',
+            onSwapAccount: (_) {},
+            onSetAutoSwap: (v) => set = v,
+          ),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('MANUAL'), findsOneWidget);
+
+    await tester.tap(find.text('MANUAL'));
+    await tester.pump();
+    expect(set, true, reason: 'tapping MANUAL must request AUTO (enabled=true)');
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
   });
 
   testWidgets('BusSidebar fullscreen (expanded) wraps a long payload',

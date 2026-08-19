@@ -916,7 +916,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _onReady() {
     _broker?.markReady();
-    _maybeInjectUltracode();
+    // `/tui default` runs on the CONTROLLER ONLY (it saves the renderer to
+    // preferences, so every later pane inherits it — no per-pane inject needed,
+    // unlike session-only ultracode). Order matters: a renderer switch may
+    // restart+resume the session (Claude Code says so), wiping the session-only
+    // effort, so on the controller we set the renderer FIRST and apply ultracode
+    // after it settles. The ReadyDetector is one-shot (`_onReady` fires once),
+    // so a settle delay — not a second ready — is the mechanism. Worker panes
+    // (and a disabled toggle) fall straight through to the immediate ultracode
+    // inject exactly as before.
+    if (_maybeInjectTuiDefault()) {
+      Future.delayed(const Duration(milliseconds: 2500), _maybeInjectUltracode);
+    } else {
+      _maybeInjectUltracode();
+    }
   }
 
   /// Whether spawned sessions should default to effort=ultracode. On by
@@ -955,6 +968,44 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _pty!.write(Uint8List.fromList(utf8.encode('\r')));
       });
     });
+  }
+
+  bool _tuiInjected = false;
+
+  /// Whether the controller runs `/tui default` on startup to set the terminal
+  /// renderer to the default. On by default; set `OBSERVER_TERM_TUI_DEFAULT=0`
+  /// (in repo-root `.env`) to skip.
+  bool _tuiDefaultEnabled() {
+    final v =
+        Platform.environment['OBSERVER_TERM_TUI_DEFAULT']?.trim().toLowerCase();
+    if (v == null) return true;
+    return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
+  }
+
+  /// Run `/tui default` ONCE, on the CONTROLLER only. Unlike the session-only
+  /// `/effort ultracode` (injected into every pane), `/tui default` saves the
+  /// renderer choice to the account's preferences (settings.json), so worker
+  /// panes spawned afterwards inherit it without their own inject. Typed the
+  /// same way an operator would (text, then a separate Enter). Returns true iff
+  /// it scheduled the inject this call — the caller then DEFERS ultracode until
+  /// the renderer switch settles, since it may restart+resume the session and
+  /// wipe the session-only effort.
+  bool _maybeInjectTuiDefault() {
+    if (_tuiInjected ||
+        widget.role != Role.controller ||
+        !_tuiDefaultEnabled()) {
+      return false;
+    }
+    _tuiInjected = true;
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (!mounted || _pty == null) return;
+      _pty!.write(Uint8List.fromList(utf8.encode('/tui default')));
+      Future.delayed(const Duration(milliseconds: 150), () {
+        if (!mounted || _pty == null) return;
+        _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+      });
+    });
+    return true;
   }
 
   // ---- controller fatal-context-error watchdog ----------------------------
@@ -1308,6 +1359,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // SIDEBAR-ONLY telemetry: feed the NOSTROMO-LINK rail. Never written to
         // the pty, never acked — the pane's Claude session must not see it.
         _busModel.ingestFeed(msg);
+        return;
+      }
+      if (msg is UsageFeedCmd) {
+        // SIDEBAR-ONLY telemetry: per-account Max usage for the controller's
+        // ACCOUNTS panel. Never written to the pty, never acked.
+        _busModel.ingestUsage(msg);
         return;
       }
       if (msg is QueryGeometryCmd) {
@@ -1681,6 +1738,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                   model: _busModel,
                                   role: widget.role,
                                   label: widget.label,
+                                  onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
+                                  onSwapAccount: (k) => _broker?.swapAccount(k),
+                                  onSetAccountEnabled: (k, e) =>
+                                      _broker?.setAccountAutoEnabled(k, e),
                                 ),
                               ),
                           ],
@@ -1693,6 +1754,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
                               role: widget.role,
                               label: widget.label,
                               expanded: true,
+                              onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
+                              onSwapAccount: (k) => _broker?.swapAccount(k),
+                              onSetAccountEnabled: (k, e) =>
+                                  _broker?.setAccountAutoEnabled(k, e),
                             ),
                           ),
                       ],

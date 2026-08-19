@@ -2,7 +2,7 @@
 
 use crate::error::AppError;
 use crate::registry::{
-    PaneId, PaneState, ServerToTerm, WATCHDOG_INTERVAL_SECS, WEDGE_FORCE_CLOSE_MS,
+    PaneId, PaneState, Role, ServerToTerm, WATCHDOG_INTERVAL_SECS, WEDGE_FORCE_CLOSE_MS,
 };
 use crate::state::AppState;
 use crate::time_util::now_millis;
@@ -76,6 +76,23 @@ pub enum TermToServer {
         abs_x: i32,
         abs_y: i32,
     },
+    /// Controller-only: toggle usage-failover auto-swap (the AUTO/MANUAL switch
+    /// in the ACCOUNTS panel). Ignored from a worker pane.
+    SetAutoSwap {
+        enabled: bool,
+    },
+    /// Controller-only: swap the active login to `target_key`'s account now
+    /// (the manual "SWAP TO …" affordance). Ignored from a worker pane.
+    SwapAccount {
+        target_key: String,
+    },
+    /// Controller-only: include/exclude an account from auto-swap target
+    /// selection (the per-account ENABLED/DISABLED toggle). Ignored from a
+    /// worker pane.
+    SetAccountAutoEnabled {
+        account_key: String,
+        enabled: bool,
+    },
 }
 
 pub async fn ws_handler(
@@ -99,6 +116,13 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
     let _ = pane.try_send(crate::registry::ServerToTerm::GlobalBusFeed {
         event: None,
         roster: crate::bus::build_roster(&state.registry),
+    });
+
+    // Seed the current account-usage snapshot too, so the controller's ACCOUNTS
+    // panel populates on connect instead of waiting for the next poll cycle.
+    let _ = pane.try_send(crate::registry::ServerToTerm::UsageFeed {
+        accounts: (*state.usage.load_full()).clone(),
+        autoswap: state.usage_autoswap.load(Ordering::Relaxed),
     });
 
     let pane_for_send = pane.clone();
@@ -285,6 +309,47 @@ async fn handle_term_message(
                     abs_x,
                     abs_y,
                 });
+            }
+        }
+        TermToServer::SetAutoSwap { enabled } => {
+            // Controller-only: a worker pane must never flip the failover mode.
+            if pane.role == Role::Controller {
+                state.usage_autoswap.store(enabled, Ordering::Relaxed);
+                tracing::info!(pane_id=%pane.pane_id, "usage autoswap set to {enabled}");
+                crate::usage::broadcast_usage_feed(state);
+            } else {
+                tracing::warn!(pane_id=%pane.pane_id, "SetAutoSwap ignored: pane is not a controller");
+            }
+        }
+        TermToServer::SwapAccount { target_key } => {
+            // Controller-only manual failover. perform_swap does network + file
+            // IO under the credential lock, so run it off the WS receive loop.
+            if pane.role == Role::Controller {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    match crate::usage::perform_swap(&st, &target_key).await {
+                        Ok(()) => {
+                            tracing::info!("manual credential swap → {target_key} ok");
+                            crate::usage::broadcast_usage_feed(&st);
+                        }
+                        Err(e) => tracing::warn!("manual credential swap failed: {e}"),
+                    }
+                });
+            } else {
+                tracing::warn!(pane_id=%pane.pane_id, "SwapAccount ignored: pane is not a controller");
+            }
+        }
+        TermToServer::SetAccountAutoEnabled {
+            account_key,
+            enabled,
+        } => {
+            if pane.role == Role::Controller {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    crate::usage::set_account_auto(&st, &account_key, enabled).await;
+                });
+            } else {
+                tracing::warn!(pane_id=%pane.pane_id, "SetAccountAutoEnabled ignored: pane is not a controller");
             }
         }
     }
