@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter_pty/flutter_pty.dart';
 import 'package:xterm/xterm.dart';
 
@@ -21,6 +22,10 @@ import 'src/ui/layout_picker.dart';
 import 'src/ui/mono_font.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
+
+/// Linux/VNC scrollback: force the pty this many rows tall (see
+/// _wrapTerminalScroll) so Claude Code renders that much transcript.
+const int _kTallRows = 200;
 
 /// Broker base URL. Session-aware so multiple logged-in NOSTROMO instances can
 /// coexist on one host: `term/startup.sh` derives `OBSERVER_TERM_BROKER_URL`
@@ -545,6 +550,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
   late final Terminal _terminal;
   late final TerminalController _termCtrl;
   late final ScrollController _scrollCtrl;
+  late final ScrollController _outerScrollCtrl; // Linux tall-terminal scroll
+  bool _didTermInitialScroll = false;
+  Size? _cellSize;
+  int _termCols = -1;
   late final ReadyDetector _ready;
   BrokerClient? _broker;
   Pty? _pty;
@@ -601,6 +610,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _terminal = Terminal(maxLines: 2500);
     _termCtrl = TerminalController();
     _scrollCtrl = ScrollController();
+    _outerScrollCtrl = ScrollController();
     _ready = ReadyDetector(_onReady);
     // Controllers start *paused* so the orchestrator loop doesn't auto-fire
     // before the user is ready. Press Cmd+P (or type /orchestrate-start) to
@@ -803,6 +813,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
       _pty?.resize(h, w);
       _broker?.shipResize(w, h);
     };
+    if (Platform.isLinux && mounted) {
+      _termCols = -1;
+      setState(() {});
+    }
 
     _terminal.onTitleChange = (t) {
       setWindowTitle(_titleString(oscTitle: t));
@@ -1477,6 +1491,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _busModel.dispose();
     _termCtrl.dispose();
     _scrollCtrl.dispose();
+    _outerScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -1494,6 +1509,67 @@ class _TerminalScreenState extends State<TerminalScreen> {
       case BrokerConnectionState.reconnected:
         return '●';
     }
+  }
+
+  Size _measureTermCell() {
+    final tp = TextPainter(
+      text: const TextSpan(
+        text: 'mmmmmmmmmm',
+        style: TextStyle(fontFamily: 'monospace', fontSize: 13.0, height: 1.2),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final size = Size(tp.width / 10.0, tp.height);
+    tp.dispose();
+    return size;
+  }
+
+  /// Linux/VNC scrollback (Claude Code runs in the alt-screen buffer, no
+  /// scrollback; wheel-to-app does not scroll over VNC). Force the pty tall
+  /// (_kTallRows rows) and scroll the rendered terminal with a Flutter
+  /// scrollable: draggable scrollbar + manual wheel handler. Pins to the bottom
+  /// (input + latest); scroll UP for history. macOS keeps native scroll.
+  Widget _wrapTerminalScroll(Widget child) {
+    if (!Platform.isLinux) return child;
+    final cell = _cellSize ??= _measureTermCell();
+    final tallH = _kTallRows * cell.height + 8.0;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final usableW = constraints.maxWidth - 8.0;
+        final cols = (usableW / cell.width).floor().clamp(20, 500);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          if (_termCols != cols) {
+            _termCols = cols;
+            _terminal.resize(cols, _kTallRows);
+          }
+          if (!_didTermInitialScroll &&
+              _outerScrollCtrl.hasClients &&
+              _outerScrollCtrl.position.maxScrollExtent > 0) {
+            _outerScrollCtrl.jumpTo(_outerScrollCtrl.position.maxScrollExtent);
+            _didTermInitialScroll = true;
+          }
+        });
+        return Listener(
+          onPointerSignal: (event) {
+            if (event is PointerScrollEvent && _outerScrollCtrl.hasClients) {
+              final pos = _outerScrollCtrl.position;
+              final t = (pos.pixels + event.scrollDelta.dy)
+                  .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+              if (t != pos.pixels) _outerScrollCtrl.jumpTo(t);
+            }
+          },
+          child: Scrollbar(
+            controller: _outerScrollCtrl,
+            thumbVisibility: true,
+            child: SingleChildScrollView(
+              controller: _outerScrollCtrl,
+              child: SizedBox(height: tallH, child: child),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -1580,8 +1656,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
                             Expanded(
                               child: Padding(
                                 padding: const EdgeInsets.all(2),
-                                child: TerminalView(
+                                child: _wrapTerminalScroll(TerminalView(
                                   _terminal,
+                                  autoResize: !Platform.isLinux,
                                   controller: _termCtrl,
                                   scrollController: _scrollCtrl,
                                   autofocus: true,
@@ -1591,7 +1668,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                   onKeyEvent: _handleTerminalKeyEvent,
                                   // Default xterm.dart text style — no font
                                   // override, size, or line-height override.
-                                ),
+                                )),
                               ),
                             ),
                             // Reserve the 260px rail in docked AND fullscreen so
