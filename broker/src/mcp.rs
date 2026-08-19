@@ -155,14 +155,31 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Read the current viewport of a pane as plain text. Returns two content blocks: a JSON metadata header ({pane_id, cols, rows}) and the screen text itself, with REAL newlines (not JSON-escaped `\\n` literals)."
+        description = "Read the current viewport of a pane as plain text (AT LEAST 200 lines: term panes force a ~200-row pty, and if the live viewport is momentarily shorter this tops up from the scrollback ring). Returns two content blocks: a JSON metadata header ({pane_id, cols, rows}) and the screen text itself, with REAL newlines (not JSON-escaped `\\n` literals)."
     )]
     async fn read_screen(
         &self,
         Parameters(args): Parameters<PaneIdArg>,
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
-        let text = pane.screen_text.lock().await.clone();
+        let mut text = pane.screen_text.lock().await.clone();
+        // Guarantee at least SCREEN_MIN_LINES lines so the controller always
+        // sees a full pane. Term panes force a ~200-row pty, so the viewport is
+        // normally ~200 lines already; only top up from the scrollback ring if a
+        // pane is momentarily shorter (mid-resize, warm-up, or a non-forced pane).
+        const SCREEN_MIN_LINES: usize = 200;
+        let cur_lines = text.lines().count();
+        if cur_lines < SCREEN_MIN_LINES {
+            let ring = pane.ring_text.lock().await;
+            let scroll = ring
+                .last_n(SCREEN_MIN_LINES)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            if scroll.len() > cur_lines {
+                text = scroll.join("\n");
+            }
+        }
         let meta = json!({
             "pane_id": pane.pane_id.to_string(),
             "cols": pane.cols.load(Ordering::Relaxed),
