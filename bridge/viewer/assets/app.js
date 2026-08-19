@@ -414,7 +414,11 @@ function layoutAll() {
 // Grid: fit each terminal to its column width by FONT SIZE (no transform, no
 // clipping). Column count is operator-selected; tiles shrink text, not content.
 function layoutGrid() {
+  // Fixed grid rows so tiles stay a normal size (e.g. 6 fit); each tall
+  // terminal scrolls INSIDE its own tile-body rather than growing the tile.
+  const numRows = Math.max(1, Math.ceil(panes.size / gridCols));
   grid.style.gridTemplateColumns = `repeat(${gridCols}, minmax(0, 1fr))`;
+  grid.style.gridTemplateRows = `repeat(${numRows}, minmax(0, 1fr))`;
   let retry = false;
   for (const p of panes.values()) {
     const elem = p.term.element;
@@ -427,6 +431,12 @@ function layoutGrid() {
     const cur = p.term.options.fontSize;
     const fs = clamp(Math.round(cur * availW / renderedW), 4, 16);
     if (fs !== cur) { p.term.options.fontSize = fs; retry = true; }
+    else {
+      // Font settled: give the wrap the terminal's true height so the
+      // tile-body scroll extent is correct, then pin to the bottom (live).
+      p.wrap.style.height = elem.offsetHeight + 'px';
+      try { p.body.scrollTop = p.body.scrollHeight; } catch (_) {}
+    }
   }
   if (retry) retryLayout();
 }

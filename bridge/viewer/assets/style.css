@@ -252,12 +252,12 @@ body::before {
 /* ---- pane grid (desktop default) ------------------------------------ */
 .grid {
   flex: 1 1 auto;
+  min-height: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   padding: 8px;
-  overflow: auto;
-  align-content: start;
+  overflow: hidden;        /* the GRID never scrolls — each tile-body does */
 }
 .tile {
   border: 1px solid var(--green-deep);
@@ -265,6 +265,8 @@ body::before {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;           /* allow the tile to shrink into its grid cell */
+  overflow: hidden;
   cursor: pointer;
   transition: border-color .12s;
 }
@@ -282,8 +284,11 @@ body::before {
 .tile-head .stat { margin-left: auto; font-size: 10px; color: var(--green-dim); white-space: nowrap; }
 .tile-body {
   position: relative;
-  overflow: hidden;
+  flex: 1 1 auto;
+  min-height: 0;
   min-width: 0;
+  overflow-y: auto;        /* the tall terminal scrolls INSIDE the tile */
+  overflow-x: hidden;
   background: #000;
 }
 .term-wrap { min-width: 0; }
