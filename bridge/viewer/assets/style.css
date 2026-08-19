@@ -322,6 +322,14 @@ body::before {
 }
 .focus-stage .term-wrap { display: block; }
 
+/* The tall terminal is scrolled by its OUTER container (focus-stage in focus,
+   tile-body in grid). xterm's own viewport is overflow-y:scroll (an always-on
+   scrollbar), which produced a SECOND, redundant scrollbar next to the outer
+   one once the pane went ~200 rows. Hide xterm's inner scrollbar so there is
+   exactly one — the outer container still scrolls the terminal. */
+.term-wrap .xterm-viewport { scrollbar-width: none; -ms-overflow-style: none; }
+.term-wrap .xterm-viewport::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none; }
+
 /* ---- bottom switcher (phone) + dock (input) ------------------------- */
 .switcher {
   display: none;
