@@ -1,0 +1,485 @@
+# Setting up a Linux login (the operator1 way)
+
+A reproduction runbook for standing up **another Linux login on this machine** to
+match how the `operator1` login is set up — terminal (Ghostty), Claude Code,
+git/GitHub, the Chrome keyring fix, and the NOSTROMO stack.
+
+**Audience: a Claude Code session running in a *fresh* login.** Read top to
+bottom and run the commands; each step says what it does, the exact command, and
+how to verify. Everything here is **non-default** — stock Ubuntu / stock Claude
+Code behaviour is deliberately omitted.
+
+This is a **guide only** — nothing is copied across from `operator1`. Each login
+installs its own toolchains and authenticates its own accounts.
+
+---
+
+## 🔑 THE GOLDEN RULE — never copy a secret between logins
+
+Every login authenticates **itself**. Do **not** copy any of these files or their
+values from another login — mint each one in place:
+
+| Secret | Lives in | How the new login gets it |
+|---|---|---|
+| Claude OAuth token | `~/.claude/.credentials.json` (`0600`) | run `claude` → `/login` |
+| GitHub token | `~/.config/gh/hosts.yml` (`0600`) | `gh auth login` |
+| Broker bearer token | `~/.observer-term/token` (`0600`) | minted automatically on first `./startup.sh` |
+| Account-usage vault | `~/.observer-term/usage-accounts.json` (`0600`) | populated per-login via the term's ACCOUNTS panel |
+
+Config files (settings.json, statusline script, ghostty config, .gitconfig) are
+**not** secret and are reproduced verbatim below.
+
+---
+
+## TL;DR — the whole sequence
+
+Substitute your own name/email/account where flagged. Assumes Ubuntu + an XFCE/X11
+desktop and that you are logged in as the target user (never `sudo`, never as
+another user).
+
+```bash
+# 1. OS packages
+sudo apt-get update
+sudo apt-get install -y build-essential clang cmake ninja-build pkg-config \
+  libgtk-3-dev curl git jq zenity gh fonts-jetbrains-mono
+
+# 2. Toolchains
+curl --proto '=https' --tlsv1.2 -sSf https://service.invalid/reference | sh -s -- -y   # Rust
+. "$HOME/.cargo/env"; rustup default 1.96.0; cargo install cargo-audit cargo-vet
+git clone https://service.invalid/reference "$HOME/flutter"          # Flutter
+git -C "$HOME/flutter" checkout 3.44.8
+export PATH="$HOME/flutter/bin:$PATH"; flutter config --enable-linux-desktop
+# Claude CLI: install via Anthropic's official installer (see §6a), then /login
+# Ghostty + Chrome: install via their normal packages if not present
+
+# 3. Shell PATHs (§3), 4. Ghostty (§4), 5. git/gh (§5), 6. Claude Code (§6),
+#    7. Chrome keyring fix (§7) — see each section below.
+
+# 8. NOSTROMO stack
+mkdir -p ~/src && cd ~/src
+git clone https://service.invalid/reference
+cd nostromo-observer
+cp MASTER_PLAN.example.md MASTER_PLAN.md
+cp ORCHESTRATOR_STATUS.example.md ORCHESTRATOR_STATUS.md
+./setup.sh                                   # writes .env with session-tagged ports
+export DISPLAY=:1.0 ; ./startup.sh           # broker → observerd → term → bridge
+```
+
+---
+
+## 1. OS packages
+
+NOSTROMO's term build (Flutter/GTK) and the toolchains need these. `jq` is
+required by the Claude status-line script; `zenity` by some GUI flows; `gh` is the
+GitHub CLI; `fonts-jetbrains-mono` backs the Ghostty font line.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential clang cmake ninja-build pkg-config \
+  libgtk-3-dev curl git jq zenity gh fonts-jetbrains-mono
+```
+
+Verify: `for b in clang cmake ninja pkg-config jq gh git; do command -v $b || echo "MISSING $b"; done`
+
+---
+
+## 2. Toolchains
+
+### 2a. Rust (rustup, pinned 1.96.0)
+
+`operator1` runs rustup-managed Rust with default toolchain **1.96.0**, plus
+`cargo-audit` and `cargo-vet`.
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://service.invalid/reference | sh -s -- -y
+. "$HOME/.cargo/env"
+rustup default 1.96.0
+cargo install cargo-audit cargo-vet
+```
+
+Verify: `rustc --version` → `rustc 1.96.0`; `rustup show` lists `1.96.0 (default)`.
+
+### 2b. Flutter (git checkout 3.44.8, Linux desktop enabled)
+
+Flutter is a **git checkout** at `~/flutter` (tag **3.44.8**) with the Linux
+desktop target on. Install it as a git clone (NOT the tarball/snap) — that is what
+lets you repair a corrupted SDK later with `git -C "$HOME/flutter" checkout -- .`
+(a partial SDK makes every term build fail with thousands of bogus errors).
+
+```bash
+git clone https://service.invalid/reference "$HOME/flutter"
+git -C "$HOME/flutter" checkout 3.44.8
+export PATH="$HOME/flutter/bin:$PATH"
+flutter config --enable-linux-desktop
+```
+
+Verify: `flutter --version`; `cat ~/.config/flutter/settings` shows
+`"enable-linux-desktop": true`; `dart --version` resolves under `~/flutter/bin`.
+
+### 2c. Claude CLI, Ghostty, Chrome
+
+- **Claude CLI** — install via Anthropic's official installer; it lands as a
+  symlink `~/.local/bin/claude → ~/.local/share/claude/versions/<ver>` (self-updating).
+  Login/config in §6.
+- **Ghostty** — install the Ghostty terminal (here `/usr/bin/ghostty`). Config in §4.
+- **Google Chrome** — install the `google-chrome-stable` package (Chrome's
+  installer also makes it the default browser via `update-alternatives`, which is
+  what the `claude` OAuth flow opens). Keyring fix in §7.
+
+---
+
+## 3. Shell & environment (`~/.bashrc` + `~/.profile`)
+
+The **only** shell customizations are three toolchain PATH entries — everything
+else (aliases `ll`/`la`/`grep` colors, history vars, base `PS1`, `.bash_logout`)
+is stock Ubuntu and must **not** be treated as a customization.
+
+> ⚠️ The live `operator1` `.bashrc` has a typo — a bare `export` on its own line,
+> which dumps all exported vars to stdout on every shell start. The snippet below
+> is the **corrected** form.
+
+```bash
+cat >> "$HOME/.bashrc" <<'EOF'
+
+# --- toolchain PATHs ---
+export PATH="$HOME/.local/bin:$PATH"                 # claude CLI
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"    # rust (self-guarded, idempotent)
+export PATH="$HOME/flutter/bin:$PATH"                # flutter + dart
+EOF
+
+# login shells (they don't source .bashrc): put cargo on PATH too
+grep -qF '.cargo/env' "$HOME/.profile" || printf '. "$HOME/.cargo/env"\n' >> "$HOME/.profile"
+```
+
+`~/.pub-cache/bin` is deliberately **not** on PATH (no globally-activated Dart
+tools). `gh` is the apt package at `/usr/bin/gh`, not in `~/.local/bin`.
+
+Verify (new shell): `type -p claude cargo rustc flutter dart` all resolve.
+
+---
+
+## 4. Ghostty terminal config
+
+One non-secret plaintext file — no keybind/theme/include files (the
+`Catppuccin Mocha` theme and `JetBrains Mono` font ship inside Ghostty). The
+"Shift+Enter" behaviour lives in the NOSTROMO Flutter `term/` app, **not** here.
+
+```bash
+mkdir -p "$HOME/.config/ghostty"
+cat > "$HOME/.config/ghostty/config" <<'EOF'
+# Ghostty configuration
+# Reload without restart : Ctrl+Shift+,
+theme = Catppuccin Mocha
+font-family = JetBrains Mono
+font-size = 12
+background-opacity = 0.95
+window-padding-x = 8
+window-padding-y = 8
+window-save-state = always
+cursor-style = block
+cursor-style-blink = true
+scrollback-limit = 10000000
+confirm-close-surface = true
+copy-on-select = clipboard
+EOF
+```
+
+Notable choices: dark Catppuccin Mocha; JetBrains Mono 12 (ligatures on by
+default); 95% background opacity; 8px padding; window geometry remembered across
+launches; blinking block cursor; ~10M-byte scrollback; confirm-before-close of a
+surface with a running process; **select-to-copy straight to the system
+clipboard**.
+
+Verify:
+```bash
+ghostty +show-config | grep -E 'theme|font-family|copy-on-select|scrollback-limit'
+```
+In a running window, `Ctrl+Shift+,` reloads without restart.
+
+---
+
+## 5. Git identity + GitHub CLI auth
+
+The load-bearing customization is routing `git` HTTPS auth through `gh` so plain
+`git push`/`pull`/`clone` work with no PAT prompt.
+
+[Operational commands omitted from the review edition.]
+
+> ⚠️ `operator1`'s `.gitconfig` carries a stale `safe.directory =
+> /home/reviewer/flutter` (a *different*, non-existent user). **Do not copy it.**
+> Only if you hit "detected dubious ownership" on a shared repo, add the correct
+> path: `git config --global --add safe.directory "$HOME/flutter"`.
+
+Verify:
+[Operational commands omitted from the review edition.]
+
+---
+
+## 6. Claude Code
+
+### 6a. Install
+
+Install the Claude CLI via Anthropic's official installer. It self-updates the
+versioned dir + the `~/.local/bin/claude` symlink (put on PATH by §3).
+
+Verify: `readlink -f ~/.local/bin/claude` (→ a `versions/<ver>` path); `claude --version`.
+
+### 6b. Log in — where the credentials live
+
+Claude Code authenticates by **OAuth**, not an API key. The token set lives in
+**`~/.claude/.credentials.json`** (mode `0600`), a single top-level object
+`claudeAiOauth` with keys:
+`accessToken`, `refreshToken`, `expiresAt`, `refreshTokenExpiresAt`, `scopes`,
+`subscriptionType`, `rateLimitTier`.
+
+`operator1` is on a **Claude Max** subscription — `subscriptionType = "max"`,
+`rateLimitTier = "default_claude_max_20x"` (the "Max 20x" plan),
+`scopes = user:file_upload, user:inference, user:mcp_servers, user:profile, user:sessions:claude_code`.
+
+To reproduce, sign the new login into its **own** Max-20x account (never copy the
+file):
+
+```bash
+claude          # first run triggers the interactive OAuth login
+#   …or inside a session:  /login
+```
+
+Tokens auto-refresh. Verify (values stay redacted):
+```bash
+jq '.claudeAiOauth | {subscriptionType, rateLimitTier}' ~/.claude/.credentials.json
+# → {"subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}
+```
+
+> **Where the multiple Claude logins live:** on ONE machine, each Unix login has
+> its own `$HOME`, so each has its own `~/.claude/.credentials.json` = its own
+> Claude account. Switching accounts within one login is done by re-running
+> `/login` (which overwrites that file). The NOSTROMO account-usage/failover
+> feature (`/account-usage` skill) reads/refreshes these per-login credentials.
+
+### 6c. `~/.claude/settings.json`
+
+Pins model + effort + UI for **every** `claude` session in the login (not just
+NOSTROMO panes). Reproduce verbatim (the `$HOME` expands to the new login's home):
+
+[Operational commands omitted from the review edition.]
+
+Key-by-key (all non-default): `model` pins Opus 4.8; `effortLevel: "xhigh"` is the
+persistent half of the ultracode default (§6e); `tui: "default"` forces the
+default renderer (the NOSTROMO term also injects `/tui default` on the controller,
+which *saved* this key); `skipDangerousModePermissionPrompt: true` stops the
+`--dangerously-skip-permissions` modal from hanging looped sessions; `theme:
+"dark"`; `statusLine` runs §6d.
+
+Verify: `jq . ~/.claude/settings.json` parses; a new session's status line shows
+the model/effort segments.
+
+### 6d. `~/.claude/statusline-command.sh` (custom status line)
+
+Renders `user@host:cwd · <branch> · <model> · <effort> · ctx <pct>%` — mimics the
+bash PS1 and appends live session segments from the JSON Claude Code pipes on
+stdin. Requires `jq`. Reproduce verbatim:
+
+```bash
+cat > ~/.claude/statusline-command.sh <<'EOF'
+#!/bin/bash
+# Claude Code status line: user@host:cwd · branch · model · effort · ctx%
+input=$(cat)
+printf '%s' "$input" > /tmp/statusline-debug.json 2>/dev/null
+
+IFS=$'\t' read -r cwd model effort ctxpct <<INNER
+$(printf '%s' "$input" | jq -r '[.cwd // .workspace.current_dir // "", .model.display_name // "", .effort.level // "", (.context_window.used_percentage // "")] | @tsv')
+INNER
+[ -z "$cwd" ] && cwd="$PWD"
+
+case "$cwd" in
+  "$HOME")   dir="~" ;;
+  "$HOME"/*) dir="~${cwd#$HOME}" ;;
+  *)         dir="$cwd" ;;
+esac
+
+user=$(whoami)
+host=$(hostname -s)
+
+chroot_prefix=""
+[ -r /etc/debian_chroot ] && chroot_prefix="($(cat /etc/debian_chroot)) "
+
+branch=""
+if git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
+  branch=$(git -C "$cwd" branch --show-current 2>/dev/null)
+  [ -z "$branch" ] && branch="@$(git -C "$cwd" rev-parse --short HEAD 2>/dev/null)"
+fi
+
+e=$'\033'
+grn="${e}[01;32m"; blu="${e}[01;34m"; ylw="${e}[01;33m"; cyn="${e}[01;36m"
+mag="${e}[01;35m"; dim="${e}[02;37m"; red="${e}[01;31m"; wht="${e}[00;37m"; rst="${e}[00m"
+sep=" ${dim}·${rst} "
+
+out="${chroot_prefix}${grn}${user}@${host}${rst}:${blu}${dir}${rst}"
+[ -n "$branch" ] && out="${out}${sep}${ylw}${branch}${rst}"
+[ -n "$model"  ] && out="${out}${sep}${cyn}${model}${rst}"
+[ -n "$effort" ] && out="${out}${sep}${mag}${effort}${rst}"
+
+# Context-window fill gauge: grey (<60%) → yellow (60-84%) → red (≥85%)
+if [ -n "$ctxpct" ] && [ "$ctxpct" -eq "$ctxpct" ] 2>/dev/null; then
+  if   [ "$ctxpct" -ge 85 ]; then ctxcol="$red"
+  elif [ "$ctxpct" -ge 60 ]; then ctxcol="$ylw"
+  else                            ctxcol="$wht"
+  fi
+  out="${out}${sep}${ctxcol}ctx ${ctxpct}%${rst}"
+fi
+
+printf '%s' "$out"
+EOF
+chmod +x ~/.claude/statusline-command.sh
+```
+
+(The `/tmp/statusline-debug.json` write is a harmless debug artifact from the live
+`operator1` file; drop that line if you prefer.)
+
+Verify:
+```bash
+echo '{"cwd":"'"$HOME"'","model":{"display_name":"Opus 4.8"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":42}}' \
+  | bash ~/.claude/statusline-command.sh; echo
+# → a colored line ending in: · Opus 4.8 · xhigh · ctx 42%
+```
+
+### 6e. Ultracode default, TUI, prompt suggestions
+
+- **Ultracode (max effort)** has two layers: the persistent `effortLevel: "xhigh"`
+  in settings.json (§6c) applies to every session; on top, the NOSTROMO term
+  injects `/effort ultracode` into each spawned pane (session-only dynamic
+  workflow-orchestration layer — there is no persistent key for it). Disable the
+  inject with `OBSERVER_TERM_ULTRACODE=0` in the repo-root `.env`.
+- **`tui: "default"`** — persistent (§6c); the term also injects `/tui default`
+  once on the controller (it saves to prefs, which is what set this key). Disable
+  the inject with `OBSERVER_TERM_TUI_DEFAULT=0`.
+- **Prompt suggestions OFF** — the NOSTROMO standing fix against "phantom prompts".
+  In `operator1` this is enforced **only live-per-pane** by the term and is NOT in
+  settings.json. To also persist it for plain `claude` sessions, add
+  `"promptSuggestionEnabled": false` to settings.json (§6c), or run once in-session:
+  `/config promptSuggestionEnabled=false`.
+
+### 6f. Keybindings / plugins / MCP
+
+- **Keybindings**: stock — `~/.claude/keybindings.json` does **not** exist; nothing
+  to do. (The Flutter term app has its own in-app shortcuts in
+  `term/lib/src/shortcuts.dart` — that's the wrapper, not Claude Code.)
+- **Plugins**: none enabled. Claude Code auto-installs the official marketplace on
+  first run (`officialMarketplaceAutoInstalled: true` in `~/.claude.json`);
+  `enabledPlugins` is empty. Nothing to reproduce.
+- **MCP servers**: no global/user MCP servers. The only one is **project-scoped** in
+  the repo's tracked `.mcp.json` — a `term-broker` HTTP server whose URL + bearer
+  token are **env-var-indirected** (`${NOSTROMO_BROKER_MCP_URL}`,
+  `${OBSERVER_TERM_TOKEN}`), injected into the controller pane by the term. A fresh
+  clone already has `.mcp.json`; the token is minted per-login (§8). Nothing to
+  hand-configure.
+
+---
+
+## 7. Chrome keyring popup fix
+
+On a login not started through a display manager that runs `pam_gnome_keyring`
+(ssh+X, `su`, xrdp, bare `startx`), Chrome's Secret Service init fails and it
+re-pops "create a new keyring" on **every** launch — and every `claude` OAuth
+login opens a fresh Chrome, so it repeats endlessly. The fix adds
+`--password-store=basic` so Chrome uses its built-in obfuscated store. Trade-off:
+Chrome obfuscates rather than keyring-encrypts its own cookies/passwords — the
+accepted norm for a dev/OAuth browser on a single-user box.
+
+Run the repo script **as yourself** (never sudo, never as another user) — it's
+idempotent and self-scoped:
+
+```bash
+cd ~/src/nostromo-observer          # after the clone in §8
+bin/fix-chrome-keyring-prompt.sh               # apply + quit your own Chrome so the flag takes effect
+```
+
+Equivalent one-liner if you don't yet have the repo:
+```bash
+mkdir -p ~/.local/share/applications
+sed -E '/^Exec=/ s#(^Exec=[^ ]+)#\1 --password-store=basic#' \
+    /usr/share/applications/google-chrome.desktop \
+    > ~/.local/share/applications/google-chrome.desktop
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+pkill -u "$(id -u)" -x chrome 2>/dev/null || true
+```
+
+Verify (flag on all three Exec lines):
+```bash
+grep -E '^Exec=' ~/.local/share/applications/google-chrome.desktop
+# each line carries --password-store=basic
+```
+
+(The `claude-cli://` URL handler and Chrome-as-default-browser are set up
+automatically by the `claude` CLI and the Chrome installer — no manual step, and
+never hand-copy `operator1`'s user-specific `.desktop` files.)
+
+---
+
+## 8. NOSTROMO stack bootstrap
+
+Login-level setup to run the full stack (broker + observerd + term + bridge),
+coexisting with other logins. **Isolation model:** different Unix users are
+isolated for free (each `$HOME` gives its own `~/.observer` + `~/.observer-term`);
+the only shared resource is TCP ports, and `setup.sh` tags those per-login. The
+authoritative detail is in the repo — **read, don't re-derive**:
+`RUNSHEET.md` (full step-by-step + troubleshooting) and `CLAUDE.md` →
+"Parallel multi-session instances".
+
+```bash
+# clone the control repo (+ any worker project repos alongside)
+mkdir -p ~/src && cd ~/src
+git clone https://service.invalid/reference
+cd nostromo-observer
+
+# seed the gitignored per-operator orchestration docs
+cp MASTER_PLAN.example.md MASTER_PLAN.md
+cp ORCHESTRATOR_STATUS.example.md ORCHESTRATOR_STATUS.md
+
+# derive this login's session index N and write .env with session-tagged ports
+./setup.sh              # developerN → observerd 878N, broker 891N, bridge 892N
+#   ./setup.sh --print  # preview only ;  ./setup.sh --session <1-9> to force
+
+# (OPTIONAL, observerd v1 telemetry only) install hooks WITH the session env
+# sourced so emit.sh bakes the right port — skip for the pure v2 orchestrator:
+# ( set -a; . ./.env; set +a; cd backend && cargo run -- install-hooks )
+
+# (OPTIONAL) non-default account-usage panel config:
+# cp usage-config.example.json ~/.observer-term/usage-config.json
+
+# bring the stack up (needs an X display)
+export DISPLAY=:1.0
+./startup.sh            # broker → observerd → one term → bridge, on this login's ports
+```
+
+Runtime dirs `~/.observer` (observerd db) and `~/.observer-term` (broker token,
+logs, bus, layouts, usage vault) are created automatically on first `startup.sh`
+and isolate by `$HOME` — nothing to pre-create. The broker mints its own
+`~/.observer-term/token`.
+
+Then: the term launch screen opens → **Spawn controller** → in its Claude session
+run `/orchestrate` (and optionally `/super-orchestrate`).
+
+Verify:
+[Operational commands omitted from the review edition.]
+
+Stop your stack (UID-scoped — never touches another login):
+```bash
+pkill -x nostromo-broker ; pkill -x nostromo-observ ; pkill -x nostromo-term ; pkill -x nostromo-bridge
+```
+
+---
+
+## 9. Final verification checklist
+
+[Operational commands omitted from the review edition.]
+
+---
+
+## Appendix — what is *stock* (do NOT reproduce as "customization")
+
+Base `PS1`, all `ls`/`grep`/`ll`/`la`/`alert` aliases, history vars, `.bash_logout`;
+Claude Code keybindings; the auto-installed official plugin marketplace; the
+`claude-cli://` URL handler and Chrome-as-default-browser; `~/.config/gh/config.yml`
+(`git_protocol: https` + `co` alias are gh defaults). And never reproduce the stale
+`safe.directory = /home/reviewer/flutter` line — it points at a non-existent user.
