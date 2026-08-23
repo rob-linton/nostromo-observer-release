@@ -9,10 +9,10 @@ fi
 # dedup'd escalation row per (day, violated-set) and fire a dedup'd operator notification.
 # Exit 0 always (reporter, not a gate on the caller).
 set -u
-R=/Users/reviewer/src/nostromo-observer/reports/orchestrator
+R="$HOME/src/nostromo-observer/reports/orchestrator"
 python3 - <<'PYX'
 import json, datetime, hashlib, subprocess, os
-R="/Users/reviewer/src/nostromo-observer/reports/orchestrator"
+R=os.path.expanduser("~/src/nostromo-observer/reports/orchestrator")
 led=json.load(open(f"{R}/operator-intent-ledger.json"))
 viol=sorted(x["id"] for x in led["directives"] if x.get("status")=="VIOLATED")
 broken=sorted(x["id"] for x in led["directives"] if x.get("status")=="CHECK_BROKEN")
@@ -29,8 +29,9 @@ row={"ts":ts,"pane_id":"controller","label":"intent-ledger","reason":"ledger_ver
      "screen_excerpt":f"intent-ledger exit!=0: VIOLATED {len(viol)} ({', '.join(viol)[:250]}); CHECK_BROKEN {len(broken)} ({', '.join(broken)[:120]})"}
 with open(f"{R}/escalations.jsonl","a") as f: f.write(json.dumps(row)+"\n")
 open(mark,"w").write(key)
-subprocess.run(["osascript","-e",
-  f'display notification "intent-ledger: {len(viol)} VIOLATED, {len(broken)} CHECK_BROKEN" with title "super-tick"'],capture_output=True)
+_m=f"intent-ledger: {len(viol)} VIOLATED, {len(broken)} CHECK_BROKEN"
+if subprocess.run(["notify-send","super-tick",_m],capture_output=True).returncode!=0:
+    subprocess.run(["osascript","-e",f'display notification "{_m}" with title "super-tick"'],capture_output=True)
 print(f"escalation row appended + notified ({len(viol)}V/{len(broken)}B)")
 PYX
 exit 0
