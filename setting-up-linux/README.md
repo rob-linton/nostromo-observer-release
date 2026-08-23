@@ -265,8 +265,8 @@ NOSTROMO panes). Reproduce verbatim (the `$HOME` expands to the new login's home
 
 Key-by-key (all non-default): `model` pins Opus 4.8; `effortLevel: "xhigh"` is the
 persistent half of the ultracode default (§6e); `tui: "default"` forces the
-default renderer (the NOSTROMO term also injects `/tui default` on the controller,
-which *saved* this key); `skipDangerousModePermissionPrompt: true` stops the
+default renderer (this settings.json key is now the sole thing that sets it — the
+NOSTROMO term no longer injects `/tui default`); `skipDangerousModePermissionPrompt: true` stops the
 `--dangerously-skip-permissions` modal from hanging looped sessions; `theme:
 "dark"`; `promptSuggestionEnabled: false` kills Claude Code's suggested-follow-up
 "phantom prompts" for every session (§6e); **`sandbox: { "enabled": false }`
@@ -352,11 +352,15 @@ echo '{"cwd":"'"$HOME"'","model":{"display_name":"Opus 4.8"},"effort":{"level":"
 - **Ultracode (max effort)** has two layers: the persistent `effortLevel: "xhigh"`
   in settings.json (§6c) applies to every session; on top, the NOSTROMO term
   injects `/effort ultracode` into each spawned pane (session-only dynamic
-  workflow-orchestration layer — there is no persistent key for it). Disable the
-  inject with `OBSERVER_TERM_ULTRACODE=0` in the repo-root `.env`.
-- **`tui: "default"`** — persistent (§6c); the term also injects `/tui default`
-  once on the controller (it saves to prefs, which is what set this key). Disable
-  the inject with `OBSERVER_TERM_TUI_DEFAULT=0`.
+  workflow-orchestration layer — there is no persistent key for it). The inject
+  retries up to 3× (spaced ~4 s) until it lands, so a swallowed submit no longer
+  leaves a pane stuck at its launch effort. Disable it with
+  `OBSERVER_TERM_ULTRACODE=0` in the repo-root `.env`.
+- **`tui: "default"`** — persistent (§6c); this settings.json key is now the only
+  thing that sets the renderer. (The term used to also inject `/tui default` once
+  on the controller, but that inject restarted+resumed the session and
+  intermittently wiped the session-only `/effort ultracode`, so it was removed —
+  the persistent key already covers it.)
 - **Prompt suggestions OFF** — the NOSTROMO standing fix against "phantom prompts".
   Persisted in settings.json as `"promptSuggestionEnabled": false` (§6c), so every
   session — plain or NOSTROMO — starts with them off. (The term also re-asserts it

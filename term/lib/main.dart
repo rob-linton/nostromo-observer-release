@@ -804,6 +804,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _terminal.onOutput = (data) {
       _pty?.write(Uint8List.fromList(utf8.encode(data)));
       _broker?.shipUserInputMarker();
+      // Record the keystroke time so an in-flight ultracode retry holds off
+      // rather than typing over the operator.
+      _lastUserKeystrokeMs = DateTime.now().millisecondsSinceEpoch;
       _captureLocalPrompt(data);
     };
 
@@ -916,20 +919,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _onReady() {
     _broker?.markReady();
-    // `/tui default` runs on the CONTROLLER ONLY (it saves the renderer to
-    // preferences, so every later pane inherits it — no per-pane inject needed,
-    // unlike session-only ultracode). Order matters: a renderer switch may
-    // restart+resume the session (Claude Code says so), wiping the session-only
-    // effort, so on the controller we set the renderer FIRST and apply ultracode
-    // after it settles. The ReadyDetector is one-shot (`_onReady` fires once),
-    // so a settle delay — not a second ready — is the mechanism. Worker panes
-    // (and a disabled toggle) fall straight through to the immediate ultracode
-    // inject exactly as before.
-    if (_maybeInjectTuiDefault()) {
-      Future.delayed(const Duration(milliseconds: 2500), _maybeInjectUltracode);
-    } else {
-      _maybeInjectUltracode();
-    }
+    // Put the freshly-ready session into effort=ultracode. The renderer default
+    // is handled purely by the persistent `tui: "default"` key in settings.json;
+    // the term no longer injects `/tui default` — that inject triggered a
+    // restart+resume that intermittently wiped this session-only effort (which
+    // is exactly what made the ultracode inject flaky). See _maybeInjectUltracode.
+    _maybeInjectUltracode();
   }
 
   /// Whether spawned sessions should default to effort=ultracode. On by
@@ -943,69 +938,80 @@ class _TerminalScreenState extends State<TerminalScreen> {
     return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
   }
 
-  bool _effortInjected = false;
+  // ---- ultracode effort inject (robust, retrying) -------------------------
+  // ultracode (xhigh reasoning + the dynamic workflow-orchestration layer) is a
+  // session-only mode that cannot be set at launch (`--effort` accepts only up
+  // to `max` and rejects `ultracode`), so the term injects `/effort ultracode`
+  // the way an operator would type it, once the prompt is ready. Applies to
+  // BOTH the controller and worker panes.
+  //
+  // It used to fire exactly once, so any single hiccup left the session stuck
+  // at its launch effort with no recovery — the intermittent "ultracode didn't
+  // take" failure. The known triggers: the (now-removed) `/tui default` inject
+  // restarting+resuming the session out from under it; the slash-command
+  // autocomplete swallowing the submitting Enter (leaving the command sitting
+  // unsubmitted in the box); or the input box not yet being interactive when we
+  // typed. It now makes up to [_kUltracodeMaxAttempts] attempts spaced
+  // [_kUltracodeRetryGap] apart. Each attempt is idempotent and
+  // concatenation-safe: a redundant `/effort ultracode` on an already-ultracode
+  // idle prompt is a harmless no-op confirm, so re-injecting costs nothing when
+  // an earlier attempt already worked.
+  static const int _kUltracodeMaxAttempts = 3;
+  static const Duration _kUltracodeRetryGap = Duration(seconds: 4);
+  bool _ultracodeStarted = false;
 
-  /// Put the session into effort=ultracode once the prompt is ready. ultracode
-  /// (xhigh reasoning + dynamic workflow orchestration) is a session-only mode
-  /// that cannot be set at launch — `--effort` accepts only up to `max` and
-  /// rejects `ultracode` — so we inject the `/effort ultracode` command the same
-  /// way an operator would type it, exactly once. Applies to BOTH the
-  /// controller and worker panes.
+  /// Epoch-ms of the last operator keystroke into the pty (set in
+  /// `_terminal.onOutput`). Used to hold off an ultracode retry so it never
+  /// types over a human who is actively at the keyboard.
+  int _lastUserKeystrokeMs = 0;
+
   void _maybeInjectUltracode() {
-    if (_effortInjected || !_ultracodeEnabled()) return;
-    _effortInjected = true;
+    if (_ultracodeStarted || !_ultracodeEnabled()) return;
+    _ultracodeStarted = true;
     // The ready detector already waits ~2.5 s after the prompt marker; a short
-    // extra beat ensures the input box is interactive before we type.
-    Future.delayed(const Duration(milliseconds: 600), () {
+    // extra beat ensures the input box is interactive before the first type.
+    Future.delayed(
+        const Duration(milliseconds: 600), () => _fireUltracodeAttempt(0));
+  }
+
+  void _fireUltracodeAttempt(int attempt) {
+    if (!mounted || _pty == null || attempt >= _kUltracodeMaxAttempts) return;
+
+    void scheduleNext() {
+      if (attempt + 1 >= _kUltracodeMaxAttempts) return;
+      Future.delayed(
+          _kUltracodeRetryGap, () => _fireUltracodeAttempt(attempt + 1));
+    }
+
+    // Never type over the operator: if a human keystroke reached the pty within
+    // the last 3 s, skip THIS attempt's writes but keep the retry chain alive so
+    // ultracode still converges once they pause.
+    final quietForMs =
+        DateTime.now().millisecondsSinceEpoch - _lastUserKeystrokeMs;
+    if (quietForMs < 3000) {
+      scheduleNext();
+      return;
+    }
+
+    void write(String s) => _pty!.write(Uint8List.fromList(utf8.encode(s)));
+
+    // On a retry, a bare CR first submits any `/effort ultracode` that a
+    // swallowed Enter left sitting unsubmitted in the box (a no-op on an empty
+    // idle prompt) — so the fresh type below can never concatenate onto leftover
+    // text into `/effort ultracode/effort ultracode`.
+    if (attempt > 0) write('\r');
+    Future.delayed(Duration(milliseconds: attempt > 0 ? 200 : 0), () {
       if (!mounted || _pty == null) return;
-      _pty!.write(Uint8List.fromList(utf8.encode('/effort ultracode')));
+      write('/effort ultracode');
       // Submit as a SEPARATE keystroke after a beat — mirrors the broker's
       // send_input + send_control(enter) pattern, which submits more reliably
-      // than a CR glued to the text (Claude Code's slash-command autocomplete
-      // can otherwise swallow a same-write Enter).
+      // than a CR glued to the text (autocomplete can otherwise swallow it).
       Future.delayed(const Duration(milliseconds: 150), () {
         if (!mounted || _pty == null) return;
-        _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+        write('\r');
+        scheduleNext();
       });
     });
-  }
-
-  bool _tuiInjected = false;
-
-  /// Whether the controller runs `/tui default` on startup to set the terminal
-  /// renderer to the default. On by default; set `OBSERVER_TERM_TUI_DEFAULT=0`
-  /// (in repo-root `.env`) to skip.
-  bool _tuiDefaultEnabled() {
-    final v =
-        Platform.environment['OBSERVER_TERM_TUI_DEFAULT']?.trim().toLowerCase();
-    if (v == null) return true;
-    return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
-  }
-
-  /// Run `/tui default` ONCE, on the CONTROLLER only. Unlike the session-only
-  /// `/effort ultracode` (injected into every pane), `/tui default` saves the
-  /// renderer choice to the account's preferences (settings.json), so worker
-  /// panes spawned afterwards inherit it without their own inject. Typed the
-  /// same way an operator would (text, then a separate Enter). Returns true iff
-  /// it scheduled the inject this call — the caller then DEFERS ultracode until
-  /// the renderer switch settles, since it may restart+resume the session and
-  /// wipe the session-only effort.
-  bool _maybeInjectTuiDefault() {
-    if (_tuiInjected ||
-        widget.role != Role.controller ||
-        !_tuiDefaultEnabled()) {
-      return false;
-    }
-    _tuiInjected = true;
-    Future.delayed(const Duration(milliseconds: 600), () {
-      if (!mounted || _pty == null) return;
-      _pty!.write(Uint8List.fromList(utf8.encode('/tui default')));
-      Future.delayed(const Duration(milliseconds: 150), () {
-        if (!mounted || _pty == null) return;
-        _pty!.write(Uint8List.fromList(utf8.encode('\r')));
-      });
-    });
-    return true;
   }
 
   // ---- controller fatal-context-error watchdog ----------------------------
