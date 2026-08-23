@@ -268,7 +268,11 @@ persistent half of the ultracode default (§6e); `tui: "default"` forces the
 default renderer (the NOSTROMO term also injects `/tui default` on the controller,
 which *saved* this key); `skipDangerousModePermissionPrompt: true` stops the
 `--dangerously-skip-permissions` modal from hanging looped sessions; `theme:
-"dark"`; `statusLine` runs §6d.
+"dark"`; `promptSuggestionEnabled: false` kills Claude Code's suggested-follow-up
+"phantom prompts" for every session (§6e); **`sandbox: { "enabled": false }`
+disables the Bash sandbox** so bash commands run unsandboxed (no per-command
+`dangerouslyDisableSandbox`, no sandbox network/filesystem confinement) — a
+user-scoped global for all projects; `statusLine` runs §6d.
 
 Verify: `jq . ~/.claude/settings.json` parses; a new session's status line shows
 the model/effort segments.
@@ -354,10 +358,12 @@ echo '{"cwd":"'"$HOME"'","model":{"display_name":"Opus 4.8"},"effort":{"level":"
   once on the controller (it saves to prefs, which is what set this key). Disable
   the inject with `OBSERVER_TERM_TUI_DEFAULT=0`.
 - **Prompt suggestions OFF** — the NOSTROMO standing fix against "phantom prompts".
-  In `operator1` this is enforced **only live-per-pane** by the term and is NOT in
-  settings.json. To also persist it for plain `claude` sessions, add
-  `"promptSuggestionEnabled": false` to settings.json (§6c), or run once in-session:
-  `/config promptSuggestionEnabled=false`.
+  Persisted in settings.json as `"promptSuggestionEnabled": false` (§6c), so every
+  session — plain or NOSTROMO — starts with them off. (The term also re-asserts it
+  live-per-pane; you can toggle in-session with `/config promptSuggestionEnabled=false`.)
+- **Bash sandbox OFF** — `"sandbox": { "enabled": false }` in settings.json (§6c)
+  runs all bash commands unsandboxed (no per-command `dangerouslyDisableSandbox`,
+  no sandbox network/filesystem confinement). User-scoped global for all projects.
 
 ### 6f. Keybindings / plugins / MCP
 
