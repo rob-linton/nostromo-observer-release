@@ -356,8 +356,12 @@ echo '{"cwd":"'"$HOME"'","model":{"display_name":"Opus 4.8"},"effort":{"level":"
   retries up to 3× (spaced ~4 s) until it lands, so a swallowed submit no longer
   leaves a pane stuck at its launch effort. Disable it with
   `OBSERVER_TERM_ULTRACODE=0` in the repo-root `.env`.
-- **`tui: "default"`** — persistent (§6c); this settings.json key is now the only
-  thing that sets the renderer. (The term used to also inject `/tui default` once
+- **`tui: "default"`** — persistent (§6c) and **enforced on every launch by
+  `term/startup.sh`** (its `ensure_tui_default` step forces `"tui": "default"`,
+  backing up + preserving other keys, and self-heals if flipped to `fullscreen`).
+  **`fullscreen` breaks mouse text-selection / copy in the term** (xterm.dart can't
+  select its output), so `default` is mandatory, not cosmetic. (The term used to
+  also inject `/tui default` once
   on the controller, but that inject restarted+resumed the session and
   intermittently wiped the session-only `/effort ultracode`, so it was removed —
   the persistent key already covers it.)

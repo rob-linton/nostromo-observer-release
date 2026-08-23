@@ -183,6 +183,54 @@ fi
 : "${TERM_PROFILE:=debug}"   # debug | release
 
 # --------------------------------------------------------------------------
+# Claude Code terminal renderer — force `tui: "default"` in ~/.nostromo-review-agent/settings.json.
+#
+# Claude Code's `fullscreen` renderer emits output that xterm.dart (the term's
+# embedded terminal) CANNOT mouse-select, so text selection / copy silently
+# fails in the term; `default` selects fine. The renderer is persisted in
+# settings.json and read at each `claude` launch, so making `default` the
+# guaranteed default here (a file edit, NOT a per-session `/tui default` inject —
+# which would restart+resume the session and wipe session-only `/effort
+# ultracode`) fixes copy for every pane this term spawns, and self-heals if
+# anything ever flips it back to fullscreen. Load/dump JSON so hooks/statusLine
+# and every other key survive; back up before changing; idempotent (only writes
+# when the value differs). Never fails startup. See CLAUDE.md "Terminal renderer".
+# --------------------------------------------------------------------------
+ensure_tui_default() {
+  command -v python3 >/dev/null 2>&1 || {
+    echo "[startup] python3 not found — skipping tui=default check" >&2; return 0; }
+  python3 - "$HOME/.nostromo-review-agent/settings.json" <<'PY' || true
+import json, os, shutil, sys, time
+p = sys.argv[1]
+try:
+    with open(p) as f:
+        d = json.load(f)
+    existed = True
+except FileNotFoundError:
+    d, existed = {}, False
+except Exception as e:
+    print(f"[startup] WARN: can't parse {p} ({e}); leaving it untouched", file=sys.stderr)
+    sys.exit(0)
+if d.get("tui") == "default":
+    print("[startup] claude renderer already tui=default")
+    sys.exit(0)
+old = d.get("tui", "<absent>")
+if existed:
+    bak = f"{p}.bak.{int(time.time())}"
+    shutil.copy2(p, bak)
+    print(f"[startup] backed up settings.json -> {os.path.basename(bak)}")
+else:
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+d["tui"] = "default"
+with open(p, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+print(f"[startup] set claude renderer tui: {old} -> default (fullscreen breaks term copy)")
+PY
+}
+ensure_tui_default
+
+# --------------------------------------------------------------------------
 # Session-aware broker URL (multi-instance support — see repo-root setup.sh).
 #
 # The term connects to the broker at OBSERVER_TERM_BROKER_URL and, for the
