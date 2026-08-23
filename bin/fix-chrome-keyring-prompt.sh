@@ -12,33 +12,57 @@ fi
 # runs pam_gnome_keyring (e.g. su, ssh+X, xrdp, a bare startx), no GNOME login
 # keyring is ever created or unlocked. gnome-keyring-daemon may still be running
 # and own org.freedesktop.secrets on the session bus, but there is no keyring
-# behind it. Chrome, to encrypt its "Safe Storage" key, tries the Secret Service
-# (the gnome-libsecret backend on XFCE/unknown desktops), that init FAILS
-# (`os_crypt.<...>.prev_init_success:false` in ~/.config/google-chrome/Local
-# State), and so Chrome re-prompts "an application wants to create a new keyring"
-# on EVERY launch. Each `claude` OAuth login opens a fresh Chrome, so the popup
-# repeats endlessly.
+# behind it. Chrome, to store its "Safe Storage" os_crypt key, contacts the
+# Secret Service, which has no collection to write to, so gnome-keyring re-pops
+# "an application wants to create a new keyring" on EVERY launch. Each `claude`
+# OAuth login opens a fresh Chrome, so the popup repeats endlessly.
 #
-# THE FIX. Add `--password-store=basic` to Chrome's launcher so it uses its
-# built-in (obfuscated) store and never touches the Secret Service — no keyring,
-# no prompt. We do this with a PER-USER launcher override in
+# TWO BACKENDS NOW TRIGGER IT (Chrome 150, verified 2026-08-23):
+#
+#   1. The legacy libsecret path — selected by desktop-environment autodetect.
+#      Suppressed by `--password-store=basic` (forces Chrome's built-in
+#      obfuscated store instead of the Secret Service).
+#
+#   2. The NEW SecretPortalKeyProvider — an *additional* os_crypt key provider
+#      gated by the `DbusSecretPortal` base::Feature (default-ON in modern
+#      Chrome). It talks to org.freedesktop.portal.Secret -> xdg-desktop-portal
+#      -> the gnome-keyring Secret impl, which drives the SAME CreateCollection +
+#      Prompt (i.e. the same popup). **`--password-store=basic` does NOT gate
+#      it** — that flag only chooses the legacy backend. So on Chrome 150 the old
+#      basic-only fix stopped working. It is suppressed by
+#      `--disable-features=DbusSecretPortal`.
+#
+#   Wire-proven on this box (dbus-monitor --session, real xvfb launches loading a
+#   cookie page): with `--password-store=basic` ALONE, Chrome still fires
+#   org.freedesktop.Secret.Service.CreateCollection + Secret.Prompt.Prompt +
+#   org.freedesktop.portal.Secret.RetrieveSecret. Adding
+#   `--disable-features=DbusSecretPortal` -> ZERO Secret/portal DBus calls for an
+#   identical page load. The fingerprint of a machine that needs this is
+#   `"os_crypt":{"portal":{"prev_init_success":false}}` in
+#   ~/.config/google-chrome/Local State.
+#
+# THE FIX. Add BOTH `--password-store=basic --disable-features=DbusSecretPortal`
+# to Chrome's launcher. We do this with a PER-USER launcher override in
 # ~/.local/share/applications/, which takes precedence over the system
 # /usr/share/applications/ copy AND survives Chrome package updates (editing the
 # system file as root would be clobbered on the next update). Because `claude`
 # opens URLs via xdg-open -> the default-browser .desktop, the override is on the
-# exact path the OAuth flow uses.
+# exact path the OAuth flow uses. Modern Chrome ships under TWO launcher names
+# (google-chrome.desktop and com.google.Chrome.desktop) and xdg may resolve to
+# either, so we override EVERY Chrome/Chromium launcher present, not just one.
 #
 # SECURITY NOTE. `basic` means Chrome obfuscates its stored cookies/passwords
 # instead of encrypting them via the keyring — the standard, accepted trade-off
-# for a dev/OAuth browser on a single-user box. It does NOT weaken anything else.
+# for a dev/OAuth browser on a single-user box. Disabling DbusSecretPortal only
+# turns off one os_crypt key source; it does NOT weaken anything else.
 #
 # SCOPE. Run this AS YOURSELF (not sudo, not as another user): it writes only
 # into your own $HOME and only quits your OWN Chrome (kills are scoped to your
 # effective uid, so on a shared multi-user host it can never touch another
 # operator's browser). Each login that sees the popup runs it once.
 #
-# Idempotent: it regenerates the override from the system .desktop every run, so
-# re-running never double-adds the flag.
+# Idempotent: it regenerates the overrides from the system .desktop files every
+# run, so re-running never double-adds the flags.
 #
 # Usage:
 #   bin/fix-chrome-keyring-prompt.sh              apply the fix + restart Chrome
@@ -48,13 +72,16 @@ fi
 
 set -euo pipefail
 
+# The flags that stop BOTH keyring-prompt backends (see header).
+CHROME_FLAGS="--password-store=basic --disable-features=DbusSecretPortal"
+
 # --------------------------------------------------------------------------
 # Flags.
 # --------------------------------------------------------------------------
 DRY_RUN=0
 RESTART=1
 
-usage() { sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,61p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -67,50 +94,68 @@ while [ "$#" -gt 0 ]; do
 done
 
 # --------------------------------------------------------------------------
-# Locate the system Chrome (or Chromium) launcher to base the override on.
+# Locate EVERY system Chrome (or Chromium) launcher to base overrides on. xdg
+# may resolve the default browser to any of these names, and Chrome now installs
+# under two (google-chrome.desktop + com.google.Chrome.desktop), so we override
+# all that exist rather than just the first match.
 # --------------------------------------------------------------------------
 APPS_DIR="$HOME/.local/share/applications"
-SRC=""
+SRCS=()
 for cand in \
     /usr/share/applications/google-chrome.desktop \
     /usr/share/applications/google-chrome-stable.desktop \
+    /usr/share/applications/com.google.Chrome.desktop \
     /usr/share/applications/chromium.desktop \
-    /usr/share/applications/chromium-browser.desktop ; do
-  if [ -f "$cand" ]; then SRC="$cand"; break; fi
+    /usr/share/applications/chromium-browser.desktop \
+    /usr/share/applications/org.chromium.Chromium.desktop ; do
+  [ -f "$cand" ] && SRCS+=("$cand")
 done
 
-if [ -z "$SRC" ]; then
+if [ "${#SRCS[@]}" -eq 0 ]; then
   echo "fix-chrome-keyring-prompt.sh: no Chrome/Chromium .desktop found in" \
        "/usr/share/applications — nothing to do." >&2
   echo "  (Chrome may not be installed for this login, or uses a nonstandard path.)" >&2
   exit 1
 fi
 
-DST="$APPS_DIR/$(basename "$SRC")"
-
 # The chrome process name for `pkill -x` differs by binary: Google Chrome runs
-# as `chrome`, Chromium as `chromium`/`chromium-browser`. Derive from the source
-# launcher's basename so the restart matches whatever is actually installed.
-case "$(basename "$SRC")" in
-  google-chrome*) CHROME_PROC="chrome" ;;
-  chromium*)      CHROME_PROC="chromium" ;;
-  *)              CHROME_PROC="chrome" ;;
-esac
+# as `chrome`, Chromium as `chromium`/`chromium-browser`. Collect the set of
+# process names implied by the launchers we are overriding.
+declare -A PROCS=()
+for src in "${SRCS[@]}"; do
+  case "$(basename "$src")" in
+    google-chrome*|com.google.Chrome*) PROCS[chrome]=1 ;;
+    *chromium*|org.chromium.Chromium*) PROCS[chromium]=1 ;;
+    *)                                 PROCS[chrome]=1 ;;
+  esac
+done
 
-# --------------------------------------------------------------------------
-# Build the override: insert --password-store=basic after the binary on every
-# Exec line (main entry + New Window / Incognito desktop actions). The sed
-# captures `Exec=<first-token>` (the binary path, which contains no spaces) and
-# appends the flag — so it works regardless of the exact binary path.
-# --------------------------------------------------------------------------
-NEW_CONTENT="$(sed -E '/^Exec=/ s#(^Exec=[^ ]+)#\1 --password-store=basic#' "$SRC")"
-
-echo "source launcher : $SRC"
-echo "override target : $DST"
-echo "restart process : ${CHROME_PROC} (own uid only)"
+echo "flags to insert  : $CHROME_FLAGS"
+echo "override dir     : $APPS_DIR"
+echo "launchers found  : ${#SRCS[@]}"
+echo "restart processes: ${!PROCS[*]} (own uid only)"
 echo
-echo "Exec lines after fix:"
-printf '%s\n' "$NEW_CONTENT" | grep -nE '^Exec=' | sed 's/^/  /'
+
+# --------------------------------------------------------------------------
+# Build each override: insert the flags after the binary on every Exec line
+# (main entry + New Window / Incognito desktop actions). The sed captures
+# `Exec=<first-token>` (the binary path, which contains no spaces) and appends
+# the flags — so it works regardless of the exact binary path.
+# --------------------------------------------------------------------------
+mkdir -p "$APPS_DIR"
+for src in "${SRCS[@]}"; do
+  dst="$APPS_DIR/$(basename "$src")"
+  new_content="$(sed -E "/^Exec=/ s#(^Exec=[^ ]+)#\1 ${CHROME_FLAGS}#" "$src")"
+
+  echo "• $src"
+  echo "  -> $dst"
+  printf '%s\n' "$new_content" | grep -nE '^Exec=' | sed 's/^/      /'
+
+  if [ "$DRY_RUN" = "1" ]; then
+    continue
+  fi
+  printf '%s\n' "$new_content" > "$dst"
+done
 
 if [ "$DRY_RUN" = "1" ]; then
   echo
@@ -118,13 +163,8 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-# --------------------------------------------------------------------------
-# Write the override + refresh the desktop database.
-# --------------------------------------------------------------------------
-mkdir -p "$APPS_DIR"
-printf '%s\n' "$NEW_CONTENT" > "$DST"
 echo
-echo "wrote $DST"
+echo "wrote ${#SRCS[@]} override(s) into $APPS_DIR"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APPS_DIR" 2>/dev/null || true
@@ -132,21 +172,23 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 # --------------------------------------------------------------------------
-# Restart Chrome so the next launch picks up the flag. A Chrome started BEFORE
+# Restart Chrome so the next launch picks up the flags. A Chrome started BEFORE
 # the fix keeps the broken os_crypt state and new URLs route to it, so the fix
 # only takes effect after the running instance is fully quit. Scoped to our own
 # effective uid — never another user's browser.
 # --------------------------------------------------------------------------
 if [ "$RESTART" = "1" ]; then
-  if pgrep -u "$(id -u)" -x "$CHROME_PROC" >/dev/null 2>&1; then
-    pkill -u "$(id -u)" -x "$CHROME_PROC" 2>/dev/null || true
-    echo "quit your running $CHROME_PROC (next launch uses --password-store=basic)"
-  else
-    echo "no running $CHROME_PROC for your uid — nothing to restart"
-  fi
+  for proc in "${!PROCS[@]}"; do
+    if pgrep -u "$(id -u)" -x "$proc" >/dev/null 2>&1; then
+      pkill -u "$(id -u)" -x "$proc" 2>/dev/null || true
+      echo "quit your running $proc (next launch uses the fixed flags)"
+    else
+      echo "no running $proc for your uid — nothing to restart"
+    fi
+  done
 else
   echo "--no-restart: leaving Chrome running. It will keep prompting until you"
-  echo "  fully quit it once (pkill -u \"\$(id -u)\" -x $CHROME_PROC); new launches are fixed."
+  echo "  fully quit it once (pkill -u \"\$(id -u)\" -x chrome); new launches are fixed."
 fi
 
 echo

@@ -385,35 +385,55 @@ echo '{"cwd":"'"$HOME"'","model":{"display_name":"Opus 4.8"},"effort":{"level":"
 ## 7. Chrome keyring popup fix
 
 On a login not started through a display manager that runs `pam_gnome_keyring`
-(ssh+X, `su`, xrdp, bare `startx`), Chrome's Secret Service init fails and it
-re-pops "create a new keyring" on **every** launch — and every `claude` OAuth
-login opens a fresh Chrome, so it repeats endlessly. The fix adds
-`--password-store=basic` so Chrome uses its built-in obfuscated store. Trade-off:
-Chrome obfuscates rather than keyring-encrypts its own cookies/passwords — the
-accepted norm for a dev/OAuth browser on a single-user box.
+(ssh+X, `su`, xrdp, bare `startx`), Chrome contacts the Secret Service to store
+its os_crypt "Safe Storage" key, gnome-keyring has no collection to write to, and
+it re-pops "create a new keyring" on **every** launch — and every `claude` OAuth
+login opens a fresh Chrome, so it repeats endlessly. **Two** Chrome backends can
+trigger it and the fix disables both:
+
+- `--password-store=basic` — makes Chrome use its built-in obfuscated store
+  instead of the legacy libsecret Secret-Service path.
+- `--disable-features=DbusSecretPortal` — turns off the **`SecretPortalKeyProvider`**
+  added in Chrome ~127+ (default-ON in Chrome 150). This is a *second* os_crypt
+  key provider that talks to `org.freedesktop.portal.Secret` → gnome-keyring and
+  is **not** gated by `--password-store`, so on modern Chrome the old basic-only
+  fix stopped working. The tell that a box needs this is
+  `"os_crypt":{"portal":{"prev_init_success":false}}` in
+  `~/.config/google-chrome/Local State`. (Wire-confirmed with `dbus-monitor`:
+  `basic` alone still fires `Secret.Service.CreateCollection` + `Secret.Prompt`;
+  adding the feature flag → zero Secret/portal DBus calls for the same page load.)
+
+Trade-off: Chrome obfuscates rather than keyring-encrypts its own
+cookies/passwords — the accepted norm for a dev/OAuth browser on a single-user box.
 
 Run the repo script **as yourself** (never sudo, never as another user) — it's
-idempotent and self-scoped:
+idempotent and self-scoped, and overrides **every** Chrome launcher present
+(modern Chrome ships both `google-chrome.desktop` and `com.google.Chrome.desktop`):
 
 ```bash
 cd ~/src/nostromo-observer          # after the clone in §8
-bin/fix-chrome-keyring-prompt.sh               # apply + quit your own Chrome so the flag takes effect
+bin/fix-chrome-keyring-prompt.sh               # apply + quit your own Chrome so the flags take effect
 ```
 
-Equivalent one-liner if you don't yet have the repo:
+Equivalent one-liner if you don't yet have the repo (repeat for
+`com.google.Chrome.desktop` if that launcher also exists):
 ```bash
+FLAGS='--password-store=basic --disable-features=DbusSecretPortal'
 mkdir -p ~/.local/share/applications
-sed -E '/^Exec=/ s#(^Exec=[^ ]+)#\1 --password-store=basic#' \
-    /usr/share/applications/google-chrome.desktop \
-    > ~/.local/share/applications/google-chrome.desktop
+for d in google-chrome com.google.Chrome; do
+  [ -f /usr/share/applications/$d.desktop ] &&
+  sed -E "/^Exec=/ s#(^Exec=[^ ]+)#\1 $FLAGS#" \
+      /usr/share/applications/$d.desktop \
+      > ~/.local/share/applications/$d.desktop
+done
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
 pkill -u "$(id -u)" -x chrome 2>/dev/null || true
 ```
 
-Verify (flag on all three Exec lines):
+Verify (both flags on all three Exec lines of each override):
 ```bash
 grep -E '^Exec=' ~/.local/share/applications/google-chrome.desktop
-# each line carries --password-store=basic
+# each line carries --password-store=basic --disable-features=DbusSecretPortal
 ```
 
 (The `claude-cli://` URL handler and Chrome-as-default-browser are set up
