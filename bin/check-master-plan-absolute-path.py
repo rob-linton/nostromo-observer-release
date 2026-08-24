@@ -38,7 +38,8 @@ WINDOW_HOURS = 24
 # history as a violation makes a gate that is red on facts nobody can change,
 # and a check that cries wolf gets ignored, which is worse than no check.
 DIRECTIVE_STATED = "2026-08-01T12:18:57"
-ABS = "/Users/reviewer/src/nostromo-observer/MASTER_PLAN.md"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ABS = os.path.join(ROOT, "MASTER_PLAN.md")
 # A reference is any mention of the plan filename. It is COMPLIANT only when the
 # absolute path is present in the same message.
 REF = re.compile(r"MASTER[_ ]?PLAN(\.md)?", re.I)

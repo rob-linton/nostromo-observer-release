@@ -87,13 +87,15 @@ fi
 
 set -uo pipefail
 
+R="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
 # A line carrying this marker is documentation OF the defect, not an instance of it. Every
 # example above is marked, so this script does not report itself.
 EXCLUDE="masking-ok"
 
 DEFAULT_DIRS=(
-    "/Users/reviewer/src/sampleproject3/scripts"
-    "/Users/reviewer/src/nostromo-observer/bin"
+    "$(dirname "$R")/sampleproject3/scripts"
+    "$R/bin"
 )
 
 usage() { sed -n '2,40p' "$0"; }

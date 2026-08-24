@@ -12,12 +12,13 @@ fi
 # class it was written to catch. Keys are now LABELS (they survive restarts); this asserts every
 # key resolves to a pane the broker is actually holding.
 set -uo pipefail
+R="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Session-aware: honor the per-instance broker dir + URL (multi-instance support).
 TOK=$(cat "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-$HOME/.observer-term}/token" 2>/dev/null) || { echo "no broker token — cannot verify"; exit 2; }
 BROKER_URL="${OBSERVER_TERM_BROKER_URL:-http://127.0.0.1:8910}"
 ROSTER=$(curl -s -m 6 -H "Authorization: Bearer $TOK" "$BROKER_URL/panes" 2>/dev/null) || true
 [ -n "$ROSTER" ] || { echo "broker unreachable — cannot verify, not passing"; exit 2; }
-python3 - "$ROSTER" <<'PY'
+python3 - "$ROSTER" "$R" <<'PY'
 import json,sys
 roster=json.loads(sys.argv[1])
 # The hints file is keyed by pane_id (UUID). Comparing keys against LABELS made this
@@ -30,7 +31,7 @@ labels={p['label'] for p in roster if p.get('role')!='controller'}
 # debug pane identity when the channel file simply was not there. Both halves of this
 # script already distinguish could-not-look (exit 2) from a finding; the file read was the
 # one path that did not.
-p='/Users/reviewer/src/nostromo-observer/reports/orchestrator/coordination-hints.json'
+p=sys.argv[2]+'/reports/orchestrator/coordination-hints.json'
 try:
     h=json.load(open(p))
 except FileNotFoundError:

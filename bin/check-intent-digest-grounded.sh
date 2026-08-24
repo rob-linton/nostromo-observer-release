@@ -19,17 +19,22 @@ DIGEST="${1:-}"
 [ -z "$DIGEST" ] && DIGEST=$(ls -t "$ROOT"/reports/orchestrator/super-tick-*.md 2>/dev/null | head -1)
 [ -f "$DIGEST" ] || { echo "UNKNOWN: no digest to check ($DIGEST)"; exit 2; }
 
-VIOL=$(python3 -c "
+# operator-intent-ledger.json: CLEAN is grounded ONLY if EVERY directive is MET. Count the ones
+# that are NOT MET (VIOLATED + UNKNOWN + IN_PROGRESS + any other status). The old check counted
+# status=='VIOLATED', a value this ledger never carries, so CLEAN passed unconditionally.
+# Fail closed (>=1) if the ledger can't be read — an unreadable ledger cannot ground CLEAN.
+NONMET=$(python3 -c "
 import json,sys
 try: d=json.load(open('$LEDGER'))
-except Exception: print(0); sys.exit()
-print(sum(1 for x in d.get('directives',[]) if x.get('status')=='VIOLATED'))" 2>/dev/null || echo 0)
+except Exception: print(1); sys.exit()
+print(sum(1 for x in d.get('directives',[]) if str(x.get('status','')).upper()!='MET'))" 2>/dev/null || echo 1)
+# directive-ack-ledger.json: count still-open / uninstrumented acks (fail closed on read error).
 UNINST=$(python3 -c "
 import json,sys
 try: d=json.load(open('$ACK'))
-except Exception: print(0); sys.exit()
-print(sum(1 for x in d.get('directives',[]) if x.get('status') in ('open','uninstrumented')))" 2>/dev/null || echo 0)
-BAD=$(( VIOL + UNINST ))
+except Exception: print(1); sys.exit()
+print(sum(1 for x in d.get('directives',[]) if str(x.get('status','')).lower() in ('open','uninstrumented')))" 2>/dev/null || echo 1)
+BAD=$(( NONMET + UNINST ))
 
 # structured verdict line (case-insensitive); CLEAN | DRIFT | UNKNOWN
 VERDICT=$(grep -ioE "INTENT_VERDICT:[[:space:]]*(CLEAN|DRIFT|UNKNOWN)" "$DIGEST" | head -1 | grep -ioE "CLEAN|DRIFT|UNKNOWN" | tr 'a-z' 'A-Z')
@@ -39,8 +44,8 @@ if [ -z "$VERDICT" ]; then
 fi
 
 if [ "$VERDICT" = "CLEAN" ] && [ "$BAD" -gt 0 ]; then
-  echo "VIOLATED: digest asserts INTENT_VERDICT: CLEAN while VIOLATED=$VIOL + uninstrumented=$UNINST > 0 — ungrounded"
+  echo "VIOLATED: digest asserts INTENT_VERDICT: CLEAN while intent-directives-not-MET=$NONMET + uninstrumented=$UNINST > 0 — ungrounded"
   exit 1
 fi
-echo "OK: INTENT_VERDICT=$VERDICT is grounded (VIOLATED=$VIOL, uninstrumented=$UNINST)"
+echo "OK: INTENT_VERDICT=$VERDICT is grounded (intent-directives-not-MET=$NONMET, uninstrumented=$UNINST)"
 exit 0

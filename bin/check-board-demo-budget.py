@@ -18,9 +18,10 @@ import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
-import json, sys, subprocess, datetime
+import json, sys, subprocess, datetime, os
 
-LEDGER = '/Users/reviewer/src/nostromo-observer/reports/orchestrator/aws-spend-ledger.json'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LEDGER = os.path.join(ROOT, 'reports/orchestrator/aws-spend-ledger.json')
 try:
     L = json.load(open(LEDGER))
     e = L['board_demo_envelope']

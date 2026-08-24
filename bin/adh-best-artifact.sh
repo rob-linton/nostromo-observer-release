@@ -30,6 +30,7 @@ fi
 #   (no args) print the winning audit.ndjson path; exit 3 if no artifact exists at all
 #   --all     print the ranked table to stderr as well
 set -uo pipefail
+R="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 ALL=0; QUIET=0; AXIS=""; ROOTS=""
 for a in "$@"; do
@@ -120,7 +121,7 @@ J
     [ "${_fails}" -eq 0 ] && exit 0 || exit 1
 fi
 
-python3 - "$ALL" "$QUIET" "$AXIS" "$ROOTS" <<'PYEOF'
+python3 - "$ALL" "$QUIET" "$AXIS" "$ROOTS" "$R" <<'PYEOF'
 import glob, json, os, re, sys
 
 show_all, quiet = sys.argv[1] == "1", sys.argv[2] == "1"
@@ -133,9 +134,10 @@ rows = []
 # provisioned and drove nothing. The scorer could not see the catastrophe case at
 # all, which is a stronger version of the defect it was asked to fix. Same
 # two-corpora blindness check-adh-critical-path-steps.py documents at length.
+_src = os.path.dirname(sys.argv[5]) if len(sys.argv) > 5 else ""
 ROOT_GLOBS = _roots.split("|") if _roots else [
-    "/Users/reviewer/src/sampleproject*/dist/adh-evidence-*/audit.ndjson",
-    "/Users/reviewer/src/sampleproject*/adh-clusters/*/audit.ndjson",
+    _src + "/sampleproject*/dist/adh-evidence-*/audit.ndjson",
+    _src + "/sampleproject*/adh-clusters/*/audit.ndjson",
 ]
 
 # THE DISCRIMINATORS, read at last. A run HELD before provisioning and a run that

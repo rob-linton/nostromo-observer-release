@@ -7,7 +7,8 @@ fi
 # Panel-3 F0 (2026-08-09) / IR-3: make the intent-ledger verdict mechanically consequential.
 # Run right after check-intent-ledger.sh --write. If VIOLATED>0 or CHECK_BROKEN>0, append ONE
 # dedup'd escalation row per (day, violated-set) and fire a dedup'd operator notification.
-# Exit 0 always (reporter, not a gate on the caller).
+# Exit status is the python's: a real python crash surfaces a NON-zero exit (no trailing
+# `exit 0` masking it). A clean/already-escalated run still exits 0 via the python's own path.
 set -u
 R="$HOME/src/nostromo-observer/reports/orchestrator"
 python3 - <<'PYX'
@@ -34,4 +35,3 @@ if subprocess.run(["notify-send","super-tick",_m],capture_output=True).returncod
     subprocess.run(["osascript","-e",f'display notification "{_m}" with title "super-tick"'],capture_output=True)
 print(f"escalation row appended + notified ({len(viol)}V/{len(broken)}B)")
 PYX
-exit 0

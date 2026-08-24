@@ -21,7 +21,8 @@ fi
 #   2. the launcher still has a branch that invokes it
 # Both are named, so a NEW driver appearing under a different filename is still caught by (2).
 set -uo pipefail
-C="${ADH_CLONE:-/Users/reviewer/src/sampleproject3}"
+R="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+C="${ADH_CLONE:-$(dirname "$R")/sampleproject3}"
 git -C "$C" fetch -q origin 2>/dev/null || { echo "fetch failed — UNKNOWN, not a pass"; exit 2; }
 SHA=$(git -C "$C" rev-parse --short origin/main 2>/dev/null) || { echo "no origin/main"; exit 2; }
 

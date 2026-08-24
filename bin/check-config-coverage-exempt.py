@@ -42,7 +42,8 @@ import sys
 # So the set now comes from the Rust constant on origin/main. A category the repo has deliberately
 # forbidden is exempt automatically; a category that is unreachable WITHOUT being in that list
 # still fires, which is the regression this gate actually exists to catch.
-CLONE = os.environ.get("ADH_CLONE", "/Users/reviewer/src/sampleproject5")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLONE = os.environ.get("ADH_CLONE", os.path.join(os.path.dirname(ROOT), "sampleproject5"))
 CONST_PATH = "backend/crates/haos-adh-control/src/app_config.rs"
 
 

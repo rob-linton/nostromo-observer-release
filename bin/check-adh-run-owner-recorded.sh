@@ -18,13 +18,14 @@ fi
 # from the record, after a compaction dropped the standing assignment. Cost: two operator-performed
 # restarts and ~90 minutes. MASTER_PLAN.md line ~199 held the answer the whole time.
 set -uo pipefail
-MP="/Users/reviewer/src/nostromo-observer/MASTER_PLAN.md"
+R="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MP="$R/MASTER_PLAN.md"
 # ORCHESTRATOR_STATUS.md is the loop's authoritative recovery-memory of the fleet (CLAUDE.md: "the
 # orchestrator's memory of the fleet"; the fatal-context recovery kickstarter reads it FIRST). The
 # current MASTER_PLAN is a lean "current plan only" doc that no longer carries lane blocks, so
 # ownership is recorded in the STATUS file — that is where the loop actually reads it back after a
 # compaction, which is the exact failure mode this check guards. Read it as the primary source.
-ST="/Users/reviewer/src/nostromo-observer/ORCHESTRATOR_STATUS.md"
+ST="$R/ORCHESTRATOR_STATUS.md"
 [ -f "$MP" ] || { echo "MASTER_PLAN.md absent — cannot verify ownership is recorded"; exit 2; }
 
 # Non-vacuity: at least one of the two record files must exist and be non-trivial, else we are
