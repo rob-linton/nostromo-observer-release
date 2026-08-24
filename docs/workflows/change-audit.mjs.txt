@@ -13,8 +13,8 @@ export const meta = {
 
 const MAX_AGENTS_TOTAL = 5
 
-const OBS = "/home/reviewer/observer"
-const SD = "/home/reviewer/sample-project"
+const OBS = (typeof args !== 'undefined' && args && args.obs) || "/home/reviewer/observer"
+const SD  = (typeof args !== 'undefined' && args && args.sd)  || "/home/reviewer/sample-project"
 
 const FINDINGS = {
   type: 'object',
