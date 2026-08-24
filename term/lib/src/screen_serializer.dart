@@ -1,5 +1,16 @@
-/// Serializes the visible viewport of an xterm.dart Terminal to plain text.
-/// One line per terminal row.
+/// Serializes rows of an xterm.dart Terminal to plain text. One line per row.
+///
+/// Two entry points:
+///   - [serializeViewport] — just the visible viewport (what's on screen).
+///   - [serializeRecent]   — the visible viewport PLUS as much preceding
+///     scrollback as needed to reach `maxLines` total rows. This is what the
+///     term ships to the broker so the MCP `read_screen` scraper can hand the
+///     controller real history (≥ ~200 lines) rather than only the ~30-50 rows
+///     that happen to be on screen once the terminal is pane-sized again.
+///     Meaningful now that panes run Claude Code under the `tui: default`
+///     renderer, whose NORMAL buffer accumulates scrollback in xterm.dart — the
+///     old `fullscreen`/alt-screen buffer had none, so there was nothing above
+///     the viewport to serialize.
 ///
 /// Cell semantics in xterm.dart:
 ///   - cp != 0, width >= 1 → printable char (or styled space cp=0x20)
@@ -17,13 +28,30 @@ import 'package:xterm/xterm.dart';
 
 String serializeViewport(Terminal terminal) {
   final buffer = terminal.buffer;
-  final height = terminal.viewHeight;
-  final width = terminal.viewWidth;
   final firstRow = buffer.absoluteCursorY - buffer.cursorY;
+  return _serializeRows(terminal, firstRow, firstRow + terminal.viewHeight);
+}
+
+/// Serialize the last [maxLines] rows ending at the bottom of the current
+/// viewport — i.e. the viewport plus as much preceding scrollback as needed to
+/// reach [maxLines] rows (fewer early in a session, or on a renderer with no
+/// scrollback). Trailing blank lines are trimmed.
+String serializeRecent(Terminal terminal, {int maxLines = 200}) {
+  final buffer = terminal.buffer;
+  final bottom = buffer.absoluteCursorY - buffer.cursorY + terminal.viewHeight;
+  final top = bottom - maxLines;
+  return _serializeRows(terminal, top < 0 ? 0 : top, bottom);
+}
+
+/// Serialize buffer rows in the half-open range [from, to), painting a space
+/// for blank / styled-blank cells so word boundaries survive, and trimming
+/// trailing blank lines. Rows outside the buffer emit an empty line.
+String _serializeRows(Terminal terminal, int from, int to) {
+  final buffer = terminal.buffer;
+  final width = terminal.viewWidth;
   final out = StringBuffer();
 
-  for (var row = 0; row < height; row++) {
-    final lineIdx = firstRow + row;
+  for (var lineIdx = from; lineIdx < to; lineIdx++) {
     if (lineIdx < 0 || lineIdx >= buffer.lines.length) {
       out.writeln();
       continue;

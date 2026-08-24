@@ -155,7 +155,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Read the current viewport of a pane as plain text (AT LEAST 200 lines: term panes force a ~200-row pty, and if the live viewport is momentarily shorter this tops up from the scrollback ring). Returns two content blocks: a JSON metadata header ({pane_id, cols, rows}) and the screen text itself, with REAL newlines (not JSON-escaped `\\n` literals)."
+        description = "Read the recent screen of a pane as plain text — the on-screen viewport PLUS preceding scrollback, up to ~200 lines (the term ships each snapshot as viewport+scrollback, and if a snapshot is momentarily shorter this tops up from the scrollback ring). Returns two content blocks: a JSON metadata header ({pane_id, cols, rows}) and the screen text itself, with REAL newlines (not JSON-escaped `\\n` literals). cols/rows are the live viewport dimensions; the text may exceed `rows` lines because it includes scrollback."
     )]
     async fn read_screen(
         &self,
@@ -164,9 +164,11 @@ impl TermBroker {
         let pane = self.resolve_pane(&args.pane_id)?;
         let mut text = pane.screen_text.lock().await.clone();
         // Guarantee at least SCREEN_MIN_LINES lines so the controller always
-        // sees a full pane. Term panes force a ~200-row pty, so the viewport is
-        // normally ~200 lines already; only top up from the scrollback ring if a
-        // pane is momentarily shorter (mid-resize, warm-up, or a non-forced pane).
+        // sees real history, not just the ~30-50 on-screen rows. The term ships
+        // each snapshot as viewport+scrollback (serializeRecent, up to ~200
+        // lines), so screen_text is normally already ~200 lines; only top up
+        // from the scrollback ring if a snapshot is momentarily shorter (warm-up
+        // before scrollback has accumulated, or a pane that ships viewport-only).
         const SCREEN_MIN_LINES: usize = 200;
         let cur_lines = text.lines().count();
         if cur_lines < SCREEN_MIN_LINES {

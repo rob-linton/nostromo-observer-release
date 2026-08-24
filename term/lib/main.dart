@@ -9,6 +9,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter_pty/flutter_pty.dart';
 import 'package:xterm/xterm.dart';
 
+import 'src/ansi_sanitize.dart';
 import 'src/auth.dart';
 import 'src/broker_client.dart';
 import 'src/env.dart';
@@ -24,8 +25,15 @@ import 'src/ui/mono_font.dart';
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
 
 /// Linux/VNC scrollback: force the pty this many rows tall (see
-/// _wrapTerminalScroll) so Claude Code renders that much transcript.
+/// _wrapTerminalScroll) so Claude Code renders that much transcript. Only used
+/// when [_TerminalScreenState._forceTallTerminal] is true (legacy path).
 const int _kTallRows = 200;
+
+/// How many rows the term ships to the broker per screen snapshot (viewport +
+/// preceding scrollback), so the MCP `read_screen` scraper always has up to this
+/// many real lines of history — not just the ~30-50 rows on screen. See
+/// [serializeRecent] and `_scheduleShipScreen`.
+const int _kShipScreenLines = 200;
 
 /// Broker base URL. Session-aware so multiple logged-in NOSTROMO instances can
 /// coexist on one host: `term/startup.sh` derives `OBSERVER_TERM_BROKER_URL`
@@ -550,6 +558,17 @@ class _TerminalScreenState extends State<TerminalScreen> {
   late final Terminal _terminal;
   late final TerminalController _termCtrl;
   late final ScrollController _scrollCtrl;
+  // When true, Linux panes force the pty tall (_kTallRows) and scroll history
+  // with the Flutter outer-scrollable in _wrapTerminalScroll. This was the
+  // workaround for the alt-screen/`fullscreen` renderer having no scrollback and
+  // the wheel not reaching the app over VNC. Now that panes run the `tui:
+  // default` renderer, xterm.dart keeps a real scrollback buffer and the wheel
+  // scrolls it natively, so this defaults to false: the terminal renders at the
+  // true pane size (autoResize) and _wrapTerminalScroll is a passthrough. The
+  // tall-pty machinery below is kept (inert) until native scroll is confirmed
+  // sufficient in the field, then it can be deleted. Flip to true to restore the
+  // old behaviour.
+  final bool _forceTallTerminal = false;
   late final ScrollController _outerScrollCtrl; // Linux tall-terminal scroll
   bool _didTermInitialScroll = false;
   Size? _cellSize;
@@ -571,6 +590,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
   // yields between them, so the terminal stays responsive even when the
   // total batch is in the megabytes.
   final StringBuffer _pendingWrite = StringBuffer();
+  // Trailing incomplete CSI held back by sanitizeXtermAnsi across flushes.
+  String _ansiCarry = '';
   Timer? _writeFlushTimer;
   static const _writeFlushInterval = Duration(milliseconds: 16);
   static const _writeFlushThresholdBytes = 16 * 1024;
@@ -839,7 +860,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _screenDebounce = Timer(const Duration(milliseconds: 100), () {
       if (!mounted || _broker == null) return;
       try {
-        final text = serializeViewport(_terminal);
+        // Ship the viewport PLUS preceding scrollback (up to _kShipScreenLines),
+        // not just the on-screen rows: the terminal is pane-sized again (~30-50
+        // rows), so a viewport-only snapshot would starve the MCP `read_screen`
+        // scraper. With `tui: default` xterm.dart keeps real scrollback, so this
+        // gives the controller genuine history. cols/rows stay the live viewport
+        // dimensions.
+        final text = serializeRecent(_terminal, maxLines: _kShipScreenLines);
         _broker!.shipScreen(text, _terminal.viewWidth, _terminal.viewHeight);
       } catch (_) {}
     });
@@ -865,11 +892,16 @@ class _TerminalScreenState extends State<TerminalScreen> {
       _writeFlushTimer ??= Timer(_writeFlushInterval, _flushPendingWrite);
       return;
     }
-    final batch = _pendingWrite.toString();
+    // Sanitize two xterm.dart 4.0.0 parser bugs before writing (see
+    // ansi_sanitize.dart): a mis-parsed `ESC[>4;2m` that stuck underline ON for
+    // every cell, and SGR-22 failing to clear bold (so bold bled everywhere).
+    // Genuine `ESC[1m`…`ESC[22m` emphasis still renders bold, now scoped
+    // correctly. _ansiCarry holds a CSI that split across flushes.
+    final (batch, carry) =
+        sanitizeXtermAnsi(_ansiCarry + _pendingWrite.toString());
     _pendingWrite.clear();
-    // No bold-strip — pass pty bytes through unchanged. xterm.dart renders
-    // SGR-1 as FontWeight.bold (heavier strokes), which gives Claude's
-    // emphasised text the same "stand out" treatment as macOS Terminal.app.
+    _ansiCarry = carry;
+    if (batch.isEmpty) return;
     if (batch.length <= _maxSyncWriteBytes) {
       try {
         _terminal.write(batch);
@@ -919,12 +951,26 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _onReady() {
     _broker?.markReady();
-    // Put the freshly-ready session into effort=ultracode. The renderer default
-    // is handled purely by the persistent `tui: "default"` key in settings.json;
-    // the term no longer injects `/tui default` — that inject triggered a
-    // restart+resume that intermittently wiped this session-only effort (which
-    // is exactly what made the ultracode inject flaky). See _maybeInjectUltracode.
-    _maybeInjectUltracode();
+    // `/tui default` runs on the CONTROLLER ONLY. The renderer is ALSO pinned to
+    // `default` persistently in settings.json (term/startup.sh's
+    // ensure_tui_default), but the controller re-asserts it live because the
+    // `fullscreen` renderer breaks mouse-wheel scrolling / text selection in the
+    // Flutter term (root-caused: the scroll-wheel bug is fullscreen-only;
+    // `default` resolves it). Order matters: a renderer switch may restart+resume
+    // the session (Claude Code says so), wiping the session-only effort — so on
+    // the controller we set the renderer FIRST and start the ultracode inject
+    // after it settles. When settings.json already has `default`, `/tui default`
+    // is a no-op confirm with no restart, so ultracode is undisturbed in the
+    // common case; and the retrying ultracode inject (see _maybeInjectUltracode)
+    // absorbs a restart if one does happen. The ReadyDetector is one-shot
+    // (`_onReady` fires once), so a settle delay — not a second ready — is the
+    // mechanism. Worker panes (and a disabled toggle) fall straight through to
+    // the immediate ultracode inject.
+    if (_maybeInjectTuiDefault()) {
+      Future.delayed(const Duration(milliseconds: 2500), _maybeInjectUltracode);
+    } else {
+      _maybeInjectUltracode();
+    }
   }
 
   /// Whether spawned sessions should default to effort=ultracode. On by
@@ -938,6 +984,48 @@ class _TerminalScreenState extends State<TerminalScreen> {
     return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
   }
 
+  // ---- `/tui default` renderer inject (CONTROLLER only) -------------------
+  bool _tuiInjected = false;
+
+  /// Whether the controller runs `/tui default` on startup to set the terminal
+  /// renderer to the default. On by default; set `OBSERVER_TERM_TUI_DEFAULT=0`
+  /// (in repo-root `.env`) to disable.
+  bool _tuiDefaultEnabled() {
+    final v =
+        Platform.environment['OBSERVER_TERM_TUI_DEFAULT']?.trim().toLowerCase();
+    if (v == null) return true;
+    return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
+  }
+
+  /// Run `/tui default` ONCE, on the CONTROLLER only. The renderer is also
+  /// pinned to `default` persistently in settings.json (term/startup.sh), but
+  /// the controller re-asserts it live as belt-and-braces because the
+  /// `fullscreen` renderer breaks mouse-wheel scrolling / text selection in the
+  /// Flutter term. Typed the same way an operator would (text, then a separate
+  /// Enter so slash-command autocomplete can't swallow the submitting CR).
+  /// Returns true iff it scheduled the inject this call — the caller then DEFERS
+  /// ultracode until the renderer switch settles, since a real switch may
+  /// restart+resume the session and wipe the session-only effort. (When the
+  /// renderer is already `default`, `/tui default` is a harmless no-op confirm
+  /// with no restart.)
+  bool _maybeInjectTuiDefault() {
+    if (_tuiInjected ||
+        widget.role != Role.controller ||
+        !_tuiDefaultEnabled()) {
+      return false;
+    }
+    _tuiInjected = true;
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (!mounted || _pty == null) return;
+      _pty!.write(Uint8List.fromList(utf8.encode('/tui default')));
+      Future.delayed(const Duration(milliseconds: 150), () {
+        if (!mounted || _pty == null) return;
+        _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+      });
+    });
+    return true;
+  }
+
   // ---- ultracode effort inject (robust, retrying) -------------------------
   // ultracode (xhigh reasoning + the dynamic workflow-orchestration layer) is a
   // session-only mode that cannot be set at launch (`--effort` accepts only up
@@ -947,12 +1035,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
   //
   // It used to fire exactly once, so any single hiccup left the session stuck
   // at its launch effort with no recovery — the intermittent "ultracode didn't
-  // take" failure. The known triggers: the (now-removed) `/tui default` inject
-  // restarting+resuming the session out from under it; the slash-command
-  // autocomplete swallowing the submitting Enter (leaving the command sitting
-  // unsubmitted in the box); or the input box not yet being interactive when we
-  // typed. It now makes up to [_kUltracodeMaxAttempts] attempts spaced
-  // [_kUltracodeRetryGap] apart. Each attempt is idempotent and
+  // take" failure. The known triggers: the controller-only `/tui default` inject
+  // restarting+resuming the session out from under it (which is why the caller
+  // defers ultracode ~2.5 s after that inject, and why retrying matters); the
+  // slash-command autocomplete swallowing the submitting Enter (leaving the
+  // command sitting unsubmitted in the box); or the input box not yet being
+  // interactive when we typed. It now makes up to [_kUltracodeMaxAttempts]
+  // attempts spaced [_kUltracodeRetryGap] apart. Each attempt is idempotent and
   // concatenation-safe: a redundant `/effort ultracode` on an already-ultracode
   // idle prompt is a harmless no-op confirm, so re-injecting costs nothing when
   // an earlier attempt already worked.
@@ -1593,7 +1682,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
   /// scrollable: draggable scrollbar + manual wheel handler. Pins to the bottom
   /// (input + latest); scroll UP for history. macOS keeps native scroll.
   Widget _wrapTerminalScroll(Widget child) {
-    if (!Platform.isLinux) return child;
+    // Passthrough unless we're forcing the pty tall (see _forceTallTerminal).
+    // With `tui: default`, native xterm.dart scrollback + wheel scrolling make
+    // the tall-pty wrapper unnecessary and let the terminal be pane-sized.
+    if (!Platform.isLinux || !_forceTallTerminal) return child;
     final cell = _cellSize ??= _measureTermCell();
     final tallH = _kTallRows * cell.height + 8.0;
     return LayoutBuilder(
@@ -1721,7 +1813,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                 padding: const EdgeInsets.all(2),
                                 child: _wrapTerminalScroll(TerminalView(
                                   _terminal,
-                                  autoResize: !Platform.isLinux,
+                                  // Auto-size the pty to the rendered pane
+                                  // unless we're forcing it tall on Linux.
+                                  autoResize: !(Platform.isLinux && _forceTallTerminal),
                                   controller: _termCtrl,
                                   scrollController: _scrollCtrl,
                                   autofocus: true,
