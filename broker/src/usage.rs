@@ -89,6 +89,14 @@ pub struct UsageConfig {
     pub swap_cooldown_secs: i64,
     /// Initial value of the auto-swap toggle. Default false (manual).
     pub autoswap_default: bool,
+    /// Failover: accounts whose email is in this list are chosen **last** as a
+    /// swap target — the selector only picks one when no other eligible account
+    /// is available (applies to BOTH the prime and the relieve priorities). Use
+    /// it for a personal login you don't want the fleet to burn through — e.g.
+    /// one with MCP servers authorised against it, where hitting the cap forces
+    /// a painful manual re-login on your own machine. Case-insensitive; empty by
+    /// default (no account is deprioritised).
+    pub prefer_last_emails: Vec<String>,
 }
 
 impl Default for UsageConfig {
@@ -104,6 +112,7 @@ impl Default for UsageConfig {
             swap_windows: vec!["five_hour".into(), "seven_day".into()],
             swap_cooldown_secs: 900,
             autoswap_default: false,
+            prefer_last_emails: Vec::new(),
         }
     }
 }
@@ -922,27 +931,38 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 ///    the threshold (lowest max utilization = most % free). As accounts fill
 ///    past the threshold they drop out, so successive swaps work up from
 ///    most-empty to least-empty automatically.
+///
+/// Across BOTH priorities, an account whose email is in `prefer_last_emails` is
+/// deprioritised: it is compared as a primary sort key so a non-preferred-last
+/// account always wins when one is eligible, and such an account is picked only
+/// as a last resort (see `UsageConfig::prefer_last_emails`).
 fn select_swap_target<'a>(
     results: &'a [AccountUsage],
     active_key: &str,
     threshold: f64,
     windows: &[String],
+    prefer_last_emails: &[String],
 ) -> Option<&'a AccountUsage> {
     let eligible = |u: &&AccountUsage| {
         u.account_key != active_key && u.state != UsageState::NeedsLogin && u.auto_enabled
     };
 
     // 1. Prime any freshly-reset (0% weekly) account, regardless of the active
-    //    account's utilization. Most 5h headroom wins among ties.
+    //    account's utilization. Non-prefer-last accounts win over prefer-last
+    //    ones; within a tier, most 5h headroom wins.
     if let Some(t) = results
         .iter()
         .filter(eligible)
         .filter(|u| u.seven_day.utilization <= 0.0)
         .min_by(|a, b| {
-            a.five_hour
-                .utilization
-                .partial_cmp(&b.five_hour.utilization)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            is_prefer_last(a, prefer_last_emails)
+                .cmp(&is_prefer_last(b, prefer_last_emails))
+                .then_with(|| {
+                    a.five_hour
+                        .utilization
+                        .partial_cmp(&b.five_hour.utilization)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
         })
     {
         return Some(t);
@@ -962,10 +982,23 @@ fn select_swap_target<'a>(
         .filter(eligible)
         .filter(|u| max_util_over_windows(u, windows) < threshold)
         .min_by(|a, b| {
-            max_util_over_windows(a, windows)
-                .partial_cmp(&max_util_over_windows(b, windows))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            is_prefer_last(a, prefer_last_emails)
+                .cmp(&is_prefer_last(b, prefer_last_emails))
+                .then_with(|| {
+                    max_util_over_windows(a, windows)
+                        .partial_cmp(&max_util_over_windows(b, windows))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
         })
+}
+
+/// Whether `u`'s email is in the operator's "use last" list (case-insensitive).
+/// Such an account is only chosen as a swap target when no other eligible
+/// account is available.
+fn is_prefer_last(u: &AccountUsage, prefer_last_emails: &[String]) -> bool {
+    u.email
+        .as_deref()
+        .is_some_and(|e| prefer_last_emails.iter().any(|p| p.eq_ignore_ascii_case(e)))
 }
 
 /// Evaluate the failover trigger. In manual mode we only surface a suggestion
@@ -978,6 +1011,7 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
         active_key,
         cfg.swap_threshold_pct,
         &cfg.swap_windows,
+        &cfg.prefer_last_emails,
     ) else {
         return;
     };
@@ -1384,7 +1418,7 @@ mod tests {
         ];
         // No 0%-weekly account, active over threshold → relieve to the
         // most-empty eligible = "c" (20%), never the NeedsLogin/DISABLED ones.
-        let t = select_swap_target(&results, "active", 90.0, &w).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "c");
     }
 
@@ -1396,7 +1430,7 @@ mod tests {
             mk_acct("b", 20.0, 25.0, false, UsageState::Fresh, true),
         ];
         // Active well under threshold and no 0%-weekly account → no swap.
-        assert!(select_swap_target(&results, "active", 90.0, &w).is_none());
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
     }
 
     #[test]
@@ -1409,7 +1443,7 @@ mod tests {
             mk_acct("fresh", 5.0, 0.0, false, UsageState::Fresh, true),
             mk_acct("other", 10.0, 10.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "fresh", "0%-weekly account is primed first");
     }
 
@@ -1426,8 +1460,84 @@ mod tests {
             mk_acct("fresh_hi5h", 70.0, 0.0, false, UsageState::Fresh, true),
             mk_acct("fresh_lo5h", 15.0, 0.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "fresh_lo5h");
+    }
+
+    #[test]
+    fn prefer_last_email_deprioritised_in_relieve() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let prefer = vec!["account07@example.com".to_string()];
+        let mut results = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            // Personal account: LOWEST util (would normally win relieve), but it
+            // must be used last. Email cased differently to prove case-insensitivity.
+            mk_acct("personal", 5.0, 5.0, false, UsageState::Fresh, true),
+            mk_acct("b", 30.0, 30.0, false, UsageState::Fresh, true),
+        ];
+        results[1].email = Some("ACCOUNT07@EXAMPLE.COM".into());
+        let t = select_swap_target(&results, "active", 90.0, &w, &prefer).unwrap();
+        assert_eq!(
+            t.account_key, "b",
+            "prefer-last account skipped while another is eligible"
+        );
+
+        // When the personal account is the ONLY eligible one, it is the target.
+        let mut only = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("personal", 5.0, 5.0, false, UsageState::Fresh, true),
+        ];
+        only[1].email = Some("account07@example.com".into());
+        let t2 = select_swap_target(&only, "active", 90.0, &w, &prefer).unwrap();
+        assert_eq!(
+            t2.account_key, "personal",
+            "prefer-last chosen only as a last resort"
+        );
+    }
+
+    #[test]
+    fn prefer_last_email_deprioritised_in_prime() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let prefer = vec!["account07@example.com".to_string()];
+        let mut results = vec![
+            mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
+            // Personal 0%-weekly with the MOST 5h headroom (lowest 5h) — would win
+            // the prime tiebreak, but must be primed last.
+            mk_acct("personal", 1.0, 0.0, false, UsageState::Fresh, true),
+            mk_acct("b", 50.0, 0.0, false, UsageState::Fresh, true),
+        ];
+        results[1].email = Some("account07@example.com".into());
+        let t = select_swap_target(&results, "active", 90.0, &w, &prefer).unwrap();
+        assert_eq!(
+            t.account_key, "b",
+            "prefer-last not primed while another 0%-weekly account exists"
+        );
+
+        // Only the personal account is 0%-weekly → it is primed (last resort).
+        let mut only = vec![
+            mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
+            mk_acct("personal", 1.0, 0.0, false, UsageState::Fresh, true),
+            mk_acct("other", 10.0, 10.0, false, UsageState::Fresh, true),
+        ];
+        only[1].email = Some("account07@example.com".into());
+        let t2 = select_swap_target(&only, "active", 90.0, &w, &prefer).unwrap();
+        assert_eq!(t2.account_key, "personal");
+    }
+
+    #[test]
+    fn config_deserializes_prefer_last_and_ignores_comment_keys() {
+        let json = r#"{
+            "_comment": "ignored",
+            "prefer_last_emails": ["account07@example.com"]
+        }"#;
+        let cfg: UsageConfig = serde_json::from_str(json).expect("config parses");
+        assert_eq!(cfg.prefer_last_emails, vec!["account07@example.com"]);
+        // Unspecified fields fall back to defaults (container #[serde(default)]).
+        assert_eq!(cfg.swap_threshold_pct, 90.0);
+        assert!(!cfg.autoswap_default);
+        // Absent field defaults to empty (existing configs stay valid).
+        let empty: UsageConfig = serde_json::from_str("{}").unwrap();
+        assert!(empty.prefer_last_emails.is_empty());
     }
 
     #[tokio::test]
