@@ -53,6 +53,9 @@ except ValueError:
 # counted — the safe direction for a spend ceiling.
 RCC_PROJECT_TAGS = [
     "rcc-rung2", "rcc-stage4-rung2",       # confirmed from source
+    "rcc-rung3", "rcc-stage6",             # anticipated Stage-6 3-box run tags (IR-17: so the cap gate METERS
+                                           # the paid rung-3 spend; a value that doesn't exist yet costs nothing
+                                           # and only BROADENS what is counted — the safe direction for a ceiling)
     "rcc", "RCC", "rcc-gateway", "rcc-ssh-gateway",  # fallback superset
 ]
 
