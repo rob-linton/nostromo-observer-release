@@ -63,6 +63,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/panes/:id/input", post(pane_input))
         .route("/panes/:id/control", post(pane_control))
         .route("/panes/:id/paused", post(pane_paused))
+        .route("/panes/:id/visible", post(pane_visible))
         .route("/panes/:id/topic", post(pane_topic))
         .route("/panes/:id/ws", get(ws_handler))
         .route("/panes/:id/output", get(observe_handler))
@@ -73,6 +74,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/usage", get(usage_get))
         .route("/usage/swap", post(usage_swap))
         .route("/usage/autoswap", post(usage_autoswap))
+        .route("/slots", get(slots_list).put(slots_set))
+        .route("/spawn", post(pane_spawn))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -457,6 +460,34 @@ async fn pane_paused(
     Ok(Json(json!({ "ok": true, "paused": body.paused })))
 }
 
+// ----- /panes/:id/visible -------------------------------------------------
+//
+// B5: hide/show a worker's OS window (pty + WS stay alive). Sends SetVisible to
+// the term; the term is the source of truth for `PaneState.visible` and reports
+// `TermToServer::Visibility` back, which updates the roster. Used by the
+// controller-window sidebar's WORKERS show/hide controls.
+
+#[derive(Debug, Deserialize)]
+struct VisibleBody {
+    visible: bool,
+}
+
+async fn pane_visible(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<VisibleBody>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+    if pane.role == Role::Controller {
+        return Err(AppError::BadRequest("cannot hide a controller pane".into()));
+    }
+    pane.try_send(ServerToTerm::SetVisible {
+        visible: body.visible,
+    })
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("send: {e}")))?;
+    Ok(Json(json!({ "ok": true, "visible": body.visible })))
+}
+
 // ----- /panes/:id/topic ---------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -493,6 +524,114 @@ async fn layouts_list(State(state): State<AppState>) -> Json<Value> {
         "presets": store.preset_names(),
         "active": store.active,
     }))
+}
+
+// ----- /slots -------------------------------------------------------------
+//
+// The slot registry (see `slots.rs`): the allocated worker dirs that define the
+// fleet's capacity, independent of which workers are running. `GET` returns the
+// slots with live fill-state derived from the registry; `PUT` replaces the set
+// (from the launch UI's slot picker) and persists it.
+
+/// Assemble the slot view: capacity + each slot with its live fill-state
+/// (`filled`, `pane_id`, `idle_for_secs`) computed from the current worker
+/// panes. `filled` uses the pure, unit-tested `slots::fill_state`; the pane
+/// lookup enriches it with the bound pane's id + idle.
+async fn slots_view_json(state: &AppState) -> Value {
+    let store = state.slots.lock().await;
+    let workers = state.registry.list_with_role(Some(Role::Worker));
+    let live_cwds: Vec<String> = workers.iter().map(|p| p.cwd.clone()).collect();
+    let fill = crate::slots::fill_state(&store, &live_cwds);
+    let slots: Vec<Value> = store
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let pane = workers
+                .iter()
+                .find(|p| crate::slots::normalize_cwd(&p.cwd) == s.cwd);
+            json!({
+                "cwd": s.cwd,
+                "label": s.label,
+                "filled": fill.get(i).copied().unwrap_or(false),
+                "pane_id": pane.map(|p| p.pane_id.to_string()),
+                "idle_for_secs": pane.map(|p| {
+                    ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0)
+                }),
+            })
+        })
+        .collect();
+    json!({ "capacity": store.capacity(), "slots": slots })
+}
+
+async fn slots_list(State(state): State<AppState>) -> Json<Value> {
+    Json(slots_view_json(&state).await)
+}
+
+#[derive(Deserialize)]
+struct SlotInput {
+    cwd: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SlotsBody {
+    #[serde(default)]
+    slots: Vec<SlotInput>,
+}
+
+async fn slots_set(
+    State(state): State<AppState>,
+    Json(body): Json<SlotsBody>,
+) -> AppResult<Json<Value>> {
+    {
+        let mut store = state.slots.lock().await;
+        store.set(
+            body.slots
+                .into_iter()
+                .map(|s| crate::slots::Slot {
+                    cwd: s.cwd,
+                    label: s.label.unwrap_or_default(),
+                })
+                .collect(),
+        );
+        store.save()?;
+    }
+    Ok(Json(slots_view_json(&state).await))
+}
+
+// ----- /spawn -------------------------------------------------------------
+//
+// Manual worker spawn from the controller sidebar (a click on a greyed empty
+// slot). Shares `spawn::spawn_worker_impl` with the spawn_worker MCP tool.
+// HTTP default is VISIBLE (a manual start), unlike the MCP default (hidden
+// fleet).
+
+#[derive(Deserialize)]
+struct SpawnBody {
+    cwd: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    hidden: Option<bool>,
+}
+
+async fn pane_spawn(
+    State(state): State<AppState>,
+    Json(body): Json<SpawnBody>,
+) -> Json<Value> {
+    match crate::spawn::spawn_worker_impl(
+        &state,
+        &body.cwd,
+        body.label.as_deref(),
+        body.hidden.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
 }
 
 async fn layout_save(
@@ -699,6 +838,7 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
         "rows": p.rows.load(Ordering::Relaxed),
         "ready": p.ready.load(Ordering::Relaxed),
         "paused": p.paused.load(Ordering::Relaxed),
+        "visible": p.visible.load(Ordering::Relaxed),
         "user_active": user_active,
         "user_active_until_ms": if user_active_until_ms > 0 { Some(user_active_until_ms) } else { None },
         "started_at_ms": p.started_at_ms,

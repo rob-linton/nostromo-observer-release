@@ -110,6 +110,14 @@ pub struct PaneRosterSnapshot {
     pub bus_queue_len: usize,
     pub idle_for_secs: i64,
     pub topic: String,
+    /// B5: whether this pane's OS window is currently shown (for the sidebar's
+    /// WORKERS n/m count + per-row eye).
+    #[serde(default = "default_visible")]
+    pub visible: bool,
+}
+
+fn default_visible() -> bool {
+    true
 }
 
 /// Where a publish should be delivered.
@@ -304,6 +312,7 @@ pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
                 bus_queue_len: p.bus_queue_len.load(Ordering::Relaxed),
                 idle_for_secs: ((now - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
                 topic: p.topic.load_full().to_string(),
+                visible: p.visible.load(Ordering::Relaxed),
             }
         })
         .collect()

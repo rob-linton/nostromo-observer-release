@@ -20,6 +20,7 @@ import 'src/screen_serializer.dart';
 import 'src/shortcuts.dart';
 import 'src/ui/activity_banner.dart';
 import 'src/ui/bus_sidebar.dart';
+import 'src/ui/fleet_slots_dialog.dart';
 import 'src/ui/help_sheet.dart';
 import 'src/ui/layout_picker.dart';
 import 'src/ui/mono_font.dart';
@@ -87,10 +88,86 @@ Future<bool> _controllerAlreadyRegistered(String token) async {
   }
 }
 
+/// One configured fleet slot (from `GET /slots`) with live fill-state. A slot is
+/// an allocated worker directory; the set defines the fleet's capacity,
+/// independent of which workers are running (see broker `slots.rs`).
+class FleetSlot {
+  final String cwd;
+  final String label;
+  final bool filled;
+  const FleetSlot({required this.cwd, required this.label, this.filled = false});
+}
+
+List<FleetSlot> _parseSlots(dynamic body) {
+  final list = body is Map ? body['slots'] : null;
+  if (list is! List) return const [];
+  return list.whereType<Map>().map((m) {
+    return FleetSlot(
+      cwd: (m['cwd'] ?? '').toString(),
+      label: (m['label'] ?? '').toString(),
+      filled: m['filled'] == true,
+    );
+  }).toList();
+}
+
+/// GET the configured slots from the broker. Best-effort: `[]` on any failure.
+/// Used by the launch screen's fleet-setup surface (B2) and to gate A4
+/// autostart (no slots yet → show setup instead of booting the controller).
+Future<List<FleetSlot>> fetchSlots(String token) async {
+  try {
+    final res = await http.get(
+      Uri.parse('$_brokerBaseUrl/slots'),
+      headers: {'Authorization': 'Bearer $token'},
+    ).timeout(const Duration(seconds: 3));
+    if (res.statusCode != 200) return const [];
+    return _parseSlots(jsonDecode(res.body));
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// PUT the slot set to the broker (replace). Returns the saved slots (with
+/// fresh fill-state) or the input list on failure.
+Future<List<FleetSlot>> putSlots(String token, List<FleetSlot> slots) async {
+  try {
+    final res = await http.put(
+      Uri.parse('$_brokerBaseUrl/slots'),
+      headers: {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'application/json',
+      },
+      body: jsonEncode({
+        'slots': slots.map((s) => {'cwd': s.cwd, 'label': s.label}).toList(),
+      }),
+    ).timeout(const Duration(seconds: 3));
+    if (res.statusCode != 200) return slots;
+    return _parseSlots(jsonDecode(res.body));
+  } catch (_) {
+    return slots;
+  }
+}
+
 Future<void> setWindowTitle(String title) async {
   try {
     await _windowChannel.invokeMethod('setTitle', title);
   } catch (_) {}
+}
+
+/// B5: hide/show this window natively (macOS `orderOut:` / Linux
+/// `gtk_widget_hide`) without touching the pty or broker WS. A hidden worker
+/// keeps running — still on the bus, still nudgeable.
+Future<void> setWindowVisible(bool visible) async {
+  try {
+    await _windowChannel.invokeMethod('setVisible', visible);
+  } catch (_) {}
+}
+
+/// B5: whether this process was spawned to start hidden (broker on-demand fleet
+/// spawn seeds OBSERVER_TERM_SPAWN_HIDDEN=1).
+bool _spawnHidden() {
+  final v =
+      (Platform.environment['OBSERVER_TERM_SPAWN_HIDDEN'] ?? '').trim();
+  return v == '1' || v.toLowerCase() == 'true';
 }
 
 /// Swap the dock icon to a subtly different variant for controller windows.
@@ -183,14 +260,34 @@ String stripSgrBold(String chunk) {
 /// process env (so PATH still resolves `claude`), runs detached so this
 /// window stays independent. Cmd+T binding in both LaunchScreen and
 /// TerminalScreen invokes this.
-Future<void> spawnAnotherTerm() async {
+Future<void> spawnAnotherTerm(
+    {Role? role, String? cwd, String? label, bool hidden = false}) async {
   try {
-    // Strip the autostart flag so a second window doesn't also boot a
-    // controller (A4) — the first window already owns it. `environment` merges
-    // over the parent env by default, so drop the whole inherited env and pass
-    // an explicit copy minus the flag.
+    // Always start from a clean copy of the env with the routing flags stripped
+    // (`environment` merges over the parent by default, so we must pass the full
+    // env explicitly with includeParentEnvironment:false). Strip A4's autostart
+    // and any inherited B3 spawn seed so a plain Ctrl+Shift+T child lands on the
+    // launch screen — never re-boots this pane's role.
     final env = Map<String, String>.from(Platform.environment)
-      ..remove('OBSERVER_TERM_AUTOSTART');
+      ..remove('OBSERVER_TERM_AUTOSTART')
+      ..remove('OBSERVER_TERM_SPAWN_ROLE')
+      ..remove('OBSERVER_TERM_SPAWN_CWD')
+      ..remove('OBSERVER_TERM_SPAWN_LABEL')
+      ..remove('OBSERVER_TERM_SPAWN_HIDDEN');
+    // B3: a broker-commanded spawn seeds the child to boot straight into the
+    // requested pane (bypassing the launch screen). B5: hidden starts it with
+    // its window ordered out.
+    if (cwd != null && cwd.trim().isNotEmpty) {
+      env['OBSERVER_TERM_SPAWN_ROLE'] =
+          (role ?? Role.worker) == Role.controller ? 'controller' : 'worker';
+      env['OBSERVER_TERM_SPAWN_CWD'] = cwd;
+      if (label != null && label.trim().isNotEmpty) {
+        env['OBSERVER_TERM_SPAWN_LABEL'] = label;
+      }
+      if (hidden) {
+        env['OBSERVER_TERM_SPAWN_HIDDEN'] = '1';
+      }
+    }
     await Process.start(
       Platform.resolvedExecutable,
       const [],
@@ -216,6 +313,11 @@ class LayoutIntent extends Intent {
 /// Open the NOSTROMO quick-reference sheet (⌘/ · Ctrl+Shift+/).
 class HelpIntent extends Intent {
   const HelpIntent();
+}
+
+/// Open the Fleet Slots editor (⌘K · Ctrl+Shift+K) — controller only.
+class FleetSlotsIntent extends Intent {
+  const FleetSlotsIntent();
 }
 
 /// Terminal color theme — based on xterm.dart's `defaultTheme` but tuned
@@ -289,9 +391,28 @@ class TermApp extends StatelessWidget {
       title: 'term',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true),
-      home: const LaunchScreen(),
+      // B3: a broker-commanded spawn seeds OBSERVER_TERM_SPAWN_* in this
+      // process's env; if present, boot straight into that pane, bypassing the
+      // launch screen. Otherwise the launch screen (which handles A4 autostart).
+      home: _seededSpawnHome() ?? const LaunchScreen(),
     );
   }
+}
+
+/// B3: if this process was forked by a broker `Spawn` (the launcher term seeds
+/// OBSERVER_TERM_SPAWN_CWD/ROLE/LABEL), return the pane to boot directly.
+Widget? _seededSpawnHome() {
+  final cwd = Platform.environment['OBSERVER_TERM_SPAWN_CWD'];
+  if (cwd == null || cwd.trim().isEmpty) return null;
+  final role = (Platform.environment['OBSERVER_TERM_SPAWN_ROLE'] ?? 'worker') ==
+          'controller'
+      ? Role.controller
+      : Role.worker;
+  final rawLabel = (Platform.environment['OBSERVER_TERM_SPAWN_LABEL'] ?? '').trim();
+  final label = rawLabel.isEmpty
+      ? cwd.split('/').where((e) => e.isNotEmpty).lastOrNull ?? cwd
+      : rawLabel;
+  return TerminalScreen(role: role, cwd: cwd, label: label);
 }
 
 // ============================================================================
@@ -306,10 +427,11 @@ class LaunchScreen extends StatefulWidget {
 }
 
 class _LaunchScreenState extends State<LaunchScreen> {
-  List<String> _recent = [];
   String? _brokerWarning;
-  final _labelCtrl = TextEditingController();
-  String? _pickedCwd;
+  // B2: configured fleet slots + a cached token for the slot GET/PUT calls.
+  List<FleetSlot> _slots = [];
+  String? _token;
+  bool _busySlots = false;
 
   @override
   void initState() {
@@ -318,70 +440,67 @@ class _LaunchScreenState extends State<LaunchScreen> {
     _bootstrap();
   }
 
-  @override
-  void dispose() {
-    _labelCtrl.dispose();
-    super.dispose();
-  }
-
   Future<void> _bootstrap() async {
     final tok = await BrokerAuth.readToken();
-    final recent = await RecentPaths.load();
+    final slots = tok != null ? await fetchSlots(tok) : <FleetSlot>[];
     if (!mounted) return;
     setState(() {
-      _recent = recent;
+      _token = tok;
+      _slots = slots;
       _brokerWarning = tok == null
           ? 'broker token not found at ${BrokerAuth.tokenPathHint()} — '
               'start broker first (./broker/startup.sh)'
           : null;
     });
-    // A4: on first launch, boot straight into a controller pane instead of the
-    // launch screen. Skip if the broker already has a controller (extra windows
-    // land on the launch screen as before).
-    if (tok != null && _autostartController()) {
+    // A4 + B2: on launch, boot straight into a controller pane — but only once
+    // the fleet has been set up. With no slots configured yet, stay on this
+    // (fleet-setup) screen so the operator allocates worker slots first. Extra
+    // windows still land here because the broker already has a controller.
+    if (tok != null && _autostartController() && slots.isNotEmpty) {
       if (await _controllerAlreadyRegistered(tok)) return;
       if (!mounted) return;
       _spawnController();
     }
   }
 
-  Future<void> _pickWorkerCwd({String? presetCwd}) async {
+  /// Add a directory as a fleet slot (B2). The broker normalizes + basenames
+  /// the label, so an empty label is fine here.
+  Future<void> _addSlotDir({String? presetCwd}) async {
+    final tok = _token;
+    if (tok == null) return;
     final cwd = presetCwd ??
         await FilePicker.getDirectoryPath(
-          dialogTitle: 'Pick a directory to run worker `claude` in',
+          dialogTitle: 'Pick a worker slot directory',
         );
     if (cwd == null || !mounted) return;
+    final norm = cwd.replaceAll(RegExp(r'/+$'), '');
+    if (_slots.any((s) => s.cwd == norm)) return;
+    final next = [..._slots, FleetSlot(cwd: cwd, label: '')];
+    setState(() => _busySlots = true);
+    final saved = await putSlots(tok, next);
+    await RecentPaths.push(cwd);
+    if (!mounted) return;
     setState(() {
-      _pickedCwd = cwd;
-      // Pre-fill label with basename(cwd) but only if the user hasn't
-      // typed something else.
-      if (_labelCtrl.text.isEmpty) {
-        _labelCtrl.text = cwd.split('/').last;
-      }
+      _slots = saved;
+      _busySlots = false;
     });
   }
 
-  Future<void> _spawnWorker() async {
-    final cwd = _pickedCwd;
-    if (cwd == null) {
-      await _pickWorkerCwd();
-      if (_pickedCwd == null) return;
-      // After picking, the user can adjust the label; require an explicit
-      // second click to spawn.
-      return;
-    }
-    final label = _labelCtrl.text.trim().isEmpty
-        ? cwd.split('/').last
-        : _labelCtrl.text.trim();
-    await RecentPaths.push(cwd);
-    _go(Role.worker, cwd, label);
+  Future<void> _removeSlot(String cwd) async {
+    final tok = _token;
+    if (tok == null) return;
+    final next = _slots.where((s) => s.cwd != cwd).toList();
+    setState(() => _busySlots = true);
+    final saved = await putSlots(tok, next);
+    if (!mounted) return;
+    setState(() {
+      _slots = saved;
+      _busySlots = false;
+    });
   }
 
   void _spawnController() {
-    final label = _labelCtrl.text.trim().isEmpty
-        ? 'ctrl'
-        : _labelCtrl.text.trim();
-    _go(Role.controller, _controllerCwd(), label);
+    _go(Role.controller, _controllerCwd(), 'ctrl');
   }
 
   void _go(Role role, String cwd, String label) {
@@ -454,13 +573,127 @@ class _LaunchScreenState extends State<LaunchScreen> {
     );
   }
 
+  /// The fleet-slots surface (B2): the allocated worker dirs = capacity.
+  Widget _fleetSlotsSection() {
+    final filled = _slots.where((s) => s.filled).length;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Text('FLEET SLOTS',
+                  style: TextStyle(
+                      letterSpacing: 2,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.white70)),
+              const SizedBox(width: 10),
+              Text('${_slots.length} allocated · $filled running',
+                  style: const TextStyle(fontSize: 11, color: Colors.white38)),
+              const Spacer(),
+              if (_busySlots)
+                const SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 2)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Worker directories the controller manages. The controller spins '
+            'workers up and down within these slots.',
+            style: TextStyle(fontSize: 11, color: Colors.white38, height: 1.4),
+          ),
+          const SizedBox(height: 12),
+          if (_slots.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text('No slots yet — add the repos your workers run in.',
+                  style: TextStyle(
+                      color: Colors.white54, fontStyle: FontStyle.italic)),
+            )
+          else
+            ..._slots.map(_slotTile),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _busySlots ? null : () => _addSlotDir(),
+                  icon: const Icon(Icons.add),
+                  label: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text('Add worker slot'),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _busySlots ? null : _spawnController,
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text('Start controller'),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _slotTile(FleetSlot s) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              margin: const EdgeInsets.only(right: 10),
+              decoration: BoxDecoration(
+                color: s.filled ? const Color(0xFF33CC55) : Colors.white24,
+                shape: BoxShape.circle,
+              ),
+            ),
+            Expanded(
+              child: Text(cwdLabel(s.cwd),
+                  style: const TextStyle(
+                      fontFamily: kMonoFontFamily,
+                      fontFamilyFallback: kMonoFontFallback,
+                      fontSize: 12)),
+            ),
+            if (s.label.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Text(s.label,
+                    style:
+                        const TextStyle(fontSize: 11, color: Colors.white38)),
+              ),
+            IconButton(
+              icon: const Icon(Icons.close, size: 14),
+              tooltip: 'Remove slot',
+              onPressed: _busySlots ? null : () => _removeSlot(s.cwd),
+            ),
+          ],
+        ),
+      );
+
   Widget _buildScaffold() {
     return Scaffold(
       bottomNavigationBar: _ShortcutBar(shortcuts: [
         (keys: appShortcutLabel('T'), label: 'new term'),
         (keys: appShortcutLabel('L'), label: 'layouts'),
         (keys: appShortcutLabel('/'), label: 'help'),
-        (keys: 'Enter', label: 'spawn worker'),
       ]),
       body: Center(
         child: ConstrainedBox(
@@ -471,12 +704,15 @@ class _LaunchScreenState extends State<LaunchScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text('term',
-                    style: TextStyle(fontSize: 28, fontWeight: FontWeight.w600),
+                const Text('NOSTROMO',
+                    style: TextStyle(
+                        fontSize: 28,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 3),
                     textAlign: TextAlign.center),
                 const SizedBox(height: 4),
-                const Text('orchestrator v2 pty pane',
-                    style: TextStyle(color: Colors.white70),
+                const Text('fleet console',
+                    style: TextStyle(color: Colors.white70, letterSpacing: 1),
                     textAlign: TextAlign.center),
                 if (_brokerWarning != null) ...[
                   const SizedBox(height: 16),
@@ -489,108 +725,9 @@ class _LaunchScreenState extends State<LaunchScreen> {
                     child: Text(_brokerWarning!),
                   ),
                 ],
-                const SizedBox(height: 20),
-                TextField(
-                  controller: _labelCtrl,
-                  enabled: _brokerWarning == null,
-                  decoration: const InputDecoration(
-                    labelText: 'Label',
-                    hintText: 'e.g. w1, alpha, payments-fe',
-                    helperText:
-                        'How /tick will refer to this pane (e.g. /send w1 ...). '
-                        'Defaults to the directory basename if blank.',
-                    helperMaxLines: 2,
-                  ),
-                  style: const TextStyle(
-                      fontFamily: kMonoFontFamily,
-                      fontFamilyFallback: kMonoFontFallback),
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) => _spawnWorker(),
-                ),
-                const SizedBox(height: 12),
-                if (_pickedCwd != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: Colors.white12,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Row(children: [
-                      const Icon(Icons.folder_outlined, size: 14),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(cwdLabel(_pickedCwd!),
-                            style: const TextStyle(fontFamily: kMonoFontFamily,
-                                fontFamilyFallback: kMonoFontFallback,
-                                fontSize: 12)),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close, size: 14),
-                        tooltip: 'Clear cwd',
-                        onPressed: () => setState(() => _pickedCwd = null),
-                      ),
-                    ]),
-                  ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: _brokerWarning == null
-                            ? () => _pickWorkerCwd()
-                            : null,
-                        icon: const Icon(Icons.folder_open),
-                        label: const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 10),
-                          child: Text('Pick worker dir'),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: FilledButton.icon(
-                        onPressed: _brokerWarning == null && _pickedCwd != null
-                            ? _spawnWorker
-                            : null,
-                        icon: const Icon(Icons.work_outline),
-                        label: const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 10),
-                          child: Text('Spawn worker'),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.tonalIcon(
-                    onPressed:
-                        _brokerWarning == null ? _spawnController : null,
-                    icon: const Icon(Icons.gamepad),
-                    label: const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 10),
-                      child: Text('Spawn controller'),
-                    ),
-                  ),
-                ),
-                if (_recent.isNotEmpty) ...[
+                if (_brokerWarning == null) ...[
                   const SizedBox(height: 24),
-                  const Text('Recent worker dirs',
-                      style: TextStyle(color: Colors.white60, fontSize: 12)),
-                  const SizedBox(height: 6),
-                  ..._recent.map((p) => ListTile(
-                        dense: true,
-                        title: Text(cwdLabel(p),
-                            style: const TextStyle(
-                      fontFamily: kMonoFontFamily,
-                      fontFamilyFallback: kMonoFontFallback)),
-                        leading: const Icon(Icons.folder_outlined, size: 18),
-                        trailing: const Icon(Icons.arrow_forward_ios, size: 12),
-                        onTap: _brokerWarning == null
-                            ? () => _pickWorkerCwd(presetCwd: p)
-                            : null,
-                      )),
+                  _fleetSlotsSection(),
                 ],
               ],
             ),
@@ -667,6 +804,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
   int _cols = 100;
   int _rows = 32;
   bool _paused = false;
+  // B5: this window's current visibility (source of truth reported to the
+  // broker). Starts hidden only for a seeded-hidden fleet spawn.
+  bool _windowVisible = true;
   BrokerConnectionState _connState = BrokerConnectionState.offline;
   String? _paneId;
   final BusSidebarModel _busModel = BusSidebarModel();
@@ -687,6 +827,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
   final StringBuffer _heldBuffer = StringBuffer();
   static const _heldBufferCap = 1024 * 1024; // keep at most ~1MB while held
   Timer? _heldKeepalive;
+  // Controller-only: low-frequency poll of GET /slots so the sidebar can render
+  // empty slots greyed (fleet capacity always visible).
+  Timer? _slotPollTimer;
 
   @override
   void initState() {
@@ -699,17 +842,26 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _scrollCtrl = ScrollController();
     _outerScrollCtrl = ScrollController();
     _ready = ReadyDetector(_onReady);
-    // Controllers start *paused* so the orchestrator loop doesn't auto-fire
-    // before the user is ready. Press Cmd+P (or type /orchestrate-start) to
-    // begin. Workers default to running.
+    // v3: the orchestrator loop is started/stopped via /nostromo-standup and
+    // /nostromo-standdown — NOT a pane pause — so the controller no longer
+    // starts paused and has no loop-stopped/running indicator (both redundant).
     if (widget.role == Role.controller) {
-      _paused = true;
       // Nostromo dock icons: amber for the controller, phosphor-green for
       // workers (the green variant is also the static AppIcon, but set it
       // explicitly so the role is unambiguous in the dock).
       setDockIcon('controller');
     } else {
       setDockIcon('worker');
+      // B5: a broker on-demand fleet spawn starts hidden — order the window out
+      // once it's mapped (pty + WS keep running). The operator reveals it from
+      // the sidebar or with set_worker_visible.
+      if (_spawnHidden()) {
+        _windowVisible = false;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          Future.delayed(const Duration(milliseconds: 120),
+              () => _applyWindowVisible(false));
+        });
+      }
     }
     // Controller's TRAFFIC LOG shows the whole fleet; a worker's shows only its
     // own bus traffic. (ROSTER stays fleet-wide for both.)
@@ -721,9 +873,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   String _titleString({String? oscTitle}) {
     final roleStr = widget.role == Role.worker ? 'worker' : 'controller';
-    final pauseStr = _paused
-        ? (widget.role == Role.controller ? ' · ⏸ loop stopped' : ' · ⏸')
-        : (widget.role == Role.controller ? ' · ▶ loop running' : '');
+    // Controllers no longer show a loop indicator (v3: the loop is
+    // /nostromo-standup-controlled). Workers still show ⏸ when hard-paused.
+    final pauseStr = (widget.role == Role.worker && _paused) ? ' · ⏸' : '';
     final base =
         '[$roleStr ${widget.label}] · ${cwdLabel(widget.cwd)}$pauseStr';
     if (oscTitle != null && oscTitle.isNotEmpty) return '$base · $oscTitle';
@@ -758,6 +910,19 @@ class _TerminalScreenState extends State<TerminalScreen> {
     });
     _busModel.setSelfPaneId(broker.paneId);
     _busModel.setLink(broker.currentState);
+    // Controller: poll the slot table so the sidebar shows empty slots greyed
+    // (a low-frequency Timer, not a repaint-driving AnimationController — per the
+    // NOSTROMO-LINK render-leak rule).
+    if (widget.role == Role.controller) {
+      Future<void> pollSlots() async {
+        final s = await _broker?.listSlots();
+        if (s != null && mounted) _busModel.setSlots(s);
+      }
+
+      pollSlots();
+      _slotPollTimer = Timer.periodic(
+          const Duration(seconds: 4), (_) => pollSlots());
+    }
     _stateSub = broker.state.listen((s) {
       if (!mounted) return;
       setState(() => _connState = s);
@@ -777,6 +942,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // mirror consistent. setPausedLocal is idempotent.
       if (connected && _paused) {
         _broker?.setPausedLocal(true);
+      }
+      // B5: re-assert this worker's window visibility on every (re)connect so
+      // the broker roster stays correct across broker restarts (a hidden worker
+      // spawned before the WS was up would otherwise read as visible).
+      if (connected && widget.role == Role.worker) {
+        _broker?.reportVisibility(_windowVisible);
       }
     });
     _inboundSub = broker.inbound.listen(
@@ -1603,6 +1774,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _rows = msg.rows;
         _terminal.resize(msg.cols, msg.rows);
         _pty?.resize(msg.rows, msg.cols);
+      } else if (msg is SpawnWorkerCmd) {
+        // B3: this term is the resident launcher (the controller). Fork a new
+        // detached worker window seeded to boot straight into the slot cwd —
+        // hidden by default (B5) for the managed fleet.
+        final role =
+            msg.role == 'controller' ? Role.controller : Role.worker;
+        spawnAnotherTerm(
+            role: role, cwd: msg.cwd, label: msg.label, hidden: msg.hidden);
+      } else if (msg is SetVisibleCmd) {
+        // B5: hide/show this window on broker command (pty stays alive).
+        _applyWindowVisible(msg.visible);
+      } else if (msg is KillCmd) {
+        // B3: the broker asked this pane to shut down. Close pty + window.
+        _handleKill();
       }
     } catch (e, st) {
       // ignore: avoid_print
@@ -1610,6 +1795,30 @@ class _TerminalScreenState extends State<TerminalScreen> {
       _terminal.write(
           '\r\n[term] broker message handler error: $e — restart this pane if input is stuck\r\n');
     }
+  }
+
+  /// B5: set this window's visibility, remember it, and report it to the broker
+  /// (the source of truth for the roster). Used for launch-hide and SetVisible.
+  void _applyWindowVisible(bool visible) {
+    _windowVisible = visible;
+    setWindowVisible(visible);
+    _broker?.reportVisibility(visible);
+  }
+
+  /// B3: shut this pane down on broker command — kill the pty and exit the
+  /// process (which closes the window). Each term is its own OS process, so
+  /// exit(0) is the clean window close. B4 checkpoints the work (a commit nudge)
+  /// BEFORE the controller issues stop_worker, so this stays a plain teardown.
+  void _handleKill() {
+    _terminal.write('\r\n[term] stopping this pane (broker request)…\r\n');
+    try {
+      _broker?.close();
+    } catch (_) {}
+    try {
+      _pty?.kill();
+    } catch (_) {}
+    // Brief delay so the pty SIGHUP + broker deregister propagate, then exit.
+    Future.delayed(const Duration(milliseconds: 250), () => exit(0));
   }
 
   /// Open the layout picker from a running terminal, driving the broker's
@@ -1624,6 +1833,14 @@ class _TerminalScreenState extends State<TerminalScreen> {
       apply: b.applyLayout,
       remove: b.deleteLayout,
     );
+  }
+
+  /// Open the Fleet Slots editor (add/remove allocated worker dirs) from a
+  /// running controller — the way back to slot config after the launch screen.
+  Future<void> _openFleetSlots() async {
+    final b = _broker;
+    if (b == null || !mounted) return;
+    await showFleetSlotsDialog(context, b);
   }
 
   void _writeControl(String key) {
@@ -1677,21 +1894,15 @@ class _TerminalScreenState extends State<TerminalScreen> {
   }
 
   void _togglePauseLocal() {
+    // v3: pause is a WORKER-only hand-off guard. The controller's loop is
+    // driven by /nostromo-standup /nostromo-standdown, so Cmd+P on a controller
+    // is a no-op (it was redundant — and injecting /orchestrate-start/stop into
+    // the controller pty duplicated the standup commands).
+    if (widget.role == Role.controller) return;
     final next = !_paused;
     setState(() => _paused = next);
     setWindowTitle(_titleString());
     _broker?.setPausedLocal(next);
-
-    // For controller panes, Cmd+P also drives the orchestrator loop by
-    // injecting the corresponding slash command into the controller's own
-    // pty. Claude inside the pty sees it as a typed user prompt and runs
-    // it. paused=true → stop the loop; paused=false → start it. Worker
-    // panes don't get this treatment — Cmd+P on a worker is purely a
-    // pause-guard for the broker's send_input/send_control routing.
-    if (widget.role == Role.controller) {
-      final cmd = next ? '/orchestrate-stop' : '/orchestrate-start';
-      _pty?.write(Uint8List.fromList(utf8.encode('$cmd\r')));
-    }
   }
 
   @override
@@ -1704,6 +1915,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _stateSub?.cancel();
     _ready.dispose();
     _heldKeepalive?.cancel();
+    _slotPollTimer?.cancel();
     _broker?.close();
     _pty?.kill();
     _busModel.dispose();
@@ -1803,11 +2015,19 @@ class _TerminalScreenState extends State<TerminalScreen> {
         appShortcut(LogicalKeyboardKey.keyS): const _ToggleHoldIntent(),
         appShortcut(LogicalKeyboardKey.keyL): const LayoutIntent(),
         appShortcut(LogicalKeyboardKey.slash): const HelpIntent(),
+        if (widget.role == Role.controller)
+          appShortcut(LogicalKeyboardKey.keyK): const FleetSlotsIntent(),
       },
       child: Actions(
         actions: {
           _TogglePauseIntent: CallbackAction<_TogglePauseIntent>(
             onInvoke: (_) => _togglePauseLocal(),
+          ),
+          FleetSlotsIntent: CallbackAction<FleetSlotsIntent>(
+            onInvoke: (_) {
+              _openFleetSlots();
+              return null;
+            },
           ),
           _ToggleSidebarIntent: CallbackAction<_ToggleSidebarIntent>(
             onInvoke: (_) {
@@ -1915,6 +2135,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                   onSwapAccount: (k) => _broker?.swapAccount(k),
                                   onSetAccountEnabled: (k, e) =>
                                       _broker?.setAccountAutoEnabled(k, e),
+                                  onSetWorkerVisible: (id, v) =>
+                                      _broker?.setPaneVisible(id, v),
+                                  onSpawnSlot: (cwd) =>
+                                      _broker?.spawnWorker(cwd),
+                                  onConfigureSlots: _openFleetSlots,
                                 ),
                               ),
                           ],
@@ -1931,6 +2156,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
                               onSwapAccount: (k) => _broker?.swapAccount(k),
                               onSetAccountEnabled: (k, e) =>
                                   _broker?.setAccountAutoEnabled(k, e),
+                              onSetWorkerVisible: (id, v) =>
+                                  _broker?.setPaneVisible(id, v),
+                              onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
+                              onConfigureSlots: _openFleetSlots,
                             ),
                           ),
                       ],
@@ -1938,7 +2167,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
                   ),
                   _ShortcutBar(shortcuts: [
                     (keys: appShortcutLabel('T'), label: 'new term'),
-                    (keys: appShortcutLabel('P'), label: 'pause'),
+                    // v3: pause is a worker-only hand-off guard (the controller
+                    // loop is /nostromo-standup-controlled).
+                    if (widget.role == Role.worker)
+                      (keys: appShortcutLabel('P'), label: 'pause'),
                     (
                       // Label shows what the sidebar key does NEXT in the cycle.
                       keys: appShortcutLabel('B'),
@@ -1949,6 +2181,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
                       }
                     ),
                     (keys: appShortcutLabel('S'), label: 'hold'),
+                    if (widget.role == Role.controller)
+                      (keys: appShortcutLabel('K'), label: 'slots'),
                     (keys: appShortcutLabel('L'), label: 'layouts'),
                     (keys: appShortcutLabel('C'), label: 'copy'),
                     (keys: appShortcutLabel('/'), label: 'help'),

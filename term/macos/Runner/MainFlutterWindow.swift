@@ -42,6 +42,19 @@ class MainFlutterWindow: NSWindow {
                               message: "image \(name) not found in bundle",
                               details: nil))
         }
+      case "setVisible":
+        // B5: hide/show this window without killing the process. A hidden
+        // worker keeps its pty + broker WS alive (still on the bus, still
+        // nudgeable) — hide is window-only. orderOut removes it from screen +
+        // the window list; makeKeyAndOrderFront brings it back.
+        let visible = call.arguments as? Bool ?? true
+        if visible {
+          NSApp.activate(ignoringOtherApps: true)
+          self.makeKeyAndOrderFront(nil)
+        } else {
+          self.orderOut(nil)
+        }
+        result(nil)
       case "getGeometry":
         // Report the current window frame + the display it's on + all
         // connected displays, all in TOP-LEFT global coordinates (the wire

@@ -101,6 +101,31 @@ pub enum ServerToTerm {
         abs_x: i32,
         abs_y: i32,
     },
+    /// B3: ask this pane's TERM to fork a NEW detached term seeded to boot
+    /// straight into a `role` `TerminalScreen` in `cwd` with `label` — the
+    /// broker's on-demand worker spawn. Sent to the resident controller term
+    /// (the always-present launcher). NOT a pty injection: the term acts on it
+    /// natively by forking a sibling process; the new term registers itself.
+    Spawn {
+        role: Role,
+        cwd: String,
+        label: String,
+        /// B5: start the new worker with its window ordered out (hidden). The
+        /// pty + WS come up normally; only the OS window is hidden. Default true
+        /// for on-demand fleet spawns.
+        #[serde(default)]
+        hidden: bool,
+    },
+    /// B3: ask THIS pane's term to shut itself down (graceful close of its pty +
+    /// window). Sent down the TARGET pane's OWN channel. NOT a pty injection —
+    /// the term closes itself. (B4 checkpoints the work before issuing this.)
+    Kill {},
+    /// B5: hide or show THIS pane's OS window without touching its pty/WS. Sent
+    /// down the target pane's own channel. Display-only, like ApplyGeometry —
+    /// the term must NOT inject it into the pty.
+    SetVisible {
+        visible: bool,
+    },
 }
 
 pub type PaneId = Uuid;
@@ -120,6 +145,10 @@ pub struct PaneState {
 
     pub ready: AtomicBool,
     pub paused: AtomicBool,
+    /// B5: whether this pane's OS window is currently shown. The TERM is the
+    /// source of truth — it reports `TermToServer::Visibility` on launch-hide
+    /// and whenever it hides/shows. Defaults visible.
+    pub visible: AtomicBool,
     pub user_active_until_ms: AtomicI64,
 
     pub last_activity_at_ms: AtomicI64,
@@ -204,6 +233,7 @@ impl PaneState {
             rows: AtomicI64::new(rows as i64),
             ready: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            visible: AtomicBool::new(true),
             user_active_until_ms: AtomicI64::new(0),
             last_activity_at_ms: AtomicI64::new(now),
             last_term_to_server_at_ms: AtomicI64::new(now),

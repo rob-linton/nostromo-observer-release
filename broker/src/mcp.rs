@@ -121,6 +121,37 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ListSlotsArgs {}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SpawnWorkerArgs {
+    /// Absolute worker directory. Must be an allocated slot (see list_slots)
+    /// when any slots are configured.
+    pub cwd: String,
+    /// Optional display label; defaults to the slot's label / basename(cwd).
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Start the worker with its window hidden (B5). Defaults to true — the
+    /// managed fleet runs workers hidden; pass false to spawn visible.
+    #[serde(default)]
+    pub hidden: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StopWorkerArgs {
+    /// pane_id of the worker to stop.
+    pub pane_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetWorkerVisibleArgs {
+    /// pane_id of the worker whose window to hide/show.
+    pub pane_id: String,
+    /// true = show the window, false = hide it (pty + WS stay alive).
+    pub visible: bool,
+}
+
 #[tool_router]
 impl TermBroker {
     pub fn new(state: AppState) -> Self {
@@ -490,6 +521,126 @@ impl TermBroker {
         }
     }
 
+    #[tool(
+        description = "List the fleet's SLOTS — the allocated worker directories that define capacity, independent of which workers are running. For each slot: cwd, label, filled (a live worker is bound to it now), pane_id (if filled), idle_for_secs (if filled). Use this for slot-aware planning: split work / grade DoD by capacity, not by list_panes (which only sees RUNNING workers), so a spun-down slot still counts. Returns {capacity, slots:[...]}."
+    )]
+    async fn list_slots(
+        &self,
+        Parameters(_args): Parameters<ListSlotsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.state.slots.lock().await;
+        let workers = self.state.registry.list_with_role(Some(Role::Worker));
+        let live_cwds: Vec<String> = workers.iter().map(|p| p.cwd.clone()).collect();
+        let fill = crate::slots::fill_state(&store, &live_cwds);
+        let slots: Vec<Value> = store
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let pane = workers
+                    .iter()
+                    .find(|p| crate::slots::normalize_cwd(&p.cwd) == s.cwd);
+                json!({
+                    "cwd": s.cwd,
+                    "label": s.label,
+                    "filled": fill.get(i).copied().unwrap_or(false),
+                    "pane_id": pane.map(|p| p.pane_id.to_string()),
+                    "idle_for_secs": pane.map(|p| {
+                        ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000)
+                            .max(0)
+                    }),
+                })
+            })
+            .collect();
+        let v = json!({ "capacity": store.capacity(), "slots": slots });
+        Ok(CallToolResult::success(vec![Content::text(v.to_string())]))
+    }
+
+    #[tool(
+        description = "Spawn a worker on demand into an allocated slot: the broker asks the resident controller term to fork a new detached worker window that boots straight into `cwd` with `label`. `cwd` MUST be an allocated slot (list_slots) when slots are configured. Refuses if no controller term is running (the launcher) or a live worker already occupies that slot. Returns {ok, cwd, label} or {ok:false, error}."
+    )]
+    async fn spawn_worker(
+        &self,
+        Parameters(args): Parameters<SpawnWorkerArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        // MCP default: hidden (the managed fleet). Shared with POST /spawn.
+        match crate::spawn::spawn_worker_impl(
+            &self.state,
+            &args.cwd,
+            args.label.as_deref(),
+            args.hidden.unwrap_or(true),
+        )
+        .await
+        {
+            Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+                json!({"ok": false, "error": e}).to_string(),
+            )])),
+        }
+    }
+
+    #[tool(
+        description = "Stop a worker: the broker sends a Kill down the target pane's own channel so its term closes gracefully (pty + window). Use this to spin a worker down when its slot has no pending work (B4). Refuses on a controller target or a user-active pane. Returns {ok, pane_id} or {ok:false, error}."
+    )]
+    async fn stop_worker(
+        &self,
+        Parameters(args): Parameters<StopWorkerArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        if pane.role == Role::Controller {
+            return Ok(CallToolResult::error(vec![Content::text(
+                json!({"ok": false, "error": "refusing to stop a controller pane"}).to_string(),
+            )]));
+        }
+        if pane.is_user_active() {
+            return Ok(CallToolResult::error(vec![Content::text(
+                json!({"ok": false, "error": "pane is user-active; not stopping"}).to_string(),
+            )]));
+        }
+        pane.try_send(ServerToTerm::Kill {})
+            .map_err(|e| McpError::internal_error(format!("stop: {e}"), None))?;
+        self.state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::StopWorker,
+                caller_addr: "127.0.0.1",
+                caller_pane_id: None,
+                target_pane_id: Some(&pane.pane_id.to_string()),
+                role: Some(role_str(pane.role)),
+                payload_len: Some(0),
+                payload_blake3: Some(blake3_hex(b"")),
+                guard_rejection: None,
+            })
+            .await;
+        Ok(CallToolResult::success(vec![Content::text(
+            json!({"ok": true, "pane_id": pane.pane_id.to_string()}).to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Hide or show a worker's OS window without touching its pty or bus connection (B5). A hidden worker keeps running — still on the bus, still nudgeable — its window is just ordered out. Use for the managed-hidden-fleet UX. Refuses on a controller target. Returns {ok, pane_id, visible} or {ok:false, error}."
+    )]
+    async fn set_worker_visible(
+        &self,
+        Parameters(args): Parameters<SetWorkerVisibleArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let pane = self.resolve_pane(&args.pane_id)?;
+        if pane.role == Role::Controller {
+            return Ok(CallToolResult::error(vec![Content::text(
+                json!({"ok": false, "error": "refusing to hide a controller pane"}).to_string(),
+            )]));
+        }
+        pane.try_send(ServerToTerm::SetVisible {
+            visible: args.visible,
+        })
+        .map_err(|e| McpError::internal_error(format!("set_visible: {e}"), None))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            json!({"ok": true, "pane_id": pane.pane_id.to_string(), "visible": args.visible})
+                .to_string(),
+        )]))
+    }
+
     // ----- helpers --------------------------------------------------------
 
     fn resolve_pane(
@@ -552,7 +703,12 @@ impl ServerHandler for TermBroker {
             .with_instructions(
                 "Tools for the orchestrator controller: list_panes, read_screen, \
                  read_scrollback, send_input, send_control, set_pane_paused, \
-                 get_pane_status, publish_bus_event, read_bus, slack_send, \
+                 get_pane_status, publish_bus_event, read_bus, list_slots \
+                 (fleet capacity = allocated worker dirs, for slot-aware planning), \
+                 spawn_worker (on-demand spawn a worker into a slot) / stop_worker \
+                 (spin a worker down) / set_worker_visible (hide/show a worker \
+                 window without killing it), \
+                 slack_send, \
                  slack_poll (Slack via the broker's own token — independent of the \
                  Claude account, survives failover, no re-auth). All send_* tools \
                  and bus deliveries refuse on controller targets, \

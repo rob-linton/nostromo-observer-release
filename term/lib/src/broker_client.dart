@@ -46,6 +46,27 @@ class ResizeCmd extends BrokerInbound {
   ResizeCmd(this.cols, this.rows);
 }
 
+/// B3: the broker asks THIS term (the resident launcher — the controller) to
+/// fork a new detached worker window seeded to boot straight into `cwd`.
+/// `hidden` (B5) starts the new worker with its window ordered out.
+class SpawnWorkerCmd extends BrokerInbound {
+  final String role; // "worker" | "controller"
+  final String cwd;
+  final String label;
+  final bool hidden;
+  SpawnWorkerCmd(this.role, this.cwd, this.label, this.hidden);
+}
+
+/// B3: the broker asks THIS pane's term to shut itself down (pty + window).
+class KillCmd extends BrokerInbound {}
+
+/// B5: the broker asks THIS pane's term to hide/show its OS window (pty stays
+/// alive). Display-only — never injected into the pty.
+class SetVisibleCmd extends BrokerInbound {
+  final bool visible;
+  SetVisibleCmd(this.visible);
+}
+
 /// A broker-native bus coordination event. The term injects it into the pty as
 /// a `[bus]`-prefixed line and replies with a bus_ack so the broker marks it
 /// delivered (and stops re-queuing it on reconnect).
@@ -95,9 +116,10 @@ class PaneRosterEntry {
   final int busQueueLen;
   final int idleForSecs;
   final String topic;
+  final bool visible;
   PaneRosterEntry(this.paneId, this.label, this.role, this.ready, this.paused,
       this.userActive, this.connected, this.lastBusAckId, this.busQueueLen,
-      this.idleForSecs, this.topic);
+      this.idleForSecs, this.topic, this.visible);
 
   static PaneRosterEntry fromJson(Map<String, dynamic> j) => PaneRosterEntry(
         (j['pane_id'] as String?) ?? '',
@@ -111,6 +133,22 @@ class PaneRosterEntry {
         (j['bus_queue_len'] as num?)?.toInt() ?? 0,
         (j['idle_for_secs'] as num?)?.toInt() ?? 0,
         (j['topic'] as String?) ?? '',
+        (j['visible'] as bool?) ?? true,
+      );
+}
+
+/// A configured fleet slot for the sidebar (from GET /slots). `filled` = a live
+/// worker is bound to it right now; an empty slot is rendered greyed so the
+/// fleet's full capacity is always visible.
+class SlotInfo {
+  final String cwd;
+  final String label;
+  final bool filled;
+  const SlotInfo(this.cwd, this.label, this.filled);
+  static SlotInfo fromJson(Map<String, dynamic> j) => SlotInfo(
+        (j['cwd'] as String?) ?? '',
+        (j['label'] as String?) ?? '',
+        j['filled'] == true,
       );
 }
 
@@ -436,6 +474,20 @@ class BrokerClient {
             (msg['autoswap'] as bool?) ?? false,
           ));
           break;
+        case 'spawn':
+          _inbound.add(SpawnWorkerCmd(
+            (msg['role'] as String?) ?? 'worker',
+            (msg['cwd'] as String?) ?? '',
+            (msg['label'] as String?) ?? '',
+            (msg['hidden'] as bool?) ?? false,
+          ));
+          break;
+        case 'kill':
+          _inbound.add(KillCmd());
+          break;
+        case 'set_visible':
+          _inbound.add(SetVisibleCmd((msg['visible'] as bool?) ?? true));
+          break;
         case 'query_geometry':
           _inbound.add(QueryGeometryCmd((msg['req_id'] as num?)?.toInt() ?? 0));
           break;
@@ -489,6 +541,90 @@ class BrokerClient {
       jsonEncode({'type': 'screen', 'cols': cols, 'rows': rows, 'text': text}),
       'screen',
     );
+  }
+
+  /// B5: report this term's window visibility to the broker (the source of
+  /// truth for PaneState.visible + the sidebar roster). Called after the term
+  /// hides/shows its own window (launch-hide or a SetVisible command).
+  void reportVisibility(bool visible) {
+    _trySendJson(
+      jsonEncode({'type': 'visibility', 'visible': visible}),
+      'visibility',
+    );
+  }
+
+  /// GET the configured fleet slots (for the sidebar's greyed empty-slot rows).
+  /// Best-effort: `[]` on any failure.
+  Future<List<SlotInfo>> listSlots() async {
+    try {
+      final res =
+          await http.get(Uri.parse('$baseUrl/slots'), headers: _jsonHeaders());
+      if (res.statusCode != 200) return const [];
+      final body = jsonDecode(res.body);
+      final list = body is Map ? body['slots'] : null;
+      if (list is! List) return const [];
+      return list.whereType<Map<String, dynamic>>().map(SlotInfo.fromJson).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Replace the configured fleet slots (the in-controller Fleet Slots dialog).
+  /// PUTs to /slots; returns the saved slots (with fresh fill-state), or the
+  /// input on failure.
+  Future<List<SlotInfo>> setSlots(List<SlotInfo> slots) async {
+    try {
+      final res = await http.put(
+        Uri.parse('$baseUrl/slots'),
+        headers: _jsonHeaders(),
+        body: jsonEncode({
+          'slots': slots.map((s) => {'cwd': s.cwd, 'label': s.label}).toList(),
+        }),
+      );
+      if (res.statusCode != 200) return slots;
+      final body = jsonDecode(res.body);
+      final list = body is Map ? body['slots'] : null;
+      if (list is! List) return slots;
+      return list.whereType<Map<String, dynamic>>().map(SlotInfo.fromJson).toList();
+    } catch (_) {
+      return slots;
+    }
+  }
+
+  /// Manually spawn a worker into a slot (the controller sidebar's greyed
+  /// empty-slot click). POSTs to /spawn; the broker forwards a Spawn to the
+  /// resident controller term. `hidden` defaults false — a manual start is
+  /// visible. Returns the broker's `{ok,...}` map, or `{ok:false}` on failure.
+  Future<Map<String, dynamic>> spawnWorker(String cwd,
+      {bool hidden = false}) async {
+    try {
+      final res = await http.post(
+        Uri.parse('$baseUrl/spawn'),
+        headers: _jsonHeaders(),
+        body: jsonEncode({'cwd': cwd, 'hidden': hidden}),
+      );
+      if (res.statusCode != 200) return {'ok': false};
+      final body = jsonDecode(res.body);
+      return body is Map<String, dynamic> ? body : {'ok': false};
+    } catch (_) {
+      return {'ok': false};
+    }
+  }
+
+  /// B5: hide/show ANOTHER pane's window (used by the controller-window
+  /// sidebar's WORKERS controls). POSTs to the broker, which forwards a
+  /// SetVisible to the target term. Returns true on 200.
+  Future<bool> setPaneVisible(String paneId, bool visible) async {
+    try {
+      final res = await http.post(
+        Uri.parse('$baseUrl/panes/$paneId/visible'),
+        headers: _jsonHeaders(),
+        body: jsonEncode({'visible': visible}),
+      );
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
   }
 
   void markReady() {

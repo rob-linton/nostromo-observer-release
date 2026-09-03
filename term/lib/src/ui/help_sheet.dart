@@ -261,6 +261,7 @@ class _HelpDialog extends StatelessWidget {
     (appShortcutLabel('P'), 'Pause / resume the controller loop'),
     (appShortcutLabel('B'), 'Cycle sidebar: docked → fullscreen → hidden'),
     (appShortcutLabel('S'), 'Hold this pane (orchestrator skips it)'),
+    (appShortcutLabel('K'), 'Fleet slots — add/remove worker dirs (controller)'),
     (appShortcutLabel('L'), 'Window-layout presets (save / apply)'),
     (appShortcutLabel('C'), 'Copy the terminal selection'),
     (appShortcutLabel('/'), 'This quick reference'),

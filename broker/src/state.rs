@@ -61,6 +61,12 @@ pub struct AppStateInner {
     /// without the Claude-Code Slack MCP OAuth, so account-usage failover can
     /// never clobber it and there's no per-start re-auth.
     pub slack: crate::slack::Slack,
+
+    /// The slot registry — allocated worker dirs = the fleet's capacity,
+    /// persisted to `~/.nostromo-review-term/slots.json`. Behind a Mutex so
+    /// set/add/remove serialize (writes are infrequent). Fill-state is derived
+    /// from `registry` at query time, not stored here. See `slots.rs`.
+    pub slots: Mutex<crate::slots::SlotStore>,
 }
 
 impl std::ops::Deref for AppState {
@@ -95,6 +101,7 @@ impl AppState {
         let usage_autoswap = AtomicBool::new(usage_config.autoswap_default);
         let usage_http = crate::usage::build_client();
         let slack = crate::slack::Slack::load(&dir);
+        let slots = crate::slots::SlotStore::load();
 
         Ok(AppState {
             inner: Arc::new(AppStateInner {
@@ -114,6 +121,7 @@ impl AppState {
                 usage_last_swap_ms: AtomicI64::new(0),
                 usage_http,
                 slack,
+                slots: Mutex::new(slots),
             }),
         })
     }
@@ -141,6 +149,7 @@ impl AppState {
                 usage_last_swap_ms: AtomicI64::new(0),
                 usage_http: crate::usage::build_client(),
                 slack: crate::slack::Slack::disabled(),
+                slots: Mutex::new(crate::slots::SlotStore::default()),
             }),
         }
     }

@@ -58,6 +58,11 @@ pub enum TermToServer {
         cols: u16,
         rows: u16,
     },
+    /// B5: the term reports its window visibility changed (launch-hide, or a
+    /// `SetVisible`). The term is the source of truth for `PaneState.visible`.
+    Visibility {
+        visible: bool,
+    },
     /// Term confirms it received + injected a bus event. Advances the pane's
     /// `last_bus_ack_id` so the broker stops considering that event undelivered.
     BusAck {
@@ -264,6 +269,17 @@ async fn handle_term_message(
         TermToServer::Resize { cols, rows } => {
             pane.cols.store(cols as i64, Ordering::Relaxed);
             pane.rows.store(rows as i64, Ordering::Relaxed);
+        }
+        TermToServer::Visibility { visible } => {
+            // B5: record the term's actual window visibility and push a
+            // roster-only feed so every sidebar reflects the change promptly
+            // (the WORKERS n/m count + per-row eye).
+            pane.visible.store(visible, Ordering::Relaxed);
+            crate::bus::broadcast_global_feed(
+                &state,
+                None,
+                crate::bus::build_roster(&state.registry),
+            );
         }
         TermToServer::BusAck { id } => {
             // Advance the high-water mark (monotonic; ignore out-of-order/dup

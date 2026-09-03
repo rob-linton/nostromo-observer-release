@@ -13,6 +13,8 @@ mod mcp;
 mod registry;
 mod routes;
 mod slack;
+mod slots;
+mod spawn;
 mod state;
 mod storage;
 mod time_util;

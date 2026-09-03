@@ -36,6 +36,13 @@ struct _MyApplication {
   gboolean has_target_position;
   int target_x;
   int target_y;
+
+  // B5: position captured when the window is hidden (setVisible false), so a
+  // later show restores it to the SAME spot — GTK/X11 otherwise lets the WM
+  // re-place the window on unmap→map.
+  gboolean has_saved_pos;
+  int saved_x;
+  int saved_y;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -408,6 +415,38 @@ static FlMethodResponse* handle_apply_geometry(MyApplication* self,
   return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
 }
 
+// B5: hide/show the window without killing the process. A hidden worker keeps
+// its pty + broker WS alive (still on the bus, still nudgeable) — hide is
+// window-only, never a process kill.
+static FlMethodResponse* handle_set_visible(MyApplication* self, FlValue* args) {
+  gboolean visible = TRUE;
+  if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_BOOL) {
+    visible = fl_value_get_bool(args);
+  }
+  if (self->window != nullptr) {
+    if (visible) {
+      // Restore the position captured at hide time so the window always
+      // reappears where it was. Move before AND after present: the pre-show
+      // move sets the hint some WMs honor, the post-present move enforces it on
+      // the now-mapped window (WMs that dropped the unmapped move).
+      if (self->has_saved_pos) {
+        gtk_window_move(self->window, self->saved_x, self->saved_y);
+      }
+      gtk_widget_show(GTK_WIDGET(self->window));
+      gtk_window_present(self->window);
+      if (self->has_saved_pos) {
+        gtk_window_move(self->window, self->saved_x, self->saved_y);
+      }
+    } else {
+      // Capture the current position BEFORE hiding so show() can restore it.
+      gtk_window_get_position(self->window, &self->saved_x, &self->saved_y);
+      self->has_saved_pos = TRUE;
+      gtk_widget_hide(GTK_WIDGET(self->window));
+    }
+  }
+  return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+}
+
 static void window_method_call_cb(FlMethodChannel* channel,
                                   FlMethodCall* method_call,
                                   gpointer user_data) {
@@ -420,6 +459,8 @@ static void window_method_call_cb(FlMethodChannel* channel,
     response = handle_set_title(self, args);
   } else if (g_strcmp0(method, "setDockIcon") == 0) {
     response = handle_set_dock_icon(self, args);
+  } else if (g_strcmp0(method, "setVisible") == 0) {
+    response = handle_set_visible(self, args);
   } else if (g_strcmp0(method, "getGeometry") == 0) {
     response = handle_get_geometry(self);
   } else if (g_strcmp0(method, "applyGeometry") == 0) {

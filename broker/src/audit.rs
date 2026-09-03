@@ -21,6 +21,12 @@ pub enum AuditKind {
     BusPublish,
     /// A bus event was delivered into a pane's channel (one row per pane).
     BusDeliver,
+    /// B3: the controller asked the broker to spawn a worker into a slot (a
+    /// `Spawn` sent to the resident launcher term). target = the slot cwd.
+    SpawnWorker,
+    /// B3: the controller asked the broker to stop a worker (a `Kill` sent down
+    /// the target pane's channel). target = the pane_id.
+    StopWorker,
 }
 
 #[derive(Debug, Serialize)]

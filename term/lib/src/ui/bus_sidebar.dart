@@ -51,6 +51,12 @@ class BusSidebarModel extends ChangeNotifier {
 
   final List<BusLogRow> log = [];
   List<PaneRosterEntry> roster = const [];
+  /// Configured fleet slots (controller only; polled from GET /slots). Empty
+  /// slots render greyed so the full capacity is always visible.
+  List<SlotInfo> slots = const [];
+  /// Whether the operator has confirmed a manual slot-spawn at least once this
+  /// session — the confirm dialog is shown only on the FIRST greyed-slot click.
+  bool manualSpawnConfirmed = false;
   BrokerConnectionState link = BrokerConnectionState.offline;
   bool booted = false;
   String? selfPaneId;
@@ -101,6 +107,25 @@ class BusSidebarModel extends ChangeNotifier {
   void setLink(BrokerConnectionState s) {
     if (s == link) return;
     link = s;
+    notifyListeners();
+  }
+
+  /// Update the configured fleet slots (controller poll of GET /slots). Cheap
+  /// equality check so a steady 0-change poll doesn't re-render.
+  void setSlots(List<SlotInfo> s) {
+    if (s.length == slots.length) {
+      var same = true;
+      for (var i = 0; i < s.length; i++) {
+        if (s[i].cwd != slots[i].cwd ||
+            s[i].filled != slots[i].filled ||
+            s[i].label != slots[i].label) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    slots = s;
     notifyListeners();
   }
 
@@ -248,6 +273,16 @@ class BusSidebar extends StatefulWidget {
   /// Toggle an account's auto-swap eligibility: `(accountKey, enabled)`.
   final void Function(String accountKey, bool enabled)? onSetAccountEnabled;
 
+  /// B5: hide/show a worker's window: `(paneId, visible)`. Controller-only.
+  final void Function(String paneId, bool visible)? onSetWorkerVisible;
+
+  /// Manually spawn a worker into an empty slot (a click on its greyed row):
+  /// `(cwd)`. Controller-only.
+  final void Function(String cwd)? onSpawnSlot;
+
+  /// Open the Fleet Slots editor (add/remove allocated dirs). Controller-only.
+  final VoidCallback? onConfigureSlots;
+
   const BusSidebar(
       {super.key,
       required this.model,
@@ -256,7 +291,10 @@ class BusSidebar extends StatefulWidget {
       this.expanded = false,
       this.onSetAutoSwap,
       this.onSwapAccount,
-      this.onSetAccountEnabled});
+      this.onSetAccountEnabled,
+      this.onSetWorkerVisible,
+      this.onSpawnSlot,
+      this.onConfigureSlots});
 
   @override
   State<BusSidebar> createState() => _BusSidebarState();
@@ -413,6 +451,8 @@ class _BusSidebarState extends State<BusSidebar>
         Expanded(child: _logView()),
         _ruleW(),
         _line('ROSTER · ${m.roster.length} NODES', color: _bright, size: 10),
+        if (widget.role == Role.controller && widget.onSetWorkerVisible != null)
+          _workersControl(),
         ..._rosterRows(),
         _ruleW(),
         _line(kWeylandYutani,
@@ -695,9 +735,71 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
+  /// B5: WORKERS n shown / m total + show-all / hide-all (controller only).
+  Widget _workersControl() {
+    final workers =
+        widget.model.roster.where((e) => e.role == 'worker').toList();
+    final total = workers.length;
+    final shown = workers.where((e) => e.visible).length;
+    void showAll() {
+      for (final e in workers) {
+        if (!e.visible) widget.onSetWorkerVisible!(e.paneId, true);
+      }
+    }
+
+    void hideAll() {
+      for (final e in workers) {
+        if (e.visible) widget.onSetWorkerVisible!(e.paneId, false);
+      }
+    }
+
+    // Prefer the allocated-slot capacity for the count (empty slots included);
+    // fall back to the live-worker count when no slots are configured.
+    final capacity = widget.model.slots.length;
+    final running = widget.model.slots.where((s) => s.filled).length;
+    final countLine = capacity > 0
+        ? 'WORKERS $running/$capacity · $shown shown'
+        : 'WORKERS $shown/$total SHOWN';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _line(countLine, color: _dim, size: 10),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          // All three controls in one row, equal width (Expanded overrides the
+          // pill's fixed width so they share the rail evenly).
+          child: Row(children: [
+            Expanded(
+              child: _pillButton(
+                  label: 'SHOW ALL',
+                  color: _base,
+                  onTap: total == 0 ? null : showAll),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: _pillButton(
+                  label: 'HIDE ALL',
+                  color: _dim,
+                  onTap: total == 0 ? null : hideAll),
+            ),
+            if (widget.onConfigureSlots != null) ...[
+              const SizedBox(width: 6),
+              Expanded(
+                child: _pillButton(
+                    label: 'CONFIG',
+                    color: _base,
+                    onTap: widget.onConfigureSlots),
+              ),
+            ],
+          ]),
+        ),
+      ],
+    );
+  }
+
   List<Widget> _rosterRows() {
     final m = widget.model;
-    return [
+    final rows = <Widget>[
       for (final e in m.roster)
         Builder(builder: (_) {
           final (glyph, color) = _ledFor(e);
@@ -708,7 +810,13 @@ class _BusSidebarState extends State<BusSidebar>
           final idle = e.idleForSecs > 90
               ? '${(e.idleForSecs / 60).floor()}m'
               : '${e.idleForSecs}s';
-          return RichText(
+          // B5: on the controller, tapping a worker row toggles its window
+          // visibility. Show the state on BOTH sides so it's clearly clickable:
+          // ◉ = shown (click to hide), ∅ = hidden (click to show).
+          final canToggle = widget.role == Role.controller &&
+              e.role == 'worker' &&
+              widget.onSetWorkerVisible != null;
+          final row = RichText(
             maxLines: 1,
             overflow: TextOverflow.clip,
             text: TextSpan(
@@ -724,11 +832,106 @@ class _BusSidebarState extends State<BusSidebar>
                 if (e.busQueueLen > 0)
                   TextSpan(text: ' q${e.busQueueLen}', style: _style(color: _amber, size: 10)),
                 TextSpan(text: ' ${idle.padLeft(3)}', style: _style(color: _dim, size: 10)),
+                if (canToggle)
+                  TextSpan(
+                      text: e.visible ? ' ◉ hide' : ' ∅ show',
+                      style: _style(
+                          color: e.visible ? _dim : _amber, size: 10)),
               ],
+            ),
+          );
+          if (!canToggle) return row;
+          return MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => widget.onSetWorkerVisible!(e.paneId, !e.visible),
+              child: row,
             ),
           );
         }),
     ];
+    // Controller: append greyed rows for EMPTY allocated slots — a click spawns
+    // a worker into that slot (confirm dialog on the first click of the session).
+    if (widget.role == Role.controller && widget.onSpawnSlot != null) {
+      for (final s in m.slots.where((s) => !s.filled)) {
+        rows.add(_emptySlotRow(s));
+      }
+    }
+    return rows;
+  }
+
+  /// A greyed row for an empty allocated slot — click to spawn a worker into it.
+  Widget _emptySlotRow(SlotInfo s) {
+    final label = s.label.isEmpty
+        ? s.cwd.split('/').where((e) => e.isNotEmpty).lastOrNull ?? s.cwd
+        : s.label;
+    final row = RichText(
+      maxLines: 1,
+      overflow: TextOverflow.clip,
+      text: TextSpan(
+        style: _style(color: _dim, size: 11, glow: 0),
+        children: [
+          TextSpan(text: ' ○ ', style: _style(color: _dim, size: 11, glow: 0)),
+          TextSpan(
+              text: label.length > 16
+                  ? label.substring(0, 16)
+                  : label.padRight(13)),
+          TextSpan(text: ' EMPTY ', style: _style(color: _dim, size: 10, glow: 0)),
+          TextSpan(text: '+ start', style: _style(color: _base, size: 10, glow: 0)),
+        ],
+      ),
+    );
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _spawnSlotTapped(s),
+        child: row,
+      ),
+    );
+  }
+
+  Future<void> _spawnSlotTapped(SlotInfo s) async {
+    final cb = widget.onSpawnSlot;
+    if (cb == null) return;
+    if (!widget.model.manualSpawnConfirmed) {
+      final ok = await _confirmSpawnDialog(s);
+      if (ok != true) return;
+      widget.model.manualSpawnConfirmed = true;
+    }
+    cb(s.cwd);
+  }
+
+  Future<bool?> _confirmSpawnDialog(SlotInfo s) {
+    final label = s.label.isEmpty ? s.cwd : s.label;
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _bg,
+        shape: RoundedRectangleBorder(
+          side: const BorderSide(color: _base),
+          borderRadius: BorderRadius.circular(4),
+        ),
+        title: Text('START WORKER', style: _style(color: _bright, size: 14, glow: 0)),
+        content: Text(
+          'Spawn a worker in slot "$label"?\n${s.cwd}\n\n'
+          'It runs claude in that directory and joins the fleet. '
+          "You won't be asked again this session.",
+          style: _style(color: _base, size: 12, glow: 0),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text('CANCEL', style: _style(color: _dim, size: 12, glow: 0)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text('START', style: _style(color: _bright, size: 12, glow: 0)),
+          ),
+        ],
+      ),
+    );
   }
 
   (String, Color) _ledFor(PaneRosterEntry e) {
