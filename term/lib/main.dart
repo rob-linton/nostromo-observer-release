@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_pty/flutter_pty.dart';
+import 'package:http/http.dart' as http;
 import 'package:xterm/xterm.dart';
 
 import 'src/ansi_sanitize.dart';
@@ -19,6 +20,7 @@ import 'src/screen_serializer.dart';
 import 'src/shortcuts.dart';
 import 'src/ui/activity_banner.dart';
 import 'src/ui/bus_sidebar.dart';
+import 'src/ui/help_sheet.dart';
 import 'src/ui/layout_picker.dart';
 import 'src/ui/mono_font.dart';
 
@@ -49,6 +51,41 @@ final String _brokerBaseUrl =
 /// from the checkout.
 String _controllerCwd() =>
     Platform.environment['OBSERVER_REPO_ROOT'] ?? Directory.current.path;
+
+/// A4 (NOSTROMO v3): when `OBSERVER_TERM_AUTOSTART` is truthy, the first window
+/// boots straight into a controller pane instead of the launch screen — no
+/// Spawn-controller / pick-dir / Spawn-worker dance. Any truthy value means
+/// "controller"; `0`/`off`/`false`/`no`/empty disables it. `term/startup.sh`
+/// sets it by default (opt out with `OBSERVER_TERM_AUTOSTART=0`). Two guards
+/// keep extra windows from each starting a controller: `spawnAnotherTerm`
+/// strips the var from the child env, and `_controllerAlreadyRegistered` skips
+/// the autostart when the broker already has one.
+bool _autostartController() {
+  final v = (Platform.environment['OBSERVER_TERM_AUTOSTART'] ?? '')
+      .trim()
+      .toLowerCase();
+  if (v.isEmpty) return false;
+  return v != '0' && v != 'off' && v != 'false' && v != 'no';
+}
+
+/// True if the broker already has a controller pane registered (connected or
+/// reconnecting). Best-effort: any failure (broker down, timeout, non-200)
+/// returns false — the launch screen's token warning already covers a dead
+/// broker, and a missed guard here is still caught by the env-strip in
+/// `spawnAnotherTerm`.
+Future<bool> _controllerAlreadyRegistered(String token) async {
+  try {
+    final res = await http.get(
+      Uri.parse('$_brokerBaseUrl/panes?role=controller'),
+      headers: {'Authorization': 'Bearer $token'},
+    ).timeout(const Duration(seconds: 3));
+    if (res.statusCode != 200) return false;
+    final body = jsonDecode(res.body);
+    return body is List && body.isNotEmpty;
+  } catch (_) {
+    return false;
+  }
+}
 
 Future<void> setWindowTitle(String title) async {
   try {
@@ -148,10 +185,18 @@ String stripSgrBold(String chunk) {
 /// TerminalScreen invokes this.
 Future<void> spawnAnotherTerm() async {
   try {
+    // Strip the autostart flag so a second window doesn't also boot a
+    // controller (A4) — the first window already owns it. `environment` merges
+    // over the parent env by default, so drop the whole inherited env and pass
+    // an explicit copy minus the flag.
+    final env = Map<String, String>.from(Platform.environment)
+      ..remove('OBSERVER_TERM_AUTOSTART');
     await Process.start(
       Platform.resolvedExecutable,
       const [],
       mode: ProcessStartMode.detached,
+      environment: env,
+      includeParentEnvironment: false,
     );
   } catch (e) {
     // ignore: avoid_print
@@ -166,6 +211,11 @@ class SpawnAnotherIntent extends Intent {
 /// Open the window-layout preset picker (save / apply named arrangements).
 class LayoutIntent extends Intent {
   const LayoutIntent();
+}
+
+/// Open the NOSTROMO quick-reference sheet (⌘/ · Ctrl+Shift+/).
+class HelpIntent extends Intent {
+  const HelpIntent();
 }
 
 /// Terminal color theme — based on xterm.dart's `defaultTheme` but tuned
@@ -285,6 +335,14 @@ class _LaunchScreenState extends State<LaunchScreen> {
               'start broker first (./broker/startup.sh)'
           : null;
     });
+    // A4: on first launch, boot straight into a controller pane instead of the
+    // launch screen. Skip if the broker already has a controller (extra windows
+    // land on the launch screen as before).
+    if (tok != null && _autostartController()) {
+      if (await _controllerAlreadyRegistered(tok)) return;
+      if (!mounted) return;
+      _spawnController();
+    }
   }
 
   Future<void> _pickWorkerCwd({String? presetCwd}) async {
@@ -340,6 +398,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
       shortcuts: {
         appShortcut(LogicalKeyboardKey.keyT): const SpawnAnotherIntent(),
         appShortcut(LogicalKeyboardKey.keyL): const LayoutIntent(),
+        appShortcut(LogicalKeyboardKey.slash): const HelpIntent(),
       },
       child: Actions(
         actions: {
@@ -352,6 +411,12 @@ class _LaunchScreenState extends State<LaunchScreen> {
           LayoutIntent: CallbackAction<LayoutIntent>(
             onInvoke: (_) {
               _openLayoutPicker();
+              return null;
+            },
+          ),
+          HelpIntent: CallbackAction<HelpIntent>(
+            onInvoke: (_) {
+              showNostromoHelp(context);
               return null;
             },
           ),
@@ -394,6 +459,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
       bottomNavigationBar: _ShortcutBar(shortcuts: [
         (keys: appShortcutLabel('T'), label: 'new term'),
         (keys: appShortcutLabel('L'), label: 'layouts'),
+        (keys: appShortcutLabel('/'), label: 'help'),
         (keys: 'Enter', label: 'spawn worker'),
       ]),
       body: Center(
@@ -1736,6 +1802,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         appShortcut(LogicalKeyboardKey.keyB): const _ToggleSidebarIntent(),
         appShortcut(LogicalKeyboardKey.keyS): const _ToggleHoldIntent(),
         appShortcut(LogicalKeyboardKey.keyL): const LayoutIntent(),
+        appShortcut(LogicalKeyboardKey.slash): const HelpIntent(),
       },
       child: Actions(
         actions: {
@@ -1770,6 +1837,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
           LayoutIntent: CallbackAction<LayoutIntent>(
             onInvoke: (_) {
               _openLayoutPicker();
+              return null;
+            },
+          ),
+          HelpIntent: CallbackAction<HelpIntent>(
+            onInvoke: (_) {
+              showNostromoHelp(context);
               return null;
             },
           ),
@@ -1878,6 +1951,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     (keys: appShortcutLabel('S'), label: 'hold'),
                     (keys: appShortcutLabel('L'), label: 'layouts'),
                     (keys: appShortcutLabel('C'), label: 'copy'),
+                    (keys: appShortcutLabel('/'), label: 'help'),
                     (keys: appShortcutLabel('V'), label: 'paste'),
                   ]),
                 ],

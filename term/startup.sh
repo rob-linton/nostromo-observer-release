@@ -270,6 +270,14 @@ export PATH
 # inherit the real repo root instead of a hardcoded path.
 export OBSERVER_REPO_ROOT="$REPO_ROOT"
 
+# A4 (NOSTROMO v3): the first term window boots straight into a controller pane
+# instead of the launch screen (no Spawn-controller / pick-dir / Spawn-worker
+# dance). Default on; opt out with OBSERVER_TERM_AUTOSTART=0 in repo-root .env.
+# The term strips this var from Ctrl+Shift+T child windows and skips the
+# autostart when the broker already has a controller, so only one starts.
+: "${OBSERVER_TERM_AUTOSTART:=controller}"
+export OBSERVER_TERM_AUTOSTART
+
 if ! command -v claude >/dev/null 2>&1; then
   echo "warning: 'claude' not found on PATH; pty spawns will fail." >&2
   echo "         PATH=$PATH" >&2

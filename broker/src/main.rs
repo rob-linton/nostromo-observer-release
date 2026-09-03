@@ -12,6 +12,7 @@ mod layout;
 mod mcp;
 mod registry;
 mod routes;
+mod slack;
 mod state;
 mod storage;
 mod time_util;
@@ -50,6 +51,14 @@ async fn async_main() -> anyhow::Result<()> {
 
     if !bind.ip().is_loopback() { anyhow::bail!("Use a loopback broker address for review"); }
     let state = state::AppState::initialize().await?;
+    tracing::info!(
+        "slack: {}",
+        if state.slack.enabled() {
+            "configured (broker-owned token; independent of the Claude account)"
+        } else {
+            "not configured — add a bot token to ~/.nostromo-review-term/slack.token or $OBSERVER_SLACK_TOKEN"
+        }
+    );
 
     let listener = match TcpListener::bind(bind).await {
         Ok(l) => l,

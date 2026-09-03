@@ -97,6 +97,26 @@ pub struct SetTopicArgs {
     pub topic: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SlackSendArgs {
+    /// Channel name (with or without '#') or a channel id.
+    pub channel: String,
+    /// The message text.
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SlackPollArgs {
+    /// Channel name (with or without '#') or a channel id.
+    pub channel: String,
+    /// Only return messages newer than this Slack ts (a prior poll's latest_ts).
+    #[serde(default)]
+    pub since_ts: Option<String>,
+    /// Max messages to return (default 30, clamped 1..200).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -431,6 +451,45 @@ impl TermBroker {
         )]))
     }
 
+    #[tool(
+        description = "Post a message to Slack via the broker's OWN Slack app token (independent of the Claude account — survives account failover, needs no per-start re-auth). channel = a name (with or without '#') or a channel id. Returns {ok, channel, ts} or {ok:false, error}."
+    )]
+    async fn slack_send(
+        &self,
+        Parameters(args): Parameters<SlackSendArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.state.slack.post_message(&args.channel, &args.text).await {
+            Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+                json!({"ok": false, "error": e}).to_string(),
+            )])),
+        }
+    }
+
+    #[tool(
+        description = "Read recent Slack messages from a channel via the broker's Slack app token. Pass since_ts (a prior latest_ts) to get only NEWER messages. Returns {ok, channel, messages:[{ts,user,bot_id,text}] (oldest-first), latest_ts} or {ok:false, error}. Skip any message whose text starts with the 🛰️ marker when polling — those are NOSTROMO's own posts."
+    )]
+    async fn slack_poll(
+        &self,
+        Parameters(args): Parameters<SlackPollArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        match self
+            .state
+            .slack
+            .history(
+                &args.channel,
+                args.since_ts.as_deref(),
+                args.limit.unwrap_or(30),
+            )
+            .await
+        {
+            Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
+            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+                json!({"ok": false, "error": e}).to_string(),
+            )])),
+        }
+    }
+
     // ----- helpers --------------------------------------------------------
 
     fn resolve_pane(
@@ -493,7 +552,9 @@ impl ServerHandler for TermBroker {
             .with_instructions(
                 "Tools for the orchestrator controller: list_panes, read_screen, \
                  read_scrollback, send_input, send_control, set_pane_paused, \
-                 get_pane_status, publish_bus_event, read_bus. All send_* tools \
+                 get_pane_status, publish_bus_event, read_bus, slack_send, \
+                 slack_poll (Slack via the broker's own token — independent of the \
+                 Claude account, survives failover, no re-auth). All send_* tools \
                  and bus deliveries refuse on controller targets, \
                  inactive-controller callers, paused panes, user-active panes, \
                  and not-ready panes (bus events queue instead of dropping). \

@@ -55,6 +55,12 @@ pub struct AppStateInner {
     pub usage_last_swap_ms: AtomicI64,
     /// Shared HTTP client for the OAuth endpoints.
     pub usage_http: reqwest::Client,
+
+    /// Broker-owned Slack client (independent token; see `slack.rs`). Lets the
+    /// controller talk to Slack via the `slack_send`/`slack_poll` MCP tools
+    /// without the Claude-Code Slack MCP OAuth, so account-usage failover can
+    /// never clobber it and there's no per-start re-auth.
+    pub slack: crate::slack::Slack,
 }
 
 impl std::ops::Deref for AppState {
@@ -88,6 +94,7 @@ impl AppState {
         let usage_vault = Vault::load();
         let usage_autoswap = AtomicBool::new(usage_config.autoswap_default);
         let usage_http = crate::usage::build_client();
+        let slack = crate::slack::Slack::load(&dir);
 
         Ok(AppState {
             inner: Arc::new(AppStateInner {
@@ -106,6 +113,7 @@ impl AppState {
                 usage_autoswap,
                 usage_last_swap_ms: AtomicI64::new(0),
                 usage_http,
+                slack,
             }),
         })
     }
@@ -132,6 +140,7 @@ impl AppState {
                 usage_autoswap: AtomicBool::new(false),
                 usage_last_swap_ms: AtomicI64::new(0),
                 usage_http: crate::usage::build_client(),
+                slack: crate::slack::Slack::disabled(),
             }),
         }
     }
