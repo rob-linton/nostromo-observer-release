@@ -86,6 +86,9 @@ pub struct FlagbridgeConfig {
     /// Launch the Flag XO headless driver (needs `flagxo_home` + a real `claude`). Off by
     /// default so the console runs standalone until the operator opts in.
     pub flagxo_enable: bool,
+    /// Per-ship health-probe cadence in ms (default 30 000). A black-holed ship goes DARK
+    /// after three consecutive failures (§9.4.4).
+    pub poll_interval_ms: u64,
 }
 
 impl FlagbridgeConfig {
@@ -136,6 +139,10 @@ impl FlagbridgeConfig {
             std::env::var("FLAGBRIDGE_FLAGXO").ok().as_deref(),
             Some("1") | Some("true")
         );
+        let poll_interval_ms = std::env::var("FLAGBRIDGE_POLL_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30_000);
         FlagbridgeConfig {
             bind,
             dir,
@@ -147,6 +154,7 @@ impl FlagbridgeConfig {
             mcp_token,
             flagxo_home,
             flagxo_enable,
+            poll_interval_ms,
         }
     }
 }
@@ -168,6 +176,9 @@ struct ShipState {
     roster: Vec<PaneSummary>,
     health: Health,
     adapter: Arc<BridgeAdapter>,
+    /// Consecutive failed health probes — a black-holed ship is DARK within three
+    /// (§9.4.4). Incremented by `poll_ship_health`, read by `classify_harness`.
+    failed_polls: u32,
 }
 
 /// A no-op [`CertSource`] for the plaintext transport — never called while
@@ -187,6 +198,8 @@ pub struct FleetManager {
     inbox: Arc<Mutex<FleetInbox>>,
     audit: AuditLog,
     client_id: String,
+    /// Per-ship health-probe cadence (default 30 s; tests use a short one).
+    poll_interval: Duration,
 }
 
 impl FleetManager {
@@ -196,7 +209,15 @@ impl FleetManager {
             inbox: Arc::new(Mutex::new(FleetInbox::new())),
             audit: AuditLog::new(dir.join("audit")),
             client_id,
+            poll_interval: Duration::from_secs(30),
         }
+    }
+
+    /// Override the per-ship health-poll cadence (tests use a short interval so a
+    /// black-holed ship reaches DARK within three polls quickly).
+    pub fn with_poll_interval(mut self, d: Duration) -> Self {
+        self.poll_interval = d;
+        self
     }
 
     /// Dial a ship's bridge over PLAINTEXT (`verify_pin=false`), pair, and start the
@@ -249,6 +270,7 @@ impl FleetManager {
                 path: crate::model::LinkPath::Direct,
             },
             adapter: adapter.clone(),
+            failed_polls: 0,
         }));
         self.ships.insert(instance_id.clone(), ship.clone());
         let _ = self.audit.append(&crate::audit::AuditRow::pairing(
@@ -257,7 +279,9 @@ impl FleetManager {
         ));
 
         let inbox = self.inbox.clone();
-        tokio::spawn(run_ship(ship, inbox, adapter));
+        tokio::spawn(run_ship(ship.clone(), inbox, adapter.clone()));
+        // Health probe (§9.4.4: DARK within three failed polls).
+        tokio::spawn(poll_ship_health(ship, adapter, self.poll_interval));
         Ok(instance_id)
     }
 
@@ -374,9 +398,7 @@ impl FleetSource for FleetManager {
                         .summary
                         .as_ref()
                         .and_then(|sm| rfc3339_to_ms(&sm.generated_at)),
-                    // No poll-failure counter yet; age-based STALE/DARK covers liveness
-                    // (a disconnected ship stops receiving summaries → ages to DARK).
-                    failed_polls: 0,
+                    failed_polls: s.failed_polls,
                 }
             })
             .collect()
@@ -453,6 +475,31 @@ fn xo_str(x: XoState) -> &'static str {
 }
 
 /// One ship's event loop: fold the flag-wire stream into the ship model + inbox.
+/// Probe a ship's liveness on a cadence (§9.4.4: a black-holed ship is DARK within three
+/// polls). Each probe is a live `GET /api/identity`; an error or a >5 s timeout increments
+/// `failed_polls`, a success resets it. `classify_harness` turns three failures into DARK.
+async fn poll_ship_health(
+    ship: Arc<Mutex<ShipState>>,
+    adapter: Arc<BridgeAdapter>,
+    interval: Duration,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.tick().await; // consume the immediate first tick
+    loop {
+        ticker.tick().await;
+        let ok = matches!(
+            tokio::time::timeout(Duration::from_secs(5), adapter.identity()).await,
+            Ok(Ok(_))
+        );
+        let mut s = ship.lock().unwrap();
+        if ok {
+            s.failed_polls = 0;
+        } else {
+            s.failed_polls = s.failed_polls.saturating_add(1);
+        }
+    }
+}
+
 async fn run_ship(
     ship: Arc<Mutex<ShipState>>,
     inbox: Arc<Mutex<FleetInbox>>,
@@ -757,7 +804,10 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Use a loopback console address for review"));
     }
     std::fs::create_dir_all(&cfg.dir)?;
-    let manager = Arc::new(FleetManager::new(cfg.dir.clone(), cfg.client_id.clone()));
+    let manager = Arc::new(
+        FleetManager::new(cfg.dir.clone(), cfg.client_id.clone())
+            .with_poll_interval(Duration::from_millis(cfg.poll_interval_ms)),
+    );
 
     // Digest poster (S5.6) — runs only when Slack is configured (token + channels).
     let slack = Slack::load(&cfg.dir);
