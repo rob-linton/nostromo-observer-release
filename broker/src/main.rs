@@ -22,6 +22,7 @@ mod slots;
 mod spawn;
 mod state;
 mod storage;
+mod summary;
 mod time_util;
 mod usage;
 mod ws;

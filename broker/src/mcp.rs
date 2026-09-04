@@ -98,6 +98,13 @@ pub struct SetTopicArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetHarnessSummaryArgs {
+    /// The `nostromo.harness-summary/1` document, as a JSON string. Validated
+    /// (schema id, <= 64 KB total, <= 2 KB per string) before it is stored.
+    pub summary_json: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SlackSendArgs {
     /// Channel name (with or without '#') or a channel id.
     pub channel: String,
@@ -523,6 +530,34 @@ impl TermBroker {
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
         pane.topic.store(std::sync::Arc::new(args.topic));
+        Ok(CallToolResult::success(vec![Content::text(
+            json!({"ok": true}).to_string(),
+        )]))
+    }
+
+    #[tool(
+        description = "Set this ship's Mission summary — the nostromo.harness-summary/1 document (passed as a JSON string) that the Flag Bridge renders per ship. Written by /tick Step 8 each cycle. Validated (schema id, <=64 KB total, <=2 KB per string) before storing, then served at GET /summary. Returns {ok} or {ok:false, error}."
+    )]
+    async fn set_harness_summary(
+        &self,
+        Parameters(args): Parameters<SetHarnessSummaryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let value: serde_json::Value = match serde_json::from_str(&args.summary_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(CallToolResult::success(vec![Content::text(
+                    json!({"ok": false, "error": format!("invalid JSON: {e}")}).to_string(),
+                )]))
+            }
+        };
+        if let Err(e) = crate::summary::validate_summary(&value) {
+            return Ok(CallToolResult::success(vec![Content::text(
+                json!({"ok": false, "error": e}).to_string(),
+            )]));
+        }
+        self.state
+            .harness_summary
+            .store(std::sync::Arc::new(value));
         Ok(CallToolResult::success(vec![Content::text(
             json!({"ok": true}).to_string(),
         )]))

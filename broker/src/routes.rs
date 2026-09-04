@@ -76,6 +76,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/usage/autoswap", post(usage_autoswap))
         .route("/slots", get(slots_list).put(slots_set))
         .route("/identity", get(identity_get))
+        .route("/summary", get(summary_get))
         .route("/spawn", post(pane_spawn))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
@@ -140,6 +141,19 @@ async fn identity_get(State(state): State<AppState>) -> Json<Value> {
     obj.insert("slack_enabled".to_string(), json!(state.slack.enabled()));
     obj.insert("now_ms".to_string(), json!(crate::time_util::now_millis()));
     Json(v)
+}
+
+/// `GET /summary` (bearer + host) — the ship's Mission summary
+/// (`nostromo.harness-summary/1`, H5). Returns the stored document verbatim, or
+/// `{schema, reported:false}` when no `/tick` has reported one yet (so a new
+/// broker with old skills renders "XO has not reported yet", never a blank).
+async fn summary_get(State(state): State<AppState>) -> Json<Value> {
+    let cur = state.harness_summary.load_full();
+    if cur.is_null() {
+        Json(json!({ "schema": crate::summary::SUMMARY_SCHEMA, "reported": false }))
+    } else {
+        Json((*cur).clone())
+    }
 }
 
 // ----- /panes/register ----------------------------------------------------

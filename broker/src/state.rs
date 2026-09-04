@@ -9,6 +9,7 @@ use crate::time_util::now_millis;
 use crate::usage::{UsageConfig, UsageStore, Vault};
 
 use anyhow::Context;
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use rand::RngCore;
 use std::os::unix::fs::OpenOptionsExt;
@@ -67,6 +68,12 @@ pub struct AppStateInner {
     /// set/add/remove serialize (writes are infrequent). Fill-state is derived
     /// from `registry` at query time, not stored here. See `slots.rs`.
     pub slots: Mutex<crate::slots::SlotStore>,
+
+    /// The ship's Mission summary (`nostromo.harness-summary/1`), set by the
+    /// `set_harness_summary` MCP tool (from `/tick` Step 8) and served at
+    /// `GET /summary` (H5). `ArcSwap` so reads are lock-free (same pattern as
+    /// `PaneState.topic`, `registry.rs:207`). `Null` until the first tick reports.
+    pub harness_summary: ArcSwap<serde_json::Value>,
 }
 
 impl std::ops::Deref for AppState {
@@ -122,6 +129,7 @@ impl AppState {
                 usage_http,
                 slack,
                 slots: Mutex::new(slots),
+                harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
             }),
         })
     }
@@ -150,6 +158,7 @@ impl AppState {
                 usage_http: crate::usage::build_client(),
                 slack: crate::slack::Slack::disabled(),
                 slots: Mutex::new(crate::slots::SlotStore::default()),
+                harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
             }),
         }
     }
