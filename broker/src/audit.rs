@@ -32,6 +32,13 @@ pub enum AuditKind {
     QuestionAsked,
     QuestionAnswered,
     QuestionAcked,
+    /// H3 pairing: a Docking Code was minted / consumed / revoked, or a control
+    /// window was set. `payload_blake3` carries the kid or client_id — NEVER the
+    /// code or credential (G-3: `grep -c nk1 audit-*.jsonl` = 0).
+    PairingMint,
+    PairingConsume,
+    PairingRevoke,
+    ControlWindow,
 }
 
 #[derive(Debug, Serialize)]

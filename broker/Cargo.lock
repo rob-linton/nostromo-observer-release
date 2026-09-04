@@ -177,6 +177,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "nostromo-wire",
  "rand 0.8.6",
  "rcgen",
  "reqwest",
@@ -1089,6 +1090,10 @@ dependencies = [
  "security-framework-sys",
  "tempfile",
 ]
+
+[[package]]
+name = "nostromo-wire"
+version = "0.1.0"
 
 [[package]]
 name = "nu-ansi-term"

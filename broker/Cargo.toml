@@ -49,6 +49,8 @@ reqwest = { version = "0.12", features = ["json"] }
 # moot. `sha2` (pure Rust) hashes the SPKI DER.
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 sha2 = "0.10"
+# nk1 Docking Code codec (seam crate, w2) — the broker MINTS a code (H3/S3.2).
+nostromo-wire = { path = "../nostromo-wire" }
 
 [dev-dependencies]
 tempfile = "3"

@@ -29,6 +29,13 @@ pub struct AppStateInner {
     pub bus: Bus,
     pub token: String,
     pub token_path: PathBuf,
+    /// Term-only mint token (H11): authorises the widen-direction pairing routes
+    /// (mint / renew / control-window). Injected into the term process, never the
+    /// pane env, so the controller model (which holds `token`) cannot mint.
+    pub mint_token: String,
+    /// Bridge-only token (H3): authorises `consume` + `clients/active`. Read only
+    /// by the bridge process.
+    pub bridge_token: String,
     pub started_at_ms: i64,
     /// Window-layout presets, persisted to `~/.nostromo-review-term/layouts.json`.
     /// Behind a Mutex so save/apply serialize cleanly (writes are infrequent).
@@ -79,6 +86,11 @@ pub struct AppStateInner {
     /// `~/.nostromo-review-term/questions.json`; guarded by a Mutex so the MCP tools,
     /// the HTTP routes and (later) the Slack timer serialize load/mutate/save.
     pub questions: Mutex<crate::questions::QuestionStore>,
+
+    /// The Docking Code pairing store (H3). Persisted to
+    /// `~/.nostromo-review-term/pairing.json`; guarded by a Mutex so the caller-class
+    /// routes serialize load/mutate/save.
+    pub pairing: Mutex<crate::pairing::PairingStore>,
 }
 
 impl std::ops::Deref for AppState {
@@ -103,6 +115,9 @@ impl AppState {
 
         let token_path = dir.join("token");
         let token = load_or_generate_token(&token_path)?;
+        // Distinct caller-class tokens (H3/H11) — generated 0600 by the broker.
+        let mint_token = load_or_generate_token(&dir.join("mint.token"))?;
+        let bridge_token = load_or_generate_token(&dir.join("bridge.token"))?;
 
         let audit = AuditLog::new(dir.clone());
         let bus = Bus::new(dir.clone());
@@ -122,6 +137,8 @@ impl AppState {
                 bus,
                 token,
                 token_path,
+                mint_token,
+                bridge_token,
                 started_at_ms: now_millis(),
                 layouts: Mutex::new(layouts),
                 geometry_pending: DashMap::new(),
@@ -136,6 +153,7 @@ impl AppState {
                 slots: Mutex::new(slots),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
                 questions: Mutex::new(crate::questions::QuestionStore::load()),
+                pairing: Mutex::new(crate::pairing::PairingStore::load()),
             }),
         })
     }
@@ -152,6 +170,8 @@ impl AppState {
                 bus: Bus::new(dir),
                 token: "test-token".into(),
                 token_path: PathBuf::from("/dev/null"),
+                mint_token: "test-mint-token".into(),
+                bridge_token: "test-bridge-token".into(),
                 started_at_ms: now_millis(),
                 layouts: Mutex::new(LayoutStore::default()),
                 geometry_pending: DashMap::new(),
@@ -166,6 +186,7 @@ impl AppState {
                 slots: Mutex::new(crate::slots::SlotStore::default()),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
                 questions: Mutex::new(crate::questions::QuestionStore::default()),
+                pairing: Mutex::new(crate::pairing::PairingStore::default()),
             }),
         }
     }

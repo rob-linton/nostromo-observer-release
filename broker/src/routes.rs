@@ -12,12 +12,13 @@ use crate::ws::{observe_handler, ws_handler};
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware,
     response::IntoResponse,
     routing::{delete, get, post},
     Json, Router,
 };
+use sha2::{Digest, Sha256};
 use rand::RngCore;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -87,10 +88,26 @@ pub fn build_router(state: AppState) -> Router {
             bearer_and_host,
         ));
 
+    // Pairing routes (H3): behind a Host-only middleware (no broker bearer), each
+    // handler enforces its OWN caller-class token — mint token for the widen
+    // routes, bridge token for consume/active, the broker bearer for list/delete.
+    // So mint/consume REJECT the broker bearer the controller pane holds (G-3).
+    let pairing = Router::new()
+        .route("/pairing", get(pairing_list))
+        .route("/pairing/keys", post(pairing_mint))
+        .route("/pairing/keys/:kid", delete(pairing_revoke_code))
+        .route("/pairing/consume", post(pairing_consume))
+        .route("/pairing/control-window", post(pairing_control_window))
+        .route("/pairing/clients/active", get(pairing_clients_active))
+        .route("/pairing/clients/:id/renew", post(pairing_renew))
+        .route("/pairing/clients/:id", delete(pairing_revoke_client))
+        .route_layer(middleware::from_fn(crate::auth::host_only));
+
     // Public health endpoint (no auth).
     Router::new()
         .route("/healthz", get(healthz))
         .merge(authed)
+        .merge(pairing)
         .with_state(state)
 }
 
@@ -233,6 +250,328 @@ async fn slack_raw(
     match state.slack.history(&q.channel, q.since.as_deref(), 100).await {
         Ok(v) => Json(v),
         Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+// ----- /pairing (H3, caller-class auth) ------------------------------------
+
+use crate::pairing::{ConsumeError, Scope};
+
+/// Caller-class token gate — the pairing route's OWN token, not the broker bearer.
+fn require_token(headers: &HeaderMap, token: &str) -> Result<(), AppError> {
+    if crate::auth::bearer_matches(headers, token) {
+        Ok(())
+    } else {
+        Err(AppError::Unauthorized)
+    }
+}
+
+async fn audit_pairing(state: &AppState, kind: AuditKind, id: &str) {
+    state
+        .audit
+        .write(AuditRow {
+            ts: String::new(),
+            kind,
+            caller_addr: "pairing",
+            caller_pane_id: None,
+            target_pane_id: None,
+            role: None,
+            payload_len: None,
+            // The kid / client_id — NEVER the code or credential (G-3).
+            payload_blake3: Some(blake3_hex(id.as_bytes())),
+            guard_rejection: None,
+        })
+        .await;
+}
+
+/// Resolve the console endpoint `(addr, port)` for the Docking Code (§9.5). The
+/// address must be a concrete non-loopback (WireGuard) IP — `NOSTROMO_VPN_ADDR`;
+/// the port is the bridge's `892N` from `BRIDGE_BIND`/`BRIDGE_PORT`. Returns the
+/// exact `.env` fix on failure (S3.3/H4 will replace this with the bridge's
+/// announced address + a self-connect SPKI check).
+fn resolve_console_endpoint() -> Result<(std::net::IpAddr, u16), String> {
+    let addr: std::net::IpAddr = std::env::var("NOSTROMO_VPN_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse().ok())
+        .filter(|a: &std::net::IpAddr| !a.is_loopback() && !a.is_unspecified())
+        .ok_or("NOSTROMO_VPN_ADDR unset or loopback")?;
+    let port = std::env::var("BRIDGE_BIND")
+        .ok()
+        .and_then(|b| b.rsplit(':').next().and_then(|p| p.trim().parse::<u16>().ok()))
+        .or_else(|| std::env::var("BRIDGE_PORT").ok().and_then(|p| p.trim().parse().ok()))
+        .ok_or("bridge port unknown")?;
+    Ok((addr, port))
+}
+
+const ENV_FIX: &str = "set BRIDGE_BIND=<wg-ip>:892N and BRIDGE_PASS in .env, then restart the bridge";
+
+#[derive(Debug, Deserialize)]
+struct MintBody {
+    scope: Scope,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    validity_secs: Option<i64>,
+}
+
+/// `POST /pairing/keys` (mint token) — mint a Docking Code. 16-byte CSPRNG cred,
+/// store records only `sha256(cred)`; the nk1 code carries addr/port/pin/cred and
+/// is returned ONCE to the term panel. Never logged (G-3).
+async fn pairing_mint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<MintBody>,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.mint_token)?;
+    let Some(ci) = crate::identity::console_identity() else {
+        return Ok(Json(json!({"ok": false, "error": "console TLS identity unavailable"})));
+    };
+    let (addr, port) = match resolve_console_endpoint() {
+        Ok(v) => v,
+        Err(e) => return Ok(Json(json!({"ok": false, "error": e, "fix": ENV_FIX}))),
+    };
+    let mut pin = [0u8; 12];
+    if hex::decode_to_slice(ci.pin_hex.as_bytes(), &mut pin).is_err() {
+        return Ok(Json(json!({"ok": false, "error": "bad console pin"})));
+    }
+    let mut cred = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut cred);
+    let cred_sha256 = hex::encode(Sha256::digest(cred));
+    let scope = body.scope;
+    let now = now_millis();
+    let validity = body.validity_secs.unwrap_or(crate::pairing::UNBOUND_DEFAULT_SECS);
+    let kid = {
+        let mut store = state.pairing.lock().await;
+        let kid = store.mint(&cred_sha256, scope, &body.label, validity, now);
+        if store.save().is_err() {
+            return Ok(Json(json!({"ok": false, "error": "persist failed"})));
+        }
+        kid
+    };
+    let code = nostromo_wire::encode(&nostromo_wire::DockingCode {
+        addr,
+        port,
+        ctrl_hint: matches!(scope, Scope::Control | Scope::Xo),
+        xo_hint: matches!(scope, Scope::Xo),
+        pin,
+        cred,
+    });
+    audit_pairing(&state, AuditKind::PairingMint, &kid).await;
+    Ok(Json(json!({
+        "ok": true, "code": code, "kid": kid, "scope": scope,
+        "fingerprint_phrase": ci.fingerprint_phrase,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsumeBody {
+    /// The 16-byte credential as hex (the console decoded it from the nk1 code).
+    cred: String,
+    client_id: String,
+    #[serde(default)]
+    client_label: String,
+    /// The console's source IP, stamped by the bridge (first-use binding record).
+    #[serde(default)]
+    source_ip: Option<String>,
+}
+
+/// `POST /pairing/consume` (bridge token) — first-use binding. 503 on persist
+/// failure (never a 200 the disk didn't keep). 410/403/401 per §9.5.
+async fn pairing_consume(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ConsumeBody>,
+) -> (StatusCode, Json<Value>) {
+    if require_token(&headers, &state.bridge_token).is_err() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"})));
+    }
+    let cred_bytes = match hex::decode(body.cred.trim()) {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "bad cred"}))),
+    };
+    let cred_sha256 = hex::encode(Sha256::digest(&cred_bytes));
+    let now = now_millis();
+    let outcome = {
+        let mut store = state.pairing.lock().await;
+        let r = store.consume(&cred_sha256, &body.client_id, &body.client_label, body.source_ip.as_deref(), now);
+        if r.is_ok() && store.save().is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "error": "persist failed"})));
+        }
+        r
+    };
+    match outcome {
+        Ok(ok) => {
+            audit_pairing(&state, AuditKind::PairingConsume, &ok.client_id).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true, "client_id": ok.client_id, "scope": ok.scope,
+                    "expires_at": ok.expires_at, "first_bind": ok.first_bind,
+                    "identity": crate::identity::machine_facts_json(),
+                })),
+            )
+        }
+        Err(ConsumeError::Expired) => (StatusCode::GONE, Json(json!({"ok": false, "error": "cred-expired"}))),
+        Err(ConsumeError::BoundElsewhere) => (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "cred-bound-elsewhere"}))),
+        Err(ConsumeError::Revoked) => (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "revoked"}))),
+    }
+}
+
+/// `POST /pairing/clients/:id/renew` (mint token) — rotate the credential; never
+/// a scope argument. Returns a fresh nk1 code.
+async fn pairing_renew(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.mint_token)?;
+    let Some(ci) = crate::identity::console_identity() else {
+        return Ok(Json(json!({"ok": false, "error": "console TLS identity unavailable"})));
+    };
+    let (addr, port) = match resolve_console_endpoint() {
+        Ok(v) => v,
+        Err(e) => return Ok(Json(json!({"ok": false, "error": e, "fix": ENV_FIX}))),
+    };
+    let mut pin = [0u8; 12];
+    let _ = hex::decode_to_slice(ci.pin_hex.as_bytes(), &mut pin);
+    let mut cred = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut cred);
+    let cred_sha256 = hex::encode(Sha256::digest(cred));
+    let now = now_millis();
+    let (scope, expires_at) = {
+        let mut store = state.pairing.lock().await;
+        let scope = match store.client(&id) {
+            Some(c) => c.scope,
+            None => return Ok(Json(json!({"ok": false, "error": "unknown-client"}))),
+        };
+        match store.renew(&id, &cred_sha256, now) {
+            Ok(exp) => {
+                if store.save().is_err() {
+                    return Ok(Json(json!({"ok": false, "error": "persist failed"})));
+                }
+                (scope, exp)
+            }
+            Err(e) => return Ok(Json(json!({"ok": false, "error": e}))),
+        }
+    };
+    let code = nostromo_wire::encode(&nostromo_wire::DockingCode {
+        addr,
+        port,
+        ctrl_hint: matches!(scope, Scope::Control | Scope::Xo),
+        xo_hint: matches!(scope, Scope::Xo),
+        pin,
+        cred,
+    });
+    audit_pairing(&state, AuditKind::PairingMint, &id).await;
+    Ok(Json(json!({"ok": true, "code": code, "expires_at": expires_at})))
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlWindowBody {
+    client_id: String,
+    hours: i64,
+}
+
+/// `POST /pairing/control-window` (mint token) — open (`hours>0`) / close (`0`)
+/// a client's control window.
+async fn pairing_control_window(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ControlWindowBody>,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.mint_token)?;
+    let now = now_millis();
+    let mut store = state.pairing.lock().await;
+    match store.set_control_window(&body.client_id, body.hours, now) {
+        Ok(until) => {
+            let _ = store.save();
+            drop(store);
+            audit_pairing(&state, AuditKind::ControlWindow, &body.client_id).await;
+            Ok(Json(json!({"ok": true, "control_window_until": until})))
+        }
+        Err(e) => Ok(Json(json!({"ok": false, "error": e}))),
+    }
+}
+
+/// `GET /pairing/clients/active` (bridge token) — the bridge's 1 Hz cache view.
+async fn pairing_clients_active(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.bridge_token)?;
+    let store = state.pairing.lock().await;
+    Ok(Json(json!({"ok": true, "clients": store.active_clients(now_millis())})))
+}
+
+/// `GET /pairing` (broker bearer) — the deny-direction inventory view (no cred).
+async fn pairing_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.token)?;
+    let store = state.pairing.lock().await;
+    let codes: Vec<Value> = store
+        .codes
+        .iter()
+        .map(|c| json!({"kid": c.kid, "scope": c.scope, "label": c.label,
+                        "unbound_until": c.unbound_until, "bound_client": c.bound_client}))
+        .collect();
+    let clients: Vec<Value> = store
+        .clients
+        .iter()
+        .map(|c| json!({"client_id": c.client_id, "scope": c.scope, "label": c.label,
+                        "expires_at": c.expires_at, "last_seen": c.last_seen, "last_ip": c.last_ip,
+                        "revoked": c.revoked, "control_window_until": c.control_window_until}))
+        .collect();
+    Ok(Json(json!({"ok": true, "codes": codes, "clients": clients})))
+}
+
+/// `DELETE /pairing/keys/:kid` (broker bearer) — revoke a code (+ its bound client).
+async fn pairing_revoke_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(kid): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.token)?;
+    let removed = {
+        let mut store = state.pairing.lock().await;
+        let r = store.revoke_code(&kid);
+        let _ = store.save();
+        r
+    };
+    audit_pairing(&state, AuditKind::PairingRevoke, &kid).await;
+    Ok(Json(json!({"ok": removed, "kid": kid})))
+}
+
+/// `DELETE /pairing/clients/:id` (broker bearer) — revoke a paired console (401
+/// within 2 s once the bridge's 1 Hz cache drops it).
+async fn pairing_revoke_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.token)?;
+    let removed = {
+        let mut store = state.pairing.lock().await;
+        let r = store.revoke_client(&id);
+        let _ = store.save();
+        r
+    };
+    audit_pairing(&state, AuditKind::PairingRevoke, &id).await;
+    Ok(Json(json!({"ok": removed, "client_id": id})))
+}
+
+#[cfg(test)]
+mod pairing_route_tests {
+    use super::*;
+
+    // Building the full router must not panic on a route conflict (the
+    // static `/pairing/clients/active` vs param `/pairing/clients/:id`).
+    #[tokio::test]
+    async fn router_builds_without_route_conflict() {
+        let _ = build_router(crate::state::AppState::for_test());
     }
 }
 
