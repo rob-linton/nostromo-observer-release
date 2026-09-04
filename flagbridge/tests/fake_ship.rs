@@ -12,7 +12,7 @@
 //! (non-vacuity), never merely "did not error".
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -50,12 +50,15 @@ enum WsMode {
     SeqScript,
     /// Two `question{opened}` then one `question{answered}`; then hold open.
     Questions,
+    /// Read + record the console's inbound `sub` frame; then hold open.
+    RecordSub,
 }
 
 struct FakeState {
     pair_hits: AtomicUsize,
     ws_conns: AtomicUsize,
     ws_mode: WsMode,
+    subs_received: Mutex<Vec<Value>>,
 }
 
 fn snap(id: &str, seq: u64) -> String {
@@ -91,11 +94,20 @@ async fn ws_handler(State(st): State<Arc<FakeState>>, ws: WebSocketUpgrade) -> R
         return (StatusCode::UNAUTHORIZED, "revoked").into_response();
     }
     let mode = st.ws_mode;
-    ws.on_upgrade(move |socket| drive_ws(socket, mode))
+    let st2 = st.clone();
+    ws.on_upgrade(move |socket| drive_ws(socket, mode, st2))
 }
 
-async fn drive_ws(mut socket: WebSocket, mode: WsMode) {
+async fn drive_ws(mut socket: WebSocket, mode: WsMode, st: Arc<FakeState>) {
     match mode {
+        WsMode::RecordSub => {
+            if let Some(Ok(Message::Text(t))) = socket.recv().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                    st.subs_received.lock().unwrap().push(v);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
         WsMode::CloseAfterInitial => {
             let _ = socket.send(Message::Text(snap("p", 1))).await;
             // return → socket closes → client reconnects
@@ -193,6 +205,7 @@ async fn spawn_ship(ws_mode: WsMode) -> (String, Arc<FakeState>) {
         pair_hits: AtomicUsize::new(0),
         ws_conns: AtomicUsize::new(0),
         ws_mode,
+        subs_received: Mutex::new(vec![]),
     });
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -441,6 +454,45 @@ async fn question_deltas_flow_through_the_adapter_into_the_inbox() {
         inbox.active_sorted().len(),
         2,
         "both remain in the live list"
+    );
+}
+
+#[tokio::test]
+async fn subscribe_sends_a_sub_frame_for_the_requested_panes() {
+    let (base, st) = spawn_ship(WsMode::RecordSub).await;
+    let a = adapter(&base, SPKI_A, false);
+    a.resume(Secret::new("nkc1_secret"), INSTANCE_ID.into(), Scope::View);
+
+    let panes = [
+        PaneRef::new(INSTANCE_ID, "p"),
+        PaneRef::new(INSTANCE_ID, "q"),
+    ];
+    let mut stream = a.subscribe(&panes);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && st.subs_received.lock().unwrap().is_empty() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
+    }
+    let subs = st.subs_received.lock().unwrap();
+    assert_eq!(subs.len(), 1, "one sub frame sent on connect");
+    assert_eq!(subs[0]["t"], "sub");
+    // Bare pane ids, not namespaced (the bridge keys on bare ids).
+    assert_eq!(subs[0]["panes"], serde_json::json!(["p", "q"]));
+}
+
+#[tokio::test]
+async fn subscribe_with_no_panes_sends_no_sub_frame() {
+    let (base, st) = spawn_ship(WsMode::RecordSub).await;
+    let a = adapter(&base, SPKI_A, false);
+    a.resume(Secret::new("nkc1_secret"), INSTANCE_ID.into(), Scope::View);
+
+    let mut stream = a.subscribe(&[]); // empty = all panes, no sub frame
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        let _ = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
+    }
+    assert!(
+        st.subs_received.lock().unwrap().is_empty(),
+        "an empty pane list means 'all' — no sub frame is sent"
     );
 }
 

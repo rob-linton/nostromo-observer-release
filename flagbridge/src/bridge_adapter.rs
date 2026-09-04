@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_util::stream::{BoxStream, StreamExt};
+use futures_util::SinkExt;
 use serde_json::json;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -393,13 +394,16 @@ impl HarnessAdapter for BridgeAdapter {
             .unwrap_or_default())
     }
 
-    fn subscribe(&self, _panes: &[PaneRef]) -> BoxStream<'static, HarnessEvent> {
-        // `sub`/`unsub` per-pane filtering is added with flag-wire v1 (w2 S4.5);
-        // for now every pane of the ship is streamed.
+    fn subscribe(&self, panes: &[PaneRef]) -> BoxStream<'static, HarnessEvent> {
+        // flag-wire v1 (S4.5): an empty `panes` streams every pane (the bridge
+        // default); a non-empty list narrows this connection to those panes via a
+        // `sub` frame, re-sent on each reconnect (the XO WALL "controllers only").
+        // Only snap/out are filtered; the control plane is always delivered.
         let ws_url = format!("{}/ws", self.cfg.base_ws);
         let backoff_cfg = self.cfg.backoff;
         let credential = self.credential();
         let instance_id = self.instance_id();
+        let sub_ids: Vec<String> = panes.iter().map(|p| p.pane_id.clone()).collect();
 
         stream! {
             let Some(cred) = credential else {
@@ -414,6 +418,11 @@ impl HarnessAdapter for BridgeAdapter {
                 match ws_connect(&ws_url, &bearer).await {
                     Ok(mut ws) => {
                         backoff = backoff_cfg.base; // reset on a good connection
+                        // Narrow the pane-output subscription if asked (empty = all).
+                        if !sub_ids.is_empty() {
+                            let frame = json!({ "t": "sub", "panes": sub_ids }).to_string();
+                            let _ = ws.send(WsMessage::Text(frame)).await;
+                        }
                         while let Some(msg) = ws.next().await {
                             match msg {
                                 Ok(WsMessage::Text(t)) => {
