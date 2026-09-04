@@ -33,6 +33,8 @@ base64 = "0.22"
 # ship's audit row byte-for-byte (§9.8 "same payload_blake3 in both logs").
 blake3 = "=1.5.5"
 time = { version = "0.3", features = ["formatting"] }
+# The console's own Slack app for the Fleet-Inbox digest (S5.6). Seam owner w2 (S2.9).
+nostromo-slack = { path = "../nostromo-slack" }
 thiserror = "2"
 tracing = "0.1"
 
@@ -46,6 +48,8 @@ serde_json = "1"
 async-trait = "0.1"
 # Temp dirs for the audit-log tests.
 tempfile = "3"
+# Construct a Slack client (pointed at the fake-slack test server) in digest tests.
+nostromo-slack = { path = "../nostromo-slack" }
 
 [profile.release]
 lto = "thin"

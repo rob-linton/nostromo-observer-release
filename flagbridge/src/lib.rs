@@ -28,6 +28,7 @@
 pub mod adapter;
 pub mod audit;
 pub mod bridge_adapter;
+pub mod digest;
 pub mod fleet;
 pub mod inbox;
 pub mod model;
@@ -40,6 +41,7 @@ pub use adapter::{
 };
 pub use audit::{payload_blake3, AuditKind, AuditLog, AuditRow};
 pub use bridge_adapter::{BackoffConfig, BridgeAdapter, BridgeConfig};
+pub use digest::{render_digest, DigestPoster};
 pub use fleet::{
     attention_of, controller_pane, derive_health, derive_xo_state, Alert, AlertDiff, AlertKind,
     AttentionTracker, LinkStatus, ShipSignals, WorkerSignal, XoState,
