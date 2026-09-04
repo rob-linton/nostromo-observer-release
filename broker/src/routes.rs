@@ -77,6 +77,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/slots", get(slots_list).put(slots_set))
         .route("/identity", get(identity_get))
         .route("/summary", get(summary_get))
+        .route("/questions", get(questions_since))
+        .route("/questions/:id/answer", post(question_answer))
+        .route("/slack/raw", get(slack_raw))
         .route("/spawn", post(pane_spawn))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
@@ -153,6 +156,80 @@ async fn summary_get(State(state): State<AppState>) -> Json<Value> {
         Json(json!({ "schema": crate::summary::SUMMARY_SCHEMA, "reported": false }))
     } else {
         Json((*cur).clone())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QuestionsSinceQuery {
+    #[serde(default)]
+    since: u64,
+}
+
+/// `GET /questions?since=<seq>` (bearer+host) — the Fleet-Inbox delta feed the
+/// bridge polls each second to fan out `question{opened|answered|acked|…}` (H16/H17).
+/// Returns questions whose seq advanced past `since`, plus the store's current seq.
+async fn questions_since(
+    State(state): State<AppState>,
+    Query(q): Query<QuestionsSinceQuery>,
+) -> Json<Value> {
+    let store = state.questions.lock().await;
+    let items: Vec<Value> = store
+        .since(q.since)
+        .iter()
+        .map(|q| serde_json::to_value(q).unwrap_or(Value::Null))
+        .collect();
+    Json(json!({ "ok": true, "questions": items, "seq": store.seq }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AnswerBody {
+    text: String,
+    #[serde(default)]
+    option_key: Option<u8>,
+    /// Provenance the BRIDGE stamps server-side (`console:<label>` / `slack:<user>`).
+    /// H9/S4 hardens this to be set from the authenticated peer, dropping any
+    /// client-supplied value; today the broker trusts the bridge's stamp.
+    #[serde(default)]
+    by: Option<String>,
+}
+
+/// `POST /questions/:id/answer` — the console/Slack answer path, proxied by the
+/// bridge which stamps a human `by` (§9.6.1). Precedence (second answer refused,
+/// withdrawn refuses answer) is enforced in the store.
+async fn question_answer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AnswerBody>,
+) -> Json<Value> {
+    let now = now_millis();
+    let by = body.by.unwrap_or_else(|| "console".to_string());
+    let mut store = state.questions.lock().await;
+    match store.answer(&id, &body.text, body.option_key, &by, now) {
+        Ok(()) => {
+            let _ = store.save();
+            Json(json!({ "ok": true, "id": id }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackRawQuery {
+    channel: String,
+    #[serde(default)]
+    since: Option<String>,
+}
+
+/// `GET /slack/raw?channel=&since=` (bearer+host) — raw Slack history via the
+/// broker's own token, so `bin/slack-corpus-merge.py` reads it from one endpoint
+/// instead of a second Slack poll (§9.6.2).
+async fn slack_raw(
+    State(state): State<AppState>,
+    Query(q): Query<SlackRawQuery>,
+) -> Json<Value> {
+    match state.slack.history(&q.channel, q.since.as_deref(), 100).await {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
 
