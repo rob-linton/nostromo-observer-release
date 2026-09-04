@@ -82,13 +82,43 @@ class DockingList {
   const DockingList({this.keys = const [], this.consoles = const []});
 }
 
-/// Thrown when a mint is refused. [envFix] is the broker's verbatim `.env` fix
-/// (`BRIDGE_BIND=<wg-ip>:892N` + `BRIDGE_PASS`), shown to the operator so the
-/// panel error copy is exactly the broker's, not a paraphrase (§9.5, H11).
+/// The distinct pairing failures §9.5 names, so the panel can render exact copy
+/// rather than a generic message. Most are console-side (the broker's `/pair`
+/// path); the ship-side panel surfaces them from list/renew responses.
+enum DockingErrorCode {
+  /// A leaked code was paired by a different console first (§9.5, `403`).
+  credBoundElsewhere,
+
+  /// The unbound code's validity elapsed before it was consumed (`410`).
+  credExpired,
+
+  /// The presented SPKI did not hash to the pinned value (`403`).
+  pinMismatch,
+
+  /// The per-peer `/pair` rate limit tripped (`429`).
+  rateLimited,
+
+  /// A renew (or revoke) killed the printed code (§9.5, "code superseded").
+  superseded,
+
+  /// The bridge could not reach the broker (peer cache stale) — `Degraded`,
+  /// never a revoke (H9's `503 broker-unreachable`).
+  brokerUnreachable,
+
+  /// Mint refused for a config reason; [DockingError.envFix] carries the fix.
+  mintRefused,
+
+  unknown,
+}
+
+/// Thrown when a docking operation is refused. [envFix] is the broker's verbatim
+/// `.env` fix (`BRIDGE_BIND=<wg-ip>:892N` + `BRIDGE_PASS`), shown to the operator
+/// so the panel error copy is exactly the broker's, not a paraphrase (§9.5, H11).
 class DockingError implements Exception {
   final String message;
   final String? envFix;
-  const DockingError(this.message, {this.envFix});
+  final DockingErrorCode? code;
+  const DockingError(this.message, {this.envFix, this.code});
   @override
   String toString() => 'DockingError: $message';
 }
