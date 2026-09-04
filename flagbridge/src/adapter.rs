@@ -212,8 +212,17 @@ pub enum Rejection {
     ConsoleActive,
     #[error("ready=false")]
     NotReady,
+    /// The credential is `view` scope; a control write is refused (S4.2 console-auth).
+    #[error("view-scope")]
+    ViewScope,
     #[error("outside-control-window")]
     OutsideControlWindow,
+    /// Typing into the XO needs the second-arm confirm (`confirm:true`).
+    #[error("xo-confirm-required")]
+    XoConfirmRequired,
+    /// The bridge's peer cache is stale (broker unreachable) — Degraded, not a revoke.
+    #[error("broker-unreachable")]
+    BrokerUnreachable,
     #[error("byte-whitelist")]
     ByteWhitelist,
     #[error("unauthorized")]
@@ -255,6 +264,17 @@ pub trait HarnessAdapter: Send + Sync {
     ) -> Result<(), Rejection>;
 
     async fn set_paused(&self, pane: &PaneRef, paused: bool) -> Result<(), Rejection>;
+
+    /// Answer a Fleet-Inbox question (control scope) — the S5.5 SEND write path
+    /// (§9.6.1). POSTs to the bridge's `/api/questions/:id/answer`; the bridge stamps
+    /// `by: console:<label>` server-side and runs the scope gate (a `view` credential
+    /// is refused [`Rejection::ViewScope`]).
+    async fn answer_question(
+        &self,
+        id: &str,
+        text: &str,
+        option_key: Option<u8>,
+    ) -> Result<(), Rejection>;
 
     async fn scrollback(&self, pane: &PaneRef, lines: u32) -> Result<String, AdapterError>;
 

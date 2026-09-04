@@ -20,7 +20,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -59,6 +59,7 @@ struct FakeState {
     ws_conns: AtomicUsize,
     ws_mode: WsMode,
     subs_received: Mutex<Vec<Value>>,
+    answers: Mutex<Vec<Value>>,
 }
 
 fn snap(id: &str, seq: u64) -> String {
@@ -199,6 +200,31 @@ async fn input_handler(Path(id): Path<String>, Json(_b): Json<Value>) -> Respons
     }
 }
 
+/// Simulates the bridge's console-auth scope gate on the answer route: a `view`
+/// credential is refused `view-scope`; a control credential lands the answer.
+async fn answer_handler(
+    State(st): State<Arc<FakeState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if bearer.contains("view") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "view-scope" })),
+        )
+            .into_response();
+    }
+    st.answers.lock().unwrap().push(json!({
+        "id": id, "text": body.get("text"), "option_key": body.get("option_key"),
+    }));
+    Json(json!({ "ok": true })).into_response()
+}
+
 /// Bind an ephemeral port, spawn the fake ship, return `(base_http, state)`.
 async fn spawn_ship(ws_mode: WsMode) -> (String, Arc<FakeState>) {
     let state = Arc::new(FakeState {
@@ -206,6 +232,7 @@ async fn spawn_ship(ws_mode: WsMode) -> (String, Arc<FakeState>) {
         ws_conns: AtomicUsize::new(0),
         ws_mode,
         subs_received: Mutex::new(vec![]),
+        answers: Mutex::new(vec![]),
     });
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -214,6 +241,7 @@ async fn spawn_ship(ws_mode: WsMode) -> (String, Arc<FakeState>) {
         .route("/api/summary", get(summary_handler))
         .route("/api/panes", get(panes_handler))
         .route("/api/panes/:id/input", post(input_handler))
+        .route("/api/questions/:id/answer", post(answer_handler))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -494,6 +522,45 @@ async fn subscribe_with_no_panes_sends_no_sub_frame() {
         st.subs_received.lock().unwrap().is_empty(),
         "an empty pane list means 'all' — no sub frame is sent"
     );
+}
+
+#[tokio::test]
+async fn answer_question_refused_for_a_view_scope_console() {
+    // Both halves (deny): the bridge's scope gate refuses a view credential.
+    let (base, st) = spawn_ship(WsMode::Normal).await;
+    let a = adapter(&base, SPKI_A, false);
+    a.resume(Secret::new("view-cred"), INSTANCE_ID.into(), Scope::View);
+    let err = a
+        .answer_question("DALLAS-q17", "after the cert run", Some(2))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        flagbridge::adapter::Rejection::ViewScope,
+        "a view console cannot answer"
+    );
+    assert!(st.answers.lock().unwrap().is_empty(), "nothing landed");
+}
+
+#[tokio::test]
+async fn answer_question_accepted_for_a_control_console_lands_the_answer() {
+    // Both halves (allow): a control credential lands an answered record; the console
+    // never sends provenance (the bridge stamps `by` server-side).
+    let (base, st) = spawn_ship(WsMode::Normal).await;
+    let a = adapter(&base, SPKI_A, false);
+    a.resume(
+        Secret::new("control-cred"),
+        INSTANCE_ID.into(),
+        Scope::Control,
+    );
+    a.answer_question("DALLAS-q17", "after the cert run", Some(2))
+        .await
+        .expect("control answer accepted");
+    let answers = st.answers.lock().unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["id"], "DALLAS-q17");
+    assert_eq!(answers[0]["text"], "after the cert run");
+    assert_eq!(answers[0]["option_key"], 2);
 }
 
 #[tokio::test]

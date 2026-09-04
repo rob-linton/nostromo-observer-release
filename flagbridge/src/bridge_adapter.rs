@@ -3,12 +3,19 @@
 //! pins the ship's TLS identity, presents the durable credential, and consumes
 //! `flag-wire v1`.
 //!
-//! S5.1 transport note: today this dials the fake ship over `http://` / `ws://`.
-//! The pinned-cert `wss` connector and the reqwest rustls backend land in S5.7
-//! with the S4.6 MSRV check; the pin-check control flow ("mismatch aborts before
-//! `/pair`") is already in place and tested via an injected [`CertSource`]. The
-//! exact `/pair` body + `/api/*` route shapes are w1's H3 / w2's H10 contract;
-//! the fields used here follow §9.5 / §9.4.2 and are reconciled when they publish.
+//! Contract: conformed to the LANDED S4.2 bridge (bridge/src/main.rs on main, #249):
+//! `POST /pair {cred(hex), client_id, client_label}` → broker `/pairing/consume`
+//! (`{ok, client_id, scope, expires_at, first_bind, identity}`); every authed request
+//! carries `Authorization: Bearer nkc1_<hex-cred>` (the bridge strips `nkc1_`,
+//! hex-decodes, sha256-matches the peer cache); writes are `{text, press_enter,
+//! submit, confirm?}` / `{key, confirm?}` / `{text, option_key?}` and the bridge
+//! stamps `origin`/`by` server-side. Deny reasons map in `body_to_rejection`.
+//!
+//! Transport note: this dials over `http://` / `ws://` (fake ship, and a real bridge
+//! reached through a loopback tunnel). The pinned-cert `wss` connector + reqwest
+//! rustls backend for a DIRECT WireGuard dial land in S5.7 with the S4.6 MSRV check;
+//! the pin-check control flow ("mismatch aborts before `/pair`") is already in place
+//! and tested via an injected [`CertSource`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -156,7 +163,7 @@ impl BridgeAdapter {
         let resp = self
             .http
             .get(self.url(path))
-            .bearer_auth(cred.expose())
+            .bearer_auth(nkc1_bearer(&cred))
             .send()
             .await
             .map_err(|e| AdapterError::Transport(e.to_string()))?;
@@ -188,14 +195,28 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The console bearer for an authed request: `nkc1_<hex-cred>`. The bridge strips
+/// `nkc1_`, hex-decodes and sha256-matches the peer cache (bridge/src/auth.rs). NOT
+/// used on `/pair`, whose body carries the bare hex `cred` (broker hex-decodes it).
+fn nkc1_bearer(cred: &Secret) -> String {
+    format!("nkc1_{}", cred.expose())
+}
+
 /// Map a guard-rejection body to a typed [`Rejection`] (the broker's frozen reason
-/// strings — §7 wire freeze).
+/// strings — §7 wire freeze — plus the S4.2 console-auth deny reasons from
+/// bridge/src/main.rs `deny_response`).
 fn body_to_rejection(status: u16, body: &str) -> Rejection {
     let b = body.to_ascii_lowercase();
     if status == 401 || b.contains("unauthorized") {
         return Rejection::Unauthorized;
     }
     for (needle, rej) in [
+        // S4.2 console-auth deny reasons (bridge/src/main.rs deny_response).
+        ("view-scope", Rejection::ViewScope),
+        ("control-window-closed", Rejection::OutsideControlWindow),
+        ("xo-confirm-required", Rejection::XoConfirmRequired),
+        ("broker-unreachable", Rejection::BrokerUnreachable),
+        // broker guard reasons (frozen).
         ("inactive-controller", Rejection::InactiveController),
         ("console-active", Rejection::ConsoleActive),
         ("user-active", Rejection::UserActive),
@@ -411,7 +432,7 @@ impl HarnessAdapter for BridgeAdapter {
                 yield HarnessEvent::Health(Health::Unpaired { reason: UnpairReason::Revoked });
                 return;
             };
-            let bearer = cred.expose().to_string();
+            let bearer = nkc1_bearer(&cred);
             let mut cursors: HashMap<String, u64> = HashMap::new();
             let mut backoff = backoff_cfg.base;
             loop {
@@ -463,7 +484,7 @@ impl HarnessAdapter for BridgeAdapter {
         let resp = self
             .http
             .post(self.url(&format!("/api/panes/{}/input", pane.pane_id)))
-            .bearer_auth(cred.expose())
+            .bearer_auth(nkc1_bearer(&cred))
             .json(&body)
             .send()
             .await
@@ -491,7 +512,7 @@ impl HarnessAdapter for BridgeAdapter {
         let resp = self
             .http
             .post(self.url(&format!("/api/panes/{}/control", pane.pane_id)))
-            .bearer_auth(cred.expose())
+            .bearer_auth(nkc1_bearer(&cred))
             .json(&body)
             .send()
             .await
@@ -510,8 +531,38 @@ impl HarnessAdapter for BridgeAdapter {
         let resp = self
             .http
             .post(self.url(&format!("/api/panes/{}/paused", pane.pane_id)))
-            .bearer_auth(cred.expose())
+            .bearer_auth(nkc1_bearer(&cred))
             .json(&json!({ "paused": paused }))
+            .send()
+            .await
+            .map_err(|e| Rejection::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            let text = resp.text().await.unwrap_or_default();
+            Err(body_to_rejection(status, &text))
+        }
+    }
+
+    async fn answer_question(
+        &self,
+        id: &str,
+        text: &str,
+        option_key: Option<u8>,
+    ) -> Result<(), Rejection> {
+        let cred = self.credential().ok_or(Rejection::Unauthorized)?;
+        let mut body = json!({ "text": text });
+        if let Some(k) = option_key {
+            body["option_key"] = json!(k);
+        }
+        // The bridge stamps `by` server-side and drops any client value (§9.6.1);
+        // we never send provenance.
+        let resp = self
+            .http
+            .post(self.url(&format!("/api/questions/{id}/answer")))
+            .bearer_auth(nkc1_bearer(&cred))
+            .json(&body)
             .send()
             .await
             .map_err(|e| Rejection::Transport(e.to_string()))?;
@@ -530,7 +581,7 @@ impl HarnessAdapter for BridgeAdapter {
             .http
             .get(self.url(&format!("/api/panes/{}/scrollback", pane.pane_id)))
             .query(&[("lines", lines)])
-            .bearer_auth(cred.expose())
+            .bearer_auth(nkc1_bearer(&cred))
             .send()
             .await
             .map_err(|e| AdapterError::Transport(e.to_string()))?;

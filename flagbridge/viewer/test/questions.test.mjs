@@ -122,7 +122,7 @@ test('QuestionsScreen multi-answer: routine sends, high/GO gated until confirmed
   assert.deepEqual(s.filled().sort(), ['DALLAS-q1', 'KANE-q1', 'RIPLEY-q1']);
 
   const first = s.prepareSend(byId);
-  assert.equal(first.stubbed, true, 'write path is stubbed until S4.2');
+  assert.equal(first.stubbed, false, 'write path is LIVE (S4.2 landed)');
   assert.equal(first.requests.length, 1, 'only the routine non-GO answer is ready');
   assert.equal(first.requests[0].url, '/api/questions/KANE-q1/answer');
   assert.deepEqual(first.confirms.map((c) => c.id).sort(), ['DALLAS-q1', 'RIPLEY-q1']);

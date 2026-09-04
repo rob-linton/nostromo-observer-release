@@ -4,10 +4,11 @@
 // answer-request bodies. The RUST console owns the live question model (inbox.rs);
 // this renders whatever card list it is handed.
 //
-// WRITE PATH IS STUBBED (S5.5 read half): buildAnswerRequest() produces the exact
-// `POST /api/questions/:id/answer` request the multi-answer SEND will issue, but
-// the network call is wired only when w2's S4.2 bridge route lands. Until then a
-// send is a no-op that returns the built requests (see QuestionsScreen.prepareSend).
+// WRITE PATH IS LIVE (S5.5 SEND un-stubbed): w2's S4.2 answer proxy landed (#249),
+// so `POST /api/questions/:id/answer` is real. buildAnswerRequest() produces the
+// exact request the console backend issues (control scope; the bridge stamps `by`
+// and runs the scope gate — a view console is refused). prepareSend() returns the
+// built requests with `stubbed: false`; the DOM/backend issues them.
 
 /** Human age from a millisecond delta: "5 m", "38 min", "3 h", "2 d". */
 export function formatAge(ms) {
@@ -176,7 +177,7 @@ export class QuestionsScreen {
       }
       requests.push(buildAnswerRequest(q, draft));
     }
-    return { requests, confirms, stubbed: true };
+    return { requests, confirms, stubbed: false };
   }
 }
 
