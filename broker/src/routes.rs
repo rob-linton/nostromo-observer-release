@@ -75,6 +75,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/usage/swap", post(usage_swap))
         .route("/usage/autoswap", post(usage_autoswap))
         .route("/slots", get(slots_list).put(slots_set))
+        .route("/identity", get(identity_get))
         .route("/spawn", post(pane_spawn))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
@@ -100,7 +101,45 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
         "panes": state.registry.iter().count(),
         "active_controller_pane_id": active,
         "started_at_ms": state.started_at_ms,
+        // Flag Bridge (H1): identity fingerprints so a probe can tell ships apart
+        // without auth (the full document is behind bearer+host at /identity).
+        "instance_id": crate::identity::instance_id().to_string(),
+        "version": crate::identity::version(),
     }))
+}
+
+/// `GET /identity` (bearer + host) — the `nostromo.identity/1` document the Flag
+/// Bridge uses to tell one ship from another (MASTER_PLAN H1 / §9.6.1). Machine
+/// facts from `identity::machine_facts_json`, plus the live XO pane state, slot
+/// capacity + connected Crew count, Slack availability and `now_ms`.
+async fn identity_get(State(state): State<AppState>) -> Json<Value> {
+    let mut v = crate::identity::machine_facts_json();
+    let obj = v.as_object_mut().expect("identity is a JSON object");
+
+    let xo = state.registry.active_controller();
+    obj.insert(
+        "xo".to_string(),
+        json!({
+            "present": xo.is_some(),
+            "pane_id": xo.as_ref().map(|p| p.pane_id.to_string()),
+            "ready": xo.as_ref().map(|p| p.ready.load(std::sync::atomic::Ordering::Relaxed)),
+        }),
+    );
+
+    let workers_connected = state
+        .registry
+        .iter()
+        .filter(|p| p.role == crate::registry::Role::Worker)
+        .count();
+    let capacity = state.slots.lock().await.capacity();
+    obj.insert(
+        "slots".to_string(),
+        json!({ "capacity": capacity, "workers_connected": workers_connected }),
+    );
+
+    obj.insert("slack_enabled".to_string(), json!(state.slack.enabled()));
+    obj.insert("now_ms".to_string(), json!(crate::time_util::now_millis()));
+    Json(v)
 }
 
 // ----- /panes/register ----------------------------------------------------

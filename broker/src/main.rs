@@ -11,6 +11,7 @@ mod error;
 #[cfg(test)]
 mod fake_slack;
 mod headless;
+mod identity;
 mod layout;
 mod mcp;
 mod model_relay;
