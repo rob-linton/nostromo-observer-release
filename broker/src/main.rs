@@ -16,6 +16,7 @@ mod inbox;
 mod layout;
 mod mcp;
 mod model_relay;
+mod pairing;
 mod questions;
 mod registry;
 mod routes;
