@@ -87,6 +87,10 @@ pub struct Question {
     pub ack_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_ts: Option<String>,
+    /// Set once the `🛰️ [id] done: …` ack was posted to Slack (so the timer posts
+    /// each ack exactly once).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ack_slack_ts: Option<String>,
     #[serde(default)]
     pub flag_candidates: Vec<FlagCandidate>,
 }
@@ -110,6 +114,14 @@ pub struct QuestionStore {
     /// Recent `ask` timestamps (ms) for the rate cap; pruned to the window.
     #[serde(default)]
     ask_times: Vec<i64>,
+    /// Cursor (`latest_ts`) for the fleet-ask Slack poll (H16 timer).
+    #[serde(default)]
+    pub ask_poll_cursor: Option<String>,
+    /// Set when the fleet-ask poll saw a `🛰️ [<OUR-CALLSIGN>-q…]` post this ship
+    /// did NOT mint — another ship is using our callsign (severity-0). The
+    /// operator clears it; until then the ship refuses to take Slack answers.
+    #[serde(default)]
+    pub duplicate_callsign_alert: bool,
 }
 
 impl QuestionStore {
@@ -223,6 +235,7 @@ impl QuestionStore {
             answer: None,
             ack_at: None,
             slack_ts: None,
+            ack_slack_ts: None,
             flag_candidates: Vec::new(),
         });
         self.ask_times.push(now);

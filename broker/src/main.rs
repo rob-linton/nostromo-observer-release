@@ -12,6 +12,7 @@ mod error;
 mod fake_slack;
 mod headless;
 mod identity;
+mod inbox;
 mod layout;
 mod mcp;
 mod model_relay;
@@ -165,6 +166,14 @@ async fn async_main() -> anyhow::Result<()> {
     let model_state = state.clone();
     tokio::spawn(async move {
         model_relay::run_model_relay(model_state).await;
+    });
+
+    // Background task (H16): the 20 s Fleet-Inbox Slack timer — posts asks/acks,
+    // polls the fleet-ask channel for operator answers + flag candidates +
+    // duplicate callsigns. Idles when Slack or the callsign is unset.
+    let inbox_state = state.clone();
+    tokio::spawn(async move {
+        inbox::run_inbox_timer(inbox_state).await;
     });
 
     tracing::info!(

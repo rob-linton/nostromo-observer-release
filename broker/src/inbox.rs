@@ -1,0 +1,377 @@
+//! The broker's Fleet-Inbox Slack timer (MASTER_PLAN H16 / S2.8 part d, §9.6.1).
+//!
+//! Every 20 s the broker: posts pending asks + acks to the fleet-ask channel,
+//! polls it top-level for replies naming this ship's own open ids, takes the
+//! first reply from an **allowlisted operator** (a bot is never an answer — a
+//! `🚩` bot reply is recorded as a `flag_candidate` for the controller's FLAG
+//! rules), and raises a **duplicate-callsign** alert if it sees a `🛰️` ask post
+//! bearing our callsign that we did not mint. Standalone ships work through this
+//! path without a console.
+//!
+//! The per-cycle logic is factored into [`inbox_slack_cycle`] so it is a
+//! `cargo test` against the fake-slack server; the 20 s loop in `main.rs` is a
+//! thin wrapper. It never holds a borrow across an `.await` (gather → await Slack
+//! → mutate).
+
+use crate::questions::{QuestionStore, Severity, Status};
+use crate::slack::Slack;
+use crate::state::AppState;
+use std::time::Duration;
+
+/// The fleet-ask channel name: the fixed fleet channel once migrated, else the
+/// per-login channel (§9.6.2, `NOSTROMO_FLEET_CHANNELS`).
+pub fn ask_channel(fleet: bool, login: &str) -> String {
+    if fleet {
+        "#nostromo-fleet-ask".to_string()
+    } else {
+        format!("nostromo-{login}-ask")
+    }
+}
+
+fn severity_word(s: Severity) -> &'static str {
+    match s {
+        Severity::High => "high",
+        Severity::Routine => "routine",
+    }
+}
+
+/// The `🛰️` ask post for a question (§9.6.1 format).
+pub fn format_ask_post(callsign_id: &str, severity: Severity, question: &str, options: &[(u8, String)]) -> String {
+    let mut s = format!("🛰️ [{callsign_id} · {}] {question}", severity_word(severity));
+    if !options.is_empty() {
+        let opts: Vec<String> = options.iter().map(|(k, l)| format!("({k}) {l}")).collect();
+        s.push_str(&format!(" — {}", opts.join(" ")));
+    }
+    s.push_str(&format!(" — reply \"{callsign_id}: <answer>\""));
+    s
+}
+
+/// The `🛰️` ack line posted once the XO acted.
+pub fn format_ack_post(id: &str, answer: &str) -> String {
+    format!("🛰️ [{id}] done: {answer}")
+}
+
+/// True iff `s` is a valid question id for `callsign` (`<CALLSIGN>-q<digits>`).
+fn is_valid_id(s: &str, callsign: &str) -> bool {
+    let prefix = format!("{callsign}-q");
+    s.len() > prefix.len()
+        && s.starts_with(&prefix)
+        && s[prefix.len()..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Parse a top-level operator reply `"<ID>: <answer>"` or `"<ID> <n>"` (option
+/// key) or bare `"<ID>"`, returning `(id, answer_text, option_key)` only when the
+/// id is one of `open_ids`. A bare `q17` (not fully qualified) never matches.
+pub fn parse_operator_reply(
+    text: &str,
+    callsign: &str,
+    open_ids: &[String],
+) -> Option<(String, String, Option<u8>)> {
+    let t = text.trim();
+    let (id_part, rest) = match t.split_once(':') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => match t.split_once(char::is_whitespace) {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (t, ""),
+        },
+    };
+    if !is_valid_id(id_part, callsign) || !open_ids.iter().any(|o| o == id_part) {
+        return None;
+    }
+    let option_key = if rest.len() == 1 {
+        rest.chars()
+            .next()
+            .filter(|c| ('1'..='9').contains(c))
+            .map(|c| c as u8 - b'0')
+    } else {
+        None
+    };
+    let answer_text = if rest.is_empty() { id_part.to_string() } else { rest.to_string() };
+    Some((id_part.to_string(), answer_text, option_key))
+}
+
+/// If `text` is a `🛰️` ask post bearing an id for `callsign`, return that id (for
+/// duplicate-callsign detection).
+pub fn own_ask_post_id(text: &str, callsign: &str) -> Option<String> {
+    if !text.trim_start().starts_with('🛰') {
+        return None;
+    }
+    let start = text.find('[')? + 1;
+    let tail = &text[start..];
+    let end = tail
+        .find(|c: char| c == ' ' || c == '·' || c == ']' || c == '\t')
+        .unwrap_or(tail.len());
+    let cand = tail[..end].trim();
+    if is_valid_id(cand, callsign) {
+        Some(cand.to_string())
+    } else {
+        None
+    }
+}
+
+/// One 20 s cycle. Returns `true` if the store changed (the caller persists).
+/// Gather → await Slack → mutate, so no borrow is held across an await.
+pub async fn inbox_slack_cycle(
+    store: &mut QuestionStore,
+    slack: &Slack,
+    channel: &str,
+    callsign: &str,
+    now: i64,
+) -> bool {
+    if !slack.enabled() {
+        return false;
+    }
+    let mut changed = false;
+
+    // 1. Post pending asks (open, no slack_ts yet).
+    let pending_asks: Vec<(String, Severity, String, Vec<(u8, String)>)> = store
+        .questions
+        .iter()
+        .filter(|q| q.status == Status::Open && q.slack_ts.is_none())
+        .map(|q| {
+            (
+                q.id.clone(),
+                q.severity,
+                q.question.clone(),
+                q.options.iter().map(|o| (o.key, o.label.clone())).collect(),
+            )
+        })
+        .collect();
+    for (id, sev, question, opts) in pending_asks {
+        let msg = format_ask_post(&id, sev, &question, &opts);
+        if let Ok(v) = slack.post_message(channel, &msg).await {
+            if let Some(ts) = v.get("ts").and_then(|t| t.as_str()) {
+                store.set_slack_ts(&id, ts);
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Post pending acks (answered→acked, no ack_slack_ts yet).
+    let pending_acks: Vec<(String, String)> = store
+        .questions
+        .iter()
+        .filter(|q| q.status == Status::Acked && q.ack_slack_ts.is_none())
+        .map(|q| {
+            let ans = q.answer.as_ref().map(|a| a.text.clone()).unwrap_or_default();
+            (q.id.clone(), ans)
+        })
+        .collect();
+    for (id, ans) in pending_acks {
+        let msg = format_ack_post(&id, &ans);
+        if let Ok(v) = slack.post_message(channel, &msg).await {
+            if let Some(ts) = v.get("ts").and_then(|t| t.as_str()) {
+                if let Some(q) = store.questions.iter_mut().find(|q| q.id == id) {
+                    q.ack_slack_ts = Some(ts.to_string());
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 3. Poll the channel top-level for replies + duplicate-callsign posts.
+    let cursor = store.ask_poll_cursor.clone();
+    let poll = slack.history(channel, cursor.as_deref(), 50).await;
+    let Ok(poll) = poll else {
+        return changed; // transient Slack error — retry next cycle (natural backoff)
+    };
+    let messages = poll
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let open_ids = store.open_ids();
+    for m in &messages {
+        let text = m.get("text").and_then(|t| t.as_str()).unwrap_or("");
+        let author_kind = m.get("author_kind").and_then(|a| a.as_str()).unwrap_or("user");
+        let is_operator = m.get("is_operator").and_then(|b| b.as_bool()).unwrap_or(false);
+        let user = m.get("user").and_then(|u| u.as_str()).unwrap_or("");
+        let bot_id = m.get("bot_id").and_then(|b| b.as_str()).unwrap_or("");
+        let ts = m.get("ts").and_then(|t| t.as_str()).unwrap_or("");
+
+        // Duplicate callsign: a 🛰️ ask post with our callsign that we did not mint.
+        if let Some(id) = own_ask_post_id(text, callsign) {
+            if store.get(&id).is_none() && !store.duplicate_callsign_alert {
+                store.duplicate_callsign_alert = true;
+                changed = true;
+            }
+            continue; // a 🛰️ post is never an operator reply
+        }
+        if text.trim_start().starts_with('🛰') {
+            continue; // our own / other 🛰️ posts
+        }
+
+        if let Some((id, answer, option_key)) = parse_operator_reply(text, callsign, &open_ids) {
+            match author_kind {
+                // A bot 🚩 reply is a candidate for the controller's FLAG rules, never an answer.
+                "bot" => {
+                    let _ = store.record_flag_candidate(&id, bot_id, text, ts);
+                    changed = true;
+                }
+                // An allowlisted operator's first reply wins (store refuses a 2nd);
+                // refused entirely while a duplicate-callsign alert stands.
+                _ if is_operator && !store.duplicate_callsign_alert => {
+                    if store.answer(&id, &answer, option_key, &format!("slack:{user}"), now).is_ok() {
+                        changed = true;
+                    }
+                }
+                // A non-allowlisted human is ignored.
+                _ => {}
+            }
+        }
+    }
+    if let Some(latest) = poll.get("latest_ts").and_then(|t| t.as_str()) {
+        if !latest.is_empty() {
+            store.ask_poll_cursor = Some(latest.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The 20 s Fleet-Inbox Slack loop (H16). A ship without a Slack token or without
+/// a callsign idles here (`ask_operator` refuses without a callsign anyway). NOTE:
+/// the store Mutex is held across the cycle's Slack IO — acceptable at 20 s cadence;
+/// a future optimisation releases it across the awaits.
+pub async fn run_inbox_timer(state: AppState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(20));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if !state.slack.enabled() {
+            continue;
+        }
+        let callsign = crate::identity::callsign().unwrap_or_default();
+        if callsign.is_empty() {
+            continue;
+        }
+        let fleet = std::env::var("NOSTROMO_FLEET_CHANNELS").ok().as_deref() == Some("1");
+        let channel = ask_channel(fleet, &crate::identity::login());
+        let now = crate::time_util::now_millis();
+        let mut store = state.questions.lock().await;
+        let changed = inbox_slack_cycle(&mut store, &state.slack, &channel, &callsign, now).await;
+        if changed {
+            if let Err(e) = store.save() {
+                tracing::warn!("questions.json save failed: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::questions::QuestionStore;
+    use serde_json::json;
+
+    fn store_with_open() -> (QuestionStore, String) {
+        let mut s = QuestionStore::default();
+        let id = s
+            .ask("iid", "DALLAS", "Merge #6931 before or after?", Severity::Routine, vec![], 1000)
+            .unwrap();
+        (s, id)
+    }
+
+    #[test]
+    fn parse_reply_accepts_qualified_ids_only() {
+        let open = vec!["DALLAS-q17".to_string()];
+        assert_eq!(
+            parse_operator_reply("DALLAS-q17: after the cert run", "DALLAS", &open),
+            Some(("DALLAS-q17".into(), "after the cert run".into(), None))
+        );
+        // option key
+        assert_eq!(
+            parse_operator_reply("DALLAS-q17 2", "DALLAS", &open),
+            Some(("DALLAS-q17".into(), "2".into(), Some(2)))
+        );
+        // a bare q17 is never accepted
+        assert_eq!(parse_operator_reply("q17: after", "DALLAS", &open), None);
+        // an id we don't have open
+        assert_eq!(parse_operator_reply("DALLAS-q99: x", "DALLAS", &open), None);
+    }
+
+    #[test]
+    fn own_ask_post_id_detects_our_callsign() {
+        assert_eq!(
+            own_ask_post_id("🛰️ [DALLAS-q17 · high] Merge?", "DALLAS"),
+            Some("DALLAS-q17".to_string())
+        );
+        // another callsign's post is not ours
+        assert_eq!(own_ask_post_id("🛰️ [KANE-q3 · high] x", "DALLAS"), None);
+        // a plain operator reply is not an ask post
+        assert_eq!(own_ask_post_id("DALLAS-q17: after", "DALLAS"), None);
+    }
+
+    #[tokio::test]
+    async fn cycle_posts_ask_then_takes_operator_answer() {
+        let fake = crate::fake_slack::spawn().await;
+        let ch = "C0CCC5CEFD";
+        let slack = Slack::for_test(
+            fake.base(),
+            Some("xoxb-test"),
+            vec![crate::slack::OperatorEntry { user: "U_OP".into(), scopes: vec!["answer".into()] }],
+        );
+        let (mut store, id) = store_with_open();
+
+        // Cycle 1: posts the ask.
+        assert!(inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 2000).await);
+        assert!(store.get(&id).unwrap().slack_ts.is_some(), "ask got a slack_ts");
+        assert_eq!(fake.state().lock().unwrap().posted.len(), 1, "one ask posted");
+
+        // Seed an allowlisted operator reply into the channel history, then cycle.
+        fake.seed_history(
+            ch,
+            vec![json!({"ts": "3000.0001", "user": "U_OP", "text": format!("{id}: after the cert run")})],
+        );
+        assert!(inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await);
+        let q = store.get(&id).unwrap();
+        assert_eq!(q.status, Status::Answered);
+        assert_eq!(q.answer.as_ref().unwrap().by, "slack:U_OP");
+    }
+
+    #[tokio::test]
+    async fn cycle_bot_reply_is_flag_candidate_not_answer() {
+        let fake = crate::fake_slack::spawn().await;
+        let ch = "C0CCC5CEFD";
+        let slack = Slack::for_test(fake.base(), Some("xoxb-test"), vec![]);
+        let (mut store, id) = store_with_open();
+        store.set_slack_ts(&id, "1.0"); // pretend already posted
+        fake.seed_history(
+            ch,
+            vec![json!({"ts": "3000.1", "bot_id": "BFLAG", "user": "U_OP", "text": format!("{id}: 🚩 do it")})],
+        );
+        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await;
+        let q = store.get(&id).unwrap();
+        assert_eq!(q.status, Status::Open, "a bot reply never answers");
+        assert_eq!(q.flag_candidates.len(), 1, "recorded as a flag candidate");
+    }
+
+    #[tokio::test]
+    async fn cycle_non_operator_human_ignored() {
+        let fake = crate::fake_slack::spawn().await;
+        let ch = "C0CCC5CEFD";
+        let slack = Slack::for_test(fake.base(), Some("xoxb-test"), vec![]); // U_STRANGER not allowlisted
+        let (mut store, id) = store_with_open();
+        store.set_slack_ts(&id, "1.0");
+        fake.seed_history(
+            ch,
+            vec![json!({"ts": "3000.2", "user": "U_STRANGER", "text": format!("{id}: sneaky")})],
+        );
+        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await;
+        assert_eq!(store.get(&id).unwrap().status, Status::Open, "non-operator ignored");
+    }
+
+    #[tokio::test]
+    async fn cycle_detects_duplicate_callsign() {
+        let fake = crate::fake_slack::spawn().await;
+        let ch = "C0CCC5CEFD";
+        let slack = Slack::for_test(fake.base(), Some("xoxb-test"), vec![]);
+        let mut store = QuestionStore::default(); // we minted nothing
+        fake.seed_history(
+            ch,
+            vec![json!({"ts": "3000.3", "user": "USLACKBOT", "text": "🛰️ [DALLAS-q42 · high] a post we never minted"})],
+        );
+        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await;
+        assert!(store.duplicate_callsign_alert, "another ship using our callsign is flagged");
+    }
+}
