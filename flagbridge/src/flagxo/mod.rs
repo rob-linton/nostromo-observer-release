@@ -137,6 +137,39 @@ impl FleetLease {
     }
 }
 
+/// A fleet-lease record parsed off `#nostromo-bus`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseRecord {
+    pub holder: String,
+    /// Epoch-ms the lease expires.
+    pub exp: i64,
+}
+
+/// Parse an `nb1|…|k=flag_lease|holder=<id>|exp=<ms>|…` bus record into a [`LeaseRecord`].
+/// Returns `None` for any line that is not a `flag_lease` record (other bus traffic).
+pub fn parse_lease_record(text: &str) -> Option<LeaseRecord> {
+    if !text.starts_with("nb1|") {
+        return None;
+    }
+    let mut kind = "";
+    let mut holder = "";
+    let mut exp = 0i64;
+    for field in text.split('|') {
+        if let Some((k, v)) = field.split_once('=') {
+            match k {
+                "k" => kind = v,
+                "holder" => holder = v,
+                "exp" => exp = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    (kind == "flag_lease" && !holder.is_empty()).then(|| LeaseRecord {
+        holder: holder.to_string(),
+        exp,
+    })
+}
+
 /// A hash-chained hub audit (§9.4.4). Each row carries `prev` = the previous row's
 /// `hash`, so the chain is tamper-evident.
 pub struct HubAudit {
@@ -344,16 +377,64 @@ impl FlagBridgeTools {
             }
             *n += 1;
         }
+        let delivered = self.deliver_bus(text, "post_bus", now_ms).await;
+        json!({ "ok": true, "posted": "bus", "delivered": delivered })
+    }
+
+    /// Deliver a raw record to `#nostromo-bus` via the console's Slack app, auditing it as
+    /// `kind`. Bypasses the ≤2/fleet-tick `post_bus` cap — used for the fleet lease, which
+    /// is infrastructure, not a Flag-XO status post. Returns whether it reached Slack.
+    async fn deliver_bus(&self, text: &str, kind: &str, now_ms: i64) -> bool {
         self.audit
             .lock()
             .unwrap()
-            .append("post_bus", json!({ "len": text.len() }), now_ms);
+            .append(kind, json!({ "len": text.len() }), now_ms);
         let Some(sink) = &self.slack else {
-            return json!({ "ok": true, "posted": "bus", "delivered": false });
+            return false;
         };
-        match sink.slack.post_message(&sink.bus, text).await {
-            Ok(_) => json!({ "ok": true, "posted": "bus", "delivered": true }),
-            Err(e) => json!({ "ok": false, "posted": "bus", "delivered": false, "error": e }),
+        sink.slack.post_message(&sink.bus, text).await.is_ok()
+    }
+
+    /// Publish/renew this Flag Bridge's fleet lease on `#nostromo-bus` (§9.4.4 / T15) as
+    /// `me`, TTL 5 min, and take the in-memory hold. The lease is an `nb1` bus record so a
+    /// second Flag Bridge on another host reads it back (`read_lease`) and stays
+    /// observe-only. Returns `{acquired, holder, exp, delivered}`.
+    pub async fn acquire_lease(&self, me: &str, now_ms: i64) -> Value {
+        let exp = now_ms + LEASE_TTL_MS;
+        {
+            self.lease.lock().unwrap().acquire(me, now_ms);
+        }
+        let ttl_s = LEASE_TTL_MS / 1000;
+        let record = format!(
+            "nb1|id={now_ms}|src=flag|k=flag_lease|holder={me}|exp={exp}|ttl={ttl_s}|m=fleet-lease"
+        );
+        let delivered = self.deliver_bus(&record, "lease_acquire", now_ms).await;
+        json!({ "acquired": true, "holder": me, "exp": exp, "delivered": delivered })
+    }
+
+    /// Read the fleet lease back from `#nostromo-bus` and mark it READ (lifting the
+    /// observe-only-until-lease-read gate). Returns `{read, live_peer, holder, exp}`:
+    /// `live_peer` is true when a DIFFERENT Flag Bridge holds a still-live lease, in which
+    /// case this Bridge must stay observe-only (§9.4.4).
+    pub async fn read_lease(&self, me: &str, now_ms: i64) -> Value {
+        let bus = self.read_bus("").await;
+        let latest = bus["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| parse_lease_record(r["text"].as_str().unwrap_or("")))
+            .max_by_key(|l| l.exp);
+        {
+            self.lease.lock().unwrap().mark_read();
+        }
+        match latest {
+            Some(l) if l.exp > now_ms && l.holder != me => {
+                json!({ "read": true, "live_peer": true, "holder": l.holder, "exp": l.exp })
+            }
+            Some(l) => {
+                json!({ "read": true, "live_peer": false, "holder": l.holder, "exp": l.exp })
+            }
+            None => json!({ "read": true, "live_peer": false }),
         }
     }
 
@@ -485,6 +566,21 @@ mod tests {
         let hs = out["harnesses"].as_array().unwrap();
         assert_eq!(hs[0]["state"], "live");
         assert_eq!(hs[1]["state"], "dark");
+    }
+
+    #[test]
+    fn parse_lease_record_only_matches_flag_lease_lines() {
+        let l = parse_lease_record(
+            "nb1|id=5|src=flag|k=flag_lease|holder=flag-x|exp=42|ttl=300|m=fleet-lease",
+        )
+        .expect("a flag_lease record parses");
+        assert_eq!(l.holder, "flag-x");
+        assert_eq!(l.exp, 42);
+        // Other bus traffic is NOT a lease.
+        assert!(parse_lease_record("nb1|id=1|src=other|k=git_push|m=merged").is_none());
+        assert!(parse_lease_record("plain peer text").is_none());
+        // A lease line missing its holder does not parse.
+        assert!(parse_lease_record("nb1|k=flag_lease|exp=42").is_none());
     }
 
     #[test]
