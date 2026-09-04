@@ -14,7 +14,7 @@
 use crate::AppState;
 
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -23,7 +23,8 @@ use axum::{
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
@@ -98,7 +99,9 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 fn unb64(s: &str) -> Option<Vec<u8>> {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok()
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .ok()
 }
 
 fn mint_cookie_value(secret: &[u8], user: &str, now_ms: i64) -> String {
@@ -141,17 +144,101 @@ pub fn session_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
     verify_cookie_value(&state.secret, &value, crate::now_millis())
 }
 
-/// Middleware gating the API + browser WS. 401 on missing/invalid session.
-pub async fn require_session(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if session_user(&state, req.headers()).is_some() {
-        next.run(req).await
-    } else {
-        (StatusCode::UNAUTHORIZED, "NOSTROMO: authorization required").into_response()
+/// The resolved caller for a request past [`require_session`]: a console peer
+/// (either a real paired console via its `nkc1_` bearer, or a synthetic peer for
+/// a cookie/password session) plus its source IP. Read by the write handlers to
+/// run the console-auth scope gate and stamp `origin` server-side.
+#[derive(Clone)]
+pub struct AuthContext {
+    pub peer: console_auth::PeerRecord,
+    pub ip: String,
+}
+
+/// A console bearer is `Authorization: Bearer nkc1_<hex-cred>`. The bridge stores
+/// only `sha256(cred)` (as the broker does), so it hashes the presented cred and
+/// looks it up in the peer cache — the raw cred never persists.
+const CONSOLE_BEARER_PREFIX: &str = "nkc1_";
+
+/// Extract `sha256(cred)` (hex) from an `nkc1_` bearer, if present and well-formed.
+fn console_cred_sha256(headers: &HeaderMap) -> Option<String> {
+    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let tok = auth.strip_prefix("Bearer ")?.trim();
+    let hexcred = tok.strip_prefix(CONSOLE_BEARER_PREFIX)?;
+    let bytes = hex::decode(hexcred).ok()?;
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+/// Source IP for a request. Trust `X-Forwarded-For` ONLY when `BRIDGE_TRUST_XFF=1`
+/// (H9); otherwise use the WireGuard peer's socket address.
+fn client_ip(state: &AppState, req: &Request) -> String {
+    if state.trust_xff {
+        if let Some(xff) = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            let first = xff.split(',').next().unwrap_or("").trim();
+            if !first.is_empty() {
+                return first.to_string();
+            }
+        }
     }
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_default()
+}
+
+/// A synthetic peer for a cookie (password) session: scope from
+/// [`console_auth::cookie_scope`] (view on a non-loopback bind), control window
+/// open. It runs the SAME console-auth gate as a real console, so a cookie
+/// session on a WG bind is view-only.
+fn cookie_peer(user: &str, scope: console_auth::Scope) -> console_auth::PeerRecord {
+    console_auth::PeerRecord {
+        client_id: format!("cookie:{user}"),
+        label: user.to_string(),
+        scope,
+        revoked: false,
+        expires_at_ms: None,
+        control_window_until_ms: None,
+    }
+}
+
+async fn run_authed(mut req: Request, next: Next, ctx: AuthContext) -> Response {
+    req.extensions_mut().insert(ctx);
+    next.run(req).await
+}
+
+/// Middleware gating the API + browser WS. Accepts a console `nkc1_` bearer
+/// (resolved via the fail-closed peer cache) OR a cookie session; inserts an
+/// [`AuthContext`] for the write handlers. 401 unpaired/unauthorized, 503 when
+/// the peer cache is stale (broker unreachable — Degraded, never a revoke).
+pub async fn require_session(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let ip = client_ip(&state, &req);
+    // 1. Console credential (nkc1_ bearer) — resolved via the peer cache.
+    if let Some(cred_sha256) = console_cred_sha256(req.headers()) {
+        let now = crate::now_millis() as u64;
+        return match state.peers.load().lookup(&cred_sha256, now) {
+            console_auth::CacheLookup::Fresh(Some(peer)) => {
+                run_authed(req, next, AuthContext { peer, ip }).await
+            }
+            console_auth::CacheLookup::Fresh(None) => {
+                (StatusCode::UNAUTHORIZED, "NOSTROMO: unpaired or revoked").into_response()
+            }
+            console_auth::CacheLookup::Stale => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "NOSTROMO: broker-unreachable (Degraded)",
+            )
+                .into_response(),
+        };
+    }
+    // 2. Cookie (password) session — scope defaults per bind (view on non-loopback).
+    if let Some(user) = session_user(&state, req.headers()) {
+        let scope = console_auth::cookie_scope(state.cookie_scope, state.bind_loopback);
+        let peer = cookie_peer(&user, scope);
+        return run_authed(req, next, AuthContext { peer, ip }).await;
+    }
+    (StatusCode::UNAUTHORIZED, "NOSTROMO: authorization required").into_response()
 }
 
 #[derive(serde::Deserialize)]

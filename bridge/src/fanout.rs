@@ -104,7 +104,10 @@ pub struct PaneHub {
 impl PaneHub {
     fn new() -> Self {
         PaneHub {
-            ring: Mutex::new(Ring { buf: Vec::new(), seq: 0 }),
+            ring: Mutex::new(Ring {
+                buf: Vec::new(),
+                seq: 0,
+            }),
             task: Mutex::new(None),
         }
     }
@@ -229,6 +232,43 @@ fn snap_out_pane_id(msg: &str) -> Option<String> {
     Some(msg[start..end].to_string())
 }
 
+/// Map one `GET /pairing/clients/active` entry to a `(cred_sha256, PeerRecord)`
+/// for the console peer cache (S4.2). The broker already excludes revoked/expired
+/// and pre-computes `control_open`, so `control_window_until_ms` is `None` (open)
+/// or `Some(0)` (closed → degrade to view). Skips an entry with no `cred_sha256`
+/// (its code was never minted) or an unknown scope.
+fn peer_from_active_client(c: &serde_json::Value) -> Option<(String, console_auth::PeerRecord)> {
+    let cred_sha256 = c.get("cred_sha256")?.as_str()?.to_string();
+    if cred_sha256.is_empty() {
+        return None;
+    }
+    let scope = console_auth::Scope::from_wire(c.get("scope")?.as_str()?)?;
+    let control_open = c
+        .get("control_open")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let peer = console_auth::PeerRecord {
+        client_id: c
+            .get("client_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        label: c
+            .get("label")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        scope,
+        revoked: false, // active_clients already excludes revoked
+        expires_at_ms: c
+            .get("expires_at")
+            .and_then(|x| x.as_i64())
+            .map(|e| e as u64),
+        control_window_until_ms: if control_open { None } else { Some(0) },
+    };
+    Some((cred_sha256, peer))
+}
+
 /// Whether a fanned message should be delivered to a connection with the given
 /// pane-output subscription. `None` = subscribed to all panes (the default).
 fn passes_sub_filter(msg: &str, filter: &Option<std::collections::HashSet<String>>) -> bool {
@@ -245,14 +285,31 @@ fn parse_summary(v: &serde_json::Value) -> Option<PaneSummary> {
     let id = v.get("pane_id")?.as_str()?.to_string();
     Some(PaneSummary {
         id,
-        label: v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-        role: v.get("role").and_then(|x| x.as_str()).unwrap_or("worker").to_string(),
+        label: v
+            .get("label")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        role: v
+            .get("role")
+            .and_then(|x| x.as_str())
+            .unwrap_or("worker")
+            .to_string(),
         ready: v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false),
         paused: v.get("paused").and_then(|x| x.as_bool()).unwrap_or(false),
-        user_active: v.get("user_active").and_then(|x| x.as_bool()).unwrap_or(false),
-        connected: v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false),
+        user_active: v
+            .get("user_active")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        connected: v
+            .get("connected")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
         idle_for_secs: v.get("idle_for_secs").and_then(|x| x.as_i64()).unwrap_or(0),
-        ack: v.get("last_bus_ack_id").and_then(|x| x.as_u64()).unwrap_or(0),
+        ack: v
+            .get("last_bus_ack_id")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
         cols: v.get("cols").and_then(|x| x.as_u64()).unwrap_or(80) as u16,
         rows: v.get("rows").and_then(|x| x.as_u64()).unwrap_or(24) as u16,
         headless: v.get("headless").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -381,6 +438,21 @@ pub async fn roster_loop(state: AppState) {
             }
             if let Some(seq) = resp.get("seq").and_then(serde_json::Value::as_u64) {
                 last_q_seq = seq;
+            }
+        }
+
+        // Refresh the console peer cache (S4.2) from GET /pairing/clients/active
+        // (bridge token). On a failed poll we DON'T replace it — the existing
+        // snapshot ages past its 30 s TTL and the auth path fails closed (503),
+        // never silently keeping a revoked credential.
+        if let Ok(resp) = broker::get_json_bridge_token(&state, "/pairing/clients/active").await {
+            if let Some(clients) = resp.get("clients").and_then(|c| c.as_array()) {
+                let now = crate::now_millis() as u64;
+                let records: Vec<(String, console_auth::PeerRecord)> =
+                    clients.iter().filter_map(peer_from_active_client).collect();
+                let mut cache = console_auth::PeerCache::new();
+                cache.refresh(records, now);
+                state.peers.store(Arc::new(cache));
             }
         }
 
@@ -521,7 +593,11 @@ async fn browser_conn(state: AppState, socket: WebSocket, ip: String) {
     let id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     state.clients.insert(
         id,
-        ClientInfo { id, ip: ip.clone(), since_ms: crate::now_millis() },
+        ClientInfo {
+            id,
+            ip: ip.clone(),
+            since_ms: crate::now_millis(),
+        },
     );
     let mut sub = state.fan_tx.subscribe();
     broadcast_clients(&state); // tell the other viewers a new one joined
@@ -531,7 +607,9 @@ async fn browser_conn(state: AppState, socket: WebSocket, ip: String) {
     // then roster + snapshots.
     let _ = tx.send(AxMessage::Text(whoami_envelope(id, &ip))).await;
     let _ = tx.send(AxMessage::Text(clients_envelope(&state))).await;
-    let _ = tx.send(AxMessage::Text(crate::bus::bus_snapshot(&state))).await;
+    let _ = tx
+        .send(AxMessage::Text(crate::bus::bus_snapshot(&state)))
+        .await;
     let _ = send_initial(&state, &mut tx).await;
 
     // This connection's pane-output subscription (flag-wire v1 sub/unsub).
@@ -604,7 +682,9 @@ async fn handle_inbound(
                 Some(ts) => json!({ "t": "pong", "ts": ts }),
                 None => json!({ "t": "pong" }),
             };
-            tx.send(AxMessage::Text(pong.to_string())).await.map_err(|_| ())?;
+            tx.send(AxMessage::Text(pong.to_string()))
+                .await
+                .map_err(|_| ())?;
         }
         Some("sub") => {
             if v.get("all").and_then(|a| a.as_bool()).unwrap_or(false) {
@@ -816,6 +896,37 @@ mod tests {
             passes_sub_filter(&roster, &f),
             "control plane always delivered"
         );
+    }
+
+    #[test]
+    fn peer_from_active_client_maps_broker_shape() {
+        let c = json!({
+            "client_id": "cid-9", "cred_sha256": "abcdef", "scope": "control",
+            "control_open": true, "expires_at": 1_800_000_000_000i64, "label": "laptop"
+        });
+        let (key, peer) = peer_from_active_client(&c).expect("maps");
+        assert_eq!(key, "abcdef");
+        assert_eq!(peer.client_id, "cid-9");
+        assert_eq!(peer.label, "laptop");
+        assert_eq!(peer.scope, console_auth::Scope::Control);
+        assert!(!peer.revoked);
+        assert_eq!(peer.expires_at_ms, Some(1_800_000_000_000));
+        assert_eq!(
+            peer.control_window_until_ms, None,
+            "control_open=true → open window"
+        );
+        // control_open=false → a closed window (Some(0) degrades to view).
+        let closed = json!({"client_id":"c","cred_sha256":"h","scope":"xo","control_open":false,"expires_at":1});
+        assert_eq!(
+            peer_from_active_client(&closed)
+                .unwrap()
+                .1
+                .control_window_until_ms,
+            Some(0)
+        );
+        // No cred_sha256 (never minted) or unknown scope → skipped.
+        assert!(peer_from_active_client(&json!({"client_id":"c","scope":"control"})).is_none());
+        assert!(peer_from_active_client(&json!({"cred_sha256":"h","scope":"admin"})).is_none());
     }
 
     #[test]

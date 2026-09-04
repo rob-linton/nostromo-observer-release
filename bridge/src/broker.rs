@@ -29,12 +29,7 @@ pub async fn proxy_post(state: &AppState, path: &str, body: Value) -> Response {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let bytes = resp.bytes().await.unwrap_or_default();
-            (
-                status,
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
+            (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -71,6 +66,48 @@ pub async fn proxy_get(state: &AppState, path: &str) -> Response {
         )
             .into_response(),
     }
+}
+
+/// Forward a POST to a broker pairing route using the **bridge token** caller
+/// class (`/pairing/consume`), relaying the broker's status + body verbatim so a
+/// 410/403/401/503 reaches the console with the broker's own error.
+pub async fn proxy_post_bridge_token(state: &AppState, path: &str, body: Value) -> Response {
+    let url = format!("{}{}", state.broker_http, path);
+    match state
+        .http
+        .post(&url)
+        .bearer_auth(&state.bridge_token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            [(header::CONTENT_TYPE, "application/json")],
+            Bytes::from(format!("{{\"error\":\"broker unreachable: {e}\"}}")),
+        )
+            .into_response(),
+    }
+}
+
+/// GET a broker route with the **bridge token** caller class and parse the JSON
+/// (`/pairing/clients/active` — the console peer-cache source).
+pub async fn get_json_bridge_token(state: &AppState, path: &str) -> anyhow::Result<Value> {
+    let url = format!("{}{}", state.broker_http, path);
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(&state.bridge_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(resp.json::<Value>().await?)
 }
 
 /// GET a broker route and parse the JSON body (for routes the bridge must

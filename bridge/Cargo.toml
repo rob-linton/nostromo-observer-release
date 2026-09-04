@@ -40,6 +40,9 @@ sha2 = "0.10"
 subtle = "2"
 rust-embed = "8"
 mime_guess = "2"
+# The console authorization seam (S4.1): scopes, fail-closed peer cache, typed
+# bodies, byte whitelist, control-window + origin stamping (S4.2 wires it in).
+console-auth = { path = "../console-auth" }
 
 [profile.release]
 lto = "thin"
