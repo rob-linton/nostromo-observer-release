@@ -11,6 +11,7 @@
 //! `channels:history`, `groups:read`, `groups:history` (private channels).
 //! Invite the bot to each channel it must post to / read.
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,12 +19,72 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+/// One operator entry in `~/.nostromo-review-term/slack-operators.json`. `scopes` are
+/// `answer` and/or `plan` (a later teammate can be granted rights on chosen
+/// ships only, MASTER_PLAN §9.6.1 / decision 16). S0.6 only needs the `user` id
+/// for the `is_operator` classification; scope-specific enforcement is S2.8.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct OperatorEntry {
+    pub user: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// Wire container so the file may be either `{"operators":[...]}` or a bare
+/// `[...]` array — both are accepted.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OperatorsFile {
+    Wrapped { operators: Vec<OperatorEntry> },
+    Bare(Vec<OperatorEntry>),
+}
+
+/// Load the operator allowlist from `<dir>/slack-operators.json`. A missing or
+/// unparseable file yields an empty allowlist (no operators), never an error —
+/// Slack classification must never fail the tick.
+pub fn load_operators(dir: &Path) -> Vec<OperatorEntry> {
+    match std::fs::read_to_string(dir.join("slack-operators.json")) {
+        Ok(s) => match serde_json::from_str::<OperatorsFile>(&s) {
+            Ok(OperatorsFile::Wrapped { operators }) => operators,
+            Ok(OperatorsFile::Bare(v)) => v,
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Classify a Slack message's author for the FLAG-class / operator rules
+/// (MASTER_PLAN §9.4.4, §9.6.1): a message carrying a `bot_id` is authored by a
+/// **bot** and is NEVER the operator, regardless of any `user` field or text
+/// prefix (red-team finding R-3.1). Otherwise it is a `user` message, and it is
+/// the operator only if its `user` id is in the allowlist. Returns
+/// `(author_kind, is_operator)`.
+pub fn classify_author(msg: &Value, operators: &[OperatorEntry]) -> (&'static str, bool) {
+    let has_bot = msg
+        .get("bot_id")
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
+    if has_bot {
+        return ("bot", false);
+    }
+    let is_operator = msg
+        .get("user")
+        .and_then(Value::as_str)
+        .map(|u| operators.iter().any(|o| o.user == u))
+        .unwrap_or(false);
+    ("user", is_operator)
+}
+
 #[derive(Clone)]
 pub struct Slack {
     token: Option<Arc<String>>,
     http: reqwest::Client,
     /// channel name -> id cache (resolved via conversations.list).
     chan_cache: Arc<Mutex<HashMap<String, String>>>,
+    /// Operator allowlist (from `slack-operators.json`), used to stamp
+    /// `is_operator` on polled messages. Loaded at construction; S2.8 adds live
+    /// reloads via the broker Slack timer.
+    operators: Arc<Vec<OperatorEntry>>,
 }
 
 impl Slack {
@@ -36,6 +97,7 @@ impl Slack {
             token: None,
             http: reqwest::Client::new(),
             chan_cache: Arc::new(Mutex::new(HashMap::new())),
+            operators: Arc::new(Vec::new()),
         }
     }
 
@@ -60,6 +122,7 @@ impl Slack {
             token: token.map(Arc::new),
             http,
             chan_cache: Arc::new(Mutex::new(HashMap::new())),
+            operators: Arc::new(load_operators(dir)),
         }
     }
 
@@ -184,7 +247,10 @@ impl Slack {
 
     /// Read a channel's recent messages, oldest-first. `oldest` (a prior
     /// `latest_ts`) returns only newer messages. Returns
-    /// `{ok, channel, messages:[{ts,user,bot_id,text}], latest_ts}`.
+    /// `{ok, channel, messages:[{ts,user,bot_id,text,author_kind,is_operator}], latest_ts}`.
+    /// `author_kind` is `"bot"` or `"user"` and `is_operator` is true only for a
+    /// `user` message whose author is in the operator allowlist — a `bot` is
+    /// never the operator (see `classify_author`).
     pub async fn history(
         &self,
         channel: &str,
@@ -208,11 +274,14 @@ impl Slack {
                 arr.iter()
                     .rev()
                     .map(|m| {
+                        let (author_kind, is_operator) = classify_author(m, &self.operators);
                         json!({
                             "ts": m.get("ts"),
                             "user": m.get("user"),
                             "bot_id": m.get("bot_id"),
                             "text": m.get("text"),
+                            "author_kind": author_kind,
+                            "is_operator": is_operator,
                         })
                     })
                     .collect()
@@ -225,5 +294,98 @@ impl Slack {
             .unwrap_or("")
             .to_string();
         Ok(json!({"ok": true, "channel": id, "messages": msgs, "latest_ts": latest}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(user: &str, scopes: &[&str]) -> OperatorEntry {
+        OperatorEntry {
+            user: user.to_string(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn classify_author_bot_never_operator() {
+        let ops = vec![op("U_OP", &["answer", "plan"])];
+        // Exhaustive over the author classes (non-vacuity: assert every case ran).
+        let cases: Vec<(&str, Value, (&str, bool))> = vec![
+            // A bot message is NEVER the operator — even if it also carries a
+            // `user` field that IS in the allowlist (R-3.1).
+            (
+                "bot_with_allowlisted_user",
+                json!({"bot_id": "B1", "user": "U_OP", "text": "hi"}),
+                ("bot", false),
+            ),
+            (
+                "bot_no_user",
+                json!({"bot_id": "B2", "text": "hi"}),
+                ("bot", false),
+            ),
+            // A user in the allowlist is the operator.
+            (
+                "allowlisted_user",
+                json!({"user": "U_OP", "text": "DALLAS-q1: after"}),
+                ("user", true),
+            ),
+            // A user NOT in the allowlist is a human but not the operator.
+            (
+                "other_human",
+                json!({"user": "U_STRANGER", "text": "hello"}),
+                ("user", false),
+            ),
+            // Neither user nor bot_id (e.g. a system/join message) -> user, not operator.
+            (
+                "no_author",
+                json!({"text": "channel created"}),
+                ("user", false),
+            ),
+            // bot_id explicitly null is not a bot.
+            (
+                "null_bot_id_allowlisted",
+                json!({"bot_id": Value::Null, "user": "U_OP"}),
+                ("user", true),
+            ),
+        ];
+        let mut checked = 0;
+        for (name, msg, want) in &cases {
+            let got = classify_author(msg, &ops);
+            assert_eq!(got, *want, "case {name}: classify_author mismatch");
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "non-vacuity: every author-class case must be checked");
+    }
+
+    #[test]
+    fn load_operators_accepts_both_shapes_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("slack-operators.json");
+
+        // Missing file -> empty, never an error.
+        assert!(load_operators(dir.path()).is_empty(), "missing file -> empty");
+
+        // Wrapped object form.
+        std::fs::write(
+            &p,
+            r#"{"operators":[{"user":"U1","scopes":["answer"]},{"user":"U2","scopes":["answer","plan"]}]}"#,
+        )
+        .unwrap();
+        let w = load_operators(dir.path());
+        assert_eq!(w.len(), 2, "wrapped form parses both entries");
+        assert_eq!(w[0], op("U1", &["answer"]));
+        assert_eq!(w[1], op("U2", &["answer", "plan"]));
+
+        // Bare array form.
+        std::fs::write(&p, r#"[{"user":"U3"}]"#).unwrap();
+        let b = load_operators(dir.path());
+        assert_eq!(b.len(), 1, "bare array form parses");
+        assert_eq!(b[0], op("U3", &[]), "missing scopes default to empty");
+
+        // Garbage -> empty, never an error.
+        std::fs::write(&p, "not json").unwrap();
+        assert!(load_operators(dir.path()).is_empty(), "unparseable -> empty");
     }
 }

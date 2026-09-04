@@ -544,7 +544,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Read recent Slack messages from a channel via the broker's Slack app token. Pass since_ts (a prior latest_ts) to get only NEWER messages. Returns {ok, channel, messages:[{ts,user,bot_id,text}] (oldest-first), latest_ts} or {ok:false, error}. Skip any message whose text starts with the 🛰️ marker when polling — those are NOSTROMO's own posts."
+        description = "Read recent Slack messages from a channel via the broker's Slack app token. Pass since_ts (a prior latest_ts) to get only NEWER messages. Returns {ok, channel, messages:[{ts,user,bot_id,text,author_kind,is_operator}] (oldest-first), latest_ts} or {ok:false, error}. author_kind is 'bot' or 'user'; is_operator is true only for a 'user' message whose author is in the broker's operator allowlist (a bot is NEVER the operator). Skip any message whose text starts with the 🛰️ marker when polling — those are NOSTROMO's own posts."
     )]
     async fn slack_poll(
         &self,
