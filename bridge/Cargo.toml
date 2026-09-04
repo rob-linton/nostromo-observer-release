@@ -43,6 +43,16 @@ mime_guess = "2"
 # The console authorization seam (S4.1): scopes, fail-closed peer cache, typed
 # bodies, byte whitelist, control-window + origin stamping (S4.2 wires it in).
 console-auth = { path = "../console-auth" }
+# TLS serving (S4.2 / H9): the bridge serves the broker's H2 console identity so
+# the console can pin sha256(SPKI). `-no-provider` + the ring provider below
+# matches the tree (reqwest already pulls ring) — no aws-lc-rs C build.
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[dev-dependencies]
+# Generate a P-256 console identity the same way the broker does, to test the
+# bridge serves it and the served cert carries the pinned SPKI.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 
 [profile.release]
 lto = "thin"

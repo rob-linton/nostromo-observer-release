@@ -99,8 +99,8 @@ pub async fn proxy_post_bridge_token(state: &AppState, path: &str, body: Value) 
 /// Announce the bridge's console endpoint to the broker (H4 / S3.3): the broker
 /// reflects it at `/identity.console.{advertised,tls,version}` and the mint points
 /// the Docking Code at it. No-op without an advertised address or a bridge token.
-/// `tls: false` until the bridge serves TLS (S4.2 follow-up) — the broker's mint
-/// refuses `tls:false`, which is the honest cue that TLS isn't up yet.
+/// `tls` reflects [`AppState::serves_tls`] — the broker's mint refuses `tls:false`,
+/// so a real Docking Code mints only once the bridge serves TLS (H9).
 pub async fn announce(state: &AppState) {
     let Some(adv) = &state.advertise_addr else {
         return;
@@ -111,7 +111,7 @@ pub async fn announce(state: &AppState) {
     let body = serde_json::json!({
         "advertised_addr": adv,
         "version": env!("CARGO_PKG_VERSION"),
-        "tls": false,
+        "tls": state.serves_tls,
     });
     let url = format!("{}/bridge/announce", state.broker_http);
     if let Err(e) = state

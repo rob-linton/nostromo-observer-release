@@ -89,6 +89,10 @@ pub struct Inner {
     /// `BRIDGE_ADVERTISE`, else the bind when it is a concrete non-loopback IP.
     /// `None` → the bridge does not announce (the mint has no endpoint to point at).
     pub advertise_addr: Option<String>,
+    /// Whether the bridge is serving TLS (H9) with the broker's console identity.
+    /// Reflected to the broker via the announce `tls` flag; the mint refuses
+    /// `tls:false`, so a real Docking Code mints only when this is true.
+    pub serves_tls: bool,
     pub http: reqwest::Client,
     pub creds: auth::Creds,
     pub secret: [u8; 32],
@@ -148,6 +152,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main() -> anyhow::Result<()> {
+    // rustls 0.23 needs a process-wide crypto provider; install ring (matches the
+    // dep tree — reqwest already pulls it). Idempotent: ignore if already set.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let bind: SocketAddr = std::env::var("BRIDGE_BIND")
         .unwrap_or_else(|_| DEFAULT_BIND.into())
         .parse()
@@ -172,6 +180,11 @@ async fn async_main() -> anyhow::Result<()> {
     let trust_xff = std::env::var("BRIDGE_TRUST_XFF").as_deref() == Ok("1");
     let bind_loopback = bind.ip().is_loopback();
     let advertise_addr = resolve_advertise(std::env::var("BRIDGE_ADVERTISE").ok(), bind);
+    // Serve TLS with the broker's H2 console identity so the console can pin
+    // sha256(SPKI). None → plaintext HTTP (the broker's mint then refuses tls:false).
+    let observer_dir = observer_term_dir()?;
+    let tls = load_console_tls(&observer_dir, &broker_http, &broker_token).await;
+    let serves_tls = tls.is_some();
 
     let creds = auth::Creds::from_env();
     if creds.is_default() {
@@ -194,6 +207,7 @@ async fn async_main() -> anyhow::Result<()> {
             cookie_scope,
             trust_xff,
             advertise_addr,
+            serves_tls,
             http: reqwest::Client::new(),
             creds,
             secret,
@@ -207,7 +221,7 @@ async fn async_main() -> anyhow::Result<()> {
             broker_online: std::sync::atomic::AtomicBool::new(true),
             clients: DashMap::new(),
             next_client_id: std::sync::atomic::AtomicU64::new(1),
-            observer_dir: observer_term_dir()?,
+            observer_dir,
             bus_ring: Mutex::new(VecDeque::new()),
         }),
     };
@@ -218,27 +232,82 @@ async fn async_main() -> anyhow::Result<()> {
     tokio::spawn(bus::bus_loop(state.clone()));
 
     let app = build_router(state.clone());
+    let make = app.into_make_service_with_connect_info::<SocketAddr>();
 
-    let listener = tokio::net::TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("binding {bind}"))?;
-
+    let scheme = if tls.is_some() { "https" } else { "http" };
     tracing::info!(
-        "NOSTROMO bridge listening on http://{bind}  (broker: {}, user: {})",
+        "NOSTROMO bridge listening on {scheme}://{bind}  (broker: {}, user: {})",
         state.broker_http,
         state.creds.user
     );
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown signal received");
-    })
-    .await?;
+    if let Some(tls_config) = tls {
+        // TLS (H9): axum-server binds and serves with the console identity so the
+        // console can pin sha256(SPKI). (Graceful shutdown is process-exit on
+        // signal here; the plaintext path keeps the ctrl_c drain.)
+        axum_server::bind_rustls(bind, tls_config)
+            .serve(make)
+            .await
+            .with_context(|| format!("serving TLS on {bind}"))?;
+    } else {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .with_context(|| format!("binding {bind}"))?;
+        axum::serve(listener, make)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+                tracing::info!("shutdown signal received");
+            })
+            .await?;
+    }
     Ok(())
+}
+
+/// Load the TLS config from the broker's H2 console identity
+/// (`<dir>/console-identity.{crt,key}`) — the P-256 self-signed cert whose SPKI is
+/// the pin the console verifies. Returns `None` (→ plaintext HTTP) when
+/// `BRIDGE_TLS=0`, or when the identity can't be loaded (the broker generates it
+/// lazily; we poke `/identity` once to trigger it). The bridge NEVER generates its
+/// own identity — that would break the pin the broker advertises.
+async fn load_console_tls(
+    dir: &std::path::Path,
+    broker_http: &str,
+    broker_token: &str,
+) -> Option<axum_server::tls_rustls::RustlsConfig> {
+    if std::env::var("BRIDGE_TLS").as_deref() == Ok("0") {
+        tracing::info!("BRIDGE_TLS=0 — serving plaintext HTTP");
+        return None;
+    }
+    let crt = dir.join("console-identity.crt");
+    let key = dir.join("console-identity.key");
+    if !crt.exists() || !key.exists() {
+        // The broker mints the console identity lazily on first /identity; poke it
+        // so the files exist before we bind.
+        let _ = reqwest::Client::new()
+            .get(format!("{broker_http}/identity"))
+            .bearer_auth(broker_token)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await;
+    }
+    match axum_server::tls_rustls::RustlsConfig::from_pem_file(&crt, &key).await {
+        Ok(cfg) => {
+            tracing::info!(
+                "serving TLS with the broker console identity ({})",
+                crt.display()
+            );
+            Some(cfg)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "console TLS identity not loadable at {} ({e}); serving HTTP — the broker's mint \
+                 refuses tls:false until this is fixed. Ensure the broker is running (it generates \
+                 the identity), then restart the bridge.",
+                crt.display()
+            );
+            None
+        }
+    }
 }
 
 fn build_router(state: AppState) -> Router {
@@ -853,6 +922,80 @@ mod tests {
         assert!(caps.lock().unwrap().is_empty(), "announce must be a no-op");
     }
 
+    #[tokio::test]
+    async fn announce_reflects_serves_tls() {
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let mut state = test_state(fake_broker(caps.clone()).await);
+        Arc::get_mut(&mut state.inner).unwrap().serves_tls = true;
+        broker::announce(&state).await;
+        let c = caps.lock().unwrap().clone();
+        let body: serde_json::Value = serde_json::from_str(&c[0].body).unwrap();
+        assert_eq!(
+            body["tls"], true,
+            "serves_tls=true → announce tls:true so the broker mint stops refusing"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_serves_tls_with_the_pinned_console_identity() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Generate a P-256 console identity the SAME way the broker does (H2).
+        let ck = rcgen::generate_simple_self_signed(vec!["nostromo-console".to_string()]).unwrap();
+        let cert_pem = ck.cert.pem();
+        let key_pem = ck.key_pair.serialize_pem();
+        let spki = ck.key_pair.public_key_der(); // sha256(spki)[:12] is the pin
+        let cert_der = ck.cert.der().as_ref().to_vec();
+        // The served cert embeds the pinned public key → the console's SPKI pin
+        // (computed from the served cert) matches the broker's advertised pin.
+        assert!(
+            cert_der.windows(spki.len()).any(|w| w == spki.as_slice()),
+            "the served cert must carry the pinned SPKI"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostromo-bridge-tls-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("console-identity.crt"), &cert_pem).unwrap();
+        std::fs::write(dir.join("console-identity.key"), &key_pem).unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+            dir.join("console-identity.crt"),
+            dir.join("console-identity.key"),
+        )
+        .await
+        .expect("bridge loads the broker console identity for TLS");
+
+        // Serve it and complete a real TLS handshake.
+        let handle: axum_server::Handle<std::net::SocketAddr> = axum_server::Handle::new();
+        let h2 = handle.clone();
+        let router = Router::new().route("/healthz", get(|| async { "ok" }));
+        tokio::spawn(async move {
+            let _ = axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config)
+                .handle(h2)
+                .serve(router.into_make_service())
+                .await;
+        });
+        let addr = handle.listening().await.expect("tls server listening");
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("https://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "bridge serves HTTPS with the console identity"
+        );
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn control_dispatch_routes_keys() {
         assert!(matches!(
@@ -968,6 +1111,7 @@ mod tests {
                 cookie_scope: None,
                 trust_xff: false,
                 advertise_addr: Some("192.0.2.204:8922".into()),
+                serves_tls: false,
                 http: reqwest::Client::new(),
                 creds: auth::Creds::from_env(),
                 secret: [0u8; 32],
