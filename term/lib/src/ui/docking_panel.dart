@@ -39,11 +39,17 @@ class DockingPanel extends StatefulWidget {
 
   final DockingScope defaultScope;
 
+  /// How often to re-poll `GET /pairing` so the consoles/keys list stays live
+  /// and an external (CLI) mint is detected. `Duration.zero` disables the poll
+  /// (tests pass zero for determinism); the live sidebar passes ~15 s.
+  final Duration refreshInterval;
+
   const DockingPanel({
     super.key,
     required this.api,
     this.revealDuration = const Duration(seconds: 60),
     this.defaultScope = DockingScope.control,
+    this.refreshInterval = const Duration(seconds: 15),
   });
 
   @override
@@ -60,18 +66,30 @@ class _DockingPanelState extends State<DockingPanel> {
   late DockingScope _scope;
   Timer? _collapseTimer;
   Timer? _tick;
+  Timer? _poll;
+
+  // CLI-mint alert (H11): the broker does not tag `minted_via`, so we detect a
+  // mint this panel did NOT make by diffing the enrolment-key ids against the
+  // baseline (the ids present when the panel loaded) plus the ids we minted.
+  final Set<String> _knownKids = {};
+  bool _baselineTaken = false;
+  bool _externalMint = false;
 
   @override
   void initState() {
     super.initState();
     _scope = widget.defaultScope;
     _refresh();
+    if (widget.api != null && widget.refreshInterval > Duration.zero) {
+      _poll = Timer.periodic(widget.refreshInterval, (_) => _refresh());
+    }
   }
 
   @override
   void dispose() {
     _collapseTimer?.cancel();
     _tick?.cancel();
+    _poll?.cancel();
     super.dispose();
   }
 
@@ -80,7 +98,20 @@ class _DockingPanelState extends State<DockingPanel> {
     if (api == null) return;
     try {
       final l = await api.list();
-      if (mounted) setState(() => _list = l);
+      if (!mounted) return;
+      final incoming = {for (final k in l.keys) k.kid};
+      var external = false;
+      if (_baselineTaken) {
+        // Any enrolment key we have never seen and did not mint here.
+        external = incoming.difference(_knownKids).isNotEmpty;
+      } else {
+        _baselineTaken = true;
+      }
+      _knownKids.addAll(incoming);
+      setState(() {
+        _list = l;
+        if (external) _externalMint = true;
+      });
     } catch (_) {
       // A transient list failure must never blank the panel.
     }
@@ -98,6 +129,9 @@ class _DockingPanelState extends State<DockingPanel> {
       final code =
           await api.mint(scope: _scope, validity: const Duration(minutes: 10));
       if (!mounted) return;
+      // Our own mint is expected — never let it trip the CLI-mint alert.
+      _knownKids.add(code.kid);
+      _baselineTaken = true;
       setState(() {
         _code = code;
         _phase = _Phase.visible;
@@ -219,9 +253,20 @@ class _DockingPanelState extends State<DockingPanel> {
       const SizedBox(height: 4),
     ];
 
+    if (_externalMint) {
+      children.add(Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Text(
+          '⚠ a Docking Code was minted outside this panel — verify it',
+          key: const ValueKey('docking-external-mint'),
+          style: _st(color: _red, size: 10),
+        ),
+      ));
+    }
+
     if (api == null) {
       children.add(Text(
-        'pairing not available yet — the broker exposes it in S3.2',
+        'pairing unavailable — broker mint token not found',
         style: _st(color: _dim, size: 10),
       ));
     } else {

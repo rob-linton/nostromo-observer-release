@@ -13,6 +13,8 @@ import 'package:xterm/xterm.dart';
 import 'src/ansi_sanitize.dart';
 import 'src/auth.dart';
 import 'src/broker_client.dart';
+import 'src/docking.dart';
+import 'src/docking_broker.dart';
 import 'src/env.dart';
 import 'src/headless_worker.dart';
 import 'src/ready_detector.dart';
@@ -838,6 +840,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
   int _cols = 100;
   int _rows = 32;
   bool _paused = false;
+
+  /// DOCKING panel pairing surface (H11) — built for the XO (controller) window
+  /// only, once the mint + bearer tokens are read. Null on crew panes and until
+  /// the broker's `mint.token` exists.
+  DockingApi? _dockingApi;
   // B5: this window's current visibility (source of truth reported to the
   // broker). Starts hidden only for a seeded-hidden fleet spawn.
   bool _windowVisible = true;
@@ -929,6 +936,22 @@ class _TerminalScreenState extends State<TerminalScreen> {
     return base;
   }
 
+  /// H11: build the real DOCKING pairing surface for the XO window. Reads the
+  /// term-only mint token (never in the pane env) + the broker bearer; degrades
+  /// to a read-only panel if `mint.token` is absent (an older broker).
+  Future<void> _initDockingApi(String bearer) async {
+    if (widget.role != Role.controller) return;
+    final mint = await BrokerAuth.readMintToken();
+    if (mint == null || !mounted) return;
+    setState(() {
+      _dockingApi = BrokerDockingApi(
+        baseUrl: _brokerBaseUrl,
+        mintToken: mint,
+        bearerToken: bearer,
+      );
+    });
+  }
+
   Future<void> _bootstrap() async {
     final token = await BrokerAuth.readToken();
     if (token == null) {
@@ -959,6 +982,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       _connState = broker.currentState;
     });
     _busModel.setSelfPaneId(broker.paneId);
+    _initDockingApi(token);
     _busModel.setLink(broker.currentState);
     // Controller: poll the slot table so the sidebar shows empty slots greyed
     // (a low-frequency Timer, not a repaint-driving AnimationController — per the
@@ -2405,6 +2429,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                   onSpawnSlot: (cwd) =>
                                       _broker?.spawnWorker(cwd),
                                   onConfigureSlots: _openFleetSlots,
+                                  dockingApi: _dockingApi,
                                 ),
                               ),
                           ],
@@ -2425,6 +2450,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                   _broker?.setPaneVisible(id, v),
                               onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
                               onConfigureSlots: _openFleetSlots,
+                              dockingApi: _dockingApi,
                             ),
                           ),
                       ],

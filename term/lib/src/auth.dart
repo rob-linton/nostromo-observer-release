@@ -30,4 +30,24 @@ class BrokerAuth {
   }
 
   static String tokenPathHint() => '${_termDir()}/token';
+
+  static String? _cachedMint;
+
+  /// The term-only **mint token** (`$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/mint.token`, H11) that
+  /// authorises the widen-direction pairing routes (mint / renew /
+  /// control-window). The broker generates it (chmod 0600); the term process
+  /// reads the file directly — it is deliberately NOT put in the pane env, so
+  /// the controller model has no path to it. Returns null if the file is
+  /// missing (an older broker) — the DOCKING panel then degrades to read-only.
+  static Future<String?> readMintToken() async {
+    if (_cachedMint != null) return _cachedMint;
+    final file = File('${_termDir()}/mint.token');
+    if (!await file.exists()) return null;
+    final raw = (await file.readAsString()).trim();
+    if (raw.isEmpty) return null;
+    _cachedMint = raw;
+    return raw;
+  }
+
+  static String mintTokenPathHint() => '${_termDir()}/mint.token';
 }

@@ -1,20 +1,28 @@
-/// The REAL [DockingApi] — talks to the broker's loopback pairing routes (§9.5,
-/// §9.4.2 H3). Built strictly to the plan's HTTP contract; it does NOT depend on
-/// w1's live broker or w2's Rust signatures. It is NOT yet wired into main.dart
-/// (the app still runs on [FakeDockingApi]); this is the drop-in that replaces
-/// the fake the moment the seams land — the panel + state machine are untouched.
+/// The REAL [DockingApi] — talks to the broker's loopback pairing routes,
+/// ground-truthed against the LANDED S3.2b contract (broker/src/routes.rs
+/// `pairing_*` handlers + broker/src/pairing.rs on main @ 33420ba), NOT a
+/// summary. Wired into main.dart at S3.5; the panel + state machine are
+/// unchanged from the fake path.
 ///
-/// Auth (H3 caller classes):
-///   - widen routes (mint / renew / control-window) use the **term mint token**
-///     `~/.nostromo-review-term/mint.token` — never the broker bearer the pane holds;
-///   - list + revoke (deny direction) use the broker bearer.
+/// Landed-contract facts that shape this client (corrected from my earlier
+/// banked assumptions):
+///   - the widen routes (mint / renew / control-window) and `GET /pairing`
+///     return **HTTP 200 with `{ok: bool, ...}`** — a failure is `ok:false`
+///     inside a 200, NOT a non-2xx status (only auth failure is a 401, and the
+///     bridge-only `consume` uses real 4xx). So success is the `ok` field.
+///   - the mint `.env` fix key is **`fix`** (not `env_fix`).
+///   - control-window is **per-client**: `POST /pairing/control-window
+///     {client_id, hours}` (hours 0 = close).
+///   - all timestamps are **epoch-ms integers** (`unbound_until`,
+///     `control_window_until`, `expires_at`), NOT rfc3339 strings.
+///   - `Scope` serialises lowercase `view|control|xo`.
+///   - mint/renew return the broker-encoded nk1 `code` string (the broker owns
+///     `nostromo_wire::encode`); the term never encodes, so [DockingCodec] stays
+///     a stub for the ship side.
 ///
-/// nk1 is an INJECTED [DockingCodec] (default [StubDockingCodec]). In the shared
-/// -crate design the broker mints (encodes) and returns the `code` string, so the
-/// happy path never calls the codec; the seam is used only if the broker returns
-/// raw parts (then [DockingCodec.encode]) or to locally PREVIEW/verify a code
-/// (then [DockingCodec.decode]). When w2 publishes nostromo-wire's Dart port,
-/// swap the ONE [DockingCodec] — no other change.
+/// Auth (H3 caller classes): mint/renew/control-window use the **term mint
+/// token** (`$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/mint.token`); list + revoke use the broker
+/// bearer.
 library;
 
 import 'dart:convert';
@@ -28,14 +36,9 @@ class DockingCodeParts {
   final bool ipv6;
   final String addr;
   final int port;
-
-  /// First 12 bytes of SHA-256 over the console SPKI DER (§9.5 `pin`).
   final List<int> pin;
-
-  /// The 16-byte CSPRNG durable credential (§9.5 `cred`).
   final List<int> cred;
   final DockingScope scopeHint;
-
   const DockingCodeParts({
     required this.ipv6,
     required this.addr,
@@ -47,8 +50,7 @@ class DockingCodeParts {
 }
 
 /// Raised by a [DockingCodec] on a malformed code; [position] is the correctable
-/// character offset (Bech32 error location) or null. The decoder never
-/// auto-corrects a secret (§9.5).
+/// character offset (Bech32 error location) or null (§9.5 — never auto-corrects).
 class DockingCodecError implements Exception {
   final String message;
   final int? position;
@@ -59,24 +61,22 @@ class DockingCodecError implements Exception {
 }
 
 /// nk1 Bech32 encode/decode (§9.5). The real implementation is w2's
-/// `nostromo-wire` (S3.1); this Dart seam is what the term binds to.
+/// `nostromo-wire` — which is **Rust-only** (no Dart port). The ship-side term
+/// displays the broker-returned `code` and never encodes/decodes, so this seam
+/// is defensive: exercised only if a build ever returns raw parts.
 abstract interface class DockingCodec {
-  /// Encode raw parts to the hyphenated nk1 string.
   String encode(DockingCodeParts parts);
-
-  /// Decode an nk1 string (hyphens/spaces ignored) to its parts, or throw
-  /// [DockingCodecError] with the correctable position.
   DockingCodeParts decode(String code);
 }
 
-/// Placeholder until w2 publishes nostromo-wire's Dart port (S3.1). It throws,
-/// which is safe: [BrokerDockingApi]'s happy path uses the broker-returned
-/// `code` string and never calls the codec, so mint/list/revoke work today.
+/// Placeholder — `nostromo-wire` has no Dart port and the ship-side happy path
+/// never calls the codec (the broker returns the encoded `code`), so this
+/// throwing stub is the permanent ship-side implementation.
 class StubDockingCodec implements DockingCodec {
   const StubDockingCodec();
   static const _pending =
-      'nk1 codec pending nostromo-wire (S3.1) — the broker returns the encoded '
-      'code, so this path is not exercised until raw-parts minting is needed';
+      'nk1 codec is Rust-only (nostromo-wire); the broker returns the encoded '
+      'code, so the ship-side term never encodes/decodes';
   @override
   String encode(DockingCodeParts parts) => throw const DockingCodecError(_pending);
   @override
@@ -88,7 +88,7 @@ class BrokerDockingApi implements DockingApi {
   /// Broker base URL, e.g. `http://127.0.0.1:8912` (loopback only, §9.4.1).
   final String baseUrl;
 
-  /// `~/.nostromo-review-term/mint.token` — the widen-route caller class (H3/H11).
+  /// `$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/mint.token` — the widen-route caller class (H3/H11).
   final String mintToken;
 
   /// The broker bearer — the deny-route caller class (list + revoke).
@@ -123,29 +123,28 @@ class BrokerDockingApi implements DockingApi {
       _u('/pairing/keys'),
       headers: _headers(mintToken),
       body: jsonEncode({
-        'scope': scope.name, // 'view' | 'control'
+        'scope': scope.name, // Scope serialises lowercase view|control
         'validity_secs': validity.inSeconds,
       }),
     );
-    if (res.statusCode != 200) _throwForStatus(res, DockingErrorCode.mintRefused);
-    final j = _json(res);
-    // Shared-crate design: the broker returns the encoded nk1 `code`. If a
-    // build instead returns raw parts, encode them through the injected codec.
+    final j = _okBody(res, fallback: DockingErrorCode.mintRefused);
+    // The broker returns the encoded nk1 `code`; the raw-parts fallback is dead
+    // (kept defensively — would only fire if a build omitted `code`).
     final code = (j['code'] as String?) ?? _encodeFromParts(j);
     return DockingCode(
       kid: (j['kid'] as String?) ?? '',
       code: code,
       fingerprintPhrase: (j['fingerprint_phrase'] as String?) ?? '',
       scope: _scope(j['scope']) ?? scope,
-      unboundUntil: _time(j['unbound_until']) ?? validity.asDeadlineFrom(null),
+      // The mint response omits unbound_until; the code is valid for `validity`.
+      unboundUntil: _time(j['unbound_until']) ?? DateTime.now().add(validity),
     );
   }
 
   @override
   Future<DockingList> list() async {
     final res = await _client.get(_u('/pairing'), headers: _headers(bearerToken));
-    if (res.statusCode != 200) _throwForStatus(res, DockingErrorCode.unknown);
-    final j = _json(res);
+    final j = _okBody(res, fallback: DockingErrorCode.unknown);
     final codes = (j['codes'] as List?) ?? const [];
     final clients = (j['clients'] as List?) ?? const [];
     return DockingList(
@@ -180,7 +179,8 @@ class BrokerDockingApi implements DockingApi {
       _u('/pairing/keys/${Uri.encodeComponent(kid)}'),
       headers: _headers(bearerToken),
     );
-    if (res.statusCode != 200) _throwForStatus(res, DockingErrorCode.unknown);
+    // `ok:false` here just means the kid was already gone — idempotent success.
+    _requireHttpOk(res);
   }
 
   @override
@@ -189,7 +189,7 @@ class BrokerDockingApi implements DockingApi {
       _u('/pairing/clients/${Uri.encodeComponent(clientId)}'),
       headers: _headers(bearerToken),
     );
-    if (res.statusCode != 200) _throwForStatus(res, DockingErrorCode.unknown);
+    _requireHttpOk(res);
   }
 
   @override
@@ -199,38 +199,91 @@ class BrokerDockingApi implements DockingApi {
       _u('/pairing/clients/${Uri.encodeComponent(clientId)}/renew'),
       headers: _headers(mintToken),
     );
-    if (res.statusCode != 200) _throwForStatus(res, DockingErrorCode.superseded);
+    _okBody(res, fallback: DockingErrorCode.superseded);
   }
 
   @override
   Future<void> setControlWindow(String clientId, Duration window) async {
-    // §9.4.2 H3: `POST /pairing/control-window {hours}` is SHIP-WIDE (no client
-    // id in the route). `clientId` is accepted for interface parity but not sent
-    // until w1 pins whether per-console windows exist (see worklog ambiguity).
+    // Landed contract: per-client, client_id in the BODY (hours 0 = close).
     final res = await _client.post(
       _u('/pairing/control-window'),
       headers: _headers(mintToken),
-      body: jsonEncode({'hours': window.inHours}),
+      body: jsonEncode({'client_id': clientId, 'hours': window.inHours}),
     );
-    if (res.statusCode != 200) _throwForStatus(res, DockingErrorCode.unknown);
+    _okBody(res, fallback: DockingErrorCode.unknown);
   }
 
   // ---- helpers -------------------------------------------------------------
 
-  Map<String, dynamic> _json(http.Response res) {
+  Map<String, dynamic> _decode(http.Response res) {
     if (res.body.isEmpty) return const {};
     final v = jsonDecode(res.body);
     return v is Map<String, dynamic> ? v : const {};
   }
 
+  /// The widen/list routes answer 200 with `{ok: bool}`; only auth fails with a
+  /// non-2xx. Throw on either, preferring the body's own `error`/`fix`.
+  Map<String, dynamic> _okBody(http.Response res, {required DockingErrorCode fallback}) {
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      _throwHttp(res, fallback);
+    }
+    final j = _decode(res);
+    if (j['ok'] == false) {
+      final err = (j['error'] as String?) ?? 'pairing request failed';
+      final fix = (j['fix'] as String?) ?? (j['env_fix'] as String?);
+      throw DockingError(err, envFix: fix, code: _codeFor(err, res.statusCode, fallback));
+    }
+    return j;
+  }
+
+  /// Revoke tolerates `ok:false` (item already gone); only a transport/auth
+  /// failure is an error.
+  void _requireHttpOk(http.Response res) {
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      _throwHttp(res, DockingErrorCode.unknown);
+    }
+  }
+
+  Never _throwHttp(http.Response res, DockingErrorCode fallback) {
+    final j = _decode(res);
+    final err = (j['error'] as String?) ??
+        'pairing request failed (${res.statusCode})';
+    throw DockingError(err,
+        envFix: (j['fix'] as String?) ?? (j['env_fix'] as String?),
+        code: _codeFor(err, res.statusCode, fallback));
+  }
+
+  DockingErrorCode _codeFor(String err, int status, DockingErrorCode fallback) {
+    if (err.contains('cred-expired')) return DockingErrorCode.credExpired;
+    if (err.contains('bound-elsewhere')) return DockingErrorCode.credBoundElsewhere;
+    if (err.contains('pin')) return DockingErrorCode.pinMismatch;
+    return switch (status) {
+      410 => DockingErrorCode.credExpired,
+      429 => DockingErrorCode.rateLimited,
+      503 => DockingErrorCode.brokerUnreachable,
+      _ => fallback,
+    };
+  }
+
   DockingScope? _scope(Object? v) => switch (v) {
         'control' => DockingScope.control,
+        // An `xo`-scoped record is super-control; show it as CONTROL (the panel
+        // mints only view/control, but the CLI can mint xo).
+        'xo' => DockingScope.control,
         'view' => DockingScope.view,
         _ => null,
       };
 
-  DateTime? _time(Object? v) =>
-      v is String ? DateTime.tryParse(v)?.toLocal() : null;
+  /// Landed contract: timestamps are epoch-ms integers. Accept a string too
+  /// (defensive), and treat 0/absent as null.
+  DateTime? _time(Object? v) {
+    if (v is num) {
+      final ms = v.toInt();
+      return ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms) : null;
+    }
+    if (v is String) return DateTime.tryParse(v)?.toLocal();
+    return null;
+  }
 
   String _encodeFromParts(Map<String, dynamic> j) {
     final parts = j['parts'];
@@ -247,35 +300,4 @@ class BrokerDockingApi implements DockingApi {
       scopeHint: _scope(parts['scope']) ?? DockingScope.view,
     ));
   }
-
-  /// Map a non-200 to a typed [DockingError], preferring the body's own
-  /// `error`/`env_fix` so the panel shows the broker's exact copy (§9.5).
-  Never _throwForStatus(http.Response res, DockingErrorCode fallback) {
-    Map<String, dynamic> body;
-    try {
-      body = _json(res);
-    } catch (_) {
-      body = const {};
-    }
-    final err = (body['error'] as String?) ?? '';
-    final envFix = (body['env_fix'] as String?) ?? (body['.env'] as String?);
-    final code = switch ((res.statusCode, err)) {
-      (410, _) => DockingErrorCode.credExpired,
-      (429, _) => DockingErrorCode.rateLimited,
-      (503, _) => DockingErrorCode.brokerUnreachable,
-      (403, final e) when e.contains('bound') => DockingErrorCode.credBoundElsewhere,
-      (403, final e) when e.contains('pin') => DockingErrorCode.pinMismatch,
-      _ => fallback,
-    };
-    throw DockingError(
-      err.isNotEmpty ? err : 'pairing request failed (${res.statusCode})',
-      envFix: envFix,
-      code: code,
-    );
-  }
-}
-
-extension _Deadline on Duration {
-  /// A best-effort deadline when the broker omitted `unbound_until`.
-  DateTime asDeadlineFrom(DateTime? from) => (from ?? DateTime.now()).add(this);
 }

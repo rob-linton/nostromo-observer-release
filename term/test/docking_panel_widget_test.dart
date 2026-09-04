@@ -54,7 +54,7 @@ void main() {
     await tester.pumpWidget(_sidebar(Role.controller, api: null));
     await tester.pump(const Duration(milliseconds: 100));
     // The scaffold section shows but minting is not offered yet.
-    expect(find.textContaining('pairing not available yet'), findsOneWidget);
+    expect(find.textContaining('pairing unavailable'), findsOneWidget);
     expect(find.byKey(const ValueKey('docking-mint')), findsNothing);
   });
 }

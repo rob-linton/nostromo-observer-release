@@ -34,6 +34,8 @@ void main() {
             api: api,
             // Short so the 60 s collapse is exercised quickly.
             revealDuration: const Duration(milliseconds: 300),
+            // Deterministic — no background poll during the scripted flow.
+            refreshInterval: Duration.zero,
           ),
         ),
       ),

@@ -20,6 +20,7 @@ Widget _panel(DockingApi api) => MaterialApp(
           child: DockingPanel(
             api: api,
             revealDuration: const Duration(milliseconds: 100),
+            refreshInterval: Duration.zero, // deterministic; no background poll
           ),
         ),
       ),
@@ -151,5 +152,37 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 40));
     expect(find.byKey(const ValueKey('revoke-c9')), findsNothing);
+  });
+
+  testWidgets('a mint made OUTSIDE the panel (CLI) raises the mint alert',
+      (tester) async {
+    final api = FakeDockingApi();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 360,
+          height: 820,
+          child: DockingPanel(
+            api: api,
+            revealDuration: const Duration(milliseconds: 100),
+            // A live poll so an external mint is detected.
+            refreshInterval: const Duration(milliseconds: 50),
+          ),
+        ),
+      ),
+    ));
+    // Baseline refresh: no keys yet, no alert.
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(find.byKey(const ValueKey('docking-external-mint')), findsNothing);
+
+    // Someone mints via the CLI (`nostromo-dock.sh`) — the panel did NOT do it.
+    await api.mint(scope: DockingScope.view, validity: const Duration(minutes: 10));
+
+    // The next poll picks up the unfamiliar kid and raises the alert.
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(find.byKey(const ValueKey('docking-external-mint')), findsOneWidget);
+
+    // Dispose to cancel the poll timer (no pending timer at test end).
+    await tester.pumpWidget(const SizedBox());
   });
 }
