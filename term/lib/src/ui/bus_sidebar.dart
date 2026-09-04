@@ -447,7 +447,7 @@ class _BusSidebarState extends State<BusSidebar>
     final m = widget.model;
     final connected = m.link == BrokerConnectionState.connected ||
         m.link == BrokerConnectionState.reconnected;
-    final roleStr = widget.role == Role.worker ? 'WORKER' : 'CONTROLLER';
+    final roleStr = roleDisplay(widget.role);
     // stretch → children fill the full width; in fullscreen this is what makes
     // the logo, rules, traffic log and roster actually use the whole screen
     // instead of staying pinned at the 260px rail width.
@@ -773,8 +773,8 @@ class _BusSidebarState extends State<BusSidebar>
     final capacity = widget.model.slots.length;
     final running = widget.model.slots.where((s) => s.filled).length;
     final countLine = capacity > 0
-        ? 'WORKERS $running/$capacity · $shown shown'
-        : 'WORKERS $shown/$total SHOWN';
+        ? 'CREW $running/$capacity · $shown shown'
+        : 'CREW $shown/$total SHOWN';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -928,9 +928,9 @@ class _BusSidebarState extends State<BusSidebar>
           side: const BorderSide(color: _base),
           borderRadius: BorderRadius.circular(4),
         ),
-        title: Text('START WORKER', style: _style(color: _bright, size: 14, glow: 0)),
+        title: Text('START CREW', style: _style(color: _bright, size: 14, glow: 0)),
         content: Text(
-          'Spawn a worker in slot "$label"?\n${s.cwd}\n\n'
+          'Spawn crew in slot "$label"?\n${s.cwd}\n\n'
           'It runs claude in that directory and joins the fleet. '
           "You won't be asked again this session.",
           style: _style(color: _base, size: 12, glow: 0),

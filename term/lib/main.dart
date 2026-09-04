@@ -497,7 +497,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
     if (tok == null) return;
     final cwd = presetCwd ??
         await FilePicker.getDirectoryPath(
-          dialogTitle: 'Pick a worker slot directory',
+          dialogTitle: 'Pick a crew slot directory',
         );
     if (cwd == null || !mounted) return;
     final norm = cwd.replaceAll(RegExp(r'/+$'), '');
@@ -615,7 +615,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
         children: [
           Row(
             children: [
-              const Text('FLEET SLOTS',
+              const Text('CREW SLOTS',
                   style: TextStyle(
                       letterSpacing: 2,
                       fontSize: 12,
@@ -634,15 +634,15 @@ class _LaunchScreenState extends State<LaunchScreen> {
           ),
           const SizedBox(height: 6),
           const Text(
-            'Worker directories the controller manages. The controller spins '
-            'workers up and down within these slots.',
+            'Crew directories the XO manages. The XO spins '
+            'crew up and down within these slots.',
             style: TextStyle(fontSize: 11, color: Colors.white38, height: 1.4),
           ),
           const SizedBox(height: 12),
           if (_slots.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
-              child: Text('No slots yet — add the repos your workers run in.',
+              child: Text('No slots yet — add the repos your crew run in.',
                   style: TextStyle(
                       color: Colors.white54, fontStyle: FontStyle.italic)),
             )
@@ -657,7 +657,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
                   icon: const Icon(Icons.add),
                   label: const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
-                    child: Text('Add worker slot'),
+                    child: Text('Add crew slot'),
                   ),
                 ),
               ),
@@ -668,7 +668,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
                   icon: const Icon(Icons.play_arrow),
                   label: const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
-                    child: Text('Start controller'),
+                    child: Text('Start XO'),
                   ),
                 ),
               ),
@@ -918,7 +918,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
   }
 
   String _titleString({String? oscTitle}) {
-    final roleStr = widget.role == Role.worker ? 'worker' : 'controller';
+    // Display word only — the window title has no parser reading it (§9.3).
+    final roleStr = roleDisplay(widget.role);
     // Controllers no longer show a loop indicator (v3: the loop is
     // /nostromo-standup-controlled). Workers still show ⏸ when hard-paused.
     final pauseStr = (widget.role == Role.worker && _paused) ? ' · ⏸' : '';

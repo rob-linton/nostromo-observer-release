@@ -19,7 +19,7 @@ BusEventSummary ev(
 
 PaneRosterEntry pane(String label, {int ack = 0, int qlen = 0}) =>
     PaneRosterEntry('id-$label', label, 'worker', true, false, false, true, ack,
-        qlen, 0, '');
+        qlen, 0, '', true);
 
 void main() {
   test('log is capped and deduped by event id', () {

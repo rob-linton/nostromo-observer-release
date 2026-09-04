@@ -9,7 +9,8 @@ BusEventSummary _ev(int id, {List<String> delivered = const ['w1']}) =>
         delivered, const []);
 
 PaneRosterEntry _pane(String label) => PaneRosterEntry(
-    'id-$label', label, 'worker', true, false, false, true, 5, 0, 0, 'doing work');
+    'id-$label', label, 'worker', true, false, false, true, 5, 0, 0, 'doing work',
+    true);
 
 AccountUsage _acct(String key,
         {required bool active, String state = 'fresh', bool autoEnabled = true}) =>

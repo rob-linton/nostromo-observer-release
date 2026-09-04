@@ -2,7 +2,10 @@
 // added for multi-instance support). Pure dart:io — does NOT pull in flutter/
 // xterm, so it runs under `dart run tool/verify_env.dart` regardless of the
 // Flutter GUI toolchain state.
-import '../lib/src/env.dart';
+//
+// This is a CLI verifier whose whole output IS stdout, so print is intended.
+// ignore_for_file: avoid_print
+import 'package:term/src/env.dart';
 
 int _failures = 0;
 void check(String name, bool ok) {

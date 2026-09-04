@@ -16,6 +16,38 @@ enum BrokerConnectionState { offline, connected, reconnected }
 
 enum Role { worker, controller }
 
+/// FROZEN wire value for a role (§9.3 chain-of-command). Every hop keys on the
+/// byte strings `controller`/`worker` — serde, `?role=`, `role_filter`,
+/// `allow_controller`, `OBSERVER_TERM_SPAWN_ROLE`, `layouts.json`, audit/bus
+/// JSONL, the register body. NEVER change these strings; `role_wire_test.dart`
+/// is the tripwire that pins them.
+String roleWire(Role role) => role == Role.worker ? 'worker' : 'controller';
+
+/// DISPLAY-ONLY name for a role (S1.1, §9.3): the per-harness AI controller is
+/// the **XO** (Executive Officer), the workers are the **Crew**. This is a pure
+/// UX rename — the wire value stays `controller`/`worker` (see [roleWire]).
+String roleDisplay(Role role) => role == Role.worker ? 'CREW' : 'XO';
+
+/// The exact JSON body posted to `POST /panes/register`. Extracted so the
+/// frozen wire `role` value can be pinned by a test without a live broker
+/// (S0.5 Dart half); [register] serialises this verbatim.
+Map<String, dynamic> registerBody({
+  required String label,
+  required String cwd,
+  required int cols,
+  required int rows,
+  required Role role,
+  required bool headless,
+}) =>
+    {
+      'label': label,
+      'cwd': cwd,
+      'cols': cols,
+      'rows': rows,
+      'role': roleWire(role),
+      'headless': headless,
+    };
+
 /// Inbound messages from broker to term.
 sealed class BrokerInbound {}
 
@@ -307,14 +339,14 @@ class BrokerClient {
       final res = await http.post(
         Uri.parse('$baseUrl/panes/register'),
         headers: _jsonHeaders(),
-        body: jsonEncode({
-          'label': label,
-          'cwd': cwd,
-          'cols': cols,
-          'rows': rows,
-          'role': role == Role.worker ? 'worker' : 'controller',
-          'headless': headless,
-        }),
+        body: jsonEncode(registerBody(
+          label: label,
+          cwd: cwd,
+          cols: cols,
+          rows: rows,
+          role: role,
+          headless: headless,
+        )),
       );
       if (res.statusCode != 200) {
         _logHttp('register', res);

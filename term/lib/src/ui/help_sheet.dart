@@ -81,19 +81,19 @@ class _HelpDialog extends StatelessWidget {
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               _prose(
-                                'A controller session drives up to four worker '
+                                'An XO session drives up to four crew '
                                 'panes running Claude Code in parallel. The '
-                                'controller reads each screen, keeps the fleet '
+                                'XO reads each screen, keeps the fleet '
                                 'moving, and never lets a pane sit idle.',
                               ),
-                              _section('Controller commands'),
+                              _section('XO commands'),
                               ..._commands.map(_commandRow),
                               _section('Keyboard shortcuts'),
                               ..._shortcuts.map(_shortcutRow),
                               _section('Panes'),
-                              _legendRow(_amber, 'Controller',
+                              _legendRow(_amber, 'XO',
                                   'amber — orchestrates, never executes'),
-                              _legendRow(_bright, 'Worker',
+                              _legendRow(_bright, 'Crew',
                                   'green — does the work in its own repo'),
                               const SizedBox(height: 8),
                             ],
@@ -249,8 +249,8 @@ class _HelpDialog extends StatelessWidget {
 
   static const List<(String, String)> _commands = [
     ('/nostromo-standup', 'Start the fleet loops (tick · super-tick · watchdog).'),
-    ('/nostromo-standdown', 'Stop all fleet loops. Workers keep running.'),
-    ('/new-master-plan', 'Split the plan across the available worker slots.'),
+    ('/nostromo-standdown', 'Stop all fleet loops. Crew keep running.'),
+    ('/new-master-plan', 'Split the plan across the available crew slots.'),
     ('/orchestrate · /tick', 'Low-level loop controls (standup wraps these).'),
   ];
 
@@ -258,10 +258,10 @@ class _HelpDialog extends StatelessWidget {
   // Ctrl+Shift+<key> on Linux.
   static final List<(String, String)> _shortcuts = [
     (appShortcutLabel('T'), 'New term window'),
-    (appShortcutLabel('P'), 'Pause / resume the controller loop'),
+    (appShortcutLabel('P'), 'Pause / resume the XO loop'),
     (appShortcutLabel('B'), 'Cycle sidebar: docked → fullscreen → hidden'),
     (appShortcutLabel('S'), 'Hold this pane (orchestrator skips it)'),
-    (appShortcutLabel('K'), 'Fleet slots — add/remove worker dirs (controller)'),
+    (appShortcutLabel('K'), 'Crew slots — add/remove crew dirs (XO)'),
     (appShortcutLabel('L'), 'Window-layout presets (save / apply)'),
     (appShortcutLabel('C'), 'Copy the terminal selection'),
     (appShortcutLabel('/'), 'This quick reference'),

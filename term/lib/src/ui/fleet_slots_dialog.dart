@@ -56,7 +56,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
 
   Future<void> _add() async {
     final cwd = await FilePicker.getDirectoryPath(
-      dialogTitle: 'Pick a worker slot directory',
+      dialogTitle: 'Pick a crew slot directory',
     );
     if (cwd == null || !mounted) return;
     final norm = cwd.replaceAll(RegExp(r'/+$'), '');
@@ -128,8 +128,8 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               const Text(
-                                'Worker directories the controller manages. '
-                                'Workers spin up and down within these slots.',
+                                'Crew directories the XO manages. '
+                                'Crew spin up and down within these slots.',
                                 style: TextStyle(
                                     color: _dim, fontSize: 11, height: 1.4),
                               ),
@@ -153,7 +153,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
                                 icon: const Icon(Icons.add),
                                 label: const Padding(
                                   padding: EdgeInsets.symmetric(vertical: 8),
-                                  child: Text('Add worker slot'),
+                                  child: Text('Add crew slot'),
                                 ),
                               ),
                             ],
@@ -180,7 +180,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
         child: Row(
           children: [
             const Expanded(
-              child: Text('FLEET SLOTS',
+              child: Text('CREW SLOTS',
                   style: TextStyle(
                       color: _bright,
                       fontWeight: FontWeight.w700,
