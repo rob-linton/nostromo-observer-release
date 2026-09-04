@@ -1,0 +1,88 @@
+// settings.mjs — the SETTINGS model (§9.7 "SETTINGS", S6.4): per-ship (colour,
+// nickname, order, FORGET, RE-PAIR, local READ-ONLY), console (global read-only,
+// arm window, XO confirm, heartbeat, reduced motion, theme), and security
+// (keychain, own TLS fingerprint, audit export, log-out-all). Pure model +
+// validation; the DOM binds to it. node --test covers it.
+
+export const THEMES = ['crt', 'light', 'dark'];
+export const ARM_WINDOW_MIN = { min: 1, max: 60, default: 5 };
+
+export function defaultConsoleSettings() {
+  return {
+    globalReadOnly: false,
+    armWindowMin: ARM_WINDOW_MIN.default,
+    xoConfirm: true, // the XO second-arm confirm
+    heartbeat: true, // the [FLAG] heartbeat to fleet-inform
+    reducedMotion: false, // the no-perpetual-animation lever
+    theme: 'crt',
+  };
+}
+
+export class SettingsModel {
+  constructor(state = {}) {
+    this.console = { ...defaultConsoleSettings(), ...(state.console || {}) };
+    // ships keyed by shipId, each {colour?, nickname?, order, readOnly}
+    this.ships = new Map((state.ships || []).map((s) => [s.shipId, { readOnly: false, order: 0, ...s }]));
+    this.security = state.security || {};
+  }
+
+  // ---- per-ship ----
+  setColour(shipId, colour) {
+    this._ship(shipId).colour = colour;
+  }
+  setNickname(shipId, nickname) {
+    this._ship(shipId).nickname = nickname;
+  }
+  setReadOnly(shipId, readOnly) {
+    this._ship(shipId).readOnly = !!readOnly;
+  }
+  /** FORGET deletes only the LOCAL record; the ship's own record is unaffected (§9.5). */
+  forget(shipId) {
+    this.ships.delete(shipId);
+  }
+  /** Move a ship to `newOrder`, renumbering the rest to keep a dense 0..n-1 order. */
+  reorder(shipId, newOrder) {
+    if (!this.ships.has(shipId)) return;
+    const list = this.shipsOrdered();
+    const from = list.findIndex((s) => s.shipId === shipId);
+    const [moved] = list.splice(from, 1);
+    const to = Math.max(0, Math.min(newOrder, list.length));
+    list.splice(to, 0, moved);
+    list.forEach((s, i) => (this.ships.get(s.shipId).order = i));
+  }
+  shipsOrdered() {
+    return [...this.ships.entries()]
+      .map(([shipId, v]) => ({ shipId, ...v }))
+      .sort((a, b) => a.order - b.order || a.shipId.localeCompare(b.shipId));
+  }
+  _ship(shipId) {
+    if (!this.ships.has(shipId)) this.ships.set(shipId, { readOnly: false, order: this.ships.size });
+    return this.ships.get(shipId);
+  }
+
+  // ---- console ----
+  toggle(key) {
+    if (key in this.console && typeof this.console[key] === 'boolean') {
+      this.console[key] = !this.console[key];
+    }
+    return this.console[key];
+  }
+  setArmWindow(min) {
+    const v = Math.round(Number(min));
+    if (!Number.isFinite(v) || v < ARM_WINDOW_MIN.min || v > ARM_WINDOW_MIN.max) {
+      return { ok: false, reason: `arm window must be ${ARM_WINDOW_MIN.min}–${ARM_WINDOW_MIN.max} min` };
+    }
+    this.console.armWindowMin = v;
+    return { ok: true };
+  }
+  setTheme(theme) {
+    if (!THEMES.includes(theme)) return { ok: false, reason: 'unknown theme' };
+    this.console.theme = theme;
+    return { ok: true };
+  }
+
+  /** Serialise for persistence (ships as an array). */
+  toJSON() {
+    return { console: this.console, ships: this.shipsOrdered(), security: this.security };
+  }
+}
