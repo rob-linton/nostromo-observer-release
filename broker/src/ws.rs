@@ -398,8 +398,17 @@ pub async fn observe_handler(
     // resync headless NDJSON without double-rendering. Default OFF — a legacy
     // bridge that omits the param gets byte-identical, unmarked output (a marker
     // byte inside a frame would blank its newline-split NDJSON transcripts).
-    let framing = matches!(q.get("framing").map(String::as_str), Some("1" | "true" | "yes"));
+    let framing = wants_framing(&q);
     Ok(ws.on_upgrade(move |socket| run_observe(socket, pane, framing)))
+}
+
+/// H8 opt-in: framing is ON only when the query explicitly asks for it. A legacy
+/// consumer (the v3 `bridge/` remote bridge — `fanout.rs::connect_output` opens
+/// `/panes/:id/output` with NO `?framing`) therefore gets `false` → the unmarked,
+/// byte-identical legacy stream (G-1 mixed-fleet compat). Absent/empty/anything
+/// other than 1|true|yes → OFF.
+fn wants_framing(q: &HashMap<String, String>) -> bool {
+    matches!(q.get("framing").map(String::as_str), Some("1" | "true" | "yes"))
 }
 
 /// Prefix `payload` with the snapshot/delta `marker` when framing is on; return
@@ -512,5 +521,25 @@ mod tests {
         checked += 1;
 
         assert_eq!(checked, 5, "non-vacuity: every framing case exercised");
+    }
+
+    #[test]
+    fn wants_framing_defaults_off_for_legacy_bridge() {
+        let q = |kv: &[(&str, &str)]| -> HashMap<String, String> {
+            kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let mut checked = 0;
+        // The old bridge sends NO query params → framing OFF (the G-1 compat path).
+        assert!(!wants_framing(&q(&[])), "absent param → legacy unmarked stream");
+        assert!(!wants_framing(&q(&[("framing", "0")])), "explicit 0 → off");
+        assert!(!wants_framing(&q(&[("framing", "")])), "empty value → off");
+        assert!(!wants_framing(&q(&[("framing", "no")])), "unknown value → off");
+        checked += 4;
+        // A marker-aware console opts in with any of these.
+        assert!(wants_framing(&q(&[("framing", "1")])));
+        assert!(wants_framing(&q(&[("framing", "true")])));
+        assert!(wants_framing(&q(&[("framing", "yes")])));
+        checked += 3;
+        assert_eq!(checked, 7, "non-vacuity: every framing-flag case exercised");
     }
 }
