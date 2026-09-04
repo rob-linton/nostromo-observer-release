@@ -105,6 +105,51 @@ pub struct SetHarnessSummaryArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AskOperatorArgs {
+    /// The question in plain English, with enough context to decide without the terminal.
+    pub question: String,
+    /// `"high"` or `"routine"`.
+    pub severity: String,
+    /// Optional JSON array of `{key,label,effect}` choices, as a string.
+    #[serde(default)]
+    pub options_json: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct QuestionIdArgs {
+    /// The fully-qualified question id, e.g. `DALLAS-q17`.
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AnswerQuestionArgs {
+    /// The fully-qualified question id.
+    pub id: String,
+    /// The answer text.
+    pub text: String,
+    /// For a `high`-severity question, the operator's words quoted verbatim — must
+    /// be present in the XO pane's text ring (the keystroke oracle).
+    #[serde(default)]
+    pub quoted_operator_text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PollAnswersArgs {}
+
+/// A success `CallToolResult` carrying `v` as JSON text.
+fn tool_ok(v: serde_json::Value) -> CallToolResult {
+    CallToolResult::success(vec![Content::text(v.to_string())])
+}
+
+/// A `{ok:false,error}` result (returned as `success` so the controller parses
+/// the JSON rather than getting an opaque tool error — matches set_harness_summary).
+fn tool_err(msg: impl Into<String>) -> CallToolResult {
+    CallToolResult::success(vec![Content::text(
+        json!({"ok": false, "error": msg.into()}).to_string(),
+    )])
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SlackSendArgs {
     /// Channel name (with or without '#') or a channel id.
     pub channel: String,
@@ -561,6 +606,186 @@ impl TermBroker {
         Ok(CallToolResult::success(vec![Content::text(
             json!({"ok": true}).to_string(),
         )]))
+    }
+
+    #[tool(
+        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'; options_json is an optional JSON array of {key,label,effect}. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}."
+    )]
+    async fn ask_operator(
+        &self,
+        Parameters(args): Parameters<AskOperatorArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let severity = match args.severity.to_lowercase().as_str() {
+            "high" => crate::questions::Severity::High,
+            "routine" | "" => crate::questions::Severity::Routine,
+            other => return Ok(tool_err(format!("bad severity {other:?} (high|routine)"))),
+        };
+        let options: Vec<crate::questions::QuestionOption> = match args.options_json.as_deref() {
+            Some(s) if !s.trim().is_empty() => match serde_json::from_str(s) {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_err(format!("bad options_json: {e}"))),
+            },
+            _ => Vec::new(),
+        };
+        let instance_id = crate::identity::instance_id().to_string();
+        let callsign = crate::identity::callsign().unwrap_or_default();
+        let now = crate::time_util::now_millis();
+        let result = {
+            let mut store = self.state.questions.lock().await;
+            let r = store.ask(&instance_id, &callsign, &args.question, severity, options, now);
+            if r.is_ok() {
+                let _ = store.save();
+            }
+            r
+        };
+        match result {
+            Ok(id) => {
+                self.audit_question(AuditKind::QuestionAsked, &id, args.question.len())
+                    .await;
+                Ok(tool_ok(json!({"ok": true, "id": id})))
+            }
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Withdraw an open Fleet-Inbox question the XO resolved itself. An already-answered question refuses withdraw (ack it instead). Returns {ok} or {ok:false,error}."
+    )]
+    async fn withdraw_question(
+        &self,
+        Parameters(args): Parameters<QuestionIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut store = self.state.questions.lock().await;
+        match store.withdraw(&args.id) {
+            Ok(()) => {
+                let _ = store.save();
+                Ok(tool_ok(json!({"ok": true, "id": args.id})))
+            }
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Poll the Fleet Inbox for the XO: returns {answers:[answered-but-unacked question objects], open_ids:[...], flag_candidates:[{id,candidates}]} regardless of any cursor, so a cleared/overflowed XO re-orients each tick. Act on each answer, then ack_question(id)."
+    )]
+    async fn poll_answers(
+        &self,
+        Parameters(_args): Parameters<PollAnswersArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.state.questions.lock().await;
+        let answers: Vec<serde_json::Value> = store
+            .answered_unacked()
+            .iter()
+            .map(|q| serde_json::to_value(q).unwrap_or(serde_json::Value::Null))
+            .collect();
+        let open_ids = store.open_ids();
+        let flag_candidates: Vec<serde_json::Value> = store
+            .questions
+            .iter()
+            .filter(|q| !q.flag_candidates.is_empty())
+            .map(|q| json!({"id": q.id, "candidates": q.flag_candidates}))
+            .collect();
+        Ok(tool_ok(
+            json!({"ok": true, "answers": answers, "open_ids": open_ids, "flag_candidates": flag_candidates}),
+        ))
+    }
+
+    #[tool(
+        description = "Ack a Fleet-Inbox answer once the XO acted on it: clears the console card. Only an answered question can be acked. Returns {ok} or {ok:false,error}."
+    )]
+    async fn ack_question(
+        &self,
+        Parameters(args): Parameters<QuestionIdArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let now = crate::time_util::now_millis();
+        let ok = {
+            let mut store = self.state.questions.lock().await;
+            let r = store.ack(&args.id, now);
+            if r.is_ok() {
+                let _ = store.save();
+            }
+            r
+        };
+        match ok {
+            Ok(()) => {
+                self.audit_question(AuditKind::QuestionAcked, &args.id, args.id.len())
+                    .await;
+                Ok(tool_ok(json!({"ok": true, "id": args.id})))
+            }
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Answer a Fleet-Inbox question from the TERMINAL (the operator typed the answer to the XO). Gated by the broker's keystroke oracle: accepted only when a human was at the XO pane within 10 min; a 'high'-severity answer also needs quoted_operator_text present verbatim in the pane. Otherwise returns {ok:false,error:'no-human-keystroke'|...}. Returns {ok,id} on success."
+    )]
+    async fn answer_question(
+        &self,
+        Parameters(args): Parameters<AnswerQuestionArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let now = crate::time_util::now_millis();
+        // Look up the question's severity (and existence).
+        let severity = {
+            let store = self.state.questions.lock().await;
+            match store.get(&args.id) {
+                Some(q) => q.severity,
+                None => return Ok(tool_err("unknown-question")),
+            }
+        };
+        // Keystroke oracle against the active controller (XO) pane.
+        let Some(xo) = self.state.registry.active_controller() else {
+            return Ok(tool_err("no-xo-pane"));
+        };
+        let last_term = xo
+            .last_term_to_server_at_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let user_active = xo.is_user_active();
+        let pane_text = xo.screen_text.lock().await.clone();
+        if let Err(e) = crate::questions::terminal_answer_ok(
+            now,
+            last_term,
+            user_active,
+            severity,
+            args.quoted_operator_text.as_deref(),
+            &pane_text,
+        ) {
+            return Ok(tool_err(e));
+        }
+        let ok = {
+            let mut store = self.state.questions.lock().await;
+            let r = store.answer(&args.id, &args.text, None, "terminal", now);
+            if r.is_ok() {
+                let _ = store.save();
+            }
+            r
+        };
+        match ok {
+            Ok(()) => {
+                self.audit_question(AuditKind::QuestionAnswered, &args.id, args.text.len())
+                    .await;
+                Ok(tool_ok(json!({"ok": true, "id": args.id})))
+            }
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    /// Emit a Fleet-Inbox audit row; `payload_blake3` carries the question id so
+    /// the row joins to the decision log.
+    async fn audit_question(&self, kind: AuditKind, id: &str, payload_len: usize) {
+        self.state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind,
+                caller_addr: "mcp",
+                caller_pane_id: None,
+                target_pane_id: None,
+                role: None,
+                payload_len: Some(payload_len),
+                payload_blake3: Some(blake3_hex(id.as_bytes())),
+                guard_rejection: None,
+            })
+            .await;
     }
 
     #[tool(

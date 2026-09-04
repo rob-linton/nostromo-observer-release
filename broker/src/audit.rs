@@ -27,6 +27,11 @@ pub enum AuditKind {
     /// B3: the controller asked the broker to stop a worker (a `Kill` sent down
     /// the target pane's channel). target = the pane_id.
     StopWorker,
+    /// H16 Fleet Inbox: a question was asked / answered / acked. `payload_blake3`
+    /// carries the question id so the row can be joined to the decision log.
+    QuestionAsked,
+    QuestionAnswered,
+    QuestionAcked,
 }
 
 #[derive(Debug, Serialize)]

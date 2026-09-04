@@ -74,6 +74,11 @@ pub struct AppStateInner {
     /// `GET /summary` (H5). `ArcSwap` so reads are lock-free (same pattern as
     /// `PaneState.topic`, `registry.rs:207`). `Null` until the first tick reports.
     pub harness_summary: ArcSwap<serde_json::Value>,
+
+    /// The Fleet-Inbox question store (H16). Persisted to
+    /// `~/.nostromo-review-term/questions.json`; guarded by a Mutex so the MCP tools,
+    /// the HTTP routes and (later) the Slack timer serialize load/mutate/save.
+    pub questions: Mutex<crate::questions::QuestionStore>,
 }
 
 impl std::ops::Deref for AppState {
@@ -130,6 +135,7 @@ impl AppState {
                 slack,
                 slots: Mutex::new(slots),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
+                questions: Mutex::new(crate::questions::QuestionStore::load()),
             }),
         })
     }
@@ -159,6 +165,7 @@ impl AppState {
                 slack: crate::slack::Slack::disabled(),
                 slots: Mutex::new(crate::slots::SlotStore::default()),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
+                questions: Mutex::new(crate::questions::QuestionStore::default()),
             }),
         }
     }

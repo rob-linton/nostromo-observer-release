@@ -397,6 +397,36 @@ fn is_secret_shaped(t: &str) -> bool {
         .any(|p| t.len() > p.len() && t.starts_with(p))
 }
 
+/// The keystroke oracle for a **terminal** answer (§9.6.1): the broker accepts
+/// `answer_question` only when a human was at the XO pane within the last 10
+/// minutes (`user_active`, or a `last_term_to_server` frame that recent), so a
+/// prompt suggestion or a hallucinated "the operator said GO" can never close a
+/// question. A `high`-severity answer additionally requires `quoted_operator_text`
+/// to be present verbatim in the pane's text ring. Pure so it is directly testable.
+pub const TERMINAL_ANSWER_WINDOW_MS: i64 = 10 * 60 * 1000;
+
+pub fn terminal_answer_ok(
+    now_ms: i64,
+    last_term_to_server_ms: i64,
+    user_active: bool,
+    severity: Severity,
+    quoted_operator_text: Option<&str>,
+    pane_text: &str,
+) -> Result<(), String> {
+    let human_recent =
+        user_active || (now_ms - last_term_to_server_ms) <= TERMINAL_ANSWER_WINDOW_MS;
+    if !human_recent {
+        return Err("no-human-keystroke".to_string());
+    }
+    if severity == Severity::High {
+        match quoted_operator_text {
+            Some(q) if !q.trim().is_empty() && pane_text.contains(q) => {}
+            _ => return Err("high-severity-needs-quoted-operator-text".to_string()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +532,45 @@ mod tests {
         assert!(r.contains("token") && r.contains("and") && r.contains("done"), "prose kept: {r}");
         // A bare "nk1" (no payload) is not redacted (avoids over-eager matches).
         assert_eq!(redact("nk1"), "nk1");
+    }
+
+    #[test]
+    fn terminal_oracle_requires_recent_human_and_quote_for_high() {
+        let now = 1_000_000;
+        let recent = now - 60_000; // 1 min ago
+        let stale = now - (TERMINAL_ANSWER_WINDOW_MS + 1);
+        let mut checked = 0;
+
+        // Routine: a recent term frame is enough.
+        assert!(terminal_answer_ok(now, recent, false, Severity::Routine, None, "").is_ok());
+        checked += 1;
+        // Routine: user_active is enough even with a stale frame.
+        assert!(terminal_answer_ok(now, stale, true, Severity::Routine, None, "").is_ok());
+        checked += 1;
+        // No human keystroke at all -> refused.
+        assert_eq!(
+            terminal_answer_ok(now, stale, false, Severity::Routine, None, ""),
+            Err("no-human-keystroke".to_string())
+        );
+        checked += 1;
+        // High severity needs quoted operator text present verbatim in the pane.
+        assert_eq!(
+            terminal_answer_ok(now, recent, true, Severity::High, None, "operator said GO run 11"),
+            Err("high-severity-needs-quoted-operator-text".to_string())
+        );
+        checked += 1;
+        assert_eq!(
+            terminal_answer_ok(now, recent, true, Severity::High, Some("GO run 11"), "the operator said GO run 11 now"),
+            Ok(())
+        );
+        checked += 1;
+        // High severity with a quote NOT in the pane text -> refused.
+        assert_eq!(
+            terminal_answer_ok(now, recent, true, Severity::High, Some("GO run 99"), "operator said GO run 11"),
+            Err("high-severity-needs-quoted-operator-text".to_string())
+        );
+        checked += 1;
+
+        assert_eq!(checked, 6, "non-vacuity: every oracle branch exercised");
     }
 }
