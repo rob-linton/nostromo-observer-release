@@ -77,12 +77,31 @@ output (typically ~3 seconds post-spawn). Sends to non-ready panes are
 refused with `not-ready`. Prevents the orchestrator from typing into
 Claude's startup sequence.
 
+### Console driver lease + double-Ctrl-C guard (H7, added 2026-09-04)
+
+A remote **console** (Flag Bridge) types into a pane by proxying `/panes/:id/input`
++ `/control` through the bridge, which stamps `origin{kind,client_id,label}`
+server-side (H9) — a client can't forge it (the routes require the broker bearer
+and the bridge deserialises typed bodies). A **human** console write takes a 60 s
+**driver lease** on the pane (`console_active`), renewed per keystroke and
+released on disarm/switch/socket-close (or lapse); while it holds, **any other
+console and the MCP controller are refused `console-active`**, so `/tick` never
+types over a live console operator (it treats `console_active` exactly like
+`user_active`). For 5 min after the last human keystroke the bus withholds its
+300 ms auto-Enter (the dormant-buffer hazard). `submit:true` makes the broker
+send the separated Enter itself (audited `submitted`) so a text-then-Enter pair
+can't be split by a dropped hop. A **second `C-c` to any pty pane within 5 s** is
+refused `double-ctrl-c` unless `confirm_exit:true` (a double Ctrl-C exits Claude
+Code). Origins are recorded in the audit (`caller_addr` = `console:<client_id>`);
+the code/credential are never logged.
+
 ### Guard precedence
 
 When multiple guards apply, refusal returns the first match in this order:
-`role` → `inactive-controller` → `paused` → `user_active` → `ready`.
-Returns the most-actionable error first so the controller stops retrying
-on a clearly-blocked pane.
+`role` → `inactive-controller` → `paused` → `user_active` → `console_active`
+→ `ready`. Returns the most-actionable error first so the controller stops
+retrying on a clearly-blocked pane. (`double-ctrl-c` is a separate, key-specific
+refusal raised by the control handlers, not part of this precedence chain.)
 
 ### Audit log
 

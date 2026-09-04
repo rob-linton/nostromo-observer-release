@@ -153,7 +153,7 @@ pub async fn run_model_relay(state: AppState) {
             // Respect the same guard precedence as send_input/bus delivery. A
             // guarded worker keeps NO `pushed` entry for M, so it's retried next
             // tick until it clears its guards.
-            if check_send_guards(&state.registry, &w, None, false).is_err() {
+            if check_send_guards(&state.registry, &w, None, false, None).is_err() {
                 continue;
             }
             if w

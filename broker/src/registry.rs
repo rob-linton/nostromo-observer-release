@@ -20,6 +20,21 @@ const RING_RAW_MAX_ITEMS: usize = 8192;
 const RING_TEXT_MAX_BYTES: usize = 1024 * 1024;
 const RING_TEXT_MAX_LINES: usize = 5000;
 const USER_ACTIVE_WINDOW_MS: i64 = 60_000;
+/// H7 (S4.3): a human-origin console send takes a 60 s driver lease on a pane,
+/// renewed by each keystroke while that console is armed. While it holds, other
+/// consoles and the MCP controller are refused `console-active` (so `/tick` never
+/// types over a live remote operator). It also auto-expires, so a dropped console
+/// never holds a pane hostage even without an explicit release.
+const CONSOLE_ACTIVE_WINDOW_MS: i64 = 60_000;
+/// H7 (S4.3): for this long after the LAST human keystroke on a pane (local term
+/// user OR a console human write), bus deliveries are made WITHOUT the 300 ms
+/// auto-Enter — the dormant-buffer hazard window (a human may have a half-typed,
+/// unsubmitted line that a stray Enter would submit). Distinct from, and longer
+/// than, the 60 s driver lease.
+const HUMAN_KEYSTROKE_NO_AUTOENTER_MS: i64 = 5 * 60 * 1000;
+/// H7 (S4.3): a second `C-c` to any pty pane within this window is refused unless
+/// `confirm_exit:true` — a double Ctrl-C at an idle prompt exits Claude Code.
+const DOUBLE_CTRL_C_WINDOW_MS: i64 = 5_000;
 const PANE_PURGE_AFTER_DISCONNECT_MS: i64 = 5 * 60 * 1000;
 const WS_CHANNEL_BUFFER: usize = 1024;
 /// Capacity of the per-pane raw-output broadcast channel. Each item is one
@@ -173,6 +188,20 @@ pub struct PaneState {
     /// transcript from `ring_raw` instead of `screen_text`. Set at register.
     pub headless: AtomicBool,
     pub user_active_until_ms: AtomicI64,
+    /// H7 (S4.3): the driver lease. A human-origin console send sets
+    /// `console_active_until_ms = now + 60 s` and records the holder's
+    /// `client_id` in `console_active_client`; the holder renews per keystroke,
+    /// every other caller is refused `console-active`. Released on lease lapse,
+    /// or explicitly on disarm/target-switch/socket-close via the console-lease
+    /// route. `0` / `None` = no live lease.
+    pub console_active_until_ms: AtomicI64,
+    pub console_active_client: ArcSwapOption<String>,
+    /// H7 (S4.3): epoch ms of the last HUMAN keystroke on this pane (local term
+    /// user OR console human write) — drives the 5 min no-auto-Enter window.
+    pub last_human_keystroke_at_ms: AtomicI64,
+    /// H7 (S4.3): epoch ms of the last `C-c` sent to this pane — drives the
+    /// double-Ctrl-C guard. `0` = none yet.
+    pub last_ctrl_c_at_ms: AtomicI64,
 
     pub last_activity_at_ms: AtomicI64,
     /// Last time the broker received ANY message from the term over the
@@ -259,6 +288,10 @@ impl PaneState {
             visible: AtomicBool::new(true),
             headless: AtomicBool::new(false),
             user_active_until_ms: AtomicI64::new(0),
+            console_active_until_ms: AtomicI64::new(0),
+            console_active_client: ArcSwapOption::from(None),
+            last_human_keystroke_at_ms: AtomicI64::new(0),
+            last_ctrl_c_at_ms: AtomicI64::new(0),
             last_activity_at_ms: AtomicI64::new(now),
             last_term_to_server_at_ms: AtomicI64::new(now),
             disconnected_at_ms: AtomicI64::new(0),
@@ -285,7 +318,74 @@ impl PaneState {
     pub fn mark_user_active(&self) {
         self.user_active_until_ms
             .store(now_millis() + USER_ACTIVE_WINDOW_MS, Ordering::Relaxed);
+        // A local-terminal user keystroke is a human keystroke — it opens the
+        // 5 min no-auto-Enter window too (H7).
+        self.mark_human_keystroke();
         self.bump_activity();
+    }
+
+    // ---- H7 (S4.3): console driver lease + human-keystroke window + double-C-c
+
+    /// True while a console holds a live driver lease on this pane.
+    pub fn is_console_active(&self) -> bool {
+        self.console_active_until_ms.load(Ordering::Relaxed) > now_millis()
+    }
+
+    /// The live lease as `(until_ms, client_id)`, or `None` if none / lapsed.
+    pub fn console_lease(&self) -> Option<(i64, String)> {
+        let until = self.console_active_until_ms.load(Ordering::Relaxed);
+        if until <= now_millis() {
+            return None;
+        }
+        self.console_active_client
+            .load_full()
+            .map(|c| (until, (*c).clone()))
+    }
+
+    /// Take/renew the 60 s driver lease for `client_id` (a human console write).
+    pub fn mark_console_active(&self, client_id: &str) {
+        self.console_active_client
+            .store(Some(Arc::new(client_id.to_string())));
+        self.console_active_until_ms
+            .store(now_millis() + CONSOLE_ACTIVE_WINDOW_MS, Ordering::Relaxed);
+    }
+
+    /// Explicitly release the lease (disarm / target switch / socket close).
+    /// Only the current holder may release it; returns whether it was released.
+    pub fn release_console_lease(&self, client_id: &str) -> bool {
+        match self.console_lease() {
+            Some((_, holder)) if holder == client_id => {
+                self.console_active_until_ms.store(0, Ordering::Relaxed);
+                self.console_active_client.store(None);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Record a human keystroke on this pane (local term user OR console write).
+    pub fn mark_human_keystroke(&self) {
+        self.last_human_keystroke_at_ms
+            .store(now_millis(), Ordering::Relaxed);
+    }
+
+    /// True inside the 5 min no-auto-Enter window after the last human keystroke.
+    pub fn in_human_keystroke_window(&self) -> bool {
+        let last = self.last_human_keystroke_at_ms.load(Ordering::Relaxed);
+        last > 0 && now_millis().saturating_sub(last) < HUMAN_KEYSTROKE_NO_AUTOENTER_MS
+    }
+
+    /// True if a `C-c` was sent to this pane within the last 5 s (a *second*
+    /// C-c that would exit Claude Code). Does not mutate state.
+    pub fn is_recent_ctrl_c(&self) -> bool {
+        let last = self.last_ctrl_c_at_ms.load(Ordering::Relaxed);
+        last > 0 && now_millis().saturating_sub(last) < DOUBLE_CTRL_C_WINDOW_MS
+    }
+
+    /// Record that a `C-c` was just sent to this pane.
+    pub fn mark_ctrl_c(&self) {
+        self.last_ctrl_c_at_ms
+            .store(now_millis(), Ordering::Relaxed);
     }
 
     pub fn bump_activity(&self) {
@@ -495,6 +595,7 @@ pub fn check_send_guards(
     target: &PaneState,
     caller_pane_id: Option<PaneId>,
     allow_controller: bool,
+    caller_console_client: Option<&str>,
 ) -> Result<(), GuardRejection> {
     // 1. role — the orchestration loop (MCP send_input/send_control) and bus
     // delivery must NEVER inject into a controller, so refusing role=Controller is
@@ -536,7 +637,22 @@ pub fn check_send_guards(
             until_ms: target.user_active_until_ms.load(Ordering::Relaxed),
         });
     }
-    // 5. ready
+    // 5. console-active (H7/S4.3) — a remote console holds a 60 s driver lease.
+    // The lease HOLDER renews (its own keystrokes pass); every other caller —
+    // another console, and the MCP controller (which carries no console client
+    // id, so `caller_console_client == None`) — is refused, so `/tick` never
+    // types over a live console operator. `allow_controller` does NOT bypass
+    // this (same as `user_active`: it's a real human at a keyboard).
+    if let Some((until_ms, holder)) = target.console_lease() {
+        let is_holder = caller_console_client == Some(holder.as_str());
+        if !is_holder {
+            return Err(GuardRejection::ConsoleActive {
+                until_ms,
+                client: Some(holder),
+            });
+        }
+    }
+    // 6. ready
     if !target.ready.load(Ordering::Relaxed) {
         return Err(GuardRejection::NotReady);
     }
@@ -573,7 +689,7 @@ mod tests {
         r.insert(w.clone());
         r.insert(c.clone());
         // send_input target=controller -> role rejection
-        let res = check_send_guards(&r, &c, None, false);
+        let res = check_send_guards(&r, &c, None, false, None);
         assert!(matches!(res, Err(GuardRejection::Role { .. })));
     }
 
@@ -586,28 +702,28 @@ mod tests {
         // (ready=false by default), so it must NOT pass yet.
         assert!(
             matches!(
-                check_send_guards(&r, &c, None, true),
+                check_send_guards(&r, &c, None, true, None),
                 Err(GuardRejection::NotReady)
             ),
             "allow_controller must NOT bypass the readiness guard"
         );
         c.ready.store(true, Ordering::Relaxed);
         // ready + not paused + not user-active -> passes through to the controller.
-        assert!(check_send_guards(&r, &c, None, true).is_ok());
+        assert!(check_send_guards(&r, &c, None, true, None).is_ok());
         // paused IS bypassed by allow_controller (a controller is routinely paused).
         c.paused.store(true, Ordering::Relaxed);
         assert!(
-            check_send_guards(&r, &c, None, true).is_ok(),
+            check_send_guards(&r, &c, None, true, None).is_ok(),
             "allow_controller must bypass the paused guard"
         );
         // ...but without the flag, the controller is still refused (role fires first).
-        assert!(check_send_guards(&r, &c, None, false).is_err());
+        assert!(check_send_guards(&r, &c, None, false, None).is_err());
         c.paused.store(false, Ordering::Relaxed);
         // user_active is NEVER bypassed — never type over a live human.
         c.mark_user_active();
         assert!(
             matches!(
-                check_send_guards(&r, &c, None, true),
+                check_send_guards(&r, &c, None, true, None),
                 Err(GuardRejection::UserActive { .. })
             ),
             "allow_controller must NOT bypass user_active"
@@ -621,7 +737,7 @@ mod tests {
         r.insert(w.clone());
         w.ready.store(true, Ordering::Relaxed);
         w.paused.store(true, Ordering::Relaxed);
-        let res = check_send_guards(&r, &w, None, false);
+        let res = check_send_guards(&r, &w, None, false, None);
         assert!(matches!(res, Err(GuardRejection::Paused)));
     }
 
@@ -632,7 +748,7 @@ mod tests {
         r.insert(w.clone());
         w.ready.store(true, Ordering::Relaxed);
         w.mark_user_active();
-        let res = check_send_guards(&r, &w, None, false);
+        let res = check_send_guards(&r, &w, None, false, None);
         assert!(matches!(res, Err(GuardRejection::UserActive { .. })));
     }
 
@@ -642,7 +758,7 @@ mod tests {
         let w = mk_pane(Role::Worker, "w1");
         r.insert(w.clone());
         // ready=false by default
-        let res = check_send_guards(&r, &w, None, false);
+        let res = check_send_guards(&r, &w, None, false, None);
         assert!(matches!(res, Err(GuardRejection::NotReady)));
     }
 
@@ -652,8 +768,139 @@ mod tests {
         let w = mk_pane(Role::Worker, "w1");
         r.insert(w.clone());
         w.ready.store(true, Ordering::Relaxed);
-        let res = check_send_guards(&r, &w, None, false);
+        let res = check_send_guards(&r, &w, None, false, None);
         assert!(res.is_ok());
+    }
+
+    // ---- H7 (S4.3): console driver lease + guard both-halves ----
+
+    #[test]
+    fn console_lease_blocks_other_callers_but_holder_renews() {
+        let r = Registry::new();
+        let w = mk_pane(Role::Worker, "w1");
+        r.insert(w.clone());
+        w.ready.store(true, Ordering::Relaxed);
+        // A human console write took the lease.
+        w.mark_console_active("console-A");
+        assert!(w.is_console_active());
+        assert_eq!(w.console_lease().map(|(_, c)| c), Some("console-A".to_string()));
+        // (deny) another console is refused console-active…
+        assert!(matches!(
+            check_send_guards(&r, &w, None, false, Some("console-B")),
+            Err(GuardRejection::ConsoleActive { .. })
+        ));
+        // …and the MCP controller (no console client) is refused too — this is
+        // the guard that stops /tick typing over a live console operator.
+        assert!(matches!(
+            check_send_guards(&r, &w, None, false, None),
+            Err(GuardRejection::ConsoleActive { .. })
+        ));
+        // allow_controller does NOT bypass it (a real human at a keyboard).
+        assert!(matches!(
+            check_send_guards(&r, &w, None, true, None),
+            Err(GuardRejection::ConsoleActive { .. })
+        ));
+        // (preserve) the lease HOLDER passes and renews.
+        assert!(check_send_guards(&r, &w, None, false, Some("console-A")).is_ok());
+    }
+
+    #[test]
+    fn normal_worker_write_does_not_mark_console_active() {
+        // A worker pane with no console write must NOT be console-active — a
+        // send with no console origin (the orchestrator / an agent) passes and
+        // never falsely trips the console guard.
+        let r = Registry::new();
+        let w = mk_pane(Role::Worker, "w1");
+        r.insert(w.clone());
+        w.ready.store(true, Ordering::Relaxed);
+        assert!(!w.is_console_active());
+        assert!(w.console_lease().is_none());
+        assert!(check_send_guards(&r, &w, None, false, None).is_ok());
+        // An agent-origin path never calls mark_console_active, so it stays clear
+        // even after a send.
+        w.bump_activity();
+        assert!(!w.is_console_active());
+    }
+
+    #[test]
+    fn console_lease_expires_and_frees_the_pane() {
+        let r = Registry::new();
+        let w = mk_pane(Role::Worker, "w1");
+        r.insert(w.clone());
+        w.ready.store(true, Ordering::Relaxed);
+        w.mark_console_active("console-A");
+        // Force the lease into the past (simulate 60 s elapsed with no renewal).
+        w.console_active_until_ms
+            .store(now_millis() - 1, Ordering::Relaxed);
+        assert!(!w.is_console_active(), "a lapsed lease must not hold the pane");
+        assert!(w.console_lease().is_none());
+        // A dropped console never holds a pane hostage — the guard is clear.
+        assert!(check_send_guards(&r, &w, None, false, None).is_ok());
+    }
+
+    #[test]
+    fn console_release_only_by_holder() {
+        let w = mk_pane(Role::Worker, "w1");
+        w.mark_console_active("console-A");
+        assert!(!w.release_console_lease("console-B"), "non-holder cannot release");
+        assert!(w.is_console_active());
+        assert!(w.release_console_lease("console-A"), "holder releases");
+        assert!(!w.is_console_active());
+    }
+
+    #[test]
+    fn guard_precedence_user_active_beats_console_active() {
+        // user_active is checked before console_active; a lease held by someone
+        // else must not mask the more-specific "a local human is at THIS keyboard".
+        let r = Registry::new();
+        let w = mk_pane(Role::Worker, "w1");
+        r.insert(w.clone());
+        w.ready.store(true, Ordering::Relaxed);
+        w.mark_console_active("console-A");
+        w.mark_user_active();
+        assert!(matches!(
+            check_send_guards(&r, &w, None, false, None),
+            Err(GuardRejection::UserActive { .. })
+        ));
+    }
+
+    #[test]
+    fn guard_console_active_beats_not_ready() {
+        // console_active is checked before ready, so a live console lease on a
+        // not-yet-ready pane still reports console-active (the actionable reason).
+        let r = Registry::new();
+        let w = mk_pane(Role::Worker, "w1");
+        r.insert(w.clone());
+        // ready=false by default.
+        w.mark_console_active("console-A");
+        assert!(matches!(
+            check_send_guards(&r, &w, None, false, None),
+            Err(GuardRejection::ConsoleActive { .. })
+        ));
+    }
+
+    #[test]
+    fn double_ctrl_c_window_and_human_keystroke_window() {
+        let w = mk_pane(Role::Worker, "w1");
+        // Double-C-c: none yet, then a fresh one is "recent".
+        assert!(!w.is_recent_ctrl_c());
+        w.mark_ctrl_c();
+        assert!(w.is_recent_ctrl_c(), "a C-c just sent is recent (2nd would exit)");
+        // Age it past the 5 s window → no longer recent (a later single C-c is fine).
+        w.last_ctrl_c_at_ms
+            .store(now_millis() - (DOUBLE_CTRL_C_WINDOW_MS + 1), Ordering::Relaxed);
+        assert!(!w.is_recent_ctrl_c());
+
+        // Human-keystroke (no-auto-Enter) window.
+        assert!(!w.in_human_keystroke_window(), "no keystroke yet");
+        w.mark_human_keystroke();
+        assert!(w.in_human_keystroke_window());
+        w.last_human_keystroke_at_ms
+            .store(now_millis() - (HUMAN_KEYSTROKE_NO_AUTOENTER_MS + 1), Ordering::Relaxed);
+        assert!(!w.in_human_keystroke_window(), "window closes after 5 min");
+        // A local-terminal user keystroke also opens the window (H7).
+        w.mark_user_active();
+        assert!(w.in_human_keystroke_window());
     }
 
     /// Wire freeze (Flag Bridge — MASTER_PLAN §3 decision 3 and §7 "Wire freeze"):

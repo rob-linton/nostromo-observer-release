@@ -63,6 +63,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/panes/:id/scrollback", get(pane_scrollback))
         .route("/panes/:id/input", post(pane_input))
         .route("/panes/:id/control", post(pane_control))
+        .route("/panes/:id/console-lease", post(pane_console_lease))
         .route("/panes/:id/paused", post(pane_paused))
         .route("/panes/:id/visible", post(pane_visible))
         .route("/panes/:id/topic", post(pane_topic))
@@ -333,7 +334,7 @@ async fn audit_pairing_as(state: &AppState, kind: AuditKind, caller: &'static st
             payload_len: None,
             // The kid / client_id — NEVER the code or credential (G-3).
             payload_blake3: Some(blake3_hex(id.as_bytes())),
-            guard_rejection: None,
+            guard_rejection: None, submitted: None,
         })
         .await;
 }
@@ -695,6 +696,47 @@ mod pairing_route_tests {
         let _ = build_router(crate::state::AppState::for_test());
     }
 
+    // H7 (S4.3): the double-C-c guard keys off this; it must catch every wire
+    // spelling of Ctrl-C and nothing else.
+    #[test]
+    fn is_ctrl_c_matches_every_spelling_only() {
+        let mut checked = 0;
+        for k in ["C-c", "c-c", "  C-C ", "ctrl-c", "Ctrl+C", "^c"] {
+            assert!(is_ctrl_c(k), "{k:?} must be recognised as Ctrl-C");
+            checked += 1;
+        }
+        for k in ["C-d", "esc", "enter", "c", "cc", ""] {
+            assert!(!is_ctrl_c(k), "{k:?} must NOT be Ctrl-C");
+            checked += 1;
+        }
+        assert_eq!(checked, 12, "non-vacuity: every case exercised");
+    }
+
+    // H7 (S4.3): only a HUMAN console origin drives the lease/attribution; an
+    // agent/system origin (or none) takes no lease and keeps the loopback addr.
+    #[test]
+    fn origin_console_client_and_audit_addr() {
+        let human = Some(Origin {
+            kind: OriginKind::Human,
+            client_id: Some("nkc-7".into()),
+            label: Some("review-phone".into()),
+            ip: None,
+        });
+        assert_eq!(human.as_ref().unwrap().console_client(), Some("nkc-7"));
+        assert_eq!(origin_caller_addr(&human), "console:nkc-7");
+
+        // Agent origin: no lease, loopback addr (the orchestrator's own path).
+        let agent = Some(Origin {
+            kind: OriginKind::Agent,
+            client_id: Some("nkc-7".into()),
+            label: None,
+            ip: None,
+        });
+        assert_eq!(agent.as_ref().unwrap().console_client(), None);
+        assert_eq!(origin_caller_addr(&agent), "127.0.0.1");
+        assert_eq!(origin_caller_addr(&None), "127.0.0.1");
+    }
+
     #[test]
     fn resolve_endpoint_prefers_announce_and_refuses_bad() {
         // A bridge-announced ip:port with tls is used verbatim.
@@ -764,7 +806,7 @@ async fn panes_register(
             role: Some(role_str(body.role)),
             payload_len: None,
             payload_blake3: None,
-            guard_rejection: None,
+            guard_rejection: None, submitted: None,
         })
         .await;
 
@@ -807,7 +849,7 @@ async fn panes_reconnect(
             role: Some(role_str(pane.role)),
             payload_len: None,
             payload_blake3: None,
-            guard_rejection: None,
+            guard_rejection: None, submitted: None,
         })
         .await;
     Ok(Json(ReconnectResponse {
@@ -903,6 +945,77 @@ async fn pane_scrollback(
 
 // ----- /panes/:id/input ---------------------------------------------------
 
+/// H7 (S4.3): the provenance of an input/control send. The BRIDGE stamps this
+/// server-side from the authenticated console peer (H9, w2) — a client can't
+/// forge it because the `/input`+`/control` routes require the broker bearer and
+/// the bridge deserialises into typed bodies. A `human` origin with a
+/// `client_id` takes the 60 s driver lease + opens the 5 min no-auto-Enter
+/// window; `agent`/`system` origins take no lease.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OriginKind {
+    Human,
+    Agent,
+    System,
+}
+
+impl Default for OriginKind {
+    fn default() -> Self {
+        OriginKind::Agent
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Origin {
+    #[serde(default)]
+    kind: OriginKind,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // recorded for future ip-scoped attribution; not read yet
+    ip: Option<String>,
+}
+
+impl Origin {
+    /// The console `client_id` iff this is a human console origin — the value
+    /// that drives the driver lease + the console-active guard. `agent`/`system`
+    /// origins return `None` (they take no lease).
+    fn console_client(&self) -> Option<&str> {
+        match self.kind {
+            OriginKind::Human => self.client_id.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// The `caller_addr` recorded in the audit for a console-origin write — carries
+/// `origin.client_id` (DoD: "audit rows carry origin.client_id"). Non-console
+/// writes keep the loopback address.
+fn origin_caller_addr(origin: &Option<Origin>) -> String {
+    match origin.as_ref().and_then(Origin::console_client) {
+        Some(cid) => format!("console:{cid}"),
+        None => "127.0.0.1".to_string(),
+    }
+}
+
+/// The NOSTROMO-LINK traffic-log `from` label for a send. A console-origin write
+/// reads `console:<label|client_id>` (DoD); otherwise fall back to the active
+/// controller's label (unchanged behaviour).
+fn origin_feed_from(state: &AppState, origin: &Option<Origin>) -> String {
+    if let Some(o) = origin.as_ref() {
+        if let Some(cid) = o.console_client() {
+            return format!("console:{}", o.label.as_deref().unwrap_or(cid));
+        }
+    }
+    state
+        .registry
+        .active_controller()
+        .map(|c| c.label.clone())
+        .unwrap_or_else(|| "controller".into())
+}
+
 #[derive(Debug, Deserialize)]
 struct InputBody {
     text: String,
@@ -915,6 +1028,15 @@ struct InputBody {
     /// this, so it still cannot inject into a controller.
     #[serde(default)]
     allow_controller: bool,
+    /// H7 (S4.3): the send's provenance (bridge-stamped for a console write).
+    #[serde(default)]
+    origin: Option<Origin>,
+    /// H7 (S4.3): the broker sends the separated Enter itself (300 ms after the
+    /// text, guard-re-checked) rather than gluing a CR the term must split — so a
+    /// text-then-Enter pair can't be split by a dropped hop. Overrides
+    /// `press_enter` (they would otherwise double-submit). Audited as `submitted`.
+    #[serde(default)]
+    submit: bool,
 }
 
 fn default_true() -> bool {
@@ -927,20 +1049,35 @@ async fn pane_input(
     Json(body): Json<InputBody>,
 ) -> AppResult<Json<Value>> {
     let pane = resolve_pane(&state, &id)?;
+    // H7: a human console origin carries the lease-holder id; the guard lets the
+    // holder renew but refuses another console / the MCP controller.
+    let caller_console = body
+        .origin
+        .as_ref()
+        .and_then(Origin::console_client)
+        .map(str::to_string);
+    let caller_addr = origin_caller_addr(&body.origin);
 
-    if let Err(g) = check_send_guards(&state.registry, &pane, None, body.allow_controller) {
+    if let Err(g) = check_send_guards(
+        &state.registry,
+        &pane,
+        None,
+        body.allow_controller,
+        caller_console.as_deref(),
+    ) {
         state
             .audit
             .write(AuditRow {
                 ts: String::new(),
                 kind: AuditKind::GuardRejection,
-                caller_addr: "127.0.0.1",
+                caller_addr: &caller_addr,
                 caller_pane_id: None,
                 target_pane_id: Some(&pane.pane_id.to_string()),
                 role: Some(role_str(pane.role)),
                 payload_len: Some(body.text.len()),
                 payload_blake3: Some(blake3_hex(body.text.as_bytes())),
                 guard_rejection: Some(&g.to_string()),
+                submitted: None,
             })
             .await;
         return Err(AppError::Guard(g));
@@ -951,39 +1088,57 @@ async fn pane_input(
     let payload_len = payload.len();
     let feed_text = body.text.clone();
     let target_label = pane.label.clone();
+    // With `submit:true` the broker owns the Enter, so the text must NOT carry a
+    // glued CR (that would double-submit).
+    let press_enter = if body.submit { false } else { body.press_enter };
 
     pane.try_send(ServerToTerm::Input {
         text: body.text,
-        press_enter: body.press_enter,
+        press_enter,
     })
     .map_err(|_| AppError::PaneGone)?;
 
     pane.bump_activity();
+
+    // H7: a human console write takes/renews the 60 s driver lease and opens the
+    // 5 min no-auto-Enter window on this pane.
+    if let Some(cid) = caller_console.as_deref() {
+        pane.mark_console_active(cid);
+        pane.mark_human_keystroke();
+    }
+
+    // H7: `submit:true` — the broker sends the separated Enter itself, audited on
+    // this same row as `submitted`. The holder id lets the flush's guard re-check
+    // recognise the console as the lease holder rather than refuse itself.
+    let submitted = if body.submit {
+        crate::bus::schedule_submit_enter(&state, &pane, caller_console.clone());
+        Some(true)
+    } else {
+        None
+    };
 
     state
         .audit
         .write(AuditRow {
             ts: String::new(),
             kind: AuditKind::SendInput,
-            caller_addr: "127.0.0.1",
+            caller_addr: &caller_addr,
             caller_pane_id: None,
             target_pane_id: Some(&pane.pane_id.to_string()),
             role: Some(role_str(pane.role)),
             payload_len: Some(payload_len),
             payload_blake3: Some(payload_hash),
             guard_rejection: None,
+            submitted,
         })
         .await;
 
-    // Surface the nudge in the NOSTROMO-LINK traffic log (parity with MCP send_input).
-    let from = state
-        .registry
-        .active_controller()
-        .map(|c| c.label.clone())
-        .unwrap_or_else(|| "controller".into());
+    // Surface the nudge in the NOSTROMO-LINK traffic log (parity with MCP
+    // send_input); a console write reads `console:<label>` (H7).
+    let from = origin_feed_from(&state, &body.origin);
     crate::bus::record_injection(&state, from, "nudge".into(), feed_text, target_label).await;
 
-    Ok(Json(json!({ "ok": true, "bytes_written": payload_len })))
+    Ok(Json(json!({ "ok": true, "bytes_written": payload_len, "submitted": submitted })))
 }
 
 // ----- /panes/:id/control -------------------------------------------------
@@ -997,6 +1152,22 @@ struct ControlBody {
     /// `ready` still apply. Default false.
     #[serde(default)]
     allow_controller: bool,
+    /// H7 (S4.3): the send's provenance (bridge-stamped for a console write).
+    #[serde(default)]
+    origin: Option<Origin>,
+    /// H7 (S4.3): acknowledge that a second `C-c` within 5 s would EXIT Claude
+    /// Code; required to send it (otherwise refused `double-ctrl-c`).
+    #[serde(default)]
+    confirm_exit: bool,
+}
+
+/// H7 (S4.3): does this control key resolve to Ctrl-C? (the sequence that, sent
+/// twice at an idle prompt, exits Claude Code). Case/format tolerant.
+pub(crate) fn is_ctrl_c(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "c-c" | "ctrl-c" | "ctrl+c" | "^c"
+    )
 }
 
 async fn pane_control(
@@ -1005,20 +1176,55 @@ async fn pane_control(
     Json(body): Json<ControlBody>,
 ) -> AppResult<Json<Value>> {
     let pane = resolve_pane(&state, &id)?;
+    let caller_console = body
+        .origin
+        .as_ref()
+        .and_then(Origin::console_client)
+        .map(str::to_string);
+    let caller_addr = origin_caller_addr(&body.origin);
 
-    if let Err(g) = check_send_guards(&state.registry, &pane, None, body.allow_controller) {
+    if let Err(g) = check_send_guards(
+        &state.registry,
+        &pane,
+        None,
+        body.allow_controller,
+        caller_console.as_deref(),
+    ) {
         state
             .audit
             .write(AuditRow {
                 ts: String::new(),
                 kind: AuditKind::GuardRejection,
-                caller_addr: "127.0.0.1",
+                caller_addr: &caller_addr,
                 caller_pane_id: None,
                 target_pane_id: Some(&pane.pane_id.to_string()),
                 role: Some(role_str(pane.role)),
                 payload_len: None,
                 payload_blake3: None,
                 guard_rejection: Some(&g.to_string()),
+                submitted: None,
+            })
+            .await;
+        return Err(AppError::Guard(g));
+    }
+
+    // H7: refuse a SECOND C-c within 5 s unless the caller confirms the exit.
+    let cc = is_ctrl_c(&body.key);
+    if cc && pane.is_recent_ctrl_c() && !body.confirm_exit {
+        let g = crate::error::GuardRejection::DoubleCtrlC;
+        state
+            .audit
+            .write(AuditRow {
+                ts: String::new(),
+                kind: AuditKind::GuardRejection,
+                caller_addr: &caller_addr,
+                caller_pane_id: None,
+                target_pane_id: Some(&pane.pane_id.to_string()),
+                role: Some(role_str(pane.role)),
+                payload_len: None,
+                payload_blake3: None,
+                guard_rejection: Some(&g.to_string()),
+                submitted: None,
             })
             .await;
         return Err(AppError::Guard(g));
@@ -1028,23 +1234,80 @@ async fn pane_control(
     pane.try_send(ServerToTerm::Control { key: body.key })
         .map_err(|_| AppError::PaneGone)?;
     pane.bump_activity();
+    if cc {
+        pane.mark_ctrl_c();
+    }
+    // A human console control key renews the lease + human-keystroke window.
+    if let Some(cid) = caller_console.as_deref() {
+        pane.mark_console_active(cid);
+        pane.mark_human_keystroke();
+    }
 
     state
         .audit
         .write(AuditRow {
             ts: String::new(),
             kind: AuditKind::SendControl,
-            caller_addr: "127.0.0.1",
+            caller_addr: &caller_addr,
             caller_pane_id: None,
             target_pane_id: Some(&pane.pane_id.to_string()),
             role: Some(role_str(pane.role)),
             payload_len: Some(key.len()),
             payload_blake3: Some(blake3_hex(key.as_bytes())),
             guard_rejection: None,
+            submitted: None,
         })
         .await;
 
     Ok(Json(json!({ "ok": true })))
+}
+
+// ----- /panes/:id/console-lease (H7/S4.3) ---------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ConsoleLeaseBody {
+    client_id: String,
+    /// `heartbeat` renews the 60 s lease (an armed-but-idle console that isn't
+    /// typing keystrokes); `release` drops it (disarm / target switch / socket
+    /// close). Only the current holder may renew or release.
+    action: String,
+}
+
+/// `POST /panes/:id/console-lease` — the bridge→broker seam that lets a console
+/// hold its driver lease while armed-idle (heartbeat) and drop it immediately on
+/// disarm/switch/close (release), without waiting for the 60 s lapse. The
+/// per-keystroke renewal in `pane_input`/`pane_control` covers active typing;
+/// this covers the armed-idle and explicit-release cases. Guard-free by design
+/// (it only moves a pane's OWN lease and is bearer-authed like every route).
+async fn pane_console_lease(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ConsoleLeaseBody>,
+) -> AppResult<Json<Value>> {
+    let pane = resolve_pane(&state, &id)?;
+    match body.action.as_str() {
+        "heartbeat" | "arm" => {
+            // Renew only if free or already held by this client — never steal a
+            // live lease from another console.
+            match pane.console_lease() {
+                Some((_, holder)) if holder != body.client_id => {
+                    return Ok(Json(json!({
+                        "ok": false, "error": "console-active", "held_by": holder
+                    })));
+                }
+                _ => {
+                    pane.mark_console_active(&body.client_id);
+                    let (until, _) = pane.console_lease().unwrap_or((0, String::new()));
+                    Ok(Json(json!({ "ok": true, "console_active_until_ms": until })))
+                }
+            }
+        }
+        "release" => {
+            let released = pane.release_console_lease(&body.client_id);
+            Ok(Json(json!({ "ok": true, "released": released })))
+        }
+        other => Ok(Json(json!({ "ok": false, "error": format!("unknown action: {other}") }))),
+    }
 }
 
 // ----- /panes/:id/paused --------------------------------------------------
@@ -1079,7 +1342,7 @@ async fn pane_paused(
             role: Some(role_str(pane.role)),
             payload_len: body.reason.as_ref().map(|r| r.len()),
             payload_blake3: body.reason.as_ref().map(|r| blake3_hex(r.as_bytes())),
-            guard_rejection: None,
+            guard_rejection: None, submitted: None,
         })
         .await;
     Ok(Json(json!({ "ok": true, "paused": body.paused })))
@@ -1475,6 +1738,10 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
     let user_active_until_ms = p.user_active_until_ms.load(Ordering::Relaxed);
     let user_active = user_active_until_ms > now_millis();
     let dc_ms = p.disconnected_at_ms.load(Ordering::Relaxed);
+    // H7 (S4.3): expose the console driver lease so `/tick` can treat
+    // `console_active` like `user_active`, and w2's PaneSummary can carry
+    // `console_active_by` (H6/S2.5).
+    let console_lease = p.console_lease();
     json!({
         "pane_id": p.pane_id.to_string(),
         "role": role_str(p.role),
@@ -1488,6 +1755,9 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
         "headless": p.headless.load(Ordering::Relaxed),
         "user_active": user_active,
         "user_active_until_ms": if user_active_until_ms > 0 { Some(user_active_until_ms) } else { None },
+        "console_active": console_lease.is_some(),
+        "console_active_until_ms": console_lease.as_ref().map(|(u, _)| *u),
+        "console_active_by": console_lease.as_ref().map(|(_, c)| c.clone()),
         "started_at_ms": p.started_at_ms,
         "last_activity_at_ms": p.last_activity_at_ms.load(Ordering::Relaxed),
         "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),

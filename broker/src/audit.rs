@@ -52,6 +52,12 @@ pub struct AuditRow<'a> {
     pub payload_len: Option<usize>,
     pub payload_blake3: Option<String>,
     pub guard_rejection: Option<&'a str>,
+    /// H7 (S4.3): on a `SendInput` row with `submit:true`, whether the broker
+    /// committed to sending the separated Enter itself (so a text-then-Enter
+    /// pair can't be split by a dropped hop). `None` on rows where it doesn't
+    /// apply (skipped in the serialized JSON).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted: Option<bool>,
 }
 
 pub struct AuditLog {

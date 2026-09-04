@@ -225,7 +225,7 @@ pub async fn publish(
             role: None,
             payload_len: Some(env.payload.len()),
             payload_blake3: Some(blake3_hex(env.payload.as_bytes())),
-            guard_rejection: None,
+            guard_rejection: None, submitted: None,
         })
         .await;
 
@@ -367,7 +367,7 @@ pub async fn record_injection(
 /// Attempt a single immediate delivery. Returns true if the event reached the
 /// pane's channel (or was already acked); false if it should be queued.
 async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope) -> bool {
-    if check_send_guards(&state.registry, pane, None, false).is_err() {
+    if check_send_guards(&state.registry, pane, None, false, None).is_err() {
         return false;
     }
     // Already handled by this pane (e.g. a duplicate publish path) — nothing to do.
@@ -407,7 +407,16 @@ fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
     let pane = pane.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS)).await;
-        if check_send_guards(&state.registry, &pane, None, false).is_err() {
+        // H7 (S4.3): for 5 min after the last human keystroke on this pane, the
+        // bus NEVER auto-submits — a human may have a half-typed, unsubmitted
+        // line and a stray Enter would submit it (the dormant-buffer hazard).
+        // The delivery already happened; only the auto-Enter is withheld.
+        if pane.in_human_keystroke_window() {
+            tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
+                "bus enter-flush withheld: within human-keystroke window");
+            return;
+        }
+        if check_send_guards(&state.registry, &pane, None, false, None).is_err() {
             tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
                 "bus enter-flush skipped: guard blocked at fire time");
             return;
@@ -421,6 +430,50 @@ fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
                 tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
                     "bus enter-flush skipped: channel closed");
             }
+        }
+    });
+}
+
+/// H7 (S4.3): the `submit:true` Enter for a console `pane_input`. Unlike the bus
+/// auto-Enter, this is the console human's OWN explicit submit (its whole point
+/// is an atomic text-then-Enter that a dropped hop can't split), so it does NOT
+/// withhold on the human-keystroke window. It still re-checks the guards at fire
+/// time — passing the lease `holder` so the console's own submit is recognised as
+/// the lease holder rather than refused `console-active` by its own lease.
+pub fn schedule_submit_enter(state: &AppState, pane: &Arc<PaneState>, holder: Option<String>) {
+    let state = state.clone();
+    let pane = pane.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS)).await;
+        // A HUMAN console submit (holder present) is the operator's own explicit
+        // atomic line-send — it submits the text this request just wrote, so it
+        // proceeds through the human window. A NON-human `submit:true` (holder
+        // absent — an agent / origin-less HTTP caller) must still honour the
+        // dormant-buffer window: a human may have a half-typed line and this
+        // blind Enter would submit it (adversarial review, S4.3).
+        if holder.is_none() && pane.in_human_keystroke_window() {
+            tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
+                "submit-enter withheld: non-human submit within human-keystroke window");
+            return;
+        }
+        if check_send_guards(&state.registry, &pane, None, false, holder.as_deref()).is_err() {
+            tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
+                "submit-enter skipped: guard blocked at fire time");
+            return;
+        }
+        match pane.try_send(ServerToTerm::Control { key: "enter".into() }) {
+            Ok(()) => {
+                pane.bump_activity();
+                // Only a genuine HUMAN submit renews the human window — a
+                // non-human submit must NOT stamp the pane human-touched (that
+                // would falsely withhold later bus auto-Enters + misattribute).
+                if holder.is_some() {
+                    pane.mark_human_keystroke();
+                }
+                tracing::debug!(pane_id = %pane.pane_id, label = %pane.label, "submit-enter sent");
+            }
+            Err(_) => tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
+                "submit-enter skipped: channel closed"),
         }
     });
 }
@@ -458,7 +511,7 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
         }
     }
     // Re-check guards once before draining; if blocked, leave the queue intact.
-    if check_send_guards(&state.registry, pane, None, false).is_err() {
+    if check_send_guards(&state.registry, pane, None, false, None).is_err() {
         return;
     }
     let mut delivered_any = false;
@@ -510,7 +563,7 @@ async fn audit_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelop
             }),
             payload_len: Some(env.payload.len()),
             payload_blake3: Some(blake3_hex(env.payload.as_bytes())),
-            guard_rejection: None,
+            guard_rejection: None, submitted: None,
         })
         .await;
 }
@@ -855,6 +908,97 @@ mod tests {
         assert!(
             !frames.iter().any(is_enter),
             "no enter injected while the user is typing"
+        );
+    }
+
+    // S4.3 adversarial-review fixes: submit:true's broker-sent Enter must (a)
+    // withhold within the human window for a NON-human submit (dormant-buffer
+    // hazard), (b) proceed for a HUMAN console submit and stamp the window, and
+    // (c) NOT falsely stamp the pane human-touched for a non-human submit.
+    #[tokio::test(start_paused = true)]
+    async fn submit_enter_non_human_withheld_in_human_window() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = w.open_ws_channel();
+        w.mark_human_keystroke(); // a human has a possibly-dormant buffer
+        schedule_submit_enter(&state, &w, None); // agent / origin-less submit
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !drain(&mut rx).iter().any(is_enter),
+            "a non-human submit must NOT auto-Enter over a dormant human buffer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_enter_human_proceeds_and_marks_window() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = w.open_ws_channel();
+        schedule_submit_enter(&state, &w, Some("console-A".into()));
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            drain(&mut rx).iter().any(is_enter),
+            "a human console submit sends its own atomic Enter"
+        );
+        assert!(w.in_human_keystroke_window(), "a human submit stamps the window");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_enter_non_human_no_buffer_proceeds_without_marking() {
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = w.open_ws_channel();
+        // No human keystroke → no dormant buffer → the submit proceeds…
+        schedule_submit_enter(&state, &w, None);
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+        assert!(drain(&mut rx).iter().any(is_enter), "sends Enter when no human buffer exists");
+        // …but a non-human submit must never mark the pane human-touched.
+        assert!(
+            !w.in_human_keystroke_window(),
+            "a non-human submit must not falsely stamp a human keystroke"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enter_flush_withheld_within_human_keystroke_window() {
+        // H7 (S4.3): for 5 min after ANY human keystroke on a pane, the bus
+        // delivers but WITHHOLDS the auto-Enter (dormant-buffer hazard). Unlike
+        // the 60 s user_active guard, this is a broader window and blocks only
+        // the auto-submit, not the delivery.
+        let state = test_state();
+        let w = mk_worker(&state, "w1");
+        w.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = w.open_ws_channel();
+
+        // A human typed recently (e.g. a console write), but NOT within the 60 s
+        // user_active window — only the 5 min human-keystroke window is live.
+        w.mark_human_keystroke();
+
+        publish(
+            &state,
+            "controller".into(),
+            BusTarget::Pane(w.pane_id),
+            "k".into(),
+            "p".into(),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+
+        let frames = drain(&mut rx);
+        assert!(
+            frames.iter().any(|m| matches!(m, ServerToTerm::BusEvent { .. })),
+            "the bus text frame IS delivered inside the human window"
+        );
+        assert!(
+            !frames.iter().any(is_enter),
+            "but the auto-Enter is withheld within the human-keystroke window"
         );
     }
 

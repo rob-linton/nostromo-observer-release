@@ -62,6 +62,11 @@ pub struct SendControlArgs {
     pub pane_id: String,
     /// One of "C-c", "C-d", "esc", "enter".
     pub key: String,
+    /// H7 (S4.3): acknowledge that a second `C-c` to a pane within 5 s would EXIT
+    /// Claude Code; required to send that second C-c (else refused
+    /// `double-ctrl-c`). Default false.
+    #[serde(default)]
+    pub confirm_exit: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -247,6 +252,8 @@ impl TermBroker {
                 "paused": p.paused.load(Ordering::Relaxed),
                 "headless": headless,
                 "user_active": ua_until > now_millis(),
+                // H7 (S4.3): /tick treats console_active like user_active.
+                "console_active": p.is_console_active(),
                 "last_activity_at_ms": p.last_activity_at_ms.load(Ordering::Relaxed),
                 "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
                 "dropped_output_frames": p.dropped_output_frames.load(Ordering::Relaxed),
@@ -379,7 +386,7 @@ impl TermBroker {
         Parameters(args): Parameters<SendInputArgs>,
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
-        if let Err(g) = check_send_guards(&self.state.registry, &pane, None, false) {
+        if let Err(g) = check_send_guards(&self.state.registry, &pane, None, false, None) {
             self.audit_guard(
                 &pane.pane_id.to_string(),
                 &pane.role,
@@ -410,7 +417,7 @@ impl TermBroker {
                 role: Some(role_str(pane.role)),
                 payload_len: Some(payload_len),
                 payload_blake3: Some(payload_hash),
-                guard_rejection: None,
+                guard_rejection: None, submitted: None,
             })
             .await;
         // Surface the nudge in the NOSTROMO-LINK traffic log (most orchestrator
@@ -435,7 +442,7 @@ impl TermBroker {
         Parameters(args): Parameters<SendControlArgs>,
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
-        if let Err(g) = check_send_guards(&self.state.registry, &pane, None, false) {
+        if let Err(g) = check_send_guards(&self.state.registry, &pane, None, false, None) {
             self.audit_guard(
                 &pane.pane_id.to_string(),
                 &pane.role,
@@ -445,10 +452,22 @@ impl TermBroker {
             .await;
             return Ok(guard_to_result(g));
         }
+        // H7 (S4.3): refuse a SECOND C-c within 5 s unless confirmed — a double
+        // Ctrl-C exits Claude Code. Applies to the orchestrator's own sends too.
+        let cc = crate::routes::is_ctrl_c(&args.key);
+        if cc && pane.is_recent_ctrl_c() && !args.confirm_exit {
+            let g = crate::error::GuardRejection::DoubleCtrlC;
+            self.audit_guard(&pane.pane_id.to_string(), &pane.role, args.key.as_bytes(), &g)
+                .await;
+            return Ok(guard_to_result(g));
+        }
         let key = args.key.clone();
         pane.try_send(ServerToTerm::Control { key: args.key })
             .map_err(|e| McpError::internal_error(format!("send: {e}"), None))?;
         pane.bump_activity();
+        if cc {
+            pane.mark_ctrl_c();
+        }
         self.state
             .audit
             .write(AuditRow {
@@ -460,7 +479,7 @@ impl TermBroker {
                 role: Some(role_str(pane.role)),
                 payload_len: Some(key.len()),
                 payload_blake3: Some(blake3_hex(key.as_bytes())),
-                guard_rejection: None,
+                guard_rejection: None, submitted: None,
             })
             .await;
         Ok(CallToolResult::success(vec![Content::text(
@@ -491,7 +510,7 @@ impl TermBroker {
                 role: Some(role_str(pane.role)),
                 payload_len: args.reason.as_ref().map(|r| r.len()),
                 payload_blake3: args.reason.as_ref().map(|r| blake3_hex(r.as_bytes())),
-                guard_rejection: None,
+                guard_rejection: None, submitted: None,
             })
             .await;
         Ok(CallToolResult::success(vec![Content::text(
@@ -500,7 +519,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Cheap pre-flight: returns the live state of a pane (ready, paused, headless, user_active, user_active_until_ms, connected). For a headless worker also returns `headless_state` (starting/working/idle/error — the event-derived state to categorize it by). Use before send_input to avoid injecting into blocked panes, and to see whether a headless worker is idle (drive it) vs working (leave it)."
+        description = "Cheap pre-flight: returns the live state of a pane (ready, paused, headless, user_active, user_active_until_ms, console_active, console_active_until_ms, console_active_by, connected). `console_active` means a remote console holds a driver lease — treat it like `user_active` (do NOT send: /tick would type over a live console operator). For a headless worker also returns `headless_state` (starting/working/idle/error — the event-derived state to categorize it by). Use before send_input to avoid injecting into blocked panes, and to see whether a headless worker is idle (drive it) vs working (leave it)."
     )]
     async fn get_pane_status(
         &self,
@@ -508,6 +527,7 @@ impl TermBroker {
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
         let ua = pane.user_active_until_ms.load(Ordering::Relaxed);
+        let console_lease = pane.console_lease();
         let headless = pane.headless.load(Ordering::Relaxed);
         let mut body = json!({
             "pane_id": pane.pane_id.to_string(),
@@ -517,6 +537,11 @@ impl TermBroker {
             "headless": headless,
             "user_active": ua > now_millis(),
             "user_active_until_ms": if ua > 0 { Some(ua) } else { None },
+            // H7 (S4.3): the console driver lease, exposed so /tick treats
+            // console_active like user_active and can attribute the holder.
+            "console_active": console_lease.is_some(),
+            "console_active_until_ms": console_lease.as_ref().map(|(u, _)| *u),
+            "console_active_by": console_lease.as_ref().map(|(_, c)| c.clone()),
             "connected": pane.is_connected(),
             "bus_subscribed": pane.is_connected(),
             "last_bus_ack_id": pane.last_bus_ack_id.load(Ordering::Relaxed),
@@ -783,7 +808,7 @@ impl TermBroker {
                 role: None,
                 payload_len: Some(payload_len),
                 payload_blake3: Some(blake3_hex(id.as_bytes())),
-                guard_rejection: None,
+                guard_rejection: None, submitted: None,
             })
             .await;
     }
@@ -911,6 +936,17 @@ impl TermBroker {
                 json!({"ok": false, "error": "pane is user-active; not stopping"}).to_string(),
             )]));
         }
+        // H7 (S4.3): a live console driver lease is "a human is driving this pane"
+        // just like user_active — never kill a worker out from under a remote
+        // console operator. (This lifecycle path has its own guard, so the
+        // console-active check must be applied here explicitly, not just in
+        // check_send_guards.)
+        if let Some((_, holder)) = pane.console_lease() {
+            return Ok(CallToolResult::error(vec![Content::text(
+                json!({"ok": false, "error": "pane is console-active; not stopping", "console_active_by": holder})
+                    .to_string(),
+            )]));
+        }
         pane.try_send(ServerToTerm::Kill {})
             .map_err(|e| McpError::internal_error(format!("stop: {e}"), None))?;
         self.state
@@ -924,7 +960,7 @@ impl TermBroker {
                 role: Some(role_str(pane.role)),
                 payload_len: Some(0),
                 payload_blake3: Some(blake3_hex(b"")),
-                guard_rejection: None,
+                guard_rejection: None, submitted: None,
             })
             .await;
         Ok(CallToolResult::success(vec![Content::text(
@@ -982,7 +1018,7 @@ impl TermBroker {
                 role: Some(role_str(*role)),
                 payload_len: Some(payload.len()),
                 payload_blake3: Some(blake3_hex(payload)),
-                guard_rejection: Some(&g.to_string()),
+                guard_rejection: Some(&g.to_string()), submitted: None,
             })
             .await;
     }

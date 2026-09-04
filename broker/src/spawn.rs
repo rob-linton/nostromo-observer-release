@@ -91,7 +91,7 @@ pub async fn spawn_worker_impl(
             role: Some("worker"),
             payload_len: Some(label.len()),
             payload_blake3: Some(blake3_hex(label.as_bytes())),
-            guard_rejection: None,
+            guard_rejection: None, submitted: None,
         })
         .await;
 

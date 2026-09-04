@@ -29,7 +29,9 @@ pub enum AppError {
 }
 
 /// Server-side guard rejection. Precedence (per plan Operational invariants):
-/// role -> inactive-controller -> paused -> user_active -> ready.
+/// role -> inactive-controller -> paused -> user_active -> console_active -> ready.
+/// `DoubleCtrlC` is a separate, key-specific refusal raised by the control
+/// handlers (not part of the pane-state precedence chain).
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GuardRejection {
@@ -37,7 +39,13 @@ pub enum GuardRejection {
     InactiveController { active_pane_id: Option<String> },
     Paused,
     UserActive { until_ms: i64 },
+    /// H7 (S4.3): a remote console holds a live driver lease; another console or
+    /// the MCP controller is refused until it lapses or is released.
+    ConsoleActive { until_ms: i64, client: Option<String> },
     NotReady,
+    /// H7 (S4.3): a second `C-c` to a pty pane within 5 s without
+    /// `confirm_exit:true` (a double Ctrl-C exits Claude Code).
+    DoubleCtrlC,
 }
 
 impl std::fmt::Display for GuardRejection {
@@ -47,7 +55,9 @@ impl std::fmt::Display for GuardRejection {
             GuardRejection::InactiveController { .. } => write!(f, "inactive-controller"),
             GuardRejection::Paused => write!(f, "paused"),
             GuardRejection::UserActive { .. } => write!(f, "user-active"),
+            GuardRejection::ConsoleActive { .. } => write!(f, "console-active"),
             GuardRejection::NotReady => write!(f, "not-ready"),
+            GuardRejection::DoubleCtrlC => write!(f, "double-ctrl-c"),
         }
     }
 }
@@ -64,6 +74,8 @@ impl IntoResponse for AppError {
             AppError::Guard(g) => {
                 let status = match g {
                     GuardRejection::NotReady => StatusCode::GONE,
+                    // A double-C-c refusal is retryable with `confirm_exit:true`.
+                    GuardRejection::DoubleCtrlC => StatusCode::CONFLICT,
                     _ => StatusCode::FORBIDDEN,
                 };
                 (status, json!({ "error": g.to_string(), "detail": g }))
