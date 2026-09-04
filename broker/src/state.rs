@@ -91,6 +91,11 @@ pub struct AppStateInner {
     /// `~/.nostromo-review-term/pairing.json`; guarded by a Mutex so the caller-class
     /// routes serialize load/mutate/save.
     pub pairing: Mutex<crate::pairing::PairingStore>,
+
+    /// The bridge's last announce (H4): {advertised_addr, version, tls}, reflected
+    /// at `/identity.console.*` and used by the mint to point the Docking Code at
+    /// the console endpoint. `ArcSwap` (lock-free). `Null` until the bridge announces.
+    pub console_announce: ArcSwap<serde_json::Value>,
 }
 
 impl std::ops::Deref for AppState {
@@ -154,6 +159,7 @@ impl AppState {
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
                 questions: Mutex::new(crate::questions::QuestionStore::load()),
                 pairing: Mutex::new(crate::pairing::PairingStore::load()),
+                console_announce: ArcSwap::from_pointee(serde_json::Value::Null),
             }),
         })
     }
@@ -187,6 +193,7 @@ impl AppState {
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
                 questions: Mutex::new(crate::questions::QuestionStore::default()),
                 pairing: Mutex::new(crate::pairing::PairingStore::default()),
+                console_announce: ArcSwap::from_pointee(serde_json::Value::Null),
             }),
         }
     }

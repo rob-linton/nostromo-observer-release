@@ -101,6 +101,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pairing/clients/active", get(pairing_clients_active))
         .route("/pairing/clients/:id/renew", post(pairing_renew))
         .route("/pairing/clients/:id", delete(pairing_revoke_client))
+        .route("/bridge/announce", post(bridge_announce))
         .route_layer(middleware::from_fn(crate::auth::host_only));
 
     // Public health endpoint (no auth).
@@ -161,8 +162,24 @@ async fn identity_get(State(state): State<AppState>) -> Json<Value> {
     obj.insert("slack_enabled".to_string(), json!(state.slack.enabled()));
     obj.insert("now_ms".to_string(), json!(crate::time_util::now_millis()));
     // Console TLS identity (H2): the SPKI pin + fingerprint phrase the console
-    // verifies against the pin in the Docking Code. `null` if unavailable.
-    obj.insert("console".to_string(), crate::identity::console_json());
+    // verifies against the pin in the Docking Code. `null` if unavailable. Merge
+    // in the bridge's announced endpoint (H4): advertised / tls / version.
+    let mut console = crate::identity::console_json();
+    if let Some(cobj) = console.as_object_mut() {
+        let announce = state.console_announce.load_full();
+        if let Some(aobj) = announce.as_object() {
+            if let Some(v) = aobj.get("advertised_addr") {
+                cobj.insert("advertised".to_string(), v.clone());
+            }
+            if let Some(v) = aobj.get("tls") {
+                cobj.insert("tls".to_string(), v.clone());
+            }
+            if let Some(v) = aobj.get("version") {
+                cobj.insert("version".to_string(), v.clone());
+            }
+        }
+    }
+    obj.insert("console".to_string(), console);
     Json(v)
 }
 
@@ -253,9 +270,39 @@ async fn slack_raw(
     }
 }
 
-// ----- /pairing (H3, caller-class auth) ------------------------------------
+// ----- /pairing (H3, caller-class auth) + /bridge/announce (H4) -------------
 
 use crate::pairing::{ConsumeError, Scope};
+
+#[derive(Debug, Deserialize)]
+struct AnnounceBody {
+    /// The console endpoint the bridge serves — `ip:port` (preferred) or `ip`.
+    advertised_addr: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tls: bool,
+}
+
+/// `POST /bridge/announce` (bridge token, H4) — the bridge reports its advertised
+/// console endpoint at start. Reflected at `/identity.console.{advertised,tls,version}`
+/// and used by the mint to point the Docking Code at the real endpoint (the mint
+/// refuses `tls:false` or a loopback address).
+async fn bridge_announce(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AnnounceBody>,
+) -> Result<Json<Value>, AppError> {
+    require_token(&headers, &state.bridge_token)?;
+    let adv = body.advertised_addr.trim();
+    if adv.parse::<std::net::SocketAddr>().is_err() && adv.parse::<std::net::IpAddr>().is_err() {
+        return Ok(Json(json!({"ok": false, "error": "advertised_addr must be ip or ip:port"})));
+    }
+    state.console_announce.store(std::sync::Arc::new(json!({
+        "advertised_addr": adv, "version": body.version, "tls": body.tls,
+    })));
+    Ok(Json(json!({"ok": true})))
+}
 
 /// Caller-class token gate — the pairing route's OWN token, not the broker bearer.
 fn require_token(headers: &HeaderMap, token: &str) -> Result<(), AppError> {
@@ -284,24 +331,51 @@ async fn audit_pairing(state: &AppState, kind: AuditKind, id: &str) {
         .await;
 }
 
-/// Resolve the console endpoint `(addr, port)` for the Docking Code (§9.5). The
-/// address must be a concrete non-loopback (WireGuard) IP — `NOSTROMO_VPN_ADDR`;
-/// the port is the bridge's `892N` from `BRIDGE_BIND`/`BRIDGE_PORT`. Returns the
-/// exact `.env` fix on failure (S3.3/H4 will replace this with the bridge's
-/// announced address + a self-connect SPKI check).
-fn resolve_console_endpoint() -> Result<(std::net::IpAddr, u16), String> {
+fn bridge_port_from_env() -> Option<u16> {
+    std::env::var("BRIDGE_BIND")
+        .ok()
+        .and_then(|b| b.rsplit(':').next().and_then(|p| p.trim().parse::<u16>().ok()))
+        .or_else(|| std::env::var("BRIDGE_PORT").ok().and_then(|p| p.trim().parse().ok()))
+}
+
+/// Resolve the console endpoint `(addr, port)` for the Docking Code (§9.5, H4).
+/// PREFERS the bridge's announced endpoint (`POST /bridge/announce`); refuses when
+/// the bridge announced `tls:false` or a loopback address. Falls back to
+/// `NOSTROMO_VPN_ADDR` + `BRIDGE_BIND`/`BRIDGE_PORT` when no announce is present.
+/// (The mint-time self-connect SPKI check §9.5 lists is a later hardening; the
+/// console's pin check on pair is the load-bearing boundary.)
+fn resolve_console_endpoint(announce: &Value) -> Result<(std::net::IpAddr, u16), String> {
+    if let Some(obj) = announce.as_object() {
+        if let Some(adv) = obj.get("advertised_addr").and_then(|v| v.as_str()) {
+            if !obj.get("tls").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err("bridge announced tls:false".to_string());
+            }
+            // advertised_addr may be "ip:port" or "ip" (+ BRIDGE_BIND port).
+            let (ip, port) = if let Ok(sa) = adv.parse::<std::net::SocketAddr>() {
+                (sa.ip(), Some(sa.port()))
+            } else if let Ok(ip) = adv.parse::<std::net::IpAddr>() {
+                (ip, bridge_port_from_env())
+            } else {
+                return Err("bridge advertised a malformed address".to_string());
+            };
+            if ip.is_loopback() || ip.is_unspecified() {
+                return Err("bridge advertised a loopback address".to_string());
+            }
+            return match port {
+                Some(p) => Ok((ip, p)),
+                None => Err("bridge port unknown".to_string()),
+            };
+        }
+    }
+    // Interim fallback (no announce yet): NOSTROMO_VPN_ADDR + BRIDGE_BIND port.
     let addr: std::net::IpAddr = std::env::var("NOSTROMO_VPN_ADDR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse().ok())
         .filter(|a: &std::net::IpAddr| !a.is_loopback() && !a.is_unspecified())
-        .ok_or("NOSTROMO_VPN_ADDR unset or loopback")?;
-    let port = std::env::var("BRIDGE_BIND")
-        .ok()
-        .and_then(|b| b.rsplit(':').next().and_then(|p| p.trim().parse::<u16>().ok()))
-        .or_else(|| std::env::var("BRIDGE_PORT").ok().and_then(|p| p.trim().parse().ok()))
-        .ok_or("bridge port unknown")?;
+        .ok_or("no bridge announce and NOSTROMO_VPN_ADDR unset or loopback")?;
+    let port = bridge_port_from_env().ok_or("bridge port unknown")?;
     Ok((addr, port))
 }
 
@@ -328,7 +402,8 @@ async fn pairing_mint(
     let Some(ci) = crate::identity::console_identity() else {
         return Ok(Json(json!({"ok": false, "error": "console TLS identity unavailable"})));
     };
-    let (addr, port) = match resolve_console_endpoint() {
+    let announce = state.console_announce.load_full();
+    let (addr, port) = match resolve_console_endpoint(&announce) {
         Ok(v) => v,
         Err(e) => return Ok(Json(json!({"ok": false, "error": e, "fix": ENV_FIX}))),
     };
@@ -442,7 +517,8 @@ async fn pairing_renew(
     let Some(ci) = crate::identity::console_identity() else {
         return Ok(Json(json!({"ok": false, "error": "console TLS identity unavailable"})));
     };
-    let (addr, port) = match resolve_console_endpoint() {
+    let announce = state.console_announce.load_full();
+    let (addr, port) = match resolve_console_endpoint(&announce) {
         Ok(v) => v,
         Err(e) => return Ok(Json(json!({"ok": false, "error": e, "fix": ENV_FIX}))),
     };
@@ -599,6 +675,22 @@ mod pairing_route_tests {
     #[tokio::test]
     async fn router_builds_without_route_conflict() {
         let _ = build_router(crate::state::AppState::for_test());
+    }
+
+    #[test]
+    fn resolve_endpoint_prefers_announce_and_refuses_bad() {
+        // A bridge-announced ip:port with tls is used verbatim.
+        let a = json!({"advertised_addr": "192.0.2.50:8921", "tls": true, "version": "x"});
+        assert_eq!(
+            resolve_console_endpoint(&a).unwrap(),
+            ("192.0.2.50".parse::<std::net::IpAddr>().unwrap(), 8921u16)
+        );
+        // tls:false is refused.
+        let b = json!({"advertised_addr": "192.0.2.50:8921", "tls": false});
+        assert!(resolve_console_endpoint(&b).unwrap_err().contains("tls"));
+        // A loopback advertised address is refused.
+        let c = json!({"advertised_addr": "127.0.0.1:8921", "tls": true});
+        assert!(resolve_console_endpoint(&c).unwrap_err().contains("loopback"));
     }
 }
 
