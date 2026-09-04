@@ -43,6 +43,9 @@ blake3 = "=1.5.5"
 time = { version = "0.3", features = ["formatting"] }
 # The console's own Slack app for the Fleet-Inbox digest (S5.6). Seam owner w2 (S2.9).
 nostromo-slack = { path = "../nostromo-slack" }
+# The headless `claude` driver for the Flag XO session (S8.3). Seam owner w1 (S8.1).
+nostromo-headless = { path = "../nostromo-headless" }
+anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 # The console daemon (S5.3): serves the viewer + the browser API on 8930.

@@ -9,7 +9,7 @@
 //! the headless `flagxo` session is thin boilerplate added when that session is wired
 //! (S8.5 is the operator login).
 
-// The headless driver (`driver`) lands in S8.3, a sibling change.
+pub mod driver;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
