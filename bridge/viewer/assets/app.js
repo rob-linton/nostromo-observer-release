@@ -161,7 +161,9 @@ function updateChrome(p) {
   setCls(p.head.querySelector('.sdot'), 'sdot ' + cls);
   setText(p.head.querySelector('.label'), label);
   const role = p.head.querySelector('.role');
-  setText(role, s.role === 'controller' ? 'CTRL' : 'WRK');
+  // Display rename (S1.2): XO / CREW. The wire value s.role stays controller/worker
+  // and drives the CSS class below unchanged.
+  setText(role, s.role === 'controller' ? 'XO' : 'CREW');
   setCls(role, 'role ' + s.role);
   setText(p.head.querySelector('.stat'), txt);
   setCls(p.chip.querySelector('.sdot'), 'sdot ' + cls);
@@ -417,7 +419,7 @@ function updateInputMode() {
   const hl = !!(p && p.sum && p.sum.headless);
   $('app').classList.toggle('hl-active', hl);
   cmd.placeholder = hl
-    ? 'send a turn to the selected worker…  (Send = a new turn)'
+    ? 'send a turn to the selected crew station…  (Send = a new turn)'
     : 'type to inject into the selected pane…  (Send = Enter)';
 }
 
