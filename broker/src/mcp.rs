@@ -162,7 +162,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "List active term panes. role_filter: 'worker' (default) | 'controller' | 'all'. Returns pane_id, role, label, cwd, cols, rows, ready, paused, user_active, last_activity_at, idle_for_secs, dropped_output_frames."
+        description = "List active term panes. role_filter: 'worker' (default) | 'controller' | 'all'. Returns pane_id, role, label, cwd, cols, rows, ready, paused, headless, user_active, last_activity_at, idle_for_secs, dropped_output_frames, connected, bus_subscribed, last_bus_ack_id. For a headless (Phase C stream-json) worker — `headless:true` — also returns `headless_state`: the clean event-derived state 'starting' | 'working' | 'idle' | 'error' (idle = last turn done, awaiting the next → drive it; working = a turn is in flight → leave it; error = last turn is_error). Use headless_state to categorize a headless worker INSTEAD of screen-scraping pty tells (a stream-json worker has no spinner, no ❯ box, no context-full line)."
     )]
     async fn list_panes(
         &self,
@@ -180,9 +180,11 @@ impl TermBroker {
             }
         };
         let panes = self.state.registry.list_with_role(filter);
-        let arr: Vec<Value> = panes.iter().map(|p| {
+        let mut arr: Vec<Value> = Vec::with_capacity(panes.len());
+        for p in &panes {
             let ua_until = p.user_active_until_ms.load(Ordering::Relaxed);
-            json!({
+            let headless = p.headless.load(Ordering::Relaxed);
+            let mut obj = json!({
                 "pane_id": p.pane_id.to_string(),
                 "role": role_str(p.role),
                 "label": p.label,
@@ -191,6 +193,7 @@ impl TermBroker {
                 "rows": p.rows.load(Ordering::Relaxed),
                 "ready": p.ready.load(Ordering::Relaxed),
                 "paused": p.paused.load(Ordering::Relaxed),
+                "headless": headless,
                 "user_active": ua_until > now_millis(),
                 "last_activity_at_ms": p.last_activity_at_ms.load(Ordering::Relaxed),
                 "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
@@ -198,31 +201,45 @@ impl TermBroker {
                 "connected": p.is_connected(),
                 "bus_subscribed": p.is_connected(),
                 "last_bus_ack_id": p.last_bus_ack_id.load(Ordering::Relaxed),
-            })
-        }).collect();
+            });
+            // C-T: for a headless worker, the clean event-derived state /tick uses
+            // to categorize it (starting/working/idle/error) — no screen-scraping.
+            if headless {
+                obj["headless_state"] =
+                    json!(crate::headless::headless_state_from_pane(p).await);
+            }
+            arr.push(obj);
+        }
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()),
         )]))
     }
 
     #[tool(
-        description = "Read the recent screen of a pane as plain text — the on-screen viewport PLUS preceding scrollback, up to ~200 lines (the term ships each snapshot as viewport+scrollback, and if a snapshot is momentarily shorter this tops up from the scrollback ring). Returns two content blocks: a JSON metadata header ({pane_id, cols, rows}) and the screen text itself, with REAL newlines (not JSON-escaped `\\n` literals). cols/rows are the live viewport dimensions; the text may exceed `rows` lines because it includes scrollback."
+        description = "Read the recent screen of a pane as plain text — the on-screen viewport PLUS preceding scrollback, up to ~200 lines (the term ships each snapshot as viewport+scrollback, and if a snapshot is momentarily shorter this tops up from the scrollback ring). Returns two content blocks: a JSON metadata header ({pane_id, cols, rows}) and the screen text itself, with REAL newlines (not JSON-escaped `\\n` literals). For a HEADLESS (Phase C stream-json) worker there is no pty screen — this returns a compact rendered TRANSCRIPT of its event stream ([init]/assistant/[result] lines), NOT a viewport; use it to compose a specific nudge, but categorize the worker from `headless_state` (list_panes/get_pane_status), not by scraping this text."
     )]
     async fn read_screen(
         &self,
         Parameters(args): Parameters<PaneIdArg>,
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
-        let mut text = pane.screen_text.lock().await.clone();
+        // C2b: a headless worker's "screen" is a transcript rendered from the
+        // NDJSON it shipped (there is no pty screen). Return that directly.
+        let mut text = if pane.headless.load(Ordering::Relaxed) {
+            crate::headless::transcript_from_pane(&pane).await
+        } else {
+            pane.screen_text.lock().await.clone()
+        };
         // Guarantee at least SCREEN_MIN_LINES lines so the controller always
         // sees real history, not just the ~30-50 on-screen rows. The term ships
         // each snapshot as viewport+scrollback (serializeRecent, up to ~200
         // lines), so screen_text is normally already ~200 lines; only top up
         // from the scrollback ring if a snapshot is momentarily shorter (warm-up
         // before scrollback has accumulated, or a pane that ships viewport-only).
+        // (Headless transcripts skip this — the transcript IS the content.)
         const SCREEN_MIN_LINES: usize = 200;
         let cur_lines = text.lines().count();
-        if cur_lines < SCREEN_MIN_LINES {
+        if !pane.headless.load(Ordering::Relaxed) && cur_lines < SCREEN_MIN_LINES {
             let ring = pane.ring_text.lock().await;
             let scroll = ring
                 .last_n(SCREEN_MIN_LINES)
@@ -253,7 +270,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Read the last N lines of a pane's scrollback (default 200). Returns two content blocks: JSON metadata ({pane_id, total_lines_available}) and the scrollback text with real newlines."
+        description = "Read the last N lines of a pane's scrollback (default 200). Returns two content blocks: JSON metadata ({pane_id, total_lines_available}) and the scrollback text with real newlines. For a HEADLESS worker this is the full rendered event TRANSCRIPT (tailed to N lines), since a stream-json worker has no pty text ring."
     )]
     async fn read_scrollback(
         &self,
@@ -261,14 +278,36 @@ impl TermBroker {
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
         let want = args.lines.unwrap_or(200);
-        let ring = pane.ring_text.lock().await;
-        let total = ring.len();
-        let text = ring
-            .last_n(want)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
+        // C-T: a headless worker ships NDJSON to `ring_raw` (via Output frames) and
+        // sends NO `Screen` frames, so `ring_text` is EMPTY for it. Render the full
+        // transcript from `ring_raw` instead (same source as read_screen) — without
+        // this, scrollback of a headless pane is blank and starves /super-tick's
+        // plan-fidelity audit.
+        let (text, total) = if pane.headless.load(Ordering::Relaxed) {
+            let t = crate::headless::transcript_from_pane(&pane).await;
+            let n = t.lines().count();
+            // Honor `want` by tailing the rendered transcript.
+            let tail = t
+                .lines()
+                .rev()
+                .take(want)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            (tail, n)
+        } else {
+            let ring = pane.ring_text.lock().await;
+            let total = ring.len();
+            let text = ring
+                .last_n(want)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            (text, total)
+        };
         let meta = json!({
             "pane_id": pane.pane_id.to_string(),
             "total_lines_available": total,
@@ -281,7 +320,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Send text into a worker pane (as if typed). press_enter defaults to true. Subject to server-side guards: refuses on controller target, inactive-controller caller, paused, user_active, or not-ready panes. Returns {ok, bytes_written} or {error, reason}."
+        description = "Send text into a worker pane. For a pty worker it's typed as keystrokes (press_enter defaults to true). For a HEADLESS (Phase C stream-json) worker it is a single user TURN written to claude's stdin — it auto-submits, so press_enter is IGNORED and you must NOT follow it with send_control(enter). Subject to server-side guards: refuses on controller target, inactive-controller caller, paused, user_active, or not-ready panes. Returns {ok, bytes_written} or {error, reason}."
     )]
     async fn send_input(
         &self,
@@ -337,7 +376,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Send a control key to a worker pane: 'C-c' | 'C-d' | 'esc' | 'enter'. Same guards as send_input."
+        description = "Send a control key to a worker pane: 'C-c' | 'C-d' | 'esc' | 'enter'. Same guards as send_input. For a HEADLESS worker only 'C-c' is meaningful — it sends SIGINT to interrupt the CURRENT turn while KEEPING the session alive (busy_stuck recovery, NOT a kill; use stop_worker to kill). 'enter'/'esc'/'C-d' are no-ops on a headless worker (turns auto-submit; there is no input buffer to flush)."
     )]
     async fn send_control(
         &self,
@@ -409,7 +448,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Cheap pre-flight: returns the live state of a pane (ready, paused, user_active, user_active_until_ms, connected). Use before calling send_input to avoid unnecessary tool invocations on blocked panes."
+        description = "Cheap pre-flight: returns the live state of a pane (ready, paused, headless, user_active, user_active_until_ms, connected). For a headless worker also returns `headless_state` (starting/working/idle/error — the event-derived state to categorize it by). Use before send_input to avoid injecting into blocked panes, and to see whether a headless worker is idle (drive it) vs working (leave it)."
     )]
     async fn get_pane_status(
         &self,
@@ -417,11 +456,13 @@ impl TermBroker {
     ) -> Result<CallToolResult, McpError> {
         let pane = self.resolve_pane(&args.pane_id)?;
         let ua = pane.user_active_until_ms.load(Ordering::Relaxed);
-        let body = json!({
+        let headless = pane.headless.load(Ordering::Relaxed);
+        let mut body = json!({
             "pane_id": pane.pane_id.to_string(),
             "role": role_str(pane.role),
             "ready": pane.ready.load(Ordering::Relaxed),
             "paused": pane.paused.load(Ordering::Relaxed),
+            "headless": headless,
             "user_active": ua > now_millis(),
             "user_active_until_ms": if ua > 0 { Some(ua) } else { None },
             "connected": pane.is_connected(),
@@ -430,6 +471,11 @@ impl TermBroker {
             "label": pane.label,
             "cwd": pane.cwd,
         });
+        // C-T: event-derived state for a headless worker (starting/working/idle/error).
+        if headless {
+            body["headless_state"] =
+                json!(crate::headless::headless_state_from_pane(&pane).await);
+        }
         Ok(CallToolResult::success(vec![Content::text(
             body.to_string(),
         )]))
@@ -529,7 +575,15 @@ impl TermBroker {
         Parameters(_args): Parameters<ListSlotsArgs>,
     ) -> Result<CallToolResult, McpError> {
         let store = self.state.slots.lock().await;
-        let workers = self.state.registry.list_with_role(Some(Role::Worker));
+        // Only CONNECTED workers fill a slot (a disconnected/ghost worker must
+        // leave its slot restartable — see slots_view_json in routes.rs).
+        let workers: Vec<_> = self
+            .state
+            .registry
+            .list_with_role(Some(Role::Worker))
+            .into_iter()
+            .filter(|p| p.is_connected())
+            .collect();
         let live_cwds: Vec<String> = workers.iter().map(|p| p.cwd.clone()).collect();
         let fill = crate::slots::fill_state(&store, &live_cwds);
         let slots: Vec<Value> = store
@@ -557,7 +611,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Spawn a worker on demand into an allocated slot: the broker asks the resident controller term to fork a new detached worker window that boots straight into `cwd` with `label`. `cwd` MUST be an allocated slot (list_slots) when slots are configured. Refuses if no controller term is running (the launcher) or a live worker already occupies that slot. Returns {ok, cwd, label} or {ok:false, error}."
+        description = "Spawn a worker on demand into an allocated slot: the broker asks the resident controller term to fork a new detached worker window that boots straight into `cwd` with `label`. The new worker inherits the controller's CURRENT model at spawn (and is always started at ultracode effort); when headless mode is enabled it comes up as a Phase C stream-json worker. `cwd` MUST be an allocated slot (list_slots) when slots are configured. Refuses if no controller term is running (the launcher) or a live worker already occupies that slot. Returns {ok, cwd, label} or {ok:false, error}."
     )]
     async fn spawn_worker(
         &self,
@@ -580,7 +634,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Stop a worker: the broker sends a Kill down the target pane's own channel so its term closes gracefully (pty + window). Use this to spin a worker down when its slot has no pending work (B4). Refuses on a controller target or a user-active pane. Returns {ok, pane_id} or {ok:false, error}."
+        description = "Stop a worker: the broker sends a Kill down the target pane's own channel so its term shuts down gracefully — closing its window and its claude process (a pty worker's pty; a HEADLESS worker's stream-json process, which the term group-kills: SIGTERM→SIGKILL of the process group, so the worker's Bash-tool children die too, no zombie, no orphan). Use this to spin a worker down when its slot has no pending work (B4). Refuses on a controller target or a user-active pane. Returns {ok, pane_id} or {ok:false, error}."
     )]
     async fn stop_worker(
         &self,
@@ -697,7 +751,8 @@ impl ServerHandler for TermBroker {
     fn get_info(&self) -> ServerInfo {
         let mut impl_ = Implementation::new("term-broker", env!("CARGO_PKG_VERSION"));
         impl_.title = Some("Term Broker (orchestrator v2)".into());
-        impl_.description = Some("Pty broker for Claude Code orchestrator v2".into());
+        impl_.description =
+            Some("Broker for Claude Code orchestrator v2 (pty + Phase C headless workers)".into());
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(impl_)
             .with_instructions(
@@ -714,7 +769,15 @@ impl ServerHandler for TermBroker {
                  and bus deliveries refuse on controller targets, \
                  inactive-controller callers, paused panes, user-active panes, \
                  and not-ready panes (bus events queue instead of dropping). \
-                 list_panes/get_pane_status report bus_subscribed + last_bus_ack_id.",
+                 list_panes/get_pane_status report bus_subscribed + last_bus_ack_id. \
+                 A worker may be HEADLESS (Phase C, `headless:true`) — a stream-json \
+                 process with NO pty screen: categorize it by `headless_state` \
+                 (starting/working/idle/error) from list_panes/get_pane_status, not \
+                 by scraping read_screen (which returns its rendered event transcript); \
+                 send_input is a stdin TURN that auto-submits (no send_control(enter)); \
+                 send_control C-c is SIGINT (interrupt turn, keep session). A headless \
+                 worker inherits the controller's model at spawn and follows a live \
+                 model change; it is always ultracode.",
             )
     }
 }

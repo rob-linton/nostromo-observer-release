@@ -141,6 +141,15 @@ function statusOf(s) {
   if (!s.connected) return ['offline', 'OFFLINE'];
   if (s.user_active) return ['user', 'OPERATOR'];
   if (s.paused) return ['paused', 'PAUSED'];
+  // Phase D: a headless worker's state comes from the event stream, not the pty.
+  if (s.headless && s.headless_state) {
+    switch (s.headless_state) {
+      case 'working': return ['working', 'WORKING'];
+      case 'error':   return ['error', 'ERROR'];
+      case 'starting':return ['ready', 'STARTING'];
+      case 'idle':    return ['ready', `idle ${s.idle_for_secs}s`];
+    }
+  }
   if (s.ready) return ['ready', `idle ${s.idle_for_secs}s`];
   return ['ready', 'BUSY'];
 }
@@ -162,18 +171,66 @@ function updateChrome(p) {
 
 // ---- incoming data ----------------------------------------------------
 
+// Phase D: a headless (stream-json) worker's /output carries NDJSON events, not
+// terminal bytes. Render each event as a compact coloured transcript line (mirrors
+// the broker's render_transcript) instead of feeding raw JSON to xterm.
+function ndjEventToLines(v) {
+  const t = v.type;
+  if (t === 'system' && v.subtype === 'init') {
+    const sid = String(v.session_id || '').slice(0, 12);
+    return `\x1b[2m[init] session=${sid} model=${v.model || '?'}\x1b[0m\r\n`;
+  }
+  if (t === 'assistant') {
+    let c = v.message && v.message.content, text = '', tools = [];
+    if (typeof c === 'string') text = c;
+    else if (Array.isArray(c)) for (const b of c) {
+      if (b && b.type === 'text' && typeof b.text === 'string') text += b.text;
+      if (b && b.type === 'tool_use' && b.name) tools.push(b.name);
+    }
+    let out = '';
+    if (text.trim()) out += `\x1b[38;5;79m▸ ${text.trim()}\x1b[0m\r\n`;
+    for (const tn of tools) out += `\x1b[2m  ⚙ ${tn}\x1b[0m\r\n`;
+    return out;
+  }
+  if (t === 'user') return `\x1b[2m  ↳ tool_result\x1b[0m\r\n`;
+  if (t === 'result') {
+    const ok = v.is_error ? '\x1b[31mERROR\x1b[0m' : '\x1b[32mok\x1b[0m';
+    const cost = (typeof v.total_cost_usd === 'number' ? v.total_cost_usd : 0).toFixed(4);
+    const tail = v.result ? ' — ' + String(v.result).slice(0, 80) : '';
+    return `[result] ${ok} $${cost}${tail}\r\n`;
+  }
+  return ''; // stream_event / rate_limit_event / other → transcript noise, skip
+}
+function writeHeadless(p, bytes) {
+  // A PER-PANE streaming decoder — a shared one would splice a multi-byte UTF-8
+  // char that straddles a frame boundary on one pane into another pane's stream.
+  if (!p.dec) p.dec = new TextDecoder();
+  p.ndjBuf = (p.ndjBuf || '') + p.dec.decode(bytes, { stream: true });
+  let idx;
+  while ((idx = p.ndjBuf.indexOf('\n')) >= 0) {
+    const line = p.ndjBuf.slice(0, idx).trim();
+    p.ndjBuf = p.ndjBuf.slice(idx + 1);
+    if (!line) continue;
+    let v; try { v = JSON.parse(line); } catch (_) { continue; }
+    const out = ndjEventToLines(v);
+    if (out) p.term.write(out);
+  }
+}
+
 function applySnap(id, b64, seq) {
   const p = panes.get(id);
   if (!p) return;
   p.term.reset();
-  p.term.write(b64ToBytes(b64));
+  if (p.sum.headless) { p.ndjBuf = ''; p.dec = null; writeHeadless(p, b64ToBytes(b64)); }
+  else p.term.write(b64ToBytes(b64));
   p.lastSeq = seq || 0;
 }
 function applyOut(id, b64, seq) {
   const p = panes.get(id);
   if (!p) return;
   if (seq != null && p.lastSeq != null && seq <= p.lastSeq) return;
-  p.term.write(b64ToBytes(b64));
+  if (p.sum.headless) writeHeadless(p, b64ToBytes(b64));
+  else p.term.write(b64ToBytes(b64));
   if (seq != null) p.lastSeq = seq;
 }
 
@@ -191,6 +248,10 @@ function onFrame(id, t, b64, seq) {
 }
 
 function renderRoster(list, broker) {
+  // Only LIVE panes belong on the bus: a dead/disconnected session (a killed
+  // term lingering in the broker's reconnect window) is dropped so it doesn't
+  // show as a ghost OFFLINE tile. It reappears the instant it reconnects.
+  list = (list || []).filter((s) => s.connected);
   let structureChanged = false;
   const seen = new Set();
   for (const sum of list) {
@@ -348,10 +409,23 @@ function cyclePane(dir) {
   setActive(ids[i]);
 }
 
+// Phase D: a headless worker takes a stdin TURN, not pty keystrokes. When one is
+// the selected pane, hide the pty-only keys (via #app.hl-active) and reword the
+// input box; the text box (a turn) + Ctrl-C (SIGINT) stay usable.
+function updateInputMode() {
+  const p = activeId ? panes.get(activeId) : null;
+  const hl = !!(p && p.sum && p.sum.headless);
+  $('app').classList.toggle('hl-active', hl);
+  cmd.placeholder = hl
+    ? 'send a turn to the selected worker…  (Send = a new turn)'
+    : 'type to inject into the selected pane…  (Send = Enter)';
+}
+
 function applyView() {
   const foc = effectiveFocus();
   $('app').classList.toggle('focus', foc);
   $('app').classList.toggle('docked', !!activeId); // a pane is selected → show dock
+  updateInputMode();
   updateActiveTile();
   if (foc) {
     if (mountedFocusId && mountedFocusId !== activeId) {

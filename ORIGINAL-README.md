@@ -85,17 +85,20 @@ cd backend && cargo run -- install-hooks && cd ..
 ./startup.sh
 ```
 
-`startup.sh` has two modes:
+`startup.sh` has two modes — flag semantics **match `term/startup.sh`** (aligned
+2026-09-04; they used to be opposite):
 
-- **`./startup.sh`** (default) — **fresh restart**: tears down any running instances
-  and restarts all four components on the latest build. You get exactly one of each.
-- **`./startup.sh --restart`** (aliases `--ensure` / `--no-teardown`) — **fill the
+- **`./startup.sh`** (default, aliases `--ensure` / `--no-teardown`) — **fill the
   gaps**: never restarts a running service, only starts what's missing. Use this to
   top up a partially-up stack without disturbing live terminal windows.
+- **`./startup.sh --restart`** — **fresh restart**: tears down any running instances
+  (killing term windows + reaping orphaned headless workers) and restarts all four
+  components on the latest build. You get exactly one of each.
 
-> ⚠️ **`./startup.sh` with no flags will tear down and restart everything**, including
-> any live terminal panes. If a fleet is already running and you only want to add a
-> window or restart one dead service, use `--restart`.
+> ⚠️ **`./startup.sh --restart` tears down and restarts everything**, including any
+> live terminal panes + running workers. Plain `./startup.sh` is the safe,
+> non-destructive default. (`--restart` means the same thing in both this script and
+> `term/startup.sh` now.)
 
 **Stop everything:**
 ```bash

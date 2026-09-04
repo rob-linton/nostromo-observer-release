@@ -1,7 +1,8 @@
 /// NOSTROMO-LINK fan art — hand-authored ASCII, phosphor-rendered by the
 /// sidebar. Transformative text art (no bundled raster/IP assets). Every line
-/// is kept within ~28 monospace columns so it fits the 260px sidebar rail
-/// without wrapping.
+/// is kept within ~28 monospace columns so it fits the docked sidebar rail
+/// (kSidebarDockedWidth = 312px) without wrapping; the emblem box is computed
+/// to the live rail width and centers the art, so a wider rail just adds margin.
 library;
 
 /// A stylised commercial-towing-vessel silhouette (the Nostromo is a refinery

@@ -112,6 +112,10 @@ struct RegisterBody {
     cols: u16,
     rows: u16,
     role: Role,
+    /// C2b (Model A): this worker runs headless (stream-json). Optional for
+    /// backward compat — pty panes omit it.
+    #[serde(default)]
+    headless: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +140,7 @@ async fn panes_register(
         body.rows,
         reconnect_token.clone(),
     );
+    pane.headless.store(body.headless, Ordering::Relaxed); // C2b
     let pane_id = pane.pane_id;
     state.registry.insert(pane.clone());
 
@@ -222,7 +227,10 @@ async fn panes_list(State(state): State<AppState>, Query(q): Query<ListQuery>) -
     } else {
         state.registry.list_with_role(filter)
     };
-    let arr: Vec<Value> = panes.iter().map(pane_summary_json).collect();
+    let mut arr: Vec<Value> = Vec::with_capacity(panes.len());
+    for p in &panes {
+        arr.push(pane_summary_with_state(p).await);
+    }
     Json(Value::Array(arr))
 }
 
@@ -230,7 +238,7 @@ async fn panes_list(State(state): State<AppState>, Query(q): Query<ListQuery>) -
 
 async fn pane_get(State(state): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Value>> {
     let pane = resolve_pane(&state, &id)?;
-    Ok(Json(pane_summary_json(&pane)))
+    Ok(Json(pane_summary_with_state(&pane).await))
 }
 
 // ----- /panes/:id/screen --------------------------------------------------
@@ -240,7 +248,13 @@ async fn pane_screen(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let pane = resolve_pane(&state, &id)?;
-    let text = pane.screen_text.lock().await.clone();
+    // C2b: a headless pane's "screen" is a transcript rendered from the shipped
+    // NDJSON, not a pty screen.
+    let text = if pane.headless.load(Ordering::Relaxed) {
+        crate::headless::transcript_from_pane(&pane).await
+    } else {
+        pane.screen_text.lock().await.clone()
+    };
     Ok(Json(json!({
         "pane_id": pane.pane_id.to_string(),
         "cols": pane.cols.load(Ordering::Relaxed),
@@ -539,7 +553,17 @@ async fn layouts_list(State(state): State<AppState>) -> Json<Value> {
 /// lookup enriches it with the bound pane's id + idle.
 async fn slots_view_json(state: &AppState) -> Value {
     let store = state.slots.lock().await;
-    let workers = state.registry.list_with_role(Some(Role::Worker));
+    // Only CONNECTED workers fill a slot. A disconnected/ghost worker (a dead
+    // term still registered in the broker's reconnect window) must NOT keep its
+    // slot "filled" — otherwise the slot vanishes from the UI: hidden from the
+    // roster (it's disconnected) yet not shown as an empty "+ start" row. Treat
+    // it as empty so the operator can see and restart the slot.
+    let workers: Vec<_> = state
+        .registry
+        .list_with_role(Some(Role::Worker))
+        .into_iter()
+        .filter(|p| p.is_connected())
+        .collect();
     let live_cwds: Vec<String> = workers.iter().map(|p| p.cwd.clone()).collect();
     let fill = crate::slots::fill_state(&store, &live_cwds);
     let slots: Vec<Value> = store
@@ -825,6 +849,17 @@ fn role_str(r: Role) -> &'static str {
     }
 }
 
+/// C-T: the pane summary plus, for a headless worker, its event-derived
+/// `headless_state` (starting/working/idle/error) — async because it reads the
+/// NDJSON ring. Used by the HTTP /panes endpoints (curl / watchdog / term).
+async fn pane_summary_with_state(p: &Arc<PaneState>) -> Value {
+    let mut obj = pane_summary_json(p);
+    if p.headless.load(Ordering::Relaxed) {
+        obj["headless_state"] = json!(crate::headless::headless_state_from_pane(p).await);
+    }
+    obj
+}
+
 fn pane_summary_json(p: &Arc<PaneState>) -> Value {
     let user_active_until_ms = p.user_active_until_ms.load(Ordering::Relaxed);
     let user_active = user_active_until_ms > now_millis();
@@ -839,6 +874,7 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
         "ready": p.ready.load(Ordering::Relaxed),
         "paused": p.paused.load(Ordering::Relaxed),
         "visible": p.visible.load(Ordering::Relaxed),
+        "headless": p.headless.load(Ordering::Relaxed),
         "user_active": user_active,
         "user_active_until_ms": if user_active_until_ms > 0 { Some(user_active_until_ms) } else { None },
         "started_at_ms": p.started_at_ms,

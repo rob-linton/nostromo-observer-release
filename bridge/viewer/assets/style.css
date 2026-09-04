@@ -299,6 +299,12 @@ body::before {
 .sdot.paused  { background: var(--amber);  box-shadow: 0 0 6px rgba(255,176,0,.6); }
 .sdot.user    { background: var(--cyan);   box-shadow: 0 0 6px rgba(56,232,255,.6); }
 .sdot.offline { background: var(--red);    box-shadow: 0 0 6px rgba(255,66,66,.6); }
+.sdot.error   { background: var(--red);    box-shadow: 0 0 6px rgba(255,66,66,.6); }
+.sdot.working { background: var(--cyan);   box-shadow: 0 0 6px rgba(56,232,255,.6); }
+/* Phase D: a headless worker takes a stdin TURN, not pty keystrokes — hide the
+   pty-only keys (Enter/Esc/Tab/arrows + numeric picker) when one is selected.
+   The text box (a turn) and Ctrl-C (SIGINT) stay. */
+#app.hl-active .pty-only { display: none; }
 .role.controller { color: var(--amber); }
 
 /* ---- focus mode ----------------------------------------------------- */

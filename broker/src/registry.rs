@@ -115,6 +115,14 @@ pub enum ServerToTerm {
         /// for on-demand fleet spawns.
         #[serde(default)]
         hidden: bool,
+        /// Phase C (2026-09-04): the controller's current model DISPLAY (e.g.
+        /// "Opus 4.8"), extracted from the controller's status line at spawn so
+        /// the new worker inherits it (`--model`, after the term resolves the
+        /// display → arg). Empty = unknown → the worker uses the account default.
+        /// Effort is NOT carried here — it is always ultracode, set by the worker
+        /// term itself on start.
+        #[serde(default)]
+        model: String,
     },
     /// B3: ask THIS pane's term to shut itself down (graceful close of its pty +
     /// window). Sent down the TARGET pane's OWN channel. NOT a pty injection —
@@ -125,6 +133,17 @@ pub enum ServerToTerm {
     /// the term must NOT inject it into the pty.
     SetVisible {
         visible: bool,
+    },
+    /// Phase C (2026-09-04): change THIS worker's model LIVE to follow the
+    /// controller's model when the operator changes it. Sent down the target
+    /// worker's own channel. `model` is the controller's model DISPLAY (e.g.
+    /// "Opus 4.8"); the worker term resolves it to a `/model` arg and applies it
+    /// via a (free) `/model` turn. NOT a pty injection semantically — for a
+    /// headless worker it's a stdin turn; for a pty worker the term injects the
+    /// `/model` slash command. Only the model changes this way; effort stays
+    /// fixed at ultracode.
+    SetModel {
+        model: String,
     },
 }
 
@@ -149,6 +168,10 @@ pub struct PaneState {
     /// source of truth — it reports `TermToServer::Visibility` on launch-hide
     /// and whenever it hides/shows. Defaults visible.
     pub visible: AtomicBool,
+    /// C2b (Model A): this worker runs headless (stream-json) — its shipped
+    /// output is NDJSON events, not pty screen bytes, so `read_screen` renders a
+    /// transcript from `ring_raw` instead of `screen_text`. Set at register.
+    pub headless: AtomicBool,
     pub user_active_until_ms: AtomicI64,
 
     pub last_activity_at_ms: AtomicI64,
@@ -234,6 +257,7 @@ impl PaneState {
             ready: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             visible: AtomicBool::new(true),
+            headless: AtomicBool::new(false),
             user_active_until_ms: AtomicI64::new(0),
             last_activity_at_ms: AtomicI64::new(now),
             last_term_to_server_at_ms: AtomicI64::new(now),

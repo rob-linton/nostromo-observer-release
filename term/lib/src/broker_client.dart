@@ -54,7 +54,21 @@ class SpawnWorkerCmd extends BrokerInbound {
   final String cwd;
   final String label;
   final bool hidden;
-  SpawnWorkerCmd(this.role, this.cwd, this.label, this.hidden);
+
+  /// Phase C: the controller's model DISPLAY (e.g. "Opus 4.8") to seed the new
+  /// worker with — inherited at spawn. Empty = account default. The receiving
+  /// term resolves the display to a `/model` arg (`resolveModelArg`).
+  final String model;
+  SpawnWorkerCmd(this.role, this.cwd, this.label, this.hidden, this.model);
+}
+
+/// Phase C: change THIS worker's model live to follow the controller's model.
+/// `model` is the controller's display (e.g. "Opus 4.8"); the term resolves and
+/// applies it (headless: a `/model` turn; pty: a `/model` inject). Effort is not
+/// carried this way — it is always ultracode.
+class SetModelCmd extends BrokerInbound {
+  final String model;
+  SetModelCmd(this.model);
 }
 
 /// B3: the broker asks THIS pane's term to shut itself down (pty + window).
@@ -242,6 +256,9 @@ class BrokerClient {
   final String label;
   final String cwd;
   final Role role;
+  /// C2b (Model A): register this pane as headless (stream-json worker) so the
+  /// broker renders read_screen as a transcript, not a pty screen.
+  final bool headless;
   int cols;
   int rows;
 
@@ -277,6 +294,7 @@ class BrokerClient {
     required this.role,
     required this.cols,
     required this.rows,
+    this.headless = false,
   });
 
   String? get paneId => _paneId;
@@ -295,6 +313,7 @@ class BrokerClient {
           'cols': cols,
           'rows': rows,
           'role': role == Role.worker ? 'worker' : 'controller',
+          'headless': headless,
         }),
       );
       if (res.statusCode != 200) {
@@ -480,6 +499,7 @@ class BrokerClient {
             (msg['cwd'] as String?) ?? '',
             (msg['label'] as String?) ?? '',
             (msg['hidden'] as bool?) ?? false,
+            (msg['model'] as String?) ?? '',
           ));
           break;
         case 'kill':
@@ -487,6 +507,9 @@ class BrokerClient {
           break;
         case 'set_visible':
           _inbound.add(SetVisibleCmd((msg['visible'] as bool?) ?? true));
+          break;
+        case 'set_model':
+          _inbound.add(SetModelCmd((msg['model'] as String?) ?? ''));
           break;
         case 'query_geometry':
           _inbound.add(QueryGeometryCmd((msg['req_id'] as num?)?.toInt() ?? 0));

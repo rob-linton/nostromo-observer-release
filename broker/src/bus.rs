@@ -294,6 +294,12 @@ pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
     let now = now_millis();
     registry
         .iter()
+        // Only LIVE panes belong on the bus roster. A disconnected pane (a dead
+        // term, or one lingering in the 5-min reconnect window before purge)
+        // must not clutter the NOSTROMO-LINK roster as a ghost/OFF node — it
+        // reappears the instant it reconnects. (The /panes HTTP + list_panes MCP
+        // still include disconnected panes, so /tick keeps its disconnect view.)
+        .filter(|p| p.is_connected())
         .map(|p| {
             let ua = p.user_active_until_ms.load(Ordering::Relaxed);
             PaneRosterSnapshot {
@@ -713,6 +719,7 @@ mod tests {
     async fn roster_reflects_queue_len_and_ack() {
         let state = test_state();
         let w = mk_worker(&state, "w1");
+        let (_rx, _n) = w.open_ws_channel(); // the roster is for LIVE (connected) panes
         w.ready.store(true, Ordering::Relaxed);
         for id in 1..=2u64 {
             enqueue(
@@ -744,10 +751,28 @@ mod tests {
     async fn roster_carries_topic() {
         let state = test_state();
         let w = mk_worker(&state, "w1");
+        let (_rx, _n) = w.open_ws_channel(); // the roster is for LIVE (connected) panes
         w.topic.store(std::sync::Arc::new("refactoring the bus".to_string()));
         let r = build_roster(&state.registry);
         let e = r.iter().find(|r| r.label == "w1").unwrap();
         assert_eq!(e.topic, "refactoring the bus");
+    }
+
+    #[tokio::test]
+    async fn roster_excludes_disconnected_panes() {
+        // A dead session (disconnected pane, e.g. a killed term still in the
+        // 5-min reconnect window) must NOT appear on the bus roster.
+        let state = test_state();
+        let live = mk_worker(&state, "live");
+        let (_rx, _n) = live.open_ws_channel();
+        let _dead = mk_worker(&state, "dead"); // never opened a WS → disconnected
+        let labels: Vec<String> =
+            build_roster(&state.registry).into_iter().map(|e| e.label).collect();
+        assert!(labels.iter().any(|l| l == "live"), "connected pane is on the roster");
+        assert!(
+            !labels.iter().any(|l| l == "dead"),
+            "disconnected pane must be filtered off the roster"
+        );
     }
 
     fn drain(rx: &mut tokio::sync::mpsc::Receiver<ServerToTerm>) -> Vec<ServerToTerm> {

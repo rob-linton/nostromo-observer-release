@@ -302,8 +302,34 @@ fi
 if [ "$RESTART" = "1" ] && [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "--restart: killing $RUNNING_BEFORE existing term instance(s)…"
   pkill -u "$MY_UID" "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null || true
-  sleep 0.3
-elif [ "$RUNNING_BEFORE" -gt 0 ]; then
+  # Wait for the terms to ACTUALLY exit before we bounce the broker below. A
+  # Flutter app takes a beat to die on SIGTERM, and a still-dying term reconnects
+  # to the FRESH broker once more and leaves a ghost (disconnected) pane
+  # registration that clutters the roster until the 5-min purge. Poll up to ~4s,
+  # then SIGKILL any survivor so no term outlives this point.
+  for _i in $(seq 1 20); do
+    pgrep -u "$MY_UID" "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+  pkill -KILL -u "$MY_UID" "$TERM_PGREP_OPT" "$TERM_PROC_PATTERN" 2>/dev/null || true
+  sleep 0.2
+fi
+# Whenever we replace the fleet (--restart), reap orphaned headless worker
+# `claude` processes the killed terms left behind: a pkill'd term never runs its
+# Dart dispose() → _headless.stop(), and a pty-less child gets no kernel SIGHUP,
+# so the setsid'd `claude` survives as an orphan. Marker-scoped to OUR OWN
+# workers only (never another login's / the host's other claude). This is what
+# makes a restart actually kill the zombies. Run it AFTER the term kill (so the
+# workers are freshly orphaned) and independent of whether any term was running,
+# since orphans can outlive their terms.
+if [ "$RESTART" = "1" ]; then
+  REAPER="$REPO_ROOT/bin/reap-orphan-workers.sh"
+  if [ -x "$REAPER" ]; then
+    echo "--restart: reaping orphaned headless workers…"
+    bash "$REAPER" || true
+  fi
+fi
+if [ "$RESTART" != "1" ] && [ "$RUNNING_BEFORE" -gt 0 ]; then
   echo "$RUNNING_BEFORE term instance(s) already running — spawning one more (use --restart to replace)."
 fi
 

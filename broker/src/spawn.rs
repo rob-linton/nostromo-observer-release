@@ -39,11 +39,15 @@ pub async fn spawn_worker_impl(
         ));
     }
 
-    // Refuse if a live worker already occupies this slot.
+    // Refuse if a CONNECTED worker already occupies this slot. A disconnected/
+    // ghost worker (dead term still registered in the reconnect window) does NOT
+    // block a restart — otherwise a slot whose worker died can never be spawned
+    // into again until the 5-min purge.
     let already = state
         .registry
         .list_with_role(Some(Role::Worker))
         .into_iter()
+        .filter(|p| p.is_connected())
         .any(|p| crate::slots::normalize_cwd(&p.cwd) == cwd);
     if already {
         return Err(format!("a worker is already running in slot '{cwd}'"));
@@ -55,6 +59,13 @@ pub async fn spawn_worker_impl(
         .map(str::to_string)
         .unwrap_or(slot_label);
 
+    // Phase C: seed the new worker with the controller's CURRENT model so it
+    // inherits it at spawn (empty = account default). Effort is not seeded — the
+    // worker term always sets ultracode itself on start.
+    let model = crate::model_relay::controller_model_display(state)
+        .await
+        .unwrap_or_default();
+
     // The resident controller term is the launcher.
     let ctrl = state
         .registry
@@ -65,6 +76,7 @@ pub async fn spawn_worker_impl(
         cwd: cwd.clone(),
         label: label.clone(),
         hidden,
+        model,
     })
     .map_err(|e| format!("spawn: {e}"))?;
 

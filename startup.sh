@@ -13,20 +13,20 @@ fi
 #   3. one nostromo-term  (term/startup.sh)
 #   4. nostromo-bridge    (bridge/startup.sh)                           :8911
 #
-# Two modes:
+# Two modes — flag semantics MATCH term/startup.sh (--restart = kill + relaunch):
 #
-#   (default, no flags) — FRESH RESTART.
-#       Tear down any already-running instances and restart all four fresh.
-#       You end up with exactly one of each, on the latest binary.
-#
-#   --restart  (aliases: --ensure, --no-teardown) — FILL THE GAPS.
+#   (default, no flags) — FILL THE GAPS (non-destructive).
 #       Do NOT tear down anything already running. Only start the components
 #       that are NOT currently running. If ANY nostromo-term window is already
 #       running, do not launch another one. Use this to top up a partially-up
 #       stack (e.g. broker + terms are live but the observerd daemon died)
-#       without disturbing the live fleet.
-#       NOTE: the name is deliberately as requested; despite "restart" it is the
-#       *non-destructive* mode — it never restarts a running service.
+#       without disturbing the live fleet. (Aliases: --ensure, --no-teardown.)
+#
+#   --restart — FRESH RESTART.
+#       Tear down any already-running instances — killing the term windows AND
+#       reaping orphaned headless workers — and restart all four fresh, on the
+#       latest binary. Same meaning as `term/startup.sh --restart`.
+#       (Before 2026-09-04 these two scripts' flags were OPPOSITE; now aligned.)
 #
 # Why the observerd daemon matters: it ingests Claude Code hook events AND
 # writes the daily prompt-log mirror ($OBSERVER_PROMPT_LOG_DIR, default
@@ -147,16 +147,20 @@ load_env() {
 }
 
 # --------------------------------------------------------------------------
-# Flags.  TEARDOWN=1 (default): fresh restart all.  --restart flips to 0
-# (fill-the-gaps / non-destructive).
+# Flags — semantics MATCH term/startup.sh (aligned 2026-09-04; the two were
+# opposite, a footgun).  TEARDOWN=0 (default): FILL THE GAPS / non-destructive.
+# --restart => 1: FRESH RESTART (kill + relaunch everything), same as
+# `term/startup.sh --restart`.  --ensure / --no-teardown are explicit aliases for
+# the default (kept for back-compat).
 # --------------------------------------------------------------------------
-TEARDOWN=1
+TEARDOWN=0
 show_help() { sed -n '2,45p' "${BASH_SOURCE[0]}"; }
 for arg in "$@"; do
   case "$arg" in
-    --restart|--ensure|--no-teardown) TEARDOWN=0 ;;
+    --restart) TEARDOWN=1 ;;
+    --ensure|--no-teardown|--add) TEARDOWN=0 ;;
     -h|--help) show_help; exit 0 ;;
-    *) echo "unknown flag: $arg (use --restart / --ensure, or -h)" >&2; exit 2 ;;
+    *) echo "unknown flag: $arg (use --restart, --ensure, or -h)" >&2; exit 2 ;;
   esac
 done
 
@@ -195,9 +199,9 @@ HEALTH_URL="http://$OBSERVER_BIND/healthz"
 mkdir -p "$(dirname "$OBSERVER_LOG")"
 
 if [ "$TEARDOWN" = "1" ]; then
-  echo "mode: FRESH RESTART (tear down running instances, restart all fresh)"
+  echo "mode: FRESH RESTART (--restart: tear down running instances, restart all fresh)"
 else
-  echo "mode: FILL THE GAPS (--restart: leave running services alone, start only what's missing)"
+  echo "mode: FILL THE GAPS (default: leave running services alone, start only what's missing)"
 fi
 
 # --------------------------------------------------------------------------
@@ -223,8 +227,9 @@ proc_name() {
 # `pgrep`/`pkill` matches ALL users' processes. The kernel already stops a
 # non-root `pkill` from SIGNALLING another user's process, so a cross-user kill
 # never actually lands — but the COUNT is still wrong (it tallies other users'
-# terms), and worse, `proc_up` in --restart mode would see another operator's
-# daemon on a DIFFERENT port and wrongly conclude ours is already up, so we'd
+# terms), and worse, `proc_up` in fill-the-gaps mode (the default) would see
+# another operator's daemon on a DIFFERENT port and wrongly conclude ours is
+# already up, so we'd
 # skip starting it. `-u "$MY_UID"` makes both the count and the kill see only
 # our own processes. (Numeric euid, so no name-resolution edge cases.)
 MY_UID="$(id -u)"

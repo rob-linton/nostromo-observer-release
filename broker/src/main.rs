@@ -8,8 +8,10 @@ mod audit;
 mod auth;
 mod bus;
 mod error;
+mod headless;
 mod layout;
 mod mcp;
+mod model_relay;
 mod registry;
 mod routes;
 mod slack;
@@ -47,6 +49,14 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main() -> anyhow::Result<()> {
+    // C1 live proof (Phase C): `nostromo-broker headless-probe <cwd> [prompt]`
+    // drives one real headless claude turn through the driver and prints the
+    // parsed events — no server, no token, no state.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("headless-probe") {
+        return headless_probe(&argv).await;
+    }
+
     let bind: SocketAddr = std::env::var("BROKER_BIND")
         .unwrap_or_else(|_| DEFAULT_BIND.into())
         .parse()?;
@@ -143,6 +153,15 @@ async fn async_main() -> anyhow::Result<()> {
         usage::run_poller(usage_state).await;
     });
 
+    // Background task (Phase C): watch the controller's model and propagate a
+    // change to every worker term (workers inherit at spawn; this follows a live
+    // `/model` in the controller). Cheap — a string scan over the screen text the
+    // broker already holds. Effort is not propagated (always ultracode).
+    let model_state = state.clone();
+    tokio::spawn(async move {
+        model_relay::run_model_relay(model_state).await;
+    });
+
     tracing::info!(
         "broker listening on http://{} (token: {})",
         bind,
@@ -155,6 +174,55 @@ async fn async_main() -> anyhow::Result<()> {
             tracing::info!("shutdown signal received");
         })
         .await?;
+    Ok(())
+}
+
+/// C1 live proof: spawn a real headless claude via the driver, drive one turn,
+/// print the parsed event stream. Proves the read/inject loop end-to-end before
+/// any live wiring (C2).
+async fn headless_probe(argv: &[String]) -> anyhow::Result<()> {
+    use headless::HeadlessEvent::*;
+    let cwd = argv.get(2).cloned().unwrap_or_else(|| ".".to_string());
+    let prompt = argv.get(3).cloned().unwrap_or_else(|| {
+        "Reply with exactly the word PONG and nothing else. Do not use any tools.".to_string()
+    });
+    eprintln!("headless-probe: spawning claude in {cwd}");
+    let mut s = headless::HeadlessSession::spawn(&cwd, false).await?;
+    s.send_turn(&prompt).await?;
+    while let Some(ev) = s.events.recv().await {
+        match &ev {
+            Init {
+                session_id,
+                model,
+                permission_mode,
+            } => eprintln!(
+                "  init      session={} model={} perm={}",
+                &session_id[..session_id.len().min(8)],
+                model,
+                permission_mode
+            ),
+            Assistant {
+                text, tool_uses, ..
+            } => eprintln!("  assistant text={text:?} tools={tool_uses:?}"),
+            Delta { text } => eprint!("{text}"),
+            User { .. } => eprintln!("  user      (tool_result)"),
+            RateLimit { .. } => eprintln!("  rate_limit_event"),
+            Result {
+                is_error,
+                result,
+                cost_usd,
+                ..
+            } => {
+                eprintln!(
+                    "  result    is_error={is_error} cost=${cost_usd:.4} result={result:?}"
+                );
+                break;
+            }
+            Other { kind, .. } => eprintln!("  other     {kind}"),
+        }
+    }
+    s.stop().await;
+    eprintln!("headless-probe: done");
     Ok(())
 }
 

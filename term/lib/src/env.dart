@@ -33,8 +33,10 @@ Map<String, String> buildEnvAllowlist({
   required bool isController,
   String? brokerToken,
   String? brokerBaseUrl,
+  Map<String, String>? env, // override the source env (tests); defaults to real
 }) {
-  final termOverride = Platform.environment['TERM_FORCE'] ?? 'xterm';
+  final source = env ?? Platform.environment;
+  final termOverride = source['TERM_FORCE'] ?? 'xterm';
   final out = <String, String>{
     'TERM': termOverride,
     'COLORTERM': 'truecolor',
@@ -49,8 +51,23 @@ Map<String, String> buildEnvAllowlist({
     'EDITOR',
     'VISUAL',
   };
+  // Auth/billing guard (Phase C): NEVER pass through env vars that would
+  // override the OAuth creds file. `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`
+  // flip a pane to pay-per-token API billing (real money) instead of the Max
+  // subscription; a static `CLAUDE_CODE_OAUTH_TOKEN` pins auth to that token and
+  // defeats account-failover (which swaps the creds FILE, expecting claude to
+  // re-read it). Every pane — controller AND worker, pty AND headless — must
+  // authenticate from ~/.nostromo-review-agent/.credentials.json (the subscription, which is
+  // failover-swappable). Denied even though they match the ANTHROPIC_/CLAUDE_
+  // prefixes below, so a stray key in the operator's shell can't leak in.
+  const denyKeys = {
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_TOKEN',
+  };
   const prefixes = ['GIT_AUTHOR_', 'GIT_COMMITTER_'];
-  for (final entry in Platform.environment.entries) {
+  for (final entry in source.entries) {
+    if (denyKeys.contains(entry.key)) continue;
     if (exactKeys.contains(entry.key) ||
         prefixes.any((p) => entry.key.startsWith(p))) {
       out[entry.key] = entry.value;

@@ -10,6 +10,16 @@ It is a **standalone sidecar**: it reverse-proxies the live `nostromo-broker`
 and never opens a pane's term channel, so it cannot disturb the running fleet.
 Starting, stopping, or crashing the bridge has **zero effect** on the workers.
 
+**Headless (Phase C) workers** are supported (Phase D): a stream-json worker has
+no pty screen — its `/output` carries NDJSON events, so the viewer renders a
+compact coloured **transcript** (`[init]` / `▸ assistant` / `[result]` lines)
+client-side instead of feeding raw JSON to xterm.js. Its status pill shows the
+event-derived state (`STARTING` / `WORKING` / `idle` / `ERROR`), and when a
+headless worker is the selected pane the input box sends a **turn** (the pty-only
+keys — Enter/Esc/Tab/arrows/numeric-picker — are hidden; Ctrl-C still sends SIGINT
+to interrupt the current turn). The roster carries `headless` + `headless_state`
+straight from the broker's `/panes`.
+
 ```
 phone / laptop ──HTTPS-ish over WireGuard──▶ nostromo-bridge :8911
                                               │  (login gate + xterm.js UI)

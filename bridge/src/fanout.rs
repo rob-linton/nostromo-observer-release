@@ -49,6 +49,14 @@ pub struct PaneSummary {
     pub ack: u64,
     pub cols: u16,
     pub rows: u16,
+    /// Phase D: a headless (stream-json) worker — its `/output` carries NDJSON
+    /// events, not terminal bytes, so the viewer renders a transcript instead of
+    /// feeding xterm.js.
+    pub headless: bool,
+    /// Phase D: the event-derived state (`starting`/`working`/`idle`/`error`) for
+    /// a headless worker; absent for pty panes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headless_state: Option<String>,
 }
 
 /// Recent bytes + a monotonic version. `seq` is bumped on every reset/append
@@ -132,6 +140,11 @@ fn parse_summary(v: &serde_json::Value) -> Option<PaneSummary> {
         ack: v.get("last_bus_ack_id").and_then(|x| x.as_u64()).unwrap_or(0),
         cols: v.get("cols").and_then(|x| x.as_u64()).unwrap_or(80) as u16,
         rows: v.get("rows").and_then(|x| x.as_u64()).unwrap_or(24) as u16,
+        headless: v.get("headless").and_then(|x| x.as_bool()).unwrap_or(false),
+        headless_state: v
+            .get("headless_state")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
     })
 }
 

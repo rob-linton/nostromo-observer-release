@@ -14,15 +14,18 @@ import 'src/ansi_sanitize.dart';
 import 'src/auth.dart';
 import 'src/broker_client.dart';
 import 'src/env.dart';
+import 'src/headless_worker.dart';
 import 'src/ready_detector.dart';
 import 'src/recent_paths.dart';
 import 'src/screen_serializer.dart';
 import 'src/shortcuts.dart';
+import 'src/ultracode_detect.dart';
 import 'src/ui/activity_banner.dart';
 import 'src/ui/bus_sidebar.dart';
 import 'src/ui/fleet_slots_dialog.dart';
 import 'src/ui/help_sheet.dart';
 import 'src/ui/layout_picker.dart';
+import 'src/ui/transcript_view.dart';
 import 'src/ui/mono_font.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
@@ -170,6 +173,19 @@ bool _spawnHidden() {
   return v == '1' || v.toLowerCase() == 'true';
 }
 
+/// Model A (Phase C): worker headless mode. WORKER panes run `claude` headless
+/// (stream-json) via a HeadlessWorker instead of a pty. **Default ON** (Phase C
+/// complete + verified 2026-09-04 — spawn/kill/render/drive/model+effort
+/// inheritance/categorization all proven; C4 account_uuid swap PASSED). Opt OUT
+/// with `OBSERVER_TERM_HEADLESS=0` (or false/off/no) in repo-root `.env` to fall
+/// back to the legacy pty screen-scraping path. Controllers are always
+/// interactive pty (unchanged).
+bool _headlessEnabled() {
+  final v = Platform.environment['OBSERVER_TERM_HEADLESS']?.trim().toLowerCase();
+  if (v == null) return true; // default ON (mirrors _ultracodeEnabled)
+  return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
+}
+
 /// Swap the dock icon to a subtly different variant for controller windows.
 /// Called once on TerminalScreen init; the default app icon is the worker
 /// variant, so worker panes don't need to call this.
@@ -261,7 +277,11 @@ String stripSgrBold(String chunk) {
 /// window stays independent. Cmd+T binding in both LaunchScreen and
 /// TerminalScreen invokes this.
 Future<void> spawnAnotherTerm(
-    {Role? role, String? cwd, String? label, bool hidden = false}) async {
+    {Role? role,
+    String? cwd,
+    String? label,
+    bool hidden = false,
+    String? model}) async {
   try {
     // Always start from a clean copy of the env with the routing flags stripped
     // (`environment` merges over the parent by default, so we must pass the full
@@ -273,7 +293,8 @@ Future<void> spawnAnotherTerm(
       ..remove('OBSERVER_TERM_SPAWN_ROLE')
       ..remove('OBSERVER_TERM_SPAWN_CWD')
       ..remove('OBSERVER_TERM_SPAWN_LABEL')
-      ..remove('OBSERVER_TERM_SPAWN_HIDDEN');
+      ..remove('OBSERVER_TERM_SPAWN_HIDDEN')
+      ..remove('OBSERVER_TERM_SPAWN_MODEL');
     // B3: a broker-commanded spawn seeds the child to boot straight into the
     // requested pane (bypassing the launch screen). B5: hidden starts it with
     // its window ordered out.
@@ -286,6 +307,10 @@ Future<void> spawnAnotherTerm(
       }
       if (hidden) {
         env['OBSERVER_TERM_SPAWN_HIDDEN'] = '1';
+      }
+      // Phase C: pass the controller's model down so the new worker inherits it.
+      if (model != null && model.trim().isNotEmpty) {
+        env['OBSERVER_TERM_SPAWN_MODEL'] = model;
       }
     }
     await Process.start(
@@ -412,7 +437,9 @@ Widget? _seededSpawnHome() {
   final label = rawLabel.isEmpty
       ? cwd.split('/').where((e) => e.isNotEmpty).lastOrNull ?? cwd
       : rawLabel;
-  return TerminalScreen(role: role, cwd: cwd, label: label);
+  // Phase C: the controller's model to inherit (seeded by the launcher term).
+  final model = (Platform.environment['OBSERVER_TERM_SPAWN_MODEL'] ?? '').trim();
+  return TerminalScreen(role: role, cwd: cwd, label: label, model: model);
 }
 
 // ============================================================================
@@ -746,11 +773,18 @@ class TerminalScreen extends StatefulWidget {
   final Role role;
   final String cwd;
   final String label;
+
+  /// Phase C: the controller's model DISPLAY (e.g. "Opus 4.8") this worker should
+  /// inherit at spawn. Empty = account default. Resolved to a `--model` arg in
+  /// `_startHeadless`. Only meaningful for a broker-spawned worker (seeded via
+  /// OBSERVER_TERM_SPAWN_MODEL); a hand-launched pane leaves it empty.
+  final String model;
   const TerminalScreen({
     super.key,
     required this.role,
     required this.cwd,
     required this.label,
+    this.model = '',
   });
 
   @override
@@ -811,7 +845,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   String? _paneId;
   final BusSidebarModel _busModel = BusSidebarModel();
   // Cmd+B cycles the NOSTROMO-LINK sidebar through three modes:
-  //   docked     — 260px rail beside the terminal (default)
+  //   docked     — 312px rail beside the terminal (default)
   //   fullscreen — sidebar fills the content area; terminal kept ALIVE at its
   //                docked size underneath (no pty resize churn)
   //   hidden     — terminal full-width, no sidebar
@@ -830,6 +864,18 @@ class _TerminalScreenState extends State<TerminalScreen> {
   // Controller-only: low-frequency poll of GET /slots so the sidebar can render
   // empty slots greyed (fleet capacity always visible).
   Timer? _slotPollTimer;
+  // C2b (Model A): non-null when this worker runs headless (stream-json) instead
+  // of a pty. The term owns the process; broker Input→sendTurn, Kill→stop().
+  HeadlessWorker? _headless;
+  StreamSubscription? _headlessRawSub;
+  StreamSubscription? _headlessEventSub;
+  // True once a headless worker has started + been marked ready. Headless panes
+  // have no pty ReadyDetector, so this — not `_ready.isReady` — is what re-asserts
+  // readiness on a broker reconnect (else a surviving worker is stuck ready=false).
+  bool _headlessReady = false;
+  // C3: the hybrid transcript render for a headless worker (non-null ⇒ this
+  // pane shows TranscriptView instead of the xterm TerminalView).
+  TranscriptModel? _transcript;
 
   @override
   void initState() {
@@ -897,6 +943,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
       role: widget.role,
       cols: _cols,
       rows: _rows,
+      // C2b: register as headless so the broker renders read_screen as a
+      // transcript (not a pty screen) for this worker.
+      headless: widget.role == Role.worker && _headlessEnabled(),
     );
     final ok = await broker.register();
     if (!ok || !mounted) {
@@ -937,6 +986,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
       if (connected && _ready.isReady) {
         _broker?.markReady();
       }
+      // Headless workers have NO pty ReadyDetector, so `_ready.isReady` is always
+      // false for them — re-assert readiness here instead. On a broker RESTART the
+      // broker's event ring is empty (it isn't replayed), so a surviving idle
+      // worker would read as ready=false + state=starting and /tick would leave it
+      // alone forever (the "stuck after restart" bug). Re-emit markReady, and on a
+      // genuine reconnect regenerate the transcript with the idempotent, free
+      // `/effort ultracode` turn so the worker recovers to ready+idle.
+      if (connected && _headless != null && _headlessReady) {
+        _broker?.markReady();
+        if (s == BrokerConnectionState.reconnected && _ultracodeEnabled()) {
+          _headless!.sendTurn('/effort ultracode');
+          _transcript?.noteTurnSent();
+        }
+      }
       // Sync initial paused state to the broker. Controllers default to
       // paused=true (loop stopped); this keeps the broker's pane.paused
       // mirror consistent. setPausedLocal is idempotent.
@@ -965,13 +1028,119 @@ class _TerminalScreenState extends State<TerminalScreen> {
       cancelOnError: false,
     );
     setWindowTitle(_titleString());
-    _startPty(token);
+    // Model A: a worker runs headless by default (opt out with
+    // OBSERVER_TERM_HEADLESS=0); the controller is always an interactive pty.
+    if (widget.role == Role.worker && _headlessEnabled()) {
+      _startHeadless(token);
+    } else {
+      _startPty(token);
+    }
+  }
+
+  /// C2b/C3: run this worker headless (stream-json) — the term owns the `claude`
+  /// process via HeadlessWorker, ships its NDJSON to the broker (which parses it
+  /// for read_screen), and renders it in the hybrid TranscriptView (C3), driving
+  /// turns from broker Input.
+  Future<void> _startHeadless(String brokerToken) async {
+    final paneId = _paneId ?? 'unset';
+    // C3: create the transcript model first so the window shows TranscriptView
+    // (STARTING / "awaiting first turn") immediately.
+    final model = TranscriptModel();
+    if (mounted) setState(() => _transcript = model);
+    // EFFORT — always ultracode at session start (operator directive 2026-09-03:
+    // "effort should always be ultracode and is set on startup"; "always inject
+    // ultracode at the start of every session"). Effort is NOT inherited/changeable
+    // like the model — it is a fixed startup property. `--effort xhigh` is the
+    // spawn-flag base; a FREE `/effort ultracode` turn injected first (below)
+    // upgrades to the full mode (xhigh + dynamic workflow orchestration). Proven
+    // headless: honored as a slash command, billed $0 (not a model turn). Gated on
+    // the OBSERVER_TERM_ULTRACODE master lever (default on) so the disable
+    // escape-hatch still works.
+    final ultra = _ultracodeEnabled();
+    final effort = ultra ? 'xhigh' : '';
+    // C3 header identity — the controller's status-line fields the term knows:
+    // login@host · folder · effort (branch resolved async below).
+    model.setHeaderInfo(
+      login: Platform.environment['USER'] ??
+          Platform.environment['LOGNAME'] ??
+          '',
+      host: Platform.localHostname,
+      folder: cwdLabel(widget.cwd),
+      effort: ultra ? 'ultracode' : 'default',
+    );
+    unawaited(_refreshWorkerBranch(model));
+    // Marker: harness (broker-token prefix) + worker (paneId). Unique, and lets
+    // the reaper backstop (W2) identify THIS harness's own workers via
+    // /proc/<pid>/environ — never a box-wide pattern sweep.
+    final tokPrefix =
+        brokerToken.substring(0, brokerToken.length < 8 ? brokerToken.length : 8);
+    // Phase C: inherit the controller's model at spawn (seeded via widget.model
+    // as a display like "Opus 4.8"). Resolve display → arg; null → '' = account
+    // default (a wrong id would fail spawn, so "unknown" stays safe).
+    final inheritedModel =
+        widget.model.isEmpty ? '' : (resolveModelArg(widget.model) ?? '');
+    final hw = HeadlessWorker(
+      cwd: widget.cwd,
+      marker: 'nostromo:$tokPrefix:$paneId',
+      partial: _windowVisible, // D2: token-streaming only for the visible worker
+      effort: effort,
+      model: inheritedModel,
+    );
+    _headless = hw;
+    final ok = await hw.start(
+      env: buildEnvAllowlist(
+        paneId: paneId,
+        isController: false,
+        brokerToken: brokerToken,
+        brokerBaseUrl: _brokerBaseUrl,
+      ),
+    );
+    if (!ok || !mounted) {
+      return; // TranscriptView shows the empty/STARTING state
+    }
+    // Ship raw NDJSON lines to the broker (it parses them for read_screen).
+    _headlessRawSub = hw.rawLines.listen((b) => _broker?.shipOutput(b));
+    // Feed the hybrid transcript render (C3); refresh the branch each turn end.
+    _headlessEventSub = hw.events.listen((e) {
+      model.ingest(e);
+      if (e is HeadlessResult) unawaited(_refreshWorkerBranch(model));
+    });
+    // Inject `/effort ultracode` as the FIRST turn — before markReady, so it is
+    // first in claude's stdin FIFO ahead of any broker-driven turn, making every
+    // real turn run at ultracode. A slash command is CLI-layer, so it triggers
+    // init and is honored even as the opening turn (free: $0). (VERIFY live once
+    // the broker is back up: confirm it lands as the literal first turn.)
+    if (ultra) {
+      hw.sendTurn('/effort ultracode');
+      _transcript?.noteTurnSent();
+    }
+    // A headless worker can accept a turn immediately; mark ready so /tick drives
+    // it. (Turn/idle state is refined in C-T.)
+    _headlessReady = true;
+    _broker?.markReady();
+  }
+
+  /// C3: resolve the worker cwd's current git branch for the transcript header.
+  Future<void> _refreshWorkerBranch(TranscriptModel model) async {
+    try {
+      final r = await Process.run(
+          'git', ['-C', widget.cwd, 'rev-parse', '--abbrev-ref', 'HEAD']);
+      final b = (r.stdout as String).trim();
+      if (mounted && b.isNotEmpty) model.setHeaderInfo(branch: b);
+    } catch (_) {/* not a git repo / git absent — leave branch blank */}
   }
 
   void _startPty(String brokerToken) {
     final paneId = _paneId ?? 'unset';
     try {
       final ultracode = _ultracodeEnabled();
+      // Phase C: a broker-spawned WORKER inherits the controller's model at spawn
+      // (widget.model, e.g. "Opus 4.8"), same as the headless path. Only added
+      // for a resolvable display; empty/unresolvable → no --model = account
+      // default (never a bad-id spawn). The controller / hand-launched panes have
+      // an empty widget.model, so this is worker-only in practice.
+      final inheritedModel =
+          widget.model.isEmpty ? null : resolveModelArg(widget.model);
       _pty = Pty.start(
         'claude',
         // Both workers and the controller spawn in bypass-permissions mode
@@ -983,6 +1152,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // `max` and rejects `ultracode`, which is a session-only mode.)
         arguments: [
                   if (ultracode) ...['--effort', 'xhigh'],
+          if (inheritedModel != null && inheritedModel.isNotEmpty)
+            ...['--model', inheritedModel],
         ],
         workingDirectory: widget.cwd,
         environment: buildEnvAllowlist(
@@ -1026,6 +1197,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // Watch the CONTROLLER pane for an unrecoverable context-overflow error
       // ("Prompt too long"); auto-recover with /clear + a re-orientation prompt.
       _watchControllerFatalError(decoded);
+      // Stop the ultracode retry chain once the confirmation actually shows.
+      _watchUltracodeConfirmed(decoded);
       // Frozen for reading: buffer output (bounded) instead of writing it to the
       // terminal, so the scrollback doesn't trim/shift under the user. The broker
       // still gets the raw bytes via _outputSub, so it stays current.
@@ -1286,6 +1459,32 @@ class _TerminalScreenState extends State<TerminalScreen> {
   static const Duration _kUltracodeRetryGap = Duration(seconds: 4);
   bool _ultracodeStarted = false;
 
+  /// Set once the pty shows `/effort ultracode` actually LANDED, so the retry
+  /// chain stops instead of re-confirming 3× on screen (operator note
+  /// 2026-09-04: don't run it three times when the first took). Fed from the pty
+  /// output chunk hook; a missed detection just degrades to the old fire-3×
+  /// behaviour (harmless — each is an idempotent no-op confirm).
+  bool _ultracodeConfirmed = false;
+  final StringBuffer _ultracodeTail = StringBuffer();
+
+  /// Watch pty output for the `/effort ultracode` CONFIRMATION (distinct text
+  /// from the typed echo `/effort ultracode`), so the retry chain can stop early.
+  void _watchUltracodeConfirmed(String decoded) {
+    if (_ultracodeConfirmed || !_ultracodeEnabled()) return;
+    _ultracodeTail.write(decoded);
+    if (_ultracodeTail.length > 2048) {
+      final s = _ultracodeTail.toString();
+      _ultracodeTail
+        ..clear()
+        ..write(s.substring(s.length - 2048));
+    }
+    // ANSI-stripped, confirmation-only match (unit-tested in ultracode_detect).
+    if (ultracodeConfirmationSeen(_ultracodeTail.toString())) {
+      _ultracodeConfirmed = true;
+      _ultracodeTail.clear();
+    }
+  }
+
   /// Epoch-ms of the last operator keystroke into the pty (set in
   /// `_terminal.onOutput`). Used to hold off an ultracode retry so it never
   /// types over a human who is actively at the keyboard.
@@ -1302,9 +1501,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _fireUltracodeAttempt(int attempt) {
     if (!mounted || _pty == null || attempt >= _kUltracodeMaxAttempts) return;
+    // Already landed (a prior attempt's confirmation showed on screen) → stop;
+    // no redundant re-confirm.
+    if (_ultracodeConfirmed) return;
 
     void scheduleNext() {
-      if (attempt + 1 >= _kUltracodeMaxAttempts) return;
+      if (attempt + 1 >= _kUltracodeMaxAttempts || _ultracodeConfirmed) return;
       Future.delayed(
           _kUltracodeRetryGap, () => _fireUltracodeAttempt(attempt + 1));
     }
@@ -1714,6 +1916,14 @@ class _TerminalScreenState extends State<TerminalScreen> {
         return;
       }
       if (msg is InputCmd) {
+        // C2b: headless worker — a broker Input is a user TURN written to
+        // claude's stdin (not pty keystrokes). press_enter is irrelevant.
+        if (_headless != null) {
+          _headless!.sendTurn(msg.text);
+          _transcript?.noteTurnSent(); // C3: flip the header to WORKING
+          _updateDirective(msg.text);
+          return;
+        }
         if (_pty == null) {
           // ignore: avoid_print
           print('[term] InputCmd received but _pty is null '
@@ -1728,6 +1938,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // An injected prompt (orchestrator send_input) IS a new directive.
         _updateDirective(msg.text);
       } else if (msg is ControlCmd) {
+        // C2b: headless — C-c interrupts the current turn (keeps the session);
+        // enter/esc/C-d are no-ops (turns auto-submit; there's no input buffer).
+        if (_headless != null) {
+          if (msg.key.toUpperCase() == 'C-C') _headless!.interrupt();
+          return;
+        }
         _writeControl(msg.key);
       } else if (msg is PausedCmd) {
         if (!mounted) return;
@@ -1781,10 +1997,36 @@ class _TerminalScreenState extends State<TerminalScreen> {
         final role =
             msg.role == 'controller' ? Role.controller : Role.worker;
         spawnAnotherTerm(
-            role: role, cwd: msg.cwd, label: msg.label, hidden: msg.hidden);
+            role: role,
+            cwd: msg.cwd,
+            label: msg.label,
+            hidden: msg.hidden,
+            model: msg.model);
       } else if (msg is SetVisibleCmd) {
         // B5: hide/show this window on broker command (pty stays alive).
         _applyWindowVisible(msg.visible);
+      } else if (msg is SetModelCmd) {
+        // Phase C: the controller changed model → follow it. Resolve the display
+        // to a /model arg; an unresolvable display is ignored (keep current
+        // model) rather than guessed. Effort is untouched (always ultracode).
+        final arg = resolveModelArg(msg.model);
+        if (arg == null || arg.isEmpty) return;
+        if (_headless != null) {
+          // Headless: a free `/model` stdin turn (proven $0, honored live).
+          _headless!.setModel(arg);
+          _transcript?.noteTurnSent();
+          return;
+        }
+        if (_pty != null) {
+          // Pty worker: inject the slash command, submitting Enter as a separate
+          // keystroke (a glued CR is unreliably treated as submit — same pattern
+          // as the ultracode / bus injects).
+          _pty!.write(Uint8List.fromList(utf8.encode('/model $arg')));
+          Future.delayed(const Duration(milliseconds: 150), () {
+            if (!mounted || _pty == null) return;
+            _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+          });
+        }
       } else if (msg is KillCmd) {
         // B3: the broker asked this pane to shut down. Close pty + window.
         _handleKill();
@@ -1814,6 +2056,16 @@ class _TerminalScreenState extends State<TerminalScreen> {
     try {
       _broker?.close();
     } catch (_) {}
+    // C2b: a headless worker is group-killed + reaped (no zombies/orphans); a
+    // pty worker gets the pty kill. Await the headless stop so the group is
+    // genuinely gone before we exit, then close the window.
+    final hw = _headless;
+    if (hw != null) {
+      hw.stop().whenComplete(() => exit(0));
+      // Safety net: exit even if stop() somehow stalls.
+      Future.delayed(const Duration(seconds: 8), () => exit(0));
+      return;
+    }
     try {
       _pty?.kill();
     } catch (_) {}
@@ -1916,6 +2168,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _ready.dispose();
     _heldKeepalive?.cancel();
     _slotPollTimer?.cancel();
+    _headlessRawSub?.cancel();
+    _headlessEventSub?.cancel();
+    _transcript?.dispose();
+    // W3: a pty-less headless child gets NO SIGHUP on window close, so we MUST
+    // stop it here (group-kill + reap) or it orphans. Fire-and-forget from
+    // dispose (can't await); the group-kill + VM reap complete on their own.
+    _headless?.stop();
     _broker?.close();
     _pty?.kill();
     _busModel.dispose();
@@ -2089,7 +2348,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                     ActivityBanner(directive: _activity, model: _busModel),
                   // A single live TerminalView underneath, with the sidebar
                   // composited per mode:
-                  //  - docked: terminal Expanded beside the 260px rail.
+                  //  - docked: terminal Expanded beside the 312px rail.
                   //  - fullscreen: the docked layout stays laid out underneath
                   //    (so the terminal/pty keep their real docked cols/rows —
                   //    no resize churn) and the expanded sidebar overlays it.
@@ -2104,29 +2363,34 @@ class _TerminalScreenState extends State<TerminalScreen> {
                             Expanded(
                               child: Padding(
                                 padding: const EdgeInsets.all(2),
-                                child: _wrapTerminalScroll(TerminalView(
-                                  _terminal,
-                                  // Auto-size the pty to the rendered pane
-                                  // unless we're forcing it tall on Linux.
-                                  autoResize: !(Platform.isLinux && _forceTallTerminal),
-                                  controller: _termCtrl,
-                                  scrollController: _scrollCtrl,
-                                  autofocus: true,
-                                  backgroundOpacity: 1.0,
-                                  padding: const EdgeInsets.all(4),
-                                  theme: _termTheme,
-                                  onKeyEvent: _handleTerminalKeyEvent,
-                                  // Default xterm.dart text style — no font
-                                  // override, size, or line-height override.
-                                )),
+                                // C3: a headless worker renders the hybrid
+                                // TranscriptView; everything else is the pty
+                                // TerminalView.
+                                child: _transcript != null
+                                    ? TranscriptView(
+                                        model: _transcript!, label: widget.label)
+                                    : _wrapTerminalScroll(TerminalView(
+                                        _terminal,
+                                        // Auto-size the pty to the rendered pane
+                                        // unless we're forcing it tall on Linux.
+                                        autoResize: !(Platform.isLinux &&
+                                            _forceTallTerminal),
+                                        controller: _termCtrl,
+                                        scrollController: _scrollCtrl,
+                                        autofocus: true,
+                                        backgroundOpacity: 1.0,
+                                        padding: const EdgeInsets.all(4),
+                                        theme: _termTheme,
+                                        onKeyEvent: _handleTerminalKeyEvent,
+                                      )),
                               ),
                             ),
-                            // Reserve the 260px rail in docked AND fullscreen so
+                            // Reserve the docked rail in docked AND fullscreen so
                             // the terminal width (and pty size) doesn't change
                             // when overlaying the expanded sidebar.
                             if (_sidebarMode != _SidebarMode.hidden)
                               SizedBox(
-                                width: 260,
+                                width: kSidebarDockedWidth,
                                 child: BusSidebar(
                                   model: _busModel,
                                   role: widget.role,
@@ -2199,7 +2463,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
 }
 
 /// Cmd+B sidebar layout mode, cycled docked → fullscreen → hidden → docked.
-/// `docked` = terminal + 260px rail; `fullscreen` = the NOSTROMO-LINK sidebar
+/// `docked` = terminal + 312px rail; `fullscreen` = the NOSTROMO-LINK sidebar
 /// overlays the content area (terminal kept alive at its docked size beneath);
 /// `hidden` = terminal full-width, no sidebar.
 enum _SidebarMode { docked, fullscreen, hidden }

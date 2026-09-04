@@ -12,6 +12,21 @@ import '../broker_client.dart';
 import 'mono_font.dart';
 import 'nostromo_art.dart';
 
+/// Docked NOSTROMO-LINK rail width. Widened 260 → 312 (+20%, operator directive
+/// 2026-09-04) to give the emblem, rules, TRAFFIC LOG, ROSTER and ACCOUNTS panel
+/// more room. The internal widgets are width-adaptive — the frames/rules/emblem
+/// via LayoutBuilder+`_frameInner`, the roster pills via `Expanded`, the log/
+/// roster columns via `CrossAxisAlignment.stretch` — so they consume the extra
+/// width without per-widget sizing. The fullscreen overlay ignores this (it spans
+/// the whole area).
+const double kSidebarDockedWidth = 312;
+
+/// ROSTER worker-name column widths — widened for the 312px rail (operator
+/// 2026-09-04; were clip 16 / pad 13 on the old 260px rail). `pad` right-pads a
+/// short name so the RDY/ack columns line up; `clip` truncates a long one.
+const int _kRosterNameClip = 24;
+const int _kRosterNamePad = 20;
+
 // ---- phosphor palette ------------------------------------------------------
 const _bg = Color(0xFF02160A);
 const _bright = Color(0xFF00FF66);
@@ -824,9 +839,9 @@ class _BusSidebarState extends State<BusSidebar>
               children: [
                 TextSpan(text: ' $glyph ', style: _style(color: color, size: 11, glow: 6)),
                 TextSpan(
-                    text: e.label.length > 16
-                        ? e.label.substring(0, 16)
-                        : e.label.padRight(13)),
+                    text: e.label.length > _kRosterNameClip
+                        ? e.label.substring(0, _kRosterNameClip)
+                        : e.label.padRight(_kRosterNamePad)),
                 TextSpan(text: ' $st ', style: _style(color: _dim, size: 11)),
                 TextSpan(text: 'ack#${e.lastBusAckId}', style: _style(color: _dim, size: 10)),
                 if (e.busQueueLen > 0)
@@ -874,9 +889,9 @@ class _BusSidebarState extends State<BusSidebar>
         children: [
           TextSpan(text: ' ○ ', style: _style(color: _dim, size: 11, glow: 0)),
           TextSpan(
-              text: label.length > 16
-                  ? label.substring(0, 16)
-                  : label.padRight(13)),
+              text: label.length > _kRosterNameClip
+                  ? label.substring(0, _kRosterNameClip)
+                  : label.padRight(_kRosterNamePad)),
           TextSpan(text: ' EMPTY ', style: _style(color: _dim, size: 10, glow: 0)),
           TextSpan(text: '+ start', style: _style(color: _base, size: 10, glow: 0)),
         ],
