@@ -173,6 +173,31 @@ OAuth credentials, so it carries its own invariants:
 - **Trigger is quota-exhaustion, not rate-limit blips**, with a cooldown, so it
   can't thrash between accounts.
 
+### Flag Bridge — Docking Code pairing & console identity (H2/H3, added 2026-09-04)
+
+The **Flag Bridge** console dials a ship's WireGuard-bound bridge endpoint and pairs with
+a **Docking Code** (`nk1…`). The credential lifecycle is broker-owned (`pairing.rs`) and
+the console TLS identity is broker-generated (`identity.rs`). Display names are XO / Crew /
+Flag Bridge / Docking Code / Mission; the **wire values `controller`/`worker` are frozen**
+(pin tests). Shipped threats + controls (the full table, incl. the S4-bridge threats T1/
+T4/T5/T8/T9/T13/T14/T18 that land with the bridge evolution, is MASTER_PLAN §9.8):
+
+| Threat | Control (shipped) | Residual |
+|---|---|---|
+| The code **is** the credential; a leaked code | **first-use binding** — the first `client_id` to consume binds it; a different one is `403 cred-bound-elsewhere`; the ship keeps only `sha256(cred)` (constant-time compare); an unused code expires (10 min default, 24 h max); revoke + re-mint | a console that pairs before the legitimate one holds a live cred until revoked |
+| Stolen paired laptop (durable cred) | 90-day **sliding** expiry (never resurrected past expiry — S3.2c); ship-side revoke is immediate (bridge 1 Hz cache drops it → 401 ≤2 s); control window closeable per ship | control window open-for-life by decision until revoked |
+| Impostor ship harvests the cred | the console verifies `sha256(SPKI)[:12] == pin` (from `/identity.console`) **before** sending the cred; 96-bit pin in the code, widened to 256 after first contact | 2^96 second-preimage in a ≤10-min window |
+| Controller model mints + leaks a code | mint needs the **term-only mint token**, not the pane-env bearer (mint/renew/control-window reject the broker bearer); the code + cred are **never** logged/audited (`grep -c nk1 audit-*.jsonl = 0` — rows carry `kid`/`client_id`); CLI refuses under `CLAUDECODE`/non-tty | a shell as the login can read the mint token; the mint is audited + visible within a tick |
+| Bot post laundered as operator authority | `bot_id` is **never** OPERATOR class; operator `user` allowlist (`slack-operators.json`); `is_operator` computed in the broker; FLAG needs `🚩` + a recorded `bot_id` | the operator's own Slack account is the root |
+| XO closes its own question (a prompt suggestion that looks like a GO) | `answer_question` needs the broker's **keystroke oracle** (a human at the XO pane within 10 min); a `high` answer needs the quoted operator text verbatim in the pane ring; the raw answer route is bridge-only, human origin | a human who typed within 10 min lends a keystroke |
+| A question answered twice / in two places | one broker-owned record; **first answer wins**, the second is refused with where/when; ids are fleet-unique (`<CALLSIGN>-q<n>`) | a same-second race; the loser is told |
+| Duplicate identity on cloned mirrors | `instance_id` = UUIDv5(machine-id ‖ login), re-derived each start; fixed fleet channel names (no per-login collision) | mirrors need unique hostnames/machine-ids/callsigns (box-kit) |
+
+**The broker never logs or transmits a Docking Code or a raw credential** — only `kid` /
+`client_id` / `sha256(cred)`. The console (w4) never holds a ship's broker bearer, Slack
+token, or TLS key. Caller-class tokens: `mint.token` (widen), `bridge.token` (consume /
+clients-active), the broker bearer (list / delete) — all 0600, `Host:127.0.0.1`.
+
 ## What you can do
 
 - Read `~/.observer-term/audit-*.jsonl` to see every privileged action.
