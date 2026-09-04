@@ -655,4 +655,31 @@ mod tests {
         let res = check_send_guards(&r, &w, None, false);
         assert!(res.is_ok());
     }
+
+    /// Wire freeze (Flag Bridge — MASTER_PLAN §3 decision 3 and §7 "Wire freeze"):
+    /// the serialized `Role` values MUST stay `"controller"` / `"worker"`. The
+    /// Flag Bridge rename (XO / Crew / Flag Bridge / …) is DISPLAY-only; if this
+    /// test breaks, a display rename has leaked into the wire value. This pin
+    /// guards serde, `?role=`, `role_filter`, `allow_controller`, guard reason
+    /// strings, env values, `layouts.json`, and the audit/bus JSONL, all of which
+    /// key on these two strings. The Dart half lives in `term/test/role_wire_test.dart`.
+    #[test]
+    fn role_wire_pin() {
+        let cases = [
+            (Role::Controller, "\"controller\""),
+            (Role::Worker, "\"worker\""),
+        ];
+        let mut checked = 0;
+        for (role, expected) in cases {
+            assert_eq!(
+                serde_json::to_string(&role).unwrap(),
+                expected,
+                "Role wire value must stay frozen"
+            );
+            let back: Role = serde_json::from_str(expected).unwrap();
+            assert_eq!(back, role, "Role must round-trip from its frozen wire value");
+            checked += 1;
+        }
+        assert_eq!(checked, 2, "non-vacuity: both Role variants must be checked");
+    }
 }
