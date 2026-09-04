@@ -18,7 +18,7 @@ The broker is hardened against:
 - **Any other localhost-accessible process** trying to puppeteer panes via
   the HTTP/WS/MCP surface (other apps, browser pages via DNS-rebinding,
   rogue dev servers, supply-chain compromise inside a tool installed in
-  one of your worker repos).
+  one of your Crew repos).
 
 It is **not** hardened against:
 
@@ -45,20 +45,21 @@ It is **not** hardened against:
 ### Role guards (server-side)
 
 The broker refuses any `send_input` / `send_control` whose target is a
-`role=controller` pane, irrespective of caller. The controller can't be
-puppeteered by itself or another controller; it can only be typed into by
-the human at the keyboard.
+`role=controller` pane, irrespective of caller. The XO can't be
+puppeteered by itself or another XO; it can only be typed into by
+the human at the keyboard. (XO is the display name; the wire role stays
+`controller`.)
 
-### Active-controller enforcement
+### Active-XO enforcement
 
 When more than one `role=controller` pane is registered, only the oldest is
-"active". Non-active controllers receive an explicit
+"active". Non-active XOs receive an explicit
 `inactive-controller` error on any send. Prevents accidental double-injection
-when the user has two controller windows running with `/loop` in both.
+when the user has two XO windows running with `/loop` in both.
 
 ### Soft auto-pause
 
-After every local-user keystroke into a worker term, the broker marks that
+After every local-user keystroke into a Crew term, the broker marks that
 pane `user_active=true` for 60 seconds. Any `send_input` / `send_control`
 during that window is refused with `user-active`. This prevents the
 orchestrator from talking over you while you're actively diagnosing or
@@ -66,7 +67,7 @@ typing.
 
 ### Hard pause
 
-Cmd+P in any term window (or `/pause <label>` from the controller) sets
+Cmd+P in any term window (or `/pause <label>` from the XO) sets
 `paused=true`. Sends refuse with `paused` until cleared. Title bar shows
 ⏸.
 
@@ -85,7 +86,7 @@ server-side (H9) — a client can't forge it (the routes require the broker bear
 and the bridge deserialises typed bodies). A **human** console write takes a 60 s
 **driver lease** on the pane (`console_active`), renewed per keystroke and
 released on disarm/switch/socket-close (or lapse); while it holds, **any other
-console and the MCP controller are refused `console-active`**, so `/tick` never
+console and the MCP XO (wire role `controller`) are refused `console-active`**, so `/tick` never
 types over a live console operator (it treats `console_active` exactly like
 `user_active`). For 5 min after the last human keystroke the bus withholds its
 300 ms auto-Enter (the dormant-buffer hazard). `submit:true` makes the broker
@@ -99,7 +100,7 @@ the code/credential are never logged.
 
 When multiple guards apply, refusal returns the first match in this order:
 `role` → `inactive-controller` → `paused` → `user_active` → `console_active`
-→ `ready`. Returns the most-actionable error first so the controller stops
+→ `ready`. Returns the most-actionable error first so the XO stops
 retrying on a clearly-blocked pane. (`double-ctrl-c` is a separate, key-specific
 refusal raised by the control handlers, not part of this precedence chain.)
 
@@ -115,10 +116,10 @@ the audit log itself becoming a secret-leakage surface.
 
 The orchestrator's master plan lists patterns that escalate rather than
 auto-approve, including anything under this repo's own working tree (so a
-worker can't rewrite the orchestrator that manages it).
-This is policy enforced at the controller level (the controller refuses
-to inject approvals when a worker proposes such a write). It is NOT
-enforced server-side by the broker — the controller is trusted to honor
+Crew session can't rewrite the orchestrator that manages it).
+This is policy enforced at the XO level (the XO refuses
+to inject approvals when a Crew session proposes such a write). It is NOT
+enforced server-side by the broker — the XO is trusted to honor
 its own denylist.
 
 ### Reports & secrets
@@ -126,21 +127,21 @@ its own denylist.
 - Ring buffers (raw bytes + plain-text lines per pane) are RAM-only. The
   broker does not persist screen content to disk.
 - `reports/orchestrator/escalations.jsonl` contains `screen_excerpt`
-  truncated to 500 chars; the controller runs a redact pass against common
+  truncated to 500 chars; the XO runs a redact pass against common
   secret formats (`AKIA[0-9A-Z]{16,}`, `sk-[A-Za-z0-9]{32,}`,
   `ghp_[A-Za-z0-9]{36,}`, `xox[bpa]-[A-Za-z0-9-]{20,}`).
 - `.gitignore` excludes `reports/orchestrator/` and `~/.observer-term/`.
 
-### Token in pty env (controller-only)
+### Token in pty env (XO-only)
 
-The controller term window injects `OBSERVER_TERM_TOKEN` into the spawned
-pty's env so Claude's MCP client can authenticate. **Worker term windows
-do NOT pass the token** — workers have no need to talk to the broker
+The XO term window injects `OBSERVER_TERM_TOKEN` into the spawned
+pty's env so Claude's MCP client can authenticate. **Crew term windows
+do NOT pass the token** — the Crew has no need to talk to the broker
 themselves, so they don't get the credential.
 
-Caveat: any tool running inside the controller's `claude` session
+Caveat: any tool running inside the XO's `claude` session
 (`Bash`, child processes) can read `OBSERVER_TERM_TOKEN`. If the
-controller's Claude leaks its env (e.g., prints it to a file the worker
+XO's Claude leaks its env (e.g., prints it to a file the Crew
 later reads), the token is compromised. To rotate: `rm ~/.observer-term/token
 && pkill -x nostromo-broker && ./broker/startup.sh`, then relaunch term windows.
 
@@ -148,17 +149,17 @@ later reads), the token is compromised. To rotate: `rm ~/.observer-term/token
 
 The NOSTROMO-LINK mission-control UI is fed by a `GlobalBusFeed` frame the
 broker broadcasts to **every connected pane**, not just a coordination
-event's target. So a **worker** window's sidebar now receives, and displays,
-**all panes' bus payloads** — whereas previously only the controller could
-read the bus (`read_bus`/`publish_bus_event` are controller-only MCP; workers
+event's target. So a **Crew** window's sidebar now receives, and displays,
+**all panes' bus payloads** — whereas previously only the XO could
+read the bus (`read_bus`/`publish_bus_event` are XO-only MCP; the Crew
 have no MCP). This is an **explicit operator choice** for the single-user /
-localhost deployment: bus payloads are cross-worker coordination nudges
+localhost deployment: bus payloads are cross-Crew coordination nudges
 (git-pull, memory-promote, heads-ups), not secrets, and every window is on the
 same operator's screen. It does **not** widen the injection surface — the feed
 is display-only telemetry (the term never writes it to the pty or acks it), and
-publishing is still controller-only. To restrict the full feed to the
-controller again, add a `role==Controller` filter in the single
-`broadcast_global_feed` fan-out (`broker/src/bus.rs`); workers keep their own
+publishing is still XO-only. To restrict the full feed to the
+XO again, add a `role==Controller` filter in the single
+`broadcast_global_feed` fan-out (`broker/src/bus.rs`); the Crew keep their own
 targeted `BusEvent` deliveries either way. The activity banner shows only the
 pane's **own** OSC title / topic — no cross-pane exposure there.
 
@@ -173,7 +174,7 @@ OAuth credentials, so it carries its own invariants:
   serialized outward: the `UsageFeed` frame, the `GET /usage` route, and the
   vault type's outward `AccountUsage` shape carry only derived numbers + labels
   (a unit test asserts no `access_token`/`refresh_token` can appear). Tokens
-  never leave the machine and never reach a worker pane.
+  never leave the machine and never reach a Crew pane.
 - **Never refreshes the active login.** The poller reads
   `~/.claude/.credentials.json` fresh every cycle to identify the *current*
   login and uses that account's file token directly — it only ever mints tokens
@@ -185,10 +186,10 @@ OAuth credentials, so it carries its own invariants:
   `proper-lockfile`-compatible mkdir lock at `${configDir}.lock` — the same
   mutex Claude Code takes for its refresh, so a swap can't interleave with a
   concurrent token rotation. A plain `flock` would NOT interlock and is not used.
-- **Failover is controller-gated and default-manual.** `set_auto_swap` /
+- **Failover is XO-gated and default-manual.** `set_auto_swap` /
   `swap_account` (WS) and `POST /usage/autoswap|swap` are honored only from the
-  controller pane; auto-swap defaults **off** (`autoswap_default: false`). The
-  operator flips AUTO/MANUAL from the controller's ACCOUNTS panel.
+  XO pane (wire role `controller`); auto-swap defaults **off** (`autoswap_default: false`). The
+  operator flips AUTO/MANUAL from the XO's ACCOUNTS panel.
 - **Trigger is quota-exhaustion, not rate-limit blips**, with a cooldown, so it
   can't thrash between accounts.
 
@@ -206,7 +207,7 @@ T4/T5/T8/T9/T13/T14/T18 that land with the bridge evolution, is MASTER_PLAN §9.
 | The code **is** the credential; a leaked code | **first-use binding** — the first `client_id` to consume binds it; a different one is `403 cred-bound-elsewhere`; the ship keeps only `sha256(cred)` (constant-time compare); an unused code expires (10 min default, 24 h max); revoke + re-mint | a console that pairs before the legitimate one holds a live cred until revoked |
 | Stolen paired laptop (durable cred) | 90-day **sliding** expiry (never resurrected past expiry — S3.2c); ship-side revoke is immediate (bridge 1 Hz cache drops it → 401 ≤2 s); control window closeable per ship | control window open-for-life by decision until revoked |
 | Impostor ship harvests the cred | the console verifies `sha256(SPKI)[:12] == pin` (from `/identity.console`) **before** sending the cred; 96-bit pin in the code, widened to 256 after first contact | 2^96 second-preimage in a ≤10-min window |
-| Controller model mints + leaks a code | mint needs the **term-only mint token**, not the pane-env bearer (mint/renew/control-window reject the broker bearer); the code + cred are **never** logged/audited (`grep -c nk1 audit-*.jsonl = 0` — rows carry `kid`/`client_id`); CLI refuses under `CLAUDECODE`/non-tty | a shell as the login can read the mint token; the mint is audited + visible within a tick |
+| XO model (wire role `controller`) mints + leaks a code | mint needs the **term-only mint token**, not the pane-env bearer (mint/renew/control-window reject the broker bearer); the code + cred are **never** logged/audited (`grep -c nk1 audit-*.jsonl = 0` — rows carry `kid`/`client_id`); CLI refuses under `CLAUDECODE`/non-tty | a shell as the login can read the mint token; the mint is audited + visible within a tick |
 | Bot post laundered as operator authority | `bot_id` is **never** OPERATOR class; operator `user` allowlist (`slack-operators.json`); `is_operator` computed in the broker; FLAG needs `🚩` + a recorded `bot_id` | the operator's own Slack account is the root |
 | XO closes its own question (a prompt suggestion that looks like a GO) | `answer_question` needs the broker's **keystroke oracle** (a human at the XO pane within 10 min); a `high` answer needs the quoted operator text verbatim in the pane ring; the raw answer route is bridge-only, human origin | a human who typed within 10 min lends a keystroke |
 | A question answered twice / in two places | one broker-owned record; **first answer wins**, the second is refused with where/when; ids are fleet-unique (`<CALLSIGN>-q<n>`) | a same-second race; the loser is told |
@@ -229,6 +230,6 @@ clients-active), the broker bearer (list / delete) — all 0600, `Host:127.0.0.1
 - Don't expose the broker over the network. Bearer auth on localhost is
   designed to keep local processes honest, not to defend against remote
   attackers.
-- Don't run multiple controllers and expect both to act. Only the oldest
+- Don't run multiple XOs and expect both to act. Only the oldest
   is "active" by design — single source of truth for orchestration.
 - Don't hand-edit `ORCHESTRATOR_STATUS.md`; it's clobbered every tick.
