@@ -85,6 +85,12 @@ pub struct BridgeConfig {
     pub client_label: String,
     pub client_version: String,
     pub backoff: BackoffConfig,
+    /// Verify the ship's TLS SPKI against the record's pin before `/pair`. Default
+    /// `true`. The daemon sets this `false` while the bridge serves PLAINTEXT
+    /// (`tls:false` today, §9 finding): there is no cert to pin, so the check is
+    /// deferred WITH the pinned-cert `wss` transport (w2 bridge-TLS / H9). When TLS
+    /// lands, flip to `true` with a real TLS [`CertSource`].
+    pub verify_pin: bool,
 }
 
 impl BridgeConfig {
@@ -100,6 +106,7 @@ impl BridgeConfig {
             client_label: "flag-bridge".to_string(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             backoff: BackoffConfig::default(),
+            verify_pin: true,
         }
     }
 }
@@ -343,15 +350,19 @@ fn decode_b64(s: &str) -> Vec<u8> {
 impl HarnessAdapter for BridgeAdapter {
     async fn connect(&self, rec: &PairingRecord) -> Result<(), ConnectError> {
         // 1. Pin check FIRST — before any credential leaves the console (§9.5/T6).
-        let spki = self
-            .cert_source
-            .peer_spki(&self.cfg.base_http)
-            .await
-            .map_err(|e| ConnectError::Transport(e.to_string()))?;
-        // A bad record (empty/oversized pin) is also refused BEFORE sending: any
-        // pin failure aborts with nothing sent. `?` would need From; be explicit.
-        if verify_pin(&spki, &rec.pin).is_err() {
-            return Err(ConnectError::PinMismatch);
+        // Skipped only when the transport is plaintext (`verify_pin=false`): there is
+        // no TLS cert to pin, so the check is deferred with the wss transport.
+        if self.cfg.verify_pin {
+            let spki = self
+                .cert_source
+                .peer_spki(&self.cfg.base_http)
+                .await
+                .map_err(|e| ConnectError::Transport(e.to_string()))?;
+            // A bad record (empty/oversized pin) is also refused BEFORE sending: any
+            // pin failure aborts with nothing sent. `?` would need From; be explicit.
+            if verify_pin(&spki, &rec.pin).is_err() {
+                return Err(ConnectError::PinMismatch);
+            }
         }
 
         // 2. Only now present the credential. Body carries the cred (never a URL).

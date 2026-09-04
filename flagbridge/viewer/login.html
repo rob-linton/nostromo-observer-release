@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NOSTROMO Flag Bridge — Login</title>
+  <style>
+    body { font-family: ui-monospace, Menlo, monospace; background: #0b0f0b; color: #9f9;
+      display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+    form { display: flex; flex-direction: column; gap: 12px; width: 320px; }
+    h1 { font-size: 16px; letter-spacing: 2px; }
+    input, button { font: inherit; padding: 10px; background: #0f140f; color: #9f9; border: 1px solid #2a3; }
+    #e { color: #f77; min-height: 1em; }
+  </style>
+</head>
+<body>
+  <form id="f">
+    <h1>NOSTROMO FLAG BRIDGE</h1>
+    <input id="p" type="password" placeholder="console password" autofocus autocomplete="current-password" />
+    <button>ENTER</button>
+    <div id="e"></div>
+  </form>
+  <script>
+    document.getElementById('f').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const r = await fetch('/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password: document.getElementById('p').value }),
+      });
+      if (r.ok) location.href = '/';
+      else document.getElementById('e').textContent = 'access denied';
+    });
+  </script>
+</body>
+</html>

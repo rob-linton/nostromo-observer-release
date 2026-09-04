@@ -1,0 +1,32 @@
+[Unit]
+ConditionEnvironment=NOSTROMO_LIVE_OPT_IN=1
+Description=NOSTROMO Flag Bridge console (S5.3)
+Documentation=https://example.invalid/review
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs as its OWN console user `flagbridge` — NOT a ship login (§9.4.3). Set
+# FLAGBRIDGE_PASS (and FLAGBRIDGE_BIND / NOSTROMO_REVIEW_FLAGBRIDGE_DIR) in the env file.
+User=flagbridge
+WorkingDirectory=/home/reviewer
+EnvironmentFile=-/home/reviewer/.nostromo-flag-review/env
+ExecStart=/usr/local/bin/nostromo-flagbridge
+Restart=on-failure
+RestartSec=3
+
+# Memory cap — the console is bridge-class (tens of MB); it is the first thing shed
+# under host pressure (§9.4.3).
+MemoryMax=256M
+# TODO(S5.3-watchdog): add sd_notify(WATCHDOG=1) pings, then set WatchdogSec=30.
+
+# Hardening: the console holds only its own credentials, never a ship's token.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/reviewer/.nostromo-flag-review
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

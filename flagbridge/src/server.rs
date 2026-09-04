@@ -1,0 +1,614 @@
+//! The Flag Bridge console daemon (S5.3) — the runnable `nostromo-flagbridge`.
+//!
+//! Composes the built library pieces into one console: a [`FleetManager`] that dials
+//! each paired ship's bridge (a [`BridgeAdapter`] per ship), feeds the flag-wire v1
+//! event stream into the per-ship fleet model + the shared [`FleetInbox`], writes the
+//! console [`AuditLog`], and serves the viewer + a login-gated browser API on port
+//! 8930.
+//!
+//! TLS: **TODO / DEFERRED.** The browser-facing endpoint serves PLAINTEXT on loopback
+//! today; the console-identity TLS (H2-style) is added when it no longer entangles
+//! with w2's in-flight bridge-TLS (H9). The SHIP-side pinned-cert `wss` transport is
+//! likewise deferred until the bridge serves TLS (`tls:false` now) — the daemon dials
+//! ships over `http`/`ws` with `verify_pin=false`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::{
+    extract::{Path, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use dashmap::DashMap;
+use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use sha2::Sha256;
+
+use crate::adapter::HarnessAdapter;
+use crate::audit::AuditLog;
+use crate::bridge_adapter::{BridgeAdapter, BridgeConfig};
+use crate::digest::{render_digest, DigestPoster};
+use crate::fleet::{controller_pane, derive_xo_state, XoState};
+use crate::inbox::{FleetInbox, Question};
+use crate::model::{Health, Identity, PairingRecord, PaneSummary, Secret, Summary};
+use crate::pin::{CertError, CertSource};
+use nostromo_slack::Slack;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// The 10-minute `/tick` cadence used to classify STALLED / stale summaries.
+const CADENCE_SECS: i64 = 600;
+
+#[derive(rust_embed::RustEmbed)]
+#[folder = "viewer/"]
+struct Assets;
+
+/// Daemon configuration (env + defaults).
+#[derive(Clone)]
+pub struct FlagbridgeConfig {
+    pub bind: SocketAddr,
+    pub dir: PathBuf,
+    /// The console login password. If unset, a random one is generated and logged
+    /// (a bare clone still runs; no committed default — mirrors the bridge gate).
+    pub password: String,
+    pub client_id: String,
+    /// The fleet Slack channel ids for the pinned digest (S5.6). Both must be set
+    /// (and a Slack token present in `dir`) for the digest task to run.
+    pub slack_ask: Option<String>,
+    pub slack_inform: Option<String>,
+}
+
+impl FlagbridgeConfig {
+    pub fn from_env() -> Self {
+        let bind = std::env::var("FLAGBRIDGE_BIND")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| "127.0.0.1:8930".parse().unwrap());
+        let dir = std::env::var("NOSTROMO_REVIEW_FLAGBRIDGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join(".nostromo-review-flag")
+            });
+        let password = match std::env::var("FLAGBRIDGE_PASS") {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                let p = random_hex(12);
+                tracing::warn!("FLAGBRIDGE_PASS unset — generated an unpublished password");
+                p
+            }
+        };
+        let client_id = std::env::var("FLAGBRIDGE_CLIENT_ID")
+            .unwrap_or_else(|_| format!("flag-console-{}", random_hex(6)));
+        let slack_ask = std::env::var("FLAGBRIDGE_FLEET_ASK")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let slack_inform = std::env::var("FLAGBRIDGE_FLEET_INFORM")
+            .ok()
+            .filter(|s| !s.is_empty());
+        FlagbridgeConfig {
+            bind,
+            dir,
+            password,
+            client_id,
+            slack_ask,
+            slack_inform,
+        }
+    }
+}
+
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut b = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+// ---- per-ship state + the fleet manager -------------------------------------
+
+struct ShipState {
+    endpoint: String,
+    nickname: Option<String>,
+    identity: Option<Identity>,
+    summary: Option<Summary>,
+    roster: Vec<PaneSummary>,
+    health: Health,
+    adapter: Arc<BridgeAdapter>,
+}
+
+/// A no-op [`CertSource`] for the plaintext transport — never called while
+/// `verify_pin=false` (the pin check is deferred with the wss transport).
+struct NoCert;
+#[async_trait]
+impl CertSource for NoCert {
+    async fn peer_spki(&self, _endpoint: &str) -> Result<Vec<u8>, CertError> {
+        Ok(vec![])
+    }
+}
+
+/// The console's fleet: one adapter per docked ship, a shared question inbox, the
+/// audit log.
+pub struct FleetManager {
+    ships: DashMap<String, Arc<Mutex<ShipState>>>,
+    inbox: Arc<Mutex<FleetInbox>>,
+    audit: AuditLog,
+    client_id: String,
+}
+
+impl FleetManager {
+    pub fn new(dir: PathBuf, client_id: String) -> Self {
+        FleetManager {
+            ships: DashMap::new(),
+            inbox: Arc::new(Mutex::new(FleetInbox::new())),
+            audit: AuditLog::new(dir.join("audit")),
+            client_id,
+        }
+    }
+
+    /// Dial a ship's bridge over PLAINTEXT (`verify_pin=false`), pair, and start the
+    /// per-ship event task. Returns the ship's `instance_id`.
+    pub async fn dock(&self, req: DockRequest) -> Result<String, String> {
+        // The nk1 code carries `host:port`; the daemon dials plaintext today, so it
+        // prepends `http://` (→ `https://` when the bridge serves TLS, S5.7).
+        let base = if req.endpoint.starts_with("http://") || req.endpoint.starts_with("https://") {
+            req.endpoint.clone()
+        } else {
+            format!("http://{}", req.endpoint)
+        };
+        let mut cfg = BridgeConfig::new(&base, self.client_id.clone());
+        cfg.verify_pin = false; // plaintext transport — TLS pin deferred
+        if let Some(label) = &req.client_label {
+            cfg.client_label = label.clone();
+        }
+        let adapter = Arc::new(BridgeAdapter::new(cfg, Arc::new(NoCert)));
+        let rec = PairingRecord {
+            endpoint: req.endpoint.clone(),
+            pin: req.pin.unwrap_or_default(),
+            client_id: self.client_id.clone(),
+            credential: Secret::new(req.cred_hex),
+            colour: None,
+            nickname: req.nickname.clone(),
+            order: 0,
+        };
+        adapter.connect(&rec).await.map_err(|e| e.to_string())?;
+        let identity = adapter.identity().await.ok();
+        let instance_id = identity
+            .as_ref()
+            .map(|i| i.instance_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| req.endpoint.clone());
+
+        let ship = Arc::new(Mutex::new(ShipState {
+            endpoint: req.endpoint.clone(),
+            nickname: req.nickname,
+            identity,
+            summary: None,
+            roster: vec![],
+            health: Health::Online {
+                rtt_ms: 0,
+                path: crate::model::LinkPath::Direct,
+            },
+            adapter: adapter.clone(),
+        }));
+        self.ships.insert(instance_id.clone(), ship.clone());
+        let _ = self.audit.append(&crate::audit::AuditRow::pairing(
+            crate::audit::AuditKind::Pair,
+            req.client_label,
+        ));
+
+        let inbox = self.inbox.clone();
+        tokio::spawn(run_ship(ship, inbox, adapter));
+        Ok(instance_id)
+    }
+
+    /// Route an answer to the ship that owns the question (§9.6.1).
+    pub async fn answer(&self, id: &str, text: &str, option_key: Option<u8>) -> Result<(), String> {
+        let owner = {
+            let inbox = self.inbox.lock().unwrap();
+            inbox.get(id).map(|q| q.instance_id.clone())
+        };
+        let owner = owner.ok_or_else(|| "unknown, answered, or expired question".to_string())?;
+        let adapter = {
+            let ship = self.ships.get(&owner).ok_or("ship not docked")?;
+            let s = ship.value().lock().unwrap();
+            s.adapter.clone()
+        };
+        adapter
+            .answer_question(id, text, option_key)
+            .await
+            .map_err(|r| r.to_string())
+    }
+
+    /// The FLEET snapshot the browser renders (one card per ship).
+    pub fn fleet_snapshot(&self) -> Value {
+        let inbox = self.inbox.lock().unwrap();
+        let ships: Vec<Value> = self
+            .ships
+            .iter()
+            .map(|e| {
+                let s = e.value().lock().unwrap();
+                let plan_state = s
+                    .summary
+                    .as_ref()
+                    .map(|sm| sm.plan.state.clone())
+                    .unwrap_or_default();
+                let controller = controller_pane(&s.roster);
+                let xo = derive_xo_state(controller, Some(&plan_state), None, false, None, CADENCE_SECS);
+                let open = inbox
+                    .active_sorted()
+                    .iter()
+                    .filter(|q| Some(q.instance_id.as_str()) == s.identity.as_ref().map(|i| i.instance_id.as_str()) && q.is_open())
+                    .count();
+                json!({
+                    "instance_id": s.identity.as_ref().map(|i| i.instance_id.clone()),
+                    "endpoint": s.endpoint,
+                    "nickname": s.nickname,
+                    "callsign": s.identity.as_ref().and_then(|i| i.callsign.clone()),
+                    "login_host": s.identity.as_ref().map(|i| format!("{}@{}", i.login, i.hostname)),
+                    "health": health_str(&s.health),
+                    "xo": xo_str(xo),
+                    "plan": s.summary.as_ref().map(|sm| json!({
+                        "name": sm.plan.name, "state": sm.plan.state,
+                        "loaded": sm.plan.loaded, "summary": sm.plan.summary,
+                    })),
+                    "crew": s.roster.len(),
+                    "open_questions": open,
+                })
+            })
+            .collect();
+        json!({ "ships": ships })
+    }
+
+    /// The Fleet-Inbox snapshot (the QUESTIONS screen).
+    pub fn questions_snapshot(&self) -> Value {
+        let inbox = self.inbox.lock().unwrap();
+        let list: Vec<Value> = inbox
+            .active_sorted()
+            .iter()
+            .map(|q| serde_json::to_value(q).unwrap_or(json!({})))
+            .collect();
+        json!({ "open_badge": inbox.open_count(), "questions": list })
+    }
+
+    /// The OPEN questions (owned) for the digest render (S5.6).
+    pub fn digest_pending_owned(&self) -> Vec<Question> {
+        let inbox = self.inbox.lock().unwrap();
+        inbox.digest_pending().into_iter().cloned().collect()
+    }
+
+    pub fn ship_count(&self) -> usize {
+        self.ships.len()
+    }
+}
+
+/// The digest task (S5.6): every 30 s, render the Fleet-Inbox digest from the open
+/// questions and edit the pinned Slack message + post the `[FLAG]` heartbeat. Runs
+/// only when Slack is configured; the DigestPoster's coalesce/lease logic is tested
+/// standalone in `digest_slack.rs`.
+async fn digest_task(manager: Arc<FleetManager>, mut poster: DigestPoster) {
+    let _ = poster.ensure_digest("No questions pending · 0 ships").await;
+    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    loop {
+        ticker.tick().await;
+        let ships = manager.ship_count();
+        let pending = manager.digest_pending_owned();
+        let refs: Vec<&Question> = pending.iter().collect();
+        let now = now_ms();
+        let text = render_digest(&refs, now, &hhmm_utc(), ships, 0);
+        let _ = poster.update(&text, now, true).await;
+        let _ = poster.flush(now).await;
+        let _ = poster.heartbeat(ships, refs.len()).await;
+    }
+}
+
+fn hhmm_utc() -> String {
+    let d = time::OffsetDateTime::now_utc();
+    format!("{:02}:{:02}", d.hour(), d.minute())
+}
+
+fn health_str(h: &Health) -> &'static str {
+    match h {
+        Health::Online { .. } => "online",
+        Health::Degraded => "degraded",
+        Health::LinkLost { .. } => "link-lost",
+        Health::Unpaired { .. } => "unpaired",
+    }
+}
+fn xo_str(x: XoState) -> &'static str {
+    match x {
+        XoState::Off => "off",
+        XoState::Busy => "busy",
+        XoState::Idle { .. } => "idle",
+        XoState::Stalled => "stalled",
+        XoState::Hung => "hung",
+        XoState::Parked => "parked",
+        XoState::Operator => "operator",
+        XoState::PlanDone => "plan-done",
+    }
+}
+
+/// One ship's event loop: fold the flag-wire stream into the ship model + inbox.
+async fn run_ship(
+    ship: Arc<Mutex<ShipState>>,
+    inbox: Arc<Mutex<FleetInbox>>,
+    adapter: Arc<BridgeAdapter>,
+) {
+    use crate::adapter::HarnessEvent as Ev;
+    let mut stream = adapter.subscribe(&[]);
+    while let Some(ev) = stream.next().await {
+        match ev {
+            Ev::Identity(id) => ship.lock().unwrap().identity = Some(*id),
+            Ev::Summary(s) => ship.lock().unwrap().summary = s.map(|b| *b),
+            Ev::Roster(r) => ship.lock().unwrap().roster = r,
+            Ev::Health(h) => ship.lock().unwrap().health = h,
+            Ev::Question { event, question } => {
+                inbox.lock().unwrap().apply(event, *question);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A docking request from the DOCK screen (the browser decoded the nk1 code).
+#[derive(serde::Deserialize)]
+pub struct DockRequest {
+    pub endpoint: String,
+    pub cred_hex: String,
+    #[serde(default)]
+    pub pin: Option<Vec<u8>>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub client_label: Option<String>,
+}
+
+// ---- auth (password gate + signed cookie), mirroring bridge/src/auth.rs -------
+
+const COOKIE: &str = "nostromo_flag_session";
+
+pub struct Auth {
+    password: String,
+    secret: [u8; 32],
+}
+
+impl Auth {
+    pub fn new(password: String) -> Self {
+        use rand::RngCore;
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        Auth { password, secret }
+    }
+    fn check_password(&self, given: &str) -> bool {
+        use subtle::ConstantTimeEq;
+        given.as_bytes().ct_eq(self.password.as_bytes()).into()
+    }
+    fn mint_cookie(&self) -> String {
+        let payload = format!("ok:{}", now_ms());
+        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("hmac");
+        mac.update(payload.as_bytes());
+        let sig = hex::encode(mac.finalize().into_bytes());
+        format!("{payload}:{sig}")
+    }
+    fn valid_cookie(&self, value: &str) -> bool {
+        let Some((payload, sig)) = value.rsplit_once(':') else {
+            return false;
+        };
+        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("hmac");
+        mac.update(payload.as_bytes());
+        let expected = hex::encode(mac.finalize().into_bytes());
+        use subtle::ConstantTimeEq;
+        sig.as_bytes().ct_eq(expected.as_bytes()).into()
+    }
+    fn session_ok(&self, headers: &HeaderMap) -> bool {
+        cookie_value(headers)
+            .map(|v| self.valid_cookie(&v))
+            .unwrap_or(false)
+    }
+}
+
+fn cookie_value(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix(&format!("{COOKIE}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ---- the axum app -----------------------------------------------------------
+
+#[derive(Clone)]
+pub struct AppState {
+    pub manager: Arc<FleetManager>,
+    pub auth: Arc<Auth>,
+}
+
+/// Build the router. Public: `/healthz`, `/login`, `/assets/*`. Everything else is
+/// session-gated.
+pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
+    let state = AppState { manager, auth };
+    let gated = Router::new()
+        .route("/", get(index))
+        .route("/api/fleet", get(api_fleet))
+        .route("/api/questions", get(api_questions))
+        .route("/api/questions/:id/answer", post(api_answer))
+        .route("/api/dock", post(api_dock))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ));
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/login", get(login_page).post(login))
+        .route("/logout", post(logout))
+        .route("/assets/*path", get(asset))
+        .merge(gated)
+        .with_state(state)
+}
+
+async fn require_session(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if state.auth.session_ok(req.headers()) {
+        return next.run(req).await;
+    }
+    // Browser navigations → login page; API → 401.
+    if req.uri().path().starts_with("/api/") {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response()
+    } else {
+        Redirect::to("/login").into_response()
+    }
+}
+
+async fn index() -> Response {
+    serve_asset("index.html")
+}
+
+async fn asset(Path(path): Path<String>) -> Response {
+    serve_asset(&format!("assets/{path}"))
+}
+
+fn serve_asset(path: &str) -> Response {
+    match Assets::get(path) {
+        Some(content) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            (
+                [(header::CONTENT_TYPE, mime.as_ref())],
+                content.data.into_owned(),
+            )
+                .into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+async fn login_page() -> Response {
+    serve_asset("login.html")
+}
+
+#[derive(serde::Deserialize)]
+struct LoginBody {
+    password: String,
+}
+
+async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
+    // Blunt brute force with a fixed delay on failure (mirrors the bridge gate).
+    if !state.auth.check_password(&body.password) {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false}))).into_response();
+    }
+    let cookie = format!(
+        "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+        state.auth.mint_cookie()
+    );
+    ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
+}
+
+async fn logout() -> Response {
+    let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
+}
+
+async fn api_fleet(State(state): State<AppState>) -> Json<Value> {
+    Json(state.manager.fleet_snapshot())
+}
+
+async fn api_questions(State(state): State<AppState>) -> Json<Value> {
+    Json(state.manager.questions_snapshot())
+}
+
+#[derive(serde::Deserialize)]
+struct AnswerBody {
+    text: String,
+    #[serde(default)]
+    option_key: Option<u8>,
+}
+
+async fn api_answer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AnswerBody>,
+) -> Response {
+    match state.manager.answer(&id, &body.text, body.option_key).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_dock(State(state): State<AppState>, Json(req): Json<DockRequest>) -> Response {
+    match state.manager.dock(req).await {
+        Ok(instance_id) => Json(json!({"ok": true, "instance_id": instance_id})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
+/// Build the manager + auth and serve until Ctrl-C. Plaintext on loopback (TLS TODO).
+pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
+    if !cfg.bind.ip().is_loopback() {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Use a loopback console address for review"));
+    }
+    std::fs::create_dir_all(&cfg.dir)?;
+    let manager = Arc::new(FleetManager::new(cfg.dir.clone(), cfg.client_id.clone()));
+
+    // Digest poster (S5.6) — runs only when Slack is configured (token + channels).
+    let slack = Slack::load(&cfg.dir);
+    match (
+        slack.enabled(),
+        cfg.slack_ask.clone(),
+        cfg.slack_inform.clone(),
+    ) {
+        (true, Some(ask), Some(inform)) => {
+            tokio::spawn(digest_task(
+                manager.clone(),
+                DigestPoster::new(slack, ask, inform),
+            ));
+            tracing::info!("Fleet-Inbox digest poster started");
+        }
+        (true, _, _) => {
+            tracing::info!("Slack token present but FLEET_ASK/FLEET_INFORM unset — digest off");
+        }
+        _ => {}
+    }
+
+    let auth = Arc::new(Auth::new(cfg.password.clone()));
+    let router = app(manager, auth);
+    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+    tracing::info!(bind = %cfg.bind, "nostromo-flagbridge listening (plaintext — TLS TODO)");
+    axum::serve(listener, router.into_make_service())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+}

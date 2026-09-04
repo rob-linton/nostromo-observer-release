@@ -5,26 +5,27 @@ edition = "2021"
 description = "NOSTROMO Flag Bridge — fleet console over N harnesses (dial-in per ship, Docking Code paired)"
 license = "MIT"
 
-# The server binary lands in S5.3 (own login page, own TLS, systemd unit, port 8930).
-# S5.1 ships the library scaffold only: the HarnessAdapter seam + BridgeAdapter +
-# fake-ship integration tests. Named `nostromo-flagbridge` for ps/Activity Monitor
-# parity with nostromo-broker / nostromo-bridge / nostromo-term once the bin exists.
 [lib]
 name = "flagbridge"
 path = "src/lib.rs"
 
+# The console daemon (S5.3): own login, systemd unit, port 8930. Named
+# `nostromo-flagbridge` for ps/Activity Monitor parity with nostromo-broker /
+# nostromo-bridge / nostromo-term.
+[[bin]]
+name = "nostromo-flagbridge"
+path = "src/main.rs"
+
 [dependencies]
-# Client runtime only (the console dials OUT to each ship's bridge). The server
-# stack (axum) is a dev-dependency until S5.3.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
 async-stream = "0.3"
 futures-util = "0.3"
-# ws:// to the ship's bridge stream. No TLS backend yet: S5.1 dials the fake ship
-# over ws:// / http://; the pinned-cert wss connector + reqwest rustls backend land
-# in S5.7 with the S4.6 MSRV check. Matches bridge/Cargo.toml's plaintext-loopback config.
+# ws:// to the ship's bridge stream. No TLS backend yet: dials the fake ship + the
+# plaintext bridge (which serves `tls:false` today) over ws:// / http://; the
+# pinned-cert wss connector lands with w2's bridge-TLS (H9) + the S4.6 MSRV check.
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 sha2 = "0.10"
@@ -37,10 +38,19 @@ time = { version = "0.3", features = ["formatting"] }
 nostromo-slack = { path = "../nostromo-slack" }
 thiserror = "2"
 tracing = "0.1"
+# The console daemon (S5.3): serves the viewer + the browser API on 8930.
+axum = { version = "0.7", features = ["ws"] }
+rust-embed = "8"
+mime_guess = "2"
+dashmap = "6"
+arc-swap = "1"
+hmac = "0.12"
+subtle = "2"
+rand = "0.8"
+hex = "0.4"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-# The fake ship: an axum server emitting the frozen flag-wire v1 envelopes.
-axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 futures-util = "0.3"
 serde_json = "1"
@@ -50,6 +60,10 @@ async-trait = "0.1"
 tempfile = "3"
 # Construct a Slack client (pointed at the fake-slack test server) in digest tests.
 nostromo-slack = { path = "../nostromo-slack" }
+# Integration tests build fake ships (axum) and drive the daemon HTTP layer (reqwest);
+# both are also normal deps of the daemon, re-listed here so the test crates can use them.
+axum = { version = "0.7", features = ["ws"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 [profile.release]
 lto = "thin"
