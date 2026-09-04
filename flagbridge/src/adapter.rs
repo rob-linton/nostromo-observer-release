@@ -1,0 +1,262 @@
+//! The adapter boundary — the only thing the console UI and pairing code depend
+//! on (§9.4.3). One trait, three implementations over the programme's life:
+//! `BridgeAdapter` (today, the only one that reaches another host),
+//! `BrokerDirectAdapter` (co-located / tunnelled to loopback), `FleetdAdapter`
+//! (v3; `subscribe()` yields `ActivitySummary`, `input()` maps to SendMessage).
+
+use async_trait::async_trait;
+use futures_util::stream::BoxStream;
+
+use crate::model::{ClientInfo, Health, Identity, PairingRecord, PaneSummary, Summary, UsageView};
+
+/// `<instance_id>/<pane_id>` — pane addressing is never a bare pane id (those are
+/// regenerated on re-register) and never the per-host session index (§9.4.3).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PaneRef {
+    pub instance_id: String,
+    pub pane_id: String,
+}
+
+impl PaneRef {
+    pub fn new(instance_id: impl Into<String>, pane_id: impl Into<String>) -> Self {
+        PaneRef {
+            instance_id: instance_id.into(),
+            pane_id: pane_id.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PaneRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.instance_id, self.pane_id)
+    }
+}
+
+/// The stream kind carried on `snap`/`out` (§9.4.3). `ActivitySummary` is for
+/// fleetd's state-delivered events; `Pty`/`Ndjson` come off the bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    Pty,
+    Ndjson,
+    ActivitySummary,
+}
+
+impl StreamKind {
+    /// Parse the optional `kind` field of a flag-wire `snap`/`out`; the legacy
+    /// bridge omits it, so the default is `Pty` (headless is tagged explicitly).
+    pub fn parse(s: Option<&str>) -> StreamKind {
+        match s {
+            Some("ndjson") => StreamKind::Ndjson,
+            Some("activity") | Some("activity_summary") => StreamKind::ActivitySummary,
+            _ => StreamKind::Pty,
+        }
+    }
+}
+
+/// What `subscribe()` yields. Roster/Identity/Summary/Snap/Out/Bus/Clients/Health
+/// (§9.4.3). `question`/`sub`/`unsub` are added when w2's S4.5 freezes flag-wire v1.
+#[derive(Clone, Debug)]
+pub enum HarnessEvent {
+    Roster(Vec<PaneSummary>),
+    // Boxed: `Identity`/`Summary` dwarf the byte-stream variants, so an unboxed
+    // enum would bloat every `Snap`/`Out`/`Health` event (clippy large_enum_variant).
+    Identity(Box<Identity>),
+    Summary(Option<Box<Summary>>),
+    Snap {
+        pane: PaneRef,
+        kind: StreamKind,
+        seq: u64,
+        bytes: Vec<u8>,
+    },
+    Out {
+        pane: PaneRef,
+        kind: StreamKind,
+        seq: u64,
+        bytes: Vec<u8>,
+    },
+    Bus(serde_json::Value),
+    Clients(Vec<ClientInfo>),
+    Health(Health),
+}
+
+/// Options on an `input()` send. Mirrors the broker `InputBody` (§9.4.2 H7):
+/// `submit:true` makes the broker send the separated Enter itself, so a
+/// text-then-Enter pair can never be split by a dropped hop.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputOpts {
+    pub press_enter: bool,
+    pub submit: bool,
+}
+
+/// The broker's named control keys. `Tab`/`KillLine`/`Backspace` are added only
+/// if the S2.13 buffer-clearing Phase-0 test passes (§9.9); not in v1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlKey {
+    CtrlC,
+    CtrlD,
+    Esc,
+    Enter,
+}
+
+impl ControlKey {
+    /// The wire token the broker/bridge accepts (`C-c | C-d | esc | enter`).
+    pub fn wire(&self) -> &'static str {
+        match self {
+            ControlKey::CtrlC => "C-c",
+            ControlKey::CtrlD => "C-d",
+            ControlKey::Esc => "esc",
+            ControlKey::Enter => "enter",
+        }
+    }
+}
+
+/// The attribution of a send. The bridge re-stamps `origin` server-side from the
+/// authenticated peer record and drops any client-supplied value (§9.8 T18); the
+/// console passes it for its own audit row only.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    pub kind: OriginKind,
+    pub client_id: Option<String>,
+    pub label: Option<String>,
+    pub ip: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginKind {
+    Human,
+    Agent,
+    System,
+}
+
+/// How the console should surface a pane (§9.4.3). `Inline` = we render the
+/// stream ourselves; `External` = hand the operator a link/command (fleetd
+/// `claude attach <id>` / Remote Control, which have no byte API).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachHint {
+    Inline,
+    External { url_or_command: String },
+}
+
+/// What an adapter supports, so the UI can hide affordances it cannot serve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterCaps {
+    pub can_input: bool,
+    pub can_control: bool,
+    pub can_pair: bool,
+    pub stream_kinds: Vec<StreamKind>,
+}
+
+/// Slot counts (§9.4.2 H1 slot counts / H6). Minimal for S5.1.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlotsView {
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub filled: u32,
+    #[serde(default)]
+    pub hidden: u32,
+}
+
+// ---- errors -----------------------------------------------------------------
+
+/// A `connect()` failure. `PinMismatch` is returned **before** any credential is
+/// sent to the server (§9.5 "abort on mismatch, nothing sent").
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConnectError {
+    #[error("harness identity mismatch, nothing sent")]
+    PinMismatch,
+    #[error("unauthorized (credential revoked or unknown)")]
+    Unauthorized,
+    #[error("cred-bound-elsewhere: {0}")]
+    BoundElsewhere(String),
+    #[error("cred-expired")]
+    Expired,
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("decode: {0}")]
+    Decode(String),
+}
+
+/// A read-path failure that is not itself a link-health signal.
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterError {
+    #[error("not connected")]
+    NotConnected,
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("decode: {0}")]
+    Decode(String),
+}
+
+/// A server-side guard rejection on a write. Mirrors the broker's guard reason
+/// strings (frozen — §7 wire freeze), plus the console-era additions.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Rejection {
+    #[error("role")]
+    Role,
+    #[error("inactive-controller")]
+    InactiveController,
+    #[error("paused")]
+    Paused,
+    #[error("user-active")]
+    UserActive,
+    #[error("console-active")]
+    ConsoleActive,
+    #[error("ready=false")]
+    NotReady,
+    #[error("outside-control-window")]
+    OutsideControlWindow,
+    #[error("byte-whitelist")]
+    ByteWhitelist,
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("unconfirmed, check the pane")]
+    Unconfirmed,
+    #[error("transport: {0}")]
+    Transport(String),
+}
+
+/// The console-facing adapter seam (§9.4.3). `Send + Sync` so it lives behind
+/// `Box<dyn HarnessAdapter>` in the fleet model; `async_trait` boxes the futures
+/// so the trait is object-safe.
+#[async_trait]
+pub trait HarnessAdapter: Send + Sync {
+    /// TLS pin check + auth. On a pin mismatch this returns `ConnectError::PinMismatch`
+    /// having sent NOTHING to the server (the credential never leaves the console).
+    async fn connect(&self, rec: &PairingRecord) -> Result<(), ConnectError>;
+
+    /// Must work even when no pane is readable (§9.4.3): identity is the ship's
+    /// name/host, independent of any controller pane being up.
+    async fn identity(&self) -> Result<Identity, AdapterError>;
+
+    async fn summary(&self) -> Result<Option<Summary>, AdapterError>;
+
+    async fn roster(&self) -> Result<Vec<PaneSummary>, AdapterError>;
+
+    /// The live event stream. Reconnects with backoff, dedupes `out` frames by
+    /// seq, and yields `Health(Unpaired)` then ends on a 401 (no silent retry).
+    fn subscribe(&self, panes: &[PaneRef]) -> BoxStream<'static, HarnessEvent>;
+
+    async fn input(&self, pane: &PaneRef, text: &str, opts: InputOpts) -> Result<(), Rejection>;
+
+    async fn control(
+        &self,
+        pane: &PaneRef,
+        key: ControlKey,
+        origin: Origin,
+    ) -> Result<(), Rejection>;
+
+    async fn set_paused(&self, pane: &PaneRef, paused: bool) -> Result<(), Rejection>;
+
+    async fn scrollback(&self, pane: &PaneRef, lines: u32) -> Result<String, AdapterError>;
+
+    async fn usage(&self) -> Result<Option<UsageView>, AdapterError>;
+
+    async fn slots(&self) -> Result<Option<SlotsView>, AdapterError>;
+
+    fn attach_hint(&self, pane: &PaneRef) -> AttachHint;
+
+    fn capabilities(&self) -> AdapterCaps;
+}

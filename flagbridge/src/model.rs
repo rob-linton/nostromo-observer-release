@@ -1,0 +1,230 @@
+//! The fleet model: the types a [`crate::adapter::HarnessAdapter`] produces and
+//! the console renders. §9.4.3 (fleet model per ship) and §9.6 (Mission schema).
+//!
+//! Only the fields S5.1 needs (identity, summary essentials, roster, health,
+//! pairing record) are typed here; the full attention/XO-state model is S5.2.
+
+use serde::{Deserialize, Serialize};
+
+/// A console credential secret (`nkc1_`-style bearer, or the raw code credential).
+///
+/// Wrapped so it never lands in a `Debug`/`Display`/log line by accident — §9.8
+/// T4/T10 and the denylist forbid writing credentials to logs. Read the bytes
+/// only through [`Secret::expose`] at the point of use.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Secret(s.into())
+    }
+    /// The only way to read the secret — named so call sites are auditable.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the bytes. Length only, so a leak in a log is obvious as
+        // `Secret(len=..)` rather than the credential itself.
+        write!(f, "Secret(len={})", self.0.len())
+    }
+}
+
+/// Console capability on a ship, honestly stated (§9.5 "Scopes"). `Control` is
+/// security-equivalent to XO access; the boundary is the ship's control window,
+/// not this label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    View,
+    Control,
+    /// The console's own view of an XO-scoped credential (second-arm typing).
+    Xo,
+}
+
+/// A ship's durable console record (§9.4.3 "Fleet model per ship" · §9.5 pairing).
+///
+/// The `pin` starts as the 12-byte prefix carried in the Docking Code and is
+/// widened to the full 32-byte SPKI hash after first contact. The credential is
+/// the console's bearer from `POST /pair` onward; in release builds it lives in
+/// the OS keychain, never in this struct at rest — S5.7.
+#[derive(Clone, Debug)]
+pub struct PairingRecord {
+    /// The ship's console endpoint, `host:port` on the WireGuard range. Bootstrap
+    /// value from the Docking Code; the console follows `identity.console.advertised`
+    /// on reconnect, so a v3 endpoint move does not break the record (§9.4.3).
+    pub endpoint: String,
+    /// SPKI hash to pin against — 12 bytes from the code, 32 after first contact.
+    pub pin: Vec<u8>,
+    /// The console-generated stable id; the same id re-presenting a code is an
+    /// idempotent re-pair, a different id is `403 cred-bound-elsewhere` (§9.5).
+    pub client_id: String,
+    /// The console's bearer credential.
+    pub credential: Secret,
+    /// Display-only (never affects the wire): per-ship colour, nickname, order.
+    pub colour: Option<String>,
+    pub nickname: Option<String>,
+    pub order: i32,
+}
+
+/// `nostromo.identity/1` (§9.4.2 H1). Tolerant: unknown fields ignored, missing
+/// ones defaulted, so an old broker (or a partial fake ship) never fails the parse.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub login: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub callsign: Option<String>,
+    #[serde(default)]
+    pub session_index: Option<i64>,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub now_ms: i64,
+}
+
+/// `nostromo.harness-summary/1` (§9.6). S5.1 keeps the whole document as a raw
+/// value plus the handful of fields health-derivation and the FLEET card need;
+/// the full typed schema is S5.2. `generated_at`/`state`/`name` drive staleness
+/// and the card, so they are pulled out and validated on parse.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    #[serde(default)]
+    pub schema: String,
+    /// rfc3339 with colon offset. Age drives `Degraded` (older than three ticks).
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub generator: String,
+    #[serde(default)]
+    pub plan: PlanSummary,
+    /// The full document, so nothing is lost before the S5.2 typed model exists.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The `plan` block of the Mission summary (subset used by the FLEET card).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanSummary {
+    #[serde(default)]
+    pub loaded: bool,
+    #[serde(default)]
+    pub dialect: String,
+    /// ACTIVE PROGRAM title. `NO PLAN LOADED` when `loaded == false` (§9.7 MISSION).
+    #[serde(default)]
+    pub name: String,
+    /// `IN_FLIGHT | COMPLETE | NONE | UNKNOWN` from the `PLAN_STATE:` oracle.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub master_plan_sha: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// A browser-facing pane roster row, namespaced to a ship. Mirrors
+/// `bridge::fanout::PaneSummary` plus the H6 additive fields (`topic`, `model`,
+/// `cwd`, …), all optional so an old bridge that omits them still parses.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PaneSummary {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// The FROZEN wire value `controller`/`worker`. The console maps it to the
+    /// display words XO/Crew; it never rewrites this field (§3 decision 3).
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub user_active: bool,
+    #[serde(default = "default_true")]
+    pub connected: bool,
+    #[serde(default)]
+    pub idle_for_secs: i64,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_state: Option<String>,
+    // H6 additive fields (present only against a new broker+bridge).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_active_by: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A connected console/viewer row from the `clients` envelope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub id: u64,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub since_ms: i64,
+}
+
+/// Derived numbers only — the console never holds a ship's usage-vault tokens (§9.8).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageView {
+    #[serde(default)]
+    pub five_hour_pct: Option<i64>,
+    #[serde(default)]
+    pub weekly_pct: Option<i64>,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+}
+
+/// Link health of a ship (§9.4.3). Not reported by the ship — derived on the
+/// console from the heartbeat, the broker flag and the summary age.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Health {
+    /// Bridge and broker up; `rtt` from ping/pong, `path` direct/hub when known.
+    Online { rtt_ms: u32, path: LinkPath },
+    /// Bridge up but broker offline, or the summary is older than three ticks.
+    Degraded,
+    /// The bridge socket is down; 0.5→15 s backoff (never a re-pair prompt).
+    LinkLost { since_ms: i64 },
+    /// The ship refused our credential — no silent retry loop, one probe/minute.
+    Unpaired { reason: UnpairReason },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkPath {
+    Direct,
+    Hub,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnpairReason {
+    Revoked,
+    Expired,
+    PinMismatch,
+}
