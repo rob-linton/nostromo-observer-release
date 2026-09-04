@@ -27,6 +27,7 @@
 
 pub mod adapter;
 pub mod bridge_adapter;
+pub mod fleet;
 pub mod model;
 pub mod pin;
 pub mod wire;
@@ -36,9 +37,13 @@ pub use adapter::{
     InputOpts, Origin, PaneRef, Rejection, StreamKind,
 };
 pub use bridge_adapter::{BackoffConfig, BridgeAdapter, BridgeConfig};
+pub use fleet::{
+    attention_of, controller_pane, derive_health, derive_xo_state, Alert, AlertDiff, AlertKind,
+    AttentionTracker, LinkStatus, ShipSignals, WorkerSignal, XoState,
+};
 pub use model::{
-    ClientInfo, Health, Identity, PairingRecord, PaneSummary, Scope, Summary, UnpairReason,
-    UsageView,
+    ClientInfo, Health, Identity, LinkPath, PairingRecord, PaneSummary, Scope, Summary,
+    UnpairReason, UsageView,
 };
 pub use pin::{verify_pin, CertSource, PinMismatch};
 pub use wire::Envelope;

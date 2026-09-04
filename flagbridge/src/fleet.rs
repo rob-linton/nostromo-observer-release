@@ -1,0 +1,613 @@
+//! The fleet model derivations (§9.4.3) — S5.2, non-gated slice.
+//!
+//! Health, XO state and the ATTENTION list are **derived on the console**, not
+//! reported by the ship. These are pure functions over the adapter's outputs
+//! (identity, summary, roster, link state), so they are unit-tested against
+//! synthetic data now and wired to the live [`crate::adapter::HarnessAdapter`]
+//! event stream when w2's S4 bridge lands. `sub`/`unsub` (the other half of S5.2)
+//! wait on flag-wire v1 (w2 S4.5) and are not here.
+//!
+//! The severity taxonomy below is authoritative and mirrors the browser sort in
+//! `viewer/assets/ranking.mjs`: the Rust console computes each ship's alerts and
+//! their severities; the browser only orders the cards it is handed.
+
+use std::collections::HashSet;
+
+use crate::model::{Health, LinkPath, PaneSummary, UnpairReason};
+
+/// A turn frozen this long while `ready==false` is HUNG, not BUSY (§9.4.3, the
+/// busy-stuck tell). Six minutes, as `CLAUDE.md`'s busy_stuck threshold.
+pub const HUNG_FROZEN_SECS: i64 = 360;
+
+/// The XO's state, derived (§9.4.3). Never reported by the ship.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XoState {
+    /// No connected controller pane.
+    Off,
+    /// A turn is in flight (`ready==false`) and progressing.
+    Busy,
+    /// Idle at the prompt for `secs`.
+    Idle { secs: i64 },
+    /// Idle AND the summary are both older than 1.5× cadence (the `/loop` stall).
+    Stalled,
+    /// A turn is in flight but activity has been frozen ≥6 min (busy-stuck).
+    Hung,
+    /// Usage ≥100% — the account is capped, intentional idle.
+    Parked,
+    /// A human is at the box or on a console (or the pane is hard-paused).
+    Operator,
+    /// The plan is COMPLETE — DIRECTIVE #0 stop, intentional idle.
+    PlanDone,
+}
+
+/// Find the controller (XO) pane in a roster. The wire role value is frozen
+/// `controller` (§3 decision 3); the console maps it to the display word XO.
+pub fn controller_pane(roster: &[PaneSummary]) -> Option<&PaneSummary> {
+    roster.iter().find(|p| p.role == "controller")
+}
+
+/// Derive the XO state from the controller pane + summary + usage (§9.4.3).
+///
+/// Precedence (first match wins): Off → Operator → Parked → Hung/Busy (turn in
+/// flight) → PlanDone → Stalled → Idle. The ordering explains *why* a pane is
+/// idle before reporting that it is.
+pub fn derive_xo_state(
+    controller: Option<&PaneSummary>,
+    plan_state: Option<&str>,
+    usage_pct: Option<i64>,
+    console_active: bool,
+    summary_age_secs: Option<i64>,
+    cadence_secs: i64,
+) -> XoState {
+    let Some(c) = controller else {
+        return XoState::Off;
+    };
+    if c.user_active || c.paused || console_active {
+        return XoState::Operator;
+    }
+    if usage_pct.is_some_and(|u| u >= 100) {
+        return XoState::Parked;
+    }
+    if !c.ready {
+        // Turn in flight: HUNG if activity has been frozen too long, else BUSY.
+        return if c.idle_for_secs >= HUNG_FROZEN_SECS {
+            XoState::Hung
+        } else {
+            XoState::Busy
+        };
+    }
+    // ready == true → idle at the prompt.
+    if plan_state == Some("COMPLETE") {
+        return XoState::PlanDone;
+    }
+    let stall_threshold = cadence_secs + cadence_secs / 2; // 1.5× cadence
+    if c.idle_for_secs > stall_threshold && summary_age_secs.is_some_and(|a| a > stall_threshold) {
+        return XoState::Stalled;
+    }
+    XoState::Idle {
+        secs: c.idle_for_secs,
+    }
+}
+
+/// The console's view of the link to a ship, fed by the adapter event stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStatus {
+    Connected,
+    Disconnected { since_ms: i64 },
+    Refused { reason: UnpairReason },
+}
+
+/// Derive link health (§9.4.3). Degraded = bridge up but broker offline, OR the
+/// summary is older than three ticks.
+pub fn derive_health(
+    link: LinkStatus,
+    broker_online: bool,
+    summary_age_secs: Option<i64>,
+    cadence_secs: i64,
+    rtt_ms: Option<u32>,
+    path: LinkPath,
+) -> Health {
+    match link {
+        LinkStatus::Refused { reason } => Health::Unpaired { reason },
+        LinkStatus::Disconnected { since_ms } => Health::LinkLost { since_ms },
+        LinkStatus::Connected => {
+            if !broker_online {
+                return Health::Degraded;
+            }
+            let stale = summary_age_secs.is_some_and(|a| a > 3 * cadence_secs);
+            if stale {
+                Health::Degraded
+            } else {
+                Health::Online {
+                    rtt_ms: rtt_ms.unwrap_or(0),
+                    path,
+                }
+            }
+        }
+    }
+}
+
+/// An ATTENTION alert kind, carrying its severity band (§9.4.3: 0 highest → 3 info).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlertKind {
+    // severity 0
+    ShipOffline,
+    BrokerOffline,
+    XoOff,
+    XoHung,
+    Unpaired,
+    // severity 1
+    OperatorItem,
+    OpenQuestion,
+    Escalation,
+    WorkerError,
+    // severity 2
+    XoStalled,
+    SummaryStale,
+    UsageHigh,
+    IntentViolated,
+    WorkerStuck,
+    // severity 3 (info)
+    PlanDone,
+    NewConsole,
+    HumanTyping,
+}
+
+impl AlertKind {
+    pub fn severity(&self) -> u8 {
+        use AlertKind::*;
+        match self {
+            ShipOffline | BrokerOffline | XoOff | XoHung | Unpaired => 0,
+            OperatorItem | OpenQuestion | Escalation | WorkerError => 1,
+            XoStalled | SummaryStale | UsageHigh | IntentViolated | WorkerStuck => 2,
+            PlanDone | NewConsole | HumanTyping => 3,
+        }
+    }
+}
+
+/// One ATTENTION alert. `pane` is the crew/XO pane it concerns, if any; alerts are
+/// deduped on `(pane, kind)` (§9.4.3 "one alert per distinct (ship, pane, kind)").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub pane: Option<String>,
+    pub kind: AlertKind,
+    pub severity: u8,
+}
+
+impl Alert {
+    fn new(pane: Option<String>, kind: AlertKind) -> Self {
+        Alert {
+            pane,
+            kind,
+            severity: kind.severity(),
+        }
+    }
+}
+
+/// The per-worker signal an ATTENTION scan needs.
+#[derive(Clone, Debug)]
+pub struct WorkerSignal {
+    pub pane: String,
+    /// `working | idle | error | stuck | permission | human_typing`.
+    pub state: String,
+}
+
+/// Everything `attention_of` reads for one ship (the derived model, not the wire).
+#[derive(Clone, Debug)]
+pub struct ShipSignals {
+    pub health: Health,
+    pub xo: XoState,
+    pub operator_items: usize,
+    pub open_questions: usize,
+    pub escalations: usize,
+    pub usage_pct: Option<i64>,
+    /// Bridge up but broker offline (§9.4.3 sev 0). Disaggregated from
+    /// `Health::Degraded`, which also covers the (sev 2) stale-summary case.
+    pub broker_offline: bool,
+    pub summary_stale: bool,
+    pub intent_violated: bool,
+    pub new_console_paired: bool,
+    pub workers: Vec<WorkerSignal>,
+}
+
+/// Build a ship's ATTENTION alerts from the §9.4.3 taxonomy. Deduped on
+/// `(pane, kind)`; sorted severity-first then pane so the output is stable.
+pub fn attention_of(sig: &ShipSignals) -> Vec<Alert> {
+    let mut alerts: Vec<Alert> = Vec::new();
+
+    // severity 0 — from health + XO state
+    match &sig.health {
+        Health::LinkLost { .. } => alerts.push(Alert::new(None, AlertKind::ShipOffline)),
+        Health::Unpaired { .. } => alerts.push(Alert::new(None, AlertKind::Unpaired)),
+        Health::Degraded => {}
+        Health::Online { .. } => {}
+    }
+    if sig.broker_offline {
+        alerts.push(Alert::new(None, AlertKind::BrokerOffline));
+    }
+    match sig.xo {
+        XoState::Off => alerts.push(Alert::new(None, AlertKind::XoOff)),
+        XoState::Hung => alerts.push(Alert::new(None, AlertKind::XoHung)),
+        XoState::Stalled => alerts.push(Alert::new(None, AlertKind::XoStalled)),
+        XoState::PlanDone => alerts.push(Alert::new(None, AlertKind::PlanDone)),
+        _ => {}
+    }
+
+    // severity 1
+    if sig.operator_items > 0 {
+        alerts.push(Alert::new(None, AlertKind::OperatorItem));
+    }
+    if sig.open_questions > 0 {
+        alerts.push(Alert::new(None, AlertKind::OpenQuestion));
+    }
+    if sig.escalations > 0 {
+        alerts.push(Alert::new(None, AlertKind::Escalation));
+    }
+
+    // severity 2 — summary staleness + usage + intent
+    if sig.summary_stale {
+        alerts.push(Alert::new(None, AlertKind::SummaryStale));
+    }
+    if sig.usage_pct.is_some_and(|u| u >= 90) {
+        alerts.push(Alert::new(None, AlertKind::UsageHigh));
+    }
+    if sig.intent_violated {
+        alerts.push(Alert::new(None, AlertKind::IntentViolated));
+    }
+
+    // severity 3 — info
+    if sig.new_console_paired {
+        alerts.push(Alert::new(None, AlertKind::NewConsole));
+    }
+
+    // per-worker (pane-scoped) alerts
+    for w in &sig.workers {
+        let kind = match w.state.as_str() {
+            "error" => Some(AlertKind::WorkerError),
+            "stuck" | "permission" => Some(AlertKind::WorkerStuck),
+            "human_typing" => Some(AlertKind::HumanTyping),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            alerts.push(Alert::new(Some(w.pane.clone()), kind));
+        }
+    }
+
+    // dedup on (pane, kind), then sort severity-first, then pane.
+    let mut seen = HashSet::new();
+    alerts.retain(|a| seen.insert((a.pane.clone(), a.kind)));
+    alerts.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.pane.cmp(&b.pane))
+            .then_with(|| format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind)))
+    });
+    alerts
+}
+
+/// Tracks active alerts across recomputes so an alert re-arms only when its
+/// source clears and returns (§9.4.3), never fires twice for a persistent state.
+#[derive(Default)]
+pub struct AttentionTracker {
+    active: HashSet<(Option<String>, AlertKind)>,
+}
+
+/// What changed between two ATTENTION scans.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AlertDiff {
+    /// Alerts that were NOT active last scan and are now — these fire.
+    pub newly_armed: Vec<Alert>,
+    /// Keys that were active and are now clear.
+    pub cleared: Vec<(Option<String>, AlertKind)>,
+}
+
+impl AttentionTracker {
+    /// Reconcile the current alert set against the last, returning the diff.
+    pub fn update(&mut self, alerts: &[Alert]) -> AlertDiff {
+        let now: HashSet<(Option<String>, AlertKind)> =
+            alerts.iter().map(|a| (a.pane.clone(), a.kind)).collect();
+        let newly_armed: Vec<Alert> = alerts
+            .iter()
+            .filter(|a| !self.active.contains(&(a.pane.clone(), a.kind)))
+            .cloned()
+            .collect();
+        let cleared: Vec<(Option<String>, AlertKind)> =
+            self.active.difference(&now).cloned().collect();
+        self.active = now;
+        AlertDiff {
+            newly_armed,
+            cleared,
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl(ready: bool, idle: i64) -> PaneSummary {
+        PaneSummary {
+            id: "c".into(),
+            label: "w-ctrl".into(),
+            role: "controller".into(),
+            ready,
+            idle_for_secs: idle,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn xo_state_covers_every_variant() {
+        let cadence = 600;
+        // Off — no controller pane.
+        assert_eq!(
+            derive_xo_state(None, None, None, false, None, cadence),
+            XoState::Off
+        );
+        // Operator — a human is active on the pane.
+        let mut c = ctrl(true, 5);
+        c.user_active = true;
+        assert_eq!(
+            derive_xo_state(Some(&c), None, None, false, None, cadence),
+            XoState::Operator
+        );
+        // Operator — console driving.
+        assert_eq!(
+            derive_xo_state(Some(&ctrl(true, 5)), None, None, true, None, cadence),
+            XoState::Operator
+        );
+        // Parked — usage capped.
+        assert_eq!(
+            derive_xo_state(Some(&ctrl(true, 5)), None, Some(100), false, None, cadence),
+            XoState::Parked
+        );
+        // Busy — turn in flight, fresh.
+        assert_eq!(
+            derive_xo_state(Some(&ctrl(false, 3)), None, None, false, None, cadence),
+            XoState::Busy
+        );
+        // Hung — turn in flight, frozen >= 6 min.
+        assert_eq!(
+            derive_xo_state(Some(&ctrl(false, 400)), None, None, false, None, cadence),
+            XoState::Hung
+        );
+        // PlanDone — idle + plan complete.
+        assert_eq!(
+            derive_xo_state(
+                Some(&ctrl(true, 30)),
+                Some("COMPLETE"),
+                None,
+                false,
+                Some(30),
+                cadence
+            ),
+            XoState::PlanDone
+        );
+        // Stalled — idle + summary both older than 1.5× cadence (900s).
+        assert_eq!(
+            derive_xo_state(
+                Some(&ctrl(true, 1000)),
+                Some("IN_FLIGHT"),
+                None,
+                false,
+                Some(1000),
+                cadence
+            ),
+            XoState::Stalled
+        );
+        // Idle — the ordinary case.
+        assert_eq!(
+            derive_xo_state(
+                Some(&ctrl(true, 45)),
+                Some("IN_FLIGHT"),
+                None,
+                false,
+                Some(45),
+                cadence
+            ),
+            XoState::Idle { secs: 45 }
+        );
+    }
+
+    #[test]
+    fn stalled_needs_both_idle_and_summary_old() {
+        let cadence = 600; // 1.5x = 900
+                           // idle old but summary fresh → not stalled, just Idle.
+        assert_eq!(
+            derive_xo_state(
+                Some(&ctrl(true, 1000)),
+                Some("IN_FLIGHT"),
+                None,
+                false,
+                Some(60),
+                cadence
+            ),
+            XoState::Idle { secs: 1000 }
+        );
+    }
+
+    #[test]
+    fn health_covers_every_variant() {
+        let cadence = 600;
+        assert_eq!(
+            derive_health(
+                LinkStatus::Refused {
+                    reason: UnpairReason::Revoked
+                },
+                true,
+                Some(0),
+                cadence,
+                Some(10),
+                LinkPath::Direct
+            ),
+            Health::Unpaired {
+                reason: UnpairReason::Revoked
+            }
+        );
+        assert_eq!(
+            derive_health(
+                LinkStatus::Disconnected { since_ms: 42 },
+                true,
+                None,
+                cadence,
+                None,
+                LinkPath::Direct
+            ),
+            Health::LinkLost { since_ms: 42 }
+        );
+        // Connected but broker offline → Degraded.
+        assert_eq!(
+            derive_health(
+                LinkStatus::Connected,
+                false,
+                Some(0),
+                cadence,
+                Some(5),
+                LinkPath::Direct
+            ),
+            Health::Degraded
+        );
+        // Connected, broker up, summary older than 3× cadence (1800s) → Degraded.
+        assert_eq!(
+            derive_health(
+                LinkStatus::Connected,
+                true,
+                Some(2000),
+                cadence,
+                Some(5),
+                LinkPath::Direct
+            ),
+            Health::Degraded
+        );
+        // Connected, fresh → Online.
+        assert_eq!(
+            derive_health(
+                LinkStatus::Connected,
+                true,
+                Some(60),
+                cadence,
+                Some(12),
+                LinkPath::Hub
+            ),
+            Health::Online {
+                rtt_ms: 12,
+                path: LinkPath::Hub
+            }
+        );
+    }
+
+    fn base_signals() -> ShipSignals {
+        ShipSignals {
+            health: Health::Online {
+                rtt_ms: 5,
+                path: LinkPath::Direct,
+            },
+            xo: XoState::Idle { secs: 10 },
+            operator_items: 0,
+            open_questions: 0,
+            escalations: 0,
+            usage_pct: None,
+            broker_offline: false,
+            summary_stale: false,
+            intent_violated: false,
+            new_console_paired: false,
+            workers: vec![],
+        }
+    }
+
+    #[test]
+    fn attention_maps_each_severity_band() {
+        // sev 0: offline
+        let mut s = base_signals();
+        s.health = Health::LinkLost { since_ms: 0 };
+        assert!(attention_of(&s)
+            .iter()
+            .any(|a| a.kind == AlertKind::ShipOffline && a.severity == 0));
+
+        // sev 0: broker offline (disaggregated from Degraded)
+        let mut s = base_signals();
+        s.broker_offline = true;
+        assert!(attention_of(&s)
+            .iter()
+            .any(|a| a.kind == AlertKind::BrokerOffline && a.severity == 0));
+
+        // sev 1: an open question
+        let mut s = base_signals();
+        s.open_questions = 2;
+        assert!(attention_of(&s)
+            .iter()
+            .any(|a| a.kind == AlertKind::OpenQuestion && a.severity == 1));
+
+        // sev 2: usage high + a stuck worker
+        let mut s = base_signals();
+        s.usage_pct = Some(92);
+        s.workers = vec![WorkerSignal {
+            pane: "w2".into(),
+            state: "permission".into(),
+        }];
+        let a = attention_of(&s);
+        assert!(a
+            .iter()
+            .any(|x| x.kind == AlertKind::UsageHigh && x.severity == 2));
+        assert!(a
+            .iter()
+            .any(|x| x.kind == AlertKind::WorkerStuck && x.pane.as_deref() == Some("w2")));
+
+        // sev 3: plan done
+        let mut s = base_signals();
+        s.xo = XoState::PlanDone;
+        assert!(attention_of(&s)
+            .iter()
+            .any(|a| a.kind == AlertKind::PlanDone && a.severity == 3));
+    }
+
+    #[test]
+    fn attention_dedups_and_sorts_severity_first() {
+        let mut s = base_signals();
+        s.health = Health::LinkLost { since_ms: 0 }; // sev0 ShipOffline
+        s.xo = XoState::Off; // sev0 XoOff
+        s.open_questions = 1; // sev1
+        s.usage_pct = Some(95); // sev2
+        let a = attention_of(&s);
+        // Sorted severity-first: the first alert is severity 0.
+        assert_eq!(a.first().unwrap().severity, 0);
+        assert_eq!(a.last().unwrap().severity, 2);
+        // No duplicate (None, kind) keys.
+        let mut keys = HashSet::new();
+        assert!(
+            a.iter().all(|x| keys.insert((x.pane.clone(), x.kind))),
+            "no dupes"
+        );
+    }
+
+    #[test]
+    fn tracker_rearms_only_on_clear_and_return() {
+        let mut t = AttentionTracker::default();
+        let a1 = vec![Alert::new(None, AlertKind::XoHung)];
+        // First sight: newly armed.
+        let d = t.update(&a1);
+        assert_eq!(d.newly_armed.len(), 1);
+        assert!(d.cleared.is_empty());
+        // Still active next scan: NOT re-armed (persistent, not re-fired).
+        let d = t.update(&a1);
+        assert!(
+            d.newly_armed.is_empty(),
+            "a persistent alert must not re-fire"
+        );
+        // Clears.
+        let d = t.update(&[]);
+        assert_eq!(d.cleared.len(), 1);
+        assert!(d.newly_armed.is_empty());
+        // Returns → re-armed.
+        let d = t.update(&a1);
+        assert_eq!(
+            d.newly_armed.len(),
+            1,
+            "a cleared-then-returned alert re-arms"
+        );
+    }
+}
