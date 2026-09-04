@@ -40,15 +40,16 @@ Use `--restart` after pulling new code when you want every window on the
 latest binary. (The script preserves the current behavior for a single
 "replace and re-launch" workflow.)
 
-The launch screen has two buttons. Click **Spawn worker**, pick the
-worker's clone directory. The pane registers with the broker, spawns
-`claude --dangerously-skip-permissions` in the picked cwd, and after ~2.5 s
-of Claude TUI activity flips `ready=true` so the orchestrator will act on
-it.
+The launch screen has two controls. Click **Add worker slot**, pick the
+worker's clone directory (the v3 slot model registers the directory as a slot;
+workers are spawned on-demand into slots). A spawned worker pane registers with
+the broker, spawns `claude --dangerously-skip-permissions` in the picked cwd,
+and after ~2.5 s of Claude TUI activity flips `ready=true` so the orchestrator
+will act on it.
 
 ## 3. Start the controller term window
 
-Click **Spawn controller** in any term window (or relaunch the app). The
+Click **Start controller** in any term window (or relaunch the app). The
 controller spawns `claude` in this repo with `OBSERVER_TERM_TOKEN` injected
 into its env. Inside that Claude session, `.mcp.json` is auto-discovered and
 the `term-broker` MCP shows up — verify with `/mcp` if you like.

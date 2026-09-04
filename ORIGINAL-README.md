@@ -179,9 +179,9 @@ safe localhost default, so a fresh clone needs no `.env` at all**.
 
 ## Using the orchestrator
 
-Spawn windows from the terminal app's launch screen (**Spawn worker** / **Spawn
-controller**), or let `startup.sh` open one. In the **controller** window's Claude
-session:
+Add worker directories and start a controller from the terminal app's launch
+screen (**Add worker slot** / **Start controller**), or let `startup.sh` open
+one. In the **controller** window's Claude session:
 
 ```
 /orchestrate                 # start the reactive loop (runs /tick on an interval)

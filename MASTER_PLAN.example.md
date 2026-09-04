@@ -13,10 +13,11 @@ Edit it by hand. Re-edit it whenever you re-task a worker.
 > cp MASTER_PLAN.example.md MASTER_PLAN.md
 > ```
 >
-> The `/report` and `/status` commands read the **ACTIVE PROGRAM** heading below
-> to name what the fleet is working on, and `/tick` reads the per-worker tasking
-> to decide whether each pane is on-plan. The orchestrator keeps
-> `MASTER_PLAN.md`'s live-status block current as work proceeds.
+> The `/report` command reads the **ACTIVE PROGRAM** heading below to name what
+> the fleet is working on (`/status` gives a right-now snapshot and does not read
+> the plan), and `/tick` reads the per-worker tasking to decide whether each pane
+> is on-plan. The orchestrator keeps `MASTER_PLAN.md`'s live-status block current
+> as work proceeds.
 
 ---
 

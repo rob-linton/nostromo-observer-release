@@ -300,9 +300,10 @@ struct InputBody {
     #[serde(default = "default_true")]
     press_enter: bool,
     /// Opt-in: permit sending to a controller pane (answering its picker from an
-    /// operator/watchdog session). Bypasses ONLY the role guard; paused /
-    /// user_active / ready still apply. Default false — the orchestration loop
-    /// (via MCP) never sets this, so it still cannot inject into a controller.
+    /// operator/watchdog session). Bypasses the role guard AND `paused` (see
+    /// `registry.rs::check_send_guards` steps 1 and 3); `user_active` / `ready`
+    /// still apply. Default false — the orchestration loop (via MCP) never sets
+    /// this, so it still cannot inject into a controller.
     #[serde(default)]
     allow_controller: bool,
 }
@@ -382,8 +383,9 @@ async fn pane_input(
 struct ControlBody {
     key: String,
     /// Opt-in: permit sending to a controller pane (e.g. Enter to select the
-    /// highlighted option in its picker). Bypasses ONLY the role guard; paused /
-    /// user_active / ready still apply. Default false.
+    /// highlighted option in its picker). Bypasses the role guard AND `paused`
+    /// (see `registry.rs::check_send_guards` steps 1 and 3); `user_active` /
+    /// `ready` still apply. Default false.
     #[serde(default)]
     allow_controller: bool,
 }
