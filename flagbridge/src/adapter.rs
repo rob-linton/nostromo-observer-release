@@ -77,6 +77,12 @@ pub enum HarnessEvent {
     Bus(serde_json::Value),
     Clients(Vec<ClientInfo>),
     Health(Health),
+    /// A Fleet-Inbox delta (flag-wire v1). Boxed — a `Question` dwarfs the
+    /// byte-stream variants.
+    Question {
+        event: crate::inbox::QuestionEvent,
+        question: Box<crate::inbox::Question>,
+    },
 }
 
 /// Options on an `input()` send. Mirrors the broker `InputBody` (§9.4.2 H7):

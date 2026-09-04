@@ -65,6 +65,14 @@ pub enum Envelope {
     Bus {
         ev: serde_json::Value,
     },
+    /// Fleet-Inbox delta (flag-wire v1, S4.5). `event` is
+    /// `opened|answered|acked|withdrawn|expired`; the question is a
+    /// `nostromo.question/1`. Boxed — it dwarfs the other frame variants.
+    Question {
+        #[serde(default)]
+        event: String,
+        question: Box<crate::inbox::Question>,
+    },
     Ping {
         #[serde(default)]
         ts: Option<i64>,
@@ -122,15 +130,32 @@ mod tests {
 
     #[test]
     fn future_and_deferred_variants_are_ignored_not_fatal() {
-        // The deferred question/sub/unsub and any future `t` must degrade to Unknown.
+        // `sub`/`unsub` are console→bridge only, so a console never RECEIVES them;
+        // if it somehow does, and for any future `t`, decode to Unknown, not fatal.
         for c in [
-            r#"{"t":"question","op":"opened","id":"DALLAS-q1"}"#,
             r#"{"t":"sub","panes":["a/b"]}"#,
             r#"{"t":"unsub","panes":["a/b"]}"#,
             r#"{"t":"totally_new_2027_frame","x":1}"#,
         ] {
             assert!(matches!(Envelope::parse(c), Some(Envelope::Unknown)), "{c}");
         }
+    }
+
+    #[test]
+    fn parses_question_delta() {
+        let c = r#"{"t":"question","event":"opened","question":{
+            "schema":"nostromo.question/1","id":"DALLAS-q17","instance_id":"iid",
+            "callsign":"DALLAS","severity":"high","question":"merge?","asked_at":1,"seq":2,"status":"open"}}"#;
+        match Envelope::parse(c).expect("parses") {
+            Envelope::Question { event, question } => {
+                assert_eq!(event, "opened");
+                assert_eq!(question.id, "DALLAS-q17");
+                assert_eq!(question.severity, crate::inbox::Severity::High);
+            }
+            other => panic!("expected Question, got {other:?}"),
+        }
+        // A malformed question (missing the object) is dropped, never fatal.
+        assert!(Envelope::parse(r#"{"t":"question","event":"opened"}"#).is_none());
     }
 
     #[test]

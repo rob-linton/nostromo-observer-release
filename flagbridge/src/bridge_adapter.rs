@@ -286,6 +286,15 @@ fn convert(
                 bytes: decode_b64(&b64),
             });
         }
+        Envelope::Question { event, question } => {
+            // Drop an unknown event value rather than crash the stream (§9.8 T5).
+            if let Some(ev) = crate::inbox::QuestionEvent::parse(&event) {
+                out.push(HarnessEvent::Question {
+                    event: ev,
+                    question,
+                });
+            }
+        }
         Envelope::Bus { ev } => out.push(HarnessEvent::Bus(ev)),
         Envelope::BusSnapshot { events } => {
             for ev in events {

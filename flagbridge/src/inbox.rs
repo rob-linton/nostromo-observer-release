@@ -1,0 +1,385 @@
+//! The Fleet Inbox model (§9.6.1) — S5.5 read half. Ingests the frozen flag-wire
+//! `question{event}` deltas across every docked ship and holds the live question
+//! set the QUESTIONS screen renders and the digest (S5.6) summarises.
+//!
+//! The `Question` type mirrors the broker's `nostromo.question/1` (verified against
+//! `broker/src/questions.rs` on main), decoded tolerantly so a newer ship never
+//! crashes an older console (§9.8 T5). The console holds the model; the browser
+//! only renders it (`viewer/assets/questions.mjs`).
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+/// `nostromo.question/1` severity. `#[serde(other)]` guards forward-compat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    High,
+    Routine,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Question lifecycle status (the broker's `Status`, plus a forward-compat guard).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Open,
+    Answered,
+    Acked,
+    Withdrawn,
+    Expired,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A choice the XO offered (`options[]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub key: u8,
+    pub label: String,
+    #[serde(default)]
+    pub effect: String,
+}
+
+/// The answer once given — provenance (`by`) is stamped by the broker, never a client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_key: Option<u8>,
+    /// `console:<label>` / `slack:<user>` / `terminal` / `flag:<bot_id>`.
+    pub by: String,
+    pub at: i64,
+}
+
+/// A `🚩` Flag-XO answer candidate (never an accepted answer — recorded only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlagCandidate {
+    pub bot_id: String,
+    pub text: String,
+    pub ts: String,
+}
+
+/// `nostromo.question/1`. Missing optional fields default so an older broker's
+/// JSON still parses; unknown enum values fall to `Unknown`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    #[serde(default)]
+    pub schema: String,
+    /// Fully-qualified `<CALLSIGN>-q<n>` — never a bare `q17` (§9.6.1).
+    pub id: String,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub callsign: String,
+    #[serde(default = "sev_routine")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub asked_at: i64,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default = "status_open")]
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_slack_ts: Option<String>,
+    #[serde(default)]
+    pub flag_candidates: Vec<FlagCandidate>,
+}
+
+fn sev_routine() -> Severity {
+    Severity::Routine
+}
+fn status_open() -> Status {
+    Status::Open
+}
+
+impl Question {
+    /// A Flag-XO question to the Captain is held under ship `FLAG` (§9.6.1).
+    pub fn is_flag(&self) -> bool {
+        self.callsign.eq_ignore_ascii_case("FLAG")
+    }
+    /// Awaiting an answer — drives the `? N` badge.
+    pub fn is_open(&self) -> bool {
+        self.status == Status::Open
+    }
+    /// Open or answered-but-not-yet-acked — the live QUESTIONS list.
+    pub fn is_active(&self) -> bool {
+        matches!(self.status, Status::Open | Status::Answered)
+    }
+}
+
+/// The flag-wire `question` delta event (`opened|answered|acked|withdrawn|expired`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionEvent {
+    Opened,
+    Answered,
+    Acked,
+    Withdrawn,
+    Expired,
+}
+
+impl QuestionEvent {
+    /// Parse the wire `event` string; an unknown event is ignored (`None`).
+    pub fn parse(s: &str) -> Option<QuestionEvent> {
+        match s {
+            "opened" => Some(QuestionEvent::Opened),
+            "answered" => Some(QuestionEvent::Answered),
+            "acked" => Some(QuestionEvent::Acked),
+            "withdrawn" => Some(QuestionEvent::Withdrawn),
+            "expired" => Some(QuestionEvent::Expired),
+            _ => None,
+        }
+    }
+    /// Whether this event removes the question from the live set.
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            QuestionEvent::Acked | QuestionEvent::Withdrawn | QuestionEvent::Expired
+        )
+    }
+}
+
+/// The live fleet-wide question set, keyed by fully-qualified id. Terminal events
+/// (acked/withdrawn/expired) drop the question; opened/answered upsert it, so the
+/// full-set replay a console gets on connect and the deltas after it converge.
+#[derive(Default)]
+pub struct FleetInbox {
+    questions: HashMap<String, Question>,
+}
+
+impl FleetInbox {
+    pub fn new() -> Self {
+        FleetInbox::default()
+    }
+
+    /// Apply one delta. Returns the resulting transition so the UI can animate
+    /// (answered → "delivering", withdrawn → "XO resolved it", then clear).
+    pub fn apply(&mut self, event: QuestionEvent, q: Question) -> InboxTransition {
+        let id = q.id.clone();
+        if event.is_terminal() {
+            self.questions.remove(&id);
+            return match event {
+                QuestionEvent::Acked => InboxTransition::Cleared(id),
+                QuestionEvent::Withdrawn => InboxTransition::Withdrawn(id),
+                QuestionEvent::Expired => InboxTransition::Expired(id),
+                _ => unreachable!(),
+            };
+        }
+        let existed = self.questions.contains_key(&id);
+        self.questions.insert(id.clone(), q);
+        match event {
+            QuestionEvent::Opened if !existed => InboxTransition::Opened(id),
+            QuestionEvent::Answered => InboxTransition::Answered(id),
+            _ => InboxTransition::Updated(id),
+        }
+    }
+
+    /// Replace the whole set from a `since=0` full replay (console reconnect).
+    pub fn replace_all(&mut self, questions: impl IntoIterator<Item = Question>) {
+        self.questions = questions
+            .into_iter()
+            .filter(|q| q.is_active())
+            .map(|q| (q.id.clone(), q))
+            .collect();
+    }
+
+    /// The `? N` badge: questions still awaiting an answer.
+    pub fn open_count(&self) -> usize {
+        self.questions.values().filter(|q| q.is_open()).count()
+    }
+
+    /// The live QUESTIONS list: open + answered-unacked, severity-first then age.
+    pub fn active_sorted(&self) -> Vec<&Question> {
+        let mut v: Vec<&Question> = self.questions.values().filter(|q| q.is_active()).collect();
+        sort_severity_then_age(&mut v);
+        v
+    }
+
+    /// The digest set: OPEN questions only, severity-first then oldest-first.
+    pub fn digest_pending(&self) -> Vec<&Question> {
+        let mut v: Vec<&Question> = self.questions.values().filter(|q| q.is_open()).collect();
+        sort_severity_then_age(&mut v);
+        v
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Question> {
+        self.questions.get(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.questions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.questions.is_empty()
+    }
+}
+
+/// Severity band for sorting: High = 0 (first), Routine/Unknown = 1.
+fn sev_rank(s: Severity) -> u8 {
+    match s {
+        Severity::High => 0,
+        _ => 1,
+    }
+}
+
+/// Sort high-severity first, then oldest (smallest `asked_at`) first, then id.
+fn sort_severity_then_age(v: &mut [&Question]) {
+    v.sort_by(|a, b| {
+        sev_rank(a.severity)
+            .cmp(&sev_rank(b.severity))
+            .then_with(|| a.asked_at.cmp(&b.asked_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// The result of applying a delta, for the UI to animate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboxTransition {
+    Opened(String),
+    Answered(String),
+    Updated(String),
+    Cleared(String),
+    Withdrawn(String),
+    Expired(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(id: &str, callsign: &str, sev: Severity, status: Status, asked_at: i64) -> Question {
+        Question {
+            schema: "nostromo.question/1".into(),
+            id: id.into(),
+            instance_id: "iid".into(),
+            callsign: callsign.into(),
+            severity: sev,
+            question: "merge #6931 before or after?".into(),
+            options: vec![],
+            asked_at,
+            seq: 1,
+            status,
+            answer: None,
+            ack_at: None,
+            slack_ts: None,
+            ack_slack_ts: None,
+            flag_candidates: vec![],
+        }
+    }
+
+    #[test]
+    fn decodes_a_broker_question_json() {
+        let json = r#"{"schema":"nostromo.question/1","id":"DALLAS-q17","instance_id":"iid",
+            "callsign":"DALLAS","severity":"high","question":"merge?","options":[{"key":1,"label":"before"}],
+            "asked_at":1000,"seq":5,"status":"open","flag_candidates":[]}"#;
+        let parsed: Question = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.id, "DALLAS-q17");
+        assert_eq!(parsed.severity, Severity::High);
+        assert_eq!(parsed.status, Status::Open);
+        assert_eq!(parsed.options[0].label, "before");
+    }
+
+    #[test]
+    fn unknown_enum_values_do_not_crash_the_decode() {
+        let json = r#"{"id":"X-q1","severity":"catastrophic","status":"frozen"}"#;
+        let parsed: Question = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.severity, Severity::Unknown);
+        assert_eq!(parsed.status, Status::Unknown);
+    }
+
+    #[test]
+    fn event_parse_and_terminal() {
+        assert_eq!(QuestionEvent::parse("opened"), Some(QuestionEvent::Opened));
+        assert_eq!(QuestionEvent::parse("acked"), Some(QuestionEvent::Acked));
+        assert_eq!(QuestionEvent::parse("bogus"), None);
+        assert!(QuestionEvent::Acked.is_terminal());
+        assert!(!QuestionEvent::Opened.is_terminal());
+    }
+
+    #[test]
+    fn open_answered_upsert_and_terminal_clears() {
+        let mut inbox = FleetInbox::new();
+        let t = inbox.apply(
+            QuestionEvent::Opened,
+            q("D-q1", "DALLAS", Severity::High, Status::Open, 100),
+        );
+        assert_eq!(t, InboxTransition::Opened("D-q1".into()));
+        assert_eq!(inbox.open_count(), 1);
+
+        // Answered: still active (delivering), open_count drops.
+        inbox.apply(
+            QuestionEvent::Answered,
+            q("D-q1", "DALLAS", Severity::High, Status::Answered, 100),
+        );
+        assert_eq!(inbox.open_count(), 0, "answered no longer needs an answer");
+        assert_eq!(
+            inbox.active_sorted().len(),
+            1,
+            "still in the live list until acked"
+        );
+
+        // Acked: cleared.
+        let t = inbox.apply(
+            QuestionEvent::Acked,
+            q("D-q1", "DALLAS", Severity::High, Status::Acked, 100),
+        );
+        assert_eq!(t, InboxTransition::Cleared("D-q1".into()));
+        assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn sorts_high_severity_then_oldest_first() {
+        let mut inbox = FleetInbox::new();
+        inbox.apply(
+            QuestionEvent::Opened,
+            q("A-q1", "A", Severity::Routine, Status::Open, 100),
+        );
+        inbox.apply(
+            QuestionEvent::Opened,
+            q("B-q1", "B", Severity::High, Status::Open, 300),
+        );
+        inbox.apply(
+            QuestionEvent::Opened,
+            q("C-q1", "C", Severity::High, Status::Open, 200),
+        );
+        let order: Vec<&str> = inbox
+            .digest_pending()
+            .iter()
+            .map(|q| q.id.as_str())
+            .collect();
+        // High first (older C before newer B), then Routine A.
+        assert_eq!(order, vec!["C-q1", "B-q1", "A-q1"]);
+    }
+
+    #[test]
+    fn replace_all_drops_terminal_and_keeps_active() {
+        let mut inbox = FleetInbox::new();
+        inbox.replace_all(vec![
+            q("A-q1", "A", Severity::High, Status::Open, 1),
+            q("B-q1", "B", Severity::Routine, Status::Acked, 2), // terminal — dropped
+            q("C-q1", "C", Severity::Routine, Status::Answered, 3),
+        ]);
+        assert_eq!(inbox.len(), 2, "acked one dropped on full replay");
+        assert_eq!(inbox.open_count(), 1);
+    }
+
+    #[test]
+    fn flag_ship_questions_are_recognised() {
+        let fq = q("FLAG-q1", "FLAG", Severity::High, Status::Open, 1);
+        assert!(fq.is_flag());
+        assert!(!q("DALLAS-q1", "DALLAS", Severity::High, Status::Open, 1).is_flag());
+    }
+}

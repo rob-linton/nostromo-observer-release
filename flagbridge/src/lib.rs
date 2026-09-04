@@ -29,6 +29,7 @@ pub mod adapter;
 pub mod audit;
 pub mod bridge_adapter;
 pub mod fleet;
+pub mod inbox;
 pub mod model;
 pub mod pin;
 pub mod wire;
@@ -42,6 +43,9 @@ pub use bridge_adapter::{BackoffConfig, BridgeAdapter, BridgeConfig};
 pub use fleet::{
     attention_of, controller_pane, derive_health, derive_xo_state, Alert, AlertDiff, AlertKind,
     AttentionTracker, LinkStatus, ShipSignals, WorkerSignal, XoState,
+};
+pub use inbox::{
+    Answer, FleetInbox, InboxTransition, Question, QuestionEvent, QuestionOption, Severity, Status,
 };
 pub use model::{
     ClientInfo, Health, Identity, LinkPath, PairingRecord, PaneSummary, Scope, Summary,

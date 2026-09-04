@@ -48,6 +48,8 @@ enum WsMode {
     Unauthorized,
     /// snap(5), out(6), out(4 — stale), out(7); then hold open.
     SeqScript,
+    /// Two `question{opened}` then one `question{answered}`; then hold open.
+    Questions,
 }
 
 struct FakeState {
@@ -61,6 +63,17 @@ fn snap(id: &str, seq: u64) -> String {
 }
 fn out(id: &str, seq: u64) -> String {
     json!({ "t": "out", "id": id, "seq": seq, "b64": "" }).to_string()
+}
+fn question_delta(event: &str, id: &str, callsign: &str, severity: &str, status: &str) -> String {
+    json!({
+        "t": "question", "event": event,
+        "question": {
+            "schema": "nostromo.question/1", "id": id, "instance_id": "iid",
+            "callsign": callsign, "severity": severity, "question": "merge #6931?",
+            "asked_at": 1000, "seq": 1, "status": status
+        }
+    })
+    .to_string()
 }
 fn roster_frame() -> String {
     json!({
@@ -97,6 +110,32 @@ async fn drive_ws(mut socket: WebSocket, mode: WsMode) {
         WsMode::Normal => {
             let _ = socket.send(Message::Text(roster_frame())).await;
             let _ = socket.send(Message::Text(snap("p", 1))).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        WsMode::Questions => {
+            let _ = socket
+                .send(Message::Text(question_delta(
+                    "opened",
+                    "DALLAS-q1",
+                    "DALLAS",
+                    "high",
+                    "open",
+                )))
+                .await;
+            let _ = socket
+                .send(Message::Text(question_delta(
+                    "opened", "KANE-q1", "KANE", "routine", "open",
+                )))
+                .await;
+            let _ = socket
+                .send(Message::Text(question_delta(
+                    "answered",
+                    "DALLAS-q1",
+                    "DALLAS",
+                    "high",
+                    "answered",
+                )))
+                .await;
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
         WsMode::Unauthorized => {}
@@ -368,6 +407,40 @@ async fn unauthorized_becomes_unpaired_with_no_retry_loop() {
         st.ws_conns.load(Ordering::SeqCst),
         1,
         "a revoked credential must not spin a reconnect loop"
+    );
+}
+
+#[tokio::test]
+async fn question_deltas_flow_through_the_adapter_into_the_inbox() {
+    let (base, _st) = spawn_ship(WsMode::Questions).await;
+    let a = adapter(&base, SPKI_A, false);
+    a.resume(Secret::new("nkc1_secret"), INSTANCE_ID.into(), Scope::View);
+
+    let mut stream = a.subscribe(&[]);
+    let mut inbox = flagbridge::inbox::FleetInbox::new();
+    let mut applied = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && applied < 3 {
+        match tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+            Ok(Some(HarnessEvent::Question { event, question })) => {
+                inbox.apply(event, *question);
+                applied += 1;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    assert_eq!(
+        applied, 3,
+        "three question deltas flowed through subscribe()"
+    );
+    // DALLAS-q1 was answered, KANE-q1 still open → 1 open, 2 active (DALLAS delivering).
+    assert_eq!(inbox.open_count(), 1, "one question still needs an answer");
+    assert_eq!(
+        inbox.active_sorted().len(),
+        2,
+        "both remain in the live list"
     );
 }
 

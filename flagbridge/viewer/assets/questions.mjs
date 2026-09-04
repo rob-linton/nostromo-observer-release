@@ -1,0 +1,187 @@
+// questions.mjs — the QUESTIONS screen (Fleet Inbox) render + interaction state,
+// as a pure ES module the browser mounts and node --test exercises (§9.7 QUESTIONS,
+// §9.6.1). No DOM: this produces the render model, the confirm gating, and the
+// answer-request bodies. The RUST console owns the live question model (inbox.rs);
+// this renders whatever card list it is handed.
+//
+// WRITE PATH IS STUBBED (S5.5 read half): buildAnswerRequest() produces the exact
+// `POST /api/questions/:id/answer` request the multi-answer SEND will issue, but
+// the network call is wired only when w2's S4.2 bridge route lands. Until then a
+// send is a no-op that returns the built requests (see QuestionsScreen.prepareSend).
+
+/** Human age from a millisecond delta: "5 m", "38 min", "3 h", "2 d". */
+export function formatAge(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} h`;
+  return `${Math.floor(h / 24)} d`;
+}
+
+const SEV_RANK = { high: 0, routine: 1, unknown: 1 };
+function sevRank(sev) {
+  return SEV_RANK[sev] ?? 1;
+}
+
+/** Sort high-severity first, then oldest (smallest asked_at) first, then id. */
+export function sortQuestions(questions) {
+  return [...questions].sort(
+    (a, b) =>
+      sevRank(a.severity) - sevRank(b.severity) ||
+      (a.asked_at ?? 0) - (b.asked_at ?? 0) ||
+      String(a.id).localeCompare(String(b.id)),
+  );
+}
+
+/** The display state of a card, from status + answer provenance (§9.7). */
+export function cardState(q) {
+  switch (q.status) {
+    case 'withdrawn':
+      return 'withdrawn'; // "XO resolved it"
+    case 'acked':
+    case 'expired':
+      return 'cleared';
+    case 'answered': {
+      const by = (q.answer && q.answer.by) || '';
+      if (by.startsWith('slack:')) return 'answered-slack';
+      if (by.startsWith('terminal')) return 'answered-terminal';
+      if (by.startsWith('console:')) return 'answered-delivering';
+      if (by.startsWith('flag:')) return 'answered-flag';
+      return 'answered';
+    }
+    default:
+      return 'open';
+  }
+}
+
+/** A one-line status label for a card's current state. */
+export function stateLabel(q) {
+  const st = cardState(q);
+  const at = q.answer && q.answer.at ? hhmm(q.answer.at) : '';
+  switch (st) {
+    case 'withdrawn':
+      return 'XO resolved it';
+    case 'answered-delivering':
+      return `answered · delivering to ${q.callsign}`;
+    case 'answered-slack':
+      return `answered via Slack ${at}`;
+    case 'answered-terminal':
+      return `answered at the terminal ${at}`;
+    case 'answered-flag':
+      return `Flag XO candidate ${at}`;
+    case 'answered':
+      return `answered ${at}`;
+    default:
+      return 'open';
+  }
+}
+
+function hhmm(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** The render model for one card. `shipColour` is looked up per callsign upstream. */
+export function cardModel(q, nowMs, shipColour) {
+  return {
+    id: q.id,
+    callsign: q.callsign,
+    isFlag: String(q.callsign).toUpperCase() === 'FLAG',
+    shipColour: shipColour || null,
+    severity: q.severity,
+    ageStr: formatAge(nowMs - (q.asked_at ?? nowMs)),
+    question: q.question,
+    options: q.options || [],
+    state: cardState(q),
+    stateLabel: stateLabel(q),
+  };
+}
+
+/** The whole screen model: sorted cards + the `? N` open badge + per-ship counts. */
+export function renderList(questions, nowMs, coloursByCallsign = {}) {
+  const sorted = sortQuestions(questions);
+  const cards = sorted.map((q) => cardModel(q, nowMs, coloursByCallsign[q.callsign]));
+  const openBadge = questions.filter((q) => q.status === 'open').length;
+  const perShip = {};
+  for (const q of questions) {
+    if (q.status === 'open') perShip[q.callsign] = (perShip[q.callsign] || 0) + 1;
+  }
+  return { cards, openBadge, perShip };
+}
+
+/** A high-severity card, or any answer containing a standalone GO, needs a confirm
+ *  that repeats the ship, the question and any stated cost (§9.7). */
+export function needsConfirm(q, answerText) {
+  if (q.severity === 'high') return true;
+  return /\bGO\b/.test(String(answerText || ''));
+}
+
+export function confirmText(q, answerText) {
+  return `Answer ${q.callsign} · "${q.question}" with "${answerText}"?`;
+}
+
+/** Build the exact `POST /api/questions/:id/answer` request (STUBBED write path).
+ *  The bridge stamps `by` server-side from the peer record — the console never
+ *  sends provenance (§9.6.1). */
+export function buildAnswerRequest(q, draft) {
+  const body = { text: draft.text || '' };
+  if (draft.optionKey != null) body.option_key = draft.optionKey;
+  return { method: 'POST', url: `/api/questions/${q.id}/answer`, body };
+}
+
+/** The QUESTIONS screen interaction state — focus, per-id drafts, multi-answer SEND. */
+export class QuestionsScreen {
+  constructor() {
+    this.drafts = new Map(); // id -> {text?, optionKey?}
+    this.focus = 0;
+  }
+
+  /** Record (or clear) a draft answer for a card. */
+  setDraft(id, draft) {
+    if (draft == null || (draft.text == null && draft.optionKey == null)) {
+      this.drafts.delete(id);
+    } else {
+      this.drafts.set(id, draft);
+    }
+  }
+
+  /** Ids with a non-empty draft, in insertion order. */
+  filled() {
+    return [...this.drafts.keys()].filter((id) => {
+      const d = this.drafts.get(id);
+      return (d.text && d.text.length) || d.optionKey != null;
+    });
+  }
+
+  /**
+   * Prepare a multi-answer SEND. Returns { requests, confirms }: `requests` are
+   * the built POST bodies (STUBBED — the caller does not send them until S4.2),
+   * `confirms` names the cards that must be confirmed first (high or GO). The
+   * caller confirms those, then re-calls with confirmedIds to include them.
+   */
+  prepareSend(questionsById, confirmedIds = new Set()) {
+    const requests = [];
+    const confirms = [];
+    for (const id of this.filled()) {
+      const q = questionsById[id];
+      if (!q) continue;
+      const draft = this.drafts.get(id);
+      const answerText = draft.text || labelFor(q, draft.optionKey);
+      if (needsConfirm(q, answerText) && !confirmedIds.has(id)) {
+        confirms.push({ id, text: confirmText(q, answerText) });
+        continue;
+      }
+      requests.push(buildAnswerRequest(q, draft));
+    }
+    return { requests, confirms, stubbed: true };
+  }
+}
+
+function labelFor(q, optionKey) {
+  if (optionKey == null) return '';
+  const opt = (q.options || []).find((o) => o.key === optionKey);
+  return opt ? opt.label : String(optionKey);
+}
