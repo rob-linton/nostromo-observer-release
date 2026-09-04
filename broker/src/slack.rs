@@ -85,7 +85,15 @@ pub struct Slack {
     /// `is_operator` on polled messages. Loaded at construction; S2.8 adds live
     /// reloads via the broker Slack timer.
     operators: Arc<Vec<OperatorEntry>>,
+    /// Web API base URL, `{base}/{method}`. Defaults to the real Slack endpoint;
+    /// overridable via `$OBSERVER_SLACK_API_BASE` (a live mock) and by the
+    /// in-crate `for_test` constructor (the fake-slack test server), so every
+    /// Slack path is exercised by `cargo test` without touching slack.com.
+    base: Arc<String>,
 }
+
+/// Default Slack Web API base.
+const SLACK_API_BASE: &str = "https://slack.com/api";
 
 impl Slack {
     /// A Slack that is not configured — every call returns a clear "not
@@ -98,6 +106,22 @@ impl Slack {
             http: reqwest::Client::new(),
             chan_cache: Arc::new(Mutex::new(HashMap::new())),
             operators: Arc::new(Vec::new()),
+            base: Arc::new(SLACK_API_BASE.to_string()),
+        }
+    }
+
+    /// Construct a Slack pointed at a test server `base` (`{base}/{method}`) with
+    /// an explicit token and operator allowlist. Test-only; used by the
+    /// in-crate `fake_slack` server so the whole client path (resolve, post,
+    /// history, classification) is a `cargo test`, never a call to slack.com.
+    #[cfg(test)]
+    pub fn for_test(base: impl Into<String>, token: Option<&str>, operators: Vec<OperatorEntry>) -> Self {
+        Self {
+            token: token.map(|t| Arc::new(t.to_string())),
+            http: reqwest::Client::new(),
+            chan_cache: Arc::new(Mutex::new(HashMap::new())),
+            operators: Arc::new(operators),
+            base: Arc::new(base.into()),
         }
     }
 
@@ -118,11 +142,17 @@ impl Slack {
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let base = std::env::var("OBSERVER_SLACK_API_BASE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| SLACK_API_BASE.to_string());
         Self {
             token: token.map(Arc::new),
             http,
             chan_cache: Arc::new(Mutex::new(HashMap::new())),
             operators: Arc::new(load_operators(dir)),
+            base: Arc::new(base),
         }
     }
 
@@ -142,7 +172,7 @@ impl Slack {
         let tok = self.tok()?;
         let resp = self
             .http
-            .get(format!("https://slack.com/api/{method}"))
+            .get(format!("{}/{method}", self.base))
             .bearer_auth(tok)
             .query(query)
             .send()
@@ -166,7 +196,7 @@ impl Slack {
         let tok = self.tok()?;
         let resp = self
             .http
-            .post(format!("https://slack.com/api/{method}"))
+            .post(format!("{}/{method}", self.base))
             .bearer_auth(tok)
             .json(&body)
             .send()
@@ -387,5 +417,65 @@ mod tests {
         // Garbage -> empty, never an error.
         std::fs::write(&p, "not json").unwrap();
         assert!(load_operators(dir.path()).is_empty(), "unparseable -> empty");
+    }
+
+    /// Both-halves end-to-end (S0.7): drive the REAL Slack client `history()`
+    /// against the fake Slack server and assert the broker stamps
+    /// `author_kind` / `is_operator` correctly — a bot is never the operator
+    /// even when it carries an allowlisted `user`; only an allowlisted human is.
+    #[tokio::test]
+    async fn slack_author_class() {
+        let fake = crate::fake_slack::spawn().await;
+        // A channel id (>= 9 chars, C + uppercase/digits) so resolve_channel
+        // short-circuits and we exercise conversations.history directly.
+        let ch = "C0C988C854";
+        fake.seed_history(
+            ch,
+            vec![
+                // allowlisted human -> user / operator
+                json!({"ts": "100.000001", "user": "U_OP", "text": "DALLAS-q1: after the cert run"}),
+                // bot (with an allowlisted user field!) -> bot / NEVER operator
+                json!({"ts": "101.000001", "bot_id": "BFLAG", "user": "U_OP", "text": "🚩 nf1|verb=ask.answer"}),
+                // non-allowlisted human -> user / not operator
+                json!({"ts": "102.000001", "user": "U_STRANGER", "text": "hi"}),
+            ],
+        );
+        let slack = Slack::for_test(fake.base(), Some("xoxb-test"), vec![op("U_OP", &["answer", "plan"])]);
+
+        let v = slack.history(ch, None, 30).await.expect("history ok");
+        let msgs = v.get("messages").and_then(Value::as_array).expect("messages array");
+        assert_eq!(msgs.len(), 3, "non-vacuity: all three messages returned oldest-first");
+
+        let field = |i: usize, k: &str| msgs[i].get(k).cloned().unwrap_or(Value::Null);
+        // msg0 — allowlisted human
+        assert_eq!(field(0, "author_kind"), json!("user"));
+        assert_eq!(field(0, "is_operator"), json!(true));
+        // msg1 — bot, even though it carries an allowlisted `user`
+        assert_eq!(field(1, "author_kind"), json!("bot"));
+        assert_eq!(field(1, "is_operator"), json!(false), "a bot is NEVER the operator (R-3.1)");
+        // msg2 — non-allowlisted human
+        assert_eq!(field(2, "author_kind"), json!("user"));
+        assert_eq!(field(2, "is_operator"), json!(false));
+    }
+
+    /// The fake server can script `429`s; today the client surfaces them as an
+    /// error (S2.8 adds the `Retry-After` retry). Proves both the harness and the
+    /// client's error path.
+    #[tokio::test]
+    async fn fake_slack_throttle_surfaces_error() {
+        let fake = crate::fake_slack::spawn().await;
+        let ch = "C0EF072035";
+        fake.seed_history(ch, vec![json!({"ts": "200.000001", "user": "U_OP", "text": "x"})]);
+        fake.set_throttle(1); // the next API call returns 429
+
+        let slack = Slack::for_test(fake.base(), Some("xoxb-test"), vec![]);
+        assert!(
+            slack.history(ch, None, 30).await.is_err(),
+            "a scripted 429 surfaces as an error"
+        );
+        assert!(
+            slack.history(ch, None, 30).await.is_ok(),
+            "once the throttle is exhausted, history succeeds"
+        );
     }
 }

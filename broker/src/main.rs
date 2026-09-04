@@ -8,6 +8,8 @@ mod audit;
 mod auth;
 mod bus;
 mod error;
+#[cfg(test)]
+mod fake_slack;
 mod headless;
 mod layout;
 mod mcp;
