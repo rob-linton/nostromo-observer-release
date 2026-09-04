@@ -168,6 +168,79 @@ fn fan(state: &AppState, msg: String) {
     let _ = state.fan_tx.send(msg);
 }
 
+// ===== flag-wire v1 (S4.5) — the frozen bridge <-> console envelope grammar =====
+//
+// All frames are JSON text with a `"t"` discriminator. FROZEN — the console (w4)
+// codes against exactly these. Additive new fields are allowed; renaming or
+// removing a `t` value is a v2 change.
+//
+// Outbound (bridge -> console):
+//   {t:"whoami", id, ip}
+//   {t:"clients", clients:[{id,ip,since_ms}]}
+//   {t:"roster", panes:[PaneSummary], broker:"online|offline", identity, summary}
+//   {t:"snap", id, seq, b64}                     one pane's full repaint
+//   {t:"out",  id, seq, b64}                     one pane's byte delta
+//   {t:"bus",  …}                                NOSTROMO-LINK traffic (bus.rs)
+//   {t:"question", event:"opened|answered|acked|withdrawn|expired", question:<nostromo.question/1>}
+//   {t:"pong", ts?}                              reply to a ping
+//
+// Inbound (console -> bridge):
+//   {t:"ping", ts?}                              -> bridge replies {t:"pong", ts?}
+//   {t:"sub",   panes:[id,…] | all:true}         narrow/replace this connection's
+//                                                pane-output subscription (a fresh
+//                                                snapshot is sent for each newly
+//                                                subscribed pane); all:true = every pane
+//   {t:"unsub", panes:[id,…] }                   drop those panes; empty/absent = all again
+// Only pane streams (snap/out) are filtered by the subscription; the control
+// plane (roster/question/clients/bus/whoami/pong) is always delivered.
+
+/// Map a broker question `status` to the flag-wire `question` envelope `event`.
+/// The only rename is `open` -> `opened`; the rest pass through unchanged.
+fn question_event(status: &str) -> &str {
+    match status {
+        "open" => "opened",
+        other => other,
+    }
+}
+
+/// Build a `question` envelope from a serialized broker `Question` (its `status`
+/// field drives the `event`).
+fn question_envelope(q: &serde_json::Value) -> String {
+    let event = q
+        .get("status")
+        .and_then(|s| s.as_str())
+        .map(question_event)
+        .unwrap_or("opened");
+    json!({ "t": "question", "event": event, "question": q }).to_string()
+}
+
+/// If `msg` is a pane-stream envelope (`snap`/`out`), return its pane id without
+/// fully parsing the (potentially large base64) body. Returns `None` for every
+/// control-plane frame, which is always delivered regardless of subscription.
+fn snap_out_pane_id(msg: &str) -> Option<String> {
+    // Fast reject: only snap/out are subscription-filtered.
+    if !(msg.starts_with("{\"t\":\"snap\"") || msg.starts_with("{\"t\":\"out\"")) {
+        return None;
+    }
+    // Extract the `"id":"…"` value by a cheap scan (avoids decoding the b64).
+    let key = "\"id\":\"";
+    let start = msg.find(key)? + key.len();
+    let end = msg[start..].find('"')? + start;
+    Some(msg[start..end].to_string())
+}
+
+/// Whether a fanned message should be delivered to a connection with the given
+/// pane-output subscription. `None` = subscribed to all panes (the default).
+fn passes_sub_filter(msg: &str, filter: &Option<std::collections::HashSet<String>>) -> bool {
+    match filter {
+        None => true,
+        Some(set) => match snap_out_pane_id(msg) {
+            Some(id) => set.contains(&id), // a pane stream: only if subscribed
+            None => true,                  // control plane: always delivered
+        },
+    }
+}
+
 fn parse_summary(v: &serde_json::Value) -> Option<PaneSummary> {
     let id = v.get("pane_id")?.as_str()?.to_string();
     Some(PaneSummary {
@@ -211,6 +284,9 @@ pub async fn roster_loop(state: AppState) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_json = String::new();
     let mut fails = 0u32;
+    // Fleet Inbox cursor (S4.5 / H17): the broker question-store seq we've fanned
+    // out through. Starts at 0 so a fresh bridge surfaces the current questions.
+    let mut last_q_seq: u64 = 0;
     loop {
         ticker.tick().await;
         let values = match broker::get_panes(&state).await {
@@ -290,6 +366,22 @@ pub async fn roster_loop(state: AppState) {
         }
         if let Ok(sm) = broker::get_json(&state, "/summary").await {
             state.summary.store(Arc::new(sm));
+        }
+
+        // Fleet Inbox delta poll (S4.5 / H17): fan a `question{event}` envelope
+        // to every console for each question whose store-seq advanced past our
+        // cursor. The broker re-stamps a question's seq on every state change, so
+        // opens, answers, acks, withdrawals and expiries all arrive as deltas.
+        if let Ok(resp) = broker::get_json(&state, &format!("/questions?since={last_q_seq}")).await
+        {
+            if let Some(items) = resp.get("questions").and_then(|q| q.as_array()) {
+                for q in items {
+                    fan(&state, question_envelope(q));
+                }
+            }
+            if let Some(seq) = resp.get("seq").and_then(serde_json::Value::as_u64) {
+                last_q_seq = seq;
+            }
         }
 
         // Dedup on the FULL envelope so an identity or summary change also
@@ -442,11 +534,17 @@ async fn browser_conn(state: AppState, socket: WebSocket, ip: String) {
     let _ = tx.send(AxMessage::Text(crate::bus::bus_snapshot(&state))).await;
     let _ = send_initial(&state, &mut tx).await;
 
+    // This connection's pane-output subscription (flag-wire v1 sub/unsub).
+    // `None` = every pane (the default); `Some(set)` = only those panes' snap/out.
+    // The control plane (roster/question/clients/bus) is never filtered.
+    let mut sub_filter: Option<std::collections::HashSet<String>> = None;
     loop {
         tokio::select! {
             recv = sub.recv() => match recv {
                 Ok(msg) => {
-                    if tx.send(AxMessage::Text(msg)).await.is_err() {
+                    if passes_sub_filter(&msg, &sub_filter)
+                        && tx.send(AxMessage::Text(msg)).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -460,7 +558,12 @@ async fn browser_conn(state: AppState, socket: WebSocket, ip: String) {
             inbound = rx.next() => match inbound {
                 Some(Ok(AxMessage::Close(_))) | None => break,
                 Some(Err(_)) => break,
-                Some(Ok(_)) => {}
+                Some(Ok(AxMessage::Text(txt))) => {
+                    if handle_inbound(&state, &txt, &mut sub_filter, &mut tx).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(_)) => {} // WS-level ping/pong/binary — axum handles control frames
             }
         }
     }
@@ -468,6 +571,78 @@ async fn browser_conn(state: AppState, socket: WebSocket, ip: String) {
     state.clients.remove(&id);
     broadcast_clients(&state); // tell the other viewers this one left
     tracing::info!(client = id, "viewer disconnected");
+}
+
+/// Pull the `panes:[…]` string array out of a `sub`/`unsub` frame.
+fn pane_ids(v: &serde_json::Value) -> Vec<String> {
+    v.get("panes")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Handle one inbound flag-wire frame from a console (`ping`/`sub`/`unsub`).
+/// Non-JSON or unknown `t` values are ignored. On `sub`, a fresh snapshot is sent
+/// for each newly-subscribed pane so the console paints it immediately.
+async fn handle_inbound(
+    state: &AppState,
+    txt: &str,
+    sub_filter: &mut Option<std::collections::HashSet<String>>,
+    tx: &mut futures_util::stream::SplitSink<WebSocket, AxMessage>,
+) -> Result<(), ()> {
+    let v: serde_json::Value = match serde_json::from_str(txt) {
+        Ok(v) => v,
+        Err(_) => return Ok(()), // ignore non-JSON chatter
+    };
+    match v.get("t").and_then(|t| t.as_str()) {
+        Some("ping") => {
+            let pong = match v.get("ts") {
+                Some(ts) => json!({ "t": "pong", "ts": ts }),
+                None => json!({ "t": "pong" }),
+            };
+            tx.send(AxMessage::Text(pong.to_string())).await.map_err(|_| ())?;
+        }
+        Some("sub") => {
+            if v.get("all").and_then(|a| a.as_bool()).unwrap_or(false) {
+                *sub_filter = None; // subscribe to every pane
+            } else {
+                let set = sub_filter.get_or_insert_with(std::collections::HashSet::new);
+                let mut newly = Vec::new();
+                for id in pane_ids(&v) {
+                    if set.insert(id.clone()) {
+                        newly.push(id);
+                    }
+                }
+                // Paint each newly-subscribed pane from its current ring.
+                for id in newly {
+                    if let Some(hub) = state.hubs.get(&id) {
+                        let (buf, seq) = hub.snapshot();
+                        if !buf.is_empty() {
+                            tx.send(AxMessage::Text(snap_envelope(&id, &buf, seq)))
+                                .await
+                                .map_err(|_| ())?;
+                        }
+                    }
+                }
+            }
+        }
+        Some("unsub") => {
+            let panes = pane_ids(&v);
+            if panes.is_empty() {
+                *sub_filter = None; // empty unsub = back to every pane
+            } else if let Some(set) = sub_filter.as_mut() {
+                for p in panes {
+                    set.remove(&p);
+                }
+            }
+        }
+        _ => {} // unknown frame — ignore (forward-compatible)
+    }
+    Ok(())
 }
 
 /// Send the current roster + each pane's snapshot (initial paint / resync).
@@ -487,6 +662,18 @@ async fn send_initial(
     )))
     .await
     .map_err(|_| ())?;
+    // Current Fleet Inbox state (S4.5 / H17): a freshly-connected console sees
+    // every question the store still holds, then receives deltas via the roster
+    // loop's fan-out. `since=0` returns the full current set.
+    if let Ok(resp) = broker::get_json(state, "/questions?since=0").await {
+        if let Some(items) = resp.get("questions").and_then(|q| q.as_array()) {
+            for q in items {
+                tx.send(AxMessage::Text(question_envelope(q)))
+                    .await
+                    .map_err(|_| ())?;
+            }
+        }
+    }
     let snaps: Vec<(String, Vec<u8>, u64)> = state
         .hubs
         .iter()
@@ -562,6 +749,83 @@ mod tests {
         });
         let s = parse_summary(&v).expect("parse");
         assert_eq!(s.console_active_by.as_deref(), Some("phone"));
+    }
+
+    #[test]
+    fn question_event_maps_open_to_opened() {
+        assert_eq!(question_event("open"), "opened");
+        // Every other status passes through unchanged.
+        let mut n = 0;
+        for s in ["answered", "acked", "withdrawn", "expired"] {
+            assert_eq!(question_event(s), s);
+            n += 1;
+        }
+        assert_eq!(n, 4, "non-vacuity: scanned every non-open status");
+    }
+
+    #[test]
+    fn question_envelope_wraps_object_with_event() {
+        let q = json!({
+            "schema": "nostromo.question/1", "id": "DALLAS-q17", "status": "open",
+            "severity": "high", "question": "merge #6931 before or after?"
+        });
+        let v: serde_json::Value = serde_json::from_str(&question_envelope(&q)).unwrap();
+        assert_eq!(v["t"], "question");
+        assert_eq!(v["event"], "opened");
+        assert_eq!(v["question"]["id"], "DALLAS-q17");
+        // An answered delta reports event "answered".
+        let a = json!({"id": "DALLAS-q17", "status": "answered"});
+        let va: serde_json::Value = serde_json::from_str(&question_envelope(&a)).unwrap();
+        assert_eq!(va["event"], "answered");
+        // A malformed question with no status defaults to opened, never panics.
+        let m: serde_json::Value = serde_json::from_str(&question_envelope(&json!({}))).unwrap();
+        assert_eq!(m["event"], "opened");
+    }
+
+    #[test]
+    fn snap_out_pane_id_extracts_only_pane_streams() {
+        // Real snap/out envelopes → their pane id.
+        let snap = snap_envelope("pane-abc", b"hello", 3);
+        assert_eq!(snap_out_pane_id(&snap).as_deref(), Some("pane-abc"));
+        let out = out_envelope("pane-xyz", b"delta", 4);
+        assert_eq!(snap_out_pane_id(&out).as_deref(), Some("pane-xyz"));
+        // Control-plane frames are NOT pane streams → None (always delivered).
+        assert_eq!(snap_out_pane_id(&json!({"t":"roster"}).to_string()), None);
+        assert_eq!(
+            snap_out_pane_id(&question_envelope(&json!({"id":"q","status":"open"}))),
+            None
+        );
+        assert_eq!(snap_out_pane_id("not json at all"), None);
+    }
+
+    #[test]
+    fn passes_sub_filter_gates_pane_streams_only() {
+        let snap_a = snap_envelope("a", b"x", 1);
+        let out_b = out_envelope("b", b"y", 2);
+        let roster = json!({"t":"roster"}).to_string();
+        // None = subscribed to all: everything passes.
+        assert!(passes_sub_filter(&snap_a, &None));
+        assert!(passes_sub_filter(&out_b, &None));
+        // Some({a}): pane a passes, pane b filtered, control plane still passes.
+        let mut set = std::collections::HashSet::new();
+        set.insert("a".to_string());
+        let f = Some(set);
+        assert!(passes_sub_filter(&snap_a, &f), "subscribed pane delivered");
+        assert!(!passes_sub_filter(&out_b, &f), "unsubscribed pane filtered");
+        assert!(
+            passes_sub_filter(&roster, &f),
+            "control plane always delivered"
+        );
+    }
+
+    #[test]
+    fn pane_ids_parses_the_panes_array() {
+        assert_eq!(
+            pane_ids(&json!({"t":"sub","panes":["a","b","c"]})),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        assert!(pane_ids(&json!({"t":"unsub"})).is_empty());
+        assert!(pane_ids(&json!({"t":"sub","panes":[]})).is_empty());
     }
 
     #[test]
