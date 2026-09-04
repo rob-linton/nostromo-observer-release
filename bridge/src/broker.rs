@@ -96,6 +96,36 @@ pub async fn proxy_post_bridge_token(state: &AppState, path: &str, body: Value) 
     }
 }
 
+/// Announce the bridge's console endpoint to the broker (H4 / S3.3): the broker
+/// reflects it at `/identity.console.{advertised,tls,version}` and the mint points
+/// the Docking Code at it. No-op without an advertised address or a bridge token.
+/// `tls: false` until the bridge serves TLS (S4.2 follow-up) — the broker's mint
+/// refuses `tls:false`, which is the honest cue that TLS isn't up yet.
+pub async fn announce(state: &AppState) {
+    let Some(adv) = &state.advertise_addr else {
+        return;
+    };
+    if state.bridge_token.is_empty() {
+        return;
+    }
+    let body = serde_json::json!({
+        "advertised_addr": adv,
+        "version": env!("CARGO_PKG_VERSION"),
+        "tls": false,
+    });
+    let url = format!("{}/bridge/announce", state.broker_http);
+    if let Err(e) = state
+        .http
+        .post(&url)
+        .bearer_auth(&state.bridge_token)
+        .json(&body)
+        .send()
+        .await
+    {
+        tracing::debug!("bridge announce failed: {e}");
+    }
+}
+
 /// GET a broker route with the **bridge token** caller class and parse the JSON
 /// (`/pairing/clients/active` — the console peer-cache source).
 pub async fn get_json_bridge_token(state: &AppState, path: &str) -> anyhow::Result<Value> {

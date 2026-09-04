@@ -344,6 +344,10 @@ pub async fn roster_loop(state: AppState) {
     // Fleet Inbox cursor (S4.5 / H17): the broker question-store seq we've fanned
     // out through. Starts at 0 so a fresh bridge surfaces the current questions.
     let mut last_q_seq: u64 = 0;
+    // Re-announce the console endpoint (H4 / S3.3) on the first successful poll
+    // and every ~30 s after, so a broker restart (which drops the in-memory
+    // announce) recovers within 30 s.
+    let mut announce_tick: u32 = 0;
     loop {
         ticker.tick().await;
         let values = match broker::get_panes(&state).await {
@@ -455,6 +459,12 @@ pub async fn roster_loop(state: AppState) {
                 state.peers.store(Arc::new(cache));
             }
         }
+
+        // Re-announce the console endpoint to the broker (H4 / S3.3).
+        if announce_tick == 0 {
+            broker::announce(&state).await;
+        }
+        announce_tick = (announce_tick + 1) % 30;
 
         // Dedup on the FULL envelope so an identity or summary change also
         // re-broadcasts, not only a pane change.

@@ -85,6 +85,10 @@ pub struct Inner {
     pub cookie_scope: Option<console_auth::Scope>,
     /// Trust `X-Forwarded-For` for the client IP only when `BRIDGE_TRUST_XFF=1` (H9).
     pub trust_xff: bool,
+    /// The console endpoint the bridge announces to the broker (H4 / S3.3):
+    /// `BRIDGE_ADVERTISE`, else the bind when it is a concrete non-loopback IP.
+    /// `None` → the bridge does not announce (the mint has no endpoint to point at).
+    pub advertise_addr: Option<String>,
     pub http: reqwest::Client,
     pub creds: auth::Creds,
     pub secret: [u8; 32],
@@ -167,6 +171,7 @@ async fn async_main() -> anyhow::Result<()> {
         .and_then(|s| console_auth::Scope::from_wire(s.trim()));
     let trust_xff = std::env::var("BRIDGE_TRUST_XFF").as_deref() == Ok("1");
     let bind_loopback = bind.ip().is_loopback();
+    let advertise_addr = resolve_advertise(std::env::var("BRIDGE_ADVERTISE").ok(), bind);
 
     let creds = auth::Creds::from_env();
     if creds.is_default() {
@@ -188,6 +193,7 @@ async fn async_main() -> anyhow::Result<()> {
             bind_loopback,
             cookie_scope,
             trust_xff,
+            advertise_addr,
             http: reqwest::Client::new(),
             creds,
             secret,
@@ -691,6 +697,23 @@ fn load_bridge_token() -> anyhow::Result<String> {
     Ok(token)
 }
 
+/// The console endpoint the bridge advertises to the broker (H4 / S3.3):
+/// `BRIDGE_ADVERTISE` if set, else the bind address when it is a concrete
+/// non-loopback IP (not `0.0.0.0`/`::`), else `None` — the console can't dial an
+/// unspecified/loopback address, so the operator must set `BRIDGE_ADVERTISE`.
+fn resolve_advertise(env_advertise: Option<String>, bind: SocketAddr) -> Option<String> {
+    if let Some(a) = env_advertise
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(a);
+    }
+    if !bind.ip().is_loopback() && !bind.ip().is_unspecified() {
+        return Some(bind.to_string());
+    }
+    None
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter =
@@ -776,6 +799,58 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 5, "non-vacuity: every deny reason mapped");
+    }
+
+    #[test]
+    fn resolve_advertise_prefers_env_then_bind() {
+        use std::net::SocketAddr;
+        let wg: SocketAddr = "192.0.2.204:8922".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:8911".parse().unwrap();
+        let any: SocketAddr = "0.0.0.0:8911".parse().unwrap();
+        // BRIDGE_ADVERTISE wins when set.
+        assert_eq!(
+            resolve_advertise(Some(" 192.0.2.29:8922 ".into()), loopback),
+            Some("192.0.2.29:8922".into())
+        );
+        // Else a concrete non-loopback bind is used.
+        assert_eq!(resolve_advertise(None, wg), Some("192.0.2.204:8922".into()));
+        // A loopback or 0.0.0.0 bind cannot be dialled → None (operator must set it).
+        assert_eq!(resolve_advertise(None, loopback), None);
+        assert_eq!(resolve_advertise(None, any), None);
+        assert_eq!(resolve_advertise(Some("  ".into()), any), None);
+    }
+
+    #[tokio::test]
+    async fn announce_posts_endpoint_with_bridge_token() {
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let state = test_state(fake_broker(caps.clone()).await);
+        broker::announce(&state).await;
+        let c = caps.lock().unwrap().clone();
+        assert_eq!(c.len(), 1, "announce must POST once");
+        assert_eq!(c[0].method, "POST");
+        assert_eq!(c[0].path, "/bridge/announce");
+        assert_eq!(
+            c[0].auth, "Bearer brg-token",
+            "announce uses the BRIDGE token"
+        );
+        let body: serde_json::Value = serde_json::from_str(&c[0].body).unwrap();
+        assert_eq!(body["advertised_addr"], "192.0.2.204:8922");
+        assert_eq!(body["tls"], false, "tls false until the bridge serves TLS");
+        assert!(body.get("version").is_some());
+    }
+
+    #[tokio::test]
+    async fn announce_is_noop_without_advertise_or_token() {
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        // No advertised address → no announce.
+        let mut state = test_state(fake_broker(caps.clone()).await);
+        Arc::get_mut(&mut state.inner).unwrap().advertise_addr = None;
+        broker::announce(&state).await;
+        // No bridge token → no announce.
+        let mut state2 = test_state(fake_broker(caps.clone()).await);
+        Arc::get_mut(&mut state2.inner).unwrap().bridge_token = String::new();
+        broker::announce(&state2).await;
+        assert!(caps.lock().unwrap().is_empty(), "announce must be a no-op");
     }
 
     #[test]
@@ -892,6 +967,7 @@ mod tests {
                 bind_loopback: false,
                 cookie_scope: None,
                 trust_xff: false,
+                advertise_addr: Some("192.0.2.204:8922".into()),
                 http: reqwest::Client::new(),
                 creds: auth::Creds::from_env(),
                 secret: [0u8; 32],
