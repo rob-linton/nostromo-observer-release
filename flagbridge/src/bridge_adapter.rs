@@ -28,7 +28,7 @@ use futures_util::SinkExt;
 use serde_json::json;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::adapter::{
     AdapterCaps, AdapterError, AttachHint, ConnectError, ControlKey, HarnessAdapter, HarnessEvent,
@@ -85,12 +85,16 @@ pub struct BridgeConfig {
     pub client_label: String,
     pub client_version: String,
     pub backoff: BackoffConfig,
-    /// Verify the ship's TLS SPKI against the record's pin before `/pair`. Default
-    /// `true`. The daemon sets this `false` while the bridge serves PLAINTEXT
-    /// (`tls:false` today, §9 finding): there is no cert to pin, so the check is
-    /// deferred WITH the pinned-cert `wss` transport (w2 bridge-TLS / H9). When TLS
-    /// lands, flip to `true` with a real TLS [`CertSource`].
+    /// Verify the ship's TLS SPKI against the record's pin before `/pair` via the
+    /// injected [`CertSource`]. Default `true` (the S5.1 unit-test path). The daemon
+    /// sets this `false` for the LIVE path because the pin is enforced by the TLS
+    /// handshake instead (`pin` below + `https`/`wss`), which fails a bad pin before
+    /// any HTTP request — the credential never leaves.
     pub verify_pin: bool,
+    /// The Docking Code pin (12 or 32 bytes). When non-empty AND `base_http` is
+    /// `https`, the adapter dials over TLS with a rustls config pinned to it
+    /// (`crate::tls::pinned_client_config`), enforcing `sha256(SPKI)[:n] == pin`.
+    pub pin: Vec<u8>,
 }
 
 impl BridgeConfig {
@@ -107,6 +111,7 @@ impl BridgeConfig {
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             backoff: BackoffConfig::default(),
             verify_pin: true,
+            pin: Vec::new(),
         }
     }
 }
@@ -124,15 +129,31 @@ pub struct BridgeAdapter {
     http: reqwest::Client,
     cert_source: Arc<dyn CertSource>,
     state: Arc<Mutex<AdapterState>>,
+    /// The pinned rustls config for `https`/`wss`, or `None` for plaintext.
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl BridgeAdapter {
     pub fn new(cfg: BridgeConfig, cert_source: Arc<dyn CertSource>) -> Self {
+        // Pin the transport when dialing TLS with a pin (the LIVE secure path, S5.7).
+        let tls = if cfg.base_http.starts_with("https") && !cfg.pin.is_empty() {
+            Some(Arc::new(crate::tls::pinned_client_config(&cfg.pin)))
+        } else {
+            None
+        };
+        let http = match &tls {
+            Some(c) => reqwest::Client::builder()
+                .use_preconfigured_tls((**c).clone())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            None => reqwest::Client::new(),
+        };
         BridgeAdapter {
             cfg,
-            http: reqwest::Client::new(),
+            http,
             cert_source,
             state: Arc::new(Mutex::new(AdapterState::default())),
+            tls,
         }
     }
 
@@ -248,7 +269,11 @@ enum WsConnErr {
 
 /// Open the flag-wire WS with the bearer, distinguishing a 401 (revoked) from a
 /// transport failure so the caller can go `Unpaired` vs `LinkLost`.
-async fn ws_connect(ws_url: &str, bearer: &str) -> Result<UpstreamWs, WsConnErr> {
+async fn ws_connect(
+    ws_url: &str,
+    bearer: &str,
+    tls: Option<Arc<rustls::ClientConfig>>,
+) -> Result<UpstreamWs, WsConnErr> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
     let mut req = ws_url
@@ -258,7 +283,9 @@ async fn ws_connect(ws_url: &str, bearer: &str) -> Result<UpstreamWs, WsConnErr>
         .parse()
         .map_err(|_| WsConnErr::Other("bad authorization header".into()))?;
     req.headers_mut().insert(AUTHORIZATION, val);
-    match connect_async(req).await {
+    // Pinned rustls connector for wss (a bad pin fails the handshake); plain otherwise.
+    let connector = tls.map(tokio_tungstenite::Connector::Rustls);
+    match tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector).await {
         Ok((stream, _resp)) => Ok(stream),
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) if resp.status() == 401 => {
             Err(WsConnErr::Unauthorized)
@@ -437,6 +464,7 @@ impl HarnessAdapter for BridgeAdapter {
         let credential = self.credential();
         let instance_id = self.instance_id();
         let sub_ids: Vec<String> = panes.iter().map(|p| p.pane_id.clone()).collect();
+        let tls = self.tls.clone();
 
         stream! {
             let Some(cred) = credential else {
@@ -448,7 +476,7 @@ impl HarnessAdapter for BridgeAdapter {
             let mut cursors: HashMap<String, u64> = HashMap::new();
             let mut backoff = backoff_cfg.base;
             loop {
-                match ws_connect(&ws_url, &bearer).await {
+                match ws_connect(&ws_url, &bearer, tls.clone()).await {
                     Ok(mut ws) => {
                         backoff = backoff_cfg.base; // reset on a good connection
                         // Narrow the pane-output subscription if asked (empty = all).

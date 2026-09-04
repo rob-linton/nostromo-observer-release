@@ -6,11 +6,11 @@
 //! console [`AuditLog`], and serves the viewer + a login-gated browser API on port
 //! 8930.
 //!
-//! TLS: **TODO / DEFERRED.** The browser-facing endpoint serves PLAINTEXT on loopback
-//! today; the console-identity TLS (H2-style) is added when it no longer entangles
-//! with w2's in-flight bridge-TLS (H9). The SHIP-side pinned-cert `wss` transport is
-//! likewise deferred until the bridge serves TLS (`tls:false` now) — the daemon dials
-//! ships over `http`/`ws` with `verify_pin=false`.
+//! TLS (S5.7, now that w2's bridge serves TLS — #257): the browser-facing endpoint
+//! serves **TLS** on 8930 with the console's own identity (`crate::tls`), and the
+//! SHIP-side transport is the **pinned-cert `wss`/https** connector (the adapter's
+//! `pin` + `https` base). `FLAGBRIDGE_TLS=0` is the plaintext-loopback escape hatch
+//! for headless tests.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -156,22 +156,28 @@ impl FleetManager {
     /// Dial a ship's bridge over PLAINTEXT (`verify_pin=false`), pair, and start the
     /// per-ship event task. Returns the ship's `instance_id`.
     pub async fn dock(&self, req: DockRequest) -> Result<String, String> {
-        // The nk1 code carries `host:port`; the daemon dials plaintext today, so it
-        // prepends `http://` (→ `https://` when the bridge serves TLS, S5.7).
-        let base = if req.endpoint.starts_with("http://") || req.endpoint.starts_with("https://") {
+        // The nk1 code carries `host:port` + the pin. With a pin the daemon dials the
+        // SECURE pinned-cert `https`/`wss` transport (the TLS handshake enforces the
+        // pin, S5.7); with no pin it falls back to plaintext `http` (legacy / tests).
+        let pin = req.pin.clone().unwrap_or_default();
+        let base = if req.endpoint.starts_with("http") {
             req.endpoint.clone()
+        } else if !pin.is_empty() {
+            format!("https://{}", req.endpoint)
         } else {
             format!("http://{}", req.endpoint)
         };
         let mut cfg = BridgeConfig::new(&base, self.client_id.clone());
-        cfg.verify_pin = false; // plaintext transport — TLS pin deferred
+        // The pin is enforced by the TLS handshake (pinned config), not the CertSource.
+        cfg.verify_pin = false;
+        cfg.pin = pin.clone();
         if let Some(label) = &req.client_label {
             cfg.client_label = label.clone();
         }
         let adapter = Arc::new(BridgeAdapter::new(cfg, Arc::new(NoCert)));
         let rec = PairingRecord {
             endpoint: req.endpoint.clone(),
-            pin: req.pin.unwrap_or_default(),
+            pin,
             client_id: self.client_id.clone(),
             credential: Secret::new(req.cred_hex),
             colour: None,
@@ -604,11 +610,36 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
 
     let auth = Arc::new(Auth::new(cfg.password.clone()));
     let router = app(manager, auth);
-    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
-    tracing::info!(bind = %cfg.bind, "nostromo-flagbridge listening (plaintext — TLS TODO)");
-    axum::serve(listener, router.into_make_service())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+
+    // FLAGBRIDGE_TLS=0 is the plaintext-loopback escape hatch (headless tests / dev).
+    if std::env::var("FLAGBRIDGE_TLS").as_deref() == Ok("0") {
+        let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+        tracing::info!(bind = %cfg.bind, "listening PLAINTEXT (FLAGBRIDGE_TLS=0)");
+        return axum::serve(listener, router.into_make_service())
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await;
+    }
+
+    // Default: serve TLS on 8930 with the console's own identity (S5.7, mirroring the
+    // bridge's H9 pattern). The console shows the pin so the operator can trust it.
+    crate::tls::ensure_ring_provider();
+    let id = crate::tls::load_or_generate_identity(&cfg.dir)?;
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+        id.cert_pem.into_bytes(),
+        id.key_pem.into_bytes(),
+    )
+    .await?;
+    tracing::info!(bind = %cfg.bind, pin = %id.pin_hex, "listening TLS with the console identity");
+    let handle = axum_server::Handle::new();
+    let h = handle.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        h.graceful_shutdown(Some(Duration::from_secs(2)));
+    });
+    axum_server::bind_rustls(cfg.bind, tls)
+        .handle(handle)
+        .serve(router.into_make_service())
         .await
 }

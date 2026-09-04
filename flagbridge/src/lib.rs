@@ -34,6 +34,7 @@ pub mod inbox;
 pub mod model;
 pub mod pin;
 pub mod server;
+pub mod tls;
 pub mod wire;
 
 pub use adapter::{

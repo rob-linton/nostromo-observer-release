@@ -26,8 +26,15 @@ futures-util = "0.3"
 # ws:// to the ship's bridge stream. No TLS backend yet: dials the fake ship + the
 # plaintext bridge (which serves `tls:false` today) over ws:// / http://; the
 # pinned-cert wss connector lands with w2's bridge-TLS (H9) + the S4.6 MSRV check.
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Ship-side pinned-cert wss/https + console browser-facing TLS on 8930 (w2 bridge-TLS
+# #257 landed). ring provider (not aws-lc-rs) to match the broker/bridge and avoid the
+# C toolchain — proven on this toolchain in bridge/broker.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+x509-parser = "0.16"
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
 sha2 = "0.10"
 base64 = "0.22"
 # Pinned to match the broker (=1.5.5), so the console's `payload_blake3` joins the
@@ -63,7 +70,11 @@ nostromo-slack = { path = "../nostromo-slack" }
 # Integration tests build fake ships (axum) and drive the daemon HTTP layer (reqwest);
 # both are also normal deps of the daemon, re-listed here so the test crates can use them.
 axum = { version = "0.7", features = ["ws"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# The TLS both-halves test serves a real TLS fake ship (axum-server) with a generated
+# cert (rcgen); both are normal deps, re-listed for the test crate.
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 
 [profile.release]
 lto = "thin"

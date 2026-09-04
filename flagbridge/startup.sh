@@ -4,9 +4,10 @@ if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
   return 78 2>/dev/null || exit 78
 fi
 
-# Build + run the NOSTROMO Flag Bridge console daemon (S5.3), for dev.
-# Serves the viewer + browser API on FLAGBRIDGE_BIND (default 127.0.0.1:8930),
-# PLAINTEXT on loopback — the console-identity TLS is a flagged TODO (see server.rs).
+# Build + run the NOSTROMO Flag Bridge console daemon (S5.3/S5.7), for dev.
+# Serves the viewer + browser API on FLAGBRIDGE_BIND (default 127.0.0.1:8930) over
+# TLS with the console identity (generated in ~/.nostromo-flag-review on first run).
+# Set FLAGBRIDGE_TLS=0 for a plaintext-loopback escape hatch.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -27,5 +28,6 @@ flock /tmp/nostromo-cargo.lock nice -n 15 cargo build $REL --bin nostromo-flagbr
 if [ -z "${FLAGBRIDGE_PASS:-}" ]; then
   echo "note: FLAGBRIDGE_PASS unset — a one-time password will be logged at startup."
 fi
-echo "starting on $FLAGBRIDGE_BIND (plaintext loopback — TLS TODO)"
+TLS_NOTE="TLS (console identity)"; [ "${FLAGBRIDGE_TLS:-}" = "0" ] && TLS_NOTE="plaintext (FLAGBRIDGE_TLS=0)"
+echo "starting on $FLAGBRIDGE_BIND — $TLS_NOTE"
 exec "$BIN"
