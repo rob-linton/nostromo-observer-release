@@ -10,10 +10,11 @@ use crate::time_util::now_millis;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, State,
+        Path, Query, State,
     },
     response::IntoResponse,
 };
+use std::collections::HashMap;
 use bytes::Bytes;
 use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::{Deserialize, Serialize};
@@ -387,23 +388,54 @@ const OBSERVE_SNAPSHOT_CAP: usize = 256 * 1024;
 pub async fn observe_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, AppError> {
     let parsed: PaneId = id.parse().map_err(|_| AppError::PaneNotFound)?;
     let pane = state.registry.get(&parsed).ok_or(AppError::PaneNotFound)?;
-    Ok(ws.on_upgrade(move |socket| run_observe(socket, pane)))
+    // H8 (opt-in): `?framing=1` prefixes every frame with a marker byte
+    // (0x00 snapshot, 0x01 delta) so a marker-aware consumer (the console) can
+    // resync headless NDJSON without double-rendering. Default OFF — a legacy
+    // bridge that omits the param gets byte-identical, unmarked output (a marker
+    // byte inside a frame would blank its newline-split NDJSON transcripts).
+    let framing = matches!(q.get("framing").map(String::as_str), Some("1" | "true" | "yes"));
+    Ok(ws.on_upgrade(move |socket| run_observe(socket, pane, framing)))
 }
 
-async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
+/// Prefix `payload` with the snapshot/delta `marker` when framing is on; return
+/// it unchanged (byte-identical to the legacy stream) when off.
+fn frame_output(framing: bool, marker: u8, payload: &[u8]) -> Vec<u8> {
+    if framing {
+        let mut v = Vec::with_capacity(payload.len() + 1);
+        v.push(marker);
+        v.extend_from_slice(payload);
+        v
+    } else {
+        payload.to_vec()
+    }
+}
+
+/// The snapshot marker (initial paint + Lagged resync) and the delta marker.
+const FRAME_SNAPSHOT: u8 = 0x00;
+const FRAME_DELTA: u8 = 0x01;
+
+async fn run_observe(socket: WebSocket, pane: Arc<PaneState>, framing: bool) {
     let (mut tx, mut rx) = socket.split();
     let mut sub = pane.output_tx.subscribe();
 
-    tracing::info!(pane_id=%pane.pane_id, "observe ws connected (read-only)");
+    tracing::info!(pane_id=%pane.pane_id, framing, "observe ws connected (read-only)");
 
     // Initial paint: replay the tail of the raw ring so the observer's terminal
-    // converges to the current screen immediately.
+    // converges to the current screen immediately. With framing on, always send
+    // the snapshot frame (marker + payload) so the stream provably opens with a
+    // 0x00; without framing, keep today's "skip an empty snapshot" behaviour.
     let snapshot = raw_snapshot(&pane).await;
-    if !snapshot.is_empty() && tx.send(Message::Binary(snapshot)).await.is_err() {
+    if framing {
+        let f = frame_output(true, FRAME_SNAPSHOT, &snapshot);
+        if tx.send(Message::Binary(f)).await.is_err() {
+            return;
+        }
+    } else if !snapshot.is_empty() && tx.send(Message::Binary(snapshot)).await.is_err() {
         return;
     }
 
@@ -411,7 +443,8 @@ async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
         tokio::select! {
             recv = sub.recv() => match recv {
                 Ok(chunk) => {
-                    if tx.send(Message::Binary(chunk.to_vec())).await.is_err() {
+                    let f = frame_output(framing, FRAME_DELTA, &chunk);
+                    if tx.send(Message::Binary(f)).await.is_err() {
                         break;
                     }
                 }
@@ -419,7 +452,8 @@ async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
                 // snapshot so the screen stays correct.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let snap = raw_snapshot(&pane).await;
-                    if tx.send(Message::Binary(snap)).await.is_err() {
+                    let f = frame_output(framing, FRAME_SNAPSHOT, &snap);
+                    if tx.send(Message::Binary(f)).await.is_err() {
                         break;
                     }
                 }
@@ -447,5 +481,36 @@ async fn raw_snapshot(pane: &Arc<PaneState>) -> Vec<u8> {
         full[full.len() - OBSERVE_SNAPSHOT_CAP..].to_vec()
     } else {
         full
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_output_marks_only_when_framing_on() {
+        let payload = b"hello\x1b[0m";
+        let mut checked = 0;
+
+        // Framing OFF: byte-identical to the legacy stream (no marker).
+        assert_eq!(frame_output(false, FRAME_DELTA, payload), payload.to_vec());
+        assert_eq!(frame_output(false, FRAME_SNAPSHOT, payload), payload.to_vec());
+        checked += 2;
+
+        // Framing ON: exactly one marker byte is prepended, payload preserved.
+        let snap = frame_output(true, FRAME_SNAPSHOT, payload);
+        assert_eq!(snap[0], 0x00, "snapshot frame opens with 0x00");
+        assert_eq!(&snap[1..], payload);
+        let delta = frame_output(true, FRAME_DELTA, payload);
+        assert_eq!(delta[0], 0x01, "delta frame opens with 0x01");
+        assert_eq!(&delta[1..], payload);
+        checked += 2;
+
+        // An empty snapshot still yields a bare marker frame when framing.
+        assert_eq!(frame_output(true, FRAME_SNAPSHOT, b""), vec![0x00]);
+        checked += 1;
+
+        assert_eq!(checked, 5, "non-vacuity: every framing case exercised");
     }
 }
