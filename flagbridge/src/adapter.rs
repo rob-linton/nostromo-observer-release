@@ -7,7 +7,9 @@
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 
-use crate::model::{ClientInfo, Health, Identity, PairingRecord, PaneSummary, Summary, UsageView};
+use crate::model::{
+    ClientInfo, ConsoleRecord, Health, Identity, PairingRecord, PaneSummary, Summary, UsageView,
+};
 
 /// `<instance_id>/<pane_id>` — pane addressing is never a bare pane id (those are
 /// regenerated on re-register) and never the per-host session index (§9.4.3).
@@ -281,6 +283,11 @@ pub trait HarnessAdapter: Send + Sync {
     async fn usage(&self) -> Result<Option<UsageView>, AdapterError>;
 
     async fn slots(&self) -> Result<Option<SlotsView>, AdapterError>;
+
+    /// The ship's paired-console list (`GET /api/pairing/clients/active`) for the
+    /// DOCK / SETTINGS screens (§9.7). Read-only: the console cannot revoke — that is
+    /// a ship-side action (the DOCKING panel / `nostromo-dock.sh`).
+    async fn list_consoles(&self) -> Result<Vec<ConsoleRecord>, AdapterError>;
 
     fn attach_hint(&self, pane: &PaneRef) -> AttachHint;
 

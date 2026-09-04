@@ -191,6 +191,14 @@ async fn panes_handler() -> Response {
     .into_response()
 }
 
+async fn pairing_clients_handler() -> Response {
+    Json(json!({ "ok": true, "clients": [
+        { "client_id": "cid-1", "label": "laptop", "scope": "control", "control_open": true, "expires_at": 1893456000000i64 },
+        { "client_id": "cid-2", "label": "phone", "scope": "view", "control_open": false, "expires_at": null }
+    ] }))
+    .into_response()
+}
+
 async fn input_handler(Path(id): Path<String>, Json(_b): Json<Value>) -> Response {
     // Both halves: one pane refuses (guard), the rest accept.
     if id == "paused-pane" {
@@ -242,6 +250,7 @@ async fn spawn_ship(ws_mode: WsMode) -> (String, Arc<FakeState>) {
         .route("/api/panes", get(panes_handler))
         .route("/api/panes/:id/input", post(input_handler))
         .route("/api/questions/:id/answer", post(answer_handler))
+        .route("/api/pairing/clients/active", get(pairing_clients_handler))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -561,6 +570,23 @@ async fn answer_question_accepted_for_a_control_console_lands_the_answer() {
     assert_eq!(answers[0]["id"], "DALLAS-q17");
     assert_eq!(answers[0]["text"], "after the cert run");
     assert_eq!(answers[0]["option_key"], 2);
+}
+
+#[tokio::test]
+async fn list_consoles_reads_the_paired_list() {
+    let (base, _st) = spawn_ship(WsMode::Normal).await;
+    let a = adapter(&base, SPKI_A, false);
+    a.connect(&record_for(SPKI_A, "control-cred"))
+        .await
+        .unwrap();
+    let consoles = a.list_consoles().await.expect("list");
+    assert_eq!(consoles.len(), 2);
+    assert_eq!(consoles[0].client_id, "cid-1");
+    assert_eq!(consoles[0].scope, "control");
+    assert!(consoles[0].control_open);
+    assert_eq!(consoles[0].expires_at, Some(1893456000000));
+    assert_eq!(consoles[1].scope, "view");
+    assert_eq!(consoles[1].expires_at, None);
 }
 
 #[tokio::test]

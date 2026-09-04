@@ -50,8 +50,8 @@ pub use inbox::{
     Answer, FleetInbox, InboxTransition, Question, QuestionEvent, QuestionOption, Severity, Status,
 };
 pub use model::{
-    ClientInfo, Health, Identity, LinkPath, PairingRecord, PaneSummary, Scope, Summary,
-    UnpairReason, UsageView,
+    ClientInfo, ConsoleRecord, Health, Identity, LinkPath, PairingRecord, PaneSummary, Scope,
+    Summary, UnpairReason, UsageView,
 };
 pub use pin::{verify_pin, CertSource, PinMismatch};
 pub use wire::Envelope;

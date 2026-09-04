@@ -35,7 +35,8 @@ use crate::adapter::{
     InputOpts, Origin, PaneRef, Rejection, SlotsView, StreamKind,
 };
 use crate::model::{
-    Health, Identity, PairingRecord, PaneSummary, Scope, Secret, Summary, UnpairReason, UsageView,
+    ConsoleRecord, Health, Identity, PairingRecord, PaneSummary, Scope, Secret, Summary,
+    UnpairReason, UsageView,
 };
 use crate::pin::{verify_pin, CertSource};
 use crate::wire::Envelope;
@@ -601,6 +602,27 @@ impl HarnessAdapter for BridgeAdapter {
 
     async fn slots(&self) -> Result<Option<SlotsView>, AdapterError> {
         self.get_json::<SlotsView>("/api/slots").await
+    }
+
+    async fn list_consoles(&self) -> Result<Vec<ConsoleRecord>, AdapterError> {
+        let Some(v) = self
+            .get_json::<serde_json::Value>("/api/pairing/clients/active")
+            .await?
+        else {
+            return Ok(vec![]);
+        };
+        let clients = v
+            .get("clients")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        clients
+            .into_iter()
+            .map(|c| {
+                serde_json::from_value::<ConsoleRecord>(c)
+                    .map_err(|e| AdapterError::Decode(e.to_string()))
+            })
+            .collect()
     }
 
     fn attach_hint(&self, _pane: &PaneRef) -> AttachHint {

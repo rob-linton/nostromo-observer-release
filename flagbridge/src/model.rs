@@ -180,6 +180,25 @@ fn default_true() -> bool {
     true
 }
 
+/// A paired console on a ship, from `GET /api/pairing/clients/active` — the DOCK /
+/// SETTINGS paired-consoles list (§9.7). The bridge strips `cred_sha256` before
+/// serving; the console never sees another console's hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleRecord {
+    pub client_id: String,
+    #[serde(default)]
+    pub label: String,
+    /// `view` | `control` | `xo`.
+    #[serde(default)]
+    pub scope: String,
+    /// Whether the ship's control window is currently open for this console.
+    #[serde(default)]
+    pub control_open: bool,
+    /// ms epoch (broker clock); 90-day sliding once bound.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
 /// A connected console/viewer row from the `clients` envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClientInfo {
