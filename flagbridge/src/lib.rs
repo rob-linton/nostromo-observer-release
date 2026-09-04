@@ -29,6 +29,7 @@ pub mod adapter;
 pub mod audit;
 pub mod bridge_adapter;
 pub mod digest;
+pub mod flagxo;
 pub mod fleet;
 pub mod inbox;
 pub mod model;
