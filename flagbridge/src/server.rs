@@ -36,11 +36,18 @@ use crate::adapter::HarnessAdapter;
 use crate::audit::AuditLog;
 use crate::bridge_adapter::{BridgeAdapter, BridgeConfig};
 use crate::digest::{render_digest, DigestPoster};
+use crate::flagxo::mcp::FlagBridgeMcp;
+use crate::flagxo::{FlagBridgeTools, FleetSource, HarnessView};
 use crate::fleet::{controller_pane, derive_xo_state, XoState};
 use crate::inbox::{FleetInbox, Question};
 use crate::model::{Health, Identity, PairingRecord, PaneSummary, Secret, Summary};
 use crate::pin::{CertError, CertSource};
 use nostromo_slack::Slack;
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -64,6 +71,11 @@ pub struct FlagbridgeConfig {
     /// (and a Slack token present in `dir`) for the digest task to run.
     pub slack_ask: Option<String>,
     pub slack_inform: Option<String>,
+    /// The bearer token guarding the flag-bridge `/mcp` endpoint (S8.4 live). The flagxo
+    /// `.mcp.json` presents it as `Authorization: Bearer <token>`. Generated + logged if
+    /// unset (mirrors the console password); the flagxo session env must carry the same
+    /// value as `FLAGBRIDGE_MCP_TOKEN`.
+    pub mcp_token: String,
 }
 
 impl FlagbridgeConfig {
@@ -94,6 +106,16 @@ impl FlagbridgeConfig {
         let slack_inform = std::env::var("FLAGBRIDGE_FLEET_INFORM")
             .ok()
             .filter(|s| !s.is_empty());
+        let mcp_token = match std::env::var("FLAGBRIDGE_MCP_TOKEN") {
+            Ok(t) if !t.is_empty() => t,
+            _ => {
+                let t = random_hex(24);
+                tracing::warn!(
+                    "FLAGBRIDGE_MCP_TOKEN unset — generated one; set it in the flagxo .mcp.json env"
+                );
+                t
+            }
+        };
         FlagbridgeConfig {
             bind,
             dir,
@@ -101,6 +123,7 @@ impl FlagbridgeConfig {
             client_id,
             slack_ask,
             slack_inform,
+            mcp_token,
         }
     }
 }
@@ -295,6 +318,79 @@ impl FleetManager {
     }
 }
 
+/// Parse a ship summary's rfc3339 `generated_at` into epoch-ms (drives LIVE/STALE/DARK).
+/// Returns `None` for an empty/unparseable stamp → the harness classifies as DARK.
+fn rfc3339_to_ms(s: &str) -> Option<i64> {
+    if s.is_empty() {
+        return None;
+    }
+    OffsetDateTime::parse(s, &Rfc3339)
+        .ok()
+        .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+/// The console IS the live fleet source the flag-bridge MCP tools read (§9.4.4). This
+/// wires S8.4's `FleetSource` seam onto the real per-ship cache the FleetManager folds
+/// from the flag-wire stream — so `FlagBridgeTools` return real fleet state, not a fake.
+///
+/// `channel_lines` / `bus_records` are empty until the console holds a Slack
+/// channel-history reader + a `#nostromo-bus` ring (a follow-on wiring; the tools return
+/// well-formed empty results meanwhile — `read_channel` → `{untrusted_text:[]}`).
+impl FleetSource for FleetManager {
+    fn harnesses(&self, _now_ms: i64) -> Vec<HarnessView> {
+        self.ships
+            .iter()
+            .map(|e| {
+                let id = e.key().clone();
+                let s = e.value().lock().unwrap();
+                HarnessView {
+                    instance_id: id,
+                    callsign: s.identity.as_ref().and_then(|i| i.callsign.clone()),
+                    endpoint: s.endpoint.clone(),
+                    summary_generated_at_ms: s
+                        .summary
+                        .as_ref()
+                        .and_then(|sm| rfc3339_to_ms(&sm.generated_at)),
+                    // No poll-failure counter yet; age-based STALE/DARK covers liveness
+                    // (a disconnected ship stops receiving summaries → ages to DARK).
+                    failed_polls: 0,
+                }
+            })
+            .collect()
+    }
+
+    fn identity(&self, id: &str) -> Option<Identity> {
+        self.ships
+            .get(id)
+            .and_then(|s| s.lock().unwrap().identity.clone())
+    }
+
+    fn summary(&self, id: &str) -> Option<Summary> {
+        self.ships
+            .get(id)
+            .and_then(|s| s.lock().unwrap().summary.clone())
+    }
+
+    fn roster(&self, id: &str) -> Vec<PaneSummary> {
+        self.ships
+            .get(id)
+            .map(|s| s.lock().unwrap().roster.clone())
+            .unwrap_or_default()
+    }
+
+    fn digest(&self) -> Value {
+        self.fleet_snapshot()
+    }
+
+    fn channel_lines(&self, _channel: &str, _since: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn bus_records(&self, _since: u64) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
 /// The digest task (S5.6): every 30 s, render the Fleet-Inbox digest from the open
 /// questions and edit the pinned Slack message + post the `[FLAG]` heartbeat. Runs
 /// only when Slack is configured; the DigestPoster's coalesce/lease logic is tested
@@ -470,6 +566,66 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
         .with_state(state)
 }
 
+/// Bearer state for the `/mcp` guard.
+#[derive(Clone)]
+struct McpAuth {
+    token: Arc<String>,
+}
+
+/// Guard the `/mcp` endpoint with a constant-time bearer check (`Authorization: Bearer
+/// <FLAGBRIDGE_MCP_TOKEN>`). The flag-bridge tools are NOT browser-cookie-gated (that is
+/// the human viewer's auth) — the flagxo session presents this token instead.
+async fn require_mcp_bearer(
+    State(auth): State<McpAuth>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    use subtle::ConstantTimeEq;
+    let ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| bool::from(t.as_bytes().ct_eq(auth.token.as_bytes())))
+        .unwrap_or(false);
+    if ok {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    }
+}
+
+/// The `/mcp` router: the rmcp streamable-HTTP service serving the flag-bridge tools
+/// (S8.4) behind the bearer guard. Merged into the app by [`run`].
+///
+/// Takes the `Arc<FlagBridgeTools>` from the caller ([`run`] owns it) rather than
+/// building its own, so the SAME tools instance — one fleet lease, one hash-chained
+/// audit, one per-fleet-tick counter set — is shared across every MCP session AND (at
+/// S8.5) the headless driver that resets the per-tick counters via `begin_fleet_tick`.
+/// The factory then constructs a fresh handler per session over that shared state
+/// (the broker's `/mcp` pattern). Building the tools internally here would give the
+/// driver a *separate* instance (two audit chains, two leases) — the bug this avoids.
+pub fn mcp_router(tools: Arc<FlagBridgeTools>, mcp_token: String) -> Router {
+    // Match the broker's `/mcp`: bump the rmcp session keep-alive to 1 h (the default
+    // 5 min is shorter than a fleet-review turn's worst case).
+    let session_manager = {
+        let mut mgr = LocalSessionManager::default();
+        mgr.session_config.keep_alive = Some(Duration::from_secs(3600));
+        mgr
+    };
+    let svc = StreamableHttpService::new(
+        move || Ok(FlagBridgeMcp::new(tools.clone())),
+        session_manager.into(),
+        StreamableHttpServerConfig::default(),
+    );
+    let auth = McpAuth {
+        token: Arc::new(mcp_token),
+    };
+    Router::new()
+        .nest_service("/mcp", svc)
+        .route_layer(middleware::from_fn_with_state(auth, require_mcp_bearer))
+}
+
 async fn require_session(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -609,7 +765,15 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
     }
 
     let auth = Arc::new(Auth::new(cfg.password.clone()));
-    let router = app(manager, auth);
+    // ONE FlagBridgeTools, owned here and shared by the MCP transport now and the S8.5
+    // headless driver later (one fleet lease, one hash-chained audit, one per-tick
+    // counter set). The console IS the live FleetSource.
+    let fleet_source: Arc<dyn FleetSource> = manager.clone();
+    let tools = Arc::new(FlagBridgeTools::new(fleet_source, cfg.dir.clone()));
+    // The flag-bridge MCP (`/mcp`, bearer-authed) alongside the browser console: the
+    // Flag XO session dials it; the human viewer uses the cookie-gated `/api/*`.
+    tracing::info!("flag-bridge MCP mounted at /mcp (bearer FLAGBRIDGE_MCP_TOKEN)");
+    let router = app(manager, auth).merge(mcp_router(tools, cfg.mcp_token.clone()));
 
     // FLAGBRIDGE_TLS=0 is the plaintext-loopback escape hatch (headless tests / dev).
     if std::env::var("FLAGBRIDGE_TLS").as_deref() == Ok("0") {

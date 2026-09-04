@@ -40,11 +40,17 @@ base64 = "0.22"
 # Pinned to match the broker (=1.5.5), so the console's `payload_blake3` joins the
 # ship's audit row byte-for-byte (§9.8 "same payload_blake3 in both logs").
 blake3 = "=1.5.5"
-time = { version = "0.3", features = ["formatting"] }
+# `parsing` (added S8.4-live): the flag-bridge MCP parses each ship summary's rfc3339
+# `generated_at` into an epoch-ms to age it (LIVE/STALE/DARK) via classify_harness.
+time = { version = "0.3", features = ["formatting", "parsing"] }
 # The console's own Slack app for the Fleet-Inbox digest (S5.6). Seam owner w2 (S2.9).
 nostromo-slack = { path = "../nostromo-slack" }
 # The headless `claude` driver for the Flag XO session (S8.3). Seam owner w1 (S8.1).
 nostromo-headless = { path = "../nostromo-headless" }
+# The rmcp streamable-HTTP MCP transport that serves the S8.4 FlagBridgeTools to the
+# Flag XO session at `/mcp` (the flagxo `.mcp.json` dials this, bearer-authed). Same
+# crate + provider the broker's `/mcp` uses (rmcp 1, ring), so the toolchain is proven.
+rmcp = { version = "1", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -78,6 +84,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # cert (rcgen); both are normal deps, re-listed for the test crate.
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+# The MCP over-the-wire test (mcp_transport.rs) drives the real `/mcp` transport as a
+# genuine client — exactly what the flagxo `.mcp.json` does. The client features are
+# dev-only (feature-unified into the test build; the daemon binary keeps server-only).
+rmcp = { version = "1", features = ["client", "transport-streamable-http-client-reqwest"] }
 
 [profile.release]
 lto = "thin"

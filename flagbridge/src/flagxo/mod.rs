@@ -10,6 +10,7 @@
 //! (S8.5 is the operator login).
 
 pub mod driver;
+pub mod mcp;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
