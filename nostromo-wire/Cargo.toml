@@ -1,0 +1,12 @@
+[package]
+name = "nostromo-wire"
+version = "0.1.0"
+edition = "2021"
+description = "NOSTROMO nk1 Docking Code codec (Bech32 / BIP-173) — the shared wire crate for broker mint and console decode"
+license = "MIT"
+
+# Intentionally dependency-free (std only). This is a shared seam crate consumed
+# by two separate build workspaces (broker = w1, console = w4); keeping it at zero
+# deps keeps it MSRV-clean and guarantees the byte-for-byte codec is the same on
+# both sides of the wire. See MASTER_PLAN §9.5 for the byte layout.
+[dependencies]
