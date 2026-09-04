@@ -57,7 +57,7 @@ load_env "$ENV_FILE"
 load_env "$BRIDGE_DIR/.env"
 
 : "${BRIDGE_PROFILE:=debug}"
-: "${BRIDGE_BIND:=0.0.0.0:8911}"
+: "${BRIDGE_BIND:=127.0.0.1:8911}"  # loopback default; expose via a WG IP + BRIDGE_PASS
 : "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:=$HOME/.observer-term}"
 : "${BRIDGE_LOG:=$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/bridge.log}"
 : "${RUST_LOG:=info,bridge=debug}"

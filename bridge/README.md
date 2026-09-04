@@ -98,7 +98,7 @@ on its own — no bridge restart needed.
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `BRIDGE_BIND` | `0.0.0.0:8911` | Where the bridge listens (set to your WG IP to restrict). |
+| `BRIDGE_BIND` | `127.0.0.1:8911` | Where the bridge listens. Loopback by default (safe on a shared host); set to your WireGuard IP to expose remotely, with `BRIDGE_PASS`. |
 | `BRIDGE_USER` / `BRIDGE_PASS` | `captain` / `nostromo` | Login credentials. **Change these.** |
 | `BROKER_HTTP` / `BROKER_WS` | `http://127.0.0.1:8910` / `ws://…` | Where the live broker is. |
 | `BRIDGE_SECURE_COOKIE` | unset | `1` marks the session cookie `Secure` (use with TLS). |

@@ -49,7 +49,10 @@ pub struct ClientInfo {
     pub since_ms: i64,
 }
 
-const DEFAULT_BIND: &str = "0.0.0.0:8911";
+// Loopback by default (safest on a shared multi-user host). setup.sh writes the
+// session's BRIDGE_BIND=127.0.0.1:892N; expose remotely only by setting
+// BRIDGE_BIND to a WireGuard IP with BRIDGE_PASS. Never default to 0.0.0.0.
+const DEFAULT_BIND: &str = "127.0.0.1:8911";
 const DEFAULT_BROKER_HTTP: &str = "http://127.0.0.1:8910";
 /// Max bytes the bridge retains per pane for a freshly-connected browser's
 /// initial paint (matches the broker observe snapshot cap).
