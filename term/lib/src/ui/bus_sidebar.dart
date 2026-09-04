@@ -9,6 +9,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../broker_client.dart';
+import '../docking.dart';
+import 'docking_panel.dart';
 import 'mono_font.dart';
 import 'nostromo_art.dart';
 
@@ -298,6 +300,10 @@ class BusSidebar extends StatefulWidget {
   /// Open the Fleet Slots editor (add/remove allocated dirs). Controller-only.
   final VoidCallback? onConfigureSlots;
 
+  /// DOCKING panel pairing surface (H11) — XO window only. Null until the real
+  /// broker pairing is wired (S3.5): the section renders with MINT disabled.
+  final DockingApi? dockingApi;
+
   const BusSidebar(
       {super.key,
       required this.model,
@@ -309,7 +315,8 @@ class BusSidebar extends StatefulWidget {
       this.onSetAccountEnabled,
       this.onSetWorkerVisible,
       this.onSpawnSlot,
-      this.onConfigureSlots});
+      this.onConfigureSlots,
+      this.dockingApi});
 
   @override
   State<BusSidebar> createState() => _BusSidebarState();
@@ -461,6 +468,7 @@ class _BusSidebarState extends State<BusSidebar>
         _line('NODE ${widget.label} · $roleStr', color: _base),
         _uplink(connected),
         ..._accountsSection(),
+        ..._dockingSection(),
         _ruleW(),
         _line('> TRAFFIC LOG', color: _bright, size: 10),
         Expanded(child: _logView()),
@@ -544,6 +552,20 @@ class _BusSidebarState extends State<BusSidebar>
       rows.add(_accountRow(m.usage[i]));
     }
     return rows;
+  }
+
+  /// DOCKING panel (H11 / §9.7) — XO (controller) window only. Crew panes never
+  /// see it. The panel itself renders read-only when [BusSidebar.dockingApi] is
+  /// null (the pre-S3.5 "not wired yet" state).
+  List<Widget> _dockingSection() {
+    if (widget.role != Role.controller) return const [];
+    return [
+      _ruleW(),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: DockingPanel(api: widget.dockingApi),
+      ),
+    ];
   }
 
   double _maxUtil(AccountUsage a) =>
