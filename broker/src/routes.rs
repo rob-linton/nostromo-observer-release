@@ -143,6 +143,9 @@ async fn identity_get(State(state): State<AppState>) -> Json<Value> {
 
     obj.insert("slack_enabled".to_string(), json!(state.slack.enabled()));
     obj.insert("now_ms".to_string(), json!(crate::time_util::now_millis()));
+    // Console TLS identity (H2): the SPKI pin + fingerprint phrase the console
+    // verifies against the pin in the Docking Code. `null` if unavailable.
+    obj.insert("console".to_string(), crate::identity::console_json());
     Json(v)
 }
 

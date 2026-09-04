@@ -43,6 +43,12 @@ schemars = "0.8"
 # 1.93 toolchain — is unchanged (avoids the MSRV surprise a TLS-backend swap
 # could introduce).
 reqwest = { version = "0.12", features = ["json"] }
+# Console TLS identity (H2/S2.2): generate a P-256 self-signed cert whose SPKI
+# SHA-256 is the Docking Code pin. `ring` backend (not aws-lc-rs) to keep the C
+# build minimal; toolchain is rustc 1.96 so the MSRV concern the plan flagged is
+# moot. `sha2` (pure Rust) hashes the SPKI DER.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
