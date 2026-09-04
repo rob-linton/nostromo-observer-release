@@ -11,11 +11,27 @@ import {
   decodeDockingCode,
   encodeDockingCode,
   previewOf,
+  fingerprintPhrase,
   normalize,
   formatWithHyphens,
   toHex,
   _internal,
 } from '../assets/nk1.mjs';
+
+// Reference reimplementation of broker/src/identity.rs `fingerprint_phrase`:
+// first 5 bytes of sha256(SPKI), each byte % 64 into the 64-word FP_WORDS list.
+const FP_WORDS = [
+  'amber', 'anchor', 'apple', 'arrow', 'atlas', 'azure', 'basin', 'beacon',
+  'birch', 'bison', 'bolt', 'brass', 'cabin', 'cedar', 'cinder', 'cobalt',
+  'comet', 'coral', 'crane', 'delta', 'diode', 'dune', 'ember', 'falcon',
+  'fern', 'flint', 'forge', 'frost', 'gale', 'granite', 'harbor', 'hazel',
+  'helix', 'iris', 'ivory', 'jade', 'kite', 'lagoon', 'lark', 'lever',
+  'lotus', 'maple', 'marble', 'meadow', 'nectar', 'nimbus', 'onyx', 'opal',
+  'orbit', 'otter', 'petal', 'pilot', 'quartz', 'quill', 'raven', 'reef',
+  'rune', 'sable', 'spruce', 'tidal', 'umber', 'vault', 'willow', 'zephyr',
+];
+const brokerPhrase = (bytes) =>
+  Array.from(bytes).slice(0, 5).map((b) => FP_WORDS[b % 64]).join(' ');
 
 test('Bech32 core validates official BIP-173 vectors', () => {
   // Distinctive, reliably-transcribed BIP-173 valid checksums.
@@ -153,6 +169,17 @@ test('previewOf omits the credential (secret hygiene)', () => {
   assert.equal('cred' in p, false, 'the preview must never carry the credential');
   assert.equal(typeof p.phrase, 'string');
   assert.equal(p.phrase.split(' ').length, 5, 'five-word fingerprint phrase');
+});
+
+test('fingerprint phrase is reconciled with the broker H2 identity (both sides match)', () => {
+  const ex = 'nk1-ys9qqq-qvytvk-4tmcax-q9lnrw-u7awmh-wxc0pt-ge6c6q-w6l42n-4luhgg-pv3sfk-q2';
+  const d = decodeDockingCode(ex);
+  // The DOCK PREVIEW phrase (from the code's pin) equals the ship's phrase (from
+  // the full SPKI hash) because both use the first 5 bytes of the same sha256.
+  const expected = brokerPhrase(d.fields.pin);
+  assert.equal(expected, 'marble opal rune maple amber');
+  assert.equal(fingerprintPhrase(d.fields.pin), expected, 'JS phrase == broker algorithm');
+  assert.equal(previewOf(d).phrase, expected, 'PREVIEW shows the ship-matching phrase');
 });
 
 test('hyphen formatting is display-only and reversible', () => {
