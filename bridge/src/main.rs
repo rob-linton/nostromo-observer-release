@@ -30,6 +30,7 @@ use axum::{
 use dashmap::DashMap;
 use rand::RngCore;
 use rust_embed::RustEmbed;
+use serde_json::json;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -78,6 +79,11 @@ pub struct Inner {
     /// Latest roster (already shaped for the browser). Source of truth for
     /// `GET /api/panes` and per-pane role lookups (controller auto-allow).
     pub roster: ArcSwap<Vec<fanout::PaneSummary>>,
+    /// Latest ship identity + Mission summary (S4.4 / H10), embedded in the
+    /// roster envelope. Refreshed by the roster loop and read by the
+    /// browser-connect initial send. `Null` until the first successful fetch.
+    pub identity: ArcSwap<serde_json::Value>,
+    pub summary: ArcSwap<serde_json::Value>,
     /// Per-pane hubs: recent raw-byte ring + the upstream task handle.
     pub hubs: DashMap<String, Arc<fanout::PaneHub>>,
     /// Bridge → browsers fan-out (pre-serialized JSON envelopes).
@@ -157,6 +163,8 @@ async fn async_main() -> anyhow::Result<()> {
             secure_cookie: std::env::var("BRIDGE_SECURE_COOKIE").as_deref() == Ok("1"),
             started_at_ms: now_millis(),
             roster: ArcSwap::from_pointee(Vec::new()),
+            identity: ArcSwap::from_pointee(serde_json::Value::Null),
+            summary: ArcSwap::from_pointee(serde_json::Value::Null),
             hubs: DashMap::new(),
             fan_tx,
             broker_online: std::sync::atomic::AtomicBool::new(true),
@@ -200,6 +208,12 @@ fn build_router(state: AppState) -> Router {
     // Cookie-protected surface: the API + the browser WS.
     let protected = Router::new()
         .route("/api/panes", get(api_panes))
+        // Read-only proxied GET routes (S4.4 / H10).
+        .route("/api/identity", get(api_identity))
+        .route("/api/summary", get(api_summary))
+        .route("/api/usage", get(api_usage))
+        .route("/api/slots", get(api_slots))
+        .route("/api/panes/:id/scrollback", get(api_scrollback))
         .route("/api/panes/:id/input", post(proxy_input))
         .route("/api/panes/:id/control", post(proxy_control))
         .route("/ws", get(fanout::browser_ws))
@@ -298,6 +312,69 @@ async fn api_panes(State(state): State<AppState>) -> Json<Vec<fanout::PaneSummar
     Json(state.roster.load().as_ref().clone())
 }
 
+// ----- read-only proxied GET routes (S4.4 / H10) -------------------------
+// All behind require_session; read-only, so `view` scope may read them (the
+// scope gate that 403s the WRITE path is S4.2, held until w1's pairing lands).
+// identity / summary / slots / scrollback are relayed verbatim; usage is
+// transformed to derived-numbers-only first (it carries the account uuid + email).
+
+async fn api_identity(State(state): State<AppState>) -> Response {
+    broker::proxy_get(&state, "/identity").await
+}
+
+async fn api_summary(State(state): State<AppState>) -> Response {
+    broker::proxy_get(&state, "/summary").await
+}
+
+async fn api_slots(State(state): State<AppState>) -> Response {
+    broker::proxy_get(&state, "/slots").await
+}
+
+async fn api_scrollback(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    broker::proxy_get(&state, &format!("/panes/{id}/scrollback")).await
+}
+
+/// `/api/usage` — derived numbers only (H10). The broker's `/usage` is
+/// secret-free but carries the account uuid (`account_key`) and the operator's
+/// email; strip both before serving to the console (which is reachable over WG).
+async fn api_usage(State(state): State<AppState>) -> Response {
+    match broker::get_json(&state, "/usage").await {
+        Ok(raw) => Json(derive_usage(&raw)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("broker unreachable: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Project the broker `/usage` document to derived-numbers-only: drop
+/// `account_key` (the account uuid) and `email` (operator PII) from every
+/// account; keep the utilization windows, label, subscription and status.
+fn derive_usage(raw: &serde_json::Value) -> serde_json::Value {
+    let accounts: Vec<serde_json::Value> = raw
+        .get("accounts")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|a| {
+                    json!({
+                        "label": a.get("label"),
+                        "five_hour": a.get("five_hour"),
+                        "seven_day": a.get("seven_day"),
+                        "subscription_type": a.get("subscription_type"),
+                        "is_active": a.get("is_active"),
+                        "auto_enabled": a.get("auto_enabled"),
+                        "updated_at_ms": a.get("updated_at_ms"),
+                        "state": a.get("state"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({ "autoswap": raw.get("autoswap").cloned().unwrap_or(json!(false)), "accounts": accounts })
+}
+
 impl AppState {
     pub fn role_of(&self, pane_id: &str) -> Option<String> {
         self.roster
@@ -335,4 +412,57 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_usage_strips_uuid_and_email_keeps_derived() {
+        // The broker /usage carries the account uuid (account_key) and the
+        // operator's email; H10 says the console gets derived numbers only.
+        let raw = json!({
+            "autoswap": true,
+            "accounts": [{
+                "account_key": "a1b2-account-uuid",
+                "label": "captain",
+                "email": "captain@example.com",
+                "five_hour": {"utilization": 41.0, "resets_at_ms": 1234},
+                "seven_day": {"utilization": 63.0, "resets_at_ms": 5678},
+                "subscription_type": "max",
+                "is_active": true,
+                "auto_enabled": true,
+                "updated_at_ms": 999,
+                "state": "fresh"
+            }]
+        });
+        let out = derive_usage(&raw);
+        assert_eq!(out["autoswap"], true);
+        let a = &out["accounts"][0];
+        // Sensitive fields must be GONE.
+        assert!(
+            a.get("account_key").is_none(),
+            "account uuid must be stripped"
+        );
+        assert!(a.get("email").is_none(), "operator email must be stripped");
+        // Derived numbers + labels kept.
+        assert_eq!(a["label"], "captain");
+        assert_eq!(a["five_hour"]["utilization"], 41.0);
+        assert_eq!(a["seven_day"]["utilization"], 63.0);
+        assert_eq!(a["subscription_type"], "max");
+        assert_eq!(a["is_active"], true);
+        assert_eq!(a["state"], "fresh");
+    }
+
+    #[test]
+    fn derive_usage_tolerates_missing_fields() {
+        let out = derive_usage(&json!({}));
+        assert_eq!(out["autoswap"], false);
+        assert_eq!(out["accounts"], json!([]));
+        // An account missing the sensitive fields still yields no uuid/email keys.
+        let out2 = derive_usage(&json!({"accounts": [{"label": "x"}]}));
+        assert!(out2["accounts"][0].get("account_key").is_none());
+        assert_eq!(out2["accounts"][0]["label"], "x");
+    }
 }

@@ -44,6 +44,49 @@ pub async fn proxy_post(state: &AppState, path: &str, body: Value) -> Response {
     }
 }
 
+/// Forward a read-only GET to the broker and relay its status + body verbatim
+/// (S4.4 / H10). Read-only proxies (`/api/identity`, `/api/summary`, `/api/slots`,
+/// `/api/panes/:id/scrollback`) that carry no secrets and preserve the broker's
+/// own status codes. `/api/usage` does NOT use this — it must strip account
+/// uuid/email first (see [`get_json`] + the derive step in `main.rs`).
+pub async fn proxy_get(state: &AppState, path: &str) -> Response {
+    let url = format!("{}{}", state.broker_http, path);
+    match state
+        .http
+        .get(&url)
+        .bearer_auth(&state.broker_token)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            [(header::CONTENT_TYPE, "application/json")],
+            Bytes::from(format!("{{\"error\":\"broker unreachable: {e}\"}}")),
+        )
+            .into_response(),
+    }
+}
+
+/// GET a broker route and parse the JSON body (for routes the bridge must
+/// transform before serving, e.g. `/usage` → derived-numbers-only).
+pub async fn get_json(state: &AppState, path: &str) -> anyhow::Result<Value> {
+    let url = format!("{}{}", state.broker_http, path);
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(&state.broker_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(resp.json::<Value>().await?)
+}
+
 /// GET /panes — the fleet roster as raw JSON values.
 pub async fn get_panes(state: &AppState) -> anyhow::Result<Vec<Value>> {
     let url = format!("{}/panes", state.broker_http);

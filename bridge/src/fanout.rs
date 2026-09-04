@@ -144,8 +144,24 @@ fn snap_envelope(id: &str, bytes: &[u8], seq: u64) -> String {
 fn out_envelope(id: &str, bytes: &[u8], seq: u64) -> String {
     json!({ "t": "out", "id": id, "seq": seq, "b64": b64(bytes) }).to_string()
 }
-fn roster_envelope(panes: &[PaneSummary], broker_online: bool) -> String {
-    json!({ "t": "roster", "panes": panes, "broker": if broker_online { "online" } else { "offline" } }).to_string()
+fn roster_envelope(
+    panes: &[PaneSummary],
+    broker_online: bool,
+    identity: &serde_json::Value,
+    summary: &serde_json::Value,
+) -> String {
+    // identity + summary embedded per S4.4 / H10 so the console gets the ship's
+    // identity and Mission in the same frame as its panes. identity has its
+    // volatile `now_ms` stripped upstream so this envelope only changes on a real
+    // change (keeping the per-second dedup effective).
+    json!({
+        "t": "roster",
+        "panes": panes,
+        "broker": if broker_online { "online" } else { "offline" },
+        "identity": identity,
+        "summary": summary,
+    })
+    .to_string()
 }
 
 fn fan(state: &AppState, msg: String) {
@@ -222,7 +238,9 @@ pub async fn roster_loop(state: AppState) {
                         })
                         .collect();
                     state.roster.store(Arc::new(stale.clone()));
-                    fan(&state, roster_envelope(&stale, false));
+                    let identity = state.identity.load();
+                    let summary = state.summary.load();
+                    fan(&state, roster_envelope(&stale, false, &identity, &summary));
                     last_json = String::from("__offline__");
                 }
                 continue;
@@ -258,10 +276,30 @@ pub async fn roster_loop(state: AppState) {
         }
 
         state.roster.store(Arc::new(summaries.clone()));
-        let json = serde_json::to_string(&summaries).unwrap_or_default();
-        if json != last_json {
-            last_json = json;
-            fan(&state, roster_envelope(&summaries, true));
+
+        // Refresh the embedded ship identity + Mission (H10) into AppState, so
+        // the browser-connect initial send reads the same values. Both are cheap
+        // loopback GETs; on a transient failure keep the last-known value rather
+        // than blanking it. Strip identity's volatile `now_ms` so the envelope
+        // only changes on a real change (the console uses its own clock).
+        if let Ok(mut id) = broker::get_json(&state, "/identity").await {
+            if let Some(obj) = id.as_object_mut() {
+                obj.remove("now_ms");
+            }
+            state.identity.store(Arc::new(id));
+        }
+        if let Ok(sm) = broker::get_json(&state, "/summary").await {
+            state.summary.store(Arc::new(sm));
+        }
+
+        // Dedup on the FULL envelope so an identity or summary change also
+        // re-broadcasts, not only a pane change.
+        let identity = state.identity.load();
+        let summary = state.summary.load();
+        let envelope = roster_envelope(&summaries, true, &identity, &summary);
+        if envelope != last_json {
+            last_json = envelope.clone();
+            fan(&state, envelope);
         }
     }
 }
@@ -442,9 +480,13 @@ async fn send_initial(
     let online = state
         .broker_online
         .load(std::sync::atomic::Ordering::Relaxed);
-    tx.send(AxMessage::Text(roster_envelope(&panes, online)))
-        .await
-        .map_err(|_| ())?;
+    let identity = state.identity.load();
+    let summary = state.summary.load();
+    tx.send(AxMessage::Text(roster_envelope(
+        &panes, online, &identity, &summary,
+    )))
+    .await
+    .map_err(|_| ())?;
     let snaps: Vec<(String, Vec<u8>, u64)> = state
         .hubs
         .iter()
@@ -520,5 +562,26 @@ mod tests {
         });
         let s = parse_summary(&v).expect("parse");
         assert_eq!(s.console_active_by.as_deref(), Some("phone"));
+    }
+
+    #[test]
+    fn roster_envelope_embeds_identity_and_summary() {
+        // H10: the console gets identity + Mission in the same frame as its panes.
+        let panes: Vec<PaneSummary> = vec![];
+        let identity =
+            json!({"schema": "nostromo.identity/1", "login": "operator2", "hostname": "box"});
+        let summary =
+            json!({"schema": "nostromo.harness-summary/1", "plan": {"name": "Flag Bridge"}});
+        let s = roster_envelope(&panes, true, &identity, &summary);
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["t"], "roster");
+        assert_eq!(v["broker"], "online");
+        assert_eq!(v["identity"]["login"], "operator2");
+        assert_eq!(v["summary"]["plan"]["name"], "Flag Bridge");
+        // Offline path still carries the last-known identity/summary.
+        let s2 = roster_envelope(&panes, false, &identity, &summary);
+        let v2: serde_json::Value = serde_json::from_str(&s2).unwrap();
+        assert_eq!(v2["broker"], "offline");
+        assert_eq!(v2["identity"]["login"], "operator2");
     }
 }
