@@ -388,14 +388,6 @@ impl FleetSource for FleetManager {
     fn digest(&self) -> Value {
         self.fleet_snapshot()
     }
-
-    fn channel_lines(&self, _channel: &str, _since: &str) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn bus_records(&self, _since: u64) -> Vec<Value> {
-        Vec::new()
-    }
 }
 
 /// The digest task (S5.6): every 30 s, render the Fleet-Inbox digest from the open

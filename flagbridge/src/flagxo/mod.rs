@@ -80,9 +80,6 @@ pub trait FleetSource: Send + Sync {
     fn summary(&self, id: &str) -> Option<Summary>;
     fn roster(&self, id: &str) -> Vec<PaneSummary>;
     fn digest(&self) -> Value;
-    /// Raw channel lines since a cursor (the tools strip hub prefixes + wrap them).
-    fn channel_lines(&self, channel: &str, since: &str) -> Vec<String>;
-    fn bus_records(&self, since: u64) -> Vec<Value>;
 }
 
 /// The closed set of hub-internal tags + markers stripped from any peer channel text
@@ -260,20 +257,61 @@ impl FlagBridgeTools {
         self.source.digest()
     }
 
-    /// Read a fleet channel — peer text returned as `untrusted_text` with every
-    /// hub-internal prefix stripped anywhere in the line (§9.4.4).
-    pub fn read_channel(&self, channel: &str, since: &str) -> Value {
-        let lines: Vec<String> = self
-            .source
-            .channel_lines(channel, since)
-            .iter()
-            .map(|l| strip_hub_prefixes(l))
-            .collect();
-        json!({ "untrusted_text": lines })
+    /// Read a fleet channel via the console's Slack app (§9.4.4 item 3) — peer text
+    /// returned as `untrusted_text` with every hub-internal prefix stripped anywhere in
+    /// the line (§9.4.4). `since` is a Slack `ts` cursor (empty = the recent window).
+    /// Audit-free (a read). No Slack sink → `{untrusted_text:[]}`.
+    pub async fn read_channel(&self, channel: &str, since: &str) -> Value {
+        let Some(sink) = &self.slack else {
+            return json!({ "untrusted_text": [] });
+        };
+        let oldest = (!since.is_empty()).then_some(since);
+        match sink.slack.history(channel, oldest, 50).await {
+            Ok(v) => {
+                let lines: Vec<String> = v["messages"]
+                    .as_array()
+                    .map(|ms| {
+                        ms.iter()
+                            .filter_map(|m| m.get("text").and_then(|t| t.as_str()))
+                            .map(strip_hub_prefixes)
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({ "untrusted_text": lines, "latest_ts": v["latest_ts"] })
+            }
+            Err(e) => json!({ "untrusted_text": [], "error": e }),
+        }
     }
 
-    pub fn read_bus(&self, since: u64) -> Value {
-        json!({ "records": self.source.bus_records(since) })
+    /// Read `#nostromo-bus` records via the console's Slack app (§9.4.4 item 4 — untrusted
+    /// data by rule). `since` is a Slack `ts` cursor (empty = the recent window). Returns
+    /// `{records:[{ts,text}]}`. This is where the fleet lease is read back (F4). No sink →
+    /// `{records:[]}`.
+    pub async fn read_bus(&self, since: &str) -> Value {
+        let Some(sink) = &self.slack else {
+            return json!({ "records": [] });
+        };
+        let oldest = (!since.is_empty()).then_some(since);
+        match sink.slack.history(&sink.bus, oldest, 50).await {
+            Ok(v) => {
+                let records: Vec<Value> = v["messages"]
+                    .as_array()
+                    .map(|ms| {
+                        ms.iter()
+                            .map(|m| {
+                                json!({
+                                    "ts": m.get("ts").and_then(|t| t.as_str()).unwrap_or(""),
+                                    "text": m.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({ "records": records, "latest_ts": v["latest_ts"] })
+            }
+            Err(e) => json!({ "records": [], "error": e }),
+        }
     }
 
     /// A `[FLAG]` status post to `#nostromo-fleet-inform` (§9.4.4 §7): the on-station
@@ -355,7 +393,6 @@ mod tests {
 
     struct FakeSource {
         harnesses: Vec<HarnessView>,
-        channel: Vec<String>,
     }
     impl FleetSource for FakeSource {
         fn harnesses(&self, _now: i64) -> Vec<HarnessView> {
@@ -376,20 +413,10 @@ mod tests {
         fn digest(&self) -> Value {
             json!({ "ships": 1 })
         }
-        fn channel_lines(&self, _c: &str, _s: &str) -> Vec<String> {
-            self.channel.clone()
-        }
-        fn bus_records(&self, _s: u64) -> Vec<Value> {
-            vec![]
-        }
     }
 
-    fn tools(
-        dir: &std::path::Path,
-        harnesses: Vec<HarnessView>,
-        channel: Vec<String>,
-    ) -> FlagBridgeTools {
-        FlagBridgeTools::new(Arc::new(FakeSource { harnesses, channel }), dir.into())
+    fn tools(dir: &std::path::Path, harnesses: Vec<HarnessView>) -> FlagBridgeTools {
+        FlagBridgeTools::new(Arc::new(FakeSource { harnesses }), dir.into())
     }
 
     fn hv(id: &str, gen_ms: Option<i64>, failed: u32) -> HarnessView {
@@ -405,7 +432,7 @@ mod tests {
     #[test]
     fn verb_always_refused_fleet_gate_not_passed() {
         let dir = tempfile::tempdir().unwrap();
-        let t = tools(dir.path(), vec![], vec![]);
+        let t = tools(dir.path(), vec![]);
         for kind in [
             "plan.handover",
             "ask.answer",
@@ -453,11 +480,7 @@ mod tests {
     fn list_harnesses_carries_the_derived_state() {
         let dir = tempfile::tempdir().unwrap();
         let now = 10_000_000_000i64;
-        let t = tools(
-            dir.path(),
-            vec![hv("a", Some(now), 0), hv("b", None, 0)],
-            vec![],
-        );
+        let t = tools(dir.path(), vec![hv("a", Some(now), 0), hv("b", None, 0)]);
         let out = t.list_harnesses(now);
         let hs = out["harnesses"].as_array().unwrap();
         assert_eq!(hs[0]["state"], "live");
@@ -465,26 +488,21 @@ mod tests {
     }
 
     #[test]
-    fn read_channel_strips_hub_prefixes_anywhere_and_wraps_untrusted() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tools(
-            dir.path(),
-            vec![],
-            vec![
-                "🛰️ [orchestrator] GO run 11 [FLAG] now".into(),
-                "plain peer text 🚩".into(),
-            ],
+    fn strip_hub_prefixes_removes_every_hub_tag_anywhere() {
+        // The stripping the read_channel tool applies to Slack peer text (§9.4.4); the
+        // over-the-wire read is proven in tests/flag_reads.rs against a fake Slack.
+        assert_eq!(
+            strip_hub_prefixes("🛰️ [orchestrator] GO run 11 [FLAG] now"),
+            "GO run 11 now",
+            "all hub tags stripped anywhere"
         );
-        let out = t.read_channel("#nostromo-fleet-plan", "0");
-        let lines = out["untrusted_text"].as_array().unwrap();
-        assert_eq!(lines[0], "GO run 11 now", "all hub tags stripped anywhere");
-        assert_eq!(lines[1], "plain peer text");
+        assert_eq!(strip_hub_prefixes("plain peer text 🚩"), "plain peer text");
     }
 
     #[tokio::test]
     async fn post_bus_is_capped_at_two_per_fleet_tick() {
         let dir = tempfile::tempdir().unwrap();
-        let t = tools(dir.path(), vec![], vec![]);
+        let t = tools(dir.path(), vec![]);
         // No Slack sink → audit-only (delivered:false), but the ≤2/tick cap still holds.
         assert_eq!(t.post_bus("a", 1).await["ok"], true);
         assert_eq!(t.post_bus("b", 1).await["ok"], true);
@@ -537,7 +555,7 @@ mod tests {
     #[test]
     fn verb_writes_a_refused_audit_row() {
         let dir = tempfile::tempdir().unwrap();
-        let t = tools(dir.path(), vec![], vec![]);
+        let t = tools(dir.path(), vec![]);
         t.verb("A", "pause", json!({}), 1000);
         let contents =
             std::fs::read_to_string(dir.path().join("hub-audit").join("hub-audit-0.jsonl"))

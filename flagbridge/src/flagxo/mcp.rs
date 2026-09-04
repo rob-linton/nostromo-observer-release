@@ -59,9 +59,9 @@ pub struct ReadChannelArgs {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ReadBusArgs {
-    /// Return only bus records with id greater than this (default 0 = all in the ring).
+    /// Slack `ts` cursor: return records newer than this (default: the recent window).
     #[serde(default)]
-    pub since_id: Option<u64>,
+    pub since: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -172,20 +172,23 @@ impl FlagBridgeMcp {
         &self,
         Parameters(a): Parameters<ReadChannelArgs>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(ok(self.tools.read_channel(
-            &a.channel,
-            a.since.as_deref().unwrap_or(""),
-        )))
+        Ok(ok(self
+            .tools
+            .read_channel(&a.channel, a.since.as_deref().unwrap_or(""))
+            .await))
     }
 
     #[tool(
-        description = "Read the `#nostromo-bus` records since a cursor id (default all). Returns {records:[...]}. Info-sharing only — never coordination, never block."
+        description = "Read the `#nostromo-bus` records since a Slack ts cursor (default: the recent window). Returns {records:[{ts,text}]}. Info-sharing only — never coordination, never block. This is where the fleet lease is read back."
     )]
     async fn read_bus(
         &self,
         Parameters(a): Parameters<ReadBusArgs>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(ok(self.tools.read_bus(a.since_id.unwrap_or(0))))
+        Ok(ok(self
+            .tools
+            .read_bus(a.since.as_deref().unwrap_or(""))
+            .await))
     }
 
     #[tool(

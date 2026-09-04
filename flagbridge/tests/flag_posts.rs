@@ -29,12 +29,6 @@ impl FleetSource for Empty {
     fn digest(&self) -> Value {
         json!({})
     }
-    fn channel_lines(&self, _channel: &str, _since: &str) -> Vec<String> {
-        vec![]
-    }
-    fn bus_records(&self, _since: u64) -> Vec<Value> {
-        vec![]
-    }
 }
 
 #[derive(Clone)]
