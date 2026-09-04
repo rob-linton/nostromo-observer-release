@@ -15,6 +15,7 @@ mod identity;
 mod layout;
 mod mcp;
 mod model_relay;
+mod questions;
 mod registry;
 mod routes;
 mod slack;
