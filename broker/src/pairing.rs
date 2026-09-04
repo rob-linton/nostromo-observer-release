@@ -47,6 +47,15 @@ pub struct Code {
     /// The `client_id` this code bound to on first use, or `None` while unbound.
     pub bound_client: Option<String>,
     pub created_at: i64,
+    /// How the code was minted: `"term"` (the term panel) or `"cli"` (nostromo-dock).
+    /// Defaulted to `"term"` when absent so pairing.json files written before this
+    /// field deserialize cleanly (w3-flagged minted_via gap, 2026-09-04).
+    #[serde(default = "default_minted_via")]
+    pub minted_via: String,
+}
+
+fn default_minted_via() -> String {
+    "term".to_string()
 }
 
 /// A paired console.
@@ -170,9 +179,13 @@ impl PairingStore {
         label: &str,
         validity_secs: i64,
         now: i64,
+        minted_via: &str,
     ) -> String {
         self.prune(now); // bound the store; drop lapsed codes/clients (S3.2c)
         let secs = validity_secs.clamp(UNBOUND_DEFAULT_SECS, UNBOUND_MAX_SECS);
+        // Normalize to the closed set {term, cli}; anything else is treated as "term"
+        // so a malformed caller can never inject an arbitrary label into the record.
+        let via = if minted_via == "cli" { "cli" } else { "term" };
         let kid = rand_id("k_");
         self.codes.push(Code {
             kid: kid.clone(),
@@ -182,6 +195,7 @@ impl PairingStore {
             unbound_until: now + secs * 1000,
             bound_client: None,
             created_at: now,
+            minted_via: via.to_string(),
         });
         kid
     }
@@ -396,7 +410,7 @@ mod tests {
 
     fn minted() -> (PairingStore, String) {
         let mut s = PairingStore::default();
-        s.mint(&h("credA"), Scope::Control, "laptop", UNBOUND_DEFAULT_SECS, NOW);
+        s.mint(&h("credA"), Scope::Control, "laptop", UNBOUND_DEFAULT_SECS, NOW, "term");
         (s, h("credA"))
     }
 
@@ -508,10 +522,10 @@ mod tests {
         // A re-issued code for the SAME device id updates the row in place, so
         // revoke_client fully revokes (no live twin).
         let mut s = PairingStore::default();
-        s.mint(&h("c1"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW);
+        s.mint(&h("c1"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "term");
         s.consume(&h("c1"), "laptop", "l", None, NOW + 1).unwrap();
         // Operator re-issues a fresh code; the console consumes it as the SAME id.
-        s.mint(&h("c2"), Scope::Control, "l", UNBOUND_DEFAULT_SECS, NOW + 2);
+        s.mint(&h("c2"), Scope::Control, "l", UNBOUND_DEFAULT_SECS, NOW + 2, "term");
         s.consume(&h("c2"), "laptop", "l", None, NOW + 3).unwrap();
         assert_eq!(s.clients.iter().filter(|c| c.client_id == "laptop").count(), 1, "no duplicate row");
         assert_eq!(s.client("laptop").unwrap().scope, Scope::Control, "row updated to the new code");
@@ -525,7 +539,7 @@ mod tests {
         // Defensive: even if legacy data has two rows with one id, revoke hits both.
         let mut s = PairingStore::default();
         for (k, id) in [("c1", "dup"), ("c2", "dup")] {
-            s.mint(&h(k), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW);
+            s.mint(&h(k), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "term");
             // push a second row manually (pre-dedupe shape)
             s.clients.push(Client {
                 client_id: id.into(), label: "l".into(), scope: Scope::View, kid: h(k),
@@ -541,10 +555,10 @@ mod tests {
     #[test]
     fn prune_bounds_growth_but_keeps_revoked_signal() {
         let mut s = PairingStore::default();
-        s.mint(&h("stale"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW); // unbound code
-        s.mint(&h("old"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW);
+        s.mint(&h("stale"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "term"); // unbound code
+        s.mint(&h("old"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "term");
         s.consume(&h("old"), "gone", "l", None, NOW + 1).unwrap(); // bound client "gone"
-        s.mint(&h("rev"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW);
+        s.mint(&h("rev"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "term");
         s.consume(&h("rev"), "revd", "l", None, NOW + 1).unwrap();
         s.revoke_client("revd"); // revoked-but-live
 
@@ -570,9 +584,33 @@ mod tests {
     #[test]
     fn validity_is_clamped() {
         let mut s = PairingStore::default();
-        s.mint(&h("x"), Scope::View, "l", 999_999, NOW); // above max
+        s.mint(&h("x"), Scope::View, "l", 999_999, NOW, "term"); // above max
         assert_eq!(s.codes[0].unbound_until, NOW + UNBOUND_MAX_SECS * 1000);
-        s.mint(&h("y"), Scope::View, "l", 1, NOW); // below default
+        s.mint(&h("y"), Scope::View, "l", 1, NOW, "term"); // below default
         assert_eq!(s.codes[1].unbound_until, NOW + UNBOUND_DEFAULT_SECS * 1000);
+    }
+
+    #[test]
+    fn minted_via_is_recorded_and_normalized() {
+        let mut s = PairingStore::default();
+        s.mint(&h("a"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "cli");
+        s.mint(&h("b"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "term");
+        s.mint(&h("c"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "");
+        s.mint(&h("d"), Scope::View, "l", UNBOUND_DEFAULT_SECS, NOW, "garbage");
+        assert_eq!(s.codes[0].minted_via, "cli");
+        assert_eq!(s.codes[1].minted_via, "term");
+        // Anything outside {term, cli} normalizes to "term" — no arbitrary label lands.
+        assert_eq!(s.codes[2].minted_via, "term");
+        assert_eq!(s.codes[3].minted_via, "term");
+    }
+
+    #[test]
+    fn code_without_minted_via_deserializes_as_term() {
+        // A pairing.json written before the field must load cleanly (serde default).
+        let json = r#"{"codes":[{"kid":"k_x","cred_sha256":"aa","scope":"view",
+            "label":"l","unbound_until":1,"bound_client":null,"created_at":0}],
+            "clients":[]}"#;
+        let store: PairingStore = serde_json::from_str(json).expect("legacy pairing.json loads");
+        assert_eq!(store.codes[0].minted_via, "term");
     }
 }

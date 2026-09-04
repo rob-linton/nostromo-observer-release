@@ -314,12 +314,19 @@ fn require_token(headers: &HeaderMap, token: &str) -> Result<(), AppError> {
 }
 
 async fn audit_pairing(state: &AppState, kind: AuditKind, id: &str) {
+    audit_pairing_as(state, kind, "pairing", id).await;
+}
+
+/// Audit a pairing op, tagging the caller class in `caller_addr` (e.g. the mint row
+/// records `pairing:term` / `pairing:cli` so the console can attribute a code's origin
+/// without the code/cred ever being logged — G-3).
+async fn audit_pairing_as(state: &AppState, kind: AuditKind, caller: &'static str, id: &str) {
     state
         .audit
         .write(AuditRow {
             ts: String::new(),
             kind,
-            caller_addr: "pairing",
+            caller_addr: caller,
             caller_pane_id: None,
             target_pane_id: None,
             role: None,
@@ -388,6 +395,11 @@ struct MintBody {
     label: String,
     #[serde(default)]
     validity_secs: Option<i64>,
+    /// Who minted this code: `"term"` (panel, default) or `"cli"` (nostromo-dock).
+    /// The broker can't infer it — both callers hold the same mint token — so the
+    /// caller declares it (w3-flagged minted_via gap). Normalized in `mint()`.
+    #[serde(default)]
+    minted_via: Option<String>,
 }
 
 /// `POST /pairing/keys` (mint token) — mint a Docking Code. 16-byte CSPRNG cred,
@@ -417,13 +429,16 @@ async fn pairing_mint(
     let scope = body.scope;
     let now = now_millis();
     let validity = body.validity_secs.unwrap_or(crate::pairing::UNBOUND_DEFAULT_SECS);
+    // Normalize to {term, cli}; the store enforces this too, but resolve here so the
+    // audit caller_addr + the response echo the canonical value.
+    let minted_via = if body.minted_via.as_deref() == Some("cli") { "cli" } else { "term" };
     let kid = {
         // Atomic: mutate a clone, persist it, and only commit into the live store
         // on save success — so a persist failure never leaves an un-persisted code
         // that the bridge would authorize (adversarial review S3.2c).
         let mut store = state.pairing.lock().await;
         let mut trial = store.clone();
-        let kid = trial.mint(&cred_sha256, scope, &body.label, validity, now);
+        let kid = trial.mint(&cred_sha256, scope, &body.label, validity, now, minted_via);
         if trial.save().is_err() {
             return Ok(Json(json!({"ok": false, "error": "persist failed"})));
         }
@@ -438,9 +453,11 @@ async fn pairing_mint(
         pin,
         cred,
     });
-    audit_pairing(&state, AuditKind::PairingMint, &kid).await;
+    let mint_caller = if minted_via == "cli" { "pairing:cli" } else { "pairing:term" };
+    audit_pairing_as(&state, AuditKind::PairingMint, mint_caller, &kid).await;
     Ok(Json(json!({
         "ok": true, "code": code, "kid": kid, "scope": scope,
+        "minted_via": minted_via,
         "fingerprint_phrase": ci.fingerprint_phrase,
     })))
 }
@@ -610,7 +627,8 @@ async fn pairing_list(
         .codes
         .iter()
         .map(|c| json!({"kid": c.kid, "scope": c.scope, "label": c.label,
-                        "unbound_until": c.unbound_until, "bound_client": c.bound_client}))
+                        "unbound_until": c.unbound_until, "bound_client": c.bound_client,
+                        "minted_via": c.minted_via}))
         .collect();
     let clients: Vec<Value> = store
         .clients
