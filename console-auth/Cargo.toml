@@ -1,0 +1,14 @@
+[package]
+name = "console-auth"
+version = "0.1.0"
+edition = "2021"
+description = "NOSTROMO console authorization seam — scopes, fail-closed peer cache, typed bodies, byte whitelist, control-window + origin stamping (bridge today, fleetd later)"
+license = "MIT"
+
+# The security-critical middle layer extracted so the enforcement lives in one
+# reviewable place (MASTER_PLAN §9.4.2 H9, §9.8 T18). Pure logic — no async, no
+# HTTP: the bridge (w2, S4.2) and fleetd (later) supply the transport and the
+# monotonic clock; this crate decides. Kept dependency-light on purpose.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
