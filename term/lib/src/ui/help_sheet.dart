@@ -258,7 +258,7 @@ class _HelpDialog extends StatelessWidget {
   // Ctrl+Shift+<key> on Linux.
   static final List<(String, String)> _shortcuts = [
     (appShortcutLabel('T'), 'New term window'),
-    (appShortcutLabel('P'), 'Pause / resume the XO loop'),
+    (appShortcutLabel('P'), 'Hard-pause this crew pane (⏸ · XO skips it)'),
     (appShortcutLabel('B'), 'Cycle sidebar: docked → fullscreen → hidden'),
     (appShortcutLabel('S'), 'Hold this pane (orchestrator skips it)'),
     (appShortcutLabel('K'), 'Crew slots — add/remove crew dirs (XO)'),

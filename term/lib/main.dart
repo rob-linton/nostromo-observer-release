@@ -1649,7 +1649,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         'get_pane_status, read_screen) to see what each worker is doing right '
         'now; (5) reconcile what you find, update ORCHESTRATOR_STATUS.md, then '
         'resume management by restarting the loops: run /orchestrate then '
-        '/loop 5m /tick (and /super-orchestrate + /loop 1h /super-tick if it was '
+        '/loop 10m /tick (and /super-orchestrate + /loop 1h /super-tick if it was '
         'running). Do not skip the disk read — your in-memory plan is gone.';
   }
 
