@@ -1,0 +1,85 @@
+// ranking — the FLEET card order for the console (§9.4.3 ATTENTION + §9.7 FLEET).
+//
+// A pure ES module: derive a ship's most-severe condition (0 highest → 3 info),
+// then sort cards attention-first, then by summary age (staler surfaces), then
+// nickname. The browser FLEET screen and `node --test` both import it; no DOM.
+//
+// The severity taxonomy is §9.4.3's, verbatim:
+//   0  ship offline · broker offline · XO off · XO hung · unpaired
+//   1  each operator item · each open -ask question · escalations · a worker in error
+//   2  XO stalled · summary stale · usage >=90% · intent violated · worker stuck/permission
+//   3  plan done & awaiting a new plan · new console paired · a human typing on a crew pane
+//
+// A ship carries whatever S5.2 populates; every field is optional and defaulted,
+// so a half-known ship (only health + nickname) still ranks sensibly.
+
+export const SEVERITY = { CRITICAL: 0, HIGH: 1, WARN: 2, INFO: 3, NONE: 99 };
+
+/** Every triggered (severity, reason) for a ship — the ATTENTION detail. */
+export function severityReasons(ship) {
+  const r = [];
+  const health = ship.health || {};
+  const kind = health.kind;
+
+  // --- severity 0 ---
+  if (kind === 'LinkLost') r.push({ severity: 0, reason: 'ship offline' });
+  if (kind === 'Unpaired') r.push({ severity: 0, reason: 'unpaired' });
+  if (kind === 'Degraded' && health.brokerOffline) r.push({ severity: 0, reason: 'broker offline' });
+  if (ship.xo === 'off') r.push({ severity: 0, reason: 'XO off' });
+  if (ship.xo === 'hung') r.push({ severity: 0, reason: 'XO hung' });
+
+  // --- severity 1 ---
+  const operatorItems = ship.operatorItems || 0;
+  if (operatorItems > 0) r.push({ severity: 1, reason: `${operatorItems} operator item(s)` });
+  const openQuestions = ship.openQuestions || 0;
+  if (openQuestions > 0) r.push({ severity: 1, reason: `${openQuestions} open question(s)` });
+  if ((ship.escalations || 0) > 0) r.push({ severity: 1, reason: 'escalations' });
+  if (countWorkers(ship, 'error') > 0) r.push({ severity: 1, reason: 'worker in error' });
+
+  // --- severity 2 ---
+  if (ship.xo === 'stalled') r.push({ severity: 2, reason: 'XO stalled' });
+  if (ship.summaryStale) r.push({ severity: 2, reason: 'summary stale' });
+  if ((ship.usagePct ?? 0) >= 90) r.push({ severity: 2, reason: 'usage >=90%' });
+  if (ship.intentViolated) r.push({ severity: 2, reason: 'intent violated' });
+  if (countWorkers(ship, 'stuck') + countWorkers(ship, 'permission') > 0)
+    r.push({ severity: 2, reason: 'worker stuck / at a permission prompt' });
+
+  // --- severity 3 (info) ---
+  if (ship.xo === 'plan_done' || ship.planDone) r.push({ severity: 3, reason: 'plan done, awaiting a new plan' });
+  if (ship.newConsolePaired) r.push({ severity: 3, reason: 'new console paired' });
+  if (countWorkers(ship, 'human_typing') > 0) r.push({ severity: 3, reason: 'human typing on a crew pane' });
+
+  // Any explicit alerts the model already carries.
+  for (const a of ship.alerts || []) {
+    if (typeof a.severity === 'number') r.push({ severity: a.severity, reason: a.kind || 'alert' });
+  }
+  return r;
+}
+
+function countWorkers(ship, state) {
+  return (ship.workers || []).filter((w) => w && w.state === state).length;
+}
+
+/** The most-severe condition for a ship (0 highest). SEVERITY.NONE if nothing. */
+export function deriveSeverity(ship) {
+  const reasons = severityReasons(ship);
+  if (reasons.length === 0) return SEVERITY.NONE;
+  return reasons.reduce((min, x) => Math.min(min, x.severity), SEVERITY.NONE);
+}
+
+/** Card order: attention-first (severity asc), then summary age (staler first),
+ *  then nickname (asc). Total and stable-ish; ties fall through to nickname. */
+export function compareCards(a, b) {
+  const sa = deriveSeverity(a);
+  const sb = deriveSeverity(b);
+  if (sa !== sb) return sa - sb; // 0 (critical) sorts before 3 (info) before NONE
+  const ageA = a.summaryAgeMs ?? -1;
+  const ageB = b.summaryAgeMs ?? -1;
+  if (ageA !== ageB) return ageB - ageA; // older summary first (more noteworthy)
+  return String(a.nickname || '').localeCompare(String(b.nickname || ''));
+}
+
+/** Return a new array of ships in FLEET card order. Does not mutate the input. */
+export function rankFleet(ships) {
+  return [...ships].sort(compareCards);
+}
