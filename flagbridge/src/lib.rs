@@ -26,6 +26,7 @@
 //!   and nk1 PREVIEW live as `node --test` JS modules under `viewer/` in a sibling change.
 
 pub mod adapter;
+pub mod audit;
 pub mod bridge_adapter;
 pub mod fleet;
 pub mod model;
@@ -36,6 +37,7 @@ pub use adapter::{
     AdapterCaps, AdapterError, AttachHint, ConnectError, ControlKey, HarnessAdapter, HarnessEvent,
     InputOpts, Origin, PaneRef, Rejection, StreamKind,
 };
+pub use audit::{payload_blake3, AuditKind, AuditLog, AuditRow};
 pub use bridge_adapter::{BackoffConfig, BridgeAdapter, BridgeConfig};
 pub use fleet::{
     attention_of, controller_pane, derive_health, derive_xo_state, Alert, AlertDiff, AlertKind,
