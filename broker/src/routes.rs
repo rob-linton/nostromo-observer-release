@@ -343,11 +343,16 @@ async fn pairing_mint(
     let now = now_millis();
     let validity = body.validity_secs.unwrap_or(crate::pairing::UNBOUND_DEFAULT_SECS);
     let kid = {
+        // Atomic: mutate a clone, persist it, and only commit into the live store
+        // on save success — so a persist failure never leaves an un-persisted code
+        // that the bridge would authorize (adversarial review S3.2c).
         let mut store = state.pairing.lock().await;
-        let kid = store.mint(&cred_sha256, scope, &body.label, validity, now);
-        if store.save().is_err() {
+        let mut trial = store.clone();
+        let kid = trial.mint(&cred_sha256, scope, &body.label, validity, now);
+        if trial.save().is_err() {
             return Ok(Json(json!({"ok": false, "error": "persist failed"})));
         }
+        *store = trial;
         kid
     };
     let code = nostromo_wire::encode(&nostromo_wire::DockingCode {
@@ -394,10 +399,17 @@ async fn pairing_consume(
     let cred_sha256 = hex::encode(Sha256::digest(&cred_bytes));
     let now = now_millis();
     let outcome = {
+        // Atomic: bind on a clone, persist, commit only on save success — a 503
+        // then truthfully means nothing was kept in memory OR on disk (no
+        // split-brain where the bridge authorizes an un-persisted binding; S3.2c).
         let mut store = state.pairing.lock().await;
-        let r = store.consume(&cred_sha256, &body.client_id, &body.client_label, body.source_ip.as_deref(), now);
-        if r.is_ok() && store.save().is_err() {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "error": "persist failed"})));
+        let mut trial = store.clone();
+        let r = trial.consume(&cred_sha256, &body.client_id, &body.client_label, body.source_ip.as_deref(), now);
+        if r.is_ok() {
+            if trial.save().is_err() {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "error": "persist failed"})));
+            }
+            *store = trial;
         }
         r
     };
@@ -442,15 +454,17 @@ async fn pairing_renew(
     let now = now_millis();
     let (scope, expires_at) = {
         let mut store = state.pairing.lock().await;
-        let scope = match store.client(&id) {
+        let mut trial = store.clone();
+        let scope = match trial.client(&id) {
             Some(c) => c.scope,
             None => return Ok(Json(json!({"ok": false, "error": "unknown-client"}))),
         };
-        match store.renew(&id, &cred_sha256, now) {
+        match trial.renew(&id, &cred_sha256, now) {
             Ok(exp) => {
-                if store.save().is_err() {
+                if trial.save().is_err() {
                     return Ok(Json(json!({"ok": false, "error": "persist failed"})));
                 }
+                *store = trial;
                 (scope, exp)
             }
             Err(e) => return Ok(Json(json!({"ok": false, "error": e}))),
@@ -484,9 +498,13 @@ async fn pairing_control_window(
     require_token(&headers, &state.mint_token)?;
     let now = now_millis();
     let mut store = state.pairing.lock().await;
-    match store.set_control_window(&body.client_id, body.hours, now) {
+    let mut trial = store.clone();
+    match trial.set_control_window(&body.client_id, body.hours, now) {
         Ok(until) => {
-            let _ = store.save();
+            if trial.save().is_err() {
+                return Ok(Json(json!({"ok": false, "error": "persist failed"})));
+            }
+            *store = trial;
             drop(store);
             audit_pairing(&state, AuditKind::ControlWindow, &body.client_id).await;
             Ok(Json(json!({"ok": true, "control_window_until": until})))
@@ -537,8 +555,13 @@ async fn pairing_revoke_code(
     require_token(&headers, &state.token)?;
     let removed = {
         let mut store = state.pairing.lock().await;
-        let r = store.revoke_code(&kid);
-        let _ = store.save();
+        let mut trial = store.clone();
+        let r = trial.revoke_code(&kid);
+        // A revoke MUST persist — else a restart un-revokes it (S3.2c).
+        if trial.save().is_err() {
+            return Ok(Json(json!({"ok": false, "error": "persist failed"})));
+        }
+        *store = trial;
         r
     };
     audit_pairing(&state, AuditKind::PairingRevoke, &kid).await;
@@ -555,8 +578,12 @@ async fn pairing_revoke_client(
     require_token(&headers, &state.token)?;
     let removed = {
         let mut store = state.pairing.lock().await;
-        let r = store.revoke_client(&id);
-        let _ = store.save();
+        let mut trial = store.clone();
+        let r = trial.revoke_client(&id);
+        if trial.save().is_err() {
+            return Ok(Json(json!({"ok": false, "error": "persist failed"})));
+        }
+        *store = trial;
         r
     };
     audit_pairing(&state, AuditKind::PairingRevoke, &id).await;
