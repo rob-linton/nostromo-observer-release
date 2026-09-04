@@ -177,6 +177,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "nostromo-headless",
  "nostromo-wire",
  "rand 0.8.6",
  "rcgen",
@@ -1089,6 +1090,16 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "nostromo-headless"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
