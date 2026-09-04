@@ -195,7 +195,7 @@ impl FlagBridgeMcp {
         &self,
         Parameters(a): Parameters<PostFlagArgs>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(ok(self.tools.post_flag(&a.text, now_ms())))
+        Ok(ok(self.tools.post_flag(&a.text, now_ms()).await))
     }
 
     #[tool(
@@ -205,7 +205,7 @@ impl FlagBridgeMcp {
         &self,
         Parameters(a): Parameters<PostBusArgs>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(ok(self.tools.post_bus(&a.text, now_ms())))
+        Ok(ok(self.tools.post_bus(&a.text, now_ms()).await))
     }
 
     #[tool(

@@ -185,10 +185,24 @@ impl HubAudit {
     }
 }
 
+/// The console's Slack sink for the Flag XO's OWN posts (§9.4.4 §7): a `[FLAG]` status
+/// line to `#nostromo-fleet-inform`, a peer record to `#nostromo-bus`. Backed by the
+/// console's own Slack app (`~/.nostromo-review-flag/slack.token`, S5.6); when absent the posts
+/// are audit-only (`delivered:false`) so tests + a no-Slack clone still run.
+pub struct FlagBridgeSlack {
+    pub slack: nostromo_slack::Slack,
+    /// `#nostromo-fleet-inform` — where `post_flag` delivers.
+    pub inform: String,
+    /// `#nostromo-bus` — where `post_bus` delivers (peer `src=flag`).
+    pub bus: String,
+}
+
 /// The `flag-bridge` tool surface the Flag XO calls. In tier (i) every `verb()` is
 /// refused; the read tools + status posts are the whole capability.
 pub struct FlagBridgeTools {
     source: std::sync::Arc<dyn FleetSource>,
+    /// The console's Slack sink; `None` → posts are audit-only (tests / no-Slack clone).
+    slack: Option<FlagBridgeSlack>,
     pub lease: Mutex<FleetLease>,
     pub audit: Mutex<HubAudit>,
     bus_posts_this_tick: Mutex<usize>,
@@ -200,12 +214,20 @@ impl FlagBridgeTools {
     pub fn new(source: std::sync::Arc<dyn FleetSource>, dir: PathBuf) -> Self {
         FlagBridgeTools {
             source,
+            slack: None,
             lease: Mutex::new(FleetLease::default()),
             audit: Mutex::new(HubAudit::new(dir.join("hub-audit"))),
             bus_posts_this_tick: Mutex::new(0),
             fleet_state: dir.join("FLEET_STATUS.md"),
             fleet_plan: dir.join("FLEET_PLAN.md"),
         }
+    }
+
+    /// Attach the console's Slack sink so `post_flag`/`post_bus` actually deliver
+    /// (the live serve path; [`new`](Self::new) alone leaves them audit-only).
+    pub fn with_slack(mut self, sink: FlagBridgeSlack) -> Self {
+        self.slack = Some(sink);
+        self
     }
 
     pub fn list_harnesses(&self, now_ms: i64) -> Value {
@@ -254,27 +276,47 @@ impl FlagBridgeTools {
         json!({ "records": self.source.bus_records(since) })
     }
 
-    /// A `🚩` status post (tier i: allowed for the on-station line / status).
-    pub fn post_flag(&self, text: &str, now_ms: i64) -> Value {
+    /// A `[FLAG]` status post to `#nostromo-fleet-inform` (§9.4.4 §7): the on-station
+    /// line, DARK/STALE alerts, the shed notice. Delivers through the console's Slack
+    /// app (prefixed `🛰️ [FLAG]`); audit-only (`delivered:false`) when no sink is wired.
+    pub async fn post_flag(&self, text: &str, now_ms: i64) -> Value {
+        // Drop the audit guard before any await (std Mutex must not cross .await).
         self.audit
             .lock()
             .unwrap()
             .append("post_flag", json!({ "len": text.len() }), now_ms);
-        json!({ "ok": true, "posted": "flag" })
+        let Some(sink) = &self.slack else {
+            return json!({ "ok": true, "posted": "flag", "delivered": false });
+        };
+        let body = format!("🛰️ [FLAG] {text}");
+        match sink.slack.post_message(&sink.inform, &body).await {
+            Ok(_) => json!({ "ok": true, "posted": "flag", "delivered": true }),
+            Err(e) => json!({ "ok": false, "posted": "flag", "delivered": false, "error": e }),
+        }
     }
 
-    /// A `#nostromo-bus` post — capped at ≤2 per fleet-tick (§9.4.4).
-    pub fn post_bus(&self, text: &str, now_ms: i64) -> Value {
-        let mut n = self.bus_posts_this_tick.lock().unwrap();
-        if *n >= MAX_BUS_POSTS_PER_TICK {
-            return json!({ "ok": false, "refused": "bus-post-rate" });
+    /// A `#nostromo-bus` post as peer `src=flag` — capped at ≤2 per fleet-tick (§9.4.4).
+    /// Delivers through the console's Slack app; audit-only when no sink is wired.
+    pub async fn post_bus(&self, text: &str, now_ms: i64) -> Value {
+        // Scope the counter guard so it is dropped before the await.
+        {
+            let mut n = self.bus_posts_this_tick.lock().unwrap();
+            if *n >= MAX_BUS_POSTS_PER_TICK {
+                return json!({ "ok": false, "refused": "bus-post-rate" });
+            }
+            *n += 1;
         }
-        *n += 1;
         self.audit
             .lock()
             .unwrap()
             .append("post_bus", json!({ "len": text.len() }), now_ms);
-        json!({ "ok": true, "posted": "bus" })
+        let Some(sink) = &self.slack else {
+            return json!({ "ok": true, "posted": "bus", "delivered": false });
+        };
+        match sink.slack.post_message(&sink.bus, text).await {
+            Ok(_) => json!({ "ok": true, "posted": "bus", "delivered": true }),
+            Err(e) => json!({ "ok": false, "posted": "bus", "delivered": false, "error": e }),
+        }
     }
 
     /// Reset the per-fleet-tick counters (the driver calls this at each tick start).
@@ -439,19 +481,20 @@ mod tests {
         assert_eq!(lines[1], "plain peer text");
     }
 
-    #[test]
-    fn post_bus_is_capped_at_two_per_fleet_tick() {
+    #[tokio::test]
+    async fn post_bus_is_capped_at_two_per_fleet_tick() {
         let dir = tempfile::tempdir().unwrap();
         let t = tools(dir.path(), vec![], vec![]);
-        assert_eq!(t.post_bus("a", 1)["ok"], true);
-        assert_eq!(t.post_bus("b", 1)["ok"], true);
+        // No Slack sink → audit-only (delivered:false), but the ≤2/tick cap still holds.
+        assert_eq!(t.post_bus("a", 1).await["ok"], true);
+        assert_eq!(t.post_bus("b", 1).await["ok"], true);
         assert_eq!(
-            t.post_bus("c", 1)["refused"],
+            t.post_bus("c", 1).await["refused"],
             "bus-post-rate",
             "third refused"
         );
         t.begin_fleet_tick();
-        assert_eq!(t.post_bus("d", 1)["ok"], true, "reset next tick");
+        assert_eq!(t.post_bus("d", 1).await["ok"], true, "reset next tick");
     }
 
     #[test]

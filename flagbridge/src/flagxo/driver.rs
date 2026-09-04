@@ -226,7 +226,7 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>) -> anyhow::Result<()>
                 }
                 DriverAction::Alert(msg) => tracing::warn!("{msg}"),
                 DriverAction::PostOffStation(msg) => {
-                    let _ = tools.post_flag(&msg, now);
+                    let _ = tools.post_flag(&msg, now).await;
                 }
                 _ => {}
             }

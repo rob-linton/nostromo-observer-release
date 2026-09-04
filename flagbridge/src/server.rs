@@ -71,6 +71,9 @@ pub struct FlagbridgeConfig {
     /// (and a Slack token present in `dir`) for the digest task to run.
     pub slack_ask: Option<String>,
     pub slack_inform: Option<String>,
+    /// `#nostromo-bus` channel (name or id) for the Flag XO's `post_bus` + the fleet
+    /// lease (§9.4.4). Defaults to `nostromo-bus` when the Slack sink is wired.
+    pub slack_bus: Option<String>,
     /// The bearer token guarding the flag-bridge `/mcp` endpoint (S8.4 live). The flagxo
     /// `.mcp.json` presents it as `Authorization: Bearer <token>`. Generated + logged if
     /// unset (mirrors the console password); the flagxo session env must carry the same
@@ -106,6 +109,9 @@ impl FlagbridgeConfig {
         let slack_inform = std::env::var("FLAGBRIDGE_FLEET_INFORM")
             .ok()
             .filter(|s| !s.is_empty());
+        let slack_bus = std::env::var("FLAGBRIDGE_FLEET_BUS")
+            .ok()
+            .filter(|s| !s.is_empty());
         let mcp_token = match std::env::var("FLAGBRIDGE_MCP_TOKEN") {
             Ok(t) if !t.is_empty() => t,
             _ => {
@@ -123,6 +129,7 @@ impl FlagbridgeConfig {
             client_id,
             slack_ask,
             slack_inform,
+            slack_bus,
             mcp_token,
         }
     }
@@ -754,7 +761,7 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
         (true, Some(ask), Some(inform)) => {
             tokio::spawn(digest_task(
                 manager.clone(),
-                DigestPoster::new(slack, ask, inform),
+                DigestPoster::new(slack.clone(), ask, inform),
             ));
             tracing::info!("Fleet-Inbox digest poster started");
         }
@@ -769,7 +776,26 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
     // headless driver later (one fleet lease, one hash-chained audit, one per-tick
     // counter set). The console IS the live FleetSource.
     let fleet_source: Arc<dyn FleetSource> = manager.clone();
-    let tools = Arc::new(FlagBridgeTools::new(fleet_source, cfg.dir.clone()));
+    let mut tools = FlagBridgeTools::new(fleet_source, cfg.dir.clone());
+    // Wire the console's Slack sink so post_flag/post_bus actually deliver (§9.4.4 §7):
+    // [FLAG] status → #nostromo-fleet-inform, peer records + fleet lease → #nostromo-bus.
+    if slack.enabled() {
+        if let Some(inform) = cfg.slack_inform.clone() {
+            let bus = cfg
+                .slack_bus
+                .clone()
+                .unwrap_or_else(|| "nostromo-bus".to_string());
+            tools = tools.with_slack(crate::flagxo::FlagBridgeSlack {
+                slack: slack.clone(),
+                inform,
+                bus,
+            });
+            tracing::info!("flag-bridge Slack sink wired (post_flag/post_bus deliver)");
+        } else {
+            tracing::info!("Slack present but FLEET_INFORM unset — post_flag/post_bus audit-only");
+        }
+    }
+    let tools = Arc::new(tools);
     // The flag-bridge MCP (`/mcp`, bearer-authed) alongside the browser console: the
     // Flag XO session dials it; the human viewer uses the cookie-gated `/api/*`.
     tracing::info!("flag-bridge MCP mounted at /mcp (bearer FLAGBRIDGE_MCP_TOKEN)");
