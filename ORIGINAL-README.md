@@ -8,9 +8,10 @@ parallel**, on macOS or Linux. It has two independent stacks that share this rep
    live state with audio + visual alerts. Read-only; it never touches your sessions.
 2. **Orchestrator (v2)** — an active pty broker + terminal app. Each terminal
    window forks a pty and runs `claude` inside it, so the broker can both read every
-   byte and inject keystrokes. A **controller** session drives the fleet on a loop
-   (`/tick`), keeping worker panes moving, coordinating cross-worker git pulls, and
-   self-healing common stalls.
+   byte and inject keystrokes. An **XO** session (the per-harness controller; wire
+   role `controller`) drives the fleet on a loop (`/tick`), keeping the **Crew**
+   (worker) panes moving, coordinating cross-Crew git pulls, and self-healing
+   common stalls.
 
 You can run either stack alone. `./startup.sh` brings up the v2 stack (broker +
 observerd daemon + one terminal + remote bridge) in one command.
@@ -122,7 +123,7 @@ manual step. A fresh clone needs the following to exist locally:
 | File / thing | How it's created | Manual step? |
 |---|---|---|
 | `~/.observer-term/token` (32-byte hex, chmod 600) | broker mints it on first `./broker/startup.sh` | **No** — automatic |
-| `OBSERVER_TERM_TOKEN` in the controller pty env | term injects it from the token file so `.mcp.json` resolves | **No** — automatic |
+| `OBSERVER_TERM_TOKEN` in the XO pty env | term injects it from the token file so `.mcp.json` resolves | **No** — automatic |
 | `~/.observer/events.db` (+ `-wal`/`-shm`, chmod 600) | observerd creates it from `backend/migrations/0001_init.sql` | **No** — automatic |
 | observerd hooks in `~/.claude/settings.json` | `cd backend && cargo run -- install-hooks` (atomic deep-merge; never rewrites your own blocks) | **Yes** — one command |
 | `MASTER_PLAN.md` / `ORCHESTRATOR_STATUS.md` | `cp` from the tracked `*.example.md`; the orchestrator maintains them after | **Yes** — seed once |
@@ -171,7 +172,7 @@ safe localhost default, so a fresh clone needs no `.env` at all**.
     it, but you can skip that stack).
 - **Never commit a real `bridge/.env`** — it's gitignored; keep your password out of
   git and out of any zip/rsync copy of the repo.
-- Worker panes have **no MCP access** — only the controller can inject. See
+- Crew panes have **no MCP access** — only the XO can inject. See
   `SECURITY.md` for the full threat model, guard precedence, and the fleet-wide
   bus-sidebar visibility trade-off.
 
@@ -179,9 +180,9 @@ safe localhost default, so a fresh clone needs no `.env` at all**.
 
 ## Using the orchestrator
 
-Add worker directories and start a controller from the terminal app's launch
-screen (**Add worker slot** / **Start controller**), or let `startup.sh` open
-one. In the **controller** window's Claude session:
+Add Crew directories and start the XO from the terminal app's launch
+screen (**Add crew slot** / **Start XO**), or let `startup.sh` open
+one. In the **XO** (controller) window's Claude session:
 
 ```
 /orchestrate                 # start the reactive loop (runs /tick on an interval)
@@ -189,17 +190,17 @@ one. In the **controller** window's Claude session:
 ```
 
 - `/tick` — one reactive pass over every pane: reads screens, keeps idle/stuck panes
-  moving, coordinates cross-worker git pulls, rewrites `ORCHESTRATOR_STATUS.md`.
+  moving, coordinates cross-Crew git pulls, rewrites `ORCHESTRATOR_STATUS.md`.
 - `/super-tick` — hourly deep pass: re-reads the master plan, audits plan-fidelity,
   writes coordination hints the next `/tick` consumes.
-- `/nostromo-watchdog` — broker + controller self-healing loop (bounces a dead
-  broker, un-sticks the controller); run it on its own `/loop`.
+- `/nostromo-watchdog` — broker + XO self-healing loop (bounces a dead
+  broker, un-sticks the XO); run it on its own `/loop`.
 - `/orchestrate-stop` / `/super-orchestrate-stop` — stop the loops (workers keep
   running; you can take over typing directly).
 - `/pause <label>` / `/unpause <label>`, `/send <label> <text>`, `/control <label>
   <key>`, `/status`, `/report` — manual controls and status.
 
-Drop into any worker window and type directly — the term marks you "user-active" for
+Drop into any Crew window and type directly — the term marks you "user-active" for
 60 s and `/tick` leaves that pane alone until you stop.
 
 ---
@@ -288,7 +289,7 @@ pkill -x nostromo-broker ; pkill -x nostromo-observer \
   what GNOME Terminal / Konsole / xfce4-terminal use for the same reason. The
   on-screen shortcut bar relabels itself per platform. See `term/lib/src/shortcuts.dart`.
 - **Dock icon → window icon.** Linux has no per-window dock icon, so `setDockIcon`
-  sets the window/taskbar icon (amber = controller, green = worker) — the same
+  sets the window/taskbar icon (amber = XO, green = Crew) — the same
   at-a-glance role cue in the switcher.
 - **Fonts.** `Menlo` is macOS-only; the sidebar falls back to DejaVu/Liberation Sans
   Mono via `term/lib/src/ui/mono_font.dart`. This matters because the NOSTROMO-LINK
