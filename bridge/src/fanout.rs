@@ -57,6 +57,32 @@ pub struct PaneSummary {
     /// a headless worker; absent for pty panes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headless_state: Option<String>,
+
+    // --- S2.5 / H6 roster fields (passed through from the broker's
+    // `pane_summary_json` so the Flag Bridge console can render the fleet cards).
+    // `cwd`, `visible`, `started_at_ms` already ship in the broker roster today;
+    // `topic`, `model` arrive with the broker's H6; `console_active_by` with H7.
+    // All optional + skip-if-none so an older broker (or a not-yet-H6 broker)
+    // simply omits them rather than the bridge inventing values. ---
+    /// The pane's working directory (which repo/clone it drives).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The orchestrator's one-line topic for the pane (H6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// The pane's selected model, e.g. `claude-opus-4-8` (H6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether the pane's term window is visible on the wall.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// Pane start time (epoch ms) — drives an uptime badge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    /// The label of the console currently holding this pane's driver lease, if
+    /// any (H7). `/tick` treats a `console_active` pane like `user_active`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_active_by: Option<String>,
 }
 
 /// Recent bytes + a monotonic version. `seq` is bumped on every reset/append
@@ -143,6 +169,20 @@ fn parse_summary(v: &serde_json::Value) -> Option<PaneSummary> {
         headless: v.get("headless").and_then(|x| x.as_bool()).unwrap_or(false),
         headless_state: v
             .get("headless_state")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        // S2.5 / H6 passthrough — tolerant of absence (older / pre-H6 broker).
+        cwd: v.get("cwd").and_then(|x| x.as_str()).map(str::to_string),
+        topic: v.get("topic").and_then(|x| x.as_str()).map(str::to_string),
+        model: v.get("model").and_then(|x| x.as_str()).map(str::to_string),
+        visible: v.get("visible").and_then(|x| x.as_bool()),
+        started_at_ms: v.get("started_at_ms").and_then(|x| x.as_i64()),
+        // The broker roster key is `console_active_by` (S2.5); accept the H7
+        // pane-field name `console_active_client` as a fallback so the bridge is
+        // robust to whichever name the broker's H6/H7 lands with.
+        console_active_by: v
+            .get("console_active_by")
+            .or_else(|| v.get("console_active_client"))
             .and_then(|x| x.as_str())
             .map(str::to_string),
     })
@@ -421,4 +461,64 @@ async fn send_initial(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_summary_passes_through_h6_roster_fields() {
+        // A broker roster row carrying the S2.5 / H6 fields.
+        let v = json!({
+            "pane_id": "p-1",
+            "label": "w2",
+            "role": "worker",
+            "ready": true,
+            "cwd": "/home/reviewer/src/cso-w2",
+            "topic": "bridge + shared crates",
+            "model": "claude-opus-4-8",
+            "visible": true,
+            "started_at_ms": 1_725_000_000_000i64,
+            "console_active_by": "captain-laptop"
+        });
+        let s = parse_summary(&v).expect("parse");
+        assert_eq!(s.cwd.as_deref(), Some("/home/reviewer/src/cso-w2"));
+        assert_eq!(s.topic.as_deref(), Some("bridge + shared crates"));
+        assert_eq!(s.model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(s.visible, Some(true));
+        assert_eq!(s.started_at_ms, Some(1_725_000_000_000));
+        assert_eq!(s.console_active_by.as_deref(), Some("captain-laptop"));
+
+        // The fields round-trip through the browser-facing JSON.
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(out["topic"], "bridge + shared crates");
+        assert_eq!(out["model"], "claude-opus-4-8");
+        assert_eq!(out["console_active_by"], "captain-laptop");
+    }
+
+    #[test]
+    fn parse_summary_tolerates_pre_h6_broker() {
+        // An older broker roster row with none of the new fields.
+        let v = json!({ "pane_id": "p-2", "label": "old", "role": "controller", "ready": false });
+        let s = parse_summary(&v).expect("parse");
+        assert!(s.cwd.is_none() && s.topic.is_none() && s.model.is_none());
+        assert!(s.visible.is_none() && s.started_at_ms.is_none() && s.console_active_by.is_none());
+        // Absent optionals are OMITTED from the wire, not sent as null.
+        let out = serde_json::to_value(&s).unwrap();
+        assert!(out.get("topic").is_none(), "absent field must be omitted");
+        assert!(out.get("model").is_none());
+        assert!(out.get("console_active_by").is_none());
+    }
+
+    #[test]
+    fn parse_summary_console_active_client_fallback() {
+        // The H7 pane-field name is accepted as a fallback for console_active_by.
+        let v = json!({
+            "pane_id": "p-3", "label": "w1", "role": "worker",
+            "console_active_client": "phone"
+        });
+        let s = parse_summary(&v).expect("parse");
+        assert_eq!(s.console_active_by.as_deref(), Some("phone"));
+    }
 }
