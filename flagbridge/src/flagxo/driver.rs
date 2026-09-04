@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nostromo_headless::{HeadlessEvent, HeadlessSession};
 
-use super::FlagBridgeTools;
+use super::{FlagBridgeTools, LEASE_TTL_MS};
 
 /// `/fleet-tick` every 30 min, `/fleet-review` every 4 h (§9.4.4, operator decision).
 pub const FLEET_TICK_MS: i64 = 30 * 60 * 1000;
@@ -97,6 +97,9 @@ pub struct FlagXoDriver {
     last_respawn_ms: i64,
     shed: bool,
     lease_read: bool,
+    /// A DIFFERENT Flag Bridge holds a live fleet lease → this bridge stays observe-only
+    /// (§9.4.4 / T15), even after it has read the lease.
+    observe_only_peer: bool,
     /// Verbs queued by the flagxo (always empty in tier i — verbs are refused); on a
     /// shed they are abandoned and never re-sent on restart (§9.4.4).
     queued_verbs: Vec<String>,
@@ -113,6 +116,7 @@ impl FlagXoDriver {
             last_respawn_ms: 0,
             shed: false,
             lease_read: false,
+            observe_only_peer: false,
             queued_verbs: Vec::new(),
         }
     }
@@ -120,9 +124,29 @@ impl FlagXoDriver {
     pub fn mark_lease_read(&mut self) {
         self.lease_read = true;
     }
-    /// Observe-only until the fleet lease has been read once (§9.4.4).
+    /// May this bridge dispatch a fleet-tick turn? Observe-only until the fleet lease has
+    /// been read once (§9.4.4) AND no peer Flag Bridge holds a live lease.
     pub fn can_act(&self) -> bool {
-        self.lease_read
+        self.lease_read && !self.observe_only_peer
+    }
+
+    /// Sync the fleet lease off `#nostromo-bus` (§9.4.4 / T15). If a DIFFERENT bridge
+    /// holds a still-live lease, stay observe-only; otherwise acquire/renew it. Either
+    /// way the lease has now been READ once, lifting the observe-only-until-read gate.
+    /// Returns whether this bridge may act. No `claude` needed — testable directly.
+    pub async fn sync_lease(&mut self, tools: &FlagBridgeTools, me: &str, now_ms: i64) -> bool {
+        let r = tools.read_lease(me, now_ms).await;
+        self.lease_read = true;
+        if r.get("live_peer")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            self.observe_only_peer = true;
+            return false;
+        }
+        tools.acquire_lease(me, now_ms).await;
+        self.observe_only_peer = false;
+        true
     }
     pub fn is_shed(&self) -> bool {
         self.shed
@@ -203,18 +227,32 @@ impl FlagXoDriver {
 }
 
 /// The live loop: spawn the `flagxo` headless session and drive it on the cadence.
-/// Needs a real `claude` in `cwd` (the operator's `flagxo` home, S8.5). Returns on a
-/// fatal spawn error; otherwise runs until the process is dropped.
-pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>) -> anyhow::Result<()> {
+/// Needs a real `claude` in `cwd` (the operator's `flagxo` home, S8.5). `flag_id` is this
+/// bridge's stable fleet-lease holder id. Returns on a fatal spawn error; otherwise runs
+/// until the process is dropped.
+pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> anyhow::Result<()> {
     let mut driver = FlagXoDriver::new(now_ms());
     let mut session = HeadlessSession::spawn(&cwd, false).await?;
     let mut last_timer = now_ms();
+    // Seed so the fleet lease is synced on the FIRST iteration (before any turn fires),
+    // then renewed every TTL/2 (5-min TTL → ~2.5 min) so it never lapses between ticks.
+    let mut last_lease = now_ms() - LEASE_TTL_MS;
 
     // A 1 s event poll interleaved with a 30 s cadence check — this avoids holding an
     // `events.recv()` borrow across a `send_turn` (both need `&mut session`).
     loop {
         let now = now_ms();
-        if now - last_timer >= 30_000 {
+
+        // Observe-only until the fleet lease is read once; a peer's live lease keeps this
+        // bridge observe-only (§9.4.4 / T15).
+        if now - last_lease >= LEASE_TTL_MS / 2 {
+            last_lease = now;
+            driver.sync_lease(&tools, &flag_id, now).await;
+        }
+
+        // Gate the cadence on the lease: no fleet-tick turn is dispatched while
+        // observe-only (lease unread, or a peer Flag Bridge holds a live lease).
+        if now - last_timer >= 30_000 && driver.can_act() {
             last_timer = now;
             match driver.on_timer(now) {
                 DriverAction::SendTurn(cmd) => {

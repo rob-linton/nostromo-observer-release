@@ -79,6 +79,13 @@ pub struct FlagbridgeConfig {
     /// unset (mirrors the console password); the flagxo session env must carry the same
     /// value as `FLAGBRIDGE_MCP_TOKEN`.
     pub mcp_token: String,
+    /// The Flag XO runtime home (cwd for the headless `claude`, laid down by
+    /// `install-flagxo-home.sh`). `None` → the driver is NOT launched (the console + MCP
+    /// still serve). S8.5 (the operator `flagxo` login) sets it.
+    pub flagxo_home: Option<String>,
+    /// Launch the Flag XO headless driver (needs `flagxo_home` + a real `claude`). Off by
+    /// default so the console runs standalone until the operator opts in.
+    pub flagxo_enable: bool,
 }
 
 impl FlagbridgeConfig {
@@ -122,6 +129,13 @@ impl FlagbridgeConfig {
                 t
             }
         };
+        let flagxo_home = std::env::var("FLAGBRIDGE_FLAGXO_HOME")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let flagxo_enable = matches!(
+            std::env::var("FLAGBRIDGE_FLAGXO").ok().as_deref(),
+            Some("1") | Some("true")
+        );
         FlagbridgeConfig {
             bind,
             dir,
@@ -131,6 +145,8 @@ impl FlagbridgeConfig {
             slack_inform,
             slack_bus,
             mcp_token,
+            flagxo_home,
+            flagxo_enable,
         }
     }
 }
@@ -788,6 +804,41 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
         }
     }
     let tools = Arc::new(tools);
+
+    // F1: launch the Flag XO headless driver when enabled + a flagxo home is set (S8.5
+    // provides the operator `flagxo` login + a real `claude`). The driver shares THIS
+    // tools instance (one lease/audit/counter), drives a headless `claude` in the home,
+    // and that session reaches this console's `/mcp` via its `.mcp.json` — so we hand it
+    // the token + URL through the process env it inherits (the MCP-token handshake).
+    if cfg.flagxo_enable {
+        if let Some(home) = cfg.flagxo_home.clone() {
+            let scheme = if std::env::var("FLAGBRIDGE_TLS").as_deref() == Ok("0") {
+                "http"
+            } else {
+                "https"
+            };
+            // Set before the child spawns so the flagxo `claude` inherits them; the
+            // daemon itself no longer reads these (from_env already ran).
+            std::env::set_var("FLAGBRIDGE_MCP_TOKEN", &cfg.mcp_token);
+            std::env::set_var(
+                "FLAG_BRIDGE_MCP_URL",
+                format!("{scheme}://{}/mcp", cfg.bind),
+            );
+            let dtools = tools.clone();
+            let flag_id = cfg.client_id.clone();
+            tokio::spawn(async move {
+                tracing::info!(home = %home, "launching Flag XO headless driver");
+                if let Err(e) = crate::flagxo::driver::run(home, dtools, flag_id).await {
+                    tracing::error!("Flag XO driver exited: {e}");
+                }
+            });
+        } else {
+            tracing::warn!(
+                "FLAGBRIDGE_FLAGXO set but FLAGBRIDGE_FLAGXO_HOME unset — driver not launched"
+            );
+        }
+    }
+
     // The flag-bridge MCP (`/mcp`, bearer-authed) alongside the browser console: the
     // Flag XO session dials it; the human viewer uses the cookie-gated `/api/*`.
     tracing::info!("flag-bridge MCP mounted at /mcp (bearer FLAGBRIDGE_MCP_TOKEN)");
