@@ -22,6 +22,10 @@ fi
 #     observerd   878N     8781        8782            8789
 #     broker      891N     8911        8912            8919
 #     bridge      892N     8921        8922            8929
+#     console     893N     8931        8932            8939   (Flag Bridge; reserved)
+#
+# The console family 893N is RESERVED here so the flagbridge console daemon (H2)
+# never collides with these three; setup.sh does not launch it, only records it.
 #
 # Runtime DIRECTORIES (broker token/logs, observerd db) are isolated
 # automatically when sessions are different UNIX users, because each user's
@@ -35,9 +39,16 @@ fi
 #   ./setup.sh --session 3     force session index 3 (overrides the login name)
 #   ./setup.sh --force         overwrite an existing .env (backs it up first)
 #   ./setup.sh --print         print the derived config to stdout; write nothing
+#   ./setup.sh --vpn <ip>      this ship's WireGuard IP → BRIDGE_BIND=<ip>:892N
+#                              (a non-loopback bind; prompts for BRIDGE_PASS)
+#   ./setup.sh --callsign <C>  set NOSTROMO_CALLSIGN (fleet-unique ship name)
 #   ./setup.sh -h | --help     this help
 #
-# The session index may also be forced via the NOSTROMO_SESSION env var.
+# The session index may also be forced via the NOSTROMO_SESSION env var. The
+# Flag Bridge (S7) rollout vars — NOSTROMO_VPN_ADDR, NOSTROMO_CALLSIGN,
+# NOSTROMO_SLACK_OPERATORS, NOSTROMO_FLEET_CHANNELS, NOSTROMO_INFORM_MIRROR,
+# BRIDGE_PASS — may also be preset in the environment; setup.sh writes sensible
+# per-session defaults + comments for the rest (H14).
 #
 # Portable: pure POSIX-y bash (3.2+, the macOS default) and Linux. No GNU-only
 # flags, no `sed -E`, no `readlink -f`.
@@ -57,8 +68,11 @@ ENV_FILE="$REPO_ROOT/.env"
 FORCE=0
 PRINT_ONLY=0
 SESSION_OVERRIDE="${NOSTROMO_SESSION:-}"
+# H14 Flag Bridge rollout vars — flags override the environment.
+VPN_ADDR="${NOSTROMO_VPN_ADDR:-}"
+CALLSIGN="${NOSTROMO_CALLSIGN:-}"
 
-usage() { sed -n '2,44p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,49p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -70,6 +84,18 @@ while [ "$#" -gt 0 ]; do
     --session=*) SESSION_OVERRIDE="${1#*=}" ;;
     --force|-f)  FORCE=1 ;;
     --print|-n)  PRINT_ONLY=1 ;;
+    --vpn)
+      shift
+      [ "$#" -gt 0 ] || { echo "setup.sh: --vpn needs an IP address" >&2; exit 2; }
+      VPN_ADDR="$1"
+      ;;
+    --vpn=*)      VPN_ADDR="${1#*=}" ;;
+    --callsign)
+      shift
+      [ "$#" -gt 0 ] || { echo "setup.sh: --callsign needs a value" >&2; exit 2; }
+      CALLSIGN="$1"
+      ;;
+    --callsign=*) CALLSIGN="${1#*=}" ;;
     -h|--help)   usage; exit 0 ;;
     *) echo "setup.sh: unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -133,6 +159,78 @@ fi
 OBSERVER_PORT=$((8780 + N))   # observerd  878N
 BROKER_PORT=$((8910 + N))     # broker     891N
 BRIDGE_PORT=$((8920 + N))     # bridge     892N
+CONSOLE_PORT=$((8930 + N))    # console    893N  (Flag Bridge; reserved, not launched here)
+
+# --------------------------------------------------------------------------
+# H14 Flag Bridge rollout vars (S7): callsign, VPN addr, bridge bind, BRIDGE_PASS.
+# --------------------------------------------------------------------------
+hostname_short() {
+  hostname -s 2>/dev/null || { hostname 2>/dev/null | cut -d. -f1; } || printf 'ship'
+}
+
+# NOSTROMO_CALLSIGN must be fleet-unique (every Slack message + question id is
+# keyed on it). A sensible default that is unique per login@host is
+# "<LOGIN>-<HOSTSHORT>" uppercased; a real ship renames it (DALLAS, …) and box-kit
+# enforces uniqueness for mirrors. Never leave it empty — a callsign-less ship
+# refuses ask_operator + mint (§6.1).
+CALLSIGN_DERIVED=0
+if [ -z "$CALLSIGN" ]; then
+  CALLSIGN="$(printf '%s-%s' "$WHO" "$(hostname_short)" | tr '[:lower:]' '[:upper:]' | tr -cs 'A-Z0-9' '-')"
+  CALLSIGN="${CALLSIGN%-}"   # strip a trailing dash from the tr squeeze
+  CALLSIGN_DERIVED=1
+fi
+
+# Bridge bind: loopback by default (safe on a shared host). If a WireGuard IP is
+# given (--vpn / NOSTROMO_VPN_ADDR), bind the bridge there — a NON-loopback bind,
+# which REQUIRES a BRIDGE_PASS (H14). This is exactly the S7.1 `.env` shape
+# (BRIDGE_BIND=<wg-ip>:892N + BRIDGE_PASS).
+if [ -n "$VPN_ADDR" ]; then
+  BRIDGE_BIND_VALUE="$VPN_ADDR:$BRIDGE_PORT"
+  BRIDGE_NONLOOPBACK=1
+else
+  BRIDGE_BIND_VALUE="127.0.0.1:$BRIDGE_PORT"
+  BRIDGE_NONLOOPBACK=0
+fi
+
+# Resolve BRIDGE_PASS for a non-loopback bind: prompt interactively (a real tty,
+# not --print), else write a REQUIRED placeholder + warn. A loopback bind needs
+# none.
+BRIDGE_PASS_VALUE="${BRIDGE_PASS:-}"
+BRIDGE_PASS_COMMENTED=1
+if [ "$BRIDGE_NONLOOPBACK" = "1" ]; then
+  if [ -z "$BRIDGE_PASS_VALUE" ] && [ "$PRINT_ONLY" != "1" ] && [ -t 0 ]; then
+    printf 'setup.sh: BRIDGE_BIND is non-loopback (%s) — a BRIDGE_PASS is required.\n' "$BRIDGE_BIND_VALUE" >&2
+    printf '  BRIDGE_PASS (input hidden): ' >&2
+    read -rs BRIDGE_PASS_VALUE || BRIDGE_PASS_VALUE=""
+    printf '\n' >&2
+  fi
+  if [ -n "$BRIDGE_PASS_VALUE" ]; then
+    BRIDGE_PASS_COMMENTED=0
+  else
+    BRIDGE_PASS_COMMENTED=1   # left as a REQUIRED placeholder; warned below
+  fi
+fi
+
+# Render-ready BRIDGE_USER / BRIDGE_PASS lines for the .env heredoc.
+if [ "$BRIDGE_NONLOOPBACK" = "1" ]; then
+  BRIDGE_USER_LINE="BRIDGE_USER=captain"
+  if [ "$BRIDGE_PASS_COMMENTED" = "0" ]; then
+    BRIDGE_PASS_LINE="BRIDGE_PASS=$BRIDGE_PASS_VALUE"
+  else
+    BRIDGE_PASS_LINE="# BRIDGE_PASS=   # REQUIRED for this non-loopback bind — set before starting the bridge"
+  fi
+else
+  BRIDGE_USER_LINE="# BRIDGE_USER=captain"
+  BRIDGE_PASS_LINE="# BRIDGE_PASS=change-me-before-exposing"
+fi
+
+# Render-ready NOSTROMO_VPN_ADDR line: an active value when known, else a
+# commented placeholder (the broker enumerates interfaces when it is unset).
+if [ -n "$VPN_ADDR" ]; then
+  VPN_ADDR_LINE="NOSTROMO_VPN_ADDR=$VPN_ADDR"
+else
+  VPN_ADDR_LINE="# NOSTROMO_VPN_ADDR=10.0.0.N"
+fi
 
 # --------------------------------------------------------------------------
 # Render the .env body.
@@ -173,14 +271,49 @@ BROKER_WS=ws://127.0.0.1:$BROKER_PORT
 # .mcp.json resolves THIS broker). Derived from BROKER_BIND if left unset.
 OBSERVER_TERM_BROKER_URL=http://127.0.0.1:$BROKER_PORT
 
-# ---- Bridge (optional remote viewer) -------------------------------------
+# ---- Bridge (optional remote viewer / Flag Bridge transport) -------------
 # Bound to LOOPBACK by default — safest on a shared multi-user host. To reach
-# it remotely (e.g. over WireGuard), change the host to 0.0.0.0 or your WG IP
-# AND set strong BRIDGE_USER / BRIDGE_PASS below first.
-BRIDGE_BIND=127.0.0.1:$BRIDGE_PORT
-# BRIDGE_USER=captain
-# BRIDGE_PASS=change-me-before-exposing
+# it remotely (e.g. over WireGuard), set BRIDGE_BIND to your WG IP:892N AND a
+# strong BRIDGE_PASS (re-run: ./setup.sh --vpn <wg-ip> --force, which prompts).
+# A non-loopback bind WITHOUT a BRIDGE_PASS must never be started.
+BRIDGE_BIND=$BRIDGE_BIND_VALUE
+$BRIDGE_USER_LINE
+$BRIDGE_PASS_LINE
 # BRIDGE_SECURE_COOKIE=1        # only if you front the bridge with HTTPS
+
+# ---- Console (Flag Bridge) — reserved port family 893N -------------------
+# The flagbridge console daemon (H2) is NOT launched by setup.sh; its port is
+# reserved here so it never collides with the three services above.
+# NOSTROMO_CONSOLE_BIND=127.0.0.1:$CONSOLE_PORT
+
+# ---- Flag Bridge fleet vars (S7 rollout; H14) ----------------------------
+# NOSTROMO_CALLSIGN — this ship's name. REQUIRED and FLEET-UNIQUE: every Slack
+# message and question id is keyed on it, and a ship that sees its own callsign
+# used by another instance alerts and refuses Slack answers (§6.1). The default
+# below is derived from <login>-<host> (unique per box); rename it to a real
+# ship name, but never share one across ships (box-kit refuses to copy a callsign).
+NOSTROMO_CALLSIGN=$CALLSIGN
+
+# NOSTROMO_VPN_ADDR — this ship's WireGuard IP, used at mint time to build the
+# Docking Code endpoint. If unset, the broker enumerates interfaces and refuses
+# when zero or several WG-range addresses are found. Set it to be explicit.
+$VPN_ADDR_LINE
+
+# NOSTROMO_SLACK_OPERATORS — comma-separated Slack USER ids of the operator(s)
+# (e.g. review-actor-2), written into ~/.observer-term-review/slack-operators.json so the
+# broker can mechanically tell an operator reply from a bot (R-3.1). A bot is
+# NEVER the operator. Leave empty until you have the id(s).
+NOSTROMO_SLACK_OPERATORS=${NOSTROMO_SLACK_OPERATORS:-}
+
+# NOSTROMO_FLEET_CHANNELS — 0 = per-login channels nostromo-<login>-{inform,ask,
+# plan} (default, pre-migration); 1 = the four fixed fleet channels
+# #nostromo-fleet-{inform,ask,plan} + #nostromo-bus (after the S7 migration).
+NOSTROMO_FLEET_CHANNELS=${NOSTROMO_FLEET_CHANNELS:-0}
+
+# NOSTROMO_INFORM_MIRROR — full = mirror the whole controller activity to
+# -inform (default); headline = only material headlines (for ships with a paired
+# console, so the console is the live view and Slack stays terse).
+NOSTROMO_INFORM_MIRROR=${NOSTROMO_INFORM_MIRROR:-full}
 
 # ---- Build profiles (debug | release) ------------------------------------
 # OBSERVER_PROFILE=debug
@@ -233,7 +366,12 @@ render_env > "$ENV_FILE"
 echo "setup.sh: wrote $ENV_FILE for session $N"
 echo "  observerd : 127.0.0.1:$OBSERVER_PORT"
 echo "  broker    : 127.0.0.1:$BROKER_PORT   (MCP at /mcp)"
-echo "  bridge    : 127.0.0.1:$BRIDGE_PORT   (loopback; edit BRIDGE_BIND to expose)"
+echo "  bridge    : $BRIDGE_BIND_VALUE   $( [ "$BRIDGE_NONLOOPBACK" = "1" ] && echo '(WireGuard bind — needs BRIDGE_PASS)' || echo '(loopback; --vpn to expose)' )"
+echo "  console   : 127.0.0.1:$CONSOLE_PORT   (Flag Bridge; reserved, not launched)"
+echo "  callsign  : $CALLSIGN$( [ "$CALLSIGN_DERIVED" = "1" ] && echo '   (derived default — rename to a fleet-unique ship name)' )"
+if [ "$BRIDGE_NONLOOPBACK" = "1" ] && [ "$BRIDGE_PASS_COMMENTED" = "1" ]; then
+  echo "  ⚠ BRIDGE_PASS is REQUIRED for the non-loopback bind $BRIDGE_BIND_VALUE — set it in .env before starting the bridge." >&2
+fi
 echo
 echo "next steps:"
 echo "  1. (observerd only) install this session's hooks so they POST to :$OBSERVER_PORT —"
