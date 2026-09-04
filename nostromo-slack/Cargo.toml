@@ -1,0 +1,21 @@
+[package]
+name = "nostromo-slack"
+version = "0.1.0"
+edition = "2021"
+description = "NOSTROMO broker-owned Slack Web API client — extracted seam crate (broker timer + Flag Bridge digest)"
+license = "MIT"
+
+# Extracted from broker/src/slack.rs (S2.9 seam). The broker (w1, timer) and the
+# Flag Bridge console (w4, digest) both depend on this crate; the existing
+# Slack::{disabled,load,enabled,resolve_channel,post_message,history} signatures
+# are preserved verbatim so the broker rewire is a drop-in import swap.
+[dependencies]
+serde_json = "1"
+# http-only Slack Web API over rustls (keeps us off OpenSSL/native-tls, matches broker/bridge).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+# The round-trip tests point the client at a hand-rolled loopback fake-Slack
+# server, so no extra HTTP-server dependency is needed (tokio net only).
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync"] }
