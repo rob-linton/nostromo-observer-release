@@ -98,6 +98,11 @@ rmcp = { version = "1", features = ["client", "transport-streamable-http-client-
 # `/api/ships/:id/ws` as a real browser would; both are normal deps, re-listed for the test.
 base64 = "0.22"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+# The runtime-live flagxo-TLS test (flagxo_tls_mcp.rs) passes a CA-trusting client to rmcp's
+# `with_client`, which requires the reqwest MAJOR rmcp itself uses (0.13) — the 0.12 dev-dep
+# above is a different major and won't satisfy rmcp's `StreamableHttpClient` bound. Aliased so
+# both coexist; 0.13 is already in the tree (rmcp pulls it).
+reqwest013 = { package = "reqwest", version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 [profile.release]
 lto = "thin"

@@ -1187,7 +1187,10 @@ fn default_scrollback_lines() -> u32 {
     500
 }
 
-/// Build the manager + auth and serve until Ctrl-C. Plaintext on loopback (TLS TODO).
+/// Build the manager + auth and serve until Ctrl-C. Serves **TLS by default** (the console's
+/// own `console.crt` leaf+CA chain from `tls.rs`); `FLAGBRIDGE_TLS=0` is the plaintext-loopback
+/// escape hatch for headless tests. The in-process flagxo `claude` trusts the TLS endpoint via
+/// `NODE_EXTRA_CA_CERTS=<dir>/console-ca.crt` (set on the spawn env when TLS is on).
 pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
     if !cfg.bind.ip().is_loopback() {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Use a loopback console address for review"));
@@ -1263,6 +1266,13 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
                 "FLAG_BRIDGE_MCP_URL",
                 format!("{scheme}://{}/mcp", cfg.bind),
             );
+            // Under TLS (the shipped default) the flagxo's Node MCP client must TRUST the
+            // console's self-signed cert, or it reaches ZERO /mcp fleet tools. `tls.rs`
+            // mints `console-ca.crt` as the CA trust anchor for exactly this; hand its path
+            // to Node via NODE_EXTRA_CA_CERTS. Skipped under FLAGBRIDGE_TLS=0 (plaintext).
+            if scheme == "https" {
+                std::env::set_var("NODE_EXTRA_CA_CERTS", cfg.dir.join("console-ca.crt"));
+            }
             let dtools = tools.clone();
             let flag_id = cfg.client_id.clone();
             tokio::spawn(async move {

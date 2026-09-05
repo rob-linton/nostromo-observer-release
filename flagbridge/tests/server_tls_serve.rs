@@ -49,7 +49,10 @@ async fn spawn_tls_console(
         .expect("RustlsConfig from the console identity PEM");
 
     // The real router: browser app + the bearer-guarded /mcp mounted UNDER TLS (GAP item 2).
-    let manager = Arc::new(FleetManager::new(dir.into(), "flag-console-tls-test".into()));
+    let manager = Arc::new(FleetManager::new(
+        dir.into(),
+        "flag-console-tls-test".into(),
+    ));
     let auth = Arc::new(Auth::new("sekret".into()));
     let source: Arc<dyn FleetSource> = manager.clone();
     let tools = Arc::new(FlagBridgeTools::new(source, dir.into()));
