@@ -10,14 +10,18 @@ import 'package:flutter/services.dart';
 
 import '../shortcuts.dart';
 import 'mono_font.dart';
+import 'theme/nostromo_tokens.dart';
 
-// NOSTROMO-LINK phosphor palette (mirrors bus_sidebar.dart).
-const _bg = Color(0xFF02160A);
-const _panel = Color(0xFF041F0E);
-const _bright = Color(0xFF00FF66);
-const _base = Color(0xFF33CC55);
-const _dim = Color(0xFF1E7A38);
-const _amber = Color(0xFFE5C100);
+// NOSTROMO-LINK phosphor palette — sourced from the active skin's NostromoTokens
+// (PR-1, OP-4). Was a verbatim copy of bus_sidebar.dart's consts; now single-
+// sourced from the token seam. crt carries today's exact values → byte-identical.
+NostromoTokens get _tk => nostromoTokens;
+Color get _bg => _tk.ground;
+Color get _panel => _tk.panel;
+Color get _bright => _tk.accent1;
+Color get _base => _tk.text;
+Color get _dim => _tk.textDim;
+Color get _amber => _tk.warn;
 
 /// Show the NOSTROMO quick-reference dialog. Idempotent — safe to call while
 /// one is already open (the barrier dismiss + Esc both close it).
@@ -62,7 +66,7 @@ class _HelpDialog extends StatelessWidget {
                   ],
                 ),
                 child: DefaultTextStyle(
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontFamily: kMonoFontFamily,
                     fontFamilyFallback: kMonoFontFallback,
                     color: _base,
@@ -114,13 +118,13 @@ class _HelpDialog extends StatelessWidget {
 
   Widget _header(BuildContext context) => Container(
         padding: const EdgeInsets.fromLTRB(24, 18, 16, 16),
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           color: _panel,
           border: Border(bottom: BorderSide(color: _dim)),
         ),
         child: Row(
           children: [
-            const Expanded(
+            Expanded(
               child: Text(
                 'NOSTROMO · QUICK REFERENCE',
                 style: TextStyle(
@@ -133,7 +137,7 @@ class _HelpDialog extends StatelessWidget {
             ),
             IconButton(
               onPressed: () => Navigator.of(context).maybePop(),
-              icon: const Icon(Icons.close, size: 18, color: _dim),
+              icon: Icon(Icons.close, size: 18, color: _dim),
               splashRadius: 16,
               tooltip: 'Close (Esc)',
             ),
@@ -143,7 +147,7 @@ class _HelpDialog extends StatelessWidget {
 
   Widget _prose(String text) => Padding(
         padding: const EdgeInsets.only(bottom: 4),
-        child: Text(text, style: const TextStyle(color: _base, height: 1.55)),
+        child: Text(text, style: TextStyle(color: _base, height: 1.55)),
       );
 
   Widget _section(String title) => Padding(
@@ -153,7 +157,7 @@ class _HelpDialog extends StatelessWidget {
           children: [
             Text(
               title.toUpperCase(),
-              style: const TextStyle(
+              style: TextStyle(
                 color: _amber,
                 fontWeight: FontWeight.w700,
                 letterSpacing: 2,
@@ -161,7 +165,7 @@ class _HelpDialog extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 12),
-            const Expanded(child: Divider(color: _dim, height: 1)),
+            Expanded(child: Divider(color: _dim, height: 1)),
           ],
         ),
       );
@@ -174,10 +178,10 @@ class _HelpDialog extends StatelessWidget {
             SizedBox(
               width: 190,
               child: Text(c.$1,
-                  style: const TextStyle(
+                  style: TextStyle(
                       color: _bright, fontWeight: FontWeight.w600)),
             ),
-            Expanded(child: Text(c.$2, style: const TextStyle(color: _base))),
+            Expanded(child: Text(c.$2, style: TextStyle(color: _base))),
           ],
         ),
       );
@@ -194,7 +198,7 @@ class _HelpDialog extends StatelessWidget {
                 child: _key(s.$1),
               ),
             ),
-            Expanded(child: Text(s.$2, style: const TextStyle(color: _base))),
+            Expanded(child: Text(s.$2, style: TextStyle(color: _base))),
           ],
         ),
       );
@@ -207,7 +211,7 @@ class _HelpDialog extends StatelessWidget {
           borderRadius: BorderRadius.circular(3),
         ),
         child: Text(label,
-            style: const TextStyle(
+            style: TextStyle(
                 color: _bright, fontSize: 12, fontWeight: FontWeight.w600)),
       );
 
@@ -225,23 +229,23 @@ class _HelpDialog extends StatelessWidget {
               width: 110,
               child: Text(name,
                   style:
-                      const TextStyle(color: _bright, fontWeight: FontWeight.w600)),
+                      TextStyle(color: _bright, fontWeight: FontWeight.w600)),
             ),
-            Expanded(child: Text(desc, style: const TextStyle(color: _base))),
+            Expanded(child: Text(desc, style: TextStyle(color: _base))),
           ],
         ),
       );
 
   Widget _footer(BuildContext context) => Container(
         padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           color: _panel,
           border: Border(top: BorderSide(color: _dim)),
         ),
         child: Text(
           'Esc or ${appShortcutLabel('/')} to close · reopen anytime with '
           '${appShortcutLabel('/')}',
-          style: const TextStyle(color: _dim, fontSize: 11),
+          style: TextStyle(color: _dim, fontSize: 11),
         ),
       );
 

@@ -11,12 +11,16 @@ import 'package:flutter/services.dart';
 
 import '../broker_client.dart';
 import 'mono_font.dart';
+import 'theme/nostromo_tokens.dart';
 
-const _bg = Color(0xFF02160A);
-const _panel = Color(0xFF041F0E);
-const _bright = Color(0xFF00FF66);
-const _base = Color(0xFF33CC55);
-const _dim = Color(0xFF1E7A38);
+// Phosphor palette — sourced from the active skin's NostromoTokens (PR-1, OP-4);
+// crt carries today's exact values, so this is byte-identical.
+NostromoTokens get _tk => nostromoTokens;
+Color get _bg => _tk.ground;
+Color get _panel => _tk.panel;
+Color get _bright => _tk.accent1;
+Color get _base => _tk.text;
+Color get _dim => _tk.textDim;
 
 /// Show the Fleet Slots editor dialog.
 Future<void> showFleetSlotsDialog(BuildContext context, BrokerClient broker) {
@@ -110,7 +114,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
                   ],
                 ),
                 child: DefaultTextStyle(
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontFamily: kMonoFontFamily,
                     fontFamilyFallback: kMonoFontFallback,
                     color: _base,
@@ -127,7 +131,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Text(
+                              Text(
                                 'Crew directories the XO manages. '
                                 'Crew spin up and down within these slots.',
                                 style: TextStyle(
@@ -135,7 +139,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
                               ),
                               const SizedBox(height: 12),
                               if (_slots.isEmpty && !_busy)
-                                const Padding(
+                                Padding(
                                   padding: EdgeInsets.symmetric(vertical: 8),
                                   child: Text('No slots configured.',
                                       style: TextStyle(
@@ -148,10 +152,10 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
                                 onPressed: _busy ? null : _add,
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor: _base,
-                                  side: const BorderSide(color: _base),
+                                  side: BorderSide(color: _base),
                                 ),
                                 icon: const Icon(Icons.add),
-                                label: const Padding(
+                                label: Padding(
                                   padding: EdgeInsets.symmetric(vertical: 8),
                                   child: Text('Add crew slot'),
                                 ),
@@ -173,13 +177,13 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
 
   Widget _header(BuildContext context) => Container(
         padding: const EdgeInsets.fromLTRB(20, 16, 12, 14),
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           color: _panel,
           border: Border(bottom: BorderSide(color: _dim)),
         ),
         child: Row(
           children: [
-            const Expanded(
+            Expanded(
               child: Text('CREW SLOTS',
                   style: TextStyle(
                       color: _bright,
@@ -188,7 +192,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
                       fontSize: 14)),
             ),
             if (_busy)
-              const Padding(
+              Padding(
                 padding: EdgeInsets.only(right: 8),
                 child: SizedBox(
                     width: 14,
@@ -198,7 +202,7 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
               ),
             IconButton(
               onPressed: () => Navigator.of(context).maybePop(),
-              icon: const Icon(Icons.close, size: 18, color: _dim),
+              icon: Icon(Icons.close, size: 18, color: _dim),
               splashRadius: 16,
               tooltip: 'Close (Esc)',
             ),
@@ -217,15 +221,15 @@ class _FleetSlotsDialogState extends State<_FleetSlotsDialog> {
               decoration: BoxDecoration(
                   color: s.filled ? _bright : _dim, shape: BoxShape.circle),
             ),
-            Expanded(child: Text(s.cwd, style: const TextStyle(fontSize: 12))),
+            Expanded(child: Text(s.cwd, style: TextStyle(fontSize: 12))),
             if (s.filled)
-              const Padding(
+              Padding(
                 padding: EdgeInsets.only(left: 8),
                 child: Text('running',
                     style: TextStyle(color: _bright, fontSize: 10)),
               ),
             IconButton(
-              icon: const Icon(Icons.close, size: 14, color: _dim),
+              icon: Icon(Icons.close, size: 14, color: _dim),
               tooltip: 'Remove slot',
               onPressed: _busy ? null : () => _remove(s.cwd),
             ),

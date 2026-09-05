@@ -17,10 +17,14 @@ import 'package:flutter/material.dart';
 
 import 'bus_sidebar.dart' show BusSidebarModel;
 import 'mono_font.dart';
+import 'theme/nostromo_tokens.dart';
 
-const _bg = Color(0xFF02160A);
-const _bright = Color(0xFF00FF66);
-const _dim = Color(0xFF1E7A38);
+// Phosphor palette — sourced from the active skin's NostromoTokens (PR-1, OP-4);
+// crt carries today's exact values, so this is byte-identical.
+NostromoTokens get _tk => nostromoTokens;
+Color get _bg => _tk.ground;
+Color get _bright => _tk.accent1;
+Color get _dim => _tk.textDim;
 
 const _flavorLabels = [
   'CURRENT DIRECTIVE',

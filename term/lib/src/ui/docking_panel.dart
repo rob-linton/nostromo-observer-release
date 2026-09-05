@@ -20,12 +20,16 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../docking.dart';
 import 'mono_font.dart';
+import 'theme/nostromo_tokens.dart';
 
-const _bright = Color(0xFF00FF66);
-const _base = Color(0xFF33CC55);
-const _dim = Color(0xFF1E7A38);
-const _amber = Color(0xFFE5C100);
-const _red = Color(0xFFFF5C5C);
+// Phosphor palette — sourced from the active skin's NostromoTokens (PR-1, OP-4);
+// crt carries today's exact values, so this is byte-identical.
+NostromoTokens get _tk => nostromoTokens;
+Color get _bright => _tk.accent1;
+Color get _base => _tk.text;
+Color get _dim => _tk.textDim;
+Color get _amber => _tk.warn;
+Color get _red => _tk.crit;
 
 enum _Phase { idle, minting, visible, collapsed, error }
 
@@ -207,9 +211,9 @@ class _DockingPanelState extends State<DockingPanel> {
 
   // ---- rendering -----------------------------------------------------------
 
-  TextStyle _st({Color color = _base, double size = 11, FontWeight? w}) =>
+  TextStyle _st({Color? color, double size = 11, FontWeight? w}) =>
       TextStyle(
-        color: color,
+        color: color ?? _base,
         fontSize: size,
         fontWeight: w,
         fontFamily: kMonoFontFamily,
@@ -217,18 +221,18 @@ class _DockingPanelState extends State<DockingPanel> {
         height: 1.3,
       );
 
-  Widget _btn(String label, VoidCallback? onTap, {Color color = _base, Key? key}) =>
+  Widget _btn(String label, VoidCallback? onTap, {Color? color, Key? key}) =>
       GestureDetector(
         key: key,
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
           decoration: BoxDecoration(
-            border: Border.all(color: onTap == null ? _dim : color),
+            border: Border.all(color: onTap == null ? _dim : (color ?? _base)),
             borderRadius: BorderRadius.circular(3),
           ),
           child: Text(label,
-              style: _st(color: onTap == null ? _dim : color, size: 10)),
+              style: _st(color: onTap == null ? _dim : (color ?? _base), size: 10)),
         ),
       );
 

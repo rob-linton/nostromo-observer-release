@@ -29,6 +29,8 @@ import 'src/ui/help_sheet.dart';
 import 'src/ui/layout_picker.dart';
 import 'src/ui/transcript_view.dart';
 import 'src/ui/mono_font.dart';
+import 'src/ui/theme/nostromo_tokens.dart';
+import 'src/ui/theme/theme_settings.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
 
@@ -347,40 +349,11 @@ class FleetSlotsIntent extends Intent {
   const FleetSlotsIntent();
 }
 
-/// Terminal color theme — based on xterm.dart's `defaultTheme` but tuned
-/// brighter to match macOS Terminal.app's "Basic" profile readability.
-/// The stock defaultTheme uses #CCCCCC foreground (medium grey) which
-/// reads as washed-out against the #1E1E1E background — even ANSI "white"
-/// at #E5E5E5 is dimmer than what people expect from a terminal. Bumped:
-///   foreground:   #CCCCCC → #FFFFFF (pure white default text)
-///   white (37):   #E5E5E5 → #FFFFFF
-///   brightBlack:  #666666 → #999999 (more readable comments / hint text)
-/// Other ANSI colors stay at the standard VS-Code-derived palette.
-const _termTheme = TerminalTheme(
-  cursor: Color(0xAAAEAFAD),
-  selection: Color(0xAAAEAFAD),
-  foreground: Color(0xFFFFFFFF),
-  background: Color(0xFF000000),
-  black: Color(0xFF000000),
-  red: Color(0xFFCD3131),
-  green: Color(0xFF0DBC79),
-  yellow: Color(0xFFE5E510),
-  blue: Color(0xFF2472C8),
-  magenta: Color(0xFFBC3FBC),
-  cyan: Color(0xFF11A8CD),
-  white: Color(0xFFFFFFFF),
-  brightBlack: Color(0xFF999999),
-  brightRed: Color(0xFFF14C4C),
-  brightGreen: Color(0xFF23D18B),
-  brightYellow: Color(0xFFF5F543),
-  brightBlue: Color(0xFF3B8EEA),
-  brightMagenta: Color(0xFFD670D6),
-  brightCyan: Color(0xFF29B8DB),
-  brightWhite: Color(0xFFFFFFFF),
-  searchHitBackground: Color(0xFFFFFF2B),
-  searchHitBackgroundCurrent: Color(0xFF31FF26),
-  searchHitForeground: Color(0xFF000000),
-);
+// Terminal color theme — moved to the token seam (PR-1, OP-4). The CRT skin's
+// `terminal` is the exact same VS-Code-derived palette as before (foreground
+// bumped to pure white for readability), so the terminal renders byte-
+// identically; only `NostromoTokens.<skin>.terminal` swaps per skin. See
+// `src/ui/theme/nostromo_tokens.dart`.
 
 /// A `Sink&lt;String&gt;` that fires its callback synchronously on every `add` call.
 /// Used to bridge `Utf8Decoder.startChunkedConversion`'s incremental decode
@@ -398,7 +371,7 @@ class _PerAddStringSink implements Sink<String> {
   void close() {}
 }
 
-void main() {
+void main() async {
   if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) {
     runApp(const Directionality(
       textDirection: TextDirection.ltr,
@@ -406,6 +379,10 @@ void main() {
     ));
     return;
   }
+  // Resolve + activate the persisted skin (default crt) before the first frame,
+  // so every chrome getter reads the right NostromoTokens from boot (PR-1, OP-4).
+  WidgetsFlutterBinding.ensureInitialized();
+  await ThemeSettings.init();
   runApp(const TermApp());
 }
 
@@ -417,7 +394,10 @@ class TermApp extends StatelessWidget {
     return MaterialApp(
       title: 'term',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true),
+      // Carry the active skin's tokens on ThemeData so widgets can also read
+      // them via Theme.of(context).extension<NostromoTokens>() (PR-1, OP-4).
+      theme: ThemeData.dark(useMaterial3: true)
+          .copyWith(extensions: [nostromoTokens]),
       // B3: a broker-commanded spawn seeds OBSERVER_TERM_SPAWN_* in this
       // process's env; if present, boot straight into that pane, bypassing the
       // launch screen. Otherwise the launch screen (which handles A4 autostart).
@@ -690,7 +670,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
               height: 8,
               margin: const EdgeInsets.only(right: 10),
               decoration: BoxDecoration(
-                color: s.filled ? const Color(0xFF33CC55) : Colors.white24,
+                color: s.filled ? nostromoTokens.text : Colors.white24,
                 shape: BoxShape.circle,
               ),
             ),
@@ -2210,9 +2190,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
   }
 
   Color _borderColor() {
-    return widget.role == Role.worker
-        ? const Color(0xFF3a6ea5)
-        : const Color(0xFFc05e0e);
+    // Display-only role hue from the token seam. Wire values controller/worker
+    // stay FROZEN; crt carries the same hexes as before → byte-identical.
+    return nostromoTokens
+        .railColor(isController: widget.role == Role.controller);
   }
 
   String _connDot() {
@@ -2405,7 +2386,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                         autofocus: true,
                                         backgroundOpacity: 1.0,
                                         padding: const EdgeInsets.all(4),
-                                        theme: _termTheme,
+                                        theme: nostromoTokens.terminal,
                                         onKeyEvent: _handleTerminalKeyEvent,
                                       )),
                               ),

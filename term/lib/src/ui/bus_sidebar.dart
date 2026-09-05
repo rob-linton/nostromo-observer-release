@@ -13,6 +13,7 @@ import '../docking.dart';
 import 'docking_panel.dart';
 import 'mono_font.dart';
 import 'nostromo_art.dart';
+import 'theme/nostromo_tokens.dart';
 
 /// Docked NOSTROMO-LINK rail width. Widened 260 → 312 (+20%, operator directive
 /// 2026-09-04) to give the emblem, rules, TRAFFIC LOG, ROSTER and ACCOUNTS panel
@@ -29,14 +30,19 @@ const double kSidebarDockedWidth = 312;
 const int _kRosterNameClip = 24;
 const int _kRosterNamePad = 20;
 
-// ---- phosphor palette ------------------------------------------------------
-const _bg = Color(0xFF02160A);
-const _bright = Color(0xFF00FF66);
-const _base = Color(0xFF33CC55);
-const _dim = Color(0xFF1E7A38);
-const _amber = Color(0xFFE5C100);
-const _ackFlash = Color(0xFF9CFFB8);
-const _red = Color(0xFFFF5C5C);
+// ---- phosphor palette — sourced from the active skin's NostromoTokens -------
+// PR-1 (OP-4): these read the token seam instead of hardcoded hexes. The `crt`
+// skin carries today's exact values, so rendering is byte-identical. A future
+// picker flips `nostromoTokens` in one place and re-themes the whole sidebar.
+// See ui/theme/nostromo_tokens.dart.
+NostromoTokens get _tk => nostromoTokens;
+Color get _bg => _tk.ground;
+Color get _bright => _tk.accent1;
+Color get _base => _tk.text;
+Color get _dim => _tk.textDim;
+Color get _amber => _tk.warn;
+Color get _ackFlash => _tk.accent2;
+Color get _red => _tk.crit;
 
 /// One row in the TRAFFIC LOG. Identity is the **target** pane(s) — every bus
 /// event is controller-published, so `from` is ~always the controller.
@@ -412,11 +418,14 @@ class _BusSidebarState extends State<BusSidebar>
             ),
             // CRT overlay (scanlines + bloom) — STATIC (painted once, cached).
             // No per-frame flicker: that would force a 60fps repaint loop.
-            const Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(painter: _CrtOverlayPainter()),
+            // PR-1 (OP-4): gated on the skin's fxScanlines flag. crt = true, so
+            // this renders exactly as before; lcars/light/dark omit it.
+            if (_tk.fxScanlines)
+              const Positioned.fill(
+                child: IgnorePointer(
+                  child: CustomPaint(painter: _CrtOverlayPainter()),
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -947,7 +956,7 @@ class _BusSidebarState extends State<BusSidebar>
       builder: (ctx) => AlertDialog(
         backgroundColor: _bg,
         shape: RoundedRectangleBorder(
-          side: const BorderSide(color: _base),
+          side: BorderSide(color: _base),
           borderRadius: BorderRadius.circular(4),
         ),
         title: Text('START CREW', style: _style(color: _bright, size: 14, glow: 0)),
@@ -1072,7 +1081,10 @@ class _BusSidebarState extends State<BusSidebar>
           children: [
             RichText(
               text: TextSpan(
-                style: const TextStyle(
+                // Not const: `color` reads the token seam (_bright). The
+                // alpha-baked wordmark glow shadows stay hardcoded (crt-only
+                // decoration; the LCARS wordmark cell replaces this wholesale).
+                style: TextStyle(
                   fontFamily: kMonoFontFamily,
                   fontFamilyFallback: kMonoFontFallback,
                   fontSize: 46,
@@ -1080,25 +1092,27 @@ class _BusSidebarState extends State<BusSidebar>
                   letterSpacing: 7,
                   height: 1.0,
                   color: _bright,
-                  shadows: [
+                  shadows: const [
                     Shadow(color: Color(0xE600FF66), blurRadius: 14),
                     Shadow(color: Color(0x8000FF66), blurRadius: 30),
                   ],
                 ),
-                children: [
-                  const TextSpan(text: 'NOSTROMO'),
+                children: const [
+                  TextSpan(text: 'NOSTROMO'),
                 ],
               ),
             ),
             // CRT scanline stripe cutting across the glyphs (the segmented look).
-            const Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(
-                  painter:
-                      _WordmarkScanlines(gap: 7, thickness: 2, color: _bg),
+            // PR-1 (OP-4): gated on fxScanlines (crt = true → unchanged).
+            if (_tk.fxScanlines)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: CustomPaint(
+                    painter:
+                        _WordmarkScanlines(gap: 7, thickness: 2, color: _bg),
+                  ),
                 ),
               ),
-            ),
           ],
         ),
       ),
