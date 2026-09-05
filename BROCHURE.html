@@ -1,0 +1,593 @@
+<title>NOSTROMO</title>
+
+
+
+
+<style>
+:root{
+  --ground:#E8EBEE; --sheet:#F7F8F9; --ink:#12171C; --ink-2:#3D474F; --muted:#5C666F;
+  --rule:#C9CFD5; --rule-soft:#DDE2E6; --accent:#D4491F; --series2:#00799A;
+  --accent-wash:rgba(212,73,31,.10); --series2-wash:rgba(0,121,154,.10);
+  --band:#12171C; --band-ink:#F2F4F5;
+  --display:'Archivo','Helvetica Neue',Arial,sans-serif;
+  --body:'IBM Plex Sans','Helvetica Neue',Arial,sans-serif;
+  --mono:'IBM Plex Mono','SF Mono',Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --ground:#0E1216; --sheet:#171C21; --ink:#E3E8EC; --ink-2:#B7C0C7; --muted:#8D979F;
+    --rule:#2A323A; --rule-soft:#222931; --accent:#E4633A; --series2:#2E9FBC;
+    --accent-wash:rgba(228,99,58,.14); --series2-wash:rgba(46,159,188,.14);
+    --band:#000000; --band-ink:#E3E8EC;
+  }
+}
+:root[data-theme="dark"]{
+  --ground:#0E1216; --sheet:#171C21; --ink:#E3E8EC; --ink-2:#B7C0C7; --muted:#8D979F;
+  --rule:#2A323A; --rule-soft:#222931; --accent:#E4633A; --series2:#2E9FBC;
+  --accent-wash:rgba(228,99,58,.14); --series2-wash:rgba(46,159,188,.14);
+  --band:#000000; --band-ink:#E3E8EC;
+}
+
+*{box-sizing:border-box}
+body{background:var(--ground);color:var(--ink);font-family:var(--body);
+  font-size:15px;line-height:1.62;-webkit-font-smoothing:antialiased;padding:0 0 64px}
+
+.wrap{max-width:1000px;margin:0 auto;padding:0 20px}
+
+/* ---- sheet ---- */
+.sheet{background:var(--sheet);border:1px solid var(--rule);margin-top:28px}
+.sheet-hd{display:flex;flex-wrap:wrap;gap:8px 22px;align-items:baseline;
+  background:var(--band);color:var(--band-ink);padding:9px 22px;
+  font-family:var(--mono);font-size:11px;letter-spacing:.10em;text-transform:uppercase}
+.sheet-hd .spacer{flex:1 1 auto}
+.sheet-hd b{font-weight:600;letter-spacing:.14em}
+.sheet-body{padding:30px 34px 36px}
+
+h1{font-family:var(--display);font-weight:800;font-size:clamp(38px,6.4vw,64px);
+  line-height:.95;letter-spacing:-.022em;margin:0;text-wrap:balance}
+h2{font-family:var(--display);font-weight:700;font-size:23px;letter-spacing:-.008em;
+  margin:0 0 4px;text-wrap:balance}
+h3{font-family:var(--display);font-weight:700;font-size:15.5px;letter-spacing:.005em;margin:0 0 5px}
+p{margin:0 0 13px;max-width:68ch}
+a{color:var(--accent)}
+
+.eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;
+  color:var(--muted);margin:0 0 10px}
+.sec{border-top:2px solid var(--ink);padding-top:12px;margin:38px 0 0}
+.sec:first-of-type{margin-top:0}
+.sec-n{font-family:var(--mono);font-size:11px;letter-spacing:.16em;color:var(--accent);
+  text-transform:uppercase;display:block;margin-bottom:7px}
+
+.lede{font-size:18.5px;line-height:1.5;color:var(--ink-2);max-width:60ch;margin:16px 0 0}
+.kicker{font-family:var(--mono);font-size:12.5px;color:var(--muted);letter-spacing:.02em;
+  margin:14px 0 0;max-width:70ch}
+
+.tags{display:flex;flex-wrap:wrap;gap:7px;margin:20px 0 0;padding:0;list-style:none}
+.tags li{font-family:var(--mono);font-size:11px;letter-spacing:.05em;border:1px solid var(--rule);
+  padding:3px 9px;color:var(--ink-2)}
+
+/* ---- capability rows ---- */
+.caps{display:grid;gap:0;margin:8px 0 0}
+.cap{display:grid;grid-template-columns:34px 1fr;gap:0 16px;
+  padding:15px 0;border-bottom:1px solid var(--rule-soft)}
+.cap:last-child{border-bottom:0}
+.cap .n{font-family:var(--mono);font-size:12px;color:var(--accent);padding-top:3px}
+.cap p{margin:5px 0 0;font-size:14.5px}
+.near{font-family:var(--mono);font-size:12.5px;color:var(--muted);margin-top:7px;max-width:66ch}
+.near b{color:var(--ink-2);font-weight:500}
+
+/* ---- tables ---- */
+.scroll{overflow-x:auto;margin:14px 0 0;border:1px solid var(--rule)}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--rule-soft);vertical-align:top}
+thead th{font-family:var(--mono);font-size:11px;letter-spacing:.09em;text-transform:uppercase;
+  color:var(--muted);background:var(--ground);border-bottom:1px solid var(--rule);white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.total td{border-top:2px solid var(--ink);font-weight:600}
+tr.total td.num{color:var(--accent)}
+.matrix td,.matrix th{padding:7px 9px;font-size:12.5px}
+.matrix td.d{text-align:center;font-family:var(--mono);width:26px}
+.matrix .proj{white-space:nowrap;font-weight:500}
+.matrix .me td{background:var(--accent-wash)}
+.f{color:var(--accent);font-weight:600}
+
+/* ---- stat strip ---- */
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+  border:1px solid var(--rule);margin:16px 0 0}
+.stat{padding:15px 16px;border-right:1px solid var(--rule-soft)}
+.stat:last-child{border-right:0}
+.stat .v{font-family:var(--display);font-weight:800;font-size:30px;letter-spacing:-.02em;
+  font-variant-numeric:tabular-nums;line-height:1.05}
+.stat .k{font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;
+  color:var(--muted);margin-top:5px}
+.stat.hero .v{color:var(--accent)}
+
+/* ---- figure ---- */
+figure{margin:22px 0 0}
+figcaption{font-family:var(--mono);font-size:11.5px;color:var(--muted);margin-top:9px;max-width:74ch;line-height:1.55}
+.figtitle{font-family:var(--display);font-weight:700;font-size:14.5px;margin:0 0 3px}
+.legend{display:flex;flex-wrap:wrap;gap:16px;margin:8px 0 10px;font-family:var(--mono);font-size:11.5px}
+.legend span{display:flex;align-items:center;gap:7px;color:var(--ink-2)}
+.sw{width:16px;height:3px;display:inline-block;border-radius:2px}
+svg{display:block;width:100%;height:auto;overflow:visible}
+.chartwrap{position:relative;border:1px solid var(--rule);padding:16px 16px 10px;background:var(--sheet)}
+
+/* ---- callout ---- */
+.call{border-left:3px solid var(--accent);background:var(--accent-wash);padding:13px 17px;margin:18px 0 0}
+.call p{margin:0;max-width:64ch}
+.call .h{font-family:var(--mono);font-size:11px;letter-spacing:.13em;text-transform:uppercase;
+  color:var(--accent);margin-bottom:5px}
+
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:26px;margin-top:8px}
+ul.tight{margin:6px 0 0;padding-left:18px}
+ul.tight li{margin-bottom:7px;max-width:62ch}
+.neg li::marker{color:var(--accent)}
+
+.key{font-family:var(--mono);font-size:12px;color:var(--muted);line-height:1.7;margin-top:12px;max-width:none}
+.key b{color:var(--ink-2);font-weight:500}
+
+.foot{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:baseline;margin-top:26px;
+  padding-top:14px;border-top:2px solid var(--ink);
+  font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+.foot .spacer{flex:1 1 auto}
+
+.tip{position:fixed;pointer-events:none;z-index:50;background:var(--band);color:var(--band-ink);
+  font-family:var(--mono);font-size:11.5px;line-height:1.5;padding:7px 10px;border-radius:3px;
+  opacity:0;transition:opacity .09s;white-space:nowrap}
+.tip.on{opacity:1}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+/* ---- print / PDF ---- */
+@page{size:A4 portrait;margin:11mm 10mm}
+@media print{
+  /* force the light palette: a dark ground is unprintable */
+  :root,:root[data-theme="dark"]{
+    --ground:#FFFFFF; --sheet:#FFFFFF; --ink:#12171C; --ink-2:#3D474F; --muted:#5C666F;
+    --rule:#B9C0C7; --rule-soft:#D6DBE0; --accent:#D4491F; --series2:#00799A;
+    --accent-wash:rgba(212,73,31,.08); --series2-wash:rgba(0,121,154,.08);
+    --band:#12171C; --band-ink:#FFFFFF;
+  }
+  body{background:#fff;padding:0;font-size:10.2px;line-height:1.5}
+  .wrap{max-width:none;padding:0}
+  .sheet{margin:0;border:0;break-after:page;page-break-after:always}
+  .sheet:last-child{break-after:auto;page-break-after:auto}
+  .sheet-hd{padding:6px 10px;font-size:8.5px}
+  .sheet-body{padding:12px 10px 10px}
+  h1{font-size:30px}
+  h2{font-size:16px}
+  h3{font-size:11.5px}
+  .lede{font-size:12.5px}
+  .stat .v{font-size:21px}
+  table{font-size:9.2px}
+  .matrix td,.matrix th{font-size:8.6px;padding:3px 5px}
+  th,td{padding:5px 7px}
+  .scroll{overflow:visible}
+  .chartwrap{padding:8px 8px 4px;break-inside:avoid}
+  figure,.call,.stats,.cap{break-inside:avoid}
+  .stats{grid-template-columns:repeat(5,1fr)}
+  .stat{padding:9px 8px}
+  .stat .v{font-size:17px}
+  .stat .k{font-size:8px;letter-spacing:.06em}
+  .tip{display:none!important}
+  a{color:var(--ink);text-decoration:none}
+}
+@media (max-width:640px){
+  .sheet-body{padding:22px 18px 26px}
+  .cap{grid-template-columns:26px 1fr;gap:0 11px}
+}
+</style>
+
+<div class="wrap">
+
+
+<section class="sheet">
+  <div class="sheet-hd"><b>Nostromo</b><span>Fleet supervisor</span><span class="spacer"></span>
+    <span>Rev 2026-09-05</span><span>Sheet 1 / 4</span></div>
+  <div class="sheet-body">
+
+    <p class="eyebrow">Internal tool · Claude Code fleet supervisor</p>
+    <h1>An autonomous supervisor for a fleet of Claude&nbsp;Code sessions.</h1>
+    <p class="lede">It keeps four or five workers shipping unattended, on your own Claude Max
+      subscriptions — reading every pane, deciding their questions by written doctrine, and
+      refusing to leave one idle.</p>
+    <ul class="tags">
+      <li>Rust + Flutter</li><li>macOS + Linux</li><li>Claude Code CLI</li>
+      <li>BYO Max subscription</li><li>Loopback-only broker</li>
+    </ul>
+    <p class="kicker">Sheets 1, 2 and 4 are capability claims — no comparative throughput figures
+      exist for NOSTROMO or for any tool it was compared with. Sheet 3 is the one measured section,
+      and it records no throughput gain at v2. It is included on those terms.</p>
+
+    <div class="sec">
+      <span class="sec-n">01 — What it does that no open-source tool does</span>
+      <h2>Six things, each re-verified against the alternative's own code</h2>
+      <p>Compared against 181 open-source and commercial tools on 2026-09-04. Twenty-two were read
+        in depth.</p>
+
+      <div class="caps">
+        <div class="cap"><div class="n">01</div><div>
+          <h3>Watches unattended, and recovers in the same pass</h3>
+          <p>A controller session reads every worker every 10 minutes, classifies it — idle, stuck,
+            permission prompt, drifting, context full, rate-limited, usage cap reached — and recovers
+            it in the same pass.</p>
+          <p class="near"><b>Nearest open source:</b> agent-deck runs an LLM conductor on a 15-minute
+            heartbeat, but idle is a terminal state. Gas City restarts on a rules reconciler only.</p>
+        </div></div>
+
+        <div class="cap"><div class="n">02</div><div>
+          <h3>Decides workers' questions by written doctrine</h3>
+          <p>Asked "which approach?", the controller chooses: the larger scope over deferral, no
+            shortcuts, and a research pause after two failed attempts. It does not page a human.</p>
+          <p class="near"><b>Nearest open source:</b> none. agent-deck's policy escalates design
+            decisions by default; repomon refuses decision-class questions by design.</p>
+        </div></div>
+
+        <div class="cap"><div class="n">03</div><div>
+          <h3>Runs one plan, stops when it is done, audits itself hourly</h3>
+          <p>One plan file defines the work, and a finished plan idles the fleet instead of inventing
+            follow-on work. An hourly pass audits each worker against that plan, adversarially
+            re-checks its own findings, and steers the 10-minute loop.</p>
+          <p class="near"><b>Nearest open source:</b> task boards and tracker loops. None has a
+            stop-when-done oracle or a self-audit.</p>
+        </div></div>
+
+        <div class="cap"><div class="n">04</div><div>
+          <h3>Governs quota from inside the supervisor</h3>
+          <p>Per-account Claude Max 5-hour and weekly usage with reset countdowns, plus credential
+            failover between accounts, proven against headless workers and shipped in manual mode.</p>
+          <p class="near"><b>Nearest open source:</b> claude-swap rotates accounts off the same
+            undocumented usage signal, and is more battle-tested at it. Nothing couples that rotation
+            to a supervisor.</p>
+        </div></div>
+
+        <div class="cap"><div class="n">05</div><div>
+          <h3>Guards every injected keystroke, server-side</h3>
+          <p>The broker refuses input to the controller, to a paused worker, to one a human typed into
+            within the last 60 seconds, or to one not yet ready — in that precedence order. Type into
+            any worker and the supervisor backs off.</p>
+          <p class="near"><b>Nearest open source:</b> human-in-the-loop primitives are common; this
+            precedence is not.</p>
+        </div></div>
+
+        <div class="cap"><div class="n">06</div><div>
+          <h3>Is operated from Slack, and across hosts</h3>
+          <p>Drop a plan into Slack and it becomes the current plan; questions are asked and answered
+            there. Flag Bridge runs several fleets, each on its own host and its own repositories, over
+            pinned TLS, with an observe-only fleet AI.</p>
+          <p class="near"><b>Nearest open source:</b> chat bridges and host aggregators exist. None
+            steers a running fleet.</p>
+        </div></div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <span class="sec-n">02 — What it is not</span>
+      <div class="cols">
+        <ul class="tight neg">
+          <li><b>Not a product.</b> A private repository run by one operator, for internal use.</li>
+          <li><b>Not benchmarked.</b> No throughput figures exist for it, or for any tool it was
+            compared with.</li>
+        </ul>
+        <ul class="tight neg">
+          <li><b>Not multi-agent.</b> Claude Code is the only coding agent it drives; workers bill to
+            a Max subscription, never an API key.</li>
+          <li><b>Not free of terms risk.</b> Multi-account failover sits in a grey area, so it ships
+            in manual mode.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="foot"><span>Weyland-Yutani · Building better worlds</span><span class="spacer"></span>
+      <span>Sheet 1 / 4</span></div>
+  </div>
+</section>
+
+
+<section class="sheet">
+  <div class="sheet-hd"><b>Nostromo</b><span>Fleet supervisor</span><span class="spacer"></span>
+    <span>Rev 2026-09-05</span><span>Sheet 2 / 4</span></div>
+  <div class="sheet-body">
+
+    <div class="sec">
+      <span class="sec-n">03 — Why the fleet keeps moving</span>
+      <h2>Where the time goes when nobody is watching</h2>
+      <p>The same four events, handled five ways.</p>
+
+      <div class="scroll"><table>
+        <thead><tr>
+          <th>Event</th><th>NOSTROMO</th><th>agent-deck</th><th>Gas City</th>
+          <th>Boards</th><th>Multiplexers</th>
+        </tr></thead>
+        <tbody>
+          <tr><td><b>Worker finishes a step</b></td>
+            <td>Re-tasked from the plan in the next 10-minute pass.</td>
+            <td>Idle is final; the heartbeat reacts only to waiting children.</td>
+            <td>Idle-timeout restart; work comes from the ledger, not a plan.</td>
+            <td>Takes the next issue a human or an automation queued.</td>
+            <td>Waits for a human; a <code>--bg</code> session stops after ~1&nbsp;h unattached.</td></tr>
+          <tr><td><b>Worker asks "which approach?"</b></td>
+            <td>The controller decides by doctrine in the same pass.</td>
+            <td>Answers where safe; design choices go to a human.</td>
+            <td>No adjudicator; a rules reconciler only.</td>
+            <td>Multica removes the question tool; Paperclip asks a human.</td>
+            <td>A human.</td></tr>
+          <tr><td><b>Worker hangs mid-turn</b></td>
+            <td>Detected within two passes; interrupt, diagnose, escalate last.</td>
+            <td>Nudges a waiting child after 10 min; self-heal only observes.</td>
+            <td>No stall detection; idle-timeout restart; quarantine at 5/h.</td>
+            <td>Paperclip surfaces silence but no longer acts; Multica watchdogs at 2&nbsp;h.</td>
+            <td>Status flips to blocked for a human; nothing acts.</td></tr>
+          <tr><td><b>Usage cap reached</b></td>
+            <td>Park; re-kick every worker at reset; manual account failover.</td>
+            <td>Detected; nothing waits or rotates automatically.</td>
+            <td>Sleeps on the rate-limit screen.</td>
+            <td>Paperclip: read-only quota with back-off.</td>
+            <td>Auto-continue at reset, interactive sessions only.</td></tr>
+        </tbody>
+      </table></div>
+
+      <div class="cols" style="margin-top:30px">
+        <div>
+          <h3>Rate</h3>
+          <p style="font-size:14.5px">Policy, not hope: no worker may be left idle or hung at the end
+            of any 10-minute pass, so the gap between steps is bounded by the pass, not by when a human
+            next looks. Each failure class has a scripted recovery, and reactivations are capped at two
+            per pass because simultaneous turn-starts trip the shared rate limit. Learned once, then
+            encoded.</p>
+        </div>
+        <div>
+          <h3>Quality</h3>
+          <p style="font-size:14.5px">One plan and a stop: the plan file is the only definition of
+            work, and a finished plan idles the fleet. An hourly pass audits each worker against it and
+            adversarially re-checks its own findings; two failed attempts force a research pause, not a
+            third variant of the same idea. No buffered or on-screen text counts as operator
+            authorization until its provenance is proven.</p>
+        </div>
+        <div>
+          <h3>Cost</h3>
+          <p style="font-size:14.5px">Every pane is forced onto Max subscription auth with API keys
+            stripped from the environment, so a worker-hour costs the flat subscription, never
+            per-token. It tracks the 5-hour and weekly windows, parks at the cap and re-kicks at reset.
+            Overhead is one controller pass per 10 minutes plus an hourly audit. What boards and
+            multiplexers leave off the invoice is the human at the keyboard.</p>
+        </div>
+      </div>
+
+      <div class="call">
+        <div class="h">What this does not prove</div>
+        <p>Operator hours are the quantity that would test every claim on this sheet, and they were
+          never recorded. Idle minutes recovered, false nudges and controller tokens per pass are
+          likewise unmeasured, though all are derivable from the decision logs NOSTROMO already writes.
+          Sheet 3 counts output, which is a different thing.</p>
+      </div>
+    </div>
+
+    <div class="foot"><span>Weyland-Yutani · Building better worlds</span><span class="spacer"></span>
+      <span>Sheet 2 / 4</span></div>
+  </div>
+</section>
+
+
+<section class="sheet">
+  <div class="sheet-hd"><b>Nostromo</b><span>Measured record</span><span class="spacer"></span>
+    <span>Source: ExampleOrg/sampleproject</span><span>Sheet 3 / 4</span></div>
+  <div class="sheet-body">
+
+    <div class="sec">
+      <span class="sec-n">04 — Pull request statistics</span>
+      <h2>What the fleet shipped, and what that does and does not settle</h2>
+      <p>Pull requests merged into <code>ExampleOrg/sampleproject</code> — the repository behind ExampleOrg and
+        HAOS — across the whole time NOSTROMO has been operational, in both versions. v1, the observer,
+        was built and running on 2026-04-20. v2, the orchestrator, landed 2026-05-11. Everything before
+        2026-04-20 is the unassisted baseline.</p>
+
+      <div class="stats">
+        <div class="stat hero"><div class="v">5,887</div><div class="k">PRs merged, 139 days</div></div>
+        <div class="stat"><div class="v">98.8%</div><div class="k">Merge rate</div></div>
+        <div class="stat"><div class="v">19.1%</div><div class="k">Merged 00:00–07:00</div></div>
+        <div class="stat"><div class="v">30&thinsp;h</div><div class="k">Longest unbroken run</div></div>
+        <div class="stat"><div class="v">0.2%</div><div class="k">Bot-authored</div></div>
+      </div>
+
+      <h3 style="margin-top:30px">The three eras</h3>
+      <div class="scroll"><table>
+        <thead><tr><th>Era</th><th>Window</th><th class="num">Days</th>
+          <th class="num">PRs merged</th><th class="num">Per day</th></tr></thead>
+        <tbody>
+          <tr><td>Pre-NOSTROMO</td><td>2026-02-09 → 04-19</td>
+            <td class="num">70</td><td class="num">213</td><td class="num">3.0</td></tr>
+          <tr><td>v1 — observer only</td><td>2026-04-20 → 05-10</td>
+            <td class="num">21</td><td class="num">705</td><td class="num">33.6</td></tr>
+          <tr><td>v2 — orchestrator</td><td>2026-05-11 → 09-05</td>
+            <td class="num">118</td><td class="num">5,182</td><td class="num">43.9</td></tr>
+          <tr class="total"><td>v1 + v2 combined</td><td>2026-04-20 → 09-05</td>
+            <td class="num">139</td><td class="num">5,887</td><td class="num">42.4</td></tr>
+        </tbody>
+      </table></div>
+      <p class="key">First-party source added across the era: <b>1,992,520</b> lines, against
+        <b>398,554</b> in the whole period before it.</p>
+
+      
+      <figure>
+        <p class="figtitle">Fig. 1 — Weekly merges, whole repository history</p>
+        <div class="chartwrap">
+          <svg id="wk" viewBox="0 0 940 300" role="img"
+               aria-label="Weekly pull requests merged from ISO week 8 to week 36 of 2026. A flat baseline near 12 per week through week 14, a six-week ramp beginning week 15 reaching 419 by week 20, then a high but volatile plateau from 36 to 855 through week 36. Version 1 arrives in week 17, mid-ramp; version 2 in week 20, as the ramp tops out."></svg>
+        </div>
+        <figcaption>The inflection is week 15 — two weeks <em>before</em> v1 existed. Growth compounds
+          at about 1.9× per week from 12 to 419, and neither arrival produces a discontinuity in that
+          rate. v2 lands as the ramp tops out and holds the level for seventeen weeks.</figcaption>
+      </figure>
+
+      <div class="call">
+        <div class="h">The rate claim does not survive</div>
+        <p>Read as a rate, the era gap is 4.4×. Cut the data at a different week and the multiple
+          ranges from 1.07× to 24.7×. That is the signature of a slope, not a step, and no throughput
+          claim is built on it.</p>
+      </div>
+
+      <h3 style="margin-top:30px">What does survive: volume</h3>
+      <p>Baselined on this operator's own measured velocity in this same repository — no external
+        benchmark.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>At the rate demonstrated…</th><th class="num">PRs/day</th>
+          <th class="num">5,887 PRs would take</th><th class="num">Actual</th></tr></thead>
+        <tbody>
+          <tr><td>…pre-NOSTROMO, whole period</td><td class="num">3.04</td>
+            <td class="num">1,935 days — 5.3 years</td><td class="num">139 days</td></tr>
+          <tr><td>…pre-ramp, unassisted solo</td><td class="num">1.71</td>
+            <td class="num">3,434 days — 9.4 years</td><td class="num">139 days</td></tr>
+        </tbody>
+      </table></div>
+
+      
+      <figure>
+        <p class="figtitle">Fig. 2 — When merges land, by hour of the operator's day</p>
+        <div class="legend">
+          <span><i class="sw" style="background:var(--series2)"></i>Pre-NOSTROMO &nbsp;n&nbsp;=&nbsp;198</span>
+          <span><i class="sw" style="background:var(--accent)"></i>NOSTROMO era &nbsp;n&nbsp;=&nbsp;5,862</span>
+        </div>
+        <div class="chartwrap">
+          <svg id="hr" viewBox="0 0 940 320" role="img"
+               aria-label="Share of merges by hour of day. Before NOSTROMO the distribution is human-shaped, peaking at 11.1 percent at 10:00 and falling to zero at 02:00, 03:00 and 04:00. During the NOSTROMO era it is nearly flat, between 1.9 and 6.0 percent at every hour of the day."></svg>
+        </div>
+        <figcaption>Each series is the share of that era's own merges, so the two are comparable
+          despite very different totals. Before NOSTROMO the clock looks like a person: busiest hour to
+          quietest runs 22:1, and three hours of the day never merged a single PR. Across the NOSTROMO
+          era that signature is gone — peak to trough is 3.2:1 and the quietest hour still carries 112
+          merges.</figcaption>
+      </figure>
+
+      <div class="cols" style="margin-top:26px">
+        <div>
+          <h3>Continuous operation</h3>
+          <p style="font-size:14.5px">62 of 128 active days merged work in all four six-hour blocks —
+            round the clock. The longest unbroken stretch is 30 consecutive hours, every hour of it
+            merging at least one PR, 242 PRs in total, from 2026-07-28 00:00 to 07-29 05:00.</p>
+        </div>
+        <div>
+          <h3>Parallelism</h3>
+          <p style="font-size:14.5px">631 PRs — 10.8% — merged within 60 seconds of the previous one;
+            37% within five minutes. The busiest single hour merged 45 PRs across 9 distinct subsystems
+            at once, among them <code>ExampleOrg-support-gateway</code> itself.</p>
+        </div>
+        <div>
+          <h3>Auto-merge lag</h3>
+          <p style="font-size:14.5px">The ship lane uses <code>--auto</code>, so overnight merges could
+            in principle be daytime work clearing CI. Measured on a 40-PR sample the lag is a median of
+            1.5 minutes, 92% under five. Merge time is authoring time.</p>
+        </div>
+      </div>
+
+      <h3 style="margin-top:30px">How this was counted, and its limits</h3>
+      <p>Counted twice, from sources that do not maintain each other: the GitHub API by
+        <code>merged_at</code> (5,887 for the era) and squash-merge commits on <code>origin/main</code>
+        (5,862). They agree within 0.4%; pre-NOSTROMO cross-checks 213 against 198. Churn figures
+        exclude the checked-in <code>.flutter-pub-cache/</code> tree and generated files — unfiltered,
+        the same query returns 6.9M added lines, almost all vendored cache.</p>
+
+      <div class="cols">
+        <div>
+          <p style="font-size:14.5px"><b>What this establishes.</b> That the volume, the round-the-clock
+            distribution and the parallelism of the work behind ExampleOrg are outside what one person
+            produces unaided, and that at this operator's own demonstrated solo velocity the same output
+            would have taken years rather than months.</p>
+        </div>
+        <div>
+          <ul class="tight neg" style="font-size:14px">
+            <li><b>Not an improvement.</b> Throughput did not step up at v2.</li>
+            <li><b>Not causation.</b> Worker count, plan, model and the operator's own hours all changed
+              across the window.</li>
+            <li><b>Not the claim that matters.</b> The stated value is holding a rate <em>unattended</em>.
+              Operator hours were never recorded.</li>
+            <li><b>Not a fixed unit.</b> A lane merging small squashed PRs raises the count without
+              raising the output.</li>
+            <li><b>Not attributable.</b> Workers run on the operator's own credentials, so the author
+              field never separates fleet from human.</li>
+            <li><b>Not quality.</b> Defect rate, revert rate and rework are not counted.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="foot"><span>Weyland-Yutani · Building better worlds</span><span class="spacer"></span>
+      <span>Sheet 3 / 4</span></div>
+  </div>
+</section>
+
+
+<section class="sheet">
+  <div class="sheet-hd"><b>Nostromo</b><span>Comparison annex</span><span class="spacer"></span>
+    <span>Field surveyed 2026-09-04</span><span>Sheet 4 / 4</span></div>
+  <div class="sheet-body">
+
+    <div class="sec">
+      <span class="sec-n">05 — How the field lines up</span>
+      <h2>Twenty-two tools, fifteen dimensions</h2>
+      <p><span class="f">F</span> full, and autonomous where NOSTROMO's is autonomous ·
+        <b>P</b> partial or human-in-the-loop · <b>–</b> absent. Each rating was deep-read and
+        re-verified. Scroll the table sideways for all fifteen dimensions.</p>
+
+      <div class="scroll"><table class="matrix">
+        <thead><tr>
+          <th class="proj">Project</th><th>Licence</th><th>Supervisor</th>
+          <th class="d">D1</th><th class="d">D2</th><th class="d">D3</th><th class="d">D4</th>
+          <th class="d">D5</th><th class="d">D6</th><th class="d">D7</th><th class="d">D8</th>
+          <th class="d">D9</th><th class="d">D10</th><th class="d">D11</th><th class="d">D12</th>
+          <th class="d">D13</th><th class="d">D14</th><th class="d">D15</th>
+          <th class="num">Weeks</th>
+        </tr></thead>
+        <tbody id="mtx"></tbody>
+      </table></div>
+
+      <p class="key">
+        <b>D1</b> pty control of interactive TUIs · <b>D2</b> headless stream-json driver ·
+        <b>D3</b> autonomous hang-taxonomy loop · <b>D4</b> doctrine-driven picker adjudication ·
+        <b>D5</b> cross-clone git coordination · <b>D6</b> plan-driven operation + fleet memory ·
+        <b>D7</b> hourly adversarial plan audit · <b>D8</b> quota tracking + multi-account failover ·
+        <b>D9</b> server-side injection guards + human hand-off ·
+        <b>D10</b> two-way Slack / remote viewer / fleet console · <b>D11</b> hook-fed observability UI ·
+        <b>D12</b> box-resource governance · <b>D13</b> local-first, self-hosted, BYO subscription ·
+        <b>D14</b> multi-repo slots / parallel instances ·
+        <b>D15</b> remote session settings (effort, model, renderer).
+      </p>
+      <p class="key"><b>Weeks</b> — the deep-read agents' estimate of engineer-weeks to reach
+        NOSTROMO's unattended-fleet behaviour starting from that project. An order of magnitude, not a
+        quote. <b>Claude Code native</b> is proprietary, included as the baseline every alternative sits
+        on. <b>NOSTROMO D14</b>: any-repo slots, per-login parallel stacks and Flag Bridge multi-fleet
+        are shipped; the per-slot port and database registry is still planned. Star counts as rendered
+        on GitHub, 2026-09-04.</p>
+    </div>
+
+    <div class="sec">
+      <span class="sec-n">06 — Summary</span>
+      <h2>The honest position</h2>
+      <p>No open-source tool matches the combination. The substrate — pty control, headless drivers,
+        boards, worktrees, remote viewers — is commoditised and in several cases better than
+        NOSTROMO's. What has no equal is the supervisor: a controller that decides by written doctrine,
+        refuses to leave a worker idle, stops when the plan is done, and audits itself against that plan
+        every hour. That layer is about 7.7k lines of prompt-encoded skills, and the deep-read estimates
+        for porting it onto the best available substrate run from 6–8 engineer-weeks at the low end to
+        25–35 at the high end.</p>
+      <p>The comparison above is about capability, not throughput — no tool in that table has been
+        benchmarked against any other. What has been counted is the fleet's own output, on sheet 3:
+        5,887 PRs merged into sampleproject across the 139 days NOSTROMO has run, round the clock, in
+        parallel, at a volume that would have taken this operator five to nine years at his own
+        demonstrated solo pace.</p>
+      <p>That is not a claim that the supervisor made anyone faster. It is the narrower and more useful
+        claim that the work behind ExampleOrg was not of a size one person produces by hand, and that a
+        supervised fleet is what made it reachable. NOSTROMO is the supervisor that was actually used.
+        Whether another could have served as well is untested — but the thing it was built to do, it was
+        doing, every hour of those 139 days.</p>
+    </div>
+
+    <div class="foot"><span>Weyland-Yutani · Building better worlds</span><span class="spacer"></span>
+      <span>Sheet 4 / 4</span></div>
+  </div>
+</section>
+
+</div>
+<div class="tip" id="tip"></div>
+
+
