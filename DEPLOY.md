@@ -68,10 +68,14 @@ FLAGBRIDGE_PASS=<choose-a-strong-password>
 # Bind (default 127.0.0.1:8930). Front with TLS/WireGuard before exposing.
 FLAGBRIDGE_BIND=127.0.0.1:8930
 # Bearer that guards the loopback /mcp the Flag XO uses. 32 random hex bytes.
+# The SAME value goes in flagxo's env file (§8) so its `claude` can reach /mcp.
 FLAGBRIDGE_MCP_TOKEN=<openssl rand -hex 32>
-# --- optional: enable the Flag XO tier (§8) ---
-# FLAGBRIDGE_FLAGXO=1
-# FLAGBRIDGE_FLAGXO_HOME=/home/reviewer/nostromo-flag
+# --- DO NOT set FLAGBRIDGE_FLAGXO=1 here. ---
+# That triggers the console's IN-PROCESS driver spawn, which runs the Flag XO's
+# `claude` as the CONSOLE login (flagbridge/flag) — the topology decision-6
+# REJECTED (it shares FLAGBRIDGE_PASS, the console TLS key, and the human
+# /input+/control creds with the AI). Enable the Flag XO tier the compliant way,
+# under its OWN `flagxo` login, via the nostromo-flagxo.service unit in §8.
 # --- optional: Slack fleet channels for post_flag/post_bus (§6.2 / S2.12) ---
 # FLAGBRIDGE_FLEET_INFORM=#nostromo-fleet-inform
 # FLAGBRIDGE_FLEET_ASK=#nostromo-fleet-ask
@@ -113,9 +117,11 @@ sudo -u flagxo /home/reviewer/src/cso-w1/flagbridge/bin/install-flagxo-home.sh
 This installs `CLAUDE.md`, `FLEET_PLAN.md`, `.mcp.json`, `settings.json`, and
 `.claude/commands/{fleet-tick,fleet-review,flag-standup,flag-standdown}.md`. The
 `.mcp.json` points `flag-bridge` at `${FLAG_BRIDGE_MCP_URL:-http://127.0.0.1:8930/mcp}`
-with `Authorization: Bearer ${FLAGBRIDGE_MCP_TOKEN}`; the console driver sets both
-env vars for the child (`flagbridge/src/server.rs:869-873`), so you do not hand-edit
-them. `settings.json` denies `Bash`/`WebFetch`/`WebSearch` and allows only
+with `Authorization: Bearer ${FLAGBRIDGE_MCP_TOKEN}`. In the compliant separate-login
+topology those two vars come from **flagxo's own env file** (`§8`), which the
+`nostromo-flagxo` process's `claude` inherits — you set them there, not here. (Only
+the rejected in-process path has the console `set_var` them for the child, at
+`flagbridge/src/server.rs:1258-1262`.) `settings.json` denies `Bash`/`WebFetch`/`WebSearch` and allows only
 `Read`/`Glob`/`Grep`/`Write`+`Edit` under `/home/reviewer/nostromo-flag/**` +
 `mcp__flag-bridge`.
 
@@ -137,44 +143,111 @@ Verify a live turn: `sudo -u flagxo bash -lc 'cd ~/nostromo-flag && claude -p "r
 ## 7. Loopback `/mcp` TLS trust
 
 The console serves TLS on 8930 with its own self-signed identity
-(`flagbridge/src/tls.rs::load_or_generate_identity`). The Flag XO reaches `/mcp`
-over loopback, authenticated by `FLAGBRIDGE_MCP_TOKEN`. Two supported ways:
+(`flagbridge/src/tls.rs::load_or_generate_identity`). The Flag XO's `claude` MCP
+client reaches `/mcp` over loopback, authenticated by `FLAGBRIDGE_MCP_TOKEN`. Two
+supported ways:
 
-- **Plaintext loopback (simplest, reviewnode-only):** set `FLAGBRIDGE_TLS=0` in the
-  console env. The driver then hands the child `FLAG_BRIDGE_MCP_URL=http://<bind>/mcp`
-  (`flagbridge/src/server.rs:862-873`). Loopback only — never with a non-loopback
-  `FLAGBRIDGE_BIND`.
-- **TLS loopback:** leave TLS on; the URL becomes `https://<bind>/mcp`. Because the
-  cert is self-signed, trust it for the `flagxo` login (e.g. add the console cert to
-  `flagxo`'s trust store) so the MCP client validates the handshake.
+- **TLS loopback (recommended):** leave TLS on; `FLAG_BRIDGE_MCP_URL` is
+  `https://127.0.0.1:8930/mcp`. Because the cert is self-signed, the flagxo MCP
+  client (Node) must trust it via **`NODE_EXTRA_CA_CERTS`** — **NOT the OS trust
+  store, which Node does not consult.** Export the console's cert and point flagxo's
+  env file (`§8`) at it:
+
+  ```bash
+  # As flagbridge: export the served cert (PEM). It lives under the console's
+  # FLAGBRIDGE_DIR (~/.nostromo-flag). Either copy the identity's cert file, or
+  # capture the served leaf:
+  openssl s_client -connect 127.0.0.1:8930 -servername 127.0.0.1 </dev/null 2>/dev/null \
+    | openssl x509 > /tmp/console-ca.crt
+  sudo install -o flagxo -g flagxo -m 0644 /tmp/console-ca.crt /home/reviewer/console-ca.crt
+  # then in /home/reviewer/.nostromo-flagxo.env:  NODE_EXTRA_CA_CERTS=/home/reviewer/console-ca.crt
+  ```
+
+- **Plaintext loopback (dev/reviewnode-only):** set `FLAGBRIDGE_TLS=0` on the console;
+  `FLAG_BRIDGE_MCP_URL` is then `http://127.0.0.1:8930/mcp` and `NODE_EXTRA_CA_CERTS`
+  is unneeded. Loopback ONLY — never with a non-loopback `FLAGBRIDGE_BIND`. (For the
+  rejected in-process path the console derives the scheme + URL at
+  `flagbridge/src/server.rs:1251-1262`; the separate-login unit takes them from the
+  env file instead.)
 
 Either way the **`/mcp` bearer is the auth** (`FLAGBRIDGE_MCP_TOKEN`, constant-time,
 `flagbridge/src/server.rs::require_mcp_bearer`); keep it out of logs.
 
-## 8. Enable the Flag XO tier + OS confinement (S8.5)
+## 8. Enable the Flag XO tier — the SEPARATE-LOGIN unit (S8.5)
 
-Set `FLAGBRIDGE_FLAGXO=1` and `FLAGBRIDGE_FLAGXO_HOME=/home/reviewer/nostromo-flag` in
-the console env (§3), then `sudo systemctl restart nostromo-flagbridge`. The console
-launches the headless driver (`flagbridge/src/flagxo/driver.rs`), which drives a
-headless `claude` in that home and hands it the MCP token + URL.
+Enable the Flag XO **under its own `flagxo` login**, via the
+`nostromo-flagxo.service` unit — NOT via `FLAGBRIDGE_FLAGXO=1` in the console.
+
+> **🚫 Do NOT use the in-process path.** Setting `FLAGBRIDGE_FLAGXO=1` in the console
+> env makes the console daemon (login `flagbridge`/`flag`) spawn the Flag XO's
+> `claude` as ITS OWN login — the topology **decision-6 REJECTED**: the AI would
+> share `FLAGBRIDGE_PASS`, the console TLS key, and the human `/input`+`/control`
+> credentials. The `nostromo-flagxo` process runs the `claude` as `flagxo` **by
+> construction** (no cross-login sudo, no privilege grant), so the two logins never
+> share secrets.
+
+**8a. Build + install the driver binary** (the Cargo target
+`flagbridge/Cargo.toml` `[[bin]] name = "nostromo-flagxo"`):
+
+```bash
+cd /home/reviewer/src/cso-w1
+flock /tmp/nostromo-cargo.lock nice -n 15 cargo build --release --bin nostromo-flagxo \
+  --manifest-path flagbridge/Cargo.toml
+sudo install -m 0755 flagbridge/target/release/nostromo-flagxo /usr/local/bin/nostromo-flagxo
+```
+
+**8b. Install the runtime home** (§5) and **hand-login `flagxo`'s Claude** (§6) if
+not already done.
+
+**8c. Trust the console cert + write flagxo's env file.** Export the console cert
+(`§7`) to `/home/reviewer/console-ca.crt`, then write the EnvironmentFile the unit
+reads (template: `flagbridge/systemd/nostromo-flagxo.env.example`):
+
+```bash
+sudo -u flagxo tee /home/reviewer/.nostromo-flagxo.env >/dev/null <<'ENV'
+FLAG_BRIDGE_MCP_URL=https://127.0.0.1:8930/mcp
+FLAGBRIDGE_MCP_TOKEN=<the SAME token as the console's FLAGBRIDGE_MCP_TOKEN>
+NODE_EXTRA_CA_CERTS=/home/reviewer/console-ca.crt
+FLAGBRIDGE_FLAGXO_HOME=/home/reviewer/nostromo-flag
+ENV
+sudo chmod 600 /home/reviewer/.nostromo-flagxo.env
+```
+
+(On a `FLAGBRIDGE_TLS=0` console use `https://service.invalid/reference` and drop `NODE_EXTRA_CA_CERTS`.)
+
+**8d. Install + enable the unit:**
+
+```bash
+sudo install -m 0644 /home/reviewer/src/cso-w1/flagbridge/systemd/nostromo-flagxo.service \
+  /etc/systemd/system/nostromo-flagxo.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now nostromo-flagxo.service
+systemctl status nostromo-flagxo               # active (running), After=nostromo-flagbridge
+journalctl -u nostromo-flagxo -n 30            # "Flag XO driver starting (login flagxo)"
+```
+
+The unit runs `User=flagxo`, `ExecStart=/usr/local/bin/nostromo-flagxo`,
+`EnvironmentFile=/home/reviewer/.nostromo-flagxo.env`, `After=/Wants=nostromo-flagbridge`,
+`MemoryHigh=1500M`/`MemoryMax=2G` (+ the driver's `FLAGBRIDGE_PSI_SHED` shed),
+`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`. `ProtectHome` is
+deliberately NOT set — `claude` must write `~/.claude`; the doctrine home
+(`~/nostromo-flag`, read-only except `reports/`) is enforced by file perms.
 
 **OS confinement is the real boundary (§5 line 452).** `settings.json`'s deny list
 binds only when `claude` runs **without** `--dangerously-skip-permissions`, and the
 headless spawn forces bypass — so the deny list is defense-in-depth, not the boundary
-(`flagbridge/bin/install-flagxo-home.sh:92-98`). Enforce, at the OS level for the
-`flagxo` login:
+(`flagbridge/bin/install-flagxo-home.sh:92-98`). The **separate login is the primary
+boundary**; on top of it enforce, for the `flagxo` login:
 
-- a **dedicated login** (done in §2), separate from `flagbridge`;
+- a **dedicated login** (done in §2), separate from `flagbridge`/`flag` — the unit's
+  `User=flagxo` makes this structural;
 - **read-only home except `reports/`** (the Flag XO writes only FLEET_STATUS + audit);
 - **egress only** to the console loopback `/mcp` and Anthropic — no other network;
 - **no ambient credentials** reachable from the session.
 
-> **S8.5 gap to close during bring-up.** The shipped console spawns the driver
-> **in-process** (as the console's user). Running the Flag XO under the *separate*
-> `flagxo` login with the confinement above is the operator-executed S8.5 hardening;
-> w4 is validating it live and recording the evidence at
-> `PLANS/nostromo-flag-bridge/research/flagxo-confinement.md`. Treat that artifact as
-> the authoritative confinement record — do not sign S8.5 until it is green.
+> **Confinement evidence.** w4 is validating the live separate-login confinement and
+> recording it at `PLANS/nostromo-flag-bridge/research/flagxo-confinement.md`. Treat
+> that artifact as the authoritative record — do not sign S8.5 until it is green.
 
 ### Phase-0 confinement test (S8.5 — hard gate)
 

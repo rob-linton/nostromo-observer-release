@@ -133,10 +133,17 @@ cards; the Flag XO reads them read-only.
 A **headless stream-json Claude** session
 (`claude -p --input-format stream-json --output-format stream-json --verbose
 --dangerously-skip-permissions`, the command proven in `broker/src/headless.rs:5-7`
-and extracted into the `nostromo-headless` crate), spawned and driven by the console
-process (`flagbridge/src/flagxo/driver.rs`) under login **`flagxo`** — different from
-the console's login so it cannot read console credentials (MASTER_PLAN §5 line 452).
-Its runtime home is `~/nostromo-flag/` (`flagbridge/flagxo-home/`, installed by
+and extracted into the `nostromo-headless` crate). In deployment it runs as a
+**separate `flagxo`-owned process** — the `nostromo-flagxo` binary
+(`flagbridge/src/bin/nostromo-flagxo.rs`, unit `flagbridge/systemd/nostromo-flagxo.service`,
+`User=flagxo`), which drives the session via `flagbridge/src/flagxo/driver.rs`. Running
+under login **`flagxo`** — separate from the console's login — means the `claude` it
+spawns is flagxo-owned **by construction** (no cross-login sudo), so it cannot read the
+console's credentials (MASTER_PLAN §5 line 452; decision-6 rejects running the AI under
+the console login). The two coordinate only over the console's loopback `/mcp`. (A
+`FLAGBRIDGE_FLAGXO=1` in-process spawn exists in the console for dev, but it runs the AI
+as the console login and is NOT used for deploy — see `DEPLOY.md §8`.) Its runtime home
+is `~/nostromo-flag/` (`flagbridge/flagxo-home/`, installed by
 `flagbridge/bin/install-flagxo-home.sh`):
 
 - `CLAUDE.md`, `FLEET_PLAN.md`, and `.claude/commands/{fleet-tick,fleet-review,flag-standup,flag-standdown}.md`.
