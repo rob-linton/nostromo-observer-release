@@ -7,10 +7,12 @@ It keeps four or five workers shipping unattended, on your own Claude Max subscr
 
 > Internal tool · Claude Code fleet supervisor · fact sheet 2026-09-05
 > Source: [RESEARCH.md](RESEARCH.md). Tests green on that checkout: broker 112, flagbridge 21.
-> Sections 1-3 are capability claims, not performance claims: no comparative throughput figures exist
-> for NOSTROMO or for any tool it was compared with. Section 4 is the one measured section — the
+> Sections 1-3 and 5 are capability claims, not performance claims: no comparative throughput figures
+> exist for NOSTROMO or for any tool it was compared with. Section 4 is the one measured section — the
 > fleet's own output on `ExampleOrg/sampleproject`, the repository behind ExampleOrg, counted from two
 > independent sources. It is a claim about volume and shape, not speed.
+> The five sections are the five pages of BROCHURE.pdf (original binary export withheld), which is the designed
+> rendering of this document; edit both together.
 
 ---
 
@@ -277,6 +279,73 @@ demonstrated solo velocity the same output would have taken years rather than mo
   into "the fleet shipped this unattended." Idle minutes recovered, false nudges and controller
   tokens per pass are likewise unmeasured, though all are derivable from the decision logs NOSTROMO
   already writes.
+
+---
+
+## 5. Against the top five
+
+181 tools surveyed, 22 read in depth. These five are the ones that could plausibly run this fleet on
+subscriptions, in the order [RESEARCH.md §1.1](RESEARCH.md) itself ranks them: Claude Code's own
+fleet surfaces, then **agent-deck** (closest analogue to NOSTROMO's model), **Gas City** (Gas Town's
+successor, the largest rules-driven controller), **Omnigent** (the broadest mechanical match) and
+**Paperclip** (the biggest managed-agents board).
+
+| | **NOSTROMO** | Claude Code native† | agent-deck | Gas City | Omnigent | Paperclip‡ |
+|---|---|---|---|---|---|---|
+| **Supervisor** | AI + doctrine, 10-min tick | Human | LLM conductor, 15 min | Rules only, 30 s | Delegating, no tick | Timer / event heartbeats |
+| **Worker finishes a step** | Re-tasked from the plan | Waits; stopped after ~1 h | Idle is terminal | Idle-timeout kill + restart | Waits | Takes the next queued issue |
+| **Asks "which approach?"** | Decided by doctrine | Human | Escalates by default | Human, via mail | Mirrored to web for a human | Human |
+| **Hangs mid-turn** | Hang taxonomy, same pass | Open bug #75037 | Nudge after 10 min | None while alive | Idle detector only | Detection human-terminated |
+| **Usage cap reached** | Park, re-kick, failover | Auto-continue, not `--bg` | Manual account switch | Sleeps on the screen | None | Read-only quota + back-off |
+| **Plan discipline** | One plan, stops when done | `/goal`, `/loop` | None | Beads work ledger | None | Task board |
+| **Self-audit** | Hourly, adversarial | None | None | None | Per-diff review | None |
+| **Injection guards** | Four-stage precedence | First-party trust model | Durable pull inbox | None of this class | ALLOW / DENY / ASK | Approvals + budgets |
+| **Mechanism** | pty + headless | First-party | pty (tmux) | pty (tmux) | pty + headless | Headless only |
+| **Licence · status** | Private, active | Proprietary, GA | MIT · 837★ | MIT · ~1.2k★ | Apache-2.0 · 9.7k★ | MIT · 80k★ |
+| **Weeks to parity\*** | — | 14–22 | 10–16 | 12–16 | 11–17 | 15–20 |
+
+\* **Weeks to parity** — the deep-read agents' estimate of engineer-weeks to reach NOSTROMO's
+unattended-fleet behaviour starting from that project. An order of magnitude, not a quote.
+
+† **Claude Code native** is proprietary and first-party: the baseline every alternative sits on,
+listed here because §1.1 ranks it first among things that could run the fleet.
+
+‡ **Multica** (48.9k★) is Paperclip's twin — identical ratings on all fifteen dimensions, the same
+headless mechanism, the same board model — so it is represented here rather than given a duplicate
+column. Star counts as rendered on GitHub, 2026-09-04.
+
+### 5.1 Where each one is ahead
+
+The substrate is commoditised and in several places better than NOSTROMO's. These are the pieces
+worth copying, named rather than glossed.
+
+- **Claude Code native** — zero maintenance and first-party state; cross-session messaging with a
+  real trust model; the official quota signal (`rate_limits.five_hour`) right in the statusline JSON.
+- **agent-deck** — reads Claude's prompt-suggestion ghost text from the raw SGR dim attribute, the
+  exact ambiguity NOSTROMO's colourless screen reads cannot resolve, and a child→parent inbox that is
+  pull-based and durable, so nothing ever auto-Enters into a buffer.
+- **Gas City** — deterministic health patrol in code: crash-loop quarantine at five restarts an hour,
+  declarative desired state reconciled every 30 s, a Beads work ledger, 16 harnesses. NOSTROMO's
+  stuck logic is model judgement in a prompt file.
+- **Omnigent** — the broadest mechanical match, and the only project rated full on both pty control
+  and headless driving. Sandboxed workers behind an L7 egress proxy, server-side policy, cross-vendor
+  adversarial review of every implementer diff.
+- **Paperclip** — dollar budgets with warn and hard stop, Postgres state, two-way Slack, worktrees,
+  native mobile, and a community two orders of magnitude larger than anything else here.
+
+### 5.2 What the comparison actually shows
+
+Every one of the five is either a better substrate with no brain, or a brain weaker than NOSTROMO's
+running on an older mechanism. What none has is the combination: a controller that decides by written
+doctrine, refuses to leave a worker idle, stops when the plan is done, and audits itself against that
+plan every hour. That layer is about 7.7k lines of prompt-encoded skills; the estimates for porting
+it onto the best available substrate run from 6–8 engineer-weeks at the low end to 25–35 at the high
+end.
+
+Two caveats stand. **None of this is benchmarked** — no tool in the table has been measured against
+any other, here or anywhere, so every cell is a capability claim. And the field leads NOSTROMO on the
+one thing that would settle it: **publishing any measurement at all**. Exactly one project in the
+survey, no_human, has released an unattended benchmark.
 
 ---
 
