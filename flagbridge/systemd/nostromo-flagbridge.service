@@ -7,9 +7,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Runs as its OWN console user `flagbridge` — NOT a ship login (§9.4.3). Set
-# FLAGBRIDGE_PASS (and FLAGBRIDGE_BIND / NOSTROMO_REVIEW_FLAGBRIDGE_DIR) in the env file.
-User=flagbridge
+# Runs as the console login `flag` — a SEPARATE login from the Flag XO's `flagxo`, so
+# the AI tier cannot read the console's credentials (MASTER_PLAN §5 line 59/321/452). Set
+# FLAGBRIDGE_PASS / FLAGBRIDGE_MCP_TOKEN (and FLAGBRIDGE_BIND / NOSTROMO_REVIEW_FLAGBRIDGE_DIR) in the
+# env file. The bind MUST stay loopback (127.0.0.1), never 0.0.0.0.
+User=flag
 WorkingDirectory=/home/reviewer
 EnvironmentFile=-/home/reviewer/.nostromo-flag-review/env
 ExecStart=/usr/local/bin/nostromo-flagbridge

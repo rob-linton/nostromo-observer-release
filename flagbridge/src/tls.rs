@@ -143,8 +143,18 @@ pub fn load_or_generate_identity(dir: &Path) -> std::io::Result<ConsoleIdentity>
             .map_err(|e| std::io::Error::other(format!("bad console key: {e}")))?;
         (cert_pem, key_pem, key_pair)
     } else {
-        let mut params = rcgen::CertificateParams::new(vec!["nostromo-flag".to_string()])
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // SANs include the loopback IP + `localhost` so a TLS client verifying the
+        // hostname (e.g. the flagxo `claude` MCP client dialing https://127.0.0.1:8930/mcp
+        // with this cert as NODE_EXTRA_CA_CERTS) passes altname verification — without
+        // them Node fails ERR_TLS_CERT_ALTNAME_INVALID on the loopback console endpoint.
+        // rcgen's `new()` auto-detects IP vs DNS entries.
+        let mut params = rcgen::CertificateParams::new(vec![
+            "nostromo-flag".to_string(),
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ])
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         let key_pair =
             rcgen::KeyPair::generate().map_err(|e| std::io::Error::other(e.to_string()))?;

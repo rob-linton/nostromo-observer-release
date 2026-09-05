@@ -40,7 +40,7 @@ FILES=(
   "CLAUDE.md"
   "FLEET_PLAN.md"
   ".mcp.json"
-  "settings.json"
+  ".nostromo-review-agent/settings.json"
   ".nostromo-review-agent/commands/fleet-tick.md"
   ".nostromo-review-agent/commands/fleet-review.md"
   ".nostromo-review-agent/commands/flag-standup.md"
