@@ -69,7 +69,7 @@ On that basis the field splits cleanly:
 | **Private, not open source.** | GitHub repo `review-maintainer/nostromo-observer` is private; no LICENSE file anywhere; only `license = "MIT"` fields in 8 Cargo.toml manifests; v3 plan §5.5 sketches Free/Pro/Team tiers. |
 | **Size.** | ~28.3k lines Rust (broker 11.7k, flagbridge 6.1k, observerd 4.5k, bridge 2.8k, …), ~12.7k lines Dart (term 9.7k, app 3.0k), **7.7k lines of slash-command skills** (super-tick 1,103, tick 747), ~4.8k shell. |
 | **The brain is prompt-encoded.** | Hang taxonomy, DIRECTIVE #1 decision tree, attack-large-work / no-shortcuts / two-strike, picker adjudication all live in CLAUDE.md (164 KB) + `.claude/commands/*.md`, executed by a Claude Code controller session. There is no deterministic classifier; `/test-tick` is a fixture smoke test. |
-| **Coverage of the 15 dimensions.** | 11 shipped, 4 partial: D5 git-push "pull now" broadcast is specified in CLAUDE.md but has no tick.md step; D12 build-concurrency/OOM caps are doctrine only; D14 slots carry cwd+label only (no per-slot ports/DB); D15 prompt-suggestion disable and model routing are manual doctrine. |
+| **Coverage of the 15 dimensions.** | 11 shipped, 4 partial: D5 git-push "pull now" broadcast is specified in CLAUDE.md but has no tick.md step; D12 build-concurrency/OOM caps are doctrine only; D14 slots carry cwd+label only (no per-slot ports/DB — see the ‡ note under the matrix: re-rated F on the bar the peers were held to); D15 prompt-suggestion disable and model routing are manual doctrine. |
 | **Performance is not benchmarked.** | Zero measured throughput/utilisation/cost numbers in README, RUNSHEET, PLANS, reports/. Only anecdotes in doctrine (4–5 workers, 10-min tick, ~20-min busy_stuck, a 5h cap burned in ~20 min by a startup fan-out). The v3 plan's Phase-2 "both-halves parity gate" would be the first real measurement. |
 | **Admitted failure modes.** | Prompt-suggestion "phantom prompts" (once a real GO for a paid AWS run), buffered-text provenance unsolvable from a colourless screen, wedged term WebSockets needing an operator restart, controller context overflow, fleet-wide rate-limit storms from >2 simultaneous turn-starts, OOM reaping the controller, 205 GB of target/ filling the disk, CLAUDE.md over the size limit. The v3 plan itself calls pty scraping "the worst available mechanism". |
 
@@ -83,7 +83,7 @@ Dimensions: D1 pty control of interactive TUIs · D2 headless stream-json driver
 
 | Project | Licence | Status (2026-09-04) | Supervisor | D1 | D2 | D3 | D4 | D5 | D6 | D7 | D8 | D9 | D10 | D11 | D12 | D13 | D14 | D15 | Weeks to NOSTROMO parity* |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **NOSTROMO** | private | active | ai+rules | F | F | F | F | P | F | F | F | F | F | F | P | F | P | P | — |
+| **NOSTROMO** | private | active | ai+rules | F | F | F | F | P | F | F | F | F | F | F | P | F | F‡ | P | — |
 | Claude Code 2.1.260 first-party (`--bg`, agent view, teams, SendMessage, Remote Control) | proprietary | GA core; fleet surfaces preview/experimental | human | P | P | P | – | P | P | P | P | P | P | P | – | P | P | P | 14–22 |
 | herdr | Apache-2.0 (was AGPL until 2026-08-03) | active, 35.3k★ | human | F | – | P | – | P | – | – | P | P | P | P | – | P | F | P | 14–20 (MVP 6–8) |
 | Gas Town | MIT | **frozen since 2026-07-23**, 17.9k★, superseded by Gas City | ai+rules | P | P | P | P | F | F | P | P | P | P | F | P | P | F | P | 10–16 |
@@ -107,6 +107,8 @@ Dimensions: D1 pty control of interactive TUIs · D2 headless stream-json driver
 | cc-switch (+sub2api, CLIProxyAPI) | MIT | active, 131k★ | none (config/proxy switcher) | – | – | – | – | – | – | – | P | – | – | P | – | P | – | P | 25–35 |
 
 \*Deep-read agents' engineer-week estimates to reach NOSTROMO's unattended-fleet behaviour starting from that project; treat as order-of-magnitude.
+
+‡ D14 re-rated P → F on 2026-09-05 (operator correction). The first pass held NOSTROMO to a stricter bar than the peers: it scored P because the per-slot port/DB registry (v3 plan §4.1) is still plan, while every peer rated F was scored on multi-repo slots + parallel instances alone. On that bar NOSTROMO is F: slots are any absolute cwd (`broker/src/slots.rs`), `setup.sh` tags ports per login so several stacks run on one host, the `/tick` collision check is keyed on `git_remote_url`, and Flag Bridge aggregates several fleets each on its own host and repos (`flagbridge/src/fleet.rs`). Only the per-slot dev-stack registry remains planned.
 
 
 ### 2.5 Profiles of the closest peers (verified)
@@ -236,6 +238,9 @@ What this research got wrong or had to revise, and what it corrected in the repo
 - The first-pass verdict ("best brain, worst body", "mid-migration") overweighted pty scraping. Cause: the audited tree was `source-revision-0328`, seven commits behind, and the Phase C "Default ON … verified 2026-09-04" state was read only after the pull. Corrected in Part 3.
 - "The v3 plan is right that this is the product" framed NOSTROMO as a product; the operator clarified it is internal only. Part 1 is written on that basis; the product-framed material in Part 2 §2.8 is marked superseded.
 - The API-billing question: the research first offered two branches; the tree and the operator both settle it as subscription billing (Part 3.3).
+
+**Correction to this research's own matrix (2026-09-05)**
+- NOSTROMO's D14 was scored P against a stricter bar than the peers (the planned per-slot port/DB registry). On the bar the peers were held to — multi-repo slots and parallel instances per host — it is F: any-cwd slots, per-login port tagging for parallel stacks, remote-keyed collision checks, and Flag Bridge running several fleets on their own hosts and repos. Re-rated F in §2.4 and Appendix D with the registry noted as planned. Raised by the operator.
 
 **Corrections to claims in this repo's doctrine (verified from binary/docs/code)**
 - `--effort ultracode` **is accepted** as a launch flag since Claude Code 2.1.203 (confirmed here on 2.1.260: `--effort bogus` warns "Valid values: low, medium, high, xhigh, max"; `--effort ultracode` does not warn). CLAUDE.md's "rejects ultracode" is stale. The persisted `effortLevel` setting and `CLAUDE_CODE_EFFORT_LEVEL` reportedly still do not accept it (docs, not re-verified here).
@@ -491,7 +496,7 @@ Ratings and notes are the survey agents' first-pass assessments (not all were de
 
 F = full and autonomous where NOSTROMO's is autonomous · P = partial or human-in-loop · – = absent · ? = unknown. Dimensions: D1 pty control of interactive TUIs · D2 headless stream-json driver · D3 autonomous hang-taxonomy loop · D4 doctrine-driven picker adjudication · D5 cross-clone git coordination · D6 plan-driven operation + fleet memory · D7 periodic adversarial plan audit · D8 quota tracking + multi-account failover · D9 server-side injection guards + human hand-off · D10 two-way Slack / remote viewer / fleet console · D11 hook-fed observability UI · D12 box-resource governance · D13 local-first self-hosted, BYO subscription · D14 multi-repo slots / parallel instances · D15 remote session settings.
 
-NOSTROMO itself (from the repo inventory): D1 F · D2 F · D3 F · D4 F · D5 P (git-push broadcast is spec-only) · D6 F · D7 F · D8 F · D9 F · D10 F · D11 F · D12 P (doctrine only) · D13 F · D14 P (slots carry cwd+label only) · D15 P.
+NOSTROMO itself (from the repo inventory): D1 F · D2 F · D3 F · D4 F · D5 P (git-push broadcast is spec-only) · D6 F · D7 F · D8 F · D9 F · D10 F · D11 F · D12 P (doctrine only) · D13 F · D14 F‡ (re-rated 2026-09-05; the per-slot port/DB registry is still plan) · D15 P.
 
 | Project | Licence | Status | Supervisor | D1 | D2 | D3 | D4 | D5 | D6 | D7 | D8 | D9 | D10 | D11 | D12 | D13 | D14 | D15 | Effort to NOSTROMO parity (agent estimate) | Verifier reliability |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
