@@ -65,10 +65,13 @@ async function poll() {
   if (q) renderQuestions(q);
 }
 
-// DOCK: paste a Docking Code → decode via DockFlow (assets/dock.mjs → nk1.mjs) → the
-// endpoint pre-fills (editable, for the multi-homed override) alongside the scope hint +
-// fingerprint phrase → DOCK posts the (possibly-overridden) endpoint plus the cred + pin
-// DECODED from the code. The operator never types the address blind, and never the cred.
+// DOCK: a TWO-STEP button. Paste a Docking Code → button reads VERIFY → click VERIFY to
+// decode via DockFlow (assets/dock.mjs → nk1.mjs), which reveals the endpoint (pre-filled
+// from the decoded addr:port, EDITABLE for the multi-homed override) + scope hint +
+// fingerprint phrase → button flips to DOCK → click DOCK to POST the (possibly-overridden)
+// endpoint plus the cred + pin DECODED from the code. Editing the code after verifying
+// reverts to VERIFY (a changed code must be re-verified). The operator never types the
+// address blind and never the credential; the code + nickname persist until a dock succeeds.
 const dock = new DockFlow();
 const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
 const dockCode = document.getElementById('dockcode');
@@ -78,36 +81,58 @@ const dockEndpoint = document.getElementById('dockendpoint');
 const dockMeta = document.getElementById('dockmeta');
 const dockMsg = document.getElementById('dockmsg');
 const dockBtn = document.getElementById('dockbtn');
+let dockPhase = 'verify'; // 'verify' → decode; 'dock' → post
 
-function refreshDock() {
-  const code = dockCode.value.trim();
-  if (!code) {
-    dock.reset();
-    dockPreview.hidden = true;
-    dockBtn.disabled = true;
-    dockMsg.textContent = '';
-    return;
-  }
-  const r = dock.paste(code);
-  if (r.state === 'preview') {
-    dockEndpoint.value = r.preview.endpoint; // pre-filled from the code, still editable
-    dockMeta.textContent = `scope: ${esc(r.preview.scopeHint)} · ${esc(r.preview.phrase)}`;
-    dockPreview.hidden = false;
+function setDockPhase(phase) {
+  dockPhase = phase;
+  if (phase === 'dock') {
+    dockBtn.textContent = 'DOCK';
     dockBtn.disabled = false;
-    dockMsg.textContent = '';
+    dockPreview.hidden = false;
   } else {
+    dockBtn.textContent = 'VERIFY';
+    dockBtn.disabled = dockCode.value.trim() === ''; // enabled the moment a code is present
     dockPreview.hidden = true;
-    dockBtn.disabled = true;
-    dockMsg.textContent = r.error || '';
   }
 }
-dockCode.addEventListener('input', refreshDock);
+
+// Editing the code after verifying invalidates the preview → back to VERIFY. NOTE: never
+// touches the nickname (the persistence bug fix).
+dockCode.addEventListener('input', () => {
+  if (dockPhase === 'dock') {
+    dock.reset();
+    dockMsg.textContent = '';
+    setDockPhase('verify');
+  } else {
+    dockBtn.disabled = dockCode.value.trim() === '';
+  }
+});
 
 document.getElementById('dockform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  if (dock.state !== 'preview') return;
+
+  // Step 1 — VERIFY: decode the pasted code, reveal the editable endpoint + scope/phrase.
+  if (dockPhase === 'verify') {
+    const r = dock.paste(dockCode.value.trim());
+    if (r.state === 'preview') {
+      dockEndpoint.value = r.preview.endpoint; // pre-filled, editable
+      dockMeta.textContent = `scope: ${esc(r.preview.scopeHint)} · ${esc(r.preview.phrase)}`;
+      dockMsg.textContent = '';
+      setDockPhase('dock'); // nickname + code left intact
+    } else {
+      dockMsg.textContent = r.error || 'invalid docking code';
+      setDockPhase('verify');
+    }
+    return;
+  }
+
+  // Step 2 — DOCK: post the (possibly-overridden) endpoint + cred/pin from the code.
+  if (dock.state !== 'preview') {
+    setDockPhase('verify');
+    return;
+  }
   const f = dock.decoded.fields;
-  const endpoint = (dockEndpoint.value.trim() || f.endpoint); // decoded, operator-overridable
+  const endpoint = dockEndpoint.value.trim() || f.endpoint; // decoded, operator-overridable
   dock.confirmPair();
   dockBtn.disabled = true;
   const res = await api('/api/dock', {
@@ -123,17 +148,18 @@ document.getElementById('dockform').addEventListener('submit', async (ev) => {
   const ok = res && res.ok;
   dock.onPairResult(ok ? { ok: true } : { ok: false, error: res && res.error });
   if (ok) {
-    dockCode.value = '';
-    dockNick.value = '';
-    dockPreview.hidden = true;
-    dockMsg.textContent = '';
+    ev.target.reset(); // ONLY reset on success — clears code + nickname for the next ship
     dock.reset();
+    dockMsg.textContent = '';
+    setDockPhase('verify');
   } else {
     dockMsg.textContent = dock.error || 'dock failed';
-    dockBtn.disabled = false;
+    dockBtn.disabled = false; // DOCK stays clickable to retry
   }
   poll();
 });
+
+setDockPhase('verify'); // initial: VERIFY, disabled until a code is pasted
 
 document.getElementById('logout').addEventListener('click', async (ev) => {
   ev.preventDefault();

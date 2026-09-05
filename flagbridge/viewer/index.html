@@ -48,7 +48,9 @@
           <div id="dockmeta"></div>
         </div>
         <div id="dockmsg"></div>
-        <button id="dockbtn" type="submit" disabled>DOCK</button>
+        <!-- Two-step: VERIFY (decode + reveal the editable endpoint to confirm/override)
+             then DOCK (post). Editing the code after verifying reverts to VERIFY. -->
+        <button id="dockbtn" type="submit" disabled>VERIFY</button>
       </form>
     </section>
   </main>

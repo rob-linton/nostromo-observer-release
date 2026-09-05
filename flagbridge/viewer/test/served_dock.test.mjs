@@ -19,20 +19,35 @@ const dockMjs = read('assets/dock.mjs');
 
 const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
 
-test('index.html: single paste-code input, decode-prefilled endpoint, NO blind cred field', () => {
+test('index.html: single paste-code input, decode-prefilled endpoint, NO blind cred field, two-step VERIFY button', () => {
   assert.ok(/src="\/assets\/app\.js"/.test(html), 'index.html loads app.js');
   assert.ok(/id="dockcode"/.test(html), 'a paste-docking-code input exists');
   assert.ok(/id="dockendpoint"/.test(html), 'a (decode-prefilled, editable) endpoint input exists');
   assert.ok(!/name="cred"/.test(html), 'the blind "cred (hex)" field is gone');
   assert.ok(!/placeholder="cred/.test(html), 'no cred placeholder remains');
+  assert.ok(/<button id="dockbtn"[^>]*>\s*VERIFY\s*<\/button>/.test(html), 'the button starts as VERIFY (two-step)');
 });
 
-test('app.js is wired to DockFlow and dock.mjs imports nk1.mjs (transitive decode)', () => {
+test('app.js: two-step VERIFY→DOCK state machine, wired to DockFlow, nickname persists', () => {
   assert.ok(/from '\.\/dock\.mjs'/.test(app), 'app.js imports dock.mjs');
   assert.ok(/new DockFlow\(\)/.test(app), 'app.js uses the DockFlow state machine');
-  assert.ok(/cred_hex:/.test(app) && /pin:/.test(app), 'app.js posts cred_hex + pin');
-  assert.ok(!/fd\.get\('cred'\)/.test(app), 'app.js no longer treats a typed field as the cred');
   assert.ok(/from '\.\/nk1\.mjs'/.test(dockMjs), 'dock.mjs imports nk1.mjs');
+  // Two-phase single button.
+  assert.ok(/setDockPhase/.test(app), 'a VERIFY/DOCK phase state machine exists');
+  assert.ok(
+    /textContent = 'VERIFY'/.test(app) && /textContent = 'DOCK'/.test(app),
+    'the one button toggles VERIFY ↔ DOCK',
+  );
+  assert.ok(
+    /dockPhase === 'dock'/.test(app) && /setDockPhase\('verify'\)/.test(app),
+    'editing the code after verifying reverts the button to VERIFY',
+  );
+  // Posts the decoded cred_hex + pin (never the raw code, never a typed cred).
+  assert.ok(/cred_hex: toHex/.test(app) && /pin: Array\.from/.test(app), 'app.js posts decoded cred_hex + pin');
+  assert.ok(!/fd\.get\('cred'\)/.test(app), 'app.js no longer treats a typed field as the cred');
+  // Nickname persistence: never overwritten except by the on-success form reset.
+  assert.ok(!/dockNick\.value\s*=[^=]/.test(app), 'the nickname input value is never overwritten mid-flow');
+  assert.ok(/ev\.target\.reset\(\)/.test(app), 'the only reset is on a successful dock');
 });
 
 test('decode → /api/dock body: endpoint auto-filled from the code; cred + pin from the code', () => {
