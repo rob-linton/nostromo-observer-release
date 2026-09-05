@@ -113,15 +113,16 @@ pub fn machine_facts_json() -> Value {
 
 // ---- Console TLS identity (H2 / S2.2) ---------------------------------------
 
-/// The console TLS identity: a P-256 self-signed cert the bridge serves for TLS
-/// (S4.2/H9), whose **SPKI SHA-256** is the Docking Code pin (§9.5). Generated
-/// once at `~/.nostromo-review-term/console-identity.{key,crt}`, then loaded. The private
-/// key is 0600 on disk and is **never** serialized outward (only the hash + a
-/// human fingerprint phrase are exposed at `/identity.console`).
+/// The console TLS identity (H2 / S2.2): the **pin material** derived from a P-256
+/// self-signed cert. The cert + private key themselves are **persisted to disk** at
+/// `~/.nostromo-review-term/console-identity.{key,crt}` (key 0600), because the party that
+/// serves TLS is the **bridge**, which loads those files directly
+/// (`bridge/src/main.rs` → `RustlsConfig::from_pem_file(console-identity.{crt,key})`,
+/// S4.2/H9) — the broker never binds TLS. So this struct carries only the SPKI hash,
+/// the 12-byte pin and the fingerprint phrase (all exposed at `/identity.console`); the
+/// PEM is never held in-struct and is **never** serialized outward.
 #[derive(Clone)]
 pub struct ConsoleIdentity {
-    pub cert_pem: String,
-    pub key_pem: String,
     /// Full 32-byte SHA-256 of the SPKI DER, hex — `/identity.console.pin_sha256_spki`.
     pub spki_sha256_hex: String,
     /// First 12 bytes (24 hex) — the pin carried in the Docking Code (§9.5).
@@ -173,11 +174,11 @@ fn write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
 pub fn load_or_generate_console_identity(dir: &Path) -> anyhow::Result<ConsoleIdentity> {
     let key_path = dir.join("console-identity.key");
     let crt_path = dir.join("console-identity.crt");
-    let (cert_pem, key_pem) = if key_path.exists() && crt_path.exists() {
-        (
-            std::fs::read_to_string(&crt_path)?,
-            std::fs::read_to_string(&key_path)?,
-        )
+    // Only the KEY is needed here (to compute the SPKI pin). The cert + key are persisted
+    // to disk on first generation — that on-disk write is the load-bearing side effect,
+    // since the BRIDGE serves TLS by reading `console-identity.{crt,key}` directly.
+    let key_pem = if key_path.exists() && crt_path.exists() {
+        std::fs::read_to_string(&key_path)?
     } else {
         std::fs::create_dir_all(dir)?;
         let ck = rcgen::generate_simple_self_signed(vec!["nostromo-console".to_string()])
@@ -186,7 +187,7 @@ pub fn load_or_generate_console_identity(dir: &Path) -> anyhow::Result<ConsoleId
         let key_pem = ck.key_pair.serialize_pem();
         write_file_mode(&key_path, key_pem.as_bytes(), 0o600)?;
         write_file_mode(&crt_path, cert_pem.as_bytes(), 0o644)?;
-        (cert_pem, key_pem)
+        key_pem
     };
     // Recompute the SPKI hash from the key pair (works for both fresh and loaded).
     let key_pair =
@@ -197,8 +198,6 @@ pub fn load_or_generate_console_identity(dir: &Path) -> anyhow::Result<ConsoleId
     let pin_hex = spki_sha256_hex[..24].to_string();
     let fingerprint_phrase = fingerprint_phrase(&digest);
     Ok(ConsoleIdentity {
-        cert_pem,
-        key_pem,
         spki_sha256_hex,
         pin_hex,
         fingerprint_phrase,
@@ -271,9 +270,12 @@ mod tests {
         assert_eq!(a.spki_sha256_hex.len(), 64, "full SPKI hash is 32 bytes");
         assert_eq!(a.pin_hex.len(), 24, "pin is 12 bytes");
         assert!(a.spki_sha256_hex.starts_with(&a.pin_hex), "pin is the hash prefix");
-        // Real cert + key material.
-        assert!(a.cert_pem.contains("BEGIN CERTIFICATE"));
-        assert!(a.key_pem.contains("PRIVATE KEY"));
+        // Real cert + key material is persisted ON DISK — the artifact the bridge serves
+        // TLS from (bridge/src/main.rs RustlsConfig::from_pem_file), NOT held in-struct.
+        let crt = std::fs::read_to_string(dir.path().join("console-identity.crt")).unwrap();
+        let key = std::fs::read_to_string(dir.path().join("console-identity.key")).unwrap();
+        assert!(crt.contains("BEGIN CERTIFICATE"), "cert persisted on disk");
+        assert!(key.contains("PRIVATE KEY"), "key persisted on disk");
         // Five-word fingerprint phrase.
         assert_eq!(a.fingerprint_phrase.split_whitespace().count(), 5);
         // Idempotent: a second call LOADS the same identity (stable pin across reload).
