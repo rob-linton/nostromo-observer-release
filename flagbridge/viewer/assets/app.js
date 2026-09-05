@@ -5,6 +5,7 @@
 
 import { rankFleet } from './ranking.mjs';
 import { renderList } from './questions.mjs';
+import { DockFlow } from './dock.mjs';
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -64,15 +65,73 @@ async function poll() {
   if (q) renderQuestions(q);
 }
 
+// DOCK: paste a Docking Code → decode via DockFlow (assets/dock.mjs → nk1.mjs) → the
+// endpoint pre-fills (editable, for the multi-homed override) alongside the scope hint +
+// fingerprint phrase → DOCK posts the (possibly-overridden) endpoint plus the cred + pin
+// DECODED from the code. The operator never types the address blind, and never the cred.
+const dock = new DockFlow();
+const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
+const dockCode = document.getElementById('dockcode');
+const dockNick = document.getElementById('docknick');
+const dockPreview = document.getElementById('dockpreview');
+const dockEndpoint = document.getElementById('dockendpoint');
+const dockMeta = document.getElementById('dockmeta');
+const dockMsg = document.getElementById('dockmsg');
+const dockBtn = document.getElementById('dockbtn');
+
+function refreshDock() {
+  const code = dockCode.value.trim();
+  if (!code) {
+    dock.reset();
+    dockPreview.hidden = true;
+    dockBtn.disabled = true;
+    dockMsg.textContent = '';
+    return;
+  }
+  const r = dock.paste(code);
+  if (r.state === 'preview') {
+    dockEndpoint.value = r.preview.endpoint; // pre-filled from the code, still editable
+    dockMeta.textContent = `scope: ${esc(r.preview.scopeHint)} · ${esc(r.preview.phrase)}`;
+    dockPreview.hidden = false;
+    dockBtn.disabled = false;
+    dockMsg.textContent = '';
+  } else {
+    dockPreview.hidden = true;
+    dockBtn.disabled = true;
+    dockMsg.textContent = r.error || '';
+  }
+}
+dockCode.addEventListener('input', refreshDock);
+
 document.getElementById('dockform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const fd = new FormData(ev.target);
-  await api('/api/dock', {
+  if (dock.state !== 'preview') return;
+  const f = dock.decoded.fields;
+  const endpoint = (dockEndpoint.value.trim() || f.endpoint); // decoded, operator-overridable
+  dock.confirmPair();
+  dockBtn.disabled = true;
+  const res = await api('/api/dock', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ endpoint: fd.get('endpoint'), cred_hex: fd.get('cred'), nickname: fd.get('nickname') || null }),
+    body: JSON.stringify({
+      endpoint,
+      cred_hex: toHex(f.cred), // credential from the code, never typed
+      pin: Array.from(f.pin), // 12-byte pin from the code
+      nickname: dockNick.value || null,
+    }),
   });
-  ev.target.reset();
+  const ok = res && res.ok;
+  dock.onPairResult(ok ? { ok: true } : { ok: false, error: res && res.error });
+  if (ok) {
+    dockCode.value = '';
+    dockNick.value = '';
+    dockPreview.hidden = true;
+    dockMsg.textContent = '';
+    dock.reset();
+  } else {
+    dockMsg.textContent = dock.error || 'dock failed';
+    dockBtn.disabled = false;
+  }
   poll();
 });
 

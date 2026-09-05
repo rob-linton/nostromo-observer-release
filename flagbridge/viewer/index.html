@@ -13,8 +13,15 @@
     .card, .q { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; }
     .q input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; width: 60%; }
     button { font: inherit; padding: 6px 10px; background: #142014; color: #9f9; border: 1px solid #2a3; cursor: pointer; }
-    form.dock { display: flex; gap: 8px; flex-wrap: wrap; }
+    button[disabled] { opacity: .45; cursor: not-allowed; }
+    form.dock { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     form.dock input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; }
+    #dockcode { flex: 1 1 320px; min-width: 260px; }
+    #dockpreview { flex-basis: 100%; border: 1px solid #2a3; border-left: 4px solid #2a3; padding: 8px 10px; display: grid; gap: 6px; }
+    #dockpreview label { display: flex; gap: 8px; align-items: center; }
+    #dockendpoint { flex: 1 1 220px; }
+    #dockmeta { color: #8fb; }
+    #dockmsg { flex-basis: 100%; color: #f99; min-height: 1em; }
     a.logout { margin-left: auto; color: #8fb; }
   </style>
 </head>
@@ -29,11 +36,19 @@
     <section><h2>QUESTIONS <span id="qbadge"></span></h2><div id="qlist"></div></section>
     <section>
       <h2>DOCK A SHIP</h2>
+      <!-- Paste the Docking Code (nk1…) — the endpoint + credential + pin are DECODED from
+           it (never typed blind). The decoded endpoint is pre-filled below and stays
+           EDITABLE so the operator can override it if the code carries the wrong interface
+           (multi-homed box: WG vs LAN). app.js wires assets/dock.mjs → assets/nk1.mjs. -->
       <form class="dock" id="dockform">
-        <input name="endpoint" placeholder="192.0.2.101:8922" required />
-        <input name="cred" placeholder="cred (hex)" required />
-        <input name="nickname" placeholder="nickname (optional)" />
-        <button>DOCK</button>
+        <input name="code" id="dockcode" placeholder="paste docking code (nk1…)" autocomplete="off" spellcheck="false" required />
+        <input name="nickname" id="docknick" placeholder="nickname (optional)" />
+        <div id="dockpreview" hidden>
+          <label>endpoint <input name="endpoint" id="dockendpoint" placeholder="host:port" /></label>
+          <div id="dockmeta"></div>
+        </div>
+        <div id="dockmsg"></div>
+        <button id="dockbtn" type="submit" disabled>DOCK</button>
       </form>
     </section>
   </main>
