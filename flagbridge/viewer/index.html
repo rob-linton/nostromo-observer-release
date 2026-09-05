@@ -6,6 +6,12 @@
   <title>NOSTROMO Flag Bridge</title>
   <!-- The live SHIP terminal (S6.4) renders a real pty with xterm.js. -->
   <link rel="stylesheet" href="/assets/xterm.css" />
+  <!-- LCARS display/body faces (Antonio + Inter). Only referenced under [data-theme="lcars"];
+       crt/light/dark keep the system mono stack, so this changes nothing for them. Offline
+       clients degrade to the condensed/sans fallbacks in --font-display/--font-body. -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Antonio:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" />
   <style>
     /* ============ SHARED THEME-TOKEN CONTRACT (OP-4 PR-1) ============
        ONE semantic vocabulary, filled per theme; selected by :root[data-theme].
@@ -121,6 +127,148 @@
     body[data-device="phone"] .ctlpanel, body[data-device="phone"] .shipbar { flex-direction: column; align-items: stretch; }
     body[data-device="phone"] #ctltext { min-width: 0; }
     body[data-device="phone"] button, body[data-device="phone"] select, body[data-device="phone"] input { padding: 10px; }
+
+    /* ================= LCARS SKIN (OP-4 PR-2) — additive; scoped to [data-theme="lcars"] =========
+       Fills the SAME semantic token contract as crt/light/dark with the authentic TNG-LCARS
+       palette (orange-peel frame, lilac, golden-tanoi, red-damask). NO phosphor green — status is
+       distinct hue FAMILIES (blue/orange/gold/red/grey) + text labels + shape. Adds lcars-only
+       presentation tokens (--frame, --accent-2..4, radii, elbow/sweep/rail dims, Antonio/Inter
+       fonts) referenced ONLY by [data-theme="lcars"] rules. crt/light/dark are untouched. */
+    #lcars-rail, #lcars-foot { display: none; } /* scaffold hidden for crt/light/dark → zero change */
+
+    :root[data-theme="lcars"] {
+      color-scheme: dark;
+      /* shared contract tokens — LCARS value-map */
+      --ground:#000000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000000;
+      --edge:#241f2b; --edge-bright:#FF9966; --edge-selected:#FFCC66;
+      --text-primary:#F2E6D8; --text-secondary:#C89B7B; --text-tertiary:#C89B7B; --text-ghost:#7A6B5C;
+      --accent:#FF9966; --on-accent:#000000;
+      --ok:#99CCFF; --warn:#FFCC66; --crit:#CC6666; --offline:#5A5A6E;
+      --ok-soft:#12202e; --warn-soft:#2a2410; --crit-soft:#2a1414;
+      --focus-ring:#99CCFF;
+      /* lcars-only presentation extras */
+      --frame:#FF9966; --accent-2:#CC99CC; --accent-3:#FFCC66; --accent-4:#664466;
+      --radius-pill:999px; --radius-panel:4px 22px 4px 4px; --radius-well:4px 4px 18px 4px;
+      --elbow:44px; --sweep-h:56px; --rail-w:120px; --foot-h:40px;
+      --font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif;
+      --font-body:'Inter',system-ui,sans-serif;
+      --font-data:'IBM Plex Mono',ui-monospace,monospace;
+    }
+
+    /* ---- full-bleed elbow-frame shell (fills the whole viewport; no dead black margins) ---- */
+    [data-theme="lcars"] body {
+      display:grid; grid-template-columns:var(--rail-w) 1fr; grid-template-rows:var(--sweep-h) 1fr auto;
+      grid-template-areas:"sweep sweep" "rail main" "rail foot"; gap:8px; padding:8px;
+      min-height:100vh; font-family:var(--font-body);
+    }
+    /* header = orange sweep; wordmark is clean Antonio ON the sweep — NO box behind it */
+    [data-theme="lcars"] header {
+      grid-area:sweep; background:var(--frame); color:var(--on-accent); border:none;
+      border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);
+      display:flex; align-items:center; gap:16px; padding:0 24px; letter-spacing:normal;
+    }
+    [data-theme="lcars"] header > span:first-child {
+      font-family:var(--font-display); font-weight:700; text-transform:uppercase;
+      letter-spacing:.12em; font-size:23px; color:var(--on-accent); background:none;
+    }
+    [data-theme="lcars"] header #badge {
+      font-family:var(--font-display); text-transform:uppercase; color:var(--on-accent);
+      font-size:13px; letter-spacing:.06em; background:none;
+    }
+    [data-theme="lcars"] header #settingsbtn {
+      margin-left:auto; background:var(--on-accent); color:var(--frame); border:none;
+      border-radius:var(--radius-pill); padding:7px 16px; font-family:var(--font-display);
+      text-transform:uppercase; letter-spacing:.06em; font-size:12px;
+    }
+    [data-theme="lcars"] header a.logout {
+      margin-left:0; background:var(--on-accent); color:var(--accent-2); text-decoration:none;
+      border-radius:var(--radius-pill); padding:7px 16px; font-family:var(--font-display);
+      text-transform:uppercase; letter-spacing:.06em; font-size:12px;
+    }
+
+    /* ---- left rail: stacked LCARS pill blocks + elbow caps + filler (fills the left) ---- */
+    [data-theme="lcars"] #lcars-rail { grid-area:rail; display:flex; flex-direction:column; gap:7px; min-width:0; }
+    [data-theme="lcars"] .lc-cap { height:var(--elbow); background:var(--frame); border-radius:8px 8px 0 var(--elbow); }
+    [data-theme="lcars"] .lc-cap.bot { border-radius:0 var(--elbow) 8px 8px; }
+    [data-theme="lcars"] .lc-pill {
+      background:var(--accent-3); color:var(--on-accent); font-family:var(--font-display);
+      text-transform:uppercase; letter-spacing:.05em; font-size:13px; text-align:right; text-decoration:none;
+      padding:12px 14px; border-radius:var(--radius-pill); min-height:38px; line-height:1;
+      display:flex; align-items:center; justify-content:flex-end; gap:8px;
+    }
+    [data-theme="lcars"] .lc-pill .ix { font-size:10px; opacity:.7; }
+    [data-theme="lcars"] .lc-pill:hover { filter:brightness(1.12); }
+    [data-theme="lcars"] .lc-pill.p1 { background:var(--accent); }
+    [data-theme="lcars"] .lc-pill.p2 { background:var(--accent-2); }
+    [data-theme="lcars"] .lc-pill.p3 { background:var(--accent-3); }
+    [data-theme="lcars"] .lc-grow { flex:1; background:var(--accent-4); border-radius:var(--radius-pill); min-height:24px; }
+    [data-theme="lcars"] .lc-brand {
+      writing-mode:vertical-rl; transform:rotate(180deg); text-align:center; background:var(--accent-2);
+      color:var(--on-accent); font-family:var(--font-display); text-transform:uppercase; letter-spacing:.35em;
+      font-size:13px; padding:16px 0; border-radius:var(--radius-pill);
+    }
+    /* ---- bottom ribbon (fills the bottom) ---- */
+    [data-theme="lcars"] #lcars-foot {
+      grid-area:foot; background:var(--frame); color:var(--on-accent); min-height:var(--foot-h);
+      border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px; display:flex; align-items:center;
+      gap:18px; padding:0 24px; font-family:var(--font-display); text-transform:uppercase; letter-spacing:.06em; font-size:12px;
+    }
+    [data-theme="lcars"] #lcars-foot .sp { flex:1; }
+
+    /* ---- main: two-column full-bleed (crt/light/dark keep the single-column stack) ---- */
+    [data-theme="lcars"] main {
+      grid-area:main; max-width:none; margin:0; padding:0; overflow:auto;
+      display:grid; grid-template-columns:1.55fr 1fr; gap:12px; align-items:start;
+    }
+    [data-theme="lcars"] #fleetview, [data-theme="lcars"] #drillview { grid-column:1; }
+    [data-theme="lcars"] #questionsview, [data-theme="lcars"] #dockview { grid-column:2; }
+    [data-theme="lcars"] #settingsview { grid-column:1 / -1; }
+    @media (max-width:1100px) {
+      [data-theme="lcars"] main { grid-template-columns:1fr; }
+      [data-theme="lcars"] #fleetview, [data-theme="lcars"] #drillview,
+      [data-theme="lcars"] #questionsview, [data-theme="lcars"] #dockview { grid-column:1; }
+    }
+
+    /* ---- headers / eyebrows: gold uppercase Antonio ---- */
+    [data-theme="lcars"] h2 { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.12em; color:var(--accent-3); font-size:14px; }
+    [data-theme="lcars"] #drilltitle { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.05em; color:var(--text-primary); }
+
+    /* ---- panels / cards / tiles → rounded LCARS blocks (asymmetric radius) ---- */
+    [data-theme="lcars"] .card, [data-theme="lcars"] .q, [data-theme="lcars"] .feed,
+    [data-theme="lcars"] .ctlpanel, [data-theme="lcars"] .crewrow, [data-theme="lcars"] #dockpreview {
+      border-radius:var(--radius-panel); border-top:none; border-right:none; border-bottom:none;
+    }
+    [data-theme="lcars"] .tile {
+      border-radius:var(--radius-panel); border:none; border-left:8px solid var(--accent);
+      background:var(--surface); padding:12px 15px;
+    }
+    [data-theme="lcars"] .tile b { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.04em; font-size:16px; }
+
+    /* ---- pills: options, control keys, action buttons, selects, inputs ---- */
+    [data-theme="lcars"] button, [data-theme="lcars"] select, [data-theme="lcars"] input, [data-theme="lcars"] .qopt {
+      border-radius:var(--radius-pill);
+    }
+    [data-theme="lcars"] button { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.05em; }
+    [data-theme="lcars"] .qopt { border:none; box-shadow:inset 3px 0 0 var(--accent-4); background:var(--surface-raised); padding:9px 15px; }
+    [data-theme="lcars"] .qopt.qelse { box-shadow:inset 3px 0 0 var(--accent-2); }
+    [data-theme="lcars"] .qopt .qoptlabel { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.02em; }
+    /* recommended option → inset OK-blue rail; the .rec badge is orange (auto: --accent bg + --on-accent) */
+    [data-theme="lcars"] #qlist .qopt:has(.rec) { box-shadow:inset 4px 0 0 var(--ok); }
+    /* primary action pills — filled accent */
+    [data-theme="lcars"] #qlist button, [data-theme="lcars"] #dockbtn, [data-theme="lcars"] #ctlsend, [data-theme="lcars"] #ctlarm {
+      background:var(--accent); color:var(--on-accent); border:none; padding:9px 20px;
+    }
+    [data-theme="lcars"] #ctlarm.armed { background:var(--ok); color:var(--on-accent); }
+
+    /* ---- SHIP terminal well — rounded LCARS well, xterm content untouched ---- */
+    [data-theme="lcars"] #shipterm { border:none; border-radius:var(--radius-well); background:var(--surface-inset); }
+    [data-theme="lcars"] .shipbar select, [data-theme="lcars"] .shipbar button { border-radius:var(--radius-pill); border:none; background:var(--surface-raised); color:var(--text-primary); }
+
+    /* ---- drill-in header + back pill ---- */
+    [data-theme="lcars"] #drillback { background:var(--accent-2); color:var(--on-accent); border:none; padding:6px 16px; }
+    [data-theme="lcars"] .crewrow { background:var(--surface-raised); padding:7px 13px; border-left:6px solid var(--accent-3); }
+
+    /* ---- reduced-motion already honoured globally; LCARS adds only :hover transitions ---- */
   </style>
 </head>
 <body>
@@ -166,8 +314,8 @@
       <div id="drillbus"></div>
       <div id="drillq"></div>
     </section>
-    <section><h2>QUESTIONS <span id="qbadge"></span></h2><div id="qlist"></div></section>
-    <section>
+    <section id="questionsview"><h2>QUESTIONS <span id="qbadge"></span></h2><div id="qlist"></div></section>
+    <section id="dockview">
       <h2>DOCK A SHIP</h2>
       <!-- Paste the Docking Code (nk1…) — the endpoint + credential + pin are DECODED from
            it (never typed blind). The decoded endpoint is pre-filled below and stays
@@ -187,6 +335,23 @@
       </form>
     </section>
   </main>
+  <!-- LCARS elbow-frame scaffold — the left rail + bottom ribbon that fill the screen under
+       [data-theme="lcars"]. display:none for crt/light/dark (zero visual change for them); the
+       body-grid + these blocks turn on only when the LCARS skin is selected. Rail nav links
+       jump to the on-page sections (single-scroll console). -->
+  <nav id="lcars-rail">
+    <div class="lc-cap"></div>
+    <a class="lc-pill p1" href="#fleetview">FLEET <span class="ix">01</span></a>
+    <a class="lc-pill p2" href="#questionsview">INBOX <span class="ix">02</span></a>
+    <a class="lc-pill p3" href="#dockview">DOCK <span class="ix">03</span></a>
+    <a class="lc-pill p2" href="#drillview">SHIP <span class="ix">04</span></a>
+    <div class="lc-grow"></div>
+    <div class="lc-brand">NOSTROMO</div>
+    <div class="lc-cap bot"></div>
+  </nav>
+  <footer id="lcars-foot">
+    <span>NOSTROMO FLAG BRIDGE</span><span class="sp"></span><span>FLEET CONSOLE · LCARS</span>
+  </footer>
   <!-- xterm.js (vendored, same build as the bridge viewer) — exposes the global Terminal. -->
   <script src="/assets/xterm.js"></script>
   <script type="module" src="/assets/app.js"></script>

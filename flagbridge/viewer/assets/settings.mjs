@@ -4,7 +4,7 @@
 // (keychain, own TLS fingerprint, audit export, log-out-all). Pure model +
 // validation; the DOM binds to it. node --test covers it.
 
-export const THEMES = ['crt', 'light', 'dark'];
+export const THEMES = ['crt', 'light', 'dark', 'lcars'];
 export const ARM_WINDOW_MIN = { min: 1, max: 60, default: 5 };
 
 export function defaultConsoleSettings() {
