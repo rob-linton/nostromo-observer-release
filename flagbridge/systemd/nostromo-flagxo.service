@@ -1,0 +1,38 @@
+[Unit]
+ConditionEnvironment=NOSTROMO_LIVE_OPT_IN=1
+Description=NOSTROMO Flag XO driver (S8.5) — headless claude session as login flagxo
+Documentation=https://example.invalid/review
+After=nostromo-flagbridge.service network-online.target
+Wants=nostromo-flagbridge.service network-online.target
+
+[Service]
+Type=simple
+# Runs as the AI-tier login `flagxo` — SEPARATE from the console's `flag`, so the `claude`
+# session this driver spawns is flagxo-owned BY CONSTRUCTION (no cross-login sudo, no
+# privilege grant). The account credentials live in /home/reviewer/.nostromo-review-agent (operator copy).
+# The env file carries the MCP handshake (token + loopback URL + CA) the spawned `claude`
+# inherits to reach the console's /mcp.
+User=flagxo
+WorkingDirectory=/home/reviewer
+EnvironmentFile=/home/reviewer/.nostromo-flagxo.env
+ExecStart=/usr/local/bin/nostromo-flagxo
+Restart=on-failure
+RestartSec=5
+
+# Memory: the Flag XO can NEVER add OOM pressure to the shared box. MemoryHigh throttles
+# the cgroup under pressure; MemoryMax is the hard cap (cgroup kill + restart if exceeded).
+# On top of the cgroup cap the DRIVER PSI-sheds: above FLAGBRIDGE_PSI_SHED (some avg10) it
+# stops dispatching fleet-tick turns (no new heavy work) and resumes when pressure clears.
+MemoryHigh=1500M
+MemoryMax=2G
+
+# Confinement (defense in depth on the OS login separation + the FS-level read-only
+# runtime home). ProtectHome is NOT set: `claude` legitimately writes ~/.claude; the
+# runtime doctrine home (~/nostromo-flag, read-only except reports/) is enforced by file
+# perms, so a compromised session still cannot tamper with its own doctrine.
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

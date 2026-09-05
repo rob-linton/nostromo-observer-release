@@ -29,6 +29,10 @@ pub const DARK_POLLS: u32 = 3;
 pub const LEASE_TTL_MS: i64 = 5 * 60 * 1000;
 /// `post_bus` is capped per fleet-tick (§9.4.4 guardrails).
 pub const MAX_BUS_POSTS_PER_TICK: usize = 2;
+/// The `post_bus` cap resets when a fleet-tick worth of wall-clock (30 min) has elapsed,
+/// so the cap self-resets even when nothing calls [`FlagBridgeTools::begin_fleet_tick`]
+/// (e.g. the driver runs in a separate `flagxo` process, not the console).
+pub const BUS_POST_WINDOW_MS: i64 = 30 * 60 * 1000;
 
 /// A harness's liveness on the hub (§9.4.4). Derived, never reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -235,7 +239,8 @@ pub struct FlagBridgeTools {
     slack: Option<FlagBridgeSlack>,
     pub lease: Mutex<FleetLease>,
     pub audit: Mutex<HubAudit>,
-    bus_posts_this_tick: Mutex<usize>,
+    /// (window_start_ms, posts_in_window) — the `post_bus` rate window (self-resetting).
+    bus_post_state: Mutex<(i64, usize)>,
     fleet_state: PathBuf, // FLEET_STATUS.md
     fleet_plan: PathBuf,  // FLEET_PLAN.md (authored by the controller, S8.2)
 }
@@ -247,7 +252,7 @@ impl FlagBridgeTools {
             slack: None,
             lease: Mutex::new(FleetLease::default()),
             audit: Mutex::new(HubAudit::new(dir.join("hub-audit"))),
-            bus_posts_this_tick: Mutex::new(0),
+            bus_post_state: Mutex::new((0, 0)),
             fleet_state: dir.join("FLEET_STATUS.md"),
             fleet_plan: dir.join("FLEET_PLAN.md"),
         }
@@ -369,9 +374,15 @@ impl FlagBridgeTools {
     /// A `#nostromo-bus` post as peer `src=flag` — capped at ≤2 per fleet-tick (§9.4.4).
     /// Delivers through the console's Slack app; audit-only when no sink is wired.
     pub async fn post_bus(&self, text: &str, now_ms: i64) -> Value {
-        // Scope the counter guard so it is dropped before the await.
+        // Scope the counter guard so it is dropped before the await. The window
+        // self-resets after BUS_POST_WINDOW_MS so the cap recovers without a
+        // begin_fleet_tick call (the driver may run in a separate process).
         {
-            let mut n = self.bus_posts_this_tick.lock().unwrap();
+            let mut st = self.bus_post_state.lock().unwrap();
+            if now_ms - st.0 >= BUS_POST_WINDOW_MS {
+                *st = (now_ms, 0);
+            }
+            let n = &mut st.1;
             if *n >= MAX_BUS_POSTS_PER_TICK {
                 return json!({ "ok": false, "refused": "bus-post-rate" });
             }
@@ -440,7 +451,7 @@ impl FlagBridgeTools {
 
     /// Reset the per-fleet-tick counters (the driver calls this at each tick start).
     pub fn begin_fleet_tick(&self) {
-        *self.bus_posts_this_tick.lock().unwrap() = 0;
+        self.bus_post_state.lock().unwrap().1 = 0;
     }
 
     /// **The G-8 tripwire.** Tier (i) is observe-only: EVERY verb is refused

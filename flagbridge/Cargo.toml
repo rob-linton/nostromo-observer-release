@@ -16,6 +16,12 @@ path = "src/lib.rs"
 name = "nostromo-flagbridge"
 path = "src/main.rs"
 
+# The Flag XO driver as a standalone `flagxo`-owned process (S8.5) — runs under login
+# `flagxo` so the `claude` it spawns is flagxo-owned without any cross-login sudo.
+[[bin]]
+name = "nostromo-flagxo"
+path = "src/bin/nostromo-flagxo.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "fs"] }
 serde = { version = "1", features = ["derive"] }

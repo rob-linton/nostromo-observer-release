@@ -100,9 +100,41 @@ pub struct FlagXoDriver {
     /// A DIFFERENT Flag Bridge holds a live fleet lease → this bridge stays observe-only
     /// (§9.4.4 / T15), even after it has read the lease.
     observe_only_peer: bool,
+    /// Cadence, env-overridable (`FLAGBRIDGE_FLEET_TICK_MS` / `FLAGBRIDGE_FLEET_REVIEW_MS`);
+    /// defaults [`FLEET_TICK_MS`] / [`FLEET_REVIEW_MS`]. Overridden short for verification.
+    fleet_tick_ms: i64,
+    fleet_review_ms: i64,
     /// Verbs queued by the flagxo (always empty in tier i — verbs are refused); on a
     /// shed they are abandoned and never re-sent on restart (§9.4.4).
     queued_verbs: Vec<String>,
+}
+
+fn env_i64(key: &str, default: i64) -> i64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_f64(key: &str, default: f64) -> f64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+/// `/proc/pressure/memory`'s `some avg10` (0.0 if unavailable) — rising = memory pressure.
+fn mem_psi_avg10() -> f64 {
+    std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("some ")).and_then(|l| {
+                l.split_whitespace()
+                    .find_map(|kv| kv.strip_prefix("avg10="))
+                    .and_then(|v| v.parse().ok())
+            })
+        })
+        .unwrap_or(0.0)
 }
 
 impl FlagXoDriver {
@@ -117,6 +149,8 @@ impl FlagXoDriver {
             shed: false,
             lease_read: false,
             observe_only_peer: false,
+            fleet_tick_ms: env_i64("FLAGBRIDGE_FLEET_TICK_MS", FLEET_TICK_MS),
+            fleet_review_ms: env_i64("FLAGBRIDGE_FLEET_REVIEW_MS", FLEET_REVIEW_MS),
             queued_verbs: Vec::new(),
         }
     }
@@ -157,9 +191,9 @@ impl FlagXoDriver {
 
     /// Which turn is due; `/fleet-review` takes precedence when both are due.
     pub fn due_turn(&self, now_ms: i64) -> Option<Turn> {
-        if now_ms - self.last_fleet_review_ms >= FLEET_REVIEW_MS {
+        if now_ms - self.last_fleet_review_ms >= self.fleet_review_ms {
             Some(Turn::FleetReview)
-        } else if now_ms - self.last_fleet_tick_ms >= FLEET_TICK_MS {
+        } else if now_ms - self.last_fleet_tick_ms >= self.fleet_tick_ms {
             Some(Turn::FleetTick)
         } else {
             None
@@ -237,11 +271,33 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
     // Seed so the fleet lease is synced on the FIRST iteration (before any turn fires),
     // then renewed every TTL/2 (5-min TTL → ~2.5 min) so it never lapses between ticks.
     let mut last_lease = now_ms() - LEASE_TTL_MS;
+    // Memory-pressure shed: above `psi_shed` (some avg10) the Flag XO stops dispatching
+    // turns; it resumes below `psi_clear`. systemd MemoryMax hard-caps the cgroup regardless.
+    let psi_shed = env_f64("FLAGBRIDGE_PSI_SHED", 30.0);
+    let psi_clear = psi_shed / 3.0;
+    let mut last_psi = 0i64;
 
-    // A 1 s event poll interleaved with a 30 s cadence check — this avoids holding an
+    // A 1 s event poll interleaved with a cadence check — this avoids holding an
     // `events.recv()` borrow across a `send_turn` (both need `&mut session`).
     loop {
         let now = now_ms();
+
+        // PSI shed gate (≤ every 5 s): under host memory pressure the Flag XO stops
+        // dispatching turns (no new heavy work) so it can't add OOM pressure on the shared
+        // box; it resumes when pressure clears.
+        if now - last_psi >= 5_000 {
+            last_psi = now;
+            let psi = mem_psi_avg10();
+            if !driver.is_shed() && psi >= psi_shed {
+                if let DriverAction::PostOffStation(msg) = driver.on_host_pressure() {
+                    tracing::warn!(psi, "host memory pressure — Flag XO off station: {msg}");
+                    let _ = tools.post_flag(&msg, now).await;
+                }
+            } else if driver.is_shed() && psi <= psi_clear {
+                driver.on_pressure_clear();
+                tracing::info!(psi, "host pressure cleared — Flag XO back on station");
+            }
+        }
 
         // Observe-only until the fleet lease is read once; a peer's live lease keeps this
         // bridge observe-only (§9.4.4 / T15).
@@ -251,8 +307,9 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
         }
 
         // Gate the cadence on the lease: no fleet-tick turn is dispatched while
-        // observe-only (lease unread, or a peer Flag Bridge holds a live lease).
-        if now - last_timer >= 30_000 && driver.can_act() {
+        // observe-only (lease unread, a peer holds a live lease, or shed under pressure —
+        // on_timer returns Skip while shed).
+        if now - last_timer >= 1_000 && driver.can_act() {
             last_timer = now;
             match driver.on_timer(now) {
                 DriverAction::SendTurn(cmd) => {

@@ -105,3 +105,29 @@ service env so the console never spawns the session as the wrong login.
 account the fleet on this box already uses (`operator2`'s), so the Flag XO's usage is
 **shared** with the fleet — not an isolated quota. Per §13 rows 12/19 this is the accepted
 "manual account for now"; revisit after the S8.6 two-week window.
+
+## Update 2026-09-05 22:1x — run-as gap CLOSED, auto-cadence live
+
+The run-as gap is closed the **no-new-privilege** way: a separate **`flagxo`-owned**
+systemd unit `nostromo-flagxo.service` (`User=flagxo`) runs the driver
+(`/usr/local/bin/nostromo-flagxo`), so the headless `claude` it spawns is `flagxo`-owned
+**by construction** — the console (login `flag`) never spawns across the login boundary,
+and there is **no cross-login sudo / no privilege grant**. The console + driver coordinate
+only over the loopback `/mcp` (the unit's env file carries the MCP token + URL + CA the
+spawned `claude` inherits) and the bus.
+
+Proven from the box:
+- `ps -eo user,args`: `flagxo … /usr/local/bin/nostromo-flagxo` and `flagxo … claude -p
+  --input-format stream-json … --dangerously-skip-permissions` — the loop's session is
+  **flagxo-owned**, NOT `flag` or `operator2`.
+- An autonomous `/fleet-tick` (short-cadence verification run) fired and wrote
+  `/home/reviewer/.nostromo-flag/FLEET_STATUS.md` (real content), `is_error:false`.
+- Memory: `systemctl show` → `MemoryMax=2G`, `MemoryHigh=1500M` (cgroup hard cap +
+  throttle). On top of the cap the driver **PSI-sheds**: above `FLAGBRIDGE_PSI_SHED`
+  (`/proc/pressure/memory` some avg10, default 30) it stops dispatching turns and resumes
+  when pressure clears — so the Flag XO can never add OOM pressure to the shared box.
+- `nostromo-flagxo.service`: **enabled + active** (production cadence 30 min / 4 h).
+
+Confinement + G-8 unchanged by this (same console `/mcp`, same `verb()` logic): `verb()`
+still refuses `fleet-gate-not-passed`; the human-input routes still 401 for flagxo; the
+runtime home stays read-only except `reports/`.
