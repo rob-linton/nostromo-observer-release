@@ -131,6 +131,12 @@ pub struct PlanSummary {
     pub master_plan_sha: String,
     #[serde(default)]
     pub summary: String,
+    /// The remaining plan fields the MISSION drawer (mission.mjs) renders — `dod`, `steps`,
+    /// `goal`, `live_status_delta`, `operator_gates`, … — preserved verbatim so the
+    /// console's parse of the ship's summary isn't lossy. NOT part of the frozen wire; it's
+    /// the console's own model, round-tripped to the browser via `/api/ships/:id`.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A browser-facing pane roster row, namespaced to a ship. Mirrors

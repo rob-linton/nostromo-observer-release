@@ -11,6 +11,18 @@
     main { display: grid; grid-template-columns: 1fr; gap: 16px; padding: 14px; max-width: 1100px; }
     h2 { font-size: 13px; letter-spacing: 2px; color: #8fb; }
     .card, .q { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; }
+    #wall { display: grid; gap: 8px; }
+    .tile { border: 1px solid #1c2a1c; border-left: 6px solid #2a3; padding: 8px 10px; cursor: pointer; background: #0d120d; }
+    .tile:hover { background: #101810; }
+    .tile b { color: #cfe; }
+    .tile .sub { color: #8fb; font-size: 12px; }
+    .tile .notrep { color: #fd8; }
+    .drillhdr { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+    #drilltitle { color: #cfe; font-size: 15px; }
+    #drillsub { color: #8fb; }
+    .crewrow { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 6px 10px; margin: 5px 0; overflow-wrap: anywhere; }
+    .crewrow .role { color: #8fb; }
+    .crewrow .topic { color: #adc; }
     .q input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; width: 60%; }
     button { font: inherit; padding: 6px 10px; background: #142014; color: #9f9; border: 1px solid #2a3; cursor: pointer; }
     button[disabled] { opacity: .45; cursor: not-allowed; }
@@ -32,7 +44,23 @@
     <a class="logout" href="#" id="logout">log out</a>
   </header>
   <main>
-    <section><h2>FLEET</h2><div id="ships"></div></section>
+    <!-- XO WALL = the fleet overview (one XO tile per ship, coloured); click a tile to
+         drill into that ship's XO-bridge-level detail (mission + crew roster + questions).
+         app.js mounts assets/wall.mjs + colours.mjs + mission.mjs. -->
+    <section id="fleetview">
+      <h2>XO WALL</h2>
+      <div id="wall"></div>
+    </section>
+    <section id="drillview" hidden>
+      <div class="drillhdr">
+        <button id="drillback" type="button">‹ FLEET</button>
+        <b id="drilltitle"></b>
+        <span id="drillsub"></span>
+      </div>
+      <div id="drillmission"></div>
+      <div id="drillcrew"></div>
+      <div id="drillq"></div>
+    </section>
     <section><h2>QUESTIONS <span id="qbadge"></span></h2><div id="qlist"></div></section>
     <section>
       <h2>DOCK A SHIP</h2>

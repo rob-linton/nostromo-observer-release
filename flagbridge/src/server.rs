@@ -343,6 +343,42 @@ impl FleetManager {
         json!({ "ships": ships })
     }
 
+    /// Per-ship detail for the drill-in (§9.7): the full crew roster (per-worker
+    /// label/role/topic/model/status) + the full Mission summary (for mission.mjs) + the
+    /// derived health/xo. Questions are filtered client-side from `/api/questions` by
+    /// `instance_id`. `None` if no such ship. (Console-half telemetry — no wire change.)
+    pub fn ship_detail(&self, id: &str) -> Option<Value> {
+        let ship = self.ships.get(id)?;
+        let s = ship.value().lock().unwrap();
+        let plan_state = s
+            .summary
+            .as_ref()
+            .map(|sm| sm.plan.state.clone())
+            .unwrap_or_default();
+        let controller = controller_pane(&s.roster);
+        let xo = derive_xo_state(
+            controller,
+            Some(&plan_state),
+            None,
+            false,
+            None,
+            CADENCE_SECS,
+        );
+        Some(json!({
+            "instance_id": s.identity.as_ref().map(|i| i.instance_id.clone()),
+            "callsign": s.identity.as_ref().and_then(|i| i.callsign.clone()),
+            "endpoint": s.endpoint,
+            "nickname": s.nickname,
+            "login_host": s.identity.as_ref().map(|i| format!("{}@{}", i.login, i.hostname)),
+            "health": health_str(&s.health),
+            "xo": xo_str(xo),
+            // Full per-worker roster (id/label/role/ready/paused/user_active/topic/model/…).
+            "crew_panes": s.roster,
+            // Full Mission summary for mission.mjs (null until the ship reports one).
+            "summary": s.summary,
+        }))
+    }
+
     /// The Fleet-Inbox snapshot (the QUESTIONS screen).
     pub fn questions_snapshot(&self) -> Value {
         let inbox = self.inbox.lock().unwrap();
@@ -612,6 +648,7 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
     let gated = Router::new()
         .route("/", get(index))
         .route("/api/fleet", get(api_fleet))
+        .route("/api/ships/:id", get(api_ship))
         .route("/api/questions", get(api_questions))
         .route("/api/questions/:id/answer", post(api_answer))
         .route("/api/dock", post(api_dock))
@@ -759,6 +796,17 @@ async fn logout() -> Response {
 
 async fn api_fleet(State(state): State<AppState>) -> Json<Value> {
     Json(state.manager.fleet_snapshot())
+}
+
+async fn api_ship(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.ship_detail(&id) {
+        Some(v) => Json(v).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such ship" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_questions(State(state): State<AppState>) -> Json<Value> {

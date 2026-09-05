@@ -1,0 +1,35 @@
+// node --test: the served console mounts the S6 fleet-management UX (XO WALL + per-ship
+// drill-in), wiring the built modules (wall.mjs, colours.mjs, mission.mjs) into
+// index.html/app.js. Guards the "built + unit-tested but never injected into the serve
+// path" defect (the old page rendered only a flat #ships card list).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (p) => readFileSync(join(here, '..', p), 'utf8');
+const html = read('index.html');
+const app = read('assets/app.js');
+
+test('index.html mounts the XO WALL + a per-ship drill-in (not a flat card list)', () => {
+  assert.ok(/id="wall"/.test(html), 'the XO WALL container is mounted');
+  assert.ok(/id="fleetview"/.test(html) && /id="drillview"/.test(html), 'fleet + drill-in views exist');
+  assert.ok(/id="drillmission"/.test(html) && /id="drillcrew"/.test(html) && /id="drillq"/.test(html), 'the drill-in has mission + crew + questions regions');
+  assert.ok(/id="drillback"/.test(html), 'a back-to-fleet control exists');
+  assert.ok(!/id="ships"/.test(html), 'the old flat #ships list is gone');
+});
+
+test('app.js imports + mounts wall.mjs / colours.mjs / mission.mjs and drills in via /api/ships/', () => {
+  assert.ok(/from '\.\/wall\.mjs'/.test(app), 'app.js imports wall.mjs');
+  assert.ok(/from '\.\/colours\.mjs'/.test(app), 'app.js imports colours.mjs');
+  assert.ok(/from '\.\/mission\.mjs'/.test(app), 'app.js imports mission.mjs');
+  assert.ok(/new WallModel\(/.test(app), 'app.js builds the WallModel');
+  assert.ok(/wallGrid\(/.test(app), 'app.js lays the wall out with wallGrid');
+  assert.ok(/shipColour\(/.test(app), 'app.js colours the tiles per ship');
+  assert.ok(/missionModel\(/.test(app), 'app.js renders the MISSION via missionModel');
+  assert.ok(/\/api\/ships\//.test(app), 'the drill-in fetches per-ship detail from /api/ships/:id');
+  assert.ok(/function drillIn/.test(app) && /crew_panes/.test(app), 'the drill-in renders the ship crew roster');
+});

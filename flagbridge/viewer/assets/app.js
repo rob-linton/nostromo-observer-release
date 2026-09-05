@@ -6,6 +6,9 @@
 import { rankFleet } from './ranking.mjs';
 import { renderList } from './questions.mjs';
 import { DockFlow } from './dock.mjs';
+import { WallModel, wallGrid } from './wall.mjs';
+import { shipColour, textTwin } from './colours.mjs';
+import { missionModel } from './mission.mjs';
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -19,23 +22,113 @@ async function api(url, opts) {
   return r.json().catch(() => null);
 }
 
-function renderFleet(data) {
-  const ships = (data.ships || []).map((s) => ({
-    ...s,
-    nickname: s.callsign || s.nickname || s.endpoint,
-    summaryAgeMs: 0,
-    alerts: [],
-  }));
-  document.getElementById('badge').textContent = `${ships.length} ships`;
-  document.getElementById('ships').innerHTML = rankFleet(ships)
-    .map((s) => {
-      const plan = s.plan ? `${esc(s.plan.name || 'NO PLAN LOADED')} · ${esc(s.plan.state || '')}` : 'no summary';
-      return `<div class="card"><b>${esc(s.nickname)}</b> · ${esc(s.login_host || s.endpoint)} · ${esc(s.health)} · XO ${esc(s.xo)} · ${s.crew || 0} crew · ? ${s.open_questions || 0}<div>${plan}</div></div>`;
-    })
-    .join('');
+// XO WALL — the fleet overview: one coloured XO tile per ship (attention-ordered via
+// rankFleet), each showing health · XO state · crew · open-question count · plan state,
+// and a "XO not reported yet" tell (§9.6/§9.7). Click a tile to drill into that ship.
+let lastQuestions = { questions: [] };
+let drilledShip = null; // instance_id currently drilled into, or null (fleet view)
+let wall = new WallModel([]);
+
+function shipLabel(s) {
+  return s.callsign || s.nickname || s.endpoint;
 }
 
+function renderFleet(data) {
+  const ships = rankFleet(
+    (data.ships || []).map((s) => ({ ...s, nickname: shipLabel(s), summaryAgeMs: 0, alerts: [] })),
+  );
+  document.getElementById('badge').textContent = `${ships.length} ships`;
+
+  // Model each ship as an XO-pane tile (colour + report state), for the wall + Stage-2 nav.
+  wall = new WallModel(
+    ships.map((s, i) => ({
+      shipId: s.instance_id,
+      callsign: shipLabel(s),
+      paneId: 'XO',
+      hasReported: !!s.plan,
+      colour: shipColour(s, i),
+    })),
+  );
+
+  const el = document.getElementById('wall');
+  const grid = wallGrid(el.clientWidth || window.innerWidth || 1200, ships.length);
+  el.style.gridTemplateColumns = `repeat(${grid.cols}, minmax(0, 1fr))`;
+  el.innerHTML = ships
+    .map((s, i) => {
+      const c = shipColour(s, i);
+      const plan = s.plan ? `${esc(s.plan.name || 'NO PLAN LOADED')} · ${esc(s.plan.state || '')}` : 'no summary';
+      const rep = s.plan ? '' : '<span class="notrep"> · XO not reported yet</span>';
+      return `<div class="tile" data-ship="${esc(s.instance_id || '')}" style="border-left-color:${esc(c.hex)}">
+        <b>${esc(textTwin(shipLabel(s), c))}</b>
+        <div class="sub">${esc(s.health)} · XO ${esc(s.xo)} · ${s.crew || 0} crew · ? ${s.open_questions || 0}${rep}</div>
+        <div class="sub">${plan}</div>
+      </div>`;
+    })
+    .join('');
+  for (const t of el.querySelectorAll('.tile')) {
+    t.addEventListener('click', () => drillIn(t.dataset.ship));
+  }
+}
+
+const roleDisplay = (r) => (r === 'controller' ? 'XO' : r === 'worker' ? 'Crew' : r || '');
+
+function paneStatus(p) {
+  if (p.paused) return 'paused';
+  if (p.user_active) return 'user-active';
+  if (p.connected === false) return 'disconnected';
+  return p.ready ? 'ready' : 'busy';
+}
+
+// DRILL-IN — one ship's XO-bridge-level detail: MISSION (mission.mjs from the full summary),
+// CREW (the live per-worker roster: role/label/status/topic/model), and that ship's QUESTIONS.
+async function drillIn(id) {
+  if (!id) return;
+  const ship = await api(`/api/ships/${encodeURIComponent(id)}`);
+  if (!ship) return;
+  drilledShip = id;
+  document.getElementById('fleetview').hidden = true;
+  document.getElementById('drillview').hidden = false;
+  document.getElementById('drilltitle').textContent = shipLabel(ship);
+  document.getElementById('drillsub').textContent =
+    `${ship.health || ''} · XO ${ship.xo || ''} · ${ship.login_host || ship.endpoint || ''}`;
+
+  // MISSION
+  const m = missionModel(ship.summary, Date.now());
+  document.getElementById('drillmission').innerHTML = m.loaded
+    ? `<div class="card"><b>MISSION — ${esc(m.planName || '')} · ${esc(m.state)}</b>${m.sha ? ` · ${esc(String(m.sha).slice(0, 8))}` : ''}
+        <div class="sub">DoD ${esc(m.dod)} · steps ${esc(m.steps)} · fresh ${esc(m.freshness)}</div>
+        ${m.llmParagraph ? `<div>${esc(m.llmParagraph)}</div>` : ''}
+        ${m.liveStatusDelta ? `<div><i>${esc(m.liveStatusDelta)}</i></div>` : ''}</div>`
+    : `<div class="card"><b>MISSION</b> — ${esc(m.notice)}</div>`;
+
+  // CREW (live roster)
+  const panes = ship.crew_panes || [];
+  const crew =
+    panes
+      .map(
+        (p) =>
+          `<div class="crewrow"><b>${esc(p.label || p.id || '')}</b> <span class="role">${esc(roleDisplay(p.role))}</span> · ${esc(paneStatus(p))} · idle ${p.idle_for_secs || 0}s${p.model ? ` · ${esc(p.model)}` : ''}${p.topic ? `<div class="topic">${esc(p.topic)}</div>` : ''}</div>`,
+      )
+      .join('') || '<div class="crewrow">no crew reported yet</div>';
+  document.getElementById('drillcrew').innerHTML = `<h2>CREW (${panes.length})</h2>${crew}`;
+
+  // QUESTIONS for this ship (filtered from the last fleet-wide poll).
+  const qs = (lastQuestions.questions || []).filter((q) => q.instance_id === id);
+  document.getElementById('drillq').innerHTML =
+    `<h2>QUESTIONS (${qs.length})</h2>` +
+    (qs.map((q) => `<div class="q"><b>${esc(q.id)}</b> · ${esc(q.severity)} · ${esc(q.question)}</div>`).join('') ||
+      '<div class="q">none</div>');
+}
+
+function drillBack() {
+  drilledShip = null;
+  document.getElementById('drillview').hidden = true;
+  document.getElementById('fleetview').hidden = false;
+}
+document.getElementById('drillback').addEventListener('click', drillBack);
+
 function renderQuestions(data) {
+  lastQuestions = data;
   document.getElementById('qbadge').textContent = data.open_badge ? `(${data.open_badge})` : '';
   const r = renderList(data.questions || [], Date.now());
   document.getElementById('qlist').innerHTML = r.cards
@@ -63,6 +156,8 @@ async function poll() {
   if (f) renderFleet(f);
   const q = await api('/api/questions');
   if (q) renderQuestions(q);
+  // Keep an open drill-in live (crew/mission/questions refresh on the 2 s cadence).
+  if (drilledShip) drillIn(drilledShip);
 }
 
 // DOCK: a TWO-STEP button. Paste a Docking Code → button reads VERIFY → click VERIFY to
