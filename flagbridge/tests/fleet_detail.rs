@@ -1,7 +1,7 @@
 //! Per-ship drill-in telemetry (S6 console UX): a REPORTING ship (its bridge streams a
 //! flag-wire `roster` frame with panes + a Mission summary) populates the fleet card AND
 //! `ship_detail` (the /api/ships/:id drill-in) — crew roster (per-worker role/label/topic)
-//! + the full Mission summary. Proves the "empty card" is a NOT-REPORTING ship, not a
+//! plus the full Mission summary. Proves the "empty card" is a NOT-REPORTING ship, not a
 //! console wiring gap: the same dock with NO roster stays 0-crew / no-summary.
 
 use std::sync::Arc;
@@ -62,7 +62,9 @@ async fn ship_pair(Json(_b): Json<Value>) -> Json<Value> {
 }
 
 async fn ship_identity() -> Json<Value> {
-    Json(json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }))
+    Json(
+        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }),
+    )
 }
 
 async fn spawn_ship(with_ws: bool) -> String {
@@ -141,7 +143,10 @@ async fn a_reporting_ship_populates_the_card_and_the_drill_in() {
     assert_eq!(panes[1]["topic"], "wiring the console UX");
     let plan = &d["summary"]["plan"];
     assert_eq!(plan["name"], "NOSTROMO Flag Bridge");
-    assert_eq!(plan["dod"]["done"], 4, "rich plan fields preserved (PlanSummary.extra)");
+    assert_eq!(
+        plan["dod"]["done"], 4,
+        "rich plan fields preserved (PlanSummary.extra)"
+    );
     assert_eq!(plan["steps"]["total"], 20);
     assert_eq!(d["summary"]["workers"][0]["label"], "crew-1");
 }

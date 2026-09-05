@@ -4,7 +4,7 @@
 // arm-to-type, MISSION drawer) builds on this + the S6 modules in a follow-up.
 
 import { rankFleet } from './ranking.mjs';
-import { renderList } from './questions.mjs';
+import { renderList, ageLabel } from './questions.mjs';
 import { DockFlow } from './dock.mjs';
 import { WallModel, wallGrid } from './wall.mjs';
 import { shipColour, textTwin } from './colours.mjs';
@@ -12,6 +12,11 @@ import { missionModel } from './mission.mjs';
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// A {done,total}-shaped progress field (mission.mjs progressBar) renders as "N/M"; a
+// bare value renders as itself; missing → "—". Without this a progressBar object
+// stringifies to the literal "[object Object]" (the S6 render bug the visual pass caught).
+const fmtBar = (pb) => (pb && typeof pb === 'object' ? `${pb.done ?? '?'}/${pb.total ?? '?'}` : String(pb ?? '—'));
 
 async function api(url, opts) {
   const r = await fetch(url, opts);
@@ -96,7 +101,7 @@ async function drillIn(id) {
   const m = missionModel(ship.summary, Date.now());
   document.getElementById('drillmission').innerHTML = m.loaded
     ? `<div class="card"><b>MISSION — ${esc(m.planName || '')} · ${esc(m.state)}</b>${m.sha ? ` · ${esc(String(m.sha).slice(0, 8))}` : ''}
-        <div class="sub">DoD ${esc(m.dod)} · steps ${esc(m.steps)} · fresh ${esc(m.freshness)}</div>
+        <div class="sub">DoD ${esc(fmtBar(m.dod))} · steps ${esc(fmtBar(m.steps))} · fresh ${esc(m.freshness ?? '—')}</div>
         ${m.llmParagraph ? `<div>${esc(m.llmParagraph)}</div>` : ''}
         ${m.liveStatusDelta ? `<div><i>${esc(m.liveStatusDelta)}</i></div>` : ''}</div>`
     : `<div class="card"><b>MISSION</b> — ${esc(m.notice)}</div>`;
@@ -114,10 +119,15 @@ async function drillIn(id) {
 
   // QUESTIONS for this ship (filtered from the last fleet-wide poll).
   const qs = (lastQuestions.questions || []).filter((q) => q.instance_id === id);
+  const nowMs = Date.now();
   document.getElementById('drillq').innerHTML =
     `<h2>QUESTIONS (${qs.length})</h2>` +
-    (qs.map((q) => `<div class="q"><b>${esc(q.id)}</b> · ${esc(q.severity)} · ${esc(q.question)}</div>`).join('') ||
-      '<div class="q">none</div>');
+    (qs
+      .map(
+        (q) =>
+          `<div class="q"><b>${esc(q.id)}</b> · ${esc(q.severity)} · ${esc(ageLabel(q.asked_at, nowMs))} · ${esc(q.question)}</div>`,
+      )
+      .join('') || '<div class="q">none</div>');
 }
 
 function drillBack() {

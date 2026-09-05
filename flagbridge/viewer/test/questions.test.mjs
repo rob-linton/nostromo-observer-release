@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatAge,
+  ageLabel,
   sortQuestions,
   cardState,
   stateLabel,
@@ -34,6 +35,25 @@ test('formatAge buckets seconds/minutes/hours/days', () => {
   assert.equal(formatAge(38 * 60_000), '38 min');
   assert.equal(formatAge(3 * 3600_000), '3 h');
   assert.equal(formatAge(2 * 86400_000), '2 d');
+});
+
+test('ageLabel guards a bad/zero/placeholder asked_at (the "20701 d" render bug)', () => {
+  const now = 1_700_000_000_000; // a real epoch-ms "now"
+  // A real ms timestamp formats normally.
+  assert.equal(ageLabel(now - 5_000, now), '5 s');
+  assert.equal(ageLabel(now - 38 * 60_000, now), '38 min');
+  // Missing / zero / negative / non-finite → "—", never a giant span.
+  assert.equal(ageLabel(undefined, now), '—');
+  assert.equal(ageLabel(null, now), '—');
+  assert.equal(ageLabel(0, now), '—');
+  assert.equal(ageLabel(-1, now), '—');
+  assert.equal(ageLabel(NaN, now), '—');
+  // A tiny placeholder (the fake ship's asked_at:1000) → "—", NOT "20701 d".
+  assert.equal(ageLabel(1000, now), '—');
+  // A ship that stamped seconds instead of ms is converted, not treated as epoch-0.
+  assert.equal(ageLabel((now - 5_000) / 1000, now), '5 s');
+  // A future timestamp reads "just now", never a negative span.
+  assert.equal(ageLabel(now + 60_000, now), 'just now');
 });
 
 test('sortQuestions: high first, then oldest, then id', () => {
@@ -139,8 +159,15 @@ test('confirmText repeats ship and question', () => {
 });
 
 test('cardModel formats age and carries options', () => {
-  const m = cardModel(q({ asked_at: 0 }), 38 * 60_000, '#0f0');
+  const now = 1_700_000_000_000;
+  const m = cardModel(q({ asked_at: now - 38 * 60_000 }), now, '#0f0');
   assert.equal(m.ageStr, '38 min');
   assert.equal(m.options.length, 2);
   assert.equal(m.shipColour, '#0f0');
+});
+
+test('cardModel age is robust to a bad asked_at (renders "—", not "20701 d")', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(cardModel(q({ asked_at: 1000 }), now, '#0f0').ageStr, '—');
+  assert.equal(cardModel(q({ asked_at: 0 }), now, '#0f0').ageStr, '—');
 });

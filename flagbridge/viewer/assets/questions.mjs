@@ -21,6 +21,20 @@ export function formatAge(ms) {
   return `${Math.floor(h / 24)} d`;
 }
 
+/** A robust human age from a question's `asked_at` timestamp. A real `asked_at` is
+ *  ms-since-epoch (> ~1e12 for any date after 2001). Guards the failure modes a bad/old
+ *  ship can produce so a card never shows a nonsense "20701 d": missing / 0 / non-finite →
+ *  "—"; a seconds-not-ms value → converted; a still-implausible placeholder (e.g. 1000) →
+ *  "—"; a future timestamp → "just now". */
+export function ageLabel(askedAt, nowMs) {
+  let t = Number(askedAt);
+  if (!Number.isFinite(t) || t <= 0) return '—';
+  if (t < 1e12) t *= 1000; // a ship that stamped seconds, not milliseconds
+  if (t < 1e12) return '—'; // still not a real epoch-ms timestamp (a placeholder) → no age
+  const delta = nowMs - t;
+  return delta < 0 ? 'just now' : formatAge(delta);
+}
+
 const SEV_RANK = { high: 0, routine: 1, unknown: 1 };
 function sevRank(sev) {
   return SEV_RANK[sev] ?? 1;
@@ -93,7 +107,7 @@ export function cardModel(q, nowMs, shipColour) {
     isFlag: String(q.callsign).toUpperCase() === 'FLAG',
     shipColour: shipColour || null,
     severity: q.severity,
-    ageStr: formatAge(nowMs - (q.asked_at ?? nowMs)),
+    ageStr: ageLabel(q.asked_at, nowMs),
     question: q.question,
     options: q.options || [],
     state: cardState(q),

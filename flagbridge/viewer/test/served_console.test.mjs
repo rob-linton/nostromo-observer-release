@@ -33,3 +33,20 @@ test('app.js imports + mounts wall.mjs / colours.mjs / mission.mjs and drills in
   assert.ok(/\/api\/ships\//.test(app), 'the drill-in fetches per-ship detail from /api/ships/:id');
   assert.ok(/function drillIn/.test(app) && /crew_panes/.test(app), 'the drill-in renders the ship crew roster');
 });
+
+test('the MISSION render formats DoD/steps as N/M, never a raw {done,total} object', () => {
+  // A {done,total} progress object must render via fmtBar (→ "N/M"), NOT be stringified
+  // raw (which prints the literal "[object Object]" the visual pass caught).
+  assert.ok(/const fmtBar =/.test(app), 'app.js defines the fmtBar formatter');
+  assert.ok(/DoD \$\{esc\(fmtBar\(m\.dod\)\)\}/.test(app), 'DoD is rendered via fmtBar(m.dod)');
+  assert.ok(/steps \$\{esc\(fmtBar\(m\.steps\)\)\}/.test(app), 'steps is rendered via fmtBar(m.steps)');
+  assert.ok(!/DoD \$\{esc\(m\.dod\)\}/.test(app), 'the raw m.dod stringify (the bug) is gone');
+  assert.ok(!/steps \$\{esc\(m\.steps\)\}/.test(app), 'the raw m.steps stringify (the bug) is gone');
+  // fmtBar reads .done/.total and falls back to "—" for a missing value.
+  assert.ok(/pb\.done.*pb\.total/.test(app), 'fmtBar formats done/total');
+});
+
+test('question age renders through the robust ageLabel guard (no "20701 d")', () => {
+  assert.ok(/import \{[^}]*\bageLabel\b[^}]*\} from '\.\/questions\.mjs'/.test(app), 'app.js imports ageLabel');
+  assert.ok(/ageLabel\(q\.asked_at/.test(app), 'the drill-in question age is guarded via ageLabel');
+});
