@@ -9,6 +9,7 @@ import {
   cardState,
   stateLabel,
   cardModel,
+  orderedOptions,
   renderList,
   needsConfirm,
   confirmText,
@@ -156,6 +157,53 @@ test('QuestionsScreen multi-answer: routine sends, high/GO gated until confirmed
 test('confirmText repeats ship and question', () => {
   const t = confirmText(q({ callsign: 'KANE', question: 'GO for run 11?' }), 'GO');
   assert.ok(t.includes('KANE') && t.includes('GO for run 11?'));
+});
+
+test('orderedOptions puts the recommended option first + normalizes fields (S6 QUESTIONS UX)', () => {
+  const opts = orderedOptions({
+    options: [
+      { key: 2, label: 'Before', effect: 'sooner but risky' },
+      { key: 1, label: 'After', description: 'safest', recommended: true },
+    ],
+  });
+  // recommended sorts to #1; `description` is read as the effect.
+  assert.equal(opts[0].label, 'After');
+  assert.equal(opts[0].effect, 'safest');
+  assert.equal(opts[0].recommended, true);
+  assert.equal(opts[1].label, 'Before');
+  assert.equal(opts[1].recommended, false);
+  // Robust to missing/garbage.
+  assert.deepEqual(orderedOptions({}), []);
+  assert.deepEqual(orderedOptions({ options: null }), []);
+  const bare = orderedOptions({ options: [{ label: 'x' }] });
+  assert.equal(bare[0].key, 1, 'missing key defaults to the 1-based index');
+  assert.equal(bare[0].effect, '');
+});
+
+test('cardModel exposes context + hasOptions; a legacy question falls back to free-text', () => {
+  const rich = cardModel(
+    q({
+      context: 'The cert run rotates the console TLS identity.',
+      options: [
+        { key: 1, label: 'After', effect: 'safest', recommended: true },
+        { key: 2, label: 'Before', effect: 'sooner' },
+      ],
+    }),
+    10_000,
+    '#0f0',
+  );
+  assert.equal(rich.context, 'The cert run rotates the console TLS identity.');
+  assert.equal(rich.hasOptions, true);
+  assert.equal(rich.options[0].recommended, true);
+
+  // Legacy: no context, no options → free-text fallback (RIPLEY-q1/q2).
+  const legacy = cardModel(
+    { id: 'RIPLEY-q1', callsign: 'RIPLEY', severity: 'high', question: 'Merge?', asked_at: 0, status: 'open' },
+    10_000,
+  );
+  assert.equal(legacy.context, '');
+  assert.equal(legacy.hasOptions, false);
+  assert.deepEqual(legacy.options, []);
 });
 
 test('cardModel formats age and carries options', () => {

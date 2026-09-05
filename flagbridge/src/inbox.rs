@@ -34,13 +34,20 @@ pub enum Status {
     Unknown,
 }
 
-/// A choice the XO offered (`options[]`).
+/// A choice the XO offered (`options[]`), preferred-first. The console renders each as a
+/// radio: `label` + a one-line `effect` (what it does / its tradeoff), the `recommended`
+/// one badged and sorted first (S6 QUESTIONS UX, AskUserQuestion-style).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionOption {
     pub key: u8,
     pub label: String,
-    #[serde(default)]
+    /// One-line description of the option. Accepts `description` on the wire too (the
+    /// operator's field name for the same thing) — a poser may send either.
+    #[serde(default, alias = "description")]
     pub effect: String,
+    /// The preferred choice — the console badges it "recommended" and orders it first.
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 /// The answer once given — provenance (`by`) is stamped by the broker, never a client.
@@ -78,6 +85,11 @@ pub struct Question {
     pub severity: Severity,
     #[serde(default)]
     pub question: String,
+    /// A full plain-English paragraph the console renders ABOVE the question — the situation,
+    /// why it's asked, and what each choice implies — so the captain can decide without the
+    /// terminal (S6 QUESTIONS UX). Empty on a legacy question → the console omits it.
+    #[serde(default)]
+    pub context: String,
     #[serde(default)]
     pub options: Vec<QuestionOption>,
     #[serde(default)]
@@ -268,6 +280,7 @@ mod tests {
             callsign: callsign.into(),
             severity: sev,
             question: "merge #6931 before or after?".into(),
+            context: String::new(),
             options: vec![],
             asked_at,
             seq: 1,
@@ -298,6 +311,51 @@ mod tests {
         let parsed: Question = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.severity, Severity::Unknown);
         assert_eq!(parsed.status, Status::Unknown);
+    }
+
+    #[test]
+    fn decodes_a_rich_question_with_context_and_recommended_options() {
+        // S6 QUESTIONS UX: a poser supplies a context paragraph + preferred-first options,
+        // each with a one-line effect and the recommended flag. `description` is accepted as
+        // an alias for `effect` (the operator's field name).
+        let json = r#"{"schema":"nostromo.question/1","id":"RIPLEY-q3","instance_id":"iid",
+            "callsign":"RIPLEY","severity":"high",
+            "question":"Merge #6931 before or after the cert run?",
+            "context":"The cert run rotates the console TLS identity. #6931 changes the served asset path.",
+            "options":[
+              {"key":1,"label":"After the cert run","description":"Safest — no asset churn mid-rotation.","recommended":true},
+              {"key":2,"label":"Before","effect":"Ships the fix sooner but risks a stale cert cache."}
+            ],
+            "asked_at":1000,"seq":5,"status":"open"}"#;
+        let p: Question = serde_json::from_str(json).unwrap();
+        assert!(p.context.len() > 20, "context paragraph parsed");
+        assert_eq!(p.options.len(), 2);
+        // `description` alias landed in `effect`.
+        assert_eq!(p.options[0].effect, "Safest — no asset churn mid-rotation.");
+        assert!(p.options[0].recommended, "the preferred option is flagged");
+        // `effect` (the native field name) also works.
+        assert_eq!(
+            p.options[1].effect,
+            "Ships the fix sooner but risks a stale cert cache."
+        );
+        assert!(!p.options[1].recommended);
+    }
+
+    #[test]
+    fn a_legacy_question_with_no_context_or_options_still_parses() {
+        // BACKWARD-COMPAT: the current live questions (RIPLEY-q1/q2) carry neither field.
+        let json = r#"{"schema":"nostromo.question/1","id":"RIPLEY-q1","instance_id":"iid",
+            "callsign":"RIPLEY","severity":"high","question":"Merge #6931 before or after?",
+            "asked_at":1000,"seq":1,"status":"open"}"#;
+        let p: Question = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            p.context, "",
+            "no context → empty (console omits the paragraph)"
+        );
+        assert!(
+            p.options.is_empty(),
+            "no options → console falls back to free-text"
+        );
     }
 
     #[test]

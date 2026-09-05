@@ -257,6 +257,7 @@ mod tests {
             callsign: callsign.into(),
             severity: sev,
             question: question.into(),
+            context: String::new(),
             options: vec![],
             asked_at,
             seq: 1,

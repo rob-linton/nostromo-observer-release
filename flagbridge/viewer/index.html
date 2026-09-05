@@ -58,6 +58,20 @@
     body.reduced-motion * { animation: none !important; transition: none !important; }
     body.read-only .ctlpanel:not(.viewonly) { opacity: .5; }
     .q input { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); width: 60%; }
+    /* QUESTIONS UX (S6) — context paragraph + AskUserQuestion-style inline options. */
+    .qhdr { color: var(--sub); font-size: 12px; }
+    .qcontext { margin: 6px 0; color: var(--fg); opacity: .92; line-height: 1.4; }
+    .qtext { font-weight: bold; margin: 6px 0; }
+    .qopts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+    .qopt { display: block; border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: 7px 10px; cursor: pointer; }
+    .qopt:hover { filter: brightness(1.12); }
+    .qopt input { width: auto; margin-right: 8px; vertical-align: baseline; }
+    .qopt .qoptlabel { font-weight: bold; }
+    .qopt .qeff { display: block; color: var(--sub); font-size: 12px; margin: 2px 0 0 24px; }
+    .qopt .rec { margin-left: 8px; font-size: 10px; font-weight: bold; letter-spacing: 1px; color: var(--bg); background: var(--accent); border-radius: 3px; padding: 1px 6px; text-transform: uppercase; }
+    .qopt.qelse { border-left-style: dashed; }
+    .qfree { width: 100%; box-sizing: border-box; }
+    .qopts button { align-self: flex-start; }
     button { font: inherit; padding: 6px 10px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); cursor: pointer; }
     button[disabled] { opacity: .45; cursor: not-allowed; }
     form.dock { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

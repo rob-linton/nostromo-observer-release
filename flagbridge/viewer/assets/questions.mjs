@@ -99,8 +99,24 @@ function hhmm(ms) {
   return `${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/** Normalize a question's options preferred-first (S6 QUESTIONS UX): the `recommended`
+ *  option is ordered #1 and flagged; otherwise the poser's order is kept. Each carries a
+ *  `label` + a one-line `effect` (what it does / its tradeoff). Robust to missing fields. */
+export function orderedOptions(q) {
+  const opts = (Array.isArray(q.options) ? q.options : []).map((o, i) => ({
+    key: o && o.key != null ? o.key : i + 1,
+    label: o && o.label != null ? String(o.label) : '',
+    effect: o ? String(o.effect ?? o.description ?? '') : '',
+    recommended: !!(o && o.recommended),
+    order: i,
+  }));
+  // Stable: recommended first, else original order.
+  return opts.sort((a, b) => Number(b.recommended) - Number(a.recommended) || a.order - b.order);
+}
+
 /** The render model for one card. `shipColour` is looked up per callsign upstream. */
 export function cardModel(q, nowMs, shipColour) {
+  const options = orderedOptions(q);
   return {
     id: q.id,
     callsign: q.callsign,
@@ -109,7 +125,10 @@ export function cardModel(q, nowMs, shipColour) {
     severity: q.severity,
     ageStr: ageLabel(q.asked_at, nowMs),
     question: q.question,
-    options: q.options || [],
+    // S6 QUESTIONS UX: the context paragraph + preferred-first multiple-choice options.
+    context: q.context ? String(q.context) : '',
+    options,
+    hasOptions: options.length > 0,
     state: cardState(q),
     stateLabel: stateLabel(q),
   };

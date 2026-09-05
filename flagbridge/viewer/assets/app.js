@@ -559,24 +559,76 @@ function drillBack() {
 }
 document.getElementById('drillback').addEventListener('click', drillBack);
 
+// One question card (S6 QUESTIONS UX): a plain-English CONTEXT paragraph, the question, and
+// either AskUserQuestion-style radio options (preferred #1 badged "recommended") ending in a
+// "Something else…" free-text fallback, OR — for a legacy no-options question — today's bare
+// free-text box. Every dynamic field is escaped before the DOM.
+function questionCardHtml(c) {
+  const hdr = `<div class="qhdr"><b>${esc(c.id)}</b> · ${esc(c.severity)} · ${esc(c.ageStr)} · <i>${esc(c.stateLabel)}</i></div>`;
+  const ctx = c.context ? `<p class="qcontext">${esc(c.context)}</p>` : '';
+  const qtext = `<div class="qtext">${esc(c.question)}</div>`;
+  let body;
+  if (c.hasOptions) {
+    const opts = c.options
+      .map(
+        (o, i) =>
+          `<label class="qopt"><input type="radio" name="opt-${esc(c.id)}" value="${esc(o.key)}"${i === 0 ? ' checked' : ''}/>` +
+          `<span class="qoptlabel">${esc(o.label)}${o.recommended ? '<span class="rec">recommended</span>' : ''}</span>` +
+          (o.effect ? `<span class="qeff">${esc(o.effect)}</span>` : '') +
+          `</label>`,
+      )
+      .join('');
+    body =
+      `<div class="qopts">${opts}` +
+      `<label class="qopt qelse"><input type="radio" name="opt-${esc(c.id)}" value="__free__"/><span class="qoptlabel">Something else…</span></label>` +
+      `<input class="qfree" data-id="${esc(c.id)}" placeholder="your answer" hidden />` +
+      `<button data-id="${esc(c.id)}">SEND</button></div>`;
+  } else {
+    // BACKWARD-COMPAT: no options → today's free-text box (RIPLEY-q1/q2).
+    body = `<div class="qopts"><input class="qfree" data-id="${esc(c.id)}" placeholder="answer" /><button data-id="${esc(c.id)}">SEND</button></div>`;
+  }
+  return `<div class="q" data-id="${esc(c.id)}">${hdr}${ctx}${qtext}${body}</div>`;
+}
+
 function renderQuestions(data) {
   lastQuestions = data;
   document.getElementById('qbadge').textContent = data.open_badge ? `(${data.open_badge})` : '';
   const r = renderList(data.questions || [], Date.now());
-  document.getElementById('qlist').innerHTML = r.cards
-    .map(
-      (c) =>
-        `<div class="q"><b>${esc(c.id)}</b> · ${esc(c.severity)} · ${esc(c.ageStr)} · <i>${esc(c.stateLabel)}</i><div>${esc(c.question)}</div><input data-id="${esc(c.id)}" placeholder="answer" /><button data-id="${esc(c.id)}">SEND</button></div>`,
-    )
-    .join('');
+  const byId = new Map(r.cards.map((c) => [String(c.id), c]));
+  document.getElementById('qlist').innerHTML = r.cards.map(questionCardHtml).join('');
+
+  // "Something else…" reveals the free-text box; any option radio hides it again.
+  for (const radio of document.querySelectorAll('#qlist input[type="radio"]')) {
+    radio.addEventListener('change', () => {
+      const card = radio.closest('.q');
+      const free = card.querySelector('.qfree');
+      const wantFree = radio.value === '__free__' && radio.checked;
+      free.hidden = !wantFree;
+      if (wantFree) free.focus();
+    });
+  }
+
   for (const b of document.querySelectorAll('#qlist button')) {
     b.addEventListener('click', async () => {
       const id = b.dataset.id;
-      const inp = document.querySelector(`#qlist input[data-id="${CSS.escape(id)}"]`);
+      const card = byId.get(id);
+      const cardEl = b.closest('.q');
+      const free = cardEl.querySelector('.qfree');
+      let body;
+      const checked = cardEl.querySelector('input[type="radio"]:checked');
+      if (card && card.hasOptions && checked && checked.value !== '__free__') {
+        // A chosen option: send its key + label as the recorded answer text.
+        const key = Number(checked.value);
+        const opt = card.options.find((o) => Number(o.key) === key);
+        body = { text: opt ? opt.label : String(key), option_key: key };
+      } else {
+        // Free text (the "Something else…" path, or a legacy no-options card).
+        body = { text: free ? free.value : '' };
+      }
       await api(`/api/questions/${encodeURIComponent(id)}/answer`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: inp.value }),
+        body: JSON.stringify(body),
       });
       poll();
     });

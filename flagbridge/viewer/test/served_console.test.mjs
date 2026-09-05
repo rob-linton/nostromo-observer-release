@@ -57,6 +57,25 @@ test('question age renders through the robust ageLabel guard (no "20701 d")', ()
   assert.ok(/ageLabel\(q\.asked_at/.test(app), 'the drill-in question age is guarded via ageLabel');
 });
 
+test('the QUESTIONS panel renders context + multiple-choice options + free-text fallback (S6 UX)', () => {
+  assert.ok(/function questionCardHtml/.test(app), 'app.js builds the rich question card');
+  // Context paragraph above the question.
+  assert.ok(/c\.context/.test(app) && /class="qcontext"/.test(app), 'a context paragraph is rendered');
+  // AskUserQuestion-style radio options with the recommended badge.
+  assert.ok(/c\.hasOptions/.test(app), 'the render branches on hasOptions');
+  assert.ok(/type="radio"/.test(app), 'options render as radios');
+  assert.ok(/o\.recommended/.test(app) && /class="rec"/.test(app), 'the preferred option is badged recommended');
+  assert.ok(/o\.effect/.test(app), 'each option shows its one-line effect/description');
+  // The "Something else…" free-text fallback.
+  assert.ok(/Something else/.test(app) && /__free__/.test(app), 'a Something else… free-text fallback exists');
+  // Submitting an option records the option_key; free text sends plain text.
+  assert.ok(/option_key: key/.test(app), 'a chosen option submits its option_key');
+  // Backward-compat: a no-options card still renders a bare free-text box.
+  assert.ok(/placeholder="answer"/.test(app), 'legacy no-options questions keep the free-text box');
+  // The styles exist.
+  assert.ok(/\.qopt\b/.test(html) && /\.qcontext\b/.test(html), 'the question-UX styles are present');
+});
+
 test('the drill-in renders the LIVE ACTIVITY + TRAFFIC LOG feed from /api/ships (S6 Stage 2a)', () => {
   assert.ok(/from '\.\/activity\.mjs'/.test(app), 'app.js imports activity.mjs');
   assert.ok(/activityModel\(ship\.activity/.test(app), 'app.js renders the activity tail from ship.activity');
