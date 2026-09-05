@@ -179,6 +179,12 @@ impl BridgeAdapter {
             .unwrap_or_default()
     }
 
+    /// The scope the ship granted at pair (`view`/`control`/`xo`), if known. Drives the
+    /// console's arm-to-type gate (S6 Stage 2b): a `view` console never arms.
+    pub fn scope(&self) -> Option<Scope> {
+        self.state.lock().unwrap().scope
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.cfg.base_http, path)
     }

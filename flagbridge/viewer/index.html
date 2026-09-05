@@ -30,6 +30,15 @@
     .busrow { padding: 2px 0; overflow-wrap: anywhere; }
     .busrow b { color: #9fb; }
     .feedempty { color: #7a8; }
+    /* CONTROL panel (S6 Stage 2b) — arm-to-type send bar. */
+    .ctlpanel { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 8px 10px; margin: 6px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .ctlpanel.viewonly { border-left-color: #a83; color: #fd8; }
+    .ctlpanel select, .ctlpanel input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; }
+    #ctltext { flex: 1 1 240px; min-width: 180px; }
+    #ctlarm.armed { color: #9f9; border-color: #6f6; }
+    #ctlnote { flex-basis: 100%; color: #8fb; min-height: 1em; }
+    #ctlnote.err { color: #f99; }
+    .ctlkeys { display: flex; gap: 6px; }
     .q input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; width: 60%; }
     button { font: inherit; padding: 6px 10px; background: #142014; color: #9f9; border: 1px solid #2a3; cursor: pointer; }
     button[disabled] { opacity: .45; cursor: not-allowed; }
@@ -66,6 +75,10 @@
       </div>
       <div id="drillmission"></div>
       <div id="drillcrew"></div>
+      <!-- S6 Stage 2b: the CONTROL panel — arm-to-type (VIEW vs CONTROL scope). Built once
+           per drill-in so the input + arm countdown survive the poll refresh. app.js mounts
+           assets/picker.mjs (ArmState). -->
+      <div id="drillcontrol"></div>
       <!-- S6 Stage 2a: the LIVE ACTIVITY tail (per-worker output the console folds from the
            ship's flag-wire `out` frames) + the TRAFFIC LOG (bus events) — the console's
            XO-bridge NOSTROMO-LINK equivalent. app.js mounts assets/activity.mjs. -->

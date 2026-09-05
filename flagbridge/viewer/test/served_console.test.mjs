@@ -65,3 +65,26 @@ test('the drill-in renders the LIVE ACTIVITY + TRAFFIC LOG feed from /api/ships 
   assert.ok(/esc\(r\.text\)/.test(app), 'activity text is escaped');
   assert.ok(/esc\(r\.kind\)/.test(app) && /esc\(r\.summary\)/.test(app), 'bus fields are escaped');
 });
+
+test('the feeds render newest-first + a capped visible tail (S6 Stage 2a polish)', () => {
+  assert.ok(/VISIBLE_ACTIVITY\s*=\s*\d+/.test(app), 'activity has a visible cap');
+  assert.ok(/VISIBLE_BUS\s*=\s*\d+/.test(app), 'traffic has a visible cap');
+  // slice(-CAP).reverse() = newest-first, capped.
+  assert.ok(/slice\(-VISIBLE_ACTIVITY\)\.reverse\(\)/.test(app), 'activity is newest-first + capped');
+  assert.ok(/slice\(-VISIBLE_BUS\)\.reverse\(\)/.test(app), 'traffic is newest-first + capped');
+});
+
+test('the drill-in mounts the CONTROL arm-to-type panel (S6 Stage 2b)', () => {
+  assert.ok(/id="drillcontrol"/.test(html), 'the drill-in has a CONTROL region');
+  assert.ok(/from '\.\/picker\.mjs'/.test(app) && /\bArmState\b/.test(app), 'app.js imports picker.mjs ArmState');
+  assert.ok(/function buildControlPanel/.test(app), 'app.js builds the CONTROL panel');
+  // Scope-gated: a view console gets a locked notice, not a send bar.
+  assert.ok(/ship\.scope/.test(app) && /viewonly/.test(app), 'the panel is scope-gated (view → locked)');
+  // The send POSTs pane_id + confirm to the console→ship input route.
+  assert.ok(/\/api\/ships\/\$\{encodeURIComponent\(id\)\}\/input/.test(app), 'send posts to the ship input route');
+  assert.ok(/pane_id: paneId/.test(app) && /confirm\b/.test(app), 'send carries pane_id + the XO confirm');
+  // The XO second-arm confirm path is wired (armXo → confirm → confirmXo).
+  assert.ok(/armXo\(/.test(app) && /confirmXo\(/.test(app), 'the XO second-arm confirm is wired');
+  // Built once per ship so the input survives the poll refresh.
+  assert.ok(/controlBuiltFor/.test(app), 'the panel persists across the poll refresh');
+});

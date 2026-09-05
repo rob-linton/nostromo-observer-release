@@ -32,7 +32,7 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-use crate::adapter::HarnessAdapter;
+use crate::adapter::{ControlKey, HarnessAdapter, InputOpts, Origin, OriginKind, PaneRef};
 use crate::audit::AuditLog;
 use crate::bridge_adapter::{BridgeAdapter, BridgeConfig};
 use crate::digest::{render_digest, DigestPoster};
@@ -40,7 +40,7 @@ use crate::flagxo::mcp::FlagBridgeMcp;
 use crate::flagxo::{FlagBridgeTools, FleetSource, HarnessView};
 use crate::fleet::{controller_pane, derive_xo_state, XoState};
 use crate::inbox::{FleetInbox, Question};
-use crate::model::{Health, Identity, PairingRecord, PaneSummary, Secret, Summary};
+use crate::model::{Health, Identity, PairingRecord, PaneSummary, Scope, Secret, Summary};
 use crate::pin::{CertError, CertSource};
 use nostromo_slack::Slack;
 use rmcp::transport::streamable_http_server::{
@@ -308,6 +308,89 @@ impl FleetManager {
             .map_err(|r| r.to_string())
     }
 
+    /// The scope the ship granted this console at pair (`view`/`control`/`xo`), or `None`
+    /// if not docked. Drives the drill-in arm-to-type gate (S6 Stage 2b).
+    pub fn ship_scope(&self, id: &str) -> Option<Scope> {
+        let ship = self.ships.get(id)?;
+        let s = ship.value().lock().unwrap();
+        s.adapter.scope()
+    }
+
+    /// Send typed input to a pane on a docked ship — the console→ship CONTROL path (S6
+    /// Stage 2b). Scope-gated: a `view` console is refused; typing into the XO
+    /// (controller) pane needs the second-arm `confirm` (§9.7). The ship's control window
+    /// is the real boundary (it may still return `outside-control-window`); this gate is
+    /// defense-in-depth so a view console never even attempts a write.
+    pub async fn send_input(
+        &self,
+        id: &str,
+        pane_id: &str,
+        text: &str,
+        press_enter: bool,
+        confirm: bool,
+    ) -> Result<(), String> {
+        let (adapter, role) = {
+            let ship = self.ships.get(id).ok_or("ship not docked")?;
+            let s = ship.value().lock().unwrap();
+            match s.adapter.scope() {
+                Some(Scope::Control) | Some(Scope::Xo) => {}
+                _ => return Err("view-scope: this console is paired for VIEW only".into()),
+            }
+            let role = s
+                .roster
+                .iter()
+                .find(|p| p.id == pane_id)
+                .map(|p| p.role.clone());
+            (s.adapter.clone(), role)
+        };
+        // Typing into the XO (controller) pane needs the second-arm confirm.
+        if role.as_deref() == Some("controller") && !confirm {
+            return Err("xo-confirm-required".into());
+        }
+        let pane = PaneRef::new(id, pane_id);
+        adapter
+            .input(
+                &pane,
+                text,
+                InputOpts {
+                    press_enter,
+                    submit: press_enter,
+                },
+            )
+            .await
+            .map_err(|r| r.to_string())
+    }
+
+    /// Send a named control key (`C-c`/`C-d`/`esc`/`enter`) to a pane on a docked ship.
+    /// Same scope gate as [`Self::send_input`]; the console stamps its own audit origin.
+    pub async fn send_control(
+        &self,
+        id: &str,
+        pane_id: &str,
+        key: ControlKey,
+    ) -> Result<(), String> {
+        let adapter = {
+            let ship = self.ships.get(id).ok_or("ship not docked")?;
+            let s = ship.value().lock().unwrap();
+            match s.adapter.scope() {
+                Some(Scope::Control) | Some(Scope::Xo) => {}
+                _ => return Err("view-scope: this console is paired for VIEW only".into()),
+            }
+            s.adapter.clone()
+        };
+        let origin = Origin {
+            kind: OriginKind::Human,
+            client_id: None,
+            label: Some("flag-console".into()),
+            ip: None,
+        };
+        let pane = PaneRef::new(id, pane_id);
+        adapter
+            .control(&pane, key, origin)
+            .await
+            .map_err(|r| r.to_string())
+    }
+
     /// The FLEET snapshot the browser renders (one card per ship).
     pub fn fleet_snapshot(&self) -> Value {
         let inbox = self.inbox.lock().unwrap();
@@ -377,6 +460,9 @@ impl FleetManager {
             "login_host": s.identity.as_ref().map(|i| format!("{}@{}", i.login, i.hostname)),
             "health": health_str(&s.health),
             "xo": xo_str(xo),
+            // The scope the ship granted this console (`view`/`control`/`xo`) — drives the
+            // drill-in arm-to-type gate (S6 Stage 2b). `view` = read-only, no CONTROL panel.
+            "scope": scope_str(s.adapter.scope()),
             // Full per-worker roster (id/label/role/ready/paused/user_active/topic/model/…).
             "crew_panes": s.roster,
             // Full Mission summary for mission.mjs (null until the ship reports one).
@@ -517,6 +603,15 @@ fn xo_str(x: XoState) -> &'static str {
         XoState::Parked => "parked",
         XoState::Operator => "operator",
         XoState::PlanDone => "plan-done",
+    }
+}
+/// The console's granted scope as a display token (`view`/`control`/`xo`); an un-reported
+/// scope degrades to `view` (no CONTROL affordance) — the safe default (S6 Stage 2b).
+fn scope_str(s: Option<Scope>) -> &'static str {
+    match s {
+        Some(Scope::Control) => "control",
+        Some(Scope::Xo) => "xo",
+        _ => "view",
     }
 }
 
@@ -676,6 +771,8 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
         .route("/", get(index))
         .route("/api/fleet", get(api_fleet))
         .route("/api/ships/:id", get(api_ship))
+        .route("/api/ships/:id/input", post(api_ship_input))
+        .route("/api/ships/:id/control", post(api_ship_control))
         .route("/api/questions", get(api_questions))
         .route("/api/questions/:id/answer", post(api_answer))
         .route("/api/dock", post(api_dock))
@@ -870,6 +967,89 @@ async fn api_dock(State(state): State<AppState>, Json(req): Json<DockRequest>) -
             Json(json!({"ok": false, "error": e})),
         )
             .into_response(),
+    }
+}
+
+/// The arm-to-type send body (S6 Stage 2b). `pane_id` is the ship-local pane id; `confirm`
+/// is the second-arm confirmation required to type into the XO (controller) pane.
+#[derive(serde::Deserialize)]
+struct ShipInputBody {
+    pane_id: String,
+    text: String,
+    #[serde(default = "default_true_input")]
+    press_enter: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+fn default_true_input() -> bool {
+    true
+}
+
+async fn api_ship_input(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ShipInputBody>,
+) -> Response {
+    match state
+        .manager
+        .send_input(
+            &id,
+            &body.pane_id,
+            &body.text,
+            body.press_enter,
+            body.confirm,
+        )
+        .await
+    {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        // `xo-confirm-required` / `view-scope` are actionable client states, not server
+        // faults — surface the reason so the UI can re-prompt (confirm) or disable.
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ShipControlBody {
+    pane_id: String,
+    /// `C-c` | `C-d` | `esc` | `enter` (the broker's frozen control-key set).
+    key: String,
+}
+
+async fn api_ship_control(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ShipControlBody>,
+) -> Response {
+    let Some(key) = parse_control_key(&body.key) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "unknown control key"})),
+        )
+            .into_response();
+    };
+    match state.manager.send_control(&id, &body.pane_id, key).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
+/// Parse the frozen control-key wire token into a [`ControlKey`] (the inverse of
+/// `ControlKey::wire`); anything else is refused rather than guessed.
+fn parse_control_key(s: &str) -> Option<ControlKey> {
+    match s {
+        "C-c" => Some(ControlKey::CtrlC),
+        "C-d" => Some(ControlKey::CtrlD),
+        "esc" => Some(ControlKey::Esc),
+        "enter" => Some(ControlKey::Enter),
+        _ => None,
     }
 }
 

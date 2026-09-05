@@ -10,6 +10,11 @@ import { WallModel, wallGrid } from './wall.mjs';
 import { shipColour, textTwin } from './colours.mjs';
 import { missionModel } from './mission.mjs';
 import { activityModel, trafficModel } from './activity.mjs';
+import { ArmState } from './picker.mjs';
+
+// How many feed rows to show by default (the bounded ring is larger server-side).
+const VISIBLE_ACTIVITY = 40;
+const VISIBLE_BUS = 25;
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -34,6 +39,12 @@ async function api(url, opts) {
 let lastQuestions = { questions: [] };
 let drilledShip = null; // instance_id currently drilled into, or null (fleet view)
 let wall = new WallModel([]);
+
+// CONTROL panel (S6 Stage 2b) — the arm-to-type send bar, built ONCE per drill-in so the
+// input box + arm countdown survive the 2 s poll refresh (re-rendering it would wipe what
+// the operator is typing and reset the arm). `armState` is the picker.mjs state machine.
+let armState = new ArmState();
+let controlBuiltFor = null; // ship id the CONTROL panel is currently built for
 
 function shipLabel(s) {
   return s.callsign || s.nickname || s.endpoint;
@@ -119,33 +130,43 @@ async function drillIn(id) {
   document.getElementById('drillcrew').innerHTML = `<h2>CREW (${panes.length})</h2>${crew}`;
 
   // LIVE ACTIVITY — the per-worker output tail the console folded from the ship's `out`
-  // frames (S6 Stage 2a). Newest at the bottom; auto-scroll to it so the feed reads live.
+  // frames (S6 Stage 2a). Rendered NEWEST-FIRST and capped to a visible tail (the bounded
+  // ring is 150 server-side) so it reads live at a glance, not an overwhelming wall.
   const act = activityModel(ship.activity || []);
-  const actEl = document.getElementById('drillactivity');
-  actEl.innerHTML =
-    `<h2>ACTIVITY (${act.count})</h2>` +
+  const shownAct = act.rows.slice(-VISIBLE_ACTIVITY).reverse();
+  const moreAct = act.count > shownAct.length ? ` · showing latest ${shownAct.length}` : '';
+  document.getElementById('drillactivity').innerHTML =
+    `<h2>ACTIVITY (${act.count})${moreAct}</h2>` +
     (act.count
-      ? `<div class="feed">${act.rows
+      ? `<div class="feed">${shownAct
           .map((r) => `<div class="actrow"><span class="actpane">${esc(r.pane)}</span> ${esc(r.text)}</div>`)
           .join('')}</div>`
       : '<div class="feedempty">no activity streamed yet</div>');
-  const feed = actEl.querySelector('.feed');
-  if (feed) feed.scrollTop = feed.scrollHeight;
 
   // TRAFFIC LOG — the bus events the console folded from the ship's `bus` frames (the
   // XO-bridge NOSTROMO-LINK equivalent). Bus payloads are UNTRUSTED — activity.mjs formats
-  // them defensively and we escape every field before it hits the DOM.
+  // them defensively and we escape every field before it hits the DOM. Newest-first + capped.
   const traffic = trafficModel(ship.bus || []);
+  const shownBus = traffic.rows.slice(-VISIBLE_BUS).reverse();
+  const moreBus = traffic.count > shownBus.length ? ` · showing latest ${shownBus.length}` : '';
   document.getElementById('drillbus').innerHTML =
-    `<h2>TRAFFIC LOG (${traffic.count})</h2>` +
+    `<h2>TRAFFIC LOG (${traffic.count})${moreBus}</h2>` +
     (traffic.count
-      ? `<div class="feed">${traffic.rows
+      ? `<div class="feed">${shownBus
           .map(
             (r) =>
               `<div class="busrow"><b>${esc(r.kind)}</b>${r.from ? ` · ${esc(r.from)}${r.to ? `→${esc(r.to)}` : ''}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</div>`,
           )
           .join('')}</div>`
       : '<div class="feedempty">no bus traffic yet</div>');
+
+  // CONTROL — the arm-to-type send bar (S6 Stage 2b). Built ONCE per drill-in so the input
+  // + arm survive the 2 s poll refresh; only rebuilt when the drilled ship changes.
+  if (controlBuiltFor !== id) {
+    armState = new ArmState();
+    buildControlPanel(id, ship);
+    controlBuiltFor = id;
+  }
 
   // QUESTIONS for this ship (filtered from the last fleet-wide poll).
   const qs = (lastQuestions.questions || []).filter((q) => q.instance_id === id);
@@ -160,8 +181,151 @@ async function drillIn(id) {
       .join('') || '<div class="q">none</div>');
 }
 
+// CONTROL panel — the arm-to-type send bar. A VIEW-scope console gets a locked notice; a
+// CONTROL/XO console gets a target selector + input + ARM (⌥⏎) + SEND + control keys, all
+// gated on a live arm. picker.mjs's ArmState is the source of truth for the arm window,
+// arm-drop-on-switch, and the XO second-arm confirm. The server re-checks the scope + XO
+// confirm (defense-in-depth) and the ship's control window is the real boundary.
+function buildControlPanel(id, ship) {
+  const el = document.getElementById('drillcontrol');
+  const scope = ship.scope || 'view';
+  if (scope === 'view') {
+    el.className = 'ctlpanel viewonly';
+    el.innerHTML = '🔒 VIEW — this console is paired for VIEW only (no control on this ship).';
+    return;
+  }
+  const panes = ship.crew_panes || [];
+  const opts = panes
+    .map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)} (${esc(roleDisplay(p.role))})</option>`)
+    .join('');
+  el.className = 'ctlpanel';
+  el.innerHTML =
+    `<h2 style="margin:0">CONTROL</h2>` +
+    `<select id="ctltarget">${opts}</select>` +
+    `<input id="ctltext" placeholder="type to send (⌥⏎ arms, Enter sends)" autocomplete="off" />` +
+    `<button id="ctlarm" type="button">🔒 VIEW</button>` +
+    `<button id="ctlsend" type="button" disabled>SEND</button>` +
+    `<span class="ctlkeys">` +
+    `<button class="ctlkey" data-key="enter" type="button" disabled>⏎</button>` +
+    `<button class="ctlkey" data-key="esc" type="button" disabled>esc</button>` +
+    `<button class="ctlkey" data-key="C-c" type="button" disabled>C-c</button>` +
+    `</span>` +
+    `<span id="ctlnote"></span>`;
+
+  const targetSel = el.querySelector('#ctltarget');
+  const textInp = el.querySelector('#ctltext');
+  const armBtn = el.querySelector('#ctlarm');
+  const sendBtn = el.querySelector('#ctlsend');
+  const note = el.querySelector('#ctlnote');
+  const keyBtns = [...el.querySelectorAll('.ctlkey')];
+
+  const paneRole = (paneId) => (panes.find((p) => p.id === paneId) || {}).role;
+  const setNote = (msg, isErr) => {
+    note.textContent = msg || '';
+    note.className = isErr ? 'err' : '';
+  };
+  const refreshArm = () => {
+    const now = Date.now();
+    const armed = armState.isArmed(now);
+    armBtn.textContent = armState.label(now);
+    armBtn.className = armed ? 'armed' : '';
+    sendBtn.disabled = !armed;
+    for (const b of keyBtns) b.disabled = !armed;
+  };
+  // Keep the countdown live (and expire the arm) without re-rendering the panel.
+  if (window.__ctlTimer) clearInterval(window.__ctlTimer);
+  window.__ctlTimer = setInterval(refreshArm, 500);
+
+  armBtn.addEventListener('click', () => {
+    armState.arm(Date.now());
+    setNote('armed — CONTROL for 5 min');
+    refreshArm();
+  });
+  // Switching target drops the arm (picker.mjs arm-drop-on-switch) — must re-arm.
+  targetSel.addEventListener('change', () => {
+    const r = armState.dropOnSwitch();
+    if (r.armDropped) setNote('target changed — arm dropped, re-arm to send');
+    refreshArm();
+  });
+
+  async function send(text, pressEnter) {
+    const now = Date.now();
+    if (!armState.isArmed(now)) {
+      setNote('arm first (⌥⏎ or ARM)', true);
+      return;
+    }
+    const paneId = targetSel.value;
+    let confirm = false;
+    // Typing into the XO (controller) needs the second-arm confirm (§9.7).
+    if (paneRole(paneId) === 'controller') {
+      if (armState.state !== 'xo') {
+        armState.armXo(now);
+        if (!window.confirm(`Type into the XO of ${shipLabel(ship)}?\n\n"${text}"`)) {
+          armState.dropOnSwitch();
+          refreshArm();
+          setNote('XO send cancelled', true);
+          return;
+        }
+        armState.confirmXo(Date.now());
+      }
+      confirm = true;
+    }
+    const res = await api(`/api/ships/${encodeURIComponent(id)}/input`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pane_id: paneId, text, press_enter: pressEnter, confirm }),
+    });
+    if (res && res.ok) {
+      setNote(`sent to ${paneId}`);
+      textInp.value = '';
+    } else {
+      setNote(`refused: ${(res && res.error) || 'send failed'}`, true);
+    }
+    refreshArm();
+  }
+
+  sendBtn.addEventListener('click', () => {
+    const t = textInp.value;
+    if (t) send(t, true);
+  });
+  // ⌥⏎ arms; Enter sends the current line.
+  textInp.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && ev.altKey) {
+      ev.preventDefault();
+      armState.arm(Date.now());
+      setNote('armed — CONTROL for 5 min');
+      refreshArm();
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      if (textInp.value) send(textInp.value, true);
+    }
+  });
+  // Control keys (C-c/esc/enter) — a raw key to the selected pane, same arm gate.
+  for (const b of keyBtns) {
+    b.addEventListener('click', async () => {
+      if (!armState.isArmed(Date.now())) {
+        setNote('arm first (⌥⏎ or ARM)', true);
+        return;
+      }
+      const res = await api(`/api/ships/${encodeURIComponent(id)}/control`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pane_id: targetSel.value, key: b.dataset.key }),
+      });
+      setNote(res && res.ok ? `sent ${b.dataset.key} to ${targetSel.value}` : `refused: ${(res && res.error) || 'failed'}`, !(res && res.ok));
+    });
+  }
+
+  refreshArm();
+}
+
 function drillBack() {
   drilledShip = null;
+  controlBuiltFor = null; // rebuild the CONTROL panel fresh on the next drill-in
+  if (window.__ctlTimer) {
+    clearInterval(window.__ctlTimer);
+    window.__ctlTimer = null;
+  }
   document.getElementById('drillview').hidden = true;
   document.getElementById('fleetview').hidden = false;
 }
