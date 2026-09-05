@@ -22,6 +22,17 @@ pub const SKIP_ALERT_THRESHOLD: u32 = 2;
 /// A respawn (context overflow) is rate-limited to one per this window.
 pub const RESPAWN_COOLDOWN_MS: i64 = 2 * 60 * 1000;
 
+/// Tools the Flag XO session is DENIED at spawn (`--disallowedTools`), code-enforcing
+/// the shipped `flagxo-home/.claude/settings.json` deny-list. Under
+/// `normal permission checks` (which the flagxo keeps so it never hangs on a
+/// prompt) that settings deny-list is otherwise inert — the CLI emits no permission
+/// control-requests and would run these anyway. This makes it actually enforced
+/// (defense-in-depth; OS confinement, operator S8.5, remains the primary boundary).
+/// MUST stay in sync with the settings.json `permissions.deny` array (asserted by a
+/// test). The MCP layer already withholds send_input/read_screen ("the AI never types");
+/// this closes the general Bash/WebFetch/WebSearch escape.
+pub const FLAGXO_DISALLOWED: &[&str] = &["Bash", "WebFetch", "WebSearch"];
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -266,7 +277,7 @@ impl FlagXoDriver {
 /// until the process is dropped.
 pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> anyhow::Result<()> {
     let mut driver = FlagXoDriver::new(now_ms());
-    let mut session = HeadlessSession::spawn(&cwd, false).await?;
+    let mut session = HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?;
     let mut last_timer = now_ms();
     // Seed so the fleet lease is synced on the FIRST iteration (before any turn fires),
     // then renewed every TTL/2 (5-min TTL → ~2.5 min) so it never lapses between ticks.
@@ -333,7 +344,7 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
                     if let DriverAction::Respawn(kick) = driver.on_overflow(now_ms()) {
                         let old = std::mem::replace(
                             &mut session,
-                            HeadlessSession::spawn(&cwd, false).await?,
+                            HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?,
                         );
                         old.stop().await;
                         let _ = session.send_turn(&kick).await;
@@ -346,7 +357,7 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
                 // stdout closed → the process exited; respawn + re-orient.
                 tracing::warn!("flagxo session exited; respawning");
                 let old =
-                    std::mem::replace(&mut session, HeadlessSession::spawn(&cwd, false).await?);
+                    std::mem::replace(&mut session, HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?);
                 old.stop().await;
                 let _ = session.send_turn(&recovery_kickstarter()).await;
             }

@@ -267,6 +267,34 @@ fn extract_assistant(v: &Value) -> (String, Vec<String>) {
     (text, tools)
 }
 
+/// Build the `claude` argv (everything after the program name) for a headless
+/// session. `normal permission checks` is ALWAYS present so the session
+/// never hangs on a permission prompt; `disallowed_tools`, when non-empty, adds
+/// `--disallowedTools <comma-joined>`, which composes with bypass-permissions to
+/// CODE-ENFORCE a tool deny-list (the Flag XO confinement: under
+/// `normal permission checks` a settings.json deny-list is otherwise inert,
+/// because the CLI emits no permission control-requests). Extracted as a pure fn
+/// so the spawn argv is unit-testable without spawning `claude`.
+pub fn build_claude_args(partial: bool, disallowed_tools: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+    ];
+    if partial {
+        args.push("--include-partial-messages".to_string());
+    }
+    // Keep normal CLI permissions in review mode.
+    if !disallowed_tools.is_empty() {
+        args.push("--disallowedTools".to_string());
+        args.push(disallowed_tools.join(","));
+    }
+    args
+}
+
 /// A live headless `claude` worker process. Drop kills the child.
 pub struct HeadlessSession {
     child: Child,
@@ -278,8 +306,22 @@ pub struct HeadlessSession {
 
 impl HeadlessSession {
     /// Spawn `claude` headless in `cwd`. `partial` toggles
-    /// `--include-partial-messages` (D2: on for the visible worker only).
+    /// `--include-partial-messages` (D2: on for the visible worker only). Workers
+    /// use this — full tool access; no `--disallowedTools`.
     pub async fn spawn(cwd: &str, partial: bool) -> anyhow::Result<Self> {
+        Self::spawn_with_disallowed(cwd, partial, &[]).await
+    }
+
+    /// As [`Self::spawn`], but code-enforce a tool deny-list via `--disallowedTools`
+    /// (composes with `normal permission checks`). The Flag XO uses this so its
+    /// shipped `settings.json` deny-list is actually enforced under bypass permissions
+    /// (defense-in-depth; OS confinement remains the primary boundary). Pass an empty
+    /// slice for the normal worker behaviour.
+    pub async fn spawn_with_disallowed(
+        cwd: &str,
+        partial: bool,
+        disallowed_tools: &[&str],
+    ) -> anyhow::Result<Self> {
         if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_WORKERS").as_deref() == Ok("1")) {
             anyhow::bail!("review worker launches are off");
         }
@@ -293,17 +335,7 @@ impl HeadlessSession {
            .env_remove("ANTHROPIC_API_KEY")
            .env_remove("ANTHROPIC_AUTH_TOKEN")
            .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-        cmd.arg("-p").args([
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ]);
-        if partial {
-            cmd.arg("--include-partial-messages");
-        }
-        cmd
+        cmd.args(build_claude_args(partial, disallowed_tools))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -388,6 +420,41 @@ impl HeadlessSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- flagxo tool confinement: the spawn argv (build_claude_args) ----
+    #[test]
+    fn worker_spawn_argv_has_no_disallowed_tools() {
+        // A worker passes an empty deny-list — full tool access, so NO
+        // `--disallowedTools`; bypass-permissions is still present so it never hangs.
+        let args = build_claude_args(false, &[]);
+        assert!(
+            !args.iter().any(|a| a.contains("skip-permissions")),
+            "workers retain CLI approval checks"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--disallowedTools"),
+            "a normal worker spawn does NOT restrict tools"
+        );
+    }
+
+    #[test]
+    fn flagxo_spawn_argv_enforces_the_deny_list() {
+        // The Flag XO passes its deny-list — the argv must carry `--disallowedTools`
+        // with those tools, composed with (not replacing) bypass-permissions.
+        let args = build_claude_args(false, &["Bash", "WebFetch", "WebSearch"]);
+        let i = args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .expect("flagxo argv includes --disallowedTools");
+        assert_eq!(
+            args[i + 1], "Bash,WebFetch,WebSearch",
+            "the three denied tools follow the flag, comma-joined"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("skip-permissions")),
+            "tool restrictions retain CLI approval checks"
+        );
+    }
 
     // ---- C-T: headless_state derivation ----
     fn line(v: Value) -> String {

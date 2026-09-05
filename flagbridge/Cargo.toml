@@ -103,6 +103,9 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 # above is a different major and won't satisfy rmcp's `StreamableHttpClient` bound. Aliased so
 # both coexist; 0.13 is already in the tree (rmcp pulls it).
 reqwest013 = { package = "reqwest", version = "0.13", default-features = false, features = ["json", "rustls"] }
+# The flagxo tool-confinement test builds the real spawn argv (build_claude_args) with the
+# driver's deny-list; a normal dep of the daemon, re-listed for the test crate.
+nostromo-headless = { path = "../nostromo-headless" }
 
 [profile.release]
 lto = "thin"
