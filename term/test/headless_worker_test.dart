@@ -20,20 +20,49 @@ void main() {
     expect(e.permissionMode, 'bypassPermissions');
   });
 
-  test('parses assistant text + tool_use names', () {
+  test('parses assistant text + tool_use names AND input args', () {
     final e = parseHeadlessEvent({
       'type': 'assistant',
       'message': {
         'content': [
           {'type': 'text', 'text': 'PONG'},
-          {'type': 'tool_use', 'name': 'Bash', 'input': {}},
+          {
+            'type': 'tool_use',
+            'name': 'Bash',
+            'input': {'command': 'cargo test', 'description': 'run tests'},
+          },
+          {
+            'type': 'tool_use',
+            'name': 'Edit',
+            'input': {'file_path': '/tmp/x.rs', 'old_string': 'a', 'new_string': 'b'},
+          },
         ]
       }
     });
     expect(e, isA<HeadlessAssistant>());
     e as HeadlessAssistant;
     expect(e.text, 'PONG');
-    expect(e.toolUses, ['Bash']);
+    expect(e.toolUses.length, 2);
+    // Names survive…
+    expect(e.toolUses.map((t) => t.name), ['Bash', 'Edit']);
+    // …and so does the INPUT (the GAP-1 fix — non-vacuous: assert the actual args).
+    expect(e.toolUses[0].input['command'], 'cargo test');
+    expect(e.toolUses[0].input['description'], 'run tests');
+    expect(e.toolUses[1].input['file_path'], '/tmp/x.rs');
+    expect(e.toolUses[1].input['new_string'], 'b');
+  });
+
+  test('tool_use with a missing/malformed input degrades to an empty map', () {
+    final e = parseHeadlessEvent({
+      'type': 'assistant',
+      'message': {
+        'content': [
+          {'type': 'tool_use', 'name': 'Read'}, // no input key
+        ]
+      }
+    }) as HeadlessAssistant;
+    expect(e.toolUses.single.name, 'Read');
+    expect(e.toolUses.single.input, isEmpty);
   });
 
   test('assistant content may be a bare string', () {

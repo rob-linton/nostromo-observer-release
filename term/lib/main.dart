@@ -1022,7 +1022,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _broker?.markReady();
         if (s == BrokerConnectionState.reconnected && _ultracodeEnabled()) {
           _headless!.sendTurn('/effort ultracode');
-          _transcript?.noteTurnSent();
+          _transcript?.noteTurnSent('/effort ultracode');
         }
       }
       // Sync initial paused state to the broker. Controllers default to
@@ -1137,7 +1137,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // the broker is back up: confirm it lands as the literal first turn.)
     if (ultra) {
       hw.sendTurn('/effort ultracode');
-      _transcript?.noteTurnSent();
+      _transcript?.noteTurnSent('/effort ultracode');
     }
     // A headless worker can accept a turn immediately; mark ready so /tick drives
     // it. (Turn/idle state is refined in C-T.)
@@ -1945,7 +1945,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // claude's stdin (not pty keystrokes). press_enter is irrelevant.
         if (_headless != null) {
           _headless!.sendTurn(msg.text);
-          _transcript?.noteTurnSent(); // C3: flip the header to WORKING
+          _transcript?.noteTurnSent(msg.text); // C3: flip to WORKING + show the prompt
           _updateDirective(msg.text);
           return;
         }
@@ -2039,7 +2039,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         if (_headless != null) {
           // Headless: a free `/model` stdin turn (proven $0, honored live).
           _headless!.setModel(arg);
-          _transcript?.noteTurnSent();
+          _transcript?.noteTurnSent('/model $arg');
           return;
         }
         if (_pty != null) {

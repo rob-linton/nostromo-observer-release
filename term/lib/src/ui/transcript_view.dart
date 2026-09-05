@@ -29,9 +29,18 @@ class _AssistantItem extends _Item {
 
 class _ToolItem extends _Item {
   final String name;
+  final Map<String, dynamic> input;
   final List<String> output = [];
   bool expanded = false;
-  _ToolItem(this.name);
+  _ToolItem(this.name, [this.input = const {}]);
+}
+
+/// A turn injected into the worker (controller `send_input` → broker `Input`, or a
+/// term bootstrap inject). `claude` never echoes the user turn on stdout, so this
+/// is the ONLY place the operator can see WHAT was sent (GAP 2).
+class _UserItem extends _Item {
+  final String prompt;
+  _UserItem(this.prompt);
 }
 
 class _ResultItem extends _Item {
@@ -74,9 +83,12 @@ class TranscriptModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Call when the controller/operator sends a turn (before events arrive), so
-  /// the header flips to WORKING immediately.
-  void noteTurnSent() {
+  /// Call when a turn is injected into the worker (before events arrive), so the
+  /// header flips to WORKING immediately AND the operator can see the prompt that
+  /// was sent — `claude` never echoes the user turn on stdout (GAP 2). Records the
+  /// prompt as a distinct `↦ TURN` card.
+  void noteTurnSent(String prompt) {
+    if (prompt.trim().isNotEmpty) _items.add(_UserItem(prompt));
     state = WorkerState.working;
     notifyListeners();
   }
@@ -96,7 +108,7 @@ class TranscriptModel extends ChangeNotifier {
           _items.add(a);
         }
         for (final t in toolUses) {
-          _items.add(_ToolItem(t));
+          _items.add(_ToolItem(t.name, t.input));
         }
       case HeadlessDelta(:final text):
         state = WorkerState.working;
@@ -306,6 +318,21 @@ class _TranscriptViewState extends State<TranscriptView> {
 
   Widget _renderItem(_Item it) {
     switch (it) {
+      case _UserItem():
+        return Container(
+          margin: const EdgeInsets.only(bottom: 14),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: _card,
+            border: Border(left: BorderSide(color: _amber, width: 3)),
+          ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('↦ TURN', style: _mono(_amber, 10, spacing: 1.5)),
+            const SizedBox(height: 4),
+            SelectableText(it.prompt,
+                style: const TextStyle(color: _ink, fontSize: 13, height: 1.5)),
+          ]),
+        );
       case _AssistantItem():
         return Padding(
           padding: const EdgeInsets.only(bottom: 14),
@@ -337,46 +364,153 @@ class _TranscriptViewState extends State<TranscriptView> {
     }
   }
 
-  Widget _toolCard(_ToolItem it) => Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        decoration: BoxDecoration(
-          color: _card,
-          border: Border.all(color: _line),
-          borderRadius: BorderRadius.circular(6),
+  Widget _toolCard(_ToolItem it) {
+    final preview = _toolPreview(it.name, it.input);
+    final fullInput = _toolInputFull(it.name, it.input);
+    // Expandable when there's any detail to reveal (full input OR verbatim output).
+    final hasDetail = fullInput.isNotEmpty || it.output.isNotEmpty;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: _card,
+        border: Border.all(color: _line),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        InkWell(
+          onTap: !hasDetail
+              ? null
+              : () => setState(() => it.expanded = !it.expanded),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Text('⚙ ${it.name}',
+                        style: _mono(_bright, 12, weight: FontWeight.w600)),
+                    const Spacer(),
+                    if (it.output.isNotEmpty)
+                      Text('${it.output.length} lines',
+                          style: _mono(_dim, 11)),
+                    if (hasDetail) ...[
+                      const SizedBox(width: 8),
+                      Text(it.expanded ? '▾' : '▸', style: _mono(_dim, 11)),
+                    ],
+                  ]),
+                  // GAP 1: a concise one-line INPUT preview, useful without
+                  // expanding — so `⚙ Bash` shows its command at a glance.
+                  if (preview.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(preview,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: _mono(_ink2, 11.5)),
+                  ],
+                ]),
+          ),
         ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          InkWell(
-            onTap: it.output.isEmpty
-                ? null
-                : () => setState(() => it.expanded = !it.expanded),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Row(children: [
-                Text('⚙ ${it.name}',
-                    style: _mono(_bright, 12, weight: FontWeight.w600)),
-                const Spacer(),
-                if (it.output.isNotEmpty)
-                  Text('${it.output.length} lines ${it.expanded ? "▾" : "▸"}',
-                      style: _mono(_dim, 11)),
-              ]),
+        if (it.expanded && fullInput.isNotEmpty)
+          Container(
+            width: double.infinity,
+            constraints: const BoxConstraints(maxHeight: 260),
+            decoration: const BoxDecoration(
+              color: Color(0xFF0B120E),
+              border: Border(top: BorderSide(color: _line)),
+            ),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(10),
+              child: SelectableText(fullInput, style: _mono(_ink, 12)),
             ),
           ),
-          if (it.expanded && it.output.isNotEmpty)
-            Container(
-              width: double.infinity,
-              constraints: const BoxConstraints(maxHeight: 260),
-              decoration: const BoxDecoration(
-                color: Color(0xFF080D0A),
-                border: Border(top: BorderSide(color: _line)),
-              ),
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(10),
-                child: SelectableText(it.output.join('\n'),
-                    style: _mono(_ink2, 12)),
-              ),
+        if (it.expanded && it.output.isNotEmpty)
+          Container(
+            width: double.infinity,
+            constraints: const BoxConstraints(maxHeight: 260),
+            decoration: const BoxDecoration(
+              color: Color(0xFF080D0A),
+              border: Border(top: BorderSide(color: _line)),
             ),
-        ]),
-      );
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(10),
+              child: SelectableText(it.output.join('\n'),
+                  style: _mono(_ink2, 12)),
+            ),
+          ),
+      ]),
+    );
+  }
+
+  /// GAP 1: a concise one-line preview of a tool's input, per tool kind.
+  String _toolPreview(String name, Map<String, dynamic> input) {
+    if (input.isEmpty) return '';
+    String s(Object? v) => v?.toString() ?? '';
+    switch (name) {
+      case 'Bash':
+        final cmd = s(input['command']).trim();
+        final first = cmd.isEmpty ? '' : cmd.split('\n').first;
+        final desc = s(input['description']).trim();
+        return desc.isNotEmpty && first.isNotEmpty
+            ? '$first   — $desc'
+            : (first.isNotEmpty ? first : desc);
+      case 'Edit':
+      case 'MultiEdit':
+      case 'Write':
+        return s(input['file_path']);
+      case 'Read':
+        final p = s(input['file_path']);
+        final off = input['offset'], lim = input['limit'];
+        final range = (off != null || lim != null)
+            ? '  [${s(off).isEmpty ? "0" : s(off)}..+${s(lim).isEmpty ? "?" : s(lim)}]'
+            : '';
+        return '$p$range';
+      case 'Glob':
+      case 'Grep':
+        final pat = s(input['pattern']);
+        final where = s(input['path']).isNotEmpty
+            ? s(input['path'])
+            : s(input['glob']);
+        return where.isNotEmpty ? '$pat   in $where' : pat;
+      default:
+        // Unknown tool → first few key=value pairs on one line.
+        return input.entries
+            .take(3)
+            .map((e) {
+              final v = s(e.value).replaceAll('\n', ' ');
+              return '${e.key}=${v.length > 40 ? "${v.substring(0, 40)}…" : v}';
+            })
+            .join('  ');
+    }
+  }
+
+  /// GAP 1: the FULL input, shown on expand (above the verbatim output).
+  String _toolInputFull(String name, Map<String, dynamic> input) {
+    if (input.isEmpty) return '';
+    String s(Object? v) => v?.toString() ?? '';
+    switch (name) {
+      case 'Bash':
+        final b = StringBuffer();
+        final desc = s(input['description']).trim();
+        if (desc.isNotEmpty) b.writeln('# $desc');
+        b.write(s(input['command']));
+        return b.toString();
+      case 'Edit':
+        final b = StringBuffer()..writeln('file: ${s(input['file_path'])}');
+        b
+          ..writeln('--- old ---')
+          ..writeln(s(input['old_string']))
+          ..writeln('+++ new +++')
+          ..write(s(input['new_string']));
+        return b.toString();
+      case 'Write':
+        final b = StringBuffer()..writeln('file: ${s(input['file_path'])}');
+        b.write(s(input['content']));
+        return b.toString();
+      default:
+        // Pretty key: value for every field (arrays/objects stringified).
+        return input.entries.map((e) => '${e.key}: ${s(e.value)}').join('\n');
+    }
+  }
 
   TextStyle _mono(Color c, double size,
           {FontWeight weight = FontWeight.w400, double spacing = 0}) =>

@@ -39,9 +39,18 @@ class HeadlessInit extends HeadlessEvent {
   const HeadlessInit(this.sessionId, this.model, this.permissionMode);
 }
 
+/// One `tool_use` block from an assistant turn: the tool name AND its input
+/// arguments (the input was previously dropped — the operator could see `⚙ Bash`
+/// but not the command). `input` is the raw args map (`{}` if absent/malformed).
+class ToolUse {
+  final String name;
+  final Map<String, dynamic> input;
+  const ToolUse(this.name, this.input);
+}
+
 class HeadlessAssistant extends HeadlessEvent {
   final String text;
-  final List<String> toolUses;
+  final List<ToolUse> toolUses;
   final Map<String, dynamic> raw;
   const HeadlessAssistant(this.text, this.toolUses, this.raw);
 }
@@ -174,11 +183,11 @@ String? resolveModelArg(String display) {
   return null; // unknown → caller uses the account default (safe)
 }
 
-(String, List<String>) _extractAssistant(Map<String, dynamic> v) {
+(String, List<ToolUse>) _extractAssistant(Map<String, dynamic> v) {
   final content = v['message']?['content'];
   if (content is String) return (content, const []);
   final buf = StringBuffer();
-  final tools = <String>[];
+  final tools = <ToolUse>[];
   if (content is List) {
     for (final b in content) {
       if (b is! Map) continue;
@@ -186,7 +195,13 @@ String? resolveModelArg(String display) {
         case 'text':
           if (b['text'] is String) buf.write(b['text']);
         case 'tool_use':
-          if (b['name'] is String) tools.add(b['name'] as String);
+          if (b['name'] is String) {
+            // Carry the input args through so the transcript can show WHAT ran.
+            final raw = b['input'];
+            final input =
+                raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+            tools.add(ToolUse(b['name'] as String, input));
+          }
       }
     }
   }
