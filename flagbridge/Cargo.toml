@@ -94,6 +94,10 @@ rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"]
 # genuine client — exactly what the flagxo `.mcp.json` does. The client features are
 # dev-only (feature-unified into the test build; the daemon binary keeps server-only).
 rmcp = { version = "1", features = ["client", "transport-streamable-http-client-reqwest"] }
+# The live SHIP-view WS test (fleet_screen.rs) decodes b64 frames and drives the console's
+# `/api/ships/:id/ws` as a real browser would; both are normal deps, re-listed for the test.
+base64 = "0.22"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 
 [profile.release]
 lto = "thin"

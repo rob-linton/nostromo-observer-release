@@ -19,13 +19,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
-    extract::{Path, State},
+    extract::ws::{Message, WebSocket, WebSocketUpgrade},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
+use base64::Engine as _;
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
@@ -183,6 +185,9 @@ struct ShipState {
     /// (S6 Stage 2a). Folded from the `out`/`bus` flag-wire frames `run_ship` used to
     /// drop; console-only, no wire change.
     activity: crate::activity::ActivityLog,
+    /// Per-pane live output buffer + fan-out for the drill-in SHIP terminal (S6.4). Fed
+    /// from the same `snap`/`out` stream; a browser WS replays the tail then streams live.
+    screens: Arc<crate::screen::PaneScreens>,
 }
 
 /// A no-op [`CertSource`] for the plaintext transport — never called while
@@ -276,6 +281,7 @@ impl FleetManager {
             adapter: adapter.clone(),
             failed_polls: 0,
             activity: crate::activity::ActivityLog::default(),
+            screens: Arc::new(crate::screen::PaneScreens::new()),
         }));
         self.ships.insert(instance_id.clone(), ship.clone());
         let _ = self.audit.append(&crate::audit::AuditRow::pairing(
@@ -314,6 +320,29 @@ impl FleetManager {
         let ship = self.ships.get(id)?;
         let s = ship.value().lock().unwrap();
         s.adapter.scope()
+    }
+
+    /// The per-pane live output buffer for a docked ship — the drill-in SHIP terminal's WS
+    /// reads the tail (first frame) then streams live from it (S6.4).
+    pub fn ship_screens(&self, id: &str) -> Option<Arc<crate::screen::PaneScreens>> {
+        let ship = self.ships.get(id)?;
+        let s = ship.value().lock().unwrap();
+        Some(s.screens.clone())
+    }
+
+    /// Fetch a pane's deeper scrollback from the ship (S6.4 scrollback-on-demand). Beyond
+    /// the SHIP terminal's live buffer; proxies the ship's `/api/panes/:id/scrollback`.
+    pub async fn scrollback(&self, id: &str, pane_id: &str, lines: u32) -> Result<String, String> {
+        let adapter = {
+            let ship = self.ships.get(id).ok_or("ship not docked")?;
+            let s = ship.value().lock().unwrap();
+            s.adapter.clone()
+        };
+        let pane = PaneRef::new(id, pane_id);
+        adapter
+            .scrollback(&pane, lines)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Send typed input to a pane on a docked ship — the console→ship CONTROL path (S6
@@ -659,19 +688,32 @@ async fn run_ship(
             }
             // S6 Stage 2a: fold the per-worker output + bus events into the drill-in feed
             // (these were dropped before). Resolve the pane's display label from the live
-            // roster so the feed reads "crew-1", not the regenerated pane id.
+            // roster so the feed reads "crew-1", not the regenerated pane id. S6.4: the same
+            // output also feeds the per-pane live SHIP terminal buffer.
             Ev::Out {
                 pane, seq, bytes, ..
             } => {
-                let mut s = ship.lock().unwrap();
-                let label = s
-                    .roster
-                    .iter()
-                    .find(|p| p.id == pane.pane_id)
-                    .map(|p| p.label.clone())
-                    .filter(|l| !l.is_empty())
-                    .unwrap_or(pane.pane_id);
-                s.activity.push_out(&label, seq, &bytes);
+                let (label, screens) = {
+                    let mut s = ship.lock().unwrap();
+                    let label = s
+                        .roster
+                        .iter()
+                        .find(|p| p.id == pane.pane_id)
+                        .map(|p| p.label.clone())
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| pane.pane_id.clone());
+                    s.activity.push_out(&label, seq, &bytes);
+                    (label, s.screens.clone())
+                };
+                let _ = label;
+                screens.push(&pane.pane_id, false, seq, &bytes);
+            }
+            // S6.4: a full-screen snapshot for the live SHIP terminal (clears the tail).
+            Ev::Snap {
+                pane, seq, bytes, ..
+            } => {
+                let screens = ship.lock().unwrap().screens.clone();
+                screens.push(&pane.pane_id, true, seq, &bytes);
             }
             Ev::Bus(ev) => ship.lock().unwrap().activity.push_bus(ev),
             _ => {}
@@ -771,6 +813,8 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
         .route("/", get(index))
         .route("/api/fleet", get(api_fleet))
         .route("/api/ships/:id", get(api_ship))
+        .route("/api/ships/:id/ws", get(api_ship_ws))
+        .route("/api/ships/:id/scrollback", get(api_ship_scrollback))
         .route("/api/ships/:id/input", post(api_ship_input))
         .route("/api/ships/:id/control", post(api_ship_control))
         .route("/api/questions", get(api_questions))
@@ -1051,6 +1095,96 @@ fn parse_control_key(s: &str) -> Option<ControlKey> {
         "enter" => Some(ControlKey::Enter),
         _ => None,
     }
+}
+
+#[derive(serde::Deserialize)]
+struct PaneQuery {
+    #[serde(default)]
+    pane: String,
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// The live SHIP terminal WebSocket (S6.4): the browser opens it for a pane, receives the
+/// current byte tail as a `snap` first frame, then a live `out`/`snap` stream. Output-only
+/// (typing goes through `/input`); the session guard already gated the upgrade.
+async fn api_ship_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<PaneQuery>,
+) -> Response {
+    let Some(screens) = state.manager.ship_screens(&id) else {
+        return (StatusCode::NOT_FOUND, "no such ship").into_response();
+    };
+    let pane = q.pane;
+    ws.on_upgrade(move |socket| ship_terminal_ws(socket, screens, pane))
+}
+
+async fn ship_terminal_ws(
+    mut socket: WebSocket,
+    screens: Arc<crate::screen::PaneScreens>,
+    pane: String,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    // First frame: the pane's current byte tail as a snapshot (reconstructs the screen).
+    let tail = screens.tail(&pane);
+    let first = json!({ "t": "snap", "id": pane, "seq": 0, "b64": b64(&tail) }).to_string();
+    if socket.send(Message::Text(first)).await.is_err() {
+        return;
+    }
+    let mut rx = screens.subscribe();
+    loop {
+        tokio::select! {
+            r = rx.recv() => match r {
+                Ok(chunk) if chunk.pane_id == pane => {
+                    let t = if chunk.is_snapshot { "snap" } else { "out" };
+                    let msg = json!({ "t": t, "id": pane, "seq": chunk.seq, "b64": b64(&chunk.bytes) }).to_string();
+                    if socket.send(Message::Text(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {} // a chunk for another pane — ignore
+                Err(RecvError::Lagged(_)) => {} // a slow viewer skipped some — keep going
+                Err(RecvError::Closed) => break,
+            },
+            m = socket.recv() => match m {
+                // Output-only: a client close (or any inbound) ends the stream. Typing is a
+                // separate POST /input, never this socket.
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+async fn api_ship_scrollback(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ScrollbackQuery>,
+) -> Response {
+    match state.manager.scrollback(&id, &q.pane, q.lines).await {
+        Ok(text) => Json(json!({ "ok": true, "text": text })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ScrollbackQuery {
+    #[serde(default)]
+    pane: String,
+    #[serde(default = "default_scrollback_lines")]
+    lines: u32,
+}
+fn default_scrollback_lines() -> u32 {
+    500
 }
 
 /// Build the manager + auth and serve until Ctrl-C. Plaintext on loopback (TLS TODO).

@@ -4,59 +4,83 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>NOSTROMO Flag Bridge</title>
+  <!-- The live SHIP terminal (S6.4) renders a real pty with xterm.js. -->
+  <link rel="stylesheet" href="/assets/xterm.css" />
   <style>
-    :root { color-scheme: dark; }
-    body { font-family: ui-monospace, Menlo, monospace; background: #0b0f0b; color: #cfe; margin: 0; }
-    header { padding: 10px 14px; border-bottom: 1px solid #1c2a1c; letter-spacing: 2px; display: flex; gap: 10px; }
+    /* Theme vars (SETTINGS · settings.mjs THEMES = crt|light|dark). body.theme-* switches. */
+    :root { color-scheme: dark; --bg:#0b0f0b; --fg:#cfe; --accent:#2a3; --sub:#8fb; --panel:#0d120d; --line:#1c2a1c; --warn:#fd8; --err:#f99; }
+    body.theme-light { color-scheme: light; --bg:#eef2ee; --fg:#122016; --accent:#3a7d52; --sub:#2a6a4a; --panel:#dde6dd; --line:#b7c7b7; --warn:#8a5a00; --err:#a33; }
+    body.theme-dark { color-scheme: dark; --bg:#0e0e12; --fg:#dde; --accent:#5566aa; --sub:#99a; --panel:#16161c; --line:#33343d; --warn:#caa050; --err:#e77; }
+    body { font-family: ui-monospace, Menlo, monospace; background: var(--bg); color: var(--fg); margin: 0; }
+    header { padding: 10px 14px; border-bottom: 1px solid var(--line); letter-spacing: 2px; display: flex; gap: 10px; align-items: center; }
+    header button { margin: 0; }
     main { display: grid; grid-template-columns: 1fr; gap: 16px; padding: 14px; max-width: 1100px; }
-    h2 { font-size: 13px; letter-spacing: 2px; color: #8fb; }
-    .card, .q { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; }
+    h2 { font-size: 13px; letter-spacing: 2px; color: var(--sub); }
+    .card, .q { border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; }
     #wall { display: grid; gap: 8px; }
-    .tile { border: 1px solid #1c2a1c; border-left: 6px solid #2a3; padding: 8px 10px; cursor: pointer; background: #0d120d; }
-    .tile:hover { background: #101810; }
-    .tile b { color: #cfe; }
-    .tile .sub { color: #8fb; font-size: 12px; }
-    .tile .notrep { color: #fd8; }
-    .drillhdr { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; }
-    #drilltitle { color: #cfe; font-size: 15px; }
-    #drillsub { color: #8fb; }
-    .crewrow { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 6px 10px; margin: 5px 0; overflow-wrap: anywhere; }
-    .crewrow .role { color: #8fb; }
-    .crewrow .topic { color: #adc; }
-    /* LIVE ACTIVITY + TRAFFIC LOG feeds (S6 Stage 2a) — scrollable, newest at the bottom. */
-    .feed { max-height: 240px; overflow-y: auto; border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 6px 10px; background: #0d120d; font-size: 12px; }
+    .tile { border: 1px solid var(--line); border-left: 6px solid var(--accent); padding: 8px 10px; cursor: pointer; background: var(--panel); }
+    .tile:hover { filter: brightness(1.15); }
+    .tile b { color: var(--fg); }
+    .tile .sub { color: var(--sub); font-size: 12px; }
+    .tile .notrep { color: var(--warn); }
+    .drillhdr { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; flex-wrap: wrap; }
+    #drilltitle { color: var(--fg); font-size: 15px; }
+    #drillsub { color: var(--sub); }
+    .crewrow { border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 6px 10px; margin: 5px 0; overflow-wrap: anywhere; }
+    .crewrow .role { color: var(--sub); }
+    .crewrow .topic { color: var(--sub); }
+    /* LIVE SHIP terminal (S6.4). */
+    .shipbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+    .shipbar select, .shipbar button { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
+    #shipterm { border: 1px solid var(--line); border-left: 4px solid var(--accent); background: #000; min-height: 260px; padding: 4px; }
+    #shipdot { color: var(--sub); font-size: 12px; }
+    #shipscroll { max-height: 200px; overflow-y: auto; white-space: pre-wrap; border: 1px dashed var(--line); padding: 6px; font-size: 12px; display: none; }
+    /* LIVE ACTIVITY + TRAFFIC LOG feeds (S6 Stage 2a) — scrollable, newest at the top. */
+    .feed { max-height: 240px; overflow-y: auto; border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 6px 10px; background: var(--panel); font-size: 12px; }
     .actrow { padding: 1px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-    .actrow .actpane { color: #6c9; display: inline-block; min-width: 64px; }
+    .actrow .actpane { color: var(--sub); display: inline-block; min-width: 64px; }
     .busrow { padding: 2px 0; overflow-wrap: anywhere; }
-    .busrow b { color: #9fb; }
-    .feedempty { color: #7a8; }
+    .busrow b { color: var(--sub); }
+    .feedempty { color: var(--sub); }
     /* CONTROL panel (S6 Stage 2b) — arm-to-type send bar. */
-    .ctlpanel { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 8px 10px; margin: 6px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .ctlpanel.viewonly { border-left-color: #a83; color: #fd8; }
-    .ctlpanel select, .ctlpanel input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; }
+    .ctlpanel { border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .ctlpanel.viewonly { border-left-color: var(--warn); color: var(--warn); }
+    .ctlpanel select, .ctlpanel input { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
     #ctltext { flex: 1 1 240px; min-width: 180px; }
     #ctlarm.armed { color: #9f9; border-color: #6f6; }
-    #ctlnote { flex-basis: 100%; color: #8fb; min-height: 1em; }
-    #ctlnote.err { color: #f99; }
+    #ctlnote { flex-basis: 100%; color: var(--sub); min-height: 1em; }
+    #ctlnote.err { color: var(--err); }
     .ctlkeys { display: flex; gap: 6px; }
-    .q input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; width: 60%; }
-    button { font: inherit; padding: 6px 10px; background: #142014; color: #9f9; border: 1px solid #2a3; cursor: pointer; }
+    /* SETTINGS (settings.mjs SettingsModel). */
+    #settingsview .row { display: flex; gap: 10px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+    #settingsview label { color: var(--sub); }
+    #settingsview select, #settingsview input { font: inherit; padding: 5px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
+    body.reduced-motion * { animation: none !important; transition: none !important; }
+    body.read-only .ctlpanel:not(.viewonly) { opacity: .5; }
+    .q input { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); width: 60%; }
+    button { font: inherit; padding: 6px 10px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); cursor: pointer; }
     button[disabled] { opacity: .45; cursor: not-allowed; }
     form.dock { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    form.dock input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; }
+    form.dock input { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
     #dockcode { flex: 1 1 320px; min-width: 260px; }
-    #dockpreview { flex-basis: 100%; border: 1px solid #2a3; border-left: 4px solid #2a3; padding: 8px 10px; display: grid; gap: 6px; }
+    #dockpreview { flex-basis: 100%; border: 1px solid var(--accent); border-left: 4px solid var(--accent); padding: 8px 10px; display: grid; gap: 6px; }
     #dockpreview label { display: flex; gap: 8px; align-items: center; }
     #dockendpoint { flex: 1 1 220px; }
-    #dockmeta { color: #8fb; }
-    #dockmsg { flex-basis: 100%; color: #f99; min-height: 1em; }
-    a.logout { margin-left: auto; color: #8fb; }
+    #dockmeta { color: var(--sub); }
+    #dockmsg { flex-basis: 100%; color: var(--err); min-height: 1em; }
+    a.logout { margin-left: auto; color: var(--sub); }
+    /* Phone (phone.mjs deviceMode) — single column, no horizontal scroll, bigger targets. */
+    body[data-device="phone"] main { padding: 8px; gap: 10px; }
+    body[data-device="phone"] .ctlpanel, body[data-device="phone"] .shipbar { flex-direction: column; align-items: stretch; }
+    body[data-device="phone"] #ctltext { min-width: 0; }
+    body[data-device="phone"] button, body[data-device="phone"] select, body[data-device="phone"] input { padding: 10px; }
   </style>
 </head>
-<body>
+<body class="theme-crt">
   <header>
     <span>NOSTROMO FLAG BRIDGE</span>
     <span id="badge"></span>
+    <button id="settingsbtn" type="button">⚙ SETTINGS</button>
     <a class="logout" href="#" id="logout">log out</a>
   </header>
   <main>
@@ -67,6 +91,12 @@
       <h2>XO WALL</h2>
       <div id="wall"></div>
     </section>
+    <!-- SETTINGS (§9.7 S6.4) — console theme / arm window / read-only / motion, bound to
+         assets/settings.mjs SettingsModel; persisted to localStorage. Hidden by default. -->
+    <section id="settingsview" hidden>
+      <h2>SETTINGS</h2>
+      <div id="settingsbody"></div>
+    </section>
     <section id="drillview" hidden>
       <div class="drillhdr">
         <button id="drillback" type="button">‹ FLEET</button>
@@ -75,6 +105,9 @@
       </div>
       <div id="drillmission"></div>
       <div id="drillcrew"></div>
+      <!-- S6.4: the LIVE SHIP terminal — a real xterm.js pty for a selected pane, fed over a
+           WebSocket (snapshot first-frame + scrollback-on-demand). app.js mounts xterm.js. -->
+      <div id="drillship"></div>
       <!-- S6 Stage 2b: the CONTROL panel — arm-to-type (VIEW vs CONTROL scope). Built once
            per drill-in so the input + arm countdown survive the poll refresh. app.js mounts
            assets/picker.mjs (ArmState). -->
@@ -107,6 +140,8 @@
       </form>
     </section>
   </main>
+  <!-- xterm.js (vendored, same build as the bridge viewer) — exposes the global Terminal. -->
+  <script src="/assets/xterm.js"></script>
   <script type="module" src="/assets/app.js"></script>
 </body>
 </html>

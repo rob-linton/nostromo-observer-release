@@ -35,6 +35,7 @@ pub mod fleet;
 pub mod inbox;
 pub mod model;
 pub mod pin;
+pub mod screen;
 pub mod server;
 pub mod tls;
 pub mod wire;

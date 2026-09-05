@@ -74,6 +74,35 @@ test('the feeds render newest-first + a capped visible tail (S6 Stage 2a polish)
   assert.ok(/slice\(-VISIBLE_BUS\)\.reverse\(\)/.test(app), 'traffic is newest-first + capped');
 });
 
+test('the drill-in mounts the LIVE SHIP terminal (xterm.js + WS pty, S6.4)', () => {
+  // The invisible-omission guard: a merged-but-unwired live-pty view must FAIL here.
+  assert.ok(/xterm\.js/.test(html), 'index.html loads the xterm.js bundle');
+  assert.ok(/xterm\.css/.test(html), 'index.html loads the xterm.css');
+  assert.ok(/id="drillship"/.test(html), 'the drill-in has a SHIP terminal region');
+  assert.ok(/function buildShipView/.test(app), 'app.js builds the SHIP view');
+  assert.ok(/new Terminal\(/.test(app), 'app.js instantiates an xterm terminal');
+  assert.ok(/\/api\/ships\/\$\{encodeURIComponent\(id\)\}\/ws\?pane=/.test(app), 'the SHIP view opens the pane WS');
+  assert.ok(/new WebSocket\(/.test(app), 'app.js opens a live WebSocket for the pty');
+  assert.ok(/b64ToBytes/.test(app) && /shipTerm\.write\(/.test(app), 'snap/out bytes are written to the terminal');
+  assert.ok(/\/scrollback\?pane=/.test(app), 'scrollback-on-demand is wired');
+});
+
+test('settings.mjs is actually mounted on the serve path (S6.4)', () => {
+  // Guard the exact hole that hid S6 incompleteness: a merged-but-unimported module.
+  assert.ok(/from '\.\/settings\.mjs'/.test(app), 'app.js imports settings.mjs');
+  assert.ok(/new SettingsModel\(/.test(app), 'app.js builds the SettingsModel');
+  assert.ok(/function buildSettingsPanel/.test(app) && /function applySettings/.test(app), 'settings panel + apply are wired');
+  assert.ok(/id="settingsview"/.test(html) && /id="settingsbtn"/.test(html), 'index.html mounts the SETTINGS section + button');
+  assert.ok(/theme-\$\{/.test(app) || /theme-crt/.test(html), 'the theme is applied to the DOM');
+});
+
+test('phone.mjs is actually mounted on the serve path (S6.4)', () => {
+  assert.ok(/from '\.\/phone\.mjs'/.test(app), 'app.js imports phone.mjs');
+  assert.ok(/deviceMode\(/.test(app) && /function applyDevice/.test(app), 'the device class is derived + applied');
+  assert.ok(/dataset\.device/.test(app), 'app.js sets the device class on the body');
+  assert.ok(/data-device="phone"/.test(html), 'index.html has phone-responsive CSS');
+});
+
 test('the drill-in mounts the CONTROL arm-to-type panel (S6 Stage 2b)', () => {
   assert.ok(/id="drillcontrol"/.test(html), 'the drill-in has a CONTROL region');
   assert.ok(/from '\.\/picker\.mjs'/.test(app) && /\bArmState\b/.test(app), 'app.js imports picker.mjs ArmState');

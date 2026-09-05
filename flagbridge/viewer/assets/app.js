@@ -11,6 +11,8 @@ import { shipColour, textTwin } from './colours.mjs';
 import { missionModel } from './mission.mjs';
 import { activityModel, trafficModel } from './activity.mjs';
 import { ArmState } from './picker.mjs';
+import { SettingsModel, THEMES, ARM_WINDOW_MIN } from './settings.mjs';
+import { deviceMode, phoneArmLabel } from './phone.mjs';
 
 // How many feed rows to show by default (the bounded ring is larger server-side).
 const VISIBLE_ACTIVITY = 40;
@@ -45,6 +47,41 @@ let wall = new WallModel([]);
 // the operator is typing and reset the arm). `armState` is the picker.mjs state machine.
 let armState = new ArmState();
 let controlBuiltFor = null; // ship id the CONTROL panel is currently built for
+
+// LIVE SHIP terminal (S6.4) — an xterm.js pty for a selected pane, fed over a WebSocket.
+// Built once per drill-in (like the CONTROL panel) so it survives the poll refresh; the
+// pane selector reconnects it. `Terminal` is the xterm.js global from the <script> tag.
+let shipTerm = null;
+let shipWs = null;
+let shipViewFor = null; // ship id the SHIP terminal is currently built for
+let shipPane = null; // pane id currently streamed
+
+// SETTINGS (settings.mjs) — console theme / arm window / read-only / motion, persisted to
+// localStorage and applied to the DOM. One model for the whole console.
+const SETTINGS_KEY = 'nostromo-flag-settings';
+function loadSettings() {
+  try {
+    return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+  } catch (_) {
+    return {};
+  }
+}
+const settings = new SettingsModel(loadSettings());
+function saveSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings.toJSON()));
+  } catch (_) {
+    /* private mode / quota — settings just don't persist */
+  }
+}
+// Apply the console settings to the DOM: theme class, reduced-motion, global read-only.
+function applySettings() {
+  const c = settings.console;
+  document.body.className = document.body.className.replace(/\btheme-\w+\b/g, '').trim();
+  document.body.classList.add(`theme-${THEMES.includes(c.theme) ? c.theme : 'crt'}`);
+  document.body.classList.toggle('reduced-motion', !!c.reducedMotion);
+  document.body.classList.toggle('read-only', !!c.globalReadOnly);
+}
 
 function shipLabel(s) {
   return s.callsign || s.nickname || s.endpoint;
@@ -129,6 +166,12 @@ async function drillIn(id) {
       .join('') || '<div class="crewrow">no crew reported yet</div>';
   document.getElementById('drillcrew').innerHTML = `<h2>CREW (${panes.length})</h2>${crew}`;
 
+  // LIVE SHIP terminal (S6.4). Built once per drill-in; the pane selector reconnects it.
+  if (shipViewFor !== id) {
+    buildShipView(id, ship);
+    shipViewFor = id;
+  }
+
   // LIVE ACTIVITY — the per-worker output tail the console folded from the ship's `out`
   // frames (S6 Stage 2a). Rendered NEWEST-FIRST and capped to a visible tail (the bounded
   // ring is 150 server-side) so it reads live at a glance, not an overwhelming wall.
@@ -189,6 +232,11 @@ async function drillIn(id) {
 function buildControlPanel(id, ship) {
   const el = document.getElementById('drillcontrol');
   const scope = ship.scope || 'view';
+  if (settings.console.globalReadOnly) {
+    el.className = 'ctlpanel viewonly';
+    el.innerHTML = '🔒 GLOBAL READ-ONLY — control is disabled fleet-wide (SETTINGS).';
+    return;
+  }
   if (scope === 'view') {
     el.className = 'ctlpanel viewonly';
     el.innerHTML = '🔒 VIEW — this console is paired for VIEW only (no control on this ship).';
@@ -256,9 +304,12 @@ function buildControlPanel(id, ship) {
     }
     const paneId = targetSel.value;
     let confirm = false;
-    // Typing into the XO (controller) needs the second-arm confirm (§9.7).
+    // The XO (controller) pane always needs `confirm:true` server-side. When SETTINGS
+    // xoConfirm is ON we gate it behind the second-arm dialog (§9.7); when OFF the operator
+    // has pre-authorised, so we still send confirm:true but skip the prompt.
     if (paneRole(paneId) === 'controller') {
-      if (armState.state !== 'xo') {
+      confirm = true;
+      if (settings.console.xoConfirm && armState.state !== 'xo') {
         armState.armXo(now);
         if (!window.confirm(`Type into the XO of ${shipLabel(ship)}?\n\n"${text}"`)) {
           armState.dropOnSwitch();
@@ -268,7 +319,6 @@ function buildControlPanel(id, ship) {
         }
         armState.confirmXo(Date.now());
       }
-      confirm = true;
     }
     const res = await api(`/api/ships/${encodeURIComponent(id)}/input`, {
       method: 'POST',
@@ -319,8 +369,186 @@ function buildControlPanel(id, ship) {
   refreshArm();
 }
 
+// LIVE SHIP terminal — a real xterm.js pty for a selected pane, streamed over a WebSocket
+// (snapshot first-frame + live output). A pane selector switches panes; a SCROLLBACK button
+// fetches deeper history on demand. Output-only (typing is the CONTROL panel's POST /input).
+function b64ToBytes(b64) {
+  const bin = atob(b64 || '');
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function teardownShipTerminal() {
+  if (shipWs) {
+    try {
+      shipWs.close();
+    } catch (_) {
+      /* already closing */
+    }
+    shipWs = null;
+  }
+  if (shipTerm) {
+    try {
+      shipTerm.dispose();
+    } catch (_) {
+      /* already disposed */
+    }
+    shipTerm = null;
+  }
+}
+
+function connectShipTerminal(id, paneId, termEl, dotEl) {
+  teardownShipTerminal();
+  shipPane = paneId;
+  termEl.innerHTML = '';
+  // eslint-disable-next-line no-undef
+  shipTerm = new Terminal({
+    fontFamily: '"SF Mono", Menlo, "Roboto Mono", monospace',
+    fontSize: 12,
+    scrollback: 5000,
+    disableStdin: true,
+    cursorBlink: false,
+    convertEol: false,
+    allowProposedApi: true,
+  });
+  shipTerm.open(termEl);
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${proto}://${location.host}/api/ships/${encodeURIComponent(id)}/ws?pane=${encodeURIComponent(paneId)}`;
+  dotEl.textContent = '● connecting…';
+  const ws = new WebSocket(url);
+  shipWs = ws;
+  ws.onopen = () => {
+    dotEl.textContent = `● live · ${paneId}`;
+  };
+  ws.onmessage = (ev) => {
+    let m;
+    try {
+      m = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
+    if ((m.t === 'snap' || m.t === 'out') && shipTerm) shipTerm.write(b64ToBytes(m.b64));
+  };
+  ws.onclose = () => {
+    if (shipWs === ws) dotEl.textContent = '○ disconnected';
+  };
+  ws.onerror = () => {
+    dotEl.textContent = '○ error';
+  };
+}
+
+function buildShipView(id, ship) {
+  teardownShipTerminal();
+  const el = document.getElementById('drillship');
+  const panes = ship.crew_panes || [];
+  // Default to the XO (controller) pane, else the first.
+  const def = (panes.find((p) => p.role === 'controller') || panes[0] || {}).id || '';
+  const opts = panes
+    .map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)} (${esc(roleDisplay(p.role))})</option>`)
+    .join('');
+  el.innerHTML =
+    `<h2>SHIP TERMINAL</h2>` +
+    `<div class="shipbar">` +
+    (panes.length ? `<select id="shippane">${opts}</select>` : '<span class="feedempty">no panes reported</span>') +
+    `<button id="shipscrollbtn" type="button">SCROLLBACK</button>` +
+    `<span id="shipdot"></span></div>` +
+    `<div id="shipterm"></div>` +
+    `<pre id="shipscroll"></pre>`;
+  const paneSel = el.querySelector('#shippane');
+  const termEl = el.querySelector('#shipterm');
+  const dotEl = el.querySelector('#shipdot');
+  const scrollBtn = el.querySelector('#shipscrollbtn');
+  const scrollEl = el.querySelector('#shipscroll');
+  if (!panes.length) {
+    dotEl.textContent = '';
+    return;
+  }
+  if (paneSel) paneSel.value = def;
+  connectShipTerminal(id, def, termEl, dotEl);
+  if (paneSel) {
+    paneSel.addEventListener('change', () => {
+      scrollEl.style.display = 'none';
+      connectShipTerminal(id, paneSel.value, termEl, dotEl);
+    });
+  }
+  // SCROLLBACK-on-demand: fetch deeper history for the current pane, show it above.
+  scrollBtn.addEventListener('click', async () => {
+    const pane = paneSel ? paneSel.value : def;
+    scrollBtn.disabled = true;
+    const res = await api(`/api/ships/${encodeURIComponent(id)}/scrollback?pane=${encodeURIComponent(pane)}&lines=500`);
+    scrollBtn.disabled = false;
+    if (res && res.ok) {
+      scrollEl.textContent = res.text || '(no scrollback)';
+      scrollEl.style.display = 'block';
+    } else {
+      scrollEl.textContent = `scrollback unavailable: ${(res && res.error) || 'failed'}`;
+      scrollEl.style.display = 'block';
+    }
+  });
+}
+
+// SETTINGS panel — binds to the SettingsModel; every change persists + re-applies.
+function buildSettingsPanel() {
+  const c = settings.console;
+  const el = document.getElementById('settingsbody');
+  const themeOpts = THEMES.map((t) => `<option value="${t}"${t === c.theme ? ' selected' : ''}>${t}</option>`).join('');
+  el.innerHTML =
+    `<div class="row"><label>Theme</label><select id="setTheme">${themeOpts}</select></div>` +
+    `<div class="row"><label>Arm window (min)</label><input id="setArm" type="number" min="${ARM_WINDOW_MIN.min}" max="${ARM_WINDOW_MIN.max}" value="${c.armWindowMin}" /></div>` +
+    `<div class="row"><label><input id="setReadOnly" type="checkbox"${c.globalReadOnly ? ' checked' : ''}/> Global read-only (disable all control)</label></div>` +
+    `<div class="row"><label><input id="setXoConfirm" type="checkbox"${c.xoConfirm ? ' checked' : ''}/> Require XO second-arm confirm</label></div>` +
+    `<div class="row"><label><input id="setMotion" type="checkbox"${c.reducedMotion ? ' checked' : ''}/> Reduced motion</label></div>` +
+    `<div class="row"><label><input id="setHeartbeat" type="checkbox"${c.heartbeat ? ' checked' : ''}/> [FLAG] heartbeat</label></div>` +
+    `<div class="row" id="setNote"></div>`;
+  const note = el.querySelector('#setNote');
+  const commit = (msg) => {
+    saveSettings();
+    applySettings();
+    if (msg) note.textContent = msg;
+  };
+  el.querySelector('#setTheme').addEventListener('change', (e) => {
+    settings.setTheme(e.target.value);
+    commit(`theme → ${e.target.value}`);
+  });
+  el.querySelector('#setArm').addEventListener('change', (e) => {
+    const r = settings.setArmWindow(e.target.value);
+    if (!r.ok) {
+      note.textContent = r.reason;
+      e.target.value = settings.console.armWindowMin;
+    } else commit(`arm window → ${settings.console.armWindowMin} min`);
+  });
+  el.querySelector('#setReadOnly').addEventListener('change', () => {
+    settings.toggle('globalReadOnly');
+    commit();
+  });
+  el.querySelector('#setXoConfirm').addEventListener('change', () => {
+    settings.toggle('xoConfirm');
+    commit();
+  });
+  el.querySelector('#setMotion').addEventListener('change', () => {
+    settings.toggle('reducedMotion');
+    commit();
+  });
+  el.querySelector('#setHeartbeat').addEventListener('change', () => {
+    settings.toggle('heartbeat');
+    commit();
+  });
+}
+
+// PHONE (phone.mjs) — set the device class from the viewport so the CSS adapts, and relabel
+// the arm button on a phone (long-press semantics). Runs on load + resize.
+function applyDevice() {
+  const mode = deviceMode(window.innerWidth);
+  document.body.dataset.device = mode;
+  const arm = document.getElementById('ctlarm');
+  if (arm && mode === 'phone' && !arm.classList.contains('armed')) arm.textContent = phoneArmLabel(false);
+}
+
 function drillBack() {
   drilledShip = null;
+  teardownShipTerminal();
+  shipViewFor = null;
   controlBuiltFor = null; // rebuild the CONTROL panel fresh on the next drill-in
   if (window.__ctlTimer) {
     clearInterval(window.__ctlTimer);
@@ -465,6 +693,18 @@ document.getElementById('logout').addEventListener('click', async (ev) => {
   await fetch('/logout', { method: 'POST' });
   location.href = '/login';
 });
+
+// SETTINGS — the ⚙ header button toggles the panel; the panel binds to the SettingsModel.
+buildSettingsPanel();
+document.getElementById('settingsbtn').addEventListener('click', () => {
+  const v = document.getElementById('settingsview');
+  v.hidden = !v.hidden;
+});
+
+// Apply persisted settings + the device class up front, and re-apply the device on resize.
+applySettings();
+applyDevice();
+window.addEventListener('resize', applyDevice);
 
 poll();
 setInterval(poll, 2000);

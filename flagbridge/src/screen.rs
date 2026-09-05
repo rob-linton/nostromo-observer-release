@@ -1,0 +1,145 @@
+//! Per-pane live output buffer for the drill-in SHIP terminal (S6.4 / §9.9). CONSOLE-ONLY:
+//! the console's per-ship subscription already receives each pane's `snap`/`out` output;
+//! this keeps a bounded byte tail per pane (for the terminal's first frame when a viewer
+//! opens mid-stream) and fans new output out to any live viewers over a broadcast channel.
+//! The browser writes the bytes into an xterm.js terminal — a real live screen, not a
+//! summary. No wire change (the frozen flag-wire set already carries `snap`/`out`).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::broadcast;
+
+/// Per-pane retained byte tail for the first frame a viewer replays (a real terminal
+/// redraws within this, so a tail reconstructs the current screen). 256 KiB per pane.
+const TAIL_CAP: usize = 256 * 1024;
+/// Broadcast backlog before a slow viewer is signalled `Lagged` (it just refetches state).
+const FANOUT_CAP: usize = 2048;
+
+/// One chunk of a pane's output, fanned out to live viewers.
+#[derive(Clone)]
+pub struct PaneChunk {
+    pub pane_id: String,
+    /// A full-screen snapshot (the viewer clears before writing) vs an incremental chunk.
+    pub is_snapshot: bool,
+    pub seq: u64,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// The per-ship live-output store: a bounded byte tail per pane + a fan-out channel.
+pub struct PaneScreens {
+    tails: Mutex<HashMap<String, VecDeque<u8>>>,
+    tx: broadcast::Sender<PaneChunk>,
+}
+
+impl Default for PaneScreens {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PaneScreens {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(FANOUT_CAP);
+        PaneScreens {
+            tails: Mutex::new(HashMap::new()),
+            tx,
+        }
+    }
+
+    /// Record a pane's output chunk: a snapshot clears the pane's tail first; an
+    /// incremental chunk appends. Retain a bounded tail, then fan the chunk out.
+    pub fn push(&self, pane_id: &str, is_snapshot: bool, seq: u64, bytes: &[u8]) {
+        {
+            let mut tails = self.tails.lock().unwrap();
+            let tail = tails.entry(pane_id.to_string()).or_default();
+            if is_snapshot {
+                tail.clear();
+            }
+            tail.extend(bytes.iter().copied());
+            while tail.len() > TAIL_CAP {
+                tail.pop_front();
+            }
+        }
+        // A send error only means no viewers are attached — the tail still updated.
+        let _ = self.tx.send(PaneChunk {
+            pane_id: pane_id.to_string(),
+            is_snapshot,
+            seq,
+            bytes: Arc::new(bytes.to_vec()),
+        });
+    }
+
+    /// The pane's current byte tail — the first frame a newly-opened viewer replays.
+    pub fn tail(&self, pane_id: &str) -> Vec<u8> {
+        self.tails
+            .lock()
+            .unwrap()
+            .get(pane_id)
+            .map(|t| t.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Attach a live viewer — every subsequent [`Self::push`] is delivered here.
+    pub fn subscribe(&self) -> broadcast::Receiver<PaneChunk> {
+        self.tx.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_accumulates_incremental_output_per_pane() {
+        let s = PaneScreens::new();
+        s.push("p-w1", false, 1, b"hello ");
+        s.push("p-w1", false, 2, b"world");
+        s.push("p-xo", false, 1, b"other pane");
+        assert_eq!(s.tail("p-w1"), b"hello world");
+        assert_eq!(s.tail("p-xo"), b"other pane");
+        assert_eq!(s.tail("p-none"), b"");
+    }
+
+    #[test]
+    fn a_snapshot_clears_the_pane_tail_before_writing() {
+        let s = PaneScreens::new();
+        s.push("p-w1", false, 1, b"stale output that should be replaced");
+        s.push("p-w1", true, 2, b"FRESH SCREEN");
+        assert_eq!(s.tail("p-w1"), b"FRESH SCREEN");
+    }
+
+    #[test]
+    fn the_tail_is_bounded() {
+        let s = PaneScreens::new();
+        let big = vec![b'x'; TAIL_CAP + 5000];
+        s.push("p-w1", false, 1, &big);
+        assert_eq!(s.tail("p-w1").len(), TAIL_CAP, "tail capped");
+        // The newest bytes are kept: append a marker and confirm it survives at the end.
+        s.push("p-w1", false, 2, b"END");
+        let t = s.tail("p-w1");
+        assert_eq!(&t[t.len() - 3..], b"END");
+        assert_eq!(t.len(), TAIL_CAP, "still capped after append");
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_receives_pushed_chunks() {
+        let s = PaneScreens::new();
+        let mut rx = s.subscribe();
+        s.push("p-w1", false, 7, b"live bytes");
+        let chunk = rx.recv().await.expect("chunk");
+        assert_eq!(chunk.pane_id, "p-w1");
+        assert!(!chunk.is_snapshot);
+        assert_eq!(chunk.seq, 7);
+        assert_eq!(&*chunk.bytes, b"live bytes");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_chunk_is_flagged_for_the_viewer() {
+        let s = PaneScreens::new();
+        let mut rx = s.subscribe();
+        s.push("p-w1", true, 1, b"SCREEN");
+        let chunk = rx.recv().await.expect("chunk");
+        assert!(chunk.is_snapshot, "viewer clears before writing a snapshot");
+    }
+}
