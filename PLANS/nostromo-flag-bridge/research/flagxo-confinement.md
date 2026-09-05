@@ -131,3 +131,31 @@ Proven from the box:
 Confinement + G-8 unchanged by this (same console `/mcp`, same `verb()` logic): `verb()`
 still refuses `fleet-gate-not-passed`; the human-input routes still 401 for flagxo; the
 runtime home stays read-only except `reports/`.
+
+## Update 2026-09-05 22:2x — console cert regenerated browser-valid (CA + leaf chain)
+
+The live cert triggered Chrome `NET::ERR_CERT_INVALID` (no proceed link): blank
+Subject/Issuer DN, validity 1975→4096, missing basicConstraints/keyUsage/EKU. G-8 +
+confinement missed it because the flagxo MCP client trusted the exact cert bytes (pinning
+ignores DN + validity) — the "test the pinning client, not the browser" gap.
+
+Fix (`tls.rs`): the console identity is now a **CA + browser-valid leaf chain**. A single
+self-signed leaf can't satisfy both consumers — the browser needs a `CA:FALSE` leaf, but
+the flagxo's `NODE_EXTRA_CA_CERTS` trust anchor must be a **CA** (a `CA:FALSE` anchor fails
+`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, confirmed live during this fix). So a private self-signed
+CA (`console-ca.crt`, CA:TRUE) signs a leaf (CN=nostromo-flag, validity 397 d, CA:FALSE,
+keyUsage=digitalSignature, EKU=serverAuth, loopback SANs); the console serves the leaf+CA
+fullchain; the flagxo pins the **CA** (`/usr/local/share/nostromo/flagbridge-cert.pem`).
+
+Both halves verified from the box (test-both-halves):
+- **BROWSER:** `openssl` on the live socket → subject CN=nostromo-flag, issuer
+  CN=nostromo-flag-ca, validity **397 days** (≤ 398), EKU serverAuth, basicConstraints
+  critical **CA:FALSE**, 2-cert chain; `curl -k healthz` → ok. No ERR_CERT_INVALID cause
+  remains (a browser now shows the normal untrusted-issuer proceed link).
+- **MCP:** live flagxo→`/mcp` `verb()` → `{"refused":"fleet-gate-not-passed"}` over the
+  CA-trusted TLS (re-pinned to the new CA). Login with the console password → 200.
+- A `tls.rs` regression test (`generated_console_cert_is_browser_valid`) asserts the leaf's
+  CN / validity ≤ 398 d / CA:FALSE / keyUsage / EKU / loopback SAN **and** that the CA
+  anchor is CA:TRUE — so a future regression to a browser-invalid cert fails the suite.
+
+NEW console pin (served leaf SPKI): `7ba566d4168a3497a96719e9`.

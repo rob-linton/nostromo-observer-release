@@ -133,41 +133,89 @@ pub struct ConsoleIdentity {
     pub pin_hex: String,
 }
 
+/// Generate the console TLS identity as a **CA + browser-valid leaf chain**, not a single
+/// self-signed leaf. Two requirements collide in a single self-signed cert:
+/// - the **browser** needs a well-formed leaf (real CN, validity ≤ 398 days, CA:FALSE,
+///   keyUsage=digitalSignature, EKU=serverAuth) — else Chrome shows `NET::ERR_CERT_INVALID`
+///   with **no proceed link**;
+/// - the **flagxo `claude` MCP client** trusts the endpoint via `NODE_EXTRA_CA_CERTS`, and
+///   Node requires that trust anchor to be a **CA** — a `CA:FALSE` leaf there fails
+///   `UNABLE_TO_VERIFY_LEAF_SIGNATURE`.
+///
+/// So we mint a private self-signed **CA** (the flagxo's trust anchor) and a **leaf** signed
+/// by it (browser-valid, `CA:FALSE`, loopback SANs), and serve the leaf+CA fullchain. The
+/// browser gets `ERR_CERT_AUTHORITY_INVALID` (untrusted issuer, but a proceed link); the
+/// flagxo pins the CA (`console-ca.crt`) and validates the leaf → chain → CA.
 pub fn load_or_generate_identity(dir: &Path) -> std::io::Result<ConsoleIdentity> {
-    let crt = dir.join("console.crt");
-    let key = dir.join("console.key");
-    let (cert_pem, key_pem, key_pair) = if crt.exists() && key.exists() {
+    let crt = dir.join("console.crt"); // served leaf+CA fullchain
+    let key = dir.join("console.key"); // leaf private key
+    let ca_crt = dir.join("console-ca.crt"); // CA cert — the flagxo trust anchor
+    let (cert_pem, key_pem, leaf_key) = if crt.exists() && key.exists() && ca_crt.exists() {
         let cert_pem = std::fs::read_to_string(&crt)?;
         let key_pem = std::fs::read_to_string(&key)?;
-        let key_pair = rcgen::KeyPair::from_pem(&key_pem)
+        let leaf_key = rcgen::KeyPair::from_pem(&key_pem)
             .map_err(|e| std::io::Error::other(format!("bad console key: {e}")))?;
-        (cert_pem, key_pem, key_pair)
+        (cert_pem, key_pem, leaf_key)
     } else {
-        // SANs include the loopback IP + `localhost` so a TLS client verifying the
-        // hostname (e.g. the flagxo `claude` MCP client dialing https://127.0.0.1:8930/mcp
-        // with this cert as NODE_EXTRA_CA_CERTS) passes altname verification — without
-        // them Node fails ERR_TLS_CERT_ALTNAME_INVALID on the loopback console endpoint.
-        // rcgen's `new()` auto-detects IP vs DNS entries.
-        let mut params = rcgen::CertificateParams::new(vec![
+        let now = time::OffsetDateTime::now_utc();
+        let not_before = now - time::Duration::hours(1); // small backdate for clock skew
+        let not_after = now + time::Duration::days(397); // < 398-day browser cap
+
+        // --- the CA (self-signed trust anchor the flagxo pins) ---
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut ca_dn = rcgen::DistinguishedName::new();
+        ca_dn.push(rcgen::DnType::CommonName, "nostromo-flag-ca");
+        ca_params.distinguished_name = ca_dn;
+        ca_params.not_before = not_before;
+        ca_params.not_after = not_after;
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key =
+            rcgen::KeyPair::generate().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        // --- the browser-valid leaf (served), signed by the CA. rcgen `new()` auto-detects
+        //     IP vs DNS SANs; loopback IPs avoid ERR_TLS_CERT_ALTNAME_INVALID on 127.0.0.1. ---
+        let mut leaf_params = rcgen::CertificateParams::new(vec![
             "nostromo-flag".to_string(),
             "localhost".to_string(),
             "127.0.0.1".to_string(),
             "::1".to_string(),
         ])
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        let key_pair =
+        let mut leaf_dn = rcgen::DistinguishedName::new();
+        leaf_dn.push(rcgen::DnType::CommonName, "nostromo-flag");
+        leaf_params.distinguished_name = leaf_dn;
+        leaf_params.not_before = not_before;
+        leaf_params.not_after = not_after;
+        leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa; // basicConstraints CA:FALSE
+        leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key =
             rcgen::KeyPair::generate().map_err(|e| std::io::Error::other(e.to_string()))?;
-        let cert = params
-            .self_signed(&key_pair)
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let cert_pem = cert.pem();
-        let key_pem = key_pair.serialize_pem();
+
+        let ca_pem = ca_cert.pem();
+        let leaf_pem = leaf_cert.pem();
+        let key_pem = leaf_key.serialize_pem();
+        // Served fullchain = leaf THEN issuer CA (order matters for TLS).
+        let cert_pem = format!("{leaf_pem}{ca_pem}");
         write_0600(&key, key_pem.as_bytes())?;
         std::fs::write(&crt, cert_pem.as_bytes())?;
-        (cert_pem, key_pem, key_pair)
+        std::fs::write(&ca_crt, ca_pem.as_bytes())?; // public CA (0644) — flagxo trust anchor
+        (cert_pem, key_pem, leaf_key)
     };
-    let spki = key_pair.public_key_der();
+    // Pin is the served LEAF's SPKI (the first cert in the fullchain).
+    let spki = leaf_key.public_key_der();
     let pin_hex = hex::encode(spki_sha256(&spki))[..24].to_string();
     Ok(ConsoleIdentity {
         cert_pem,
@@ -191,6 +239,90 @@ fn write_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (the BROWSER half, not just the pinning client): the generated console
+    /// identity is a browser-acceptable leaf — a real Subject CN, validity ≤ 398 days,
+    /// basicConstraints CA:FALSE, keyUsage=digitalSignature, EKU=serverAuth, loopback SANs.
+    /// The old blank-DN / 1975→4096-validity / no-basicConstraints cert was
+    /// NET::ERR_CERT_INVALID in Chrome; the flagxo MCP client missed it because pinning the
+    /// exact cert bytes ignores DN + validity.
+    #[test]
+    fn generated_console_cert_is_browser_valid() {
+        use x509_parser::extensions::GeneralName;
+        let dir = tempfile::tempdir().unwrap();
+        let id = load_or_generate_identity(dir.path()).unwrap();
+        let pem = x509_parser::pem::parse_x509_pem(id.cert_pem.as_bytes())
+            .unwrap()
+            .1;
+        let cert = pem.parse_x509().unwrap();
+
+        // Real Subject CN (not blank).
+        let cn = cert
+            .subject()
+            .iter_common_name()
+            .next()
+            .and_then(|a| a.as_str().ok())
+            .expect("Subject CN present");
+        assert_eq!(cn, "nostromo-flag", "Subject CN must be set");
+
+        // Validity positive and ≤ 398 days.
+        let v = cert.validity();
+        let span_days = (v.not_after.timestamp() - v.not_before.timestamp()) / 86_400;
+        assert!(
+            span_days > 0 && span_days <= 398,
+            "validity {span_days}d must be 1..=398"
+        );
+
+        // basicConstraints CA:FALSE.
+        let bc = cert
+            .basic_constraints()
+            .unwrap()
+            .expect("basicConstraints present");
+        assert!(!bc.value.ca, "must be CA:FALSE");
+
+        // keyUsage digitalSignature.
+        let ku = cert.key_usage().unwrap().expect("keyUsage present");
+        assert!(
+            ku.value.digital_signature(),
+            "keyUsage must include digitalSignature"
+        );
+
+        // extendedKeyUsage serverAuth.
+        let eku = cert
+            .extended_key_usage()
+            .unwrap()
+            .expect("extendedKeyUsage present");
+        assert!(eku.value.server_auth, "EKU must include serverAuth");
+
+        // Loopback SAN preserved.
+        let san = cert
+            .subject_alternative_name()
+            .unwrap()
+            .expect("SAN present");
+        let has_loopback = san
+            .value
+            .general_names
+            .iter()
+            .any(|g| matches!(g, GeneralName::IPAddress(b) if *b == [127u8, 0, 0, 1]));
+        assert!(has_loopback, "SAN must include IP 127.0.0.1");
+
+        // The flagxo-trust half: console-ca.crt is a real CA (CA:TRUE), so NODE_EXTRA_CA_CERTS
+        // can validate the leaf. A CA:FALSE anchor fails UNABLE_TO_VERIFY_LEAF_SIGNATURE.
+        let ca_pem = std::fs::read(dir.path().join("console-ca.crt")).unwrap();
+        let ca = x509_parser::pem::parse_x509_pem(&ca_pem).unwrap().1;
+        let ca_cert = ca.parse_x509().unwrap();
+        let ca_bc = ca_cert
+            .basic_constraints()
+            .unwrap()
+            .expect("CA basicConstraints present");
+        assert!(ca_bc.value.ca, "the trust-anchor CA must be CA:TRUE");
+        // The served fullchain carries BOTH the leaf and the CA.
+        assert_eq!(
+            id.cert_pem.matches("BEGIN CERTIFICATE").count(),
+            2,
+            "served cert_pem is the leaf+CA fullchain"
+        );
+    }
 
     /// Independent-oracle cross-check (DIRECTIVE #2): the SPKI extracted from the
     /// served CERT must equal rcgen's `public_key_der()` (what the broker pins), so a
