@@ -5,9 +5,12 @@ It keeps four or five workers shipping unattended, on your own Claude Max subscr
 
 `Rust + Flutter` · `macOS + Linux` · `Claude Code CLI` · `BYO Max subscription` · `Loopback-only broker`
 
-> Internal tool · Claude Code fleet supervisor · fact sheet 2026-09-04
+> Internal tool · Claude Code fleet supervisor · fact sheet 2026-09-05
 > Source: [RESEARCH.md](RESEARCH.md). Tests green on that checkout: broker 112, flagbridge 21.
-> No performance figures are claimed, because none exist for NOSTROMO or for any tool it was compared with.
+> Sections 1-3 are capability claims, not performance claims: no comparative throughput figures exist
+> for NOSTROMO or for any tool it was compared with. Section 4 is the one measured section — the
+> fleet's own output on `ExampleOrg/sampleproject`, the repository behind ExampleOrg, counted from two
+> independent sources. It is a claim about volume and shape, not speed.
 
 ---
 
@@ -117,9 +120,15 @@ plan fidelity across a fleet on a cadence.
 
 ### What this does not prove
 
-None of this has been measured. Idle minutes recovered, false nudges, PRs merged per worker-day and
-controller tokens per pass are all derivable from the decision logs NOSTROMO already writes. Until
-they are, every claim above is a capability claim, not a performance claim.
+Output has since been counted, and §4 sets out what it does and does not settle. It is not a speed
+result: the weekly series ramps smoothly across v1's arrival and plateaus at v2's, so no step change
+is claimed. What it does establish is volume and shape — 5,887 PRs in 139 days, a fifth of them
+merged between midnight and 07:00, 631 of them landing within a minute of another, and a body of work
+that at this operator's own pre-fleet velocity would have taken five to nine years.
+
+Operator hours are the quantity that would close the loop on *this* section's claims, and they were
+never recorded. Idle minutes recovered, false nudges and controller tokens per pass are likewise
+unmeasured, though all are derivable from the decision logs NOSTROMO already writes.
 
 ---
 
@@ -174,6 +183,103 @@ Star counts as rendered on GitHub, 2026-09-04.
 
 ---
 
+## 4. Pull request statistics
+
+Pull requests merged into `ExampleOrg/sampleproject` — the repository behind ExampleOrg and HAOS — across the
+whole time NOSTROMO has been operational, in both versions. The figures below measure volume and
+distribution, not speed.
+
+**Windows.** v1 — the observer — was built and running on 2026-04-20 (whole stack committed that
+day; its own prompt-log mirror starts the same day). v2 — the orchestrator — landed 2026-05-11
+(`source-revision-0031`). Everything before 2026-04-20 is the unassisted baseline.
+
+### 4.1 PRs merged, by era
+
+| Era | Window | Days | PRs merged | Per day |
+|---|---|---:|---:|---:|
+| Pre-NOSTROMO | 2026-02-09 → 04-19 | 70 | 213 | 3.0 |
+| v1 — observer only | 2026-04-20 → 05-10 | 21 | 705 | 33.6 |
+| v2 — orchestrator | 2026-05-11 → 09-05 | 118 | 5,182 | 43.9 |
+| **v1 + v2 combined** | **2026-04-20 → 09-05** | **139** | **5,887** | **42.4** |
+
+Merge rate 98.8%. Bot-authored: 12 PRs, 0.2%. First-party source added across the era: 1,992,520
+lines, against 398,554 in the whole period before it.
+
+### 4.2 Rate and volume
+
+Read as a rate, the era gap is **13.9×**, and it does not survive scrutiny: the weekly series shows a
+smooth six-week ramp beginning 2026-04-06 — two weeks *before* v1 existed — compounding at ~1.9× per
+week from 12 to 419 PRs/week, with neither v1's nor v2's arrival producing a visible discontinuity in
+the growth rate. v2 arrives as the ramp tops out and holds the plateau for seventeen weeks. Cut the
+data at a different week and the multiple ranges from 1.07× to 24.7×. That is the signature of a
+slope, not a step, and no throughput claim should be built on it.
+
+The claim that does survive is about **volume**, and it uses this operator's own measured velocity as
+the baseline — no external benchmark:
+
+| At the rate demonstrated… | PRs/day | 5,887 PRs would take | Actual |
+|---|---:|---:|---:|
+| …pre-NOSTROMO, whole period | 3.04 | 1,935 days — **5.3 years** | 139 days |
+| …pre-ramp, unassisted solo | 1.71 | 3,434 days — **9.4 years** | 139 days |
+
+ExampleOrg's repository absorbed, in four and a half months, an amount of merged work that the same
+person in the same repository was demonstrably producing at a pace that would have needed five to
+nine years. That is the sense in which the fleet was load-bearing: not that it made the work quicker,
+but that it made this quantity of work reachable at all.
+
+### 4.3 Timing and parallelism
+
+Three independent signatures, all from merge timestamps in the operator's own wall-clock timezone.
+
+**Time of day.** Before NOSTROMO the commit clock looks like a person: busiest hour to quietest
+runs **22:1**, one hour of the day never merged a single PR in the entire period, and 6.6% of merges
+landed between midnight and 07:00. Across the NOSTROMO era that signature is gone — peak to trough
+is **3.2:1**, the quietest hour of the day still carries 112 merges, and **19.1%** of all merges land
+between midnight and 07:00.
+
+**Continuous operation.** 62 of 128 active days merged work in all four six-hour blocks —
+round the clock. The longest unbroken stretch is **30 consecutive hours**, every hour of it merging
+at least one PR, 242 PRs total, from 2026-07-28 00:00 to 07-29 05:00.
+
+**Parallelism.** 631 PRs — 10.8% — merged within **60 seconds** of the previous one; 37%
+within five minutes. The busiest single hour merged **45 PRs across 9 distinct subsystems** at once
+(2026-08-24 16:00), among them `ExampleOrg-support-gateway` itself. One person does not author and land
+two independent PRs sixty seconds apart, six hundred times.
+
+**Auto-merge lag.** The ship lane uses `gh pr merge --auto`, so merge time could in
+principle lag authoring — overnight merges might be daytime work clearing CI. Measured on a 40-PR
+sample, the lag is a median of **1.5 minutes**, with 92% under five. Merge time is authoring time.
+The night work is night work.
+
+### 4.4 How this was counted, and its limits
+
+Counted twice from sources that do not maintain each other: the GitHub API by `merged_at` (5,887 for
+the era) and squash-merge commits on `origin/main` (5,862). They agree within 0.4%; pre-NOSTROMO
+cross-checks 213 against 198. Churn figures exclude the checked-in `.flutter-pub-cache/` tree and
+generated files — unfiltered, the same query returns 6.9M added lines, almost all vendored cache.
+
+**What this establishes.** That the volume, the round-the-clock distribution and the parallelism of
+the work behind ExampleOrg are outside what one person produces unaided, and that at this operator's own
+demonstrated solo velocity the same output would have taken years rather than months.
+
+**What it does not.**
+
+- **It does not isolate NOSTROMO from "running a fleet at all."** The baseline is one person without
+  a fleet; the comparison is one person with one. NOSTROMO is the supervisor that made the fleet
+  survivable unattended, and it is the one that was actually used — but this data cannot show that no
+  other supervisor would have served.
+- **PRs are not a fixed unit of work.** A lane that merges small squashed PRs raises the count
+  without raising the output. The churn figures are given for that reason, and carry the same caveat.
+- **Authorship cannot be split.** Workers run on the operator's own credentials, so the author field
+  never separates fleet-written from hand-written.
+- **Quality is not measured here.** Defect rate, revert rate and rework are not counted.
+- **Operator hours were never recorded** — the one quantity that would turn "the fleet shipped this"
+  into "the fleet shipped this unattended." Idle minutes recovered, false nudges and controller
+  tokens per pass are likewise unmeasured, though all are derivable from the decision logs NOSTROMO
+  already writes.
+
+---
+
 ## The honest summary
 
 No open-source tool matches the combination. The substrate — pty control, headless drivers, boards,
@@ -183,6 +289,15 @@ idle, stops when the plan is done, and audits itself against that plan every hou
 about 7.7k lines of prompt-encoded skills, and the deep-read estimates for porting it onto the best
 available substrate run from 6–8 engineer-weeks at the low end to 25–35 at the high end.
 
-None of it is measured. The comparison above is about capability, not throughput.
+The comparison above is about capability, not throughput — no tool in that table has been
+benchmarked against any other. What has been counted is the fleet's own output, in §4: 5,887 PRs
+merged into sampleproject across the 139 days NOSTROMO has run, round the clock, in parallel, at a
+volume that would have taken this operator five to nine years at his own demonstrated solo pace.
+
+That is not a claim that the supervisor made anyone faster. It is the narrower and more useful claim
+that the work behind ExampleOrg was not of a size one person produces by hand, and that a supervised
+fleet is what made it reachable. NOSTROMO is the supervisor that was actually used. Whether another
+could have served as well is untested — but the thing it was built to do, it was doing, every hour of
+those 139 days.
 
 *Weyland-Yutani · Building better worlds*
