@@ -1,16 +1,21 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="crt">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>NOSTROMO Flag Bridge — Login</title>
   <style>
-    body { font-family: ui-monospace, Menlo, monospace; background: #0b0f0b; color: #9f9;
+    /* SHARED THEME-TOKEN CONTRACT (OP-4 PR-1) — login is pre-auth (no theme switcher), so it
+       paints the CRT default via bare :root. Values reproduce the current login look
+       byte-for-byte (its brighter #9f9 phosphor differs from the console body text by
+       pre-existing design); LCARS can reskin login later through the same [data-theme] seam. */
+    :root { color-scheme: dark; --ground:#0b0f0b; --surface:#0f140f; --text-primary:#9f9; --accent:#2a3; --crit:#f77; }
+    body { font-family: ui-monospace, Menlo, monospace; background: var(--ground); color: var(--text-primary);
       display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
     form { display: flex; flex-direction: column; gap: 12px; width: 320px; }
     h1 { font-size: 16px; letter-spacing: 2px; }
-    input, button { font: inherit; padding: 10px; background: #0f140f; color: #9f9; border: 1px solid #2a3; }
-    #e { color: #f77; min-height: 1em; }
+    input, button { font: inherit; padding: 10px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
+    #e { color: var(--crit); min-height: 1em; }
   </style>
 </head>
 <body>

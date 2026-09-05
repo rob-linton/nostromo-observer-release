@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="crt">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,82 +7,115 @@
   <!-- The live SHIP terminal (S6.4) renders a real pty with xterm.js. -->
   <link rel="stylesheet" href="/assets/xterm.css" />
   <style>
-    /* Theme vars (SETTINGS · settings.mjs THEMES = crt|light|dark). body.theme-* switches. */
-    :root { color-scheme: dark; --bg:#0b0f0b; --fg:#cfe; --accent:#2a3; --sub:#8fb; --panel:#0d120d; --line:#1c2a1c; --warn:#fd8; --err:#f99; }
-    body.theme-light { color-scheme: light; --bg:#eef2ee; --fg:#122016; --accent:#3a7d52; --sub:#2a6a4a; --panel:#dde6dd; --line:#b7c7b7; --warn:#8a5a00; --err:#a33; }
-    body.theme-dark { color-scheme: dark; --bg:#0e0e12; --fg:#dde; --accent:#5566aa; --sub:#99a; --panel:#16161c; --line:#33343d; --warn:#caa050; --err:#e77; }
-    body { font-family: ui-monospace, Menlo, monospace; background: var(--bg); color: var(--fg); margin: 0; }
-    header { padding: 10px 14px; border-bottom: 1px solid var(--line); letter-spacing: 2px; display: flex; gap: 10px; align-items: center; }
+    /* ============ SHARED THEME-TOKEN CONTRACT (OP-4 PR-1) ============
+       ONE semantic vocabulary, filled per theme; selected by :root[data-theme].
+       Names are the cross-surface contract (lcars-design-spec.json designs[3]) so
+       the web and the Flutter term mean the SAME token. CRT-green is the DEFAULT
+       (bare :root) and stays selectable; light/dark override by VALUE only —
+       ZERO visual change vs the old --bg/--fg/--sub/--panel/--line/--warn/--err
+       set this replaces. No :root[data-theme="lcars"] block yet (that is PR-2). */
+    :root {
+      color-scheme: dark;
+      --ground:#0b0f0b; --surface:#0d120d; --surface-raised:#101710; --surface-inset:#000;
+      --edge:#1c2a1c; --edge-bright:#2a3; --edge-selected:#6f6;
+      --text-primary:#cfe; --text-secondary:#8fb; --text-tertiary:#6a9a7f; --text-ghost:#4a6a54;
+      --accent:#2a3; --on-accent:#0b0f0b;
+      --ok:#9f9; --warn:#fd8; --crit:#f99; --offline:#6a9a7f;
+      --ok-soft:#0f2c1a; --warn-soft:#3a2f10; --crit-soft:#3a1414;
+      --focus-ring:#2a3;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#000;
+      --edge:#b7c7b7; --edge-bright:#3a7d52; --edge-selected:#6f6;
+      --text-primary:#122016; --text-secondary:#2a6a4a; --text-tertiary:#3a7d52; --text-ghost:#5a8a6a;
+      --accent:#3a7d52; --on-accent:#eef2ee;
+      --ok:#9f9; --warn:#8a5a00; --crit:#a33; --offline:#5a8a6a;
+      --ok-soft:#d6ecdd; --warn-soft:#efe2c0; --crit-soft:#f0d6d6;
+      --focus-ring:#3a7d52;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --ground:#0e0e12; --surface:#16161c; --surface-raised:#1c1c24; --surface-inset:#000;
+      --edge:#33343d; --edge-bright:#5566aa; --edge-selected:#6f6;
+      --text-primary:#dde; --text-secondary:#99a; --text-tertiary:#8888aa; --text-ghost:#66667a;
+      --accent:#5566aa; --on-accent:#0e0e12;
+      --ok:#9f9; --warn:#caa050; --crit:#e77; --offline:#8888aa;
+      --ok-soft:#12241a; --warn-soft:#2a2410; --crit-soft:#2a1414;
+      --focus-ring:#5566aa;
+    }
+    body { font-family: ui-monospace, Menlo, monospace; background: var(--ground); color: var(--text-primary); margin: 0; }
+    header { padding: 10px 14px; border-bottom: 1px solid var(--edge); letter-spacing: 2px; display: flex; gap: 10px; align-items: center; }
     header button { margin: 0; }
     main { display: grid; grid-template-columns: 1fr; gap: 16px; padding: 14px; max-width: 1100px; }
-    h2 { font-size: 13px; letter-spacing: 2px; color: var(--sub); }
-    .card, .q { border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; }
+    h2 { font-size: 13px; letter-spacing: 2px; color: var(--text-secondary); }
+    .card, .q { border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; }
     #wall { display: grid; gap: 8px; }
-    .tile { border: 1px solid var(--line); border-left: 6px solid var(--accent); padding: 8px 10px; cursor: pointer; background: var(--panel); }
+    .tile { border: 1px solid var(--edge); border-left: 6px solid var(--accent); padding: 8px 10px; cursor: pointer; background: var(--surface); }
     .tile:hover { filter: brightness(1.15); }
-    .tile b { color: var(--fg); }
-    .tile .sub { color: var(--sub); font-size: 12px; }
+    .tile b { color: var(--text-primary); }
+    .tile .sub { color: var(--text-secondary); font-size: 12px; }
     .tile .notrep { color: var(--warn); }
     .drillhdr { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; flex-wrap: wrap; }
-    #drilltitle { color: var(--fg); font-size: 15px; }
-    #drillsub { color: var(--sub); }
-    .crewrow { border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 6px 10px; margin: 5px 0; overflow-wrap: anywhere; }
-    .crewrow .role { color: var(--sub); }
-    .crewrow .topic { color: var(--sub); }
+    #drilltitle { color: var(--text-primary); font-size: 15px; }
+    #drillsub { color: var(--text-secondary); }
+    .crewrow { border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 6px 10px; margin: 5px 0; overflow-wrap: anywhere; }
+    .crewrow .role { color: var(--text-secondary); }
+    .crewrow .topic { color: var(--text-secondary); }
     /* LIVE SHIP terminal (S6.4). */
     .shipbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
-    .shipbar select, .shipbar button { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
-    #shipterm { border: 1px solid var(--line); border-left: 4px solid var(--accent); background: #000; min-height: 260px; padding: 4px; }
-    #shipdot { color: var(--sub); font-size: 12px; }
-    #shipscroll { max-height: 200px; overflow-y: auto; white-space: pre-wrap; border: 1px dashed var(--line); padding: 6px; font-size: 12px; display: none; }
+    .shipbar select, .shipbar button { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
+    #shipterm { border: 1px solid var(--edge); border-left: 4px solid var(--accent); background: var(--surface-inset); min-height: 260px; padding: 4px; }
+    #shipdot { color: var(--text-secondary); font-size: 12px; }
+    #shipscroll { max-height: 200px; overflow-y: auto; white-space: pre-wrap; border: 1px dashed var(--edge); padding: 6px; font-size: 12px; display: none; }
     /* LIVE ACTIVITY + TRAFFIC LOG feeds (S6 Stage 2a) — scrollable, newest at the top. */
-    .feed { max-height: 240px; overflow-y: auto; border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 6px 10px; background: var(--panel); font-size: 12px; }
+    .feed { max-height: 240px; overflow-y: auto; border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 6px 10px; background: var(--surface); font-size: 12px; }
     .actrow { padding: 1px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-    .actrow .actpane { color: var(--sub); display: inline-block; min-width: 64px; }
+    .actrow .actpane { color: var(--text-secondary); display: inline-block; min-width: 64px; }
     .busrow { padding: 2px 0; overflow-wrap: anywhere; }
-    .busrow b { color: var(--sub); }
-    .feedempty { color: var(--sub); }
+    .busrow b { color: var(--text-secondary); }
+    .feedempty { color: var(--text-secondary); }
     /* CONTROL panel (S6 Stage 2b) — arm-to-type send bar. */
-    .ctlpanel { border: 1px solid var(--line); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .ctlpanel { border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .ctlpanel.viewonly { border-left-color: var(--warn); color: var(--warn); }
-    .ctlpanel select, .ctlpanel input { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
+    .ctlpanel select, .ctlpanel input { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
     #ctltext { flex: 1 1 240px; min-width: 180px; }
-    #ctlarm.armed { color: #9f9; border-color: #6f6; }
-    #ctlnote { flex-basis: 100%; color: var(--sub); min-height: 1em; }
-    #ctlnote.err { color: var(--err); }
+    #ctlarm.armed { color: var(--ok); border-color: var(--edge-selected); }
+    #ctlnote { flex-basis: 100%; color: var(--text-secondary); min-height: 1em; }
+    #ctlnote.err { color: var(--crit); }
     .ctlkeys { display: flex; gap: 6px; }
     /* SETTINGS (settings.mjs SettingsModel). */
     #settingsview .row { display: flex; gap: 10px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
-    #settingsview label { color: var(--sub); }
-    #settingsview select, #settingsview input { font: inherit; padding: 5px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
+    #settingsview label { color: var(--text-secondary); }
+    #settingsview select, #settingsview input { font: inherit; padding: 5px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
     body.reduced-motion * { animation: none !important; transition: none !important; }
     body.read-only .ctlpanel:not(.viewonly) { opacity: .5; }
-    .q input { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); width: 60%; }
+    .q input { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); width: 60%; }
     /* QUESTIONS UX (S6) — context paragraph + AskUserQuestion-style inline options. */
-    .qhdr { color: var(--sub); font-size: 12px; }
-    .qcontext { margin: 6px 0; color: var(--fg); opacity: .92; line-height: 1.4; }
+    .qhdr { color: var(--text-secondary); font-size: 12px; }
+    .qcontext { margin: 6px 0; color: var(--text-primary); opacity: .92; line-height: 1.4; }
     .qtext { font-weight: bold; margin: 6px 0; }
     .qopts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
-    .qopt { display: block; border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: 7px 10px; cursor: pointer; }
+    .qopt { display: block; border: 1px solid var(--edge); border-left: 3px solid var(--accent); padding: 7px 10px; cursor: pointer; }
     .qopt:hover { filter: brightness(1.12); }
     .qopt input { width: auto; margin-right: 8px; vertical-align: baseline; }
     .qopt .qoptlabel { font-weight: bold; }
-    .qopt .qeff { display: block; color: var(--sub); font-size: 12px; margin: 2px 0 0 24px; }
-    .qopt .rec { margin-left: 8px; font-size: 10px; font-weight: bold; letter-spacing: 1px; color: var(--bg); background: var(--accent); border-radius: 3px; padding: 1px 6px; text-transform: uppercase; }
+    .qopt .qeff { display: block; color: var(--text-secondary); font-size: 12px; margin: 2px 0 0 24px; }
+    .qopt .rec { margin-left: 8px; font-size: 10px; font-weight: bold; letter-spacing: 1px; color: var(--on-accent); background: var(--accent); border-radius: 3px; padding: 1px 6px; text-transform: uppercase; }
     .qopt.qelse { border-left-style: dashed; }
     .qfree { width: 100%; box-sizing: border-box; }
     .qopts button { align-self: flex-start; }
-    button { font: inherit; padding: 6px 10px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); cursor: pointer; }
+    button { font: inherit; padding: 6px 10px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); cursor: pointer; }
     button[disabled] { opacity: .45; cursor: not-allowed; }
     form.dock { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    form.dock input { font: inherit; padding: 6px; background: var(--panel); color: var(--fg); border: 1px solid var(--accent); }
+    form.dock input { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
     #dockcode { flex: 1 1 320px; min-width: 260px; }
     #dockpreview { flex-basis: 100%; border: 1px solid var(--accent); border-left: 4px solid var(--accent); padding: 8px 10px; display: grid; gap: 6px; }
     #dockpreview label { display: flex; gap: 8px; align-items: center; }
     #dockendpoint { flex: 1 1 220px; }
-    #dockmeta { color: var(--sub); }
-    #dockmsg { flex-basis: 100%; color: var(--err); min-height: 1em; }
-    a.logout { margin-left: auto; color: var(--sub); }
+    #dockmeta { color: var(--text-secondary); }
+    #dockmsg { flex-basis: 100%; color: var(--crit); min-height: 1em; }
+    a.logout { margin-left: auto; color: var(--text-secondary); }
     /* Phone (phone.mjs deviceMode) — single column, no horizontal scroll, bigger targets. */
     body[data-device="phone"] main { padding: 8px; gap: 10px; }
     body[data-device="phone"] .ctlpanel, body[data-device="phone"] .shipbar { flex-direction: column; align-items: stretch; }
@@ -90,7 +123,7 @@
     body[data-device="phone"] button, body[data-device="phone"] select, body[data-device="phone"] input { padding: 10px; }
   </style>
 </head>
-<body class="theme-crt">
+<body>
   <header>
     <span>NOSTROMO FLAG BRIDGE</span>
     <span id="badge"></span>

@@ -74,11 +74,13 @@ function saveSettings() {
     /* private mode / quota — settings just don't persist */
   }
 }
-// Apply the console settings to the DOM: theme class, reduced-motion, global read-only.
+// Apply the console settings to the DOM: theme (a [data-theme] attribute on :root — the
+// shared token contract, OP-4 PR-1), reduced-motion, global read-only.
 function applySettings() {
   const c = settings.console;
-  document.body.className = document.body.className.replace(/\btheme-\w+\b/g, '').trim();
-  document.body.classList.add(`theme-${THEMES.includes(c.theme) ? c.theme : 'crt'}`);
+  // Theme is a [data-theme] attribute on :root so the CSS token maps select by value;
+  // reduced-motion / read-only stay body classes (they are state, not theme).
+  document.documentElement.dataset.theme = THEMES.includes(c.theme) ? c.theme : 'crt';
   document.body.classList.toggle('reduced-motion', !!c.reducedMotion);
   document.body.classList.toggle('read-only', !!c.globalReadOnly);
 }

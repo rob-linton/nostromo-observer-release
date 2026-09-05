@@ -112,7 +112,7 @@ test('settings.mjs is actually mounted on the serve path (S6.4)', () => {
   assert.ok(/new SettingsModel\(/.test(app), 'app.js builds the SettingsModel');
   assert.ok(/function buildSettingsPanel/.test(app) && /function applySettings/.test(app), 'settings panel + apply are wired');
   assert.ok(/id="settingsview"/.test(html) && /id="settingsbtn"/.test(html), 'index.html mounts the SETTINGS section + button');
-  assert.ok(/theme-\$\{/.test(app) || /theme-crt/.test(html), 'the theme is applied to the DOM');
+  assert.ok(/documentElement\.dataset\.theme/.test(app) || /data-theme="/.test(html), 'the theme is applied to the DOM via [data-theme]');
 });
 
 test('phone.mjs is actually mounted on the serve path (S6.4)', () => {
