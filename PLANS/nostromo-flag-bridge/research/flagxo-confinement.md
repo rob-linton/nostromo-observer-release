@@ -159,3 +159,51 @@ Both halves verified from the box (test-both-halves):
   anchor is CA:TRUE — so a future regression to a browser-invalid cert fails the suite.
 
 NEW console pin (served leaf SPKI): `7ba566d4168a3497a96719e9`.
+
+---
+
+## Production refresh to origin/main `source-revision-0370` (2026-09-06 08:31 AEST)
+
+Refreshed the live reviewnode services from the stale #298 binary to `source-revision-0370` (#300
+fleet_plan loaded-gate + #305 flagxo `--disallowedTools` confinement). All local +
+reversible; no cloud/spend/IAM/DNS/CI. Both halves re-verified from the box.
+
+**Build + install (both binaries, under the shared cargo flock):**
+- `nostromo-flagbridge`: **12,669,000 B (stale #298) → 13,016,744 B** (fresh source-revision-0370) — size differs, refresh landed.
+- `nostromo-flagxo`: 5,496,280 B → **5,203,200 B** (fresh, with #305).
+- `sudo systemctl restart nostromo-flagbridge && nostromo-flagxo` — both restarted clean.
+
+**Half (a) — CONSOLE served surface:**
+- `systemctl is-active` → **flagbridge: active**, **flagxo: active**.
+- `curl -sk https://127.0.0.1:8930/healthz` → **ok**.
+- Running binary **13,016,744 B ≠ 12,669,000 B** (proves the refresh, not the stale build).
+- #300 fleet_plan `loaded` gates on the FLEET_STATE oracle — proven by the lib unit
+  `plan_is_loaded_gates_on_the_fleet_state_oracle_not_non_emptiness` (ok) **and** over
+  the real /mcp wire (`tests/mcp_transport.rs`, ok): the shipped observe-only
+  FLEET_STATUS template ⇒ `loaded=false`.
+
+**Half (b) — FLAG XO over /mcp:**
+- `journalctl -u nostromo-flagxo` → clean `Flag XO driver starting (login flagxo)
+  cwd=/home/reviewer/nostromo-flag flag_id=flagxo-reviewnode`, no errors/panics.
+- Loopback TLS /mcp verifies: `openssl s_client -connect 127.0.0.1:8930 -CAfile
+  <console CA>` → **Verify return code: 0 (ok)** (subject CN=nostromo-flag, issuer
+  CN=nostromo-flag-ca).
+- G-8: a `verb()` still refuses **`fleet-gate-not-passed`** (no ships docked) —
+  proven by `tests/g8_flag_bridge.rs` (ok).
+
+**Half (c) — CONFINEMENT now CODE-ENFORCED (#305):**
+- The live flagxo-owned `claude` child argv carries **`--disallowedTools
+  Bash,WebFetch,WebSearch`** (`ps -u flagxo -o args=`) — code-enforced regardless of
+  `--dangerously-skip-permissions`, no longer settings.json-only.
+- Phase-0 (a): `sudo -u flagxo curl … POST /api/questions/QID/answer` → **401** (the
+  human input route rejects a non-browser caller).
+- Phase-0 (b): the deny-list is enforced in the spawn argv (above) + asserted by
+  `tests/flagxo_confinement.rs` (3 passed) — Bash/WebFetch/WebSearch denied.
+
+**No secrets printed** (FLAGBRIDGE_PASS / FLAGBRIDGE_MCP_TOKEN / console key / Docking
+Code never emitted). Separate-login topology intact (console=flag/flagbridge, AI=flagxo).
+
+**S7 gap (reported, not forced):** docking reviewnode's OWN ship from the console needs a
+non-loopback bridge bind (`BRIDGE_BIND=<wg-ip>:892N` + `BRIDGE_PASS`), an operator/S7
+step — NOT changed here (no shared-infra change under this deploy). The console + Flag XO
+tier themselves are fully live on loopback.
