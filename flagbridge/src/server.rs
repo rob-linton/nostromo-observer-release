@@ -179,6 +179,10 @@ struct ShipState {
     /// Consecutive failed health probes — a black-holed ship is DARK within three
     /// (§9.4.4). Incremented by `poll_ship_health`, read by `classify_harness`.
     failed_polls: u32,
+    /// Bounded tail of recent per-worker output + bus events for the drill-in feed
+    /// (S6 Stage 2a). Folded from the `out`/`bus` flag-wire frames `run_ship` used to
+    /// drop; console-only, no wire change.
+    activity: crate::activity::ActivityLog,
 }
 
 /// A no-op [`CertSource`] for the plaintext transport — never called while
@@ -271,6 +275,7 @@ impl FleetManager {
             },
             adapter: adapter.clone(),
             failed_polls: 0,
+            activity: crate::activity::ActivityLog::default(),
         }));
         self.ships.insert(instance_id.clone(), ship.clone());
         let _ = self.audit.append(&crate::audit::AuditRow::pairing(
@@ -376,6 +381,11 @@ impl FleetManager {
             "crew_panes": s.roster,
             // Full Mission summary for mission.mjs (null until the ship reports one).
             "summary": s.summary,
+            // S6 Stage 2a: the live per-worker activity tail + bus/traffic log, folded from
+            // the ship's `out`/`bus` frames (bounded rings; oldest→newest). Empty arrays
+            // until the ship streams them. Console-only telemetry — no wire change.
+            "activity": s.activity.recent_activity(150),
+            "bus": s.activity.recent_bus(60),
         }))
     }
 
@@ -552,6 +562,23 @@ async fn run_ship(
             Ev::Question { event, question } => {
                 inbox.lock().unwrap().apply(event, *question);
             }
+            // S6 Stage 2a: fold the per-worker output + bus events into the drill-in feed
+            // (these were dropped before). Resolve the pane's display label from the live
+            // roster so the feed reads "crew-1", not the regenerated pane id.
+            Ev::Out {
+                pane, seq, bytes, ..
+            } => {
+                let mut s = ship.lock().unwrap();
+                let label = s
+                    .roster
+                    .iter()
+                    .find(|p| p.id == pane.pane_id)
+                    .map(|p| p.label.clone())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(pane.pane_id);
+                s.activity.push_out(&label, seq, &bytes);
+            }
+            Ev::Bus(ev) => ship.lock().unwrap().activity.push_bus(ev),
             _ => {}
         }
     }

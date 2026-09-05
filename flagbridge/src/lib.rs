@@ -25,6 +25,7 @@
 //! - The QUESTIONS screen, Slack digest, fleet ranking service (S5.2/S5.5/S6). Card RANKING
 //!   and nk1 PREVIEW live as `node --test` JS modules under `viewer/` in a sibling change.
 
+pub mod activity;
 pub mod adapter;
 pub mod audit;
 pub mod bridge_adapter;

@@ -23,6 +23,13 @@
     .crewrow { border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 6px 10px; margin: 5px 0; overflow-wrap: anywhere; }
     .crewrow .role { color: #8fb; }
     .crewrow .topic { color: #adc; }
+    /* LIVE ACTIVITY + TRAFFIC LOG feeds (S6 Stage 2a) — scrollable, newest at the bottom. */
+    .feed { max-height: 240px; overflow-y: auto; border: 1px solid #1c2a1c; border-left: 4px solid #2a3; padding: 6px 10px; background: #0d120d; font-size: 12px; }
+    .actrow { padding: 1px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .actrow .actpane { color: #6c9; display: inline-block; min-width: 64px; }
+    .busrow { padding: 2px 0; overflow-wrap: anywhere; }
+    .busrow b { color: #9fb; }
+    .feedempty { color: #7a8; }
     .q input { font: inherit; padding: 6px; background: #0f140f; color: #cfe; border: 1px solid #2a3; width: 60%; }
     button { font: inherit; padding: 6px 10px; background: #142014; color: #9f9; border: 1px solid #2a3; cursor: pointer; }
     button[disabled] { opacity: .45; cursor: not-allowed; }
@@ -59,6 +66,11 @@
       </div>
       <div id="drillmission"></div>
       <div id="drillcrew"></div>
+      <!-- S6 Stage 2a: the LIVE ACTIVITY tail (per-worker output the console folds from the
+           ship's flag-wire `out` frames) + the TRAFFIC LOG (bus events) — the console's
+           XO-bridge NOSTROMO-LINK equivalent. app.js mounts assets/activity.mjs. -->
+      <div id="drillactivity"></div>
+      <div id="drillbus"></div>
       <div id="drillq"></div>
     </section>
     <section><h2>QUESTIONS <span id="qbadge"></span></h2><div id="qlist"></div></section>

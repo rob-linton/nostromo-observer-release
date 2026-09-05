@@ -9,6 +9,7 @@ import { DockFlow } from './dock.mjs';
 import { WallModel, wallGrid } from './wall.mjs';
 import { shipColour, textTwin } from './colours.mjs';
 import { missionModel } from './mission.mjs';
+import { activityModel, trafficModel } from './activity.mjs';
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -116,6 +117,35 @@ async function drillIn(id) {
       )
       .join('') || '<div class="crewrow">no crew reported yet</div>';
   document.getElementById('drillcrew').innerHTML = `<h2>CREW (${panes.length})</h2>${crew}`;
+
+  // LIVE ACTIVITY — the per-worker output tail the console folded from the ship's `out`
+  // frames (S6 Stage 2a). Newest at the bottom; auto-scroll to it so the feed reads live.
+  const act = activityModel(ship.activity || []);
+  const actEl = document.getElementById('drillactivity');
+  actEl.innerHTML =
+    `<h2>ACTIVITY (${act.count})</h2>` +
+    (act.count
+      ? `<div class="feed">${act.rows
+          .map((r) => `<div class="actrow"><span class="actpane">${esc(r.pane)}</span> ${esc(r.text)}</div>`)
+          .join('')}</div>`
+      : '<div class="feedempty">no activity streamed yet</div>');
+  const feed = actEl.querySelector('.feed');
+  if (feed) feed.scrollTop = feed.scrollHeight;
+
+  // TRAFFIC LOG — the bus events the console folded from the ship's `bus` frames (the
+  // XO-bridge NOSTROMO-LINK equivalent). Bus payloads are UNTRUSTED — activity.mjs formats
+  // them defensively and we escape every field before it hits the DOM.
+  const traffic = trafficModel(ship.bus || []);
+  document.getElementById('drillbus').innerHTML =
+    `<h2>TRAFFIC LOG (${traffic.count})</h2>` +
+    (traffic.count
+      ? `<div class="feed">${traffic.rows
+          .map(
+            (r) =>
+              `<div class="busrow"><b>${esc(r.kind)}</b>${r.from ? ` · ${esc(r.from)}${r.to ? `→${esc(r.to)}` : ''}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</div>`,
+          )
+          .join('')}</div>`
+      : '<div class="feedempty">no bus traffic yet</div>');
 
   // QUESTIONS for this ship (filtered from the last fleet-wide poll).
   const qs = (lastQuestions.questions || []).filter((q) => q.instance_id === id);

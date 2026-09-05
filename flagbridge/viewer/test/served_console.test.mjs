@@ -22,6 +22,12 @@ test('index.html mounts the XO WALL + a per-ship drill-in (not a flat card list)
   assert.ok(!/id="ships"/.test(html), 'the old flat #ships list is gone');
 });
 
+test('index.html mounts the LIVE ACTIVITY + TRAFFIC LOG feed regions (S6 Stage 2a)', () => {
+  assert.ok(/id="drillactivity"/.test(html), 'the drill-in has a LIVE ACTIVITY region');
+  assert.ok(/id="drillbus"/.test(html), 'the drill-in has a TRAFFIC LOG region');
+  assert.ok(/\.feed\s*\{/.test(html), 'the feed has a scroll style');
+});
+
 test('app.js imports + mounts wall.mjs / colours.mjs / mission.mjs and drills in via /api/ships/', () => {
   assert.ok(/from '\.\/wall\.mjs'/.test(app), 'app.js imports wall.mjs');
   assert.ok(/from '\.\/colours\.mjs'/.test(app), 'app.js imports colours.mjs');
@@ -49,4 +55,13 @@ test('the MISSION render formats DoD/steps as N/M, never a raw {done,total} obje
 test('question age renders through the robust ageLabel guard (no "20701 d")', () => {
   assert.ok(/import \{[^}]*\bageLabel\b[^}]*\} from '\.\/questions\.mjs'/.test(app), 'app.js imports ageLabel');
   assert.ok(/ageLabel\(q\.asked_at/.test(app), 'the drill-in question age is guarded via ageLabel');
+});
+
+test('the drill-in renders the LIVE ACTIVITY + TRAFFIC LOG feed from /api/ships (S6 Stage 2a)', () => {
+  assert.ok(/from '\.\/activity\.mjs'/.test(app), 'app.js imports activity.mjs');
+  assert.ok(/activityModel\(ship\.activity/.test(app), 'app.js renders the activity tail from ship.activity');
+  assert.ok(/trafficModel\(ship\.bus/.test(app), 'app.js renders the traffic log from ship.bus');
+  // Every feed field is escaped before it reaches the DOM (bus payloads are untrusted).
+  assert.ok(/esc\(r\.text\)/.test(app), 'activity text is escaped');
+  assert.ok(/esc\(r\.kind\)/.test(app) && /esc\(r\.summary\)/.test(app), 'bus fields are escaped');
 });
