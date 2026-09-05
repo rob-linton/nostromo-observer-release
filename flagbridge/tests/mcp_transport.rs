@@ -189,12 +189,64 @@ async fn mcp_over_the_wire_lists_harnesses_and_verb_refuses() {
         "verb refuses even with no args"
     );
 
-    // fleet_plan (a template dir → loaded=false, observe-only).
-    let mut plan = CallToolRequestParams::default();
-    plan.name = "fleet_plan".into();
-    let res = client.call_tool(plan).await.expect("fleet_plan");
+    // fleet_plan — the SAFETY-GATE contract over the wire (§9.4.4 / MASTER_PLAN decision-2 /
+    // FLEET_PLAN §6 "All verbs OFF by default"). `loaded` MUST gate on the FLEET_STATE
+    // oracle, NOT on non-emptiness.
+    let fleet_plan = || {
+        let mut p = CallToolRequestParams::default();
+        p.name = "fleet_plan".into();
+        p
+    };
+
+    // (a) An EMPTY dir (no FLEET_PLAN.md) is observe-only.
+    let res = client
+        .call_tool(fleet_plan())
+        .await
+        .expect("fleet_plan empty");
+    assert_eq!(
+        tool_json(&res)["loaded"],
+        false,
+        "no FLEET_PLAN → observe-only"
+    );
+
+    // (b) The SHIPPED day-one template is ~3.9 KB of NON-EMPTY prose but MUST parse
+    // loaded=false (it declares FLEET_STATE: NONE · loaded=false) — a non-empty check would
+    // invert the gate. This is the exact bug the adversary panel found.
+    let template = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/flagxo-home/FLEET_PLAN.md"
+    ))
+    .expect("the shipped template exists");
+    std::fs::write(dir.path().join("FLEET_PLAN.md"), &template).unwrap();
+    let res = client
+        .call_tool(fleet_plan())
+        .await
+        .expect("fleet_plan template");
     let body = tool_json(&res);
-    assert_eq!(body["loaded"], false, "no FLEET_PLAN → observe-only");
+    assert!(
+        body["text"].as_str().unwrap().len() > 3000,
+        "the non-empty template was actually served (not the empty-dir path)"
+    );
+    assert_eq!(
+        body["loaded"], false,
+        "the shipped observe-only template parses loaded=false"
+    );
+
+    // (c) An ACTIVE portfolio (FLEET_STATE: IN_FLIGHT) parses loaded=true.
+    std::fs::write(
+        dir.path().join("FLEET_PLAN.md"),
+        "# FLEET_PLAN\n\n**FLEET_STATE: IN_FLIGHT** — the Captain's portfolio is active.\n",
+    )
+    .unwrap();
+    let res = client
+        .call_tool(fleet_plan())
+        .await
+        .expect("fleet_plan active");
+    assert_eq!(
+        tool_json(&res)["loaded"],
+        true,
+        "an active (IN_FLIGHT) portfolio parses loaded=true"
+    );
 
     let _ = client.cancel().await;
 }

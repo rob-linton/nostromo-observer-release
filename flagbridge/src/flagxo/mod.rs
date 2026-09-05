@@ -174,6 +174,60 @@ pub fn parse_lease_record(text: &str) -> Option<LeaseRecord> {
     })
 }
 
+/// Whether a `FLEET_PLAN.md` body is a genuinely-LOADED portfolio (vs the observe-only
+/// day-one template). A non-empty check is WRONG: the shipped template is ~3.9 KB of
+/// non-empty prose whose own text declares `FLEET_STATE: NONE · loaded=false` — a
+/// non-empty trigger reports it `loaded=true`, inverting the safety default (MASTER_PLAN
+/// decision-2, FLEET_PLAN §6 "All verbs OFF by default", CLAUDE.md hard-rule 2).
+///
+/// The trigger is the documented **`FLEET_STATE:` oracle** (§2): a genuinely-loaded plan
+/// is one whose fleet state is an ACTIVE portfolio (`IN_FLIGHT` or `COMPLETE`). `NONE`, a
+/// missing marker, or an unknown value → **not loaded** (fail-closed). An explicit
+/// `loaded=false` marker is an additional hard fail-closed override (the template writes
+/// one); a bare prose `loaded=true` never opens the gate — only the structured
+/// `FLEET_STATE:` oracle can, so stray prose can never falsely enable verbs.
+fn plan_is_loaded(text: &str) -> bool {
+    if explicit_loaded_false(text) {
+        return false;
+    }
+    matches!(
+        fleet_state_marker(text).as_deref(),
+        Some("IN_FLIGHT") | Some("COMPLETE")
+    )
+}
+
+/// The value after the FIRST `FLEET_STATE:` marker, upper-cased
+/// (`NONE`/`IN_FLIGHT`/`COMPLETE`), or `None` if the marker is absent/empty. The template's
+/// canonical state declaration is its header blockquote; a real plan replaces it.
+fn fleet_state_marker(text: &str) -> Option<String> {
+    let rest = &text[text.find("FLEET_STATE:")? + "FLEET_STATE:".len()..];
+    let tok = rest
+        .trim_start()
+        .split(|c: char| c.is_whitespace())
+        .next()?
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    (!tok.is_empty()).then(|| tok.to_ascii_uppercase())
+}
+
+/// True iff the plan carries an explicit `loaded=false` marker anywhere (case-insensitive).
+/// Only `false` is honoured (a fail-closed override); `loaded=true` in prose is ignored.
+fn explicit_loaded_false(text: &str) -> bool {
+    let mut hay = text;
+    while let Some(i) = hay.find("loaded=") {
+        let rest = &hay[i + "loaded=".len()..];
+        let tok = rest
+            .split(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if tok.eq_ignore_ascii_case("false") {
+            return true;
+        }
+        hay = rest;
+    }
+    false
+}
+
 /// A hash-chained hub audit (§9.4.4). Each row carries `prev` = the previous row's
 /// `hash`, so the chain is tamper-evident.
 pub struct HubAudit {
@@ -467,7 +521,7 @@ impl FlagBridgeTools {
 
     pub fn fleet_plan(&self) -> Value {
         let text = std::fs::read_to_string(&self.fleet_plan).unwrap_or_default();
-        json!({ "loaded": !text.is_empty(), "text": text })
+        json!({ "loaded": plan_is_loaded(&text), "text": text })
     }
 
     pub fn write_fleet_status(&self, text: &str) -> Value {
@@ -592,6 +646,47 @@ mod tests {
         assert!(parse_lease_record("plain peer text").is_none());
         // A lease line missing its holder does not parse.
         assert!(parse_lease_record("nb1|k=flag_lease|exp=42").is_none());
+    }
+
+    #[test]
+    fn plan_is_loaded_gates_on_the_fleet_state_oracle_not_non_emptiness() {
+        // The SHIPPED day-one template is ~3.9 KB of NON-EMPTY prose but MUST parse
+        // loaded=false (it declares FLEET_STATE: NONE · loaded=false). A non-empty check
+        // inverts the safety default — this is the bug.
+        let template = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/flagxo-home/FLEET_PLAN.md"
+        ))
+        .expect("the shipped template exists");
+        assert!(template.len() > 3000, "the template is large + non-empty");
+        assert!(
+            !plan_is_loaded(&template),
+            "the observe-only template parses loaded=false"
+        );
+
+        // An empty / missing plan → not loaded (fail-closed).
+        assert!(!plan_is_loaded(""));
+        assert!(!plan_is_loaded("   \n\n"));
+
+        // An ACTIVE portfolio (FLEET_STATE: IN_FLIGHT) is genuinely loaded.
+        assert!(plan_is_loaded(
+            "# FLEET_PLAN\n\n**FLEET_STATE: IN_FLIGHT** — portfolio active.\n"
+        ));
+        // A COMPLETE portfolio is still a loaded plan (it existed, now done).
+        assert!(plan_is_loaded("> FLEET_STATE: COMPLETE"));
+
+        // An explicit `loaded=false` is a hard fail-closed override even if the state says
+        // active (a leftover marker never opens the gate).
+        assert!(!plan_is_loaded(
+            "FLEET_STATE: IN_FLIGHT\n> loaded=false (stale marker)"
+        ));
+        // Bare prose `loaded=true` NEVER opens the gate — only FLEET_STATE can.
+        assert!(!plan_is_loaded(
+            "notes: set loaded=true when active\nFLEET_STATE: NONE"
+        ));
+        // An unknown / missing FLEET_STATE value → not loaded.
+        assert!(!plan_is_loaded("FLEET_STATE: WOBBLE"));
+        assert!(!plan_is_loaded("no marker at all"));
     }
 
     #[test]
