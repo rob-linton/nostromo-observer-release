@@ -69,8 +69,11 @@ console_login() {
   [ -n "$pass" ] || return 2
   body="$(python3 -c 'import json,sys;print(json.dumps({"password":sys.argv[1]}))' "$pass")"
   unset pass
-  printf '%s' "$body" | curl -sk -c "$jar" -H 'content-type: application/json' \
-    -d @- -o /dev/null -w '%{http_code}' "$URL/login" | grep -q '^200$'
+  local code
+  # Capture the status rather than piping into `grep -q` (SIGPIPE under pipefail).
+  code="$(printf '%s' "$body" | curl -sk -c "$jar" -H 'content-type: application/json' \
+    -d @- -o /dev/null -w '%{http_code}' "$URL/login")"
+  [ "$code" = "200" ]
 }
 
 api() { curl -sk -m 15 -b "$1" "$URL$2"; }
@@ -128,7 +131,12 @@ preflight() {
   # P2 — peers.json persistence is in the BUILT ARTIFACT, not merely in source.
   # Checking the binary is the point: a source-only check passes on a stale build,
   # which is exactly how a restart would silently drop the dock.
-  if strings -a "$BUILT" 2>/dev/null | grep -qF 'peers.json'; then
+  # NOT `strings … | grep -q`: under `set -o pipefail`, grep -q exits on the first
+  # match, strings takes SIGPIPE, and the pipeline returns 141 — so the probe would
+  # report "absent" for a binary that HAS the string and refuse every deploy
+  # forever. (Measured: 141 on a 13 MB binary, 0 on a 24-byte fixture, which is
+  # why a small-fixture selftest cannot catch it.) grep reads the binary directly.
+  if grep -qaF -- 'peers.json' "$BUILT"; then
     c_ok "peers.json persistence is compiled INTO the built binary"
   else
     c_bad "built binary has no 'peers.json' string — pairing is still memory-only; a restart WILL un-dock every ship"
@@ -245,9 +253,16 @@ postflight() {
     else
       c_bad "ships LOST by the restart: $lost"
     fi
-    local unp; unp="$(ships_unpaired "$post_ships")"
-    if [ -z "$unp" ]; then
-      c_ok "no ship reports 'unpaired' — credentials still authenticate"
+    # Non-vacuity: on an EMPTY fleet "none is unpaired" is trivially true and would
+    # read as reassurance next to the real failure above. Count what was examined.
+    local n_pre n_post unp
+    n_pre="$(printf '%s' "$pre_ships" | pyjson 'import json,sys;print(len(json.load(sys.stdin)))')"
+    n_post="$(printf '%s' "$post_ships" | pyjson 'import json,sys;print(len(json.load(sys.stdin)))')"
+    unp="$(ships_unpaired "$post_ships")"
+    if [ "${n_post:-0}" -eq 0 ] && [ "${n_pre:-0}" -gt 0 ]; then
+      c_bad "the fleet is EMPTY after the restart ($n_pre ship(s) before) — the authentication check examined nothing"
+    elif [ -z "$unp" ]; then
+      c_ok "no ship reports 'unpaired' — all $n_post credential(s) still authenticate"
     else
       c_bad "ships that no longer authenticate (health=unpaired): $unp"
     fi
@@ -263,16 +278,22 @@ for s in json.loads(sys.argv[1]):
     if s.get("instance_id"): print(s["instance_id"])
 PY
     )
+    local n_scoped=0
     for id in "${ids[@]}"; do
       [ -n "$id" ] || continue
       d="$(api "$jar" "/api/ships/$id")"
       scope="$(printf '%s' "$d" | pyjson 'import json,sys;print(json.load(sys.stdin).get("scope") or "")')"
+      n_scoped=$((n_scoped + 1))
       if [ -n "$scope" ]; then
         c_ok "ship $id answers /api/ships/:id with scope=$scope"
       else
         c_bad "ship $id has no scope on /api/ships/:id — its pairing record did not survive"
       fi
     done
+    # Same trap: a loop over zero ships proves nothing and must not pass silently.
+    if [ "$n_scoped" -eq 0 ] && [ "${n_pre:-0}" -gt 0 ]; then
+      c_bad "per-ship pairing proof examined 0 ships though $n_pre were docked before the restart"
+    fi
 
     # Q3 — the Fleet Inbox answers.
     local q badge
@@ -302,14 +323,33 @@ PY
     c_bad "served /$ASSET (${served_sha:0:12}) != repo (${repo_sha:0:12}) — the binary restarted but is serving a DIFFERENT viewer"
     c_info "this is the exact failure the operator kept hitting: a restart that did not deliver the new console"
   fi
-  # Readable secondary signal: a marker the pre-#343 build cannot have.
+  # Readable secondary signal: markers the pre-#343 build cannot have. Fetch the
+  # asset ONCE to a file and grep the file — never `curl | grep -q`, which takes
+  # SIGPIPE under pipefail and would report every marker missing (same defect as
+  # the peers probe above), and which would otherwise re-download per marker.
+  local tmp_asset; tmp_asset="$(mktemp "${TMPDIR:-/tmp}/fbdc-asset-XXXXXX")"
+  curl -sk -m 15 "$URL/$ASSET" -o "$tmp_asset"
+  # Only assert a marker the BUILD ITSELF contains. Asserting one the source does
+  # not have is meaningless and false-fails a correct deploy (measured: a build
+  # predating #355 legitimately has no `setGridCols`). Non-vacuity: at least one
+  # marker must actually be verified, or the whole check has quietly gone empty.
+  local verified=0 marker
   for marker in ${FLAGBRIDGE_MARKERS:-ndjEventToLines writeHeadless setGridCols}; do
-    if curl -sk -m 15 "$URL/$ASSET" | grep -qF "$marker"; then
-      c_ok "served console carries '$marker' (absent from the pre-#343 build)"
+    if [ -n "$repo_sha" ] && ! grep -qaF -- "$marker" "$REPO_ASSET"; then
+      c_info "skipping marker '$marker' — not in this build's source, so it proves nothing"
+      continue
+    fi
+    verified=$((verified + 1))
+    if grep -qaF -- "$marker" "$tmp_asset"; then
+      c_ok "served console carries '$marker' (present in this build's source)"
     else
       c_bad "served console is MISSING '$marker' — this is still an older viewer"
     fi
   done
+  if [ "$verified" -eq 0 ]; then
+    c_bad "no marker was verifiable — the marker check silently proved nothing (set FLAGBRIDGE_MARKERS)"
+  fi
+  rm -f "$tmp_asset"
 
   summary postflight
 }
@@ -341,10 +381,25 @@ selftest() {
   local tmp; tmp="$(mktemp -d "${TMPDIR:-/tmp}/fbdc-selftest-XXXXXX")"
   printf 'irrelevant bytes only' > "$tmp/without"
   printf 'contains peers.json here' > "$tmp/with"
-  strings -a "$tmp/with" | grep -qF 'peers.json' \
+  grep -qaF -- 'peers.json' "$tmp/with" \
     && c_ok "peers-in-binary probe detects the string" || c_bad "peers-in-binary probe missed a present string"
-  strings -a "$tmp/without" | grep -qF 'peers.json' \
+  grep -qaF -- 'peers.json' "$tmp/without" \
     && c_bad "peers-in-binary probe false-positives on a binary without it" || c_ok "peers-in-binary probe rejects a binary without it"
+
+  # REGRESSION: the probe must work on a REAL-SIZED binary. The original
+  # implementation was `strings … | grep -q`, which returns 141 (SIGPIPE under
+  # pipefail) once the input is big enough for grep to exit before strings
+  # finishes — so it reported "absent" for a binary that HAS the string and would
+  # have refused every deploy. A small fixture cannot reproduce that; this one is
+  # deliberately ~12 MB with the marker near the START, so grep matches early and
+  # closes the pipe exactly as it does in production.
+  local big="$tmp/big"
+  { printf 'peers.json marker near the start\n'; head -c 12000000 /dev/zero | tr '\0' 'x'; } > "$big"
+  if grep -qaF -- 'peers.json' "$big"; then
+    c_ok "peers-in-binary probe still detects the string in a $(( $(stat -c%s "$big") / 1000000 )) MB file (SIGPIPE regression)"
+  else
+    c_bad "peers-in-binary probe FAILED on a large file — the SIGPIPE/pipefail defect is back"
+  fi
 
   # sha comparison must call a byte-identical rebuild a no-op.
   printf 'same' > "$tmp/a"; printf 'same' > "$tmp/b"; printf 'different' > "$tmp/c"
