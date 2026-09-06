@@ -93,6 +93,8 @@ let shipTerm = null;
 let shipWs = null;
 let shipViewFor = null;
 let shipPaneKey = ''; // the pane-id set the tile grid was built for
+// Is the CONSOLE -> SHIP link down right now? (distinct from the browser -> console socket)
+let shipLinkDown = false;
 // (a) keyed reconcile state
 const wallEls = new Map(); // instance_id -> {hash, el}
 let wallOrder = '';
@@ -626,6 +628,9 @@ async function selectShip(id) {
   const identified = isIdentified(ship, panes.length);
   const hc = healthClass(ship.health);
   const m = missionModel(ship.summary, Date.now());
+  const plan = (ship.summary && ship.summary.plan) || {};
+  const hasDod = !!(plan.dod && (plan.dod.total != null || plan.dod.done != null));
+  const hasSteps = !!(plan.steps && (plan.steps.total != null || plan.steps.shipped != null || plan.steps.done != null));
   const pill = planPill(ship.summary && ship.summary.plan ? { state: ship.summary.plan.state || '' } : null, hc.card === 'dark');
   document.getElementById('drilldot').className = `dot ${hc.dot}`;
   document.getElementById('drilltitle').textContent = displayName(ship, panes.length);
@@ -634,8 +639,13 @@ async function selectShip(id) {
     : m.loaded
       ? `<span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
         (m.sha ? `<span>${esc(String(m.sha).slice(0, 8))}</span>` : '') +
-        `<span>DoD <b>${esc(fmtBar(m.dod))}</b></span><span>steps <b>${esc(fmtBar(m.steps))}</b></span>` +
-        `<span style="color:var(--ok)">● fresh ${esc(m.freshness || '—')}</span>`
+        // An ABSENT dod/steps block is not "0 of 0 done" — it is "the ship never told us".
+        // progressBar coerces a missing block to {done:0,total:0}, so ask the summary itself.
+        `<span>DoD <b>${esc(hasDod ? fmtBar(m.dod) : '—')}</b></span><span>steps <b>${esc(hasSteps ? fmtBar(m.steps) : '—')}</b></span>` +
+        // and the freshness stamp only earns the OK colour when there IS a freshness to state
+        (m.freshness
+          ? `<span style="color:var(--ok)">● fresh ${esc(m.freshness)}</span>`
+          : `<span class="unavail">● freshness unknown</span>`)
       : `<span class="plan-pill none">No plan loaded</span><span>${esc(m.notice || '')}</span><span>${esc(ship.health || '')} · XO ${esc(ship.xo || '')}</span>`;
   if (subHtml !== subHash) {
     document.getElementById('drillsub').innerHTML = subHtml;
@@ -675,6 +685,15 @@ async function selectShip(id) {
     buildShipView(id, ship);
     shipViewFor = id;
     shipPaneKey = paneKey;
+  }
+  // the console<->ship link, re-read every poll: a tile that says LIVE must mean the SHIP is live
+  const linkDownNow = hc.card === 'dark' || hc.kind === 'LinkLost' || hc.kind === 'Unpaired';
+  if (linkDownNow !== shipLinkDown) {
+    shipLinkDown = linkDownNow;
+    for (const t of tiles.values()) {
+      if (t.state === 'live' && shipLinkDown) setTileState(t, 'lost', `○ LAST KNOWN · ${t.sum.id}`);
+      else if (t.state === 'lost' && !shipLinkDown && t.ws && t.ws.readyState === 1) setTileState(t, 'live', `● LIVE · ${t.sum.id}`);
+    }
   }
   renderCascade(ship);
   // S11 clients bar: who else is on this ship's bridge right now (see renderClients)
@@ -1142,7 +1161,13 @@ function connectTile(id, t) {
   const ws = new WebSocket(url);
   t.ws = ws;
   if (t.sum.id === activePane) shipWs = ws;
-  ws.onopen = () => setTileState(t, 'live', `● LIVE · ${t.sum.id}`);
+  ws.onopen = () => {
+    // The socket that just opened is browser -> console. Whether the CONSOLE can still see
+    // the SHIP is a different fact, and it is the one the operator reads this badge for: a
+    // dark ship's tile would otherwise show a frozen last-known screen tagged green LIVE.
+    if (shipLinkDown) setTileState(t, 'lost', `○ LAST KNOWN · ${t.sum.id}`);
+    else setTileState(t, 'live', `● LIVE · ${t.sum.id}`);
+  };
   ws.onmessage = (ev) => {
     let m;
     try {
@@ -1596,6 +1621,16 @@ function renderQuestions(data) {
   // P2.1 ANSWER ALL shows when at least one open card can be answered in bulk
   const aa = document.getElementById('answerall');
   if (aa) aa.hidden = !r.cards.some((c) => c.state === 'open' && c.hasOptions && !answered.has(c.id));
+  // the server's own alert text for these states — it was being discarded unread
+  const alerts = Array.isArray(data.alerts) ? data.alerts : [];
+  const alertsEl = document.getElementById('qalerts');
+  if (alertsEl) {
+    const html = alerts
+      .map((a) => `<div class="qalert ${a && a.severity === 'high' ? 'high' : ''}"><b>${esc(String((a && a.ship) || 'fleet'))}</b> ${esc(String((a && a.message) || ''))}</div>`)
+      .join('');
+    if (alertsEl.innerHTML !== html) alertsEl.innerHTML = html;
+    alertsEl.hidden = !html;
+  }
   const list = document.getElementById('qlist');
 
   if (!r.cards.length) {
@@ -1609,7 +1644,13 @@ function renderQuestions(data) {
     // RECEIVED, and N ship(s) we cannot read.
     const empty = !badgeKnown
       ? `<div class="qempty unknown"><span class="qflag">⚑ ?</span>No questions <b>received</b> — but ${unreadable || 'some'} ship(s) cannot be read, so this is <b>not</b> "nothing pending". Check those ships directly.</div>`
-      : document.body.classList.contains('no-ships')
+      : openCount > 0
+        ? // The badge is VOUCHED and non-zero, yet nothing arrived: the ships report questions this
+          // console has never received (a ship's replay is best-effort on its own side). Saying
+          // "no open questions" here is the 47-minute incident verbatim — the screen would
+          // contradict its own heading, and the operator would read the calm sentence.
+          `<div class="qempty unknown"><span class="qflag">⚑ !</span><b>${openCount} question(s) reported by ships but NOT received</b> by this console — they cannot be answered from here. Open the ship's own bridge, or re-dock it, to see them.</div>`
+        : document.body.classList.contains('no-ships')
         ? '<div class="qempty compact"><span class="qflag">⚑</span>No open questions — questions from docked ships land here.</div>'
         : '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
     if (list.innerHTML !== empty) list.innerHTML = empty;

@@ -555,7 +555,10 @@ test('P2.1 mockup fidelity: sweep pills · segmented meter · card anatomy · dr
   assert.ok(/class="wtab" title="LIVE FEED · \$\{esc\(sum\.label \|\| sum\.id\)\}">◤ LIVE FEED · /.test(app) && /\[data-theme="lcars"\] \.well \.wtab\{background:var\(--accent-3\)/.test(html) && /\.well \.wtab\{[^}]*text-overflow:ellipsis/.test(html), 'the LIVE FEED gold tab on every terminal tile (ellipsis WITH the full label as title)');
   assert.ok(/Roster · \$\{lastRanked\.length\} node/.test(app) && /class="chip \$\{chip\[0\]\}"/.test(app) && /\['online', 'RDY'\]/.test(app) && /\['stale', 'STALE'\]/.test(app) && /\['dark', 'LOST'\]/.test(app), 'ROSTER · N NODES with RDY / STALE / LOST pills + ages');
   assert.ok(/class="tlog"/.test(app) && /\.tlog b\{color:var\(--text-secondary\)/.test(html), 'labelled TRAFFIC list');
-  assert.ok(/● fresh \$\{esc\(m\.freshness \|\| '—'\)\}/.test(app), 'header metric row: sha · DoD · steps · ● fresh Ns');
+  // the metric row still carries sha · DoD · steps · ● fresh, but the OK colour is now EARNED:
+  // an absent dod/steps block reads '—' rather than '0/0', and an uncomputable age says so
+  assert.ok(/● fresh \$\{esc\(m\.freshness\)\}/.test(app) && /class="unavail">● freshness unknown/.test(app), 'header metric row: sha · DoD · steps · ● fresh Ns, and "freshness unknown" when there is none');
+  assert.ok(/esc\(hasDod \? fmtBar\(m\.dod\) : '—'\)/.test(app) && /esc\(hasSteps \? fmtBar\(m\.steps\) : '—'\)/.test(app), 'an unreported dod/steps block reads — , never a fabricated 0/0');
   assert.ok(/const topicOf = \(p\) => \{[\s\S]*?workers\.find/.test(app), 'crew chips: topic from the pane or the summary workers, model badge when present');
   // (5) footer
   assert.ok(/id="stardate"/.test(html) && /id="footonline"/.test(html) && /function stardate\(d = new Date\(\)\)/.test(app) && /\(d\.getFullYear\(\) - 1947\) \* 1000/.test(app), 'STARDATE · ● ONLINE on the ribbon');
@@ -606,6 +609,13 @@ test('OP-15 in the viewer: an UNKNOWN question count is never rendered as a conf
   assert.ok(/const empty = !badgeKnown/.test(app), 'the empty state branches on badgeKnown FIRST');
   assert.ok(/No questions <b>received<\/b>/.test(app) && /not<\/b> "nothing pending"/.test(app), 'an unvouched empty inbox says RECEIVED, and says it is not "nothing pending"');
   assert.ok(/\.qempty\.unknown\{border-style:solid;border-color:var\(--warn\)/.test(html), 'and it does not look like the calm empty state');
+  // THE WORSE VARIANT (found by the sweep, not by me): the badge is VOUCHED and non-zero but no
+  // cards arrived — ships report questions this console never received. Saying "no open
+  // questions" there contradicts the screen's own heading and is the incident verbatim.
+  assert.ok(/: openCount > 0\s*\?/.test(app) && /question\(s\) reported by ships but NOT received<\/b>/.test(app), 'a vouched non-zero badge with no cards says REPORTED BUT NOT RECEIVED');
+  // the server writes plain-English alerts for exactly these states; they were discarded unread
+  assert.ok(/const alerts = Array\.isArray\(data\.alerts\) \? data\.alerts : \[\];/.test(app) && /class="qalert /.test(app), "the server's inbox alerts are rendered");
+  assert.ok(/id="qalerts"/.test(html) && /\.qalert\{border:1px solid var\(--warn\)/.test(html) && /\.qalert\.high\{border-color:var\(--crit\)\}/.test(html), 'and styled, with high severity distinct');
   // and the card hash notices a known<->unknown flip, or the poll reconcile would not repaint
   assert.ok(/s\.openQuestions, s\.openQuestionsKnown, s\.openQuestionsLastKnown, s\.inboxState/.test(app), 'the card hash covers the unknown fields');
   // VISUALLY distinct in every theme: a real count is solid, an unknown one is hollow with a ?
@@ -614,6 +624,25 @@ test('OP-15 in the viewer: an UNKNOWN question count is never rendered as a conf
   assert.ok(/\n\s*\.qbadge\.unknown\{background:transparent;color:var\(--warn\);border:1px dashed var\(--warn\);padding:0 5px\}/.test(html), 'BASE unknown badge: hollow + dashed, not the solid fill of a real count');
   assert.ok(/\n\s*\[data-theme="lcars"\] \.qbadge\.unknown\{background:transparent;color:var\(--warn\);border:1px dashed var\(--warn\)\}/.test(html), 'and its own LCARS rule');
   assert.ok(/#inboxpill\.unknown\{border-color:var\(--warn\)/.test(html) && /\[data-theme="lcars"\] \.qbadge\.unknown\{/.test(html) && /\[data-theme="lcars"\] \.cmdbar #inboxpill\.unknown\{/.test(html), 'and distinct under LCARS too, not only the token default');
+});
+
+test('OP-15 follow-ups: the drill-in never asserts a state it cannot see', () => {
+  // (a) a tile's "● LIVE" proves only that the BROWSER's socket opened. A ship whose own link is
+  // down would otherwise show a frozen last-known screen tagged green LIVE.
+  assert.ok(/let shipLinkDown = false;/.test(app), 'the console<->ship link is tracked separately from the browser socket');
+  assert.ok(/if \(shipLinkDown\) setTileState\(t, 'lost', `○ LAST KNOWN · \$\{t\.sum\.id\}`\);/.test(app), 'a tile on a dark ship opens as LAST KNOWN, not LIVE');
+  assert.ok(/const linkDownNow = hc\.card === 'dark' \|\| hc\.kind === 'LinkLost' \|\| hc\.kind === 'Unpaired';/.test(app), 'the link state is re-read from the ship every poll');
+  assert.ok(/if \(t\.state === 'live' && shipLinkDown\) setTileState\(t, 'lost'/.test(app) && /else if \(t\.state === 'lost' && !shipLinkDown && t\.ws && t\.ws\.readyState === 1\)/.test(app), 'existing tiles are re-badged both ways as the link drops and returns');
+  // (b) an unreported plan block is not "0 of 0 done"
+  assert.ok(/const hasDod = !!\(plan\.dod && \(plan\.dod\.total != null \|\| plan\.dod\.done != null\)\);/.test(app), 'dod presence is asked of the summary, not inferred from a coerced 0');
+  assert.ok(/const hasSteps = !!\(plan\.steps &&/.test(app), 'and the same for steps');
+  // and — the gap my own first pass left — the flags must actually GATE the rendered markup.
+  // Computing hasDod and then printing fmtBar(m.dod) unconditionally passes a presence-only test.
+  assert.ok(/DoD <b>\$\{esc\(hasDod \? fmtBar\(m\.dod\) : '—'\)\}<\/b>/.test(app), 'an unreported DoD renders as — , not 0\/0');
+  assert.ok(/steps <b>\$\{esc\(hasSteps \? fmtBar\(m\.steps\) : '—'\)\}<\/b>/.test(app), 'and an unreported step count renders as —');
+  // (c) freshness only earns the OK colour when there IS a freshness
+  assert.ok(/<span class="unavail">● freshness unknown<\/span>/.test(app), 'a missing freshness stamp says unknown instead of a green fresh');
+  assert.ok(/\.unavail\{/.test(html), 'and the unavailable state is styled');
 });
 
 test('P1 (i) §3.4: rail current-section via IntersectionObserver (.sel + aria-current); scroll honours reduced motion', () => {
