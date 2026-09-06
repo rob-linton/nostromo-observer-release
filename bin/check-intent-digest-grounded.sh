@@ -41,7 +41,14 @@ for path in sys.argv[1:]:
         print("ERR"); sys.exit()
     for x in d.get("directives", []):
         status = str(x.get("status", "")).lower()
-        if status == "superseded":
+        # Retirement is written TWO ways, and this read only knew one of them.
+        # `check-intent-ledger.sh` was taught the field form by #440; this sibling
+        # reader was not, so a directive retired by stamping `superseded_at` /
+        # `superseded_by` alone would still be COUNTED here and drag the digest's
+        # coverage down for a row nobody is expected to check. Same defect, same
+        # day, one file over — which is why the vocabulary is accepted rather than
+        # a single spelling demanded.
+        if status == "superseded" or x.get("superseded_at") or x.get("superseded_by"):
             continue
         tot += 1
         cc = x.get("check_cmd")

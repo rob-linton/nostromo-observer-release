@@ -109,7 +109,7 @@ remedy_for() {
     I8)  echo "write plan_progress_pct as a NUMBER 0-100 in the super-tick row, never prose" ;;
     I9)  echo "reactivate at most 2 panes per tick — stagger the rest to the next tick" ;;
     I14) echo "fix the row the finding NAMES: use tick.md's closed values for that field (category/action/tick_bias_applied), or restore the missing provenance (master_plan_sha every row; screen_hash non-empty whenever one was read). Put nuance in reasoning_summary, never in a new field value" ;;
-    I10) echo "resolve the aged escalation, or write an explicit stand-down row in escalations.jsonl" ;;
+    I10) echo "close it with the CANONICAL helper, never a hand-rolled row: bin/nostromo-escalation-close.py --match '<reason>' --state resolved|superseded|stood_down --reason '<why, with evidence>'. Hand-rolling is how a good-faith stand-down went unread for 9h on 2026-09-07" ;;
     I13) echo "give the ship a NAME: re-dock it with a nickname (console-side, no deploy) — or set NOSTROMO_CALLSIGN in its .env and restart its broker" ;;
     I16) echo "OPEN the render AND the design with Read, compare region by region, and write reports/visual-signoff/pr-<N>.json in your OWN words — a count is not a look" ;;
     I17) echo "the mockup always shows this region but production emits it behind a data guard (or not at all) — make the emitter unconditional, or add conditional_ok with the reason to REGION_MAP" ;;

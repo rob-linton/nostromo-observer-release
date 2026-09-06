@@ -59,6 +59,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 
 import importlib.util
 import pathlib
+import re
 import sys
 from datetime import timezone
 
@@ -71,9 +72,79 @@ IDENT = "I10"
 SLUG = "escalation-aging"
 
 RESOLUTION_FIELDS = ("resolved", "resolved_at", "resolution")
+# Matched against a NORMALISED field name, so `resolves`, `resolution`, `resolved`,
+# `resolved_at` and `resolvedAt` are all one stem. Deliberately NOT `clos*`: `closes`
+# is the explicit-shape pointer and is gated by `closure_reason_ok`, so treating it
+# as a bare resolution field here would route around the "say WHY" rule.
+# STEM, chosen by measurement rather than by eye: `resolution` does NOT start with
+# `resolv` — it is resolu-tion. A first cut used "resolv" and silently DROPPED
+# `resolution`, a field the literal tuple had always covered, so four stand-down
+# rows lost their resolution and were aged as open escalations. Exactly the defect
+# being fixed, re-introduced by the fix, and visible only because the finding count
+# went 1 -> 4. The common prefix of resolved / resolves / resolution is "resol".
+RESOLUTION_FIELD_STEMS = ("resol", "standdown", "stooddown")
+# Fields whose VALUE names the escalation being closed.
+POINTER_FIELDS = ("closes",) + RESOLUTION_FIELD_STEMS
 FALSEY_STRINGS = {"", "false", "no", "0", "none", "null", "unresolved", "open", "pending"}
 RESOLVED_MARKERS = ("resolved", "cleared", "closed", "stand down", "stood down")
 CLEAN_VERDICT_MARKERS = ("violated 0", "0 violated", "ledger clean")
+
+
+def _norm(text) -> str:
+    """Lowercase; `_` and `-` become spaces; runs of whitespace collapse.
+
+    Normalising BEFORE the match is why the marker tuple stays short: `stand_down`,
+    `stand-down` and `Stand Down` all reduce to `stand down`, so the next author who
+    reaches for a different separator is covered without another edit here.
+    Lengthening the literal tuple instead would have fixed exactly the one spelling
+    that had already cost a day, and left the next one silent.
+
+    2026-09-07: w3 stood down a gate escalation with full cited evidence, writing
+    `reason: "stand_down"` and pointing at the original from a field named
+    `resolves`. Neither matched, so a good-faith close was invisible over one
+    underscore and two letters, and I10 aged it to 9 hours.
+    """
+    return re.sub(r"\s+", " ", re.sub(r"[_\-]+", " ", str(text).lower())).strip()
+
+
+def _has_marker(text, markers) -> bool:
+    """Word-boundary match against the normalised text.
+
+    Boundaries matter as much as normalisation: a bare substring test reads
+    `unresolved` as `resolved` and would close an escalation that says the exact
+    opposite. `FALSEY_STRINGS` guards that for explicit FIELDS; nothing guarded it
+    for free text until now.
+    """
+    n = _norm(text)
+    return any(re.search(r"\b" + re.escape(_norm(m)) + r"\b", n) for m in markers)
+
+
+def _is_resolution_field(name) -> bool:
+    n = _norm(name).replace(" ", "")
+    return any(n.startswith(stem) for stem in RESOLUTION_FIELD_STEMS)
+
+
+def _pointer_target(row) -> str:
+    """The escalation a row claims to close, from whichever pointer field it used.
+
+    Writers name this field `closes`, `resolves` or `resolution`. Only `closes` and
+    the `resolved:<x>` reason-prefix were read, so a pointer written any other way
+    pointed at nothing. The trailing parenthetical writers add for context —
+    `"gate_measures_wrong_artifact (raised 2026-09-06T23:52:46+10:00)"` — is
+    stripped, or the target would never match the key it names.
+    """
+    if not isinstance(row, dict):
+        return ""
+    for key, val in row.items():
+        k = _norm(key).replace(" ", "")
+        if not (k == "closes" or _is_resolution_field(key)):
+            continue
+        if not isinstance(val, str):
+            continue
+        target = val.split(" (")[0].strip()
+        if target and _norm(target) not in FALSEY_STRINGS:
+            return target
+    return ""
 
 
 def _truthy(value) -> bool:
@@ -175,6 +246,11 @@ def analyze(path: pathlib.Path):
             target = reason[len("resolved:"):].strip()
         elif label == "resolution" and reason:
             target = reason.strip()
+        else:
+            # A pointer FIELD (`resolves` / `resolution` / `closes`). Without this a
+            # stand-down that names its target explicitly, in the clearest way a
+            # writer could, indexes as nothing at all.
+            target = _pointer_target(f.get("row") or {})
         if target:
             closures_by_reason.setdefault(target, []).append(f)
 
@@ -192,7 +268,13 @@ def analyze(path: pathlib.Path):
         row = f.get("row") or {}
         label = _s_get(row, "label").lower()
         reason = _s_get(row, "reason").lower().strip()
-        return label == "resolution" or reason.startswith("resolved:")
+        if label == "resolution" or reason.startswith("resolved:"):
+            return True
+        # A row that names what it closes IS a closure, whatever it called the
+        # field — and must never be aged as though it were an open escalation.
+        return bool(_pointer_target(row)) and _has_marker(
+            _row_text(row), RESOLVED_MARKERS
+        )
 
     def closure_reason_ok(f):
         """A closure only counts if it says WHY.
@@ -212,8 +294,8 @@ def analyze(path: pathlib.Path):
         """None if open, else a short string naming which rule closed it."""
         row = f.get("row")
         if isinstance(row, dict):
-            for field in RESOLUTION_FIELDS:
-                if field in row and _truthy(row.get(field)):
+            for field in row:
+                if _is_resolution_field(field) and _truthy(row.get(field)):
                     return "explicit:" + field
         for later in closures_by_reason.get(f["key"][1], ()):
             if later["idx"] <= f["idx"]:
@@ -229,9 +311,9 @@ def analyze(path: pathlib.Path):
             if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
                 continue  # an out-of-order append is not "later"
             text = later["text"]
-            if any(m in text for m in RESOLVED_MARKERS):
+            if _has_marker(text, RESOLVED_MARKERS):
                 return "peer-marker"
-            if any(m in text for m in CLEAN_VERDICT_MARKERS):
+            if _has_marker(text, CLEAN_VERDICT_MARKERS):
                 return "clean-verdict"
         return None
 
@@ -316,6 +398,16 @@ def analyze(path: pathlib.Path):
             "reason": _s_get(f["row"], "reason") or "(no reason)",
             "age_h": round(age_h, 1),
             "excerpt": _s_get(f["row"], "screen_excerpt")[:120],
+            # The exact command, in the finding itself. A protocol that depends on
+            # every author remembering a field name has the defect built in: the
+            # canonical closer existed at 07:43 on 2026-09-07 and w3 hand-rolled a
+            # stand-down at 08:27 anyway. Nothing put the command in front of the
+            # writer at the moment the alarm fired, so this does.
+            "close_with": (
+                "bin/nostromo-escalation-close.py --match %r "
+                "--state resolved|superseded|stood_down --reason '<why, with evidence>'"
+                % (_s_get(f["row"], "reason") or "",)
+            ),
         })
 
     findings.sort(key=lambda d: d.get("age_h") or 0.0, reverse=True)

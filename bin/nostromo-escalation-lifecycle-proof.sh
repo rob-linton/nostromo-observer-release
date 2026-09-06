@@ -24,7 +24,14 @@ fi
 
 set -uo pipefail
 
-REPO=/home/reviewer/src/cso-w6
+# The tree this script lives in — NOT a hardcoded clone. It was pinned to
+# /home/reviewer/src/cso-w6, so every arm graded THAT clone's copy of the
+# instrument rather than the committed one. A fix landed on main could not turn
+# this proof green, and a green here said nothing about what ships. Found
+# 2026-09-07 when three new arms failed against an instrument that passed the
+# same fixtures when run directly — the harness was measuring a different
+# artifact, which is the defect class this whole family exists to catch.
+REPO="${NOSTROMO_PROOF_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 I10="$REPO/bin/nostromo-instrument-escalation-aging.py"
 CLOSE="$REPO/bin/nostromo-escalation-close.py"
 LIVE=/home/reviewer/src/nostromo-observer/reports/orchestrator/escalations.jsonl
@@ -108,6 +115,76 @@ D="$(fixture blankreason <<EOF
 EOF
 )"
 run_i10 "closed with a whitespace-only reason" "$D" 1 "a_real_problem"
+
+hdr "PROOF 3b — a plausible VARIANT of the close vocabulary must be ACCEPTED"
+# THE ARM THAT WOULD HAVE CAUGHT IT, and the one most likely to be written backwards.
+# Proving the CANONICAL spelling closes is nearly free and proves almost nothing: the
+# defect is never that the canonical form was rejected. On 2026-09-07 w3 stood down a
+# gate escalation with full cited evidence, writing `reason: "stand_down"` (underscore)
+# and pointing at the original from a field named `resolves`. The reader accepted only
+# "stand down" and {resolved, resolved_at, resolution}, so a good-faith close was
+# invisible over one underscore and two letters, and I10 aged it to 9 hours.
+# Each arm below FAILS if the variant is REJECTED.
+D="$(fixture v_underscore <<EOF
+{"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
+{"ts":"$RECENT","label":"w9","reason":"stand_down","resolves":"gate_measures_wrong_artifact (raised $AGED)","screen_excerpt":"STAND DOWN - already fixed on origin/main, verified not assumed."}
+EOF
+)"
+run_i10 "reason=stand_down + resolves: (the w3 row, verbatim shape)" "$D" 0
+
+D="$(fixture v_hyphen <<EOF
+{"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
+{"ts":"$RECENT","label":"w9","reason":"stand-down","resolves":"gate_measures_wrong_artifact","screen_excerpt":"stand-down, fixed upstream"}
+EOF
+)"
+run_i10 "reason=stand-down (hyphen) is accepted" "$D" 0
+
+D="$(fixture v_spaced <<EOF
+{"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
+{"ts":"$RECENT","label":"w9","reason":"Stand Down","resolution":"gate_measures_wrong_artifact","screen_excerpt":"Stand Down, fixed upstream"}
+EOF
+)"
+run_i10 "reason='Stand Down' + resolution: field is accepted" "$D" 0
+
+# REGRESSION GUARD for a defect introduced BY this fix: a first cut used the stem
+# "resolv", and `resolution` is resolu-tion — it does not start with "resolv". That
+# silently dropped a field the literal tuple had always covered, and four stand-down
+# rows were aged as open escalations. Visible only because the finding count went 1 -> 4.
+D="$(fixture v_resolution_field <<EOF
+{"ts":"$AGED","label":"w9","reason":"5h_usage_cap","screen_excerpt":"the cap was hit"}
+{"ts":"$RECENT","label":"w9","reason":"5h_usage_cap","resolution":"stood_down","screen_excerpt":"STOOD DOWN: the window reset."}
+EOF
+)"
+run_i10 "field 'resolution' still closes (the resolv/resolu stem trap)" "$D" 0
+
+D="$(fixture v_resolved_at <<EOF
+{"ts":"$AGED","label":"w9","reason":"some_condition","screen_excerpt":"a condition"}
+{"ts":"$RECENT","label":"w9","reason":"some_condition","resolved_at":"$RECENT","screen_excerpt":"closed out"}
+EOF
+)"
+run_i10 "field 'resolved_at' still closes" "$D" 0
+
+hdr "PROOF 3c — a word that CONTAINS a marker must NOT close it"
+# The other half of accepting variants: a bare substring test reads `unresolved` as
+# `resolved` and closes an escalation that says the exact opposite. Widening what
+# counts as a close is only safe if the boundary is tightened at the same time.
+# Asserted on the matcher DIRECTLY, not through a fixture. A same-key later row is
+# SUPERSEDED before any marker is consulted, so a fixture can never distinguish
+# "the boundary held" from "supersession got there first" — it would pass either
+# way, which is a arm that proves nothing.
+if python3 - "$I10" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("i10", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+assert m._has_marker("stand_down", m.RESOLVED_MARKERS), "stand_down must be accepted"
+assert m._has_marker("stand-down", m.RESOLVED_MARKERS), "stand-down must be accepted"
+assert m._has_marker("STOOD DOWN: fixed", m.RESOLVED_MARKERS), "stood down must be accepted"
+assert not m._has_marker("this remains unresolved", m.RESOLVED_MARKERS), \
+    "'unresolved' must NOT read as 'resolved'"
+assert not m._has_marker("nothing to see", m.RESOLVED_MARKERS), "no marker, no close"
+PYEOF
+then c_ok "matcher: variants accepted, 'unresolved' rejected"
+else c_bad "matcher boundary/variant assertions failed"; fi
 
 hdr "PROOF 4 — ZERO rows is NOT a pass (the input dried up)"
 D="$(fixture empty </dev/null)"
