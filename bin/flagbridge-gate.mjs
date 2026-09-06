@@ -380,6 +380,18 @@ function syntheticFleet(state) {
   const shipDetail = {
     instance_id: 'iid-dallas-0', callsign: 'DALLAS', endpoint: '192.0.2.55:8920', nickname: 'DALLAS', login_host: 'operator0@reviewnode',
     health: 'online', xo: 'busy', scope: 'control',
+    // S11 THE SHIP'S OWN CLIENT LIST (#394). Without these two fields the console falls
+    // back to its APPROXIMATE bar ("Consoles · partial"), which is NOT the bridge-parity
+    // capability — so a fixture that omits them tests the fallback and calls it parity.
+    // Shape from server.rs:1598-1599 (`clients` / `console_client_id`) and the rows w4's
+    // clients.test.mjs uses: two clients share an IP so the ×N grouping is exercised, and
+    // `console_client_id` names one of them so exactly one group can be marked "(you)".
+    clients: [
+      { id: 1, ip: '192.0.2.105', since_ms: now - 9 * 60 * 1000 },
+      { id: 2, ip: '192.0.2.105', since_ms: now - 4 * 60 * 1000 },
+      { id: 3, ip: '192.0.2.65', since_ms: now - 90 * 1000 },
+    ],
+    console_client_id: 2,
     crew_panes: [
       pane('p-ctl', 'ctl', 'controller', 'running /tick'),
       pane('p-w1', 'w1', 'worker', 'S3.2b pairing routes — PR #239'),
@@ -921,10 +933,29 @@ function supersetScript(ctx) {
       return { pass: missing.length === 0, detail: missing.length ? `quick-keys missing: ${missing.join(',')}` : `quick-keys 1-9,y,n present` };
     },
     // S11 — connected CLIENTS/viewers bar (bridge .clients-bar, renderClients)
+    //   Tightened 2026-09-07 with #394. The old form matched `[class*="client"]` and counted
+    //   any non-empty <span>, so it passed on the APPROXIMATE fallback bar the console draws
+    //   when the ship reports nothing ("Consoles · partial" + a single "this console" row).
+    //   That is the console's own guess, NOT the bridge's capability of showing the ship's
+    //   attached clients — passing on it would have reported the S11 partial as closed.
+    //   Parity requires the SHIP'S list: the real source, grouped by IP as the bridge groups
+    //   it (bridge/viewer/assets/app.js:348-364).
     S11_clients_bar: (root) => {
-      const bar = root.querySelector('.clients-bar, [class*="client"], [id*="client"], [class*="viewer"], [id*="viewer"]');
-      const boxes = bar ? q(bar, '.client-box, [class*="client"], span').filter((s) => txt(s).length).length : 0;
-      return { pass: !!bar && boxes > 0, detail: bar ? `clients bar with ${boxes} entr(ies)` : 'no connected-clients/viewers bar' };
+      const bar = root.querySelector('#clients.clients-bar, .clients-bar#clients, .clients-bar');
+      if (!bar) return { pass: false, detail: 'no connected-clients/viewers bar' };
+      const lbl = bar.querySelector('.lbl');
+      const lblText = txt(lbl);
+      const lblTitle = (lbl && lbl.getAttribute('title')) || '';
+      const boxes = q(bar, '.client-box');
+      const approx = /partial/i.test(lblText) || /has not reported/i.test(lblTitle);
+      const grouped = boxes.filter((b) => b.querySelector('.cnt')).length;
+      const you = boxes.filter((b) => /\(you\)/.test(txt(b))).length;
+      return {
+        pass: boxes.length > 0 && !approx,
+        detail: approx
+          ? `APPROXIMATE fallback ("${lblText}") — the console's own guess, not the ship's list`
+          : `${boxes.length} client-box(es) from the ship's list, label="${lblText}", ${grouped} grouped \u00d7N, ${you} marked (you)`,
+      };
     },
     // S12 — link LED (bridge .link-led/#ledtext)
     S12_link_led: (root) => {
