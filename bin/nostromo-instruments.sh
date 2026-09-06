@@ -81,6 +81,13 @@ REGISTRY=(
   "I15|inbox-path-e2e|local"
   "I16|visual-signoff|network"
   "I17|mockup-text-coverage|local"
+  # I18 is GATED, not per-tick, and the reason is not wall-clock (it measures 2.6 s).
+  # The tick host has no flagbridge build, so as a tick instrument it would report
+  # VACUOUS every tick — and a vacuous instrument is a FAILURE here, so the roll-up
+  # would sit red for a reason that has nothing to do with docking. It also spawns
+  # three processes and binds three ports per run, a different resource shape from
+  # reading a file. Run it with --gated or --only I18.
+  "I18|dock-path|gated"
 )
 
 # ---- ONE thing that would clear each instrument ------------------------------
@@ -91,6 +98,7 @@ remedy_for() {
     I1)  echo "nudge the idle pane with its next lane item — or tick the plan box if it is genuinely done" ;;
     I2)  echo "open a PR for the listed branch(es); merge the green PR that is sitting" ;;
     I3)  echo "render the merged UI PR and save the shot under reports/orchestrator/chrome-verify-<date>/" ;;
+    I18) echo "read the named leg: dock_path_broken means the DOCKING sequence regressed (mint|decode|dock|fleet|question|answer) — run bin/nostromo-dock-rehearsal.py to see it step by step. ship_cannot_mint is the DALLAS-q5 signal, NOT a regression: set a reachable BRIDGE_BIND or NOSTROMO_VPN_ADDR. VACUOUS means the RIG did not boot (usually a missing binary) — it proves nothing either way" ;;
     I15) echo "a leg of the question path is broken — read reports/orchestrator/inbox-path-e2e/verdict.json: it names the leg (mint|inbox|visible|answer|ack|held|retried) and prints the evidence matched. VACUOUS means the broker binary is missing: cd broker && cargo build --bin nostromo-broker" ;;
     I4)  echo "give the overlapping file ONE owner — reassign the other lane" ;;
     I5)  echo "pull the stale clone: git -C <repo> pull --rebase (commit or stash first if dirty)" ;;
@@ -204,6 +212,9 @@ ONLY=""; TIER_FILTER=""; RUN_TIER="full"
 case "${1:-}" in
   --only) ONLY="${2:-}" ;;
   --fast) TIER_FILTER="local"; RUN_TIER="fast" ;;
+  # --gated: ONLY the expensive tier. Excluded from every other run rather than
+  # quietly slowing the tick.
+  --gated) TIER_FILTER="gated"; RUN_TIER="gated" ;;
   --full|"") : ;;
 esac
 
@@ -243,6 +254,8 @@ for e in "${REGISTRY[@]}"; do
   # passing — the roll-up records tier=fast so a fast run can never be mistaken
   # for a full one (the ledger requires all fourteen).
   if [ -n "$TIER_FILTER" ] && [ "$tier" != "$TIER_FILTER" ]; then continue; fi
+  # The gated tier NEVER runs by default — only when asked for, or by id.
+  if [ -z "$TIER_FILTER" ] && [ -z "$ONLY" ] && [ "$tier" = "gated" ]; then continue; fi
 
   vfile="$OUTDIR/$slug.json"
   if [ ! -f "$script" ]; then

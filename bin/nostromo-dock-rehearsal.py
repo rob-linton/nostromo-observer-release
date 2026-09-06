@@ -52,20 +52,60 @@ import urllib.error
 import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-BROKER = REPO / "broker" / "target" / "debug" / "nostromo-broker"
-BRIDGE = REPO / "bridge" / "target" / "debug" / "nostromo-bridge"
-CONSOLE = REPO / "flagbridge" / "target" / "debug" / "nostromo-flagbridge"
+
+
+def _pick(*cands: pathlib.Path) -> tuple[pathlib.Path | None, str]:
+    """First existing binary, and WHICH it was.
+
+    The controller clone — where the instruments run — has no flagbridge build, so
+    the ladder falls through to the deployed /usr/local/bin binary. That is a
+    legitimate and arguably better rig subject (it is what is actually serving), but
+    it is a DIFFERENT subject from a repo build, so the choice is recorded in the
+    verdict rather than left for a reader to assume.
+    """
+    for c in cands:
+        if c.exists() and os.access(c, os.X_OK):
+            return c, str(c)
+    return None, "none of: " + ", ".join(str(c) for c in cands)
+
+
+BROKER, BROKER_SRC = _pick(REPO / "broker/target/debug/nostromo-broker",
+                           REPO / "broker/target/release/nostromo-broker")
+BRIDGE, BRIDGE_SRC = _pick(REPO / "bridge/target/debug/nostromo-bridge",
+                           REPO / "bridge/target/release/nostromo-bridge")
+CONSOLE, CONSOLE_SRC = _pick(REPO / "flagbridge/target/debug/nostromo-flagbridge",
+                             REPO / "flagbridge/target/release/nostromo-flagbridge",
+                             pathlib.Path("/usr/local/bin/nostromo-flagbridge"))
 KEEP = "--keep" in sys.argv
+JSON_OUT = "--json" in sys.argv
 
 steps: list[dict] = []
 
 
-def step(name: str, ok: bool, evidence, why: str = "") -> bool:
-    steps.append({"step": name, "pass": bool(ok), "evidence": evidence})
+_t0 = [time.time()]
+
+
+def step_setup(name, ok, evidence, why=""):
+    return step(name, ok, evidence, why, kind="setup")
+
+
+def step(name: str, ok: bool, evidence, why: str = "", kind: str = "path") -> bool:
+    """kind: setup | path | readiness.
+
+    The distinction is the whole point of the instrument. A rig that failed to BOOT
+    tells you nothing about the docking path, so it must read VACUOUS — never FAIL,
+    and never pass. A failure is normally trusted, so a red for the wrong reason is
+    worse than a false green.
+    """
+    now = time.time()
+    steps.append({"step": name, "pass": bool(ok), "kind": kind, "evidence": evidence,
+                  "ms": int((now - _t0[0]) * 1000)})
+    _t0[0] = now
     mark = "ok  " if ok else "FAIL"
-    print(f"  {mark} {name:<28} {json.dumps(evidence)[:150]}")
-    if not ok and why:
-        print(f"       {why}")
+    if not JSON_OUT:
+        print(f"  {mark} {name:<28} [{kind:<9}] {steps[-1]['ms']:>5}ms {json.dumps(evidence)[:120]}")
+        if not ok and why:
+            print(f"       {why}")
     return bool(ok)
 
 
@@ -146,10 +186,14 @@ def decode_code(code: str) -> dict:
 
 
 def main() -> int:
-    for b in (BROKER, BRIDGE, CONSOLE):
-        if not b.exists():
-            print(f"  CANNOT RUN: missing {b} — build it first")
-            return 2
+    missing = [n for n, b in (("broker", BROKER), ("bridge", BRIDGE), ("console", CONSOLE)) if b is None]
+    if missing:
+        step_setup("binaries present", False,
+                   {"missing": missing, "broker": BROKER_SRC, "bridge": BRIDGE_SRC, "console": CONSOLE_SRC},
+                   "the rig cannot be built, so this run says nothing about the docking path")
+        return 2
+    step_setup("binaries present", True,
+               {"broker": BROKER_SRC, "bridge": BRIDGE_SRC, "console": CONSOLE_SRC})
 
     ship_dir = pathlib.Path(tempfile.mkdtemp(prefix="rehearse-ship-"))
     con_dir = pathlib.Path(tempfile.mkdtemp(prefix="rehearse-console-"))
@@ -171,12 +215,12 @@ def main() -> int:
         pb = subprocess.Popen([str(BROKER)], cwd=ship_dir, env=env,
                               stdout=open(ship_dir / "broker.log", "ab"), stderr=subprocess.STDOUT)
         procs.append(pb)
-        if not step("ship broker up", wait_port(p_broker, pb), {"bind": f"127.0.0.1:{p_broker}", "dir": str(ship_dir)}):
+        if not step_setup("ship broker up", wait_port(p_broker, pb), {"bind": f"127.0.0.1:{p_broker}", "dir": str(ship_dir)}):
             return 1
         btok = (ship_dir / "token").read_text().strip()
         ident, _, _ = http(f"http://127.0.0.1:{p_broker}/identity", token=btok)
         iid = ident.get("instance_id", "")
-        step("ship identity", bool(iid), {"instance_id": iid, "callsign": ident.get("callsign")})
+        step_setup("ship identity", bool(iid), {"instance_id": iid, "callsign": ident.get("callsign")})
 
         # ---- the ship's bridge (serves /pair) --------------------------------
         benv = dict(os.environ)
@@ -190,7 +234,7 @@ def main() -> int:
         pr = subprocess.Popen([str(BRIDGE)], cwd=ship_dir, env=benv,
                               stdout=open(ship_dir / "bridge.log", "ab"), stderr=subprocess.STDOUT)
         procs.append(pr)
-        step("ship bridge up", wait_port(p_bridge, pr), {"bind": f"127.0.0.1:{p_bridge}", "advertises": advertise})
+        step_setup("ship bridge up", wait_port(p_bridge, pr), {"bind": f"127.0.0.1:{p_bridge}", "advertises": advertise})
 
         # ---- 1. MINT (the operator's one command) ----------------------------
         mtok = (ship_dir / "mint.token").read_text().strip()
@@ -224,11 +268,11 @@ def main() -> int:
         pc = subprocess.Popen([str(CONSOLE)], cwd=con_dir, env=cenv,
                               stdout=open(con_dir / "console.log", "ab"), stderr=subprocess.STDOUT)
         procs.append(pc)
-        step("console up", wait_port(p_console, pc), {"bind": f"127.0.0.1:{p_console}", "dir": str(con_dir)})
+        step_setup("console up", wait_port(p_console, pc), {"bind": f"127.0.0.1:{p_console}", "dir": str(con_dir)})
         base = f"http://127.0.0.1:{p_console}"
         _, st, sc = http(f"{base}/login", body={"password": con_pass})
         cookie = sc.split(";")[0] if sc else ""
-        step("console login", st == 200 and bool(cookie), {"status": st, "session": bool(cookie)})
+        step_setup("console login", st == 200 and bool(cookie), {"status": st, "session": bool(cookie)})
 
         # ---- 3. DOCK ----------------------------------------------------------
         # The code says the ship is at 192.0.2.14:<bridge>; on one box it is really
@@ -287,7 +331,12 @@ def main() -> int:
              {"id": qid, "status": (got or {}).get("status"), "after_s": waited2,
               "answer_text": ((got or {}).get("answer") or {}).get("text"),
               "by": ((got or {}).get("answer") or {}).get("by")})
-        return 0 if all(s["pass"] for s in steps) else 1
+        live_mint_readiness()
+        # A setup failure is VACUOUS (2): the rig did not run, so it proved nothing.
+        # Only a PATH failure is a real red.
+        if any(not st["pass"] for st in steps if st["kind"] == "setup"):
+            return 2
+        return 0 if all(st["pass"] for st in steps if st["kind"] in ("path", "readiness")) else 1
     finally:
         for p in procs:
             if p.poll() is None:
@@ -302,6 +351,54 @@ def main() -> int:
         else:
             shutil.rmtree(ship_dir, ignore_errors=True)
             shutil.rmtree(con_dir, ignore_errors=True)
+
+
+def live_mint_readiness() -> None:
+    """Can THIS SHIP mint a docking code right now? The q5 readiness signal.
+
+    Deliberately a separate, differently-kinded leg: it is not part of the rig and
+    a red here means "the operator has not set the address yet", not "the docking
+    path regressed". It flips green the moment `BRIDGE_BIND` is a reachable address
+    or `NOSTROMO_VPN_ADDR` is set — with nobody re-running anything by hand.
+
+    SAFE to call: `resolve_console_endpoint` refuses before any credential is
+    generated, so the expected outcome creates nothing. If it unexpectedly SUCCEEDS
+    a live credential now exists, so the code is never printed and the leg says so
+    loudly enough that a human revokes it.
+    """
+    d = pathlib.Path(os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", str(pathlib.Path.home() / ".observer-term-review")))
+    tok = d / "mint.token"
+    if not tok.exists():
+        step("live ship can mint", False, {"why": f"no mint token at {d}"},
+             "cannot tell — this is not a claim that the ship can mint", kind="readiness")
+        return
+    bind = ""
+    try:
+        for pid in subprocess.run(["pgrep", "-x", "nostromo-broker"], capture_output=True, text=True).stdout.split():
+            try:
+                env = pathlib.Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "replace")
+            except OSError:
+                continue
+            kv = dict(x.split("=", 1) for x in env.split("\0") if "=" in x)
+            if pathlib.Path(kv.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") or str(pathlib.Path.home() / ".observer-term-review")).resolve() == d.resolve():
+                bind = kv.get("BROKER_BIND", "")
+                break
+    except OSError:
+        pass
+    if not bind:
+        step("live ship can mint", False, {"why": f"no running broker serves {d}"},
+             "cannot tell", kind="readiness")
+        return
+    body, status, _ = http(f"http://{bind}/pairing/keys", token=tok.read_text().strip(),
+                           body={"scope": "control", "label": "I18-readiness", "hours": 1})
+    ok = bool(body.get("ok"))
+    ev = {"bind": bind, "ok": ok, "error": body.get("error"), "fix": body.get("fix")}
+    if ok:
+        # Unexpected: a real credential now exists. NEVER print it.
+        ev["ALERT"] = ("mint SUCCEEDED — a live docking code was created and is NOT printed. "
+                       f"Revoke it: bin/nostromo-dock.sh revoke --code {body.get('kid')}")
+    step("live ship can mint", ok, ev,
+         "this is the q5 readiness signal, not a docking-path regression", kind="readiness")
 
 
 def mint_question(ship_dir: pathlib.Path, port: int) -> str:
@@ -340,6 +437,16 @@ def mint_question(ship_dir: pathlib.Path, port: int) -> str:
 
 if __name__ == "__main__":
     rc = main()
+    if JSON_OUT:
+        print(json.dumps({
+            "schema": "nostromo-dock-rehearsal/1",
+            "exit": rc,
+            "subject": {"broker": BROKER_SRC, "bridge": BRIDGE_SRC, "console": CONSOLE_SRC,
+                        "what": "a PRIVATE broker + bridge + console on their own ports and mktemp dirs"},
+            "steps": steps,
+            "total_ms": sum(st["ms"] for st in steps),
+        }))
+        sys.exit(rc)
     ok = sum(1 for s in steps if s["pass"])
     print(f"\n  dock rehearsal: {ok}/{len(steps)} steps pass"
           f"{'' if rc == 0 else ' — FAILED: ' + ', '.join(s['step'] for s in steps if not s['pass'])}")
