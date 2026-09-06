@@ -96,6 +96,9 @@ def load(path, label):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--write-back", action="store_true",
+                    help="stamp the resolved verdict into BOTH source ledgers so a MET cannot "
+                         "survive beside a VIOLATED for the same id")
     args = ap.parse_args()
 
     vac = []
@@ -141,11 +144,22 @@ def main() -> int:
             "quote": win_row.get("quote"),
         }
         if len(cands) > 1 and len({c[1] for c in cands}) > 1:
-            d = {"id": rid,
-                 "verdicts": {src: st for src, st, _ in cands},
+            # SEVERITY. These are not equally bad. UNKNOWN claims nothing, so
+            # "VIOLATED vs UNKNOWN" is untidy but honest — one ledger simply has no
+            # observable. "VIOLATED vs MET" is the dangerous one: a ledger ACTIVELY
+            # ASSERTS COMPLIANCE while another asserts violation, and a consumer reading
+            # the wrong file is told the directive is satisfied.
+            verdicts = {src: st for src, st, _ in cands}
+            asserts_clean = [src for src, st in verdicts.items() if st == "MET"]
+            has_red = any(st in ("CHECK_BROKEN", "VIOLATED", "STALE") for st in verdicts.values())
+            severity = "dangerous" if (asserts_clean and has_red) else "benign"
+            d = {"id": rid, "verdicts": verdicts, "severity": severity,
                  "resolved_to": win_status, "resolved_from": win_src,
-                 "why": "two checks for one directive returned different answers — at least "
-                        "one of them is wrong, independently of which is stricter"}
+                 "why": ("a ledger asserts MET while another asserts a failure — a consumer "
+                         "reading the wrong file is told this directive is satisfied"
+                         if severity == "dangerous" else
+                         "the ledgers differ, but the losing side claims nothing (UNKNOWN/absent) "
+                         "— untidy rather than misleading")}
             disagreements.append(d)
             entry["disagreement"] = d
         # Freshness: a check that reads an artifact and cannot tell whether it is frozen.
@@ -173,6 +187,46 @@ def main() -> int:
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(art, indent=2))
 
+    # ---- BIND IT. A view is not a binding -------------------------------------------------
+    # The first version of this tool produced the reconciled view and stopped there, so the
+    # source ledgers kept their disagreeing verdicts and any consumer reading a ledger
+    # DIRECTLY was still told MET while the other file said VIOLATED. Reporting a
+    # disagreement is not the same as preventing one. --write-back stamps the losing row
+    # with the resolved verdict, preserving what it used to say under `reconciled_from` so
+    # nothing is destroyed and the override is auditable.
+    wrote_back = []
+    if args.write_back:
+        resolved = {e["id"]: e for e in reconciled}
+        for path, rows, label in ((INTENT, irows, "intent"), (ACK, arows, "ack")):
+            changed = False
+            for r in rows or []:
+                rid = r.get("id") or r.get("directive") or r.get("slug")
+                e = resolved.get(rid)
+                if not e or label not in e["present_in"]:
+                    continue
+                if (r.get("status") or "") == e["status"]:
+                    continue
+                r["reconciled_from"] = {
+                    "was": r.get("status"), "was_check_result": r.get("check_result"),
+                    "resolved_to": e["status"], "won_from": e["won_from"],
+                    "rule": "STRICT WINS — " + " > ".join(SEVERITY),
+                }
+                r["status"] = e["status"]
+                r["check_result"] = (f"RECONCILED to {e['status']} from the {e['won_from']} "
+                                     f"ledger (was {r['reconciled_from']['was']}). "
+                                     f"Strictest verdict wins; one directive, one verdict.")
+                changed = True
+                wrote_back.append({"ledger": label, "id": rid,
+                                   "was": r["reconciled_from"]["was"], "now": e["status"]})
+            if changed:
+                doc = json.load(open(path))
+                if isinstance(doc, dict):
+                    doc["directives"] = rows
+                    doc["_reconciled_at"] = art["generated_at"]
+                    json.dump(doc, open(path, "w"), indent=1)
+    art["wrote_back"] = wrote_back
+    OUT.write_text(json.dumps(art, indent=2))
+
     if args.json:
         print(json.dumps(art, indent=2))
     else:
@@ -182,7 +236,7 @@ def main() -> int:
         print(f"  statuses: {dict(counts)}")
         print(f"\n  DISAGREEMENTS ({len(disagreements)}) — one directive, two answers:")
         for d in disagreements or []:
-            print(f"    {d['id']}")
+            print(f"    [{d['severity'].upper()}] {d['id']}")
             for src, st in d["verdicts"].items():
                 print(f"        {src:<7} {st}")
             print(f"        -> resolved to {d['resolved_to']} (from {d['resolved_from']})")
@@ -194,6 +248,10 @@ def main() -> int:
         if not unguarded:
             print("    none")
         print(f"\n  NOT MET ({len(not_met)}): {', '.join(e['id'] for e in not_met) or 'none'}")
+        if wrote_back:
+            print(f"\n  WROTE BACK ({len(wrote_back)}) — the losing rows now carry the strict verdict:")
+            for w in wrote_back:
+                print(f"    [{w['ledger']}] {w['id']}: {w['was']} -> {w['now']}")
         print(f"\nwrote {OUT}")
 
     return 1 if (disagreements or unguarded or not_met) else 0

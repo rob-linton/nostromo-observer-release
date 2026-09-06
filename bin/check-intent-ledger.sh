@@ -181,3 +181,14 @@ if ran < total:
     sys.exit(3)
 sys.exit(0)
 PYEOF
+
+# BIND THE TWO LEDGERS. Stamping them independently is what let a MET survive beside a
+# VIOLATED for the same id (console-recheck-vs-mockup-no-overrun, hourly, for 12.5h).
+# Reconciling AFTER the stamp collapses each directive to one verdict, strictest wins.
+# Only in --write mode: a read-only run must not mutate the ledgers it is inspecting.
+if [ "${1:-}" = "--write" ]; then
+  _rec="$(dirname "$0")/reconcile-directive-ledgers.py"
+  [ -f "$_rec" ] && python3 "$_rec" --write-back >/dev/null 2>&1
+  _rc=$?
+  [ -f "$_rec" ] && [ "$_rc" -gt 1 ] && echo "WARNING: ledger reconciliation exited $_rc (vacuous) — the two ledgers are NOT bound this pass" >&2
+fi
