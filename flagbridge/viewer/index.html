@@ -88,7 +88,14 @@
 
     /* ============ WORKSPACE GRID ============ */
     main.workspace{display:grid;grid-template-columns:1.62fr 1fr;gap:18px;padding:20px;max-width:1760px;margin:0 auto;align-items:start}
-    @media (max-width:1180px){main.workspace{grid-template-columns:1fr}}
+    /* §3.2 (R5), theme-independent: at ≤1180px the two .col wrappers dissolve so the five blocks
+       become direct grid children in priority order — Wall → Inbox → Ship → Dock → Fleet Link.
+       The Fleet Inbox (highest attention) lands in the first viewport, not below the drill-in. */
+    @media (max-width:1180px){
+      main.workspace{grid-template-columns:1fr}
+      main.workspace .col{display:contents}
+      #fleetview{order:1} #questionsview{order:2} #drillview{order:3} #dockview{order:4} #rosterview{order:5}
+    }
     .col{display:flex;flex-direction:column;gap:18px;min-width:0}
     .section-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:10px;flex-wrap:wrap}
 
@@ -239,8 +246,10 @@
       --font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif;
       --font-body:'Inter',system-ui,sans-serif;
     }
-    [data-theme="lcars"] body{display:grid;grid-template-columns:var(--rail-w) 1fr;grid-template-rows:var(--sweep-h) 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;font-family:var(--font-body)}
-    [data-theme="lcars"] .cmdbar{grid-area:sweep;position:static;background:var(--frame);color:var(--on-accent);border:none;border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);padding:0 24px}
+    /* §3.1 (R1): the sweep row is `auto` (content height), never the fixed 56px — a wrapped
+       header pushes the workspace DOWN instead of painting over the FLEET WALL heading. */
+    [data-theme="lcars"] body{display:grid;grid-template-columns:var(--rail-w) 1fr;grid-template-rows:auto 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;font-family:var(--font-body)}
+    [data-theme="lcars"] .cmdbar{grid-area:sweep;position:static;background:var(--frame);color:var(--on-accent);border:none;border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);min-height:var(--sweep-h);padding:8px 24px;row-gap:6px}
     [data-theme="lcars"] .cmdbar .wordmark .name,[data-theme="lcars"] .cmdbar .wordmark .glyph{color:var(--on-accent)}
     [data-theme="lcars"] .cmdbar .wordmark .name{font-family:var(--font-display);text-transform:uppercase}
     [data-theme="lcars"] .cmdbar .wordmark .tier{color:var(--on-accent);border-color:var(--on-accent)}
@@ -265,6 +274,64 @@
     [data-theme="lcars"] .ship .call{color:var(--text-primary)}
     [data-theme="lcars"] button,[data-theme="lcars"] .qopt{border-radius:var(--radius-pill)}
     [data-theme="lcars"] #ctlsend,[data-theme="lcars"] .qopts button,[data-theme="lcars"] #dockbtn{background:var(--accent);color:var(--on-accent);border:none}
+
+    /* ===== OP-6 P0 — responsive LCARS tiers + rail controls (ux-spec §3.3 / §3.4) ===== */
+    /* rail pills render alike whether <a> (nav) or <button> (SETTINGS/LOG OUT) */
+    [data-theme="lcars"] .lc-pill{border:none;cursor:pointer;width:100%}
+    [data-theme="lcars"] .lc-pill .ix{opacity:.7;font-size:11px;margin-left:auto}
+    [data-theme="lcars"] .lc-pill.p4{background:var(--accent-4);color:var(--text-primary)}
+    [data-theme="lcars"] .lc-pill.sel{outline:2px solid var(--edge-selected);outline-offset:2px}
+    /* §3.4 principle 5: SETTINGS + LOG OUT live in the rail under LCARS — hide the cmdbar copies
+       there ONLY (crt/light/dark have no rail and keep them in the cmdbar). */
+    [data-theme="lcars"] .cmdbar #settingsbtn,[data-theme="lcars"] .cmdbar #logout{display:none}
+    /* compact tier 901–1180: narrower rail, smaller pills, no brand */
+    @media (min-width:901px) and (max-width:1180px){
+      :root[data-theme="lcars"]{--rail-w:96px;--elbow:32px}
+      [data-theme="lcars"] .lc-pill{font-size:12px;padding:10px 10px}
+      [data-theme="lcars"] .lc-brand{display:none}
+    }
+    /* §3.3 (R2): narrow/phone — ONE column sweep/rail/main/foot; the rail becomes a horizontal
+       sticky pill band (no caps/grow/brand); pills ≥44px touch targets. */
+    @media (max-width:900px){
+      :root[data-theme="lcars"]{--sweep-h:48px;--foot-h:34px}
+      [data-theme="lcars"] body{grid-template-columns:1fr;grid-template-rows:auto auto 1fr auto;grid-template-areas:"sweep" "rail" "main" "foot";gap:6px;padding:6px}
+      [data-theme="lcars"] #lcars-rail{flex-direction:row;flex-wrap:wrap;gap:6px;position:sticky;top:0;z-index:40;background:var(--ground);padding:2px 0}
+      [data-theme="lcars"] .lc-cap,[data-theme="lcars"] .lc-grow,[data-theme="lcars"] .lc-brand{display:none}
+      [data-theme="lcars"] .lc-pill{flex:1 1 auto;width:auto;justify-content:center;min-height:44px;padding:8px 10px;font-size:12px;text-align:center}
+      [data-theme="lcars"] .lc-pill .ix{display:none}
+      [data-theme="lcars"] .cmdbar{border-radius:24px 8px 8px 24px;padding:6px 16px;gap:10px 14px}
+      [data-theme="lcars"] #lcars-foot{padding:0 16px;font-size:11px}
+      [data-theme="lcars"] #lcars-foot .sub{display:none}
+      /* §6: ≥44px touch targets on every control */
+      .qopt,.qopts button,#dockbtn,.modal-h .close,.pill-btn,#ctlarm,#ctlsend,.ctlkey,.primary{min-height:44px}
+    }
+    @media (max-width:700px){
+      [data-theme="lcars"] .cmdbar .chip .lbl{display:none}
+      [data-theme="lcars"] .cmdbar .wordmark .tier{display:none}
+      main.workspace{padding:10px;gap:12px}
+      .fleet-wall{grid-template-columns:1fr}
+      /* §6: 12px minimum text */
+      .ghost-note,.eyebrow,.ship .foot,.ship .xo,.ship .mission,.ship .metrics,.feed .fh,.qhdr,.roster .rmeta,.buslog,.crew .cwhat,.crew .cmodel{font-size:12px}
+    }
+    /* §6: reduced motion — no hover lift (smooth scroll is gated in JS too) */
+    @media (prefers-reduced-motion:reduce){.ship,.ship:hover{transition:none;transform:none}}
+
+    /* ===== §4 designed empty states — no "—"-only panels, no black void ===== */
+    .panel{min-height:0}
+    .wall-empty{grid-column:1 / -1;padding:16px 18px;display:flex;flex-direction:column;gap:12px;max-width:72ch}
+    .wall-empty .lede{margin:0;font-size:13px;color:var(--text-secondary);line-height:1.55;max-width:64ch}
+    .wall-empty .steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+    .wall-empty .steps li{display:flex;gap:12px;align-items:baseline;font-size:12.5px;color:var(--text-primary);line-height:1.5}
+    .wall-empty .steps .n{color:var(--accent);font-weight:700;letter-spacing:.08em;flex:none;min-width:2.2em}
+    .wall-empty code{background:var(--surface-inset);border:1px solid var(--edge);border-radius:3px;padding:2px 6px;font-size:12px;color:var(--text-primary);overflow-wrap:anywhere}
+    .wall-empty .copy{font-size:11px;padding:2px 8px;margin-left:6px;background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px}
+    .primary{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:10px 18px;letter-spacing:.05em}
+    .qempty{padding:14px;font-size:12.5px;color:var(--text-secondary);line-height:1.5;border:1px dashed var(--edge);border-radius:4px}
+    .qempty .qflag{color:var(--text-ghost);margin-right:6px}
+    li.feedempty{padding:8px 14px;font-size:11.5px;color:var(--text-ghost)}
+    [data-theme="lcars"] .wall-empty .eyebrow{color:var(--accent-3)}
+    [data-theme="lcars"] .wall-empty .steps .n{font-family:var(--font-display)}
+    [data-theme="lcars"] .primary,[data-theme="lcars"] .wall-empty .copy{border-radius:var(--radius-pill)}
   </style>
 </head>
 <body>
@@ -286,7 +353,6 @@
       <div id="fleetview">
         <div class="section-head">
           <span class="eyebrow">Fleet Wall <span class="count" id="wallcount"></span></span>
-          <span class="ghost-note" id="wallnote"></span>
         </div>
         <div class="fleet-wall" id="wall"></div>
       </div>
@@ -353,17 +419,21 @@
 
   <!-- LCARS elbow-frame scaffold — display:none for crt/light/dark; the body-grid turns these
        on only under [data-theme="lcars"]. Rail links jump to the on-page sections. -->
-  <nav id="lcars-rail">
+  <nav id="lcars-rail" aria-label="Sections">
     <div class="lc-cap"></div>
-    <a class="lc-pill p1" href="#fleetview">FLEET</a>
-    <a class="lc-pill p2" href="#questionsview">INBOX</a>
-    <a class="lc-pill p1" href="#dockview">DOCK</a>
-    <a class="lc-pill p2" href="#drillview">SHIP</a>
+    <a class="lc-pill p1" href="#fleetview">FLEET <span class="ix">01</span></a>
+    <a class="lc-pill p2" href="#questionsview">INBOX <span class="ix">02</span></a>
+    <a class="lc-pill p1" href="#drillview">SHIP <span class="ix">03</span></a>
+    <a class="lc-pill p2" href="#dockview">DOCK <span class="ix">04</span></a>
     <div class="lc-grow"></div>
+    <!-- §3.4: SETTINGS + LOG OUT live in the rail under LCARS (mockup pills 88/99); the cmdbar
+         copies are hidden there only. Bound in app.js to the same handlers. -->
+    <button class="lc-pill p4" id="railsettings" type="button">SETTINGS <span class="ix">88</span></button>
+    <button class="lc-pill p4" id="raillogout" type="button">LOG OUT <span class="ix">99</span></button>
     <div class="lc-brand">NOSTROMO</div>
     <div class="lc-cap bot"></div>
   </nav>
-  <footer id="lcars-foot"><span>NOSTROMO FLAG BRIDGE</span><span class="sp"></span><span>FLEET CONSOLE · LCARS</span></footer>
+  <footer id="lcars-foot"><span>NOSTROMO FLAG BRIDGE</span><span class="sp"></span><span class="sub">FLEET CONSOLE · LCARS</span></footer>
 
   <script src="/assets/xterm.js"></script>
   <script type="module" src="/assets/app.js"></script>

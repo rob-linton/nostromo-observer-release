@@ -116,6 +116,46 @@ function shipCardHtml(s, i) {
   );
 }
 
+// The REAL ship-side docking-code command (ux-spec §4.1 — never invented): DEPLOY.md:274-275
+// + ARCHITECTURE.md:114-115 name `bin/nostromo-dock.sh mint` (usage at bin/nostromo-dock.sh:5),
+// the shell fallback for the XO window's DOCKING panel; both hit the broker mint
+// `POST /pairing/keys` → `pairing_mint` (broker/src/routes.rs:406) → nostromo_wire::encode.
+const DOCK_CMD = 'bin/nostromo-dock.sh mint';
+
+const reducedMotion = () =>
+  !!settings.console.reducedMotion || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+// §4.1 zero-ships hero — rendered INSIDE #wall in place of the card grid.
+function wallEmptyHtml() {
+  return (
+    `<div class="wall-empty panel">` +
+    `<span class="eyebrow">▚ No ships docked</span>` +
+    `<p class="lede">The Flag Bridge shows every NOSTROMO ship that docks here — its XO, crew, mission progress and the questions it needs answered.</p>` +
+    `<ol class="steps">` +
+    `<li><span class="n">01</span><span>On the ship, generate a docking code: <code id="dockcmd">${esc(DOCK_CMD)}</code><button class="copy" id="copycmd" type="button">copy</button> <span class="ghost-note">(or the XO window's DOCKING panel)</span></span></li>` +
+    `<li><span class="n">02</span><span>Paste it into DOCK A SHIP → VERIFY</span></li>` +
+    `<li><span class="n">03</span><span>DOCK — the ship appears here within ~10 s</span></li>` +
+    `</ol>` +
+    `<button class="primary" id="emptydock" type="button">⚓ DOCK A SHIP</button>` +
+    `</div>`
+  );
+}
+
+// §4.2 drill-in designed empty (no ships / none selected) — content-height, no "—" panel.
+function renderDrillEmpty(msg) {
+  teardownShipTerminal();
+  shipViewFor = null;
+  controlBuiltFor = null;
+  document.getElementById('drilldot').className = 'dot dark';
+  document.getElementById('drilltitle').textContent = 'SHIP · NONE SELECTED';
+  document.getElementById('drillsub').innerHTML = '';
+  document.getElementById('drillcrew').innerHTML = `<div class="feedempty">${esc(msg)}</div>`;
+  document.getElementById('drillship').innerHTML = '';
+  document.getElementById('drillcontrol').innerHTML = '';
+  document.getElementById('drillcontrol').className = '';
+  document.getElementById('drillfeeds').innerHTML = '';
+}
+
 function renderFleet(data) {
   lastFleet = data || { ships: [] };
   const ships = rankFleet((data.ships || []).map((s) => ({ ...s, nickname: shipLabel(s), summaryAgeMs: 0, alerts: [] })));
@@ -129,18 +169,42 @@ function renderFleet(data) {
     else dark++;
     openq += s.open_questions || 0;
   }
-  document.getElementById('fleetchips').innerHTML =
-    `<span class="chip"><span class="dot ok"></span><b class="tnum">${ships.length}</b> ships</span>` +
-    `<span class="chip"><span class="dot ok"></span><b class="tnum">${online}</b> online</span>` +
-    `<span class="chip"><span class="dot warn"></span><b class="tnum">${stale}</b> stale</span>` +
-    `<span class="chip"><span class="dot dark"></span><b class="tnum">${dark}</b> dark</span>` +
-    (openq ? `<span class="chip"><span class="qbadge">⚑ ${openq}</span> open</span>` : '');
+  // §4.1 (I2): ONE "NO SHIPS DOCKED" chip at zero ships instead of four zeros; the word labels
+  // are wrapped in .lbl so the ≤700px LCARS tier can drop them (numbers + dots remain).
+  document.getElementById('fleetchips').innerHTML = ships.length
+    ? `<span class="chip"><span class="dot ok"></span><b class="tnum">${ships.length}</b> <span class="lbl">ships</span></span>` +
+      `<span class="chip"><span class="dot ok"></span><b class="tnum">${online}</b> <span class="lbl">online</span></span>` +
+      `<span class="chip"><span class="dot warn"></span><b class="tnum">${stale}</b> <span class="lbl">stale</span></span>` +
+      `<span class="chip"><span class="dot dark"></span><b class="tnum">${dark}</b> <span class="lbl">dark</span></span>` +
+      (openq ? `<span class="chip"><span class="qbadge">⚑ ${openq}</span> <span class="lbl">open</span></span>` : '')
+    : `<span class="chip"><span class="dot dark"></span><b>NO SHIPS DOCKED</b></span>`;
   document.getElementById('wallcount').textContent = `· ${ships.length} ship${ships.length === 1 ? '' : 's'}`;
-  document.getElementById('wallnote').textContent = ships.length ? '' : 'No ships docked yet — dock one below.';
 
+  // The wall: ship cards, or the §4.1 first-run hero at zero ships (in place of the grid).
   const el = document.getElementById('wall');
-  el.innerHTML = ships.map(shipCardHtml).join('');
+  el.innerHTML = ships.length ? ships.map(shipCardHtml).join('') : wallEmptyHtml();
   for (const t of el.querySelectorAll('.ship')) t.addEventListener('click', () => selectShip(t.dataset.ship));
+  const emptyDock = el.querySelector('#emptydock');
+  if (emptyDock) {
+    // "⚓ DOCK A SHIP" focuses the docking-code box (scrolls to it on narrow layouts).
+    emptyDock.addEventListener('click', () => {
+      const dc = document.getElementById('dockcode');
+      dc.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
+      dc.focus();
+    });
+  }
+  const copyCmd = el.querySelector('#copycmd');
+  if (copyCmd) {
+    copyCmd.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(DOCK_CMD);
+        copyCmd.textContent = 'copied';
+        setTimeout(() => (copyCmd.textContent = 'copy'), 1200);
+      } catch (_) {
+        /* clipboard unavailable — the command is visible to select by hand */
+      }
+    });
+  }
 
   // Roster panel (right aside) — one row per ship.
   document.getElementById('rosterlist').innerHTML =
@@ -149,10 +213,17 @@ function renderFleet(data) {
         const hc = healthClass(s.health);
         return `<li><span class="dot ${hc.dot}"></span><span class="rname">${esc(shipLabel(s))}</span><span class="rmeta">${esc(hc.label)} · ${esc(s.xo || '')}</span></li>`;
       })
-      .join('') || '<li><span class="rmeta">no ships</span></li>';
+      .join('') || '<li class="feedempty">no ships docked</li>';
 
+  if (!ships.length) {
+    // §4.2 / §4.4 zero-ships empties: a designed drill-in + roster bus log, not a black void.
+    selectedShip = null;
+    renderDrillEmpty('No ship docked — dock one to see its XO, crew, live terminal and feeds here.');
+    document.getElementById('buslog').innerHTML = '<div class="busrow"><code>no traffic yet</code></div>';
+    return;
+  }
   // Auto-select the top-ranked ship if none chosen yet, so the drill-in is never empty.
-  if (!selectedShip && ships.length) selectShip(ships[0].instance_id);
+  if (!selectedShip) selectShip(ships[0].instance_id);
 }
 
 // ============ DRILL-IN (always visible, inline; never hides the wall) ============
@@ -463,7 +534,7 @@ function renderQuestions(data) {
   const byId = new Map(r.cards.map((c) => [String(c.id), c]));
   document.getElementById('qlist').innerHTML = r.cards.length
     ? r.cards.map(questionCardHtml).join('')
-    : '<div class="feedempty">No open questions.</div>';
+    : '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
 
   for (const radio of document.querySelectorAll('#qlist input[type="radio"]')) {
     radio.addEventListener('change', () => {
@@ -628,13 +699,18 @@ document.getElementById('dockform').addEventListener('submit', async (ev) => {
 setDockPhase('verify');
 
 // ============ wiring ============
-document.getElementById('logout').addEventListener('click', async (ev) => {
-  ev.preventDefault();
+async function doLogout(ev) {
+  if (ev) ev.preventDefault();
   await fetch('/logout', { method: 'POST' });
   location.href = '/login';
-});
+}
+document.getElementById('logout').addEventListener('click', doLogout);
 buildSettingsPanel();
 document.getElementById('settingsbtn').addEventListener('click', openSettings);
+// §3.4: the LCARS rail SETTINGS (88) / LOG OUT (99) pills share the cmdbar handlers — under
+// [data-theme=lcars] the cmdbar copies are hidden, so each control is on screen exactly once.
+document.getElementById('railsettings').addEventListener('click', openSettings);
+document.getElementById('raillogout').addEventListener('click', doLogout);
 document.getElementById('settingsclose').addEventListener('click', closeSettings);
 document.getElementById('settingsview').addEventListener('click', (ev) => {
   if (ev.target.id === 'settingsview') closeSettings(); // backdrop click

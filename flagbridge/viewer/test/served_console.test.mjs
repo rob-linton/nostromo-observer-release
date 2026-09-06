@@ -118,3 +118,64 @@ test('the command bar + roster show fleet counts + per-ship rows from /api/fleet
   assert.ok(/getElementById\('rosterlist'\)/.test(app), 'the roster panel is populated');
   assert.ok(/ships\.length/.test(app), 'counts derive from the fleet');
 });
+
+// ===== OP-6 P0 (ux-spec 2026-09-06): responsive LCARS tiers + designed empty states — the §8
+// gate items the crew can self-check from the tree (the controller's Chrome pass does the rest).
+test('§3.1: the LCARS sweep row is `auto`, never a fixed 56px that lets a wrapped header overlap', () => {
+  assert.ok(/\[data-theme="lcars"\] body\{[^}]*grid-template-rows:auto 1fr auto/.test(html), 'sweep row is auto');
+  assert.ok(!/grid-template-rows:var\(--sweep-h\) 1fr auto/.test(html), 'the fixed sweep row (R1 root cause) is gone');
+  assert.ok(/\[data-theme="lcars"\] \.cmdbar\{[^}]*min-height:var\(--sweep-h\)/.test(html), '.cmdbar keeps a min-height instead');
+});
+
+test('§3.2: ≤1180px dissolves the two .col wrappers and orders Wall→Inbox→Ship→Dock→Fleet Link', () => {
+  assert.ok(/main\.workspace \.col\{display:contents\}/.test(html), '.col dissolves to display:contents');
+  assert.ok(/#fleetview\{order:1\}/.test(html) && /#questionsview\{order:2\}/.test(html) && /#drillview\{order:3\}/.test(html) && /#dockview\{order:4\}/.test(html) && /#rosterview\{order:5\}/.test(html), 'the five blocks are ordered Wall→Inbox→Ship→Dock→Fleet Link');
+});
+
+test('§3.3: ≤900px LCARS is one column sweep/rail/main/foot with a horizontal sticky rail band', () => {
+  assert.ok(/grid-template-areas:"sweep" "rail" "main" "foot"/.test(html), 'one-column body areas');
+  assert.ok(/#lcars-rail\{flex-direction:row;flex-wrap:wrap[^}]*position:sticky/.test(html), 'rail is a horizontal sticky band');
+  assert.ok(/\.lc-cap,\[data-theme="lcars"\] \.lc-grow,\[data-theme="lcars"\] \.lc-brand\{display:none\}/.test(html), 'caps/grow/brand hidden on narrow');
+  assert.ok(/\.lc-pill\{flex:1 1 auto[^}]*min-height:44px/.test(html), 'rail pills are ≥44px targets');
+  assert.ok(/\(min-width:901px\) and \(max-width:1180px\)\{[\s\S]*?--rail-w:96px/.test(html), 'compact tier narrows the rail to 96px');
+  assert.ok(/\.cmdbar \.chip \.lbl\{display:none\}/.test(html) && /class="lbl"/.test(app), 'chip word labels drop ≤700px via .lbl spans');
+  assert.ok(/#lcars-foot \.sub\{display:none\}/.test(html) && /<span class="sub">/.test(html), 'footer collapses to one span ≤900px');
+  assert.ok(/\.fleet-wall\{grid-template-columns:1fr\}/.test(html), 'wall is one column ≤700px');
+  // Decision recorded in §3.3: .lc-grow stays flex:1 at desktop (NOT capped).
+  assert.ok(/\.lc-grow\{flex:1;/.test(html), '.lc-grow is not capped at desktop');
+});
+
+test('§3.4: SETTINGS + LOG OUT live in the rail as pills 88/99; nav pills numbered 01–04, SHIP before DOCK', () => {
+  assert.ok(/id="railsettings"[^>]*>SETTINGS <span class="ix">88<\/span>/.test(html), 'rail SETTINGS 88 pill');
+  assert.ok(/id="raillogout"[^>]*>LOG OUT <span class="ix">99<\/span>/.test(html), 'rail LOG OUT 99 pill');
+  assert.ok(/railsettings'\)\.addEventListener\('click', openSettings\)/.test(app), 'rail SETTINGS bound to openSettings');
+  assert.ok(/raillogout'\)\.addEventListener\('click', doLogout\)/.test(app), 'rail LOG OUT bound to the logout handler');
+  assert.ok(/\.cmdbar #settingsbtn,\[data-theme="lcars"\] \.cmdbar #logout\{display:none\}/.test(html), 'cmdbar copies hidden under LCARS only');
+  const rail = html.slice(html.indexOf('<nav id="lcars-rail"'), html.indexOf('</nav>'));
+  const order = ['FLEET <span class="ix">01', 'INBOX <span class="ix">02', 'SHIP <span class="ix">03', 'DOCK <span class="ix">04'].map((s) => rail.indexOf(s));
+  assert.ok(order.every((i) => i >= 0), 'all four numbered nav pills present');
+  assert.ok(order[0] < order[1] && order[1] < order[2] && order[2] < order[3], 'ordered FLEET/INBOX/SHIP/DOCK');
+  assert.ok(/aria-label="Sections"/.test(html), 'rail is a labelled nav');
+});
+
+test('§4: designed empty states — hero with the REAL docking command, single NO-SHIPS chip, drill/inbox/roster empties', () => {
+  assert.ok(/function wallEmptyHtml/.test(app) && /class="wall-empty panel"/.test(app), 'the zero-ships hero renders inside #wall');
+  assert.ok(/No ships docked/.test(app) && /class="steps"/.test(app) && /id="emptydock"/.test(app), 'hero has eyebrow, steps, and the DOCK A SHIP button');
+  // The docking command is the documented ship-side mint command, not invented (DEPLOY.md:274-275).
+  assert.ok(/const DOCK_CMD = 'bin\/nostromo-dock\.sh mint'/.test(app), 'step 01 uses the real `bin/nostromo-dock.sh mint`');
+  assert.ok(/id="copycmd"/.test(app) && /clipboard\.writeText\(DOCK_CMD\)/.test(app), 'copy button copies the command');
+  assert.ok(/getElementById\('dockcode'\)/.test(app) && /dc\.focus\(\)/.test(app), 'DOCK A SHIP focuses #dockcode');
+  assert.ok(/NO SHIPS DOCKED/.test(app), 'a single NO SHIPS DOCKED chip replaces four zeros');
+  assert.ok(!/id="wallnote"/.test(html), 'the old ghost-note is gone (the hero replaces it)');
+  assert.ok(/function renderDrillEmpty/.test(app) && /SHIP · NONE SELECTED/.test(app), 'drill-in designed empty');
+  assert.ok(/class="qempty"/.test(app) && /\.qempty\{/.test(html), 'inbox designed empty');
+  assert.ok(/class="feedempty">no ships docked/.test(app) && /no traffic yet/.test(app), 'roster/bus designed empties');
+  assert.ok(/\.panel\{min-height:0\}/.test(html), 'panels are content-height (no black box)');
+});
+
+test('§6: a11y baseline — focus-visible, ≥44px targets ≤900px, 12px min text ≤700px, reduced motion', () => {
+  assert.ok(/:focus-visible\{outline:2px solid var\(--focus-ring\)/.test(html), 'focus-visible on controls');
+  assert.ok(/\.qopt,\.qopts button,#dockbtn,\.modal-h \.close[^}]*min-height:44px/.test(html), '≥44px touch targets ≤900px');
+  assert.ok(/\(max-width:700px\)\{[\s\S]*?font-size:12px/.test(html), '12px minimum text ≤700px');
+  assert.ok(/prefers-reduced-motion:reduce/.test(html) && /prefers-reduced-motion: reduce/.test(app), 'reduced motion honoured in CSS + JS');
+});
