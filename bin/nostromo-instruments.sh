@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
+  printf "%s\n" 'This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.' >&2
+  return 78 2>/dev/null || exit 78
+fi
+
+# NOSTROMO instrument runner + registry (OP-16, MASTER_PLAN §1b.16).
+#
+# Operator directive: "Add a plan to instrument as much as you can, don't rely
+# in model intention." Every recurring fleet failure gets a MECHANICAL check.
+#
+# Runs all ten instruments, writes one verdict JSON per instrument plus a
+# roll-up, and EXITS NON-ZERO if ANY instrument FAILS **or reports itself
+# VACUOUS**. A vacuous instrument — one whose own input dried up — is a failure,
+# never a pass: an instrument that goes green because it stopped measuring
+# manufactures confidence, which is worse than having no instrument at all.
+#
+# Usage:
+#   bin/nostromo-instruments.sh              # run all, write rollup, exit 0/1
+#   bin/nostromo-instruments.sh --list       # print the registry
+#   bin/nostromo-instruments.sh --only I8    # run one (by id or slug)
+#   bin/nostromo-instruments.sh --selftest   # PROVE each instrument goes RED
+#                                            # (exit 2) when its input is starved
+#
+# Env:
+#   NOSTROMO_REPORTS_DIR      runtime dir read by the instruments
+#   NOSTROMO_INSTRUMENTS_DIR  where verdicts + rollup.json are written
+#   NOSTROMO_REPO_ROOT        repo for the git/gh-based instruments
+#   NOSTROMO_MASTER_PLAN      absolute path to MASTER_PLAN.md
+# Per-instrument thresholds are documented in each instrument's docstring.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+PY="${PYTHON:-python3}"
+
+# ---- the registry: id | slug -------------------------------------------------
+REGISTRY=(
+  "I1|idle-vs-open-work"
+  "I2|unmerged-work"
+  "I3|ux-render-signoff"
+  "I4|lane-collision"
+  "I5|controller-clone-fresh"
+  "I6|fleet-inbox-live"
+  "I7|claim-vs-rerun"
+  "I8|plan-progress-numeric"
+  "I9|turn-start-rate"
+  "I10|escalation-aging"
+)
+
+# ---- how to STARVE each instrument, for --selftest ---------------------------
+# Each entry is the env that removes that instrument's real input, so we can
+# prove it goes VACUOUS (exit 2) rather than quietly green. Emptying
+# NOSTROMO_REPORTS_DIR is enough for the log-readers; the git/gh/network ones
+# need their actual source pointed at nothing.
+starve_env_for() {
+  case "$1" in
+    I2|I3) echo "NOSTROMO_REPO_ROOT=$STARVE_NOTAREPO" ;;
+    I5)    echo "NOSTROMO_REPO_ROOT=$STARVE_NOTAREPO NOSTROMO_CONTROLLER_REPO=$STARVE_NOTAREPO" ;;
+    I6)    echo "NOSTROMO_INBOX_POLLER=$STARVE_EMPTY/no-such-poller.sh" ;;
+    *)     echo "" ;;
+  esac
+}
+
+instrument_path() { echo "$HERE/nostromo-instrument-$1.py"; }
+
+json_field() { # json_field <file> <key>  -> prints value or empty
+  "$PY" - "$1" "$2" <<'PY' 2>/dev/null
+import json,sys
+try:
+    d=json.load(open(sys.argv[1]))
+    v=d.get(sys.argv[2],"")
+    print(v if not isinstance(v,(dict,list)) else json.dumps(v))
+except Exception:
+    pass
+PY
+}
+
+# ---- --list ------------------------------------------------------------------
+if [ "${1:-}" = "--list" ]; then
+  printf '%-4s %-24s %s\n' ID SLUG SCRIPT
+  for e in "${REGISTRY[@]}"; do
+    id="${e%%|*}"; slug="${e##*|}"
+    printf '%-4s %-24s %s\n' "$id" "$slug" "$(instrument_path "$slug")"
+  done
+  exit 0
+fi
+
+# ---- --selftest : prove every instrument can go RED ---------------------------
+# This is the operator's requirement made mechanical: "prove each one by making
+# its input empty and confirming it goes RED". We do NOT trust that an
+# instrument's non-vacuity guard works because it was written to — we starve it
+# and check the exit code.
+if [ "${1:-}" = "--selftest" ]; then
+  STARVE_EMPTY="$(mktemp -d)"
+  STARVE_NOTAREPO="$(mktemp -d)"   # a real dir that is NOT a git repo
+  OUT="$(mktemp -d)"
+  trap 'rm -rf "$STARVE_EMPTY" "$STARVE_NOTAREPO" "$OUT"' EXIT
+  : > "$STARVE_EMPTY/EMPTY-MASTER_PLAN.md"   # readable but contains no plan items
+
+  echo "SELFTEST — starving each instrument; every one MUST exit 2 (vacuous)."
+  echo "  empty input dir : $STARVE_EMPTY"
+  bad=0; n=0
+  for e in "${REGISTRY[@]}"; do
+    id="${e%%|*}"; slug="${e##*|}"; script="$(instrument_path "$slug")"
+    n=$((n+1))
+    if [ ! -f "$script" ]; then
+      printf '  %-4s %-24s MISSING SCRIPT\n' "$id" "$slug"; bad=$((bad+1)); continue
+    fi
+    # shellcheck disable=SC2046
+    env NOSTROMO_REPORTS_DIR="$STARVE_EMPTY" \
+        NOSTROMO_INSTRUMENTS_DIR="$OUT" \
+        NOSTROMO_MASTER_PLAN="$STARVE_EMPTY/EMPTY-MASTER_PLAN.md" \
+        $(starve_env_for "$id") \
+        "$PY" "$script" >"$OUT/$slug.starve.log" 2>&1
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      printf '  %-4s %-24s RED on empty input (exit 2) ✓\n' "$id" "$slug"
+    else
+      printf '  %-4s %-24s ✗ exit %s (expected 2) — NON-VACUITY GUARD BROKEN\n' "$id" "$slug" "$rc"
+      sed -n '1,6p' "$OUT/$slug.starve.log" | sed 's/^/        /'
+      bad=$((bad+1))
+    fi
+  done
+  echo "SELFTEST: $((n-bad))/$n instruments correctly go RED when starved."
+  [ "$bad" -eq 0 ] || { echo "SELFTEST FAILED: $bad instrument(s) do not fail loudly on empty input."; exit 1; }
+  echo "SELFTEST PASSED."
+  exit 0
+fi
+
+# ---- normal run --------------------------------------------------------------
+ONLY=""
+if [ "${1:-}" = "--only" ]; then ONLY="${2:-}"; fi
+
+OUTDIR="${NOSTROMO_INSTRUMENTS_DIR:-}"
+if [ -z "$OUTDIR" ]; then
+  OUTDIR="${NOSTROMO_REPORTS_DIR:-$REPO/reports/orchestrator}/instruments"
+fi
+mkdir -p "$OUTDIR"
+export NOSTROMO_INSTRUMENTS_DIR="$OUTDIR"
+
+pass=0; fail=0; vac=0; missing=0
+ROWS=""
+printf '%-4s %-24s %-8s %8s  %s\n' ID SLUG STATUS CHECKED DETAIL
+
+for e in "${REGISTRY[@]}"; do
+  id="${e%%|*}"; slug="${e##*|}"; script="$(instrument_path "$slug")"
+  if [ -n "$ONLY" ] && [ "$ONLY" != "$id" ] && [ "$ONLY" != "$slug" ]; then continue; fi
+
+  vfile="$OUTDIR/$slug.json"
+  if [ ! -f "$script" ]; then
+    # A missing instrument is a FAILURE of the programme, not a skip.
+    "$PY" - "$vfile" "$id" "$slug" <<'PY'
+import json,sys,datetime
+json.dump({"instrument":sys.argv[3],"id":sys.argv[2],
+ "ts":datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+ "status":"vacuous","checked":0,"findings":[],"finding_count":0,
+ "detail":"VACUOUS — instrument script is MISSING; it cannot be measuring anything.",
+ "inputs":[],"vacuous_reason":"script missing"}, open(sys.argv[1],"w"), indent=1)
+PY
+    printf '%-4s %-24s %-8s %8s  %s\n' "$id" "$slug" MISSING 0 "script not found"
+    missing=$((missing+1)); vac=$((vac+1))
+    ROWS="$ROWS$id|$slug|vacuous|0|script missing"$'\n'
+    continue
+  fi
+
+  "$PY" "$script" >"$OUTDIR/$slug.log" 2>&1
+  rc=$?
+  status="$(json_field "$vfile" status)"
+  checked="$(json_field "$vfile" checked)"
+  detail="$(json_field "$vfile" detail)"
+  # Trust the exit code over a stale/absent verdict file.
+  if [ ! -f "$vfile" ] || [ -z "$status" ]; then
+    status="vacuous"; checked="0"; detail="no verdict written (exit $rc); see $slug.log"
+  fi
+  case "$rc" in
+    0) : ;;
+    1) [ "$status" = "vacuous" ] || status="fail" ;;
+    *) status="vacuous" ;;
+  esac
+
+  case "$status" in
+    pass)    pass=$((pass+1)) ;;
+    fail)    fail=$((fail+1)) ;;
+    *)       vac=$((vac+1)) ;;
+  esac
+  printf '%-4s %-24s %-8s %8s  %s\n' "$id" "$slug" "$status" "${checked:-0}" "${detail:0:90}"
+  ROWS="$ROWS$id|$slug|$status|${checked:-0}|${detail}"$'\n'
+done
+
+# ---- roll-up -----------------------------------------------------------------
+export ROLLUP_ROWS="$ROWS"
+"$PY" - "$OUTDIR/rollup.json" "$pass" "$fail" "$vac" "$missing" <<'PY'
+import json,os,sys,datetime
+out,p,f,v,m = sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5])
+rows=[]
+for line in os.environ.get("ROLLUP_ROWS","").splitlines():
+    if not line.strip(): continue
+    parts=line.split("|",4)
+    if len(parts)<5: continue
+    i,slug,status,checked,detail=parts
+    try: checked=int(checked)
+    except ValueError: checked=0
+    rows.append({"id":i,"instrument":slug,"status":status,"checked":checked,"detail":detail})
+doc={"ts":datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+     "total":len(rows),"passing":p,"failing":f,"vacuous":v,"missing":m,
+     "ok": (f==0 and v==0 and len(rows)>0),
+     "instruments":rows}
+tmp=out+".tmp"
+json.dump(doc,open(tmp,"w"),indent=1); open(tmp,"a").write("\n")
+os.replace(tmp,out)
+PY
+
+total=$((pass+fail+vac))
+echo "----"
+echo "ROLLUP: total=$total passing=$pass failing=$fail vacuous=$vac -> $OUTDIR/rollup.json"
+if [ "$total" -eq 0 ]; then
+  echo "RESULT: FAIL — no instruments ran at all (the runner itself is vacuous)."
+  exit 1
+fi
+if [ "$fail" -gt 0 ] || [ "$vac" -gt 0 ]; then
+  echo "RESULT: FAIL — $fail failing, $vac vacuous. A vacuous instrument is a FAILURE, not a pass."
+  exit 1
+fi
+echo "RESULT: PASS — all $total instruments measured something and found no violations."
+exit 0

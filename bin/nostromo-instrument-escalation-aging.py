@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""I10 `escalation-aging` — an escalation row left OPEN past N hours (OP-16, MASTER_PLAN §1b.16).
+
+WHAT IT DETECTS
+  Rows in `<reports>/escalations.jsonl` that are older than a threshold and have
+  no mechanical evidence of ever being resolved. One FINDING per such row.
+
+THE REAL FAILURE IT CAME FROM
+  Escalations are append-only and nothing ever re-checked whether they closed —
+  "the controller will remember" was the only control, and it is not a control.
+  Concretely, in the live log: the 2026-09-06T11:16 `intent-ledger/ledger_verdict`
+  row (`VIOLATED 1 (flag-bridge-plan-execution)`) was still VIOLATED at 22:19,
+  eleven hours later, with no clean verdict in between and nothing flagging it.
+  Same shape as the credential-rotation ask and the console-401 pairing block:
+  raised loudly, then aged silently. This instrument makes aging consequential.
+
+MECHANICAL DEFINITION OF "RESOLVED"  (the log has NO explicit resolution field,
+so resolution is DERIVED; this is the whole definition, nothing else counts)
+  A row R is RESOLVED if any of:
+   (1) EXPLICIT — R carries a truthy `resolved` / `resolved_at` / `resolution`
+       field. Truthy excludes: None, False, 0, empty list/dict, and the strings
+       "", "false", "no", "0", "none", "null", "unresolved", "open", "pending"
+       (case-insensitive). Future-proofing: today no row carries these fields.
+   (2) PEER MARKER — a LATER row with the SAME (label, reason) key whose text
+       (its `reason` + `screen_excerpt`, lowercased) contains any of:
+       "resolved", "cleared", "closed", "stand down", "stood down".
+   (3) CLEAN VERDICT — a LATER row with the same (label, reason) whose text
+       reports a clean result: "violated 0", "0 violated", or "ledger clean"
+       (the `intent-ledger/ledger_verdict` case, where a subsequent
+       `VIOLATED 0` run is the only way that escalation ever closes).
+  "LATER" = appears after R in the append-only file AND, when both timestamps
+  parse, is not stamped earlier than R (so an out-of-order append cannot
+  retroactively "resolve" a newer row).
+  The (label, reason) key is compared case-insensitively and whitespace-stripped.
+  A resolution is per (label, reason) — a later row of a DIFFERENT kind never
+  resolves this one. Deliberately conservative: an unresolvable row stays open.
+
+NON-VACUITY GUARDS (the deliverable — a green here must mean "measured and clean")
+  * file missing / unreadable            -> VACUOUS (exit 2), per spec.
+  * file readable but zero rows          -> checked=0, lib.emit forces VACUOUS.
+  * rows present but NONE carries a parseable `ts` -> VACUOUS. Without a usable
+    timestamp nothing can be aged, so a silent "0 findings" there would be a
+    false green — exactly the defect class OP-16 exists to kill.
+  `checked` is the real number of rows read from the file. Never padded.
+
+ENV KNOBS
+  NOSTROMO_ESCALATION_AGE_H  age threshold in HOURS (default 4)
+  NOSTROMO_REPORTS_DIR       runtime dir holding escalations.jsonl (via lib)
+  NOSTROMO_INSTRUMENTS_DIR   where the verdict JSON is written (via lib)
+
+EXIT  0 = pass, 1 = unresolved rows past threshold, 2 = VACUOUS (a FAILURE).
+Read-only: opens one file, mutates nothing, touches no git state.
+"""
+from __future__ import annotations
+
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import importlib.util
+import pathlib
+import sys
+from datetime import timezone
+
+_p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
+_s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
+lib = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(lib)
+
+IDENT = "I10"
+SLUG = "escalation-aging"
+
+RESOLUTION_FIELDS = ("resolved", "resolved_at", "resolution")
+FALSEY_STRINGS = {"", "false", "no", "0", "none", "null", "unresolved", "open", "pending"}
+RESOLVED_MARKERS = ("resolved", "cleared", "closed", "stand down", "stood down")
+CLEAN_VERDICT_MARKERS = ("violated 0", "0 violated", "ledger clean")
+
+
+def _truthy(value) -> bool:
+    """Is an explicit resolution field actually asserting resolution?"""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in FALSEY_STRINGS
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, (list, tuple, dict, set)):
+        return len(value) > 0
+    return bool(value)
+
+
+def _s_get(row, key) -> str:
+    """A row field as a stripped string; '' for absent/None/non-scalar."""
+    try:
+        v = row.get(key)
+    except Exception:
+        return ""
+    if v is None or isinstance(v, (dict, list, tuple, set)):
+        return ""
+    return str(v).strip()
+
+
+def _row_text(row) -> str:
+    """The text resolution markers are matched against: reason + screen_excerpt."""
+    return (_s_get(row, "reason") + " " + _s_get(row, "screen_excerpt")).lower()
+
+
+def _aware(dt):
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _key(row):
+    return (_s_get(row, "label").lower(), _s_get(row, "reason").lower())
+
+
+def analyze(path: pathlib.Path):
+    """Return a result dict. Raises nothing the caller does not expect."""
+    rows = lib.read_jsonl(path)
+    if rows is None:
+        return {"vacuous": f"{path} is missing or unreadable"}
+
+    checked = len(rows)  # real rows read — never padded
+    if checked == 0:
+        return {"vacuous": f"{path} is readable but holds 0 escalation rows"}
+
+    # Per-row facts, computed once.
+    facts = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            facts.append({"idx": idx, "ok": False, "ts_raw": "", "ts": None,
+                          "key": ("", ""), "text": "", "age_h": None})
+            continue
+        ts_raw = _s_get(row, "ts")
+        facts.append({
+            "idx": idx,
+            "ok": True,
+            "row": row,
+            "ts_raw": ts_raw,
+            "ts": _aware(lib.parse_ts(ts_raw)),
+            "key": _key(row),
+            "text": _row_text(row),
+            "age_h": (lambda m: None if m is None else m / 60.0)(lib.age_minutes(ts_raw)),
+        })
+
+    dated = [f for f in facts if f["age_h"] is not None]
+    if not dated:
+        return {"vacuous": (f"{checked} rows read from {path.name} but none carries a "
+                            "parseable 'ts' — nothing can be aged")}
+
+    # Index by (label, reason) so the later-row scan stays cheap on a long log.
+    groups: dict = {}
+    for f in facts:
+        if f["ok"]:
+            groups.setdefault(f["key"], []).append(f)
+
+    def resolution_of(f):
+        """None if open, else a short string naming which rule closed it."""
+        row = f.get("row")
+        if isinstance(row, dict):
+            for field in RESOLUTION_FIELDS:
+                if field in row and _truthy(row.get(field)):
+                    return "explicit:" + field
+        for later in groups.get(f["key"], ()):
+            if later["idx"] <= f["idx"]:
+                continue
+            if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
+                continue  # an out-of-order append is not "later"
+            text = later["text"]
+            if any(m in text for m in RESOLVED_MARKERS):
+                return "peer-marker"
+            if any(m in text for m in CLEAN_VERDICT_MARKERS):
+                return "clean-verdict"
+        return None
+
+    hours = lib.env_int("NOSTROMO_ESCALATION_AGE_H", 4)
+    findings, n_resolved, n_open_young = [], 0, 0
+    for f in facts:
+        if not f["ok"]:
+            continue
+        if resolution_of(f) is not None:
+            n_resolved += 1
+            continue
+        age_h = f["age_h"]
+        if age_h is None:
+            continue  # undateable: cannot prove it is past threshold; counted below
+        if age_h <= hours:
+            n_open_young += 1
+            continue
+        findings.append({
+            "ts": f["ts_raw"] or "(no ts)",
+            "label": _s_get(f["row"], "label") or "(no label)",
+            "reason": _s_get(f["row"], "reason") or "(no reason)",
+            "age_h": round(age_h, 1),
+            "excerpt": _s_get(f["row"], "screen_excerpt")[:120],
+        })
+
+    findings.sort(key=lambda d: d.get("age_h") or 0.0, reverse=True)
+    undated = len(facts) - len(dated)
+    return {
+        "checked": checked,
+        "findings": findings,
+        "hours": hours,
+        "n_resolved": n_resolved,
+        "n_open_young": n_open_young,
+        "undated": undated,
+    }
+
+
+def main() -> None:
+    try:
+        path = lib.reports_dir() / "escalations.jsonl"
+    except Exception as exc:
+        path = pathlib.Path("escalations.jsonl")
+        lib.vacuous(ident=IDENT, slug=SLUG, inputs=[path],
+                    reason=f"cannot resolve reports dir: {type(exc).__name__}: {exc}"[:200])
+        return
+
+    try:
+        result = analyze(path)
+    except Exception as exc:
+        lib.vacuous(ident=IDENT, slug=SLUG, inputs=[path],
+                    reason=f"instrument raised {type(exc).__name__}: {exc}"[:200])
+        return
+
+    if result.get("vacuous"):
+        lib.vacuous(ident=IDENT, slug=SLUG, reason=str(result["vacuous"])[:200], inputs=[path])
+        return
+
+    checked = result["checked"]
+    findings = result["findings"]
+    hours = result["hours"]
+    tail = f"; {result['undated']} undateable" if result["undated"] else ""
+    if findings:
+        oldest = findings[0].get("age_h")
+        uniq: list = []
+        for f in findings:
+            name = f"{f['label']}/{f['reason']}"
+            if name not in uniq:
+                uniq.append(name)
+        names = ", ".join(uniq[:3]) + (f" +{len(uniq) - 3} more" if len(uniq) > 3 else "")
+        detail = (f"{len(findings)} of {checked} escalation rows sit unresolved past {hours}h "
+                  f"(oldest {oldest}h): {names}{tail}")
+    else:
+        detail = (f"All {checked} escalation rows are resolved or newer than {hours}h "
+                  f"({result['n_resolved']} resolved, {result['n_open_young']} open but recent{tail})")
+
+    lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
+             detail=detail[:140], inputs=[path])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise  # lib.emit / lib.vacuous own the exit code
+    except Exception as exc:  # last resort: never raise out of this script
+        print(f"[{IDENT} {SLUG}] VACUOUS checked=0 findings=0 :: "
+              f"instrument failed to report: {type(exc).__name__}: {exc}")
+        sys.exit(2)

@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Shared contract for the NOSTROMO instruments (OP-16, MASTER_PLAN §1b.16).
+
+Operator directive: *"Add a plan to instrument as much as you can, don't rely in
+model intention."* Every recurring fleet failure gets a MECHANICAL check that
+exits non-zero when the property breaks — AND fails LOUDLY when its own input
+dries up. An instrument that goes green because it stopped measuring is worse
+than no instrument: it manufactures confidence.
+
+Every instrument:
+  * writes ONE verdict JSON to  <reports>/instruments/<slug>.json
+  * reports `checked` — the number of things it ACTUALLY examined
+  * exits 0 = pass, 1 = fail (violations), 2 = VACUOUS (checked == 0 or its
+    input was missing/unreadable). Vacuous is a FAILURE, never a pass.
+
+Import from a sibling instrument (the filenames are hyphenated, so this is
+loaded by path rather than by module name):
+
+    import importlib.util, pathlib
+    _p = pathlib.Path(__file__).with_name("nostromo-instrument-lib.py")
+    _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
+    lib = importlib.util.module_from_spec(_s); _s.loader.exec_module(lib)
+"""
+from __future__ import annotations
+
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+PASS, FAIL, VACUOUS = "pass", "fail", "vacuous"
+EXIT = {PASS: 0, FAIL: 1, VACUOUS: 2}
+
+
+def repo_root() -> pathlib.Path:
+    """The repo the instruments live in (override with NOSTROMO_REPO_ROOT)."""
+    env = os.environ.get("NOSTROMO_REPO_ROOT")
+    if env:
+        return pathlib.Path(env)
+    return pathlib.Path(__file__).resolve().parent.parent
+
+
+def reports_dir() -> pathlib.Path:
+    """Runtime orchestrator dir (override with NOSTROMO_REPORTS_DIR).
+
+    Defaults to <repo>/reports/orchestrator. On a fresh clone that directory is
+    empty (the runtime files are gitignored) — which is exactly why every
+    instrument must go VACUOUS there rather than silently green.
+    """
+    env = os.environ.get("NOSTROMO_REPORTS_DIR")
+    if env:
+        return pathlib.Path(env)
+    return repo_root() / "reports" / "orchestrator"
+
+
+def instruments_dir() -> pathlib.Path:
+    """Where verdicts are written (override with NOSTROMO_INSTRUMENTS_DIR).
+
+    Separate from [reports_dir] so a self-test can read REAL inputs while
+    writing its verdicts to a scratch dir instead of a live runtime dir.
+    """
+    env = os.environ.get("NOSTROMO_INSTRUMENTS_DIR")
+    d = pathlib.Path(env) if env else reports_dir() / "instruments"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def master_plan_path() -> pathlib.Path:
+    """MASTER_PLAN.md (override with NOSTROMO_MASTER_PLAN). Absolute by default —
+    a worker's cwd is its own clone, so a bare relative path resolves to nothing.
+    """
+    env = os.environ.get("NOSTROMO_MASTER_PLAN")
+    if env:
+        return pathlib.Path(env)
+    return pathlib.Path(
+        "/home/reviewer/src/nostromo-observer/MASTER_PLAN.md"
+    )
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def read_json(path: pathlib.Path):
+    """Return parsed JSON, or None if missing/unreadable/unparseable."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def read_jsonl(path: pathlib.Path) -> list | None:
+    """Return a list of parsed rows, or None if the file is missing/unreadable.
+
+    An unreadable file is None (→ VACUOUS); a readable-but-empty file is []
+    (also → VACUOUS via checked==0, but distinguishable in `inputs`).
+    """
+    try:
+        rows = []
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    continue
+        return rows
+    except Exception:
+        return None
+
+
+def run(cmd: list[str], cwd: pathlib.Path | None = None, timeout: int = 30):
+    """Run a command; return (exit_code, stdout, stderr). Never raises."""
+    try:
+        p = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:  # timeout, missing binary, …
+        return 127, "", str(e)
+
+
+def parse_ts(value) -> datetime | None:
+    """Parse an RFC3339-ish timestamp; tolerate 'Z' and offsets. None on failure."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    s = value.strip().replace("Z", "+00:00")
+    for cut in (None, 19):  # full, then truncated to seconds
+        try:
+            return datetime.fromisoformat(s if cut is None else s[:cut])
+        except Exception:
+            continue
+    return None
+
+
+def age_minutes(value, ref: datetime | None = None) -> float | None:
+    ts = parse_ts(value)
+    if ts is None:
+        return None
+    ref = ref or datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return (ref - ts).total_seconds() / 60.0
+
+
+def emit(
+    *,
+    ident: str,
+    slug: str,
+    checked: int,
+    findings: list,
+    detail: str,
+    inputs: list,
+    vacuous_reason: str = "",
+) -> None:
+    """Write the verdict and exit with the contract's code.
+
+    THE NON-VACUITY GUARD LIVES HERE: `checked == 0` is forced to VACUOUS no
+    matter what the caller thought, so an instrument whose input dried up can
+    never report a pass. Callers signal an unreadable input by passing
+    checked=0 with a vacuous_reason.
+    """
+    if checked <= 0:
+        status = VACUOUS
+        detail = (
+            f"VACUOUS — examined 0 items ({vacuous_reason or 'input empty or unreadable'}). "
+            "This instrument has stopped measuring; treat as a FAILURE."
+        )
+        findings = list(findings)
+    elif findings:
+        status = FAIL
+    else:
+        status = PASS
+
+    verdict = {
+        "instrument": slug,
+        "id": ident,
+        "ts": now_iso(),
+        "status": status,
+        "checked": int(checked),
+        "findings": findings,
+        "finding_count": len(findings),
+        "detail": detail,
+        "inputs": [str(i) for i in inputs],
+        "vacuous_reason": vacuous_reason if status == VACUOUS else "",
+    }
+    out = instruments_dir() / f"{slug}.json"
+    tmp = out.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(verdict, fh, indent=1, sort_keys=False)
+        fh.write("\n")
+    os.replace(tmp, out)  # atomic
+
+    marker = {PASS: "PASS", FAIL: "FAIL", VACUOUS: "VACUOUS"}[status]
+    print(f"[{ident} {slug}] {marker} checked={checked} findings={len(findings)} :: {detail}")
+    for f in findings[:10]:
+        print(f"    - {f if isinstance(f, str) else json.dumps(f, sort_keys=True)[:220]}")
+    sys.exit(EXIT[status])
+
+
+def vacuous(*, ident: str, slug: str, reason: str, inputs: list) -> None:
+    """Shorthand: this instrument could not measure anything. Always exits 2."""
+    emit(
+        ident=ident,
+        slug=slug,
+        checked=0,
+        findings=[],
+        detail="",
+        inputs=inputs,
+        vacuous_reason=reason,
+    )

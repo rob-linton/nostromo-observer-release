@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""I1 `idle-vs-open-work` — a pane parked idle while its own lane still has open work.
+
+WHAT IT DETECTS
+    For every pane in `reports/orchestrator/pane-state.json`: if the pane's MOST
+    RECENT category is idle-ish ({"done", "idle_prompt"}) and its screen has not
+    moved for more than NOSTROMO_IDLE_MIN minutes, AND the MASTER_PLAN ledger
+    still carries at least one unchecked `- [ ]` line naming that pane, the pane
+    is FALSELY DONE — it is sitting still on top of work that is demonstrably
+    not finished. One finding per such pane.
+
+THE REAL FAILURE IT COMES FROM
+    2026-09-06: three panes were categorised `done` and left parked for 36
+    minutes (~1.8 pane-hours of lost capacity) while their MASTER_PLAN items were
+    still unchecked. Nothing failed — the controller simply had to *remember* to
+    cross-check "done" against the ledger, and did not. Per OP-16 (§1b.16),
+    model intention is not a control: this is the machine that makes it one.
+
+MECHANICAL DEFINITIONS (chosen here, so the verdict is reproducible)
+    idle          = last element of `last_categories` ∈ {"done", "idle_prompt"}.
+                    (Most recent is LAST in that list.)
+    idle_minutes  = now − `last_screen_at` (RFC3339, any offset), in minutes.
+    open item     = a MASTER_PLAN line matching `^\\s*[-*]\\s*\\[ \\]` (a `- [x]`
+                    line is CLOSED and never counts).
+    owned by pane = the line mentions the pane's label as a standalone token,
+                    case-insensitively, where "standalone" excludes neighbouring
+                    [0-9A-Za-z_] AND dashes/slashes. Dashes are treated as word
+                    characters on purpose: it stops the gap range "W1–W6" from
+                    being read as a mention of pane `w1`, while still matching
+                    "— w4 ⚠ IN FLIGHT", "(w4)", "w3's", "→ w6;". The alias
+                    "cso-<label>" is always tried too (and, for a label that is
+                    already prefixed, the bare suffix: `cso-w5` ⇄ `w5`).
+
+NON-VACUITY GUARDS (the deliverable — this check must never go green blind)
+    V1  pane-state.json missing / unreadable / not an object  → VACUOUS
+    V2  zero panes enumerated                                 → VACUOUS
+    V3  MASTER_PLAN missing / unreadable / empty              → VACUOUS
+    V4  MASTER_PLAN contains ZERO checkbox lines at all (no `- [ ]` AND no
+        `- [x]`) → VACUOUS. Format drift would otherwise make "no open items"
+        trivially true and paint every parked pane green. A plan with `- [x]`
+        lines but zero `- [ ]` lines is a GENUINE pass (DIRECTIVE #0: the work
+        really is finished and idle is correct).
+    V5  zero panes are EVALUABLE (a pane is evaluable only with a non-empty
+        label AND a parseable `last_screen_at` AND a readable most-recent
+        category) → VACUOUS. Without this, a schema rename silently converts
+        the instrument into a machine that always passes.
+
+ENV KNOBS
+    NOSTROMO_IDLE_MIN         idle threshold in minutes            (default 20)
+    NOSTROMO_IDLE_ITEMS_SHOWN open-item texts quoted per finding   (default 3)
+    NOSTROMO_REPORTS_DIR      runtime dir holding pane-state.json  (lib)
+    NOSTROMO_MASTER_PLAN      MASTER_PLAN.md path                  (lib)
+    NOSTROMO_INSTRUMENTS_DIR  where the verdict JSON is written    (lib)
+
+EXIT CODES: 0 pass · 1 fail (findings) · 2 VACUOUS (stopped measuring = failure).
+Read-only: it never mutates git state and never writes outside the verdict file.
+"""
+from __future__ import annotations
+
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import importlib.util
+import pathlib
+import re
+import sys
+
+_p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
+_s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
+lib = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(lib)
+
+IDENT = "I1"
+SLUG = "idle-vs-open-work"
+
+IDLE_CATEGORIES = {"done", "idle_prompt"}
+CHECKBOX_RE = re.compile(r"^\s*[-*]\s*\[(?P<mark>[ xX])\]\s*(?P<text>.*)$")
+# Dashes/slashes count as word characters so "W1–W6" is not a mention of "w1".
+BOUNDARY = r"[0-9A-Za-z_\-‐‑‒–—/]"
+
+
+def _panes(raw):
+    """Yield (pane_key, pane_dict) from whatever shape pane-state.json has."""
+    out = []
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            out.append((str(key), val if isinstance(val, dict) else {}))
+    elif isinstance(raw, list):
+        for i, val in enumerate(raw):
+            if isinstance(val, dict):
+                out.append((str(val.get("pane_id") or val.get("id") or i), val))
+            else:
+                out.append((str(i), {}))
+    return out
+
+
+def _label(pane):
+    for key in ("label", "name", "pane_label"):
+        v = pane.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def _latest_category(pane):
+    """Most recent category (the list is oldest-first, newest LAST)."""
+    cats = pane.get("last_categories")
+    if isinstance(cats, list):
+        for item in reversed(cats):
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    elif isinstance(cats, str) and cats.strip():
+        return cats.strip()
+    for key in ("last_category", "category"):
+        v = pane.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def _mention_patterns(label):
+    variants = {label}
+    low = label.lower()
+    if low.startswith("cso-"):
+        if len(label) > 4:
+            variants.add(label[4:])
+    else:
+        variants.add("cso-" + label)
+    pats = []
+    for v in sorted(variants):
+        v = v.strip()
+        if not v:
+            continue
+        pats.append(
+            re.compile(
+                r"(?<!" + BOUNDARY + r")" + re.escape(v) + r"(?!" + BOUNDARY + r")",
+                re.IGNORECASE,
+            )
+        )
+    return pats
+
+
+def _clip(text, n=150):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def main():
+    ps_path = lib.reports_dir() / "pane-state.json"
+    plan_path = lib.master_plan_path()
+    inputs = [ps_path, plan_path]
+
+    threshold = lib.env_int("NOSTROMO_IDLE_MIN", 20)
+    shown = max(1, lib.env_int("NOSTROMO_IDLE_ITEMS_SHOWN", 3))
+
+    # ---- INPUT A: pane state -------------------------------------------- V1/V2
+    raw = lib.read_json(ps_path)
+    if raw is None:
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=f"pane-state.json missing or unreadable at {ps_path}",
+            inputs=inputs,
+        )
+    panes = _panes(raw)
+    if not panes:
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=f"pane-state.json holds 0 panes ({ps_path})",
+            inputs=inputs,
+        )
+
+    # ---- INPUT B: MASTER_PLAN ledger ------------------------------------ V3/V4
+    try:
+        plan_text = plan_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        plan_text = None
+    if not plan_text or not plan_text.strip():
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=f"MASTER_PLAN missing, unreadable or empty at {plan_path}",
+            inputs=inputs,
+        )
+
+    open_items, closed_count = [], 0
+    for lineno, line in enumerate(plan_text.splitlines(), start=1):
+        m = CHECKBOX_RE.match(line)
+        if not m:
+            continue
+        if m.group("mark") == " ":
+            open_items.append((lineno, m.group("text").strip()))
+        else:
+            closed_count += 1
+    if not open_items and closed_count == 0:
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=(
+                "MASTER_PLAN contains no `- [ ]`/`- [x]` ledger lines at all "
+                f"(format drift?) at {plan_path}"
+            ),
+            inputs=inputs,
+        )
+
+    # ---- evaluate every pane ---------------------------------------------- V5
+    checked = len(panes)
+    evaluable = 0
+    idle_panes = 0
+    findings = []
+
+    for key, pane in panes:
+        label = _label(pane)
+        category = _latest_category(pane)
+        idle_min = lib.age_minutes(pane.get("last_screen_at"))
+        if not label or not category or idle_min is None:
+            continue
+        evaluable += 1
+        if category not in IDLE_CATEGORIES:
+            continue
+        idle_panes += 1
+        if idle_min <= threshold:
+            continue
+
+        pats = _mention_patterns(label)
+        mine = [
+            (ln, txt)
+            for ln, txt in open_items
+            if any(p.search(txt) for p in pats)
+        ]
+        if not mine:
+            continue
+
+        findings.append(
+            {
+                "pane": key,
+                "label": label,
+                "idle_min": round(idle_min, 1),
+                "last_category": category,
+                "threshold_min": threshold,
+                "open_item_count": len(mine),
+                "gated_on": _clip(pane.get("gated_on") or "", 80),
+                "open_items": [f"L{ln}: {_clip(txt)}" for ln, txt in mine[:shown]],
+            }
+        )
+
+    if evaluable == 0:
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=(
+                f"{checked} panes present but 0 evaluable — none carry a label + "
+                "parseable last_screen_at + a category (schema drift?)"
+            ),
+            inputs=inputs,
+        )
+
+    if findings:
+        who = ", ".join(f["label"] for f in findings[:4])
+        detail = _clip(
+            f"{len(findings)} pane(s) idle >{threshold}m with unchecked plan "
+            f"items ({who}); {len(open_items)} open items in the ledger",
+            140,
+        )
+    else:
+        detail = _clip(
+            f"No pane is idle >{threshold}m with open lane work: {evaluable}/"
+            f"{checked} panes evaluable, {idle_panes} idle, "
+            f"{len(open_items)} open plan items",
+            140,
+        )
+
+    lib.emit(
+        ident=IDENT,
+        slug=SLUG,
+        checked=checked,
+        findings=findings,
+        detail=detail,
+        inputs=inputs,
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as exc:  # never raise — a crashed instrument is not a pass
+        try:
+            lib.vacuous(
+                ident=IDENT,
+                slug=SLUG,
+                reason=f"instrument raised {type(exc).__name__}: {exc}",
+                inputs=[],
+            )
+        except SystemExit:
+            raise
+        except BaseException:
+            print(f"[{IDENT} {SLUG}] VACUOUS checked=0 :: unrecoverable: {exc}")
+            sys.exit(2)
