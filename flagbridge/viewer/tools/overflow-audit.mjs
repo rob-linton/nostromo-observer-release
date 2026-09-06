@@ -303,7 +303,35 @@ function fleets(state) {
       bus: [0, 1, 2].map((k) => ({ kind: L('git_push', 'milestone_reached'), from: s.callsign || 'unreported', to: k ? 'broadcast' : '', summary: L(`main←#${6930 + k}`, `nb1|src=${(s.callsign || 'x').toLowerCase()}|k=milestone|ttl=3600|m=stage-3 floor PASS on fleet-gateway-${k}.internal with 14/14 lanes green after the very long rebase`) })),
     };
   }
-  return { fleet: { ships }, questions: { open_badge: questions.length, questions }, ships: detail };
+  // An UNREACHABLE ship, carrying the OP-15 contract the console renders from. Without this
+  // the fixture cannot put the page into the state the "does the console say so?" property
+  // names — the S2 shape. ASH is already dark; this is what the server sends about it.
+  const ash = ships.find((x) => x.health === 'dark');
+  if (ash) {
+    ash.open_questions = null;
+    ash.open_questions_known = false;
+    ash.open_questions_last_known = 2;
+    ash.inbox_state = 'unknown';
+    ash.reachable = false;
+    ash.stale = true;
+  }
+  const q2 = {
+    open_badge: questions.length,
+    open_badge_known: false,
+    badge_state: 'partial',
+    unknown: true,
+    ships_total: ships.length,
+    ships_unreadable: ash ? 1 : 0,
+    unknown_ships: ash ? [ash.instance_id] : [],
+    alerts: ash
+      ? [{ severity: 'high', ship: ash.callsign || 'ASH', message: `${ash.callsign || 'ASH'} is UNREACHABLE and was last known to be holding 2 question(s).` }]
+      : [],
+    questions,
+  };
+  // The fixture states what it BUILT, so a check can tell its own input drying up from a real
+  // render bug. Without this the non-vacuity guard blamed the renderer when the fixture stopped
+  // producing an unreachable ship — measured, and the same misattribution silenceCheck had.
+  return { fleet: { ships }, questions: q2, ships: detail, built: { unreachable: !!ash } };
 }
 
 /** Installed before app.js runs: /api/* → synthetic JSON (repeat polls return identical data,
@@ -462,6 +490,52 @@ async function answerCheck() {
  *  focus — and, when the page (or the lcars main pane) can scroll, the target lands at the top.
  *  Under crt the rail is hidden by design. Reduced motion is emulated by the runner so the
  *  scroll is instant. Returns findings [{kind:'rail', sel, text, detail}]. */
+// DOES THE CONSOLE ACTUALLY SAY SO? — asserted on the SCREEN, not on the payload.
+//
+// bin/flagbridge-inbox-oracle.mjs's B6_unreachable_alerts claims "the console says loudly when
+// it cannot poll a ship" and tests it like this (line 661-662):
+//
+//   const body = JSON.stringify(q.json||{}) + JSON.stringify(fleet.json||{});
+//   const loud = /unreachable|link[_ -]?lost|unknown|stale|cannot|degraded|dark/i.test(body);
+//
+// That is a substring test over the whole concatenated payload, so a FIELD NAME satisfies it.
+// Measured against a fully healthy fleet — nothing unreachable, nothing stale, nothing dark —
+// it matches on `"unknown": false` and reports PASS. The OP-15 contract guarantees that key is
+// always present, so the check can no longer fail at all. It also never looks at the screen,
+// which is where "says loudly" would have to happen.
+//
+// This asserts the property where it lives: with an unreachable ship in the fleet, the console
+// must SHOW it — an alert, an honest badge, and a heading that does not claim a confident count.
+function unreachableCheck(ctx) {
+  const out = [];
+  const bad = (detail, sel = '#questionsview') => out.push({ kind: 'unreachable-ux', sel, text: '', detail });
+  const txt = (el) => (el ? (el.textContent || '').trim() : '');
+  const dark = [...document.querySelectorAll('.ship')].filter((c) => /LINK LOST|UNPAIRED|DARK/i.test(txt(c)));
+  // NON-VACUITY: this can only speak if the fixture actually produced an unreachable ship.
+  if (!(ctx.built && ctx.built.unreachable)) { bad('FIXTURE DRIFT, not a render bug: the fixture built no unreachable ship, so this run could not test whether the console says so'); return out; }
+  if (!dark.length) { bad('the fixture built an unreachable ship but NO card on the wall reads as unreachable'); return out; }
+  // 1. an alert is RENDERED (the server writes them for exactly this; they were discarded unread until #379)
+  const alerts = [...document.querySelectorAll('#qalerts .qalert')];
+  const alertsBox = document.getElementById('qalerts');
+  if (!alerts.length) bad('a ship is unreachable and the inbox shows NO alert');
+  else if (alertsBox && alertsBox.hidden) bad('the alert exists in the DOM but the container is hidden');
+  else if (!/unreachable/i.test(alerts.map(txt).join(' '))) bad(`an alert renders but does not say what is wrong: "${txt(alerts[0]).slice(0, 80)}"`);
+  // 2. the inbox heading does NOT state a confident count while a ship cannot be read
+  const head = txt(document.querySelector('#questionsview .secthead, #questionsview h2, #inboxhead'));
+  if (head && !/at least|unreadable|\?/i.test(head)) bad(`the inbox heading reads "${head}" — a confident count while ${dark.length} ship(s) cannot be read`);
+  // 3. the unreachable ship's own card says its question count is unknown
+  const badge = dark[0].querySelector('.qbadge.unknown');
+  if (!badge) bad(`the unreachable ship's card shows no unknown-count badge (card reads "${txt(dark[0]).slice(0, 70)}")`);
+  // 4. THE CONTROL. A ship that IS reachable must not be dressed as unreachable, or this
+  //    passes on a console that shouts about everything — the mirror of a check that passes
+  //    because a key name matched.
+  const healthy = [...document.querySelectorAll('.ship')].filter((c) => !/LINK LOST|UNPAIRED|DARK/i.test(txt(c)));
+  const wrong = healthy.filter((c) => c.querySelector('.qbadge.unknown') && !c.querySelector('.notrep'));
+  if (!healthy.length) bad('no reachable ship in the fixture — the control could not run');
+  if (wrong.length) bad(`${wrong.length} REACHABLE ship(s) carry an unknown-count badge — the console is crying wolf`);
+  return out;
+}
+
 // A FAKE PANE SOCKET, so the headless-projection capability can be tested with actual bytes.
 //
 // The gate's fixture stubs `window.fetch` and NOTHING else — no WebSocket — so not one byte of
@@ -772,7 +846,8 @@ async function main() {
     // fleet; the "state" is whatever that page shows
     const states = MOCKUP ? ['mockup'] : LIVE ? ['live'] : STATES;
     for (const state of states) {
-      const P = MOCKUP ? { termCols: TERMCOLS } : LIVE ? { live: true, termCols: TERMCOLS } : { ...fleets(state), termCols: TERMCOLS };
+      const F = MOCKUP || LIVE ? null : fleets(state);
+      const P = MOCKUP ? { termCols: TERMCOLS } : LIVE ? { live: true, termCols: TERMCOLS } : { ...F, termCols: TERMCOLS };
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
       const { sessionId: S } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
       await browser.send('Page.enable', {}, S);
@@ -846,6 +921,9 @@ async function main() {
           const vis = await evalIn(browser, S, `(${visibilityCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
           for (const f of vis) all.push({ ...f, tier: `${theme}/${width}/${state}` });
           findings.push(...vis);
+          const unreach = await evalIn(browser, S, `(${unreachableCheck.toString()})(${JSON.stringify({ width, theme, state, built: (F && F.built) || {} })})`);
+          for (const f of unreach) all.push({ ...f, tier: `${theme}/${width}/${state}` });
+          findings.push(...unreach);
           const headless = await evalIn(browser, S, `(${headlessCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
           for (const f of headless) all.push({ ...f, tier: `${theme}/${width}/${state}` });
           findings.push(...headless);
