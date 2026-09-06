@@ -20,9 +20,21 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import glob, json, sys, os
-ROOT = '/home/reviewer/src/nostromo-observer'
-arts = sorted(glob.glob(f'{ROOT}/reports/orchestrator/aws-orphan-sweep-*.json') +
-              glob.glob(f'{ROOT}/reports/orchestrator/aws-no-paid-run-attestation-*.json'))
+# The live AWS artifacts are in the CONTROLLER repo's reports/orchestrator (the
+# worker-clone copy is gitignored/stale). Derive it dynamically — NEVER a hardcoded
+# login (was `/home/reviewer/...`, unreadable from any other login). Override with
+# $NOSTROMO_CONTROLLER_REPO; default to $HOME/src/nostromo-observer
+# (login-portable — each login's own controller repo).
+ROOT = os.environ.get('NOSTROMO_CONTROLLER_REPO') or os.path.join(
+    os.path.expanduser('~'), 'src', 'nostromo-observer')
+ORCH = os.path.join(ROOT, 'reports', 'orchestrator')
+if not os.path.isdir(ORCH):
+    print(f"CHECK_BROKEN: reports dir not found at {ORCH} (ROOT={ROOT}). A gate that cannot "
+          f"reach the artifacts cannot attest anything — set $NOSTROMO_CONTROLLER_REPO to the "
+          f"controller repo. Never a silent clean.", file=sys.stderr)
+    sys.exit(2)
+arts = sorted(glob.glob(f'{ORCH}/aws-orphan-sweep-*.json') +
+              glob.glob(f'{ORCH}/aws-no-paid-run-attestation-*.json'))
 if not arts:
     print("CHECK_BROKEN: no aws-orphan-sweep-*.json or aws-no-paid-run-attestation-*.json — absence is NOT "
           "proof no paid run occurred (run 1 missed 6 orphaned instances that way). Produce a positive "
