@@ -178,6 +178,36 @@ def analyze(path: pathlib.Path):
         if target:
             closures_by_reason.setdefault(target, []).append(f)
 
+    def is_closure_row(f):
+        """A closure marker, by the SAME predicate used to index closures above.
+
+        The exclusion below used to test only `label == "resolution"`, while the indexing
+        (line ~170) accepts any row whose reason starts with `resolved:`. The controller
+        writes closures under the WORKER's label too — e.g.
+        {label:"w3", reason:"resolved:lost_bridge_functionality"} — so such a row was
+        indexed as a closure AND then aged as if it were an open escalation. Measured
+        2026-09-07: that was 1 of the 5 rows I10 was reporting, i.e. the instrument was
+        crying wolf about its own closure marker.
+        """
+        row = f.get("row") or {}
+        label = _s_get(row, "label").lower()
+        reason = _s_get(row, "reason").lower().strip()
+        return label == "resolution" or reason.startswith("resolved:")
+
+    def closure_reason_ok(f):
+        """A closure only counts if it says WHY.
+
+        Applies to the EXPLICIT shape only (`state`/`closes`, written by
+        nostromo-escalation-close.py). Legacy `resolved:<x>` rows predate the field and are
+        honoured as before, so this tightens the rule going forward without invalidating
+        history. A new-shape closure with an empty reason closes NOTHING — the escalation
+        stays open and keeps being reported, which is the point.
+        """
+        row = f.get("row") or {}
+        if "state" not in row and "closes" not in row:
+            return True                      # legacy closure; unchanged
+        return bool(_s_get(row, "close_reason").strip())
+
     def resolution_of(f):
         """None if open, else a short string naming which rule closed it."""
         row = f.get("row")
@@ -188,6 +218,8 @@ def analyze(path: pathlib.Path):
         for later in closures_by_reason.get(f["key"][1], ()):
             if later["idx"] <= f["idx"]:
                 continue
+            if not closure_reason_ok(later):
+                continue        # a closure with no reason closes nothing
             if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
                 continue
             return "resolution-row"
@@ -215,8 +247,17 @@ def analyze(path: pathlib.Path):
     # original, 0 orphans — an instrument bug, not a data problem.)
     resolved_reasons = {}
     orphan_resolutions = []
+    n_unreasoned_closures = 0
     for f in facts:
         if not f["ok"] or _s_get(f["row"], "label").lower() != "resolution":
+            continue
+        if not closure_reason_ok(f):
+            # THE GUARD MUST HOLD ON EVERY PATH. There are two ways a closure can reach an
+            # escalation — this `resolved_reasons` index and `resolution_of`'s
+            # `closures_by_reason` — and applying the "say why" rule to only one of them
+            # left an unreasoned closure still closing things through the other. Caught by
+            # PROOF 3 of the lifecycle proof, which is exactly what it is for.
+            n_unreasoned_closures += 1
             continue
         reason = _s_get(f["row"], "reason").lower().strip()
         target = reason.split("resolved:", 1)[-1].strip() if "resolved:" in reason else reason
@@ -235,18 +276,34 @@ def analyze(path: pathlib.Path):
             orphan_resolutions.append(target)
 
     findings, n_resolved, n_open_young, n_resolution_rows = [], 0, 0, 0
+    n_superseded = 0
     for f in facts:
         if not f["ok"]:
             continue
-        if _s_get(f["row"], "label").lower() == "resolution":
+        if is_closure_row(f):
             n_resolution_rows += 1
-            continue  # never age a resolution
+            continue  # never age a closure marker, whatever label it carries
         if _s_get(f["row"], "reason").lower().strip() in resolved_reasons:
             n_resolved += 1
             continue
         if resolution_of(f) is not None:
             n_resolved += 1
             continue
+        # SUPERSEDED BY A LATER INSTANCE. A recurring machine escalation — the
+        # intent-ledger writes one every tick its verdict is non-zero — describes a
+        # CONDITION, not an incident. Ageing every past instance turns one live condition
+        # into N aged rows and makes the alarm unreadable, which is how it became
+        # background noise. Only the LATEST open instance of a kind is unattended; the
+        # earlier ones have been re-measured. Counted and reported, never hidden.
+        later_same = [
+            g for g in groups.get(f["key"], ())
+            if g["idx"] > f["idx"]
+            and not (f["ts"] is not None and g["ts"] is not None and g["ts"] < f["ts"])
+        ]
+        if later_same:
+            n_superseded += 1
+            continue
+
         age_h = f["age_h"]
         if age_h is None:
             continue  # undateable: cannot prove it is past threshold; counted below
@@ -269,6 +326,8 @@ def analyze(path: pathlib.Path):
         "hours": hours,
         "n_resolved": n_resolved,
         "n_open_young": n_open_young,
+        "n_superseded": n_superseded,
+        "n_unreasoned_closures": n_unreasoned_closures,
         "undated": undated,
     }
 

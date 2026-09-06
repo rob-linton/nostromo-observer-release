@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
+  printf "%s\n" 'This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.' >&2
+  return 78 2>/dev/null || exit 78
+fi
+
+# nostromo-escalation-lifecycle-proof.sh — prove I10 and the close CLI can FAIL.
+#
+# I10 went red for months and the red became background noise. Before anyone trusts the new
+# green, each of these must be shown to work in the failing direction too:
+#
+#   an UNATTENDED aged row must FAIL
+#   a PROPERLY CLOSED one must NOT
+#   a row closed with an EMPTY REASON must FAIL (a closure with no reason closes nothing)
+#   ZERO rows is NOT a pass — it means the input dried up or the path moved
+#   a CLOSURE MARKER must never be aged as if it were an escalation
+#   an earlier instance SUPERSEDED by a later one must not be counted N times
+#
+# Fixtures only, in a temp dir. The live escalations log is read for a hash and asserted
+# byte-identical at the end. Exit codes are captured with $? DIRECTLY — never through a
+# pipe, which reports the pipe's status.
+#
+# Usage: bash /home/reviewer/src/cso-w6/bin/nostromo-escalation-lifecycle-proof.sh
+
+set -uo pipefail
+
+REPO=/home/reviewer/src/cso-w6
+I10="$REPO/bin/nostromo-instrument-escalation-aging.py"
+CLOSE="$REPO/bin/nostromo-escalation-close.py"
+LIVE=/home/reviewer/src/nostromo-observer/reports/orchestrator/escalations.jsonl
+
+PASS=0; FAIL=0
+c_ok()   { printf '  \033[32mPASS\033[0m  %s\n' "$1"; PASS=$((PASS + 1)); }
+c_bad()  { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; FAIL=$((FAIL + 1)); }
+c_info() { printf '        %s\n' "$1"; }
+hdr()    { printf '\n\033[1m=== %s ===\033[0m\n' "$1"; }
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+LIVE_SHA="$(sha256sum "$LIVE" 2>/dev/null | awk '{print $1}')"
+
+# A fixture reports dir with an escalations.jsonl built from the lines given on stdin.
+fixture() {
+  local d="$TMP/$1"; shift
+  rm -rf "$d"; mkdir -p "$d/instruments"
+  cat > "$d/escalations.jsonl"
+  printf '%s' "$d"
+}
+
+old_ts() { python3 -c "
+import datetime,sys
+print((datetime.datetime.now().astimezone()-datetime.timedelta(hours=float(sys.argv[1]))).isoformat(timespec='seconds'))
+" "$1"; }
+
+# $1 label · $2 dir · $3 expected exit · $4 substring required in output ('' to skip)
+run_i10() {
+  local label="$1" dir="$2" want="$3" needle="${4:-}" out rc
+  out="$TMP/out.txt"
+  NOSTROMO_REPORTS_DIR="$dir" NOSTROMO_INSTRUMENTS_DIR="$dir/instruments" \
+    python3 "$I10" > "$out" 2>&1
+  rc=$?                                    # measured DIRECTLY
+  if [ "$rc" -ne "$want" ]; then
+    c_bad "$label — expected exit $want, got $rc"
+    sed 's/^/        │ /' "$out" | head -4
+    return
+  fi
+  if [ -n "$needle" ] && [ "$(grep -cF -- "$needle" "$out")" -eq 0 ]; then
+    c_bad "$label — exit $rc as expected, but output never says '$needle'"
+    sed 's/^/        │ /' "$out" | head -4
+    return
+  fi
+  c_ok "$label -> exit $rc"
+  c_info "$(head -1 "$out" | cut -c1-160)"
+}
+
+AGED="$(old_ts 9)"
+RECENT="$(old_ts 0.2)"
+
+hdr "PROOF 1 — an UNATTENDED aged row must FAIL"
+D="$(fixture unattended <<EOF
+{"ts":"$AGED","pane_id":"p1","label":"w9","reason":"a_real_problem","screen_excerpt":"something needs attention"}
+{"ts":"$RECENT","pane_id":"p1","label":"w9","reason":"unrelated_recent","screen_excerpt":"fresh"}
+EOF
+)"
+run_i10 "one aged, unattended row" "$D" 1 "a_real_problem"
+
+hdr "PROOF 2 — a PROPERLY CLOSED row must NOT fail"
+D="$(fixture closed <<EOF
+{"ts":"$AGED","pane_id":"p1","label":"w9","reason":"a_real_problem","screen_excerpt":"something needs attention"}
+{"ts":"$RECENT","label":"resolution","reason":"resolved:a_real_problem","closes":"a_real_problem","state":"resolved","close_reason":"fixed by PR #999, verified on main","by":"w6","closed_at":"$RECENT"}
+{"ts":"$RECENT","pane_id":"p1","label":"w9","reason":"unrelated_recent","screen_excerpt":"fresh"}
+EOF
+)"
+run_i10 "the same row, properly closed" "$D" 0 ""
+
+hdr "PROOF 3 — a closure with an EMPTY REASON closes nothing"
+D="$(fixture emptyreason <<EOF
+{"ts":"$AGED","pane_id":"p1","label":"w9","reason":"a_real_problem","screen_excerpt":"something needs attention"}
+{"ts":"$RECENT","label":"resolution","reason":"resolved:a_real_problem","closes":"a_real_problem","state":"stood_down","close_reason":"","by":"w6","closed_at":"$RECENT"}
+{"ts":"$RECENT","pane_id":"p1","label":"w9","reason":"unrelated_recent","screen_excerpt":"fresh"}
+EOF
+)"
+run_i10 "closed with an empty reason" "$D" 1 "a_real_problem"
+D="$(fixture blankreason <<EOF
+{"ts":"$AGED","pane_id":"p1","label":"w9","reason":"a_real_problem","screen_excerpt":"needs attention"}
+{"ts":"$RECENT","label":"resolution","reason":"resolved:a_real_problem","closes":"a_real_problem","state":"stood_down","close_reason":"   ","by":"w6","closed_at":"$RECENT"}
+{"ts":"$RECENT","pane_id":"p1","label":"w9","reason":"unrelated_recent","screen_excerpt":"fresh"}
+EOF
+)"
+run_i10 "closed with a whitespace-only reason" "$D" 1 "a_real_problem"
+
+hdr "PROOF 4 — ZERO rows is NOT a pass (the input dried up)"
+D="$(fixture empty </dev/null)"
+run_i10 "an empty escalations log" "$D" 2 "0 escalation rows"
+rm -f "$TMP/missing/escalations.jsonl" 2>/dev/null; mkdir -p "$TMP/missing/instruments"
+run_i10 "no escalations log at all" "$TMP/missing" 2 ""
+
+hdr "PROOF 5 — a CLOSURE MARKER is never aged as an escalation (the live false positive)"
+# The exact shape found in the live log: a closure written under the WORKER's label, which
+# the old exclusion (label=="resolution" only) missed, so it was aged as an open row.
+D="$(fixture closuremarker <<EOF
+{"ts":"$(old_ts 10)","pane_id":"p1","label":"w3","reason":"lost_bridge_functionality","screen_excerpt":"grid missing"}
+{"ts":"$AGED","pane_id":"p1","label":"w3","reason":"resolved:lost_bridge_functionality","screen_excerpt":"STOOD DOWN on w3's verdict"}
+{"ts":"$RECENT","pane_id":"p1","label":"w9","reason":"unrelated_recent","screen_excerpt":"fresh"}
+EOF
+)"
+run_i10 "an aged closure marker under a worker label" "$D" 0 ""
+
+hdr "PROOF 6 — a recurring kind counts ONCE, not once per instance"
+D="$(fixture recurring <<EOF
+{"ts":"$(old_ts 20)","pane_id":"c","label":"intent-ledger","reason":"ledger_verdict","screen_excerpt":"verdict 1"}
+{"ts":"$(old_ts 14)","pane_id":"c","label":"intent-ledger","reason":"ledger_verdict","screen_excerpt":"verdict 2"}
+{"ts":"$(old_ts 9)","pane_id":"c","label":"intent-ledger","reason":"ledger_verdict","screen_excerpt":"verdict 3"}
+{"ts":"$RECENT","pane_id":"p1","label":"w9","reason":"unrelated_recent","screen_excerpt":"fresh"}
+EOF
+)"
+out="$TMP/rec.txt"
+NOSTROMO_REPORTS_DIR="$D" NOSTROMO_INSTRUMENTS_DIR="$D/instruments" python3 "$I10" > "$out" 2>&1
+rc=$?
+n="$(grep -c '^    - ' "$out")"
+if [ "$rc" -eq 1 ] && [ "$n" -eq 1 ]; then
+  c_ok "three instances of one live condition -> exit $rc with $n finding, not 3"
+  c_info "$(head -1 "$out" | cut -c1-160)"
+else
+  c_bad "expected exit 1 with exactly 1 finding, got exit $rc with $n"
+  sed 's/^/        │ /' "$out" | head -4
+fi
+
+hdr "PROOF 7 — the close CLI refuses an unreasoned closure"
+cp "$TMP/unattended/escalations.jsonl" "$TMP/cli.jsonl"
+before="$(sha256sum "$TMP/cli.jsonl" | awk '{print $1}')"
+python3 "$CLOSE" --file "$TMP/cli.jsonl" --match a_real_problem --state stood_down --reason "" > "$TMP/c1.txt" 2>&1
+rc=$?
+[ "$rc" -eq 2 ] && c_ok "empty --reason -> exit $rc (refused)" || c_bad "empty --reason gave exit $rc, expected 2"
+python3 "$CLOSE" --file "$TMP/cli.jsonl" --match a_real_problem --state stood_down --reason "ok" > "$TMP/c2.txt" 2>&1
+rc=$?
+[ "$rc" -eq 2 ] && c_ok "a placeholder --reason -> exit $rc (refused)" || c_bad "placeholder --reason gave exit $rc, expected 2"
+python3 "$CLOSE" --file "$TMP/cli.jsonl" --match no_such_escalation --state resolved --reason "this does not exist anywhere" > "$TMP/c3.txt" 2>&1
+rc=$?
+[ "$rc" -eq 1 ] && c_ok "a reason that matches nothing -> exit $rc" || c_bad "no-match gave exit $rc, expected 1"
+after="$(sha256sum "$TMP/cli.jsonl" | awk '{print $1}')"
+[ "$before" = "$after" ] && c_ok "and none of the refusals wrote anything" || c_bad "a refused close MODIFIED the log"
+
+hdr "PROOF 8 — the CLI closes, and I10 then goes green"
+python3 "$CLOSE" --file "$TMP/cli.jsonl" --match a_real_problem --state resolved \
+  --reason "fixed in PR #999; verified against main" --by proof > "$TMP/c4.txt" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && c_ok "a properly reasoned close -> exit $rc" || { c_bad "close gave exit $rc"; sed 's/^/        │ /' "$TMP/c4.txt" | head -4; }
+D="$TMP/cliclosed"; mkdir -p "$D/instruments"; cp "$TMP/cli.jsonl" "$D/escalations.jsonl"
+run_i10 "I10 after the CLI closed it" "$D" 0 ""
+
+hdr "LIVE LOG UNTOUCHED"
+now="$(sha256sum "$LIVE" 2>/dev/null | awk '{print $1}')"
+[ "$now" = "$LIVE_SHA" ] \
+  && c_ok "the live escalations log is byte-identical (${LIVE_SHA:0:12})" \
+  || c_bad "the live escalations log CHANGED during this run"
+
+printf '\n---- lifecycle proof: %d passed, %d failed ----\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ] || exit 1
+exit 0
