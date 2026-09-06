@@ -1,9 +1,10 @@
-// node --test: the served LOGIN page is inside the theme + responsive contract (P4-assets,
-// UX spec §9.4 item 10) and the display/body faces are self-hosted from the binary
-// (§9.4 item 7). Sibling of served_console.test.mjs — same served-surface pattern: read the
-// files the daemon embeds and assert the properties, so a merged-but-unwired asset FAILS here.
-// Every scanning assertion carries a non-vacuity floor (scanned ≥ N) so it can't pass on an
-// empty match.
+// node --test: the served LOGIN page — the first screen anyone sees — is a designed LCARS
+// welcome (operator directive 2026-09-06: "make the first registration screen more beautiful"
+// + "make the star trek theme the default"), inside the theme + responsive contract (UX spec
+// §9.4 item 10), with the display/body faces self-hosted from the binary (§9.4 item 7).
+// Sibling of served_console.test.mjs — same served-surface pattern: read the files the daemon
+// embeds and assert the properties, so a merged-but-unwired asset FAILS here. Every scanning
+// assertion carries a non-vacuity floor (scanned ≥ N) so it can't pass on an empty match.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,49 +17,99 @@ const read = (p) => readFileSync(join(here, '..', p), 'utf8');
 const login = read('login.html');
 const fontsCss = read('assets/fonts.css');
 const THEMES = ['crt', 'light', 'dark', 'lcars'];
+const head = login.slice(0, login.indexOf('<body>'));
 
 test('login.html carries the shared token contract for ALL four themes', () => {
-  assert.ok(/:root\s*\{/.test(login), 'bare :root (the crt default) token block');
+  assert.ok(/:root\s*\{/.test(login), 'bare :root (the crt block) token block');
   for (const t of ['light', 'dark', 'lcars']) {
     assert.ok(new RegExp(`:root\\[data-theme="${t}"\\]\\s*\\{`).test(login), `${t} token block`);
   }
-  // The semantic contract names (index.html's), not the old ad-hoc login palette.
-  for (const tok of ['--ground', '--surface', '--text-primary', '--accent', '--crit', '--focus-ring']) {
+  for (const tok of ['--ground', '--surface', '--text-primary', '--accent', '--crit', '--focus-ring', '--frame', '--font-display']) {
     assert.ok(login.includes(`${tok}:`), `defines ${tok}`);
   }
   assert.ok(!/color:\s*#9f9/.test(login), 'no stranded hardcoded crt hex on a rule');
 });
 
-test('login.html applies the persisted console theme (localStorage) with a crt fallback', () => {
+test('LCARS is the DEFAULT: <html data-theme="lcars"> + lcars fallback; the persisted theme still wins', () => {
+  assert.ok(/<html[^>]*\sdata-theme="lcars"/.test(login), 'the served /login starts as data-theme="lcars" (the ledger grep)');
   assert.ok(/nostromo-flag-settings/.test(login), 'reads the console settings key');
   assert.ok(/documentElement\.dataset\.theme/.test(login), 'sets [data-theme] on :root');
   for (const t of THEMES) assert.ok(login.includes(`'${t}'`), `known-theme list includes ${t}`);
-  assert.ok(/var t = 'crt'/.test(login), 'falls back to crt');
-  assert.ok(login.indexOf('dataset.theme') < login.indexOf('<body>'), 'theme is applied in <head>, before first paint');
+  assert.ok(/var t = 'lcars'/.test(login), 'falls back to lcars when nothing is persisted');
+  assert.ok(!/var t = 'crt'/.test(login), 'no longer falls back to crt');
+  assert.ok(/s\.console\.theme/.test(login) && /THEMES\.indexOf\(s\.console\.theme\)/.test(login), 'a persisted, known theme wins over the default');
+  assert.ok(head.includes('dataset.theme'), 'theme is applied in <head>, before first paint (no flash)');
 });
 
-test('login.html is responsive: 100dvh (+100vh fallback), fluid card, 44px targets, focus-visible', () => {
-  assert.ok(/min-height:\s*100vh/.test(login), '100vh fallback line');
-  assert.ok(/min-height:\s*100dvh/.test(login), '100dvh dynamic viewport');
-  assert.ok(login.indexOf('min-height: 100vh') < login.indexOf('min-height: 100dvh'), 'fallback precedes dvh (so dvh wins where supported)');
-  assert.ok(/width:\s*min\(320px,\s*calc\(100% - 32px\)\)/.test(login), 'card width min(320px, 100% - 32px)');
-  assert.ok(/min-height:\s*44px/.test(login), '44px tap targets');
-  assert.ok(/:focus-visible/.test(login), 'focus-visible ring');
-  assert.ok(!/height:\s*100vh;/.test(login.replace(/min-height:[^;]+;/g, '')), 'no fixed height:100vh (the old un-responsive rule)');
+test('the welcome composition: FLAG BRIDGE eyebrow, NOSTROMO wordmark, purpose line, LCARS elbow frame', () => {
+  assert.ok(/class="eyebrow">Flag Bridge</.test(login), 'FLAG BRIDGE eyebrow');
+  assert.ok(/<h1 class="wordmark">NOSTROMO<\/h1>/.test(login), 'NOSTROMO wordmark as the page heading');
+  assert.ok(/\[data-theme="lcars"\] \.wordmark\s*\{[^}]*font-family:\s*var\(--font-display\)/.test(login), 'wordmark in the display face under LCARS');
+  assert.ok(/Fleet console — sign in with the Flag Bridge password\./.test(login), 'one line of purpose');
+  // the elbow frame: sweep · rail · ribbon — present, LCARS-only
+  for (const c of ['sweep', 'rail', 'ribbon']) {
+    assert.ok(new RegExp(`class="${c}"`).test(login), `${c} element`);
+    assert.ok(new RegExp(`\\[data-theme="lcars"\\] \\.${c}\\s*\\{[^}]*display:\\s*flex`).test(login), `${c} shown under LCARS`);
+  }
+  assert.ok(/\.sweep, \.rail, \.ribbon \{ display: none; \}/.test(login), 'frame hidden for crt/light/dark');
+  assert.ok(/var\(--frame\)/.test(login) && /var\(--elbow\)/.test(login), 'frame uses the console tokens (--frame, --elbow)');
+  assert.ok(/class="rail" aria-hidden="true"/.test(login), 'the decorative rail is hidden from assistive tech');
 });
 
-test('login.html shows the session-expired message and restores `next` defensively', () => {
-  assert.ok(/Session expired — sign in to continue/.test(login), 'the expired message text');
+test('the password field: show/hide toggle with state, autofocus, a primary pill, 44px targets', () => {
+  assert.ok(/<input id="p" type="password"[^>]*autofocus/.test(login), 'password input autofocuses');
+  assert.ok(/autocomplete="current-password"/.test(login), 'password manager hint');
+  assert.ok(/id="togglepw"[^>]*aria-pressed="false"/.test(login), 'show/hide toggle starts unpressed');
+  assert.ok(/aria-controls="p"/.test(login), 'toggle is bound to the field');
+  assert.ok(/pw\.type = show \? 'text' : 'password'/.test(login), 'toggle flips the input type');
+  assert.ok(/setAttribute\('aria-pressed', show \? 'true' : 'false'\)/.test(login), 'toggle updates aria-pressed');
+  assert.ok(/this\.textContent = show \? 'Hide' : 'Show'/.test(login), 'toggle relabels Show ⇄ Hide');
+  assert.ok(/class="primary" id="enter" type="submit"/.test(login), 'a primary submit button');
+  assert.ok(/\[data-theme="lcars"\] \.primary\s*\{[^}]*border-radius:\s*var\(--radius-pill\)/.test(login), 'primary is a pill under LCARS');
+  const targets = login.match(/min-height:\s*4[48]px/g) || [];
+  assert.ok(targets.length >= 3, `≥3 rules reserve ≥44px targets (got ${targets.length})`); // input, toggle, primary
+});
+
+test('the message region never shifts the layout: reserved height, live region, expired + denied states', () => {
+  assert.ok(/<div class="msg" id="msg" role="status" aria-live="polite">/.test(login), 'one live message region');
+  assert.ok(/\.msg\s*\{[^}]*min-height:\s*2\.6em/.test(login), 'the region reserves two lines');
+  assert.ok(/aria-describedby="msg"/.test(login), 'the input is described by the region');
+  assert.ok(/Session expired — sign in to continue/.test(login), 'the expired notice text');
   assert.ok(/params\.get\('reason'\) === 'expired'/.test(login), 'reads ?reason=expired');
+  assert.ok(/Access denied/.test(login), 'wrong-password error text');
+  assert.ok(/setAttribute\('aria-invalid', 'true'\)/.test(login), 'wrong password marks the field invalid');
+  assert.ok(/\.msg\.err\s*\{[^}]*var\(--crit\)/.test(login) && /\.msg\.note\s*\{[^}]*var\(--warn\)/.test(login), 'error + notice colours from the tokens');
+});
+
+test('`next` is preserved defensively through the login', () => {
   assert.ok(/params\.get\('next'\)/.test(login), 'reads ?next=');
   assert.ok(/location\.href = safeNext\(\)/.test(login), 'a successful login returns to next');
   assert.ok(/\? next : '\/'/.test(login), 'falls back to / when next is absent or unsafe');
   assert.ok(/\^\\\/\(\?!\[\\\/\\\\\]\)/.test(login), 'next must be a same-origin path (rejects // and /\\)');
 });
 
+test('responsive 390→1680 with no overrun: fluid wordmark, wrapping text, fluid card, dvh, tiers, reduced motion', () => {
+  assert.ok(/\.wordmark\s*\{[^}]*font-size:\s*clamp\(28px,\s*6vw,\s*44px\)/.test(login), 'wordmark scales 28→44px with the viewport');
+  assert.ok(/\.wordmark\s*\{[^}]*overflow-wrap:\s*anywhere/.test(login), 'wordmark can wrap, never overruns');
+  assert.ok(/\.purpose\s*\{[^}]*overflow-wrap:\s*anywhere/.test(login), 'purpose line wraps');
+  assert.ok(!/white-space:\s*nowrap/.test(login), 'no nowrap anywhere (the label-overrun class)');
+  assert.ok(/width:\s*min\(440px,\s*calc\(100% - 32px\)\)/.test(login), 'card width min(440px, 100% - 32px)');
+  assert.ok(/\.field input\s*\{[^}]*min-width:\s*0/.test(login), 'the input can shrink inside the field row');
+  assert.ok(/min-height:\s*100vh/.test(login) && /min-height:\s*100dvh/.test(login), '100vh fallback + 100dvh');
+  assert.ok(login.indexOf('min-height: 100vh') < login.indexOf('min-height: 100dvh'), 'fallback precedes dvh');
+  assert.ok(/:focus-visible/.test(login), 'focus-visible ring');
+  assert.ok(/@media \(prefers-reduced-motion: reduce\)/.test(login), 'reduced-motion honoured');
+  assert.ok(/@media \(max-width: 900px\)/.test(login) && /@media \(max-width: 700px\)/.test(login), 'the ≤900 and ≤700 tiers');
+  assert.ok(/@media \(max-width: 900px\)[^@]*\.rail \{ display: none; \}/.test(login), 'the rail hides on narrow (one column)');
+  assert.ok(/@media \(max-width: 700px\)[^@]*\.sweep \.tag, \.ribbon \.sub \{ display: none; \}/.test(login), 'sweep tag + ribbon sub-line drop on phone');
+  assert.ok(!/grid-template-rows:[^;}]*var\(--sweep-h\)/.test(login), 'the sweep row is never a fixed track');
+});
+
 test('login.html links the self-hosted fonts.css and makes no third-party font request', () => {
   assert.ok(/href="\/assets\/fonts\.css"/.test(login), 'links /assets/fonts.css');
+  assert.ok(head.indexOf('/assets/fonts.css') < head.indexOf('<style>'), 'fonts link precedes the styles (fallback stack paints first, woff2 swaps in)');
   assert.ok(!/fonts\.googleapis\.com/.test(login) && !/fonts\.gstatic\.com/.test(login), 'no Google Fonts request');
+  assert.ok(/--font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif/.test(login), 'display face carries its fallback stack');
 });
 
 test('fonts.css self-hosts Antonio 400/500/600/700 + Inter 400/500/600 with font-display:swap', () => {

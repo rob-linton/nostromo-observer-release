@@ -1,18 +1,21 @@
 <!doctype html>
-<html lang="en" data-theme="crt">
+<html lang="en" data-theme="lcars">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>NOSTROMO Flag Bridge — Login</title>
-  <!-- Self-hosted display/body faces (P4-assets, UX spec §9.4 item 7): NO third-party
-       font request from the login page. Only referenced under [data-theme="lcars"]. -->
+  <title>NOSTROMO Flag Bridge — Sign in</title>
+  <!-- Self-hosted display/body faces (P4-assets #326): NO third-party font request from the
+       first screen anyone sees. The fallback stacks in the token block paint immediately;
+       the woff2 swaps in (font-display:swap). -->
   <link rel="stylesheet" href="/assets/fonts.css" />
   <style>
-    /* ============ SHARED THEME-TOKEN CONTRACT — mirrored from index.html (P4-assets, UX spec
-       §9.4 item 10). Login paints from the SAME token block as the console, selected by
-       :root[data-theme]; the theme is read from the console's persisted settings
-       (localStorage `nostromo-flag-settings` → console.theme) by the inline <script> in this
-       <head>, falling back to crt. Keep these four blocks byte-aligned with index.html. ====== */
+    /* ============ SHARED THEME-TOKEN CONTRACT — mirrored from index.html ============
+       Login paints from the SAME token block as the console, selected by :root[data-theme].
+       LCARS is the DEFAULT (operator directive 2026-09-06 "make the Star Trek theme the
+       default"): the <html> starts as data-theme="lcars" and the inline <script> in this
+       <head> keeps it unless the console's persisted settings (localStorage
+       `nostromo-flag-settings` → console.theme) name another theme — the persisted choice
+       wins. Keep these four blocks byte-aligned with index.html. ============ */
     :root {
       color-scheme: dark;
       --ground:#0b0f0b; --surface:#0d120d; --surface-raised:#101710; --surface-inset:#000;
@@ -25,11 +28,11 @@
     }
     :root[data-theme="light"] {
       color-scheme: light;
-      --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#000;
+      --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#f4f8f4;
       --edge:#b7c7b7; --edge-bright:#3a7d52; --edge-selected:#6f6;
       --text-primary:#122016; --text-secondary:#2a6a4a; --text-tertiary:#3a7d52; --text-ghost:#5a8a6a;
       --accent:#3a7d52; --on-accent:#eef2ee;
-      --ok:#9f9; --warn:#8a5a00; --crit:#a33; --offline:#5a8a6a;
+      --ok:#2e8b57; --warn:#8a5a00; --crit:#a33; --offline:#5a8a6a;
       --ok-soft:#d6ecdd; --warn-soft:#efe2c0; --crit-soft:#f0d6d6;
       --focus-ring:#3a7d52;
     }
@@ -45,97 +48,215 @@
     }
     :root[data-theme="lcars"] {
       color-scheme: dark;
-      /* shared contract tokens — LCARS value-map */
-      --ground:#000000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000000;
+      --ground:#000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000;
       --edge:#241f2b; --edge-bright:#FF9966; --edge-selected:#FFCC66;
       --text-primary:#F2E6D8; --text-secondary:#C89B7B; --text-tertiary:#C89B7B; --text-ghost:#7A6B5C;
-      --accent:#FF9966; --on-accent:#000000;
+      --accent:#FF9966; --on-accent:#000;
       --ok:#99CCFF; --warn:#FFCC66; --crit:#CC6666; --offline:#5A5A6E;
-      --ok-soft:#12202e; --warn-soft:#2a2410; --crit-soft:#2a1414;
-      --focus-ring:#99CCFF;
-      /* lcars-only presentation extras */
+      --ok-soft:#12202e; --warn-soft:#2a2410; --crit-soft:#2a1414; --focus-ring:#99CCFF;
       --frame:#FF9966; --accent-2:#CC99CC; --accent-3:#FFCC66; --accent-4:#664466;
-      --radius-pill:999px; --radius-panel:4px 22px 4px 4px; --radius-well:4px 4px 18px 4px;
+      --radius-pill:999px; --radius-panel:4px 22px 4px 4px;
       --elbow:44px; --sweep-h:56px; --rail-w:120px; --foot-h:40px;
       --font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif;
       --font-body:'Inter',system-ui,sans-serif;
-      --font-data:'IBM Plex Mono',ui-monospace,monospace;
     }
 
-    /* ---- responsive login card (§9.4 item 10): dynamic viewport height, fluid width,
-            44px tap targets, a visible focus ring ---- */
+    /* ============ BASE (every theme) ============ */
     * { box-sizing: border-box; }
+    html, body { margin: 0; }
     body {
-      font-family: ui-monospace, Menlo, monospace; background: var(--ground); color: var(--text-primary);
-      display: flex; align-items: center; justify-content: center; margin: 0; padding: 16px;
+      background: var(--ground); color: var(--text-primary);
+      font-family: ui-monospace, Menlo, monospace; font-size: 14px; line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
       min-height: 100vh;  /* fallback for browsers without dvh */
       min-height: 100dvh; /* dynamic viewport: correct under mobile URL bars */
+      display: grid; grid-template-rows: auto 1fr auto;
     }
-    form { display: flex; flex-direction: column; gap: 12px; width: min(320px, calc(100% - 32px)); }
-    h1 { font-size: 16px; letter-spacing: 2px; margin: 0 0 4px; }
-    input, button {
-      font: inherit; padding: 10px 12px; min-height: 44px; width: 100%;
-      background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent);
-    }
-    button { cursor: pointer; }
     :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
-    #notice { color: var(--warn); }
-    #notice[hidden] { display: none; }
-    #e { color: var(--crit); min-height: 1.2em; }
-    /* ---- LCARS touches — only under [data-theme="lcars"] (the other themes are unaffected) ---- */
-    [data-theme="lcars"] body { font-family: var(--font-body); }
-    [data-theme="lcars"] h1, [data-theme="lcars"] button { font-family: var(--font-display); text-transform: uppercase; letter-spacing: .08em; }
-    [data-theme="lcars"] input, [data-theme="lcars"] button { border-radius: var(--radius-pill); border: none; }
-    [data-theme="lcars"] input { background: var(--surface-raised); }
-    [data-theme="lcars"] button { background: var(--accent); color: var(--on-accent); }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+
+    /* The LCARS elbow frame (sweep · rail · ribbon) exists only under [data-theme="lcars"];
+       crt/light/dark get the centred welcome card alone. */
+    .sweep, .rail, .ribbon { display: none; }
+    main { grid-row: 2; display: flex; align-items: center; justify-content: center; padding: 16px; min-width: 0; }
+
+    /* ---------- the welcome card — a designed first screen, not a bare form ---------- */
+    .card {
+      width: min(440px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 14px;
+      background: var(--surface); border: 1px solid var(--edge); border-radius: 6px; padding: 22px 24px 20px;
+      min-width: 0;
+    }
+    .eyebrow { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--text-secondary); }
+    /* fluid wordmark: 28px on a 390 phone → 44px on a desktop; never nowrap, so it can never overrun */
+    .wordmark { margin: 0; font-size: clamp(28px, 6vw, 44px); line-height: 1.05; letter-spacing: .06em; font-weight: 700; color: var(--text-primary); overflow-wrap: anywhere; }
+    .purpose { margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+    .lbl { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-secondary); margin-top: 4px; }
+    /* password field + show/hide toggle side by side — both ≥44px targets, the input can shrink */
+    .field { display: flex; gap: 8px; min-width: 0; }
+    .field input {
+      flex: 1 1 auto; min-width: 0; width: 100%; min-height: 44px; padding: 10px 14px;
+      font: inherit; background: var(--surface-inset); color: var(--text-primary); border: 1px solid var(--accent); border-radius: 4px;
+    }
+    .field input[aria-invalid="true"] { border-color: var(--crit); }
+    .toggle {
+      flex: 0 0 auto; min-width: 64px; min-height: 44px; padding: 0 12px; font: inherit; font-size: 12px; letter-spacing: .06em; text-transform: uppercase;
+      background: var(--surface-raised); color: var(--text-secondary); border: 1px solid var(--edge); border-radius: 4px; cursor: pointer;
+    }
+    .toggle[aria-pressed="true"] { color: var(--text-primary); border-color: var(--accent); }
+    .primary {
+      width: 100%; min-height: 48px; padding: 10px 18px; font: inherit; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+      background: var(--accent); color: var(--on-accent); border: 1px solid var(--edge-bright); border-radius: 4px; cursor: pointer;
+    }
+    .primary:hover { filter: brightness(1.08); }
+    /* message region — a RESERVED two-line box, so a notice or an error never shifts the layout */
+    .msg { min-height: 2.6em; font-size: 13px; line-height: 1.3; overflow-wrap: anywhere; }
+    .msg.note { color: var(--warn); }
+    .msg.err { color: var(--crit); }
+
+    /* ---------- LCARS skin of the welcome ---------- */
+    [data-theme="lcars"] body { font-family: var(--font-body); grid-template-columns: var(--rail-w) 1fr; grid-template-areas: "sweep sweep" "rail main" "rail foot"; gap: 8px; padding: 8px; }
+    [data-theme="lcars"] main { grid-area: main; grid-row: auto; }
+    /* sweep — orange bar, rounded left end; row is auto (content height), never a fixed track */
+    [data-theme="lcars"] .sweep {
+      display: flex; grid-area: sweep; align-items: center; flex-wrap: wrap; gap: 6px 16px;
+      background: var(--frame); color: var(--on-accent); min-height: var(--sweep-h); padding: 8px 24px;
+      border-radius: calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);
+      font-family: var(--font-display); text-transform: uppercase; letter-spacing: .08em;
+    }
+    .sweep .glyph { font-size: 20px; }
+    .sweep .tag { font-size: 13px; letter-spacing: .18em; opacity: .85; }
+    .sweep .spacer { flex: 1; }
+    .sweep .swpill { background: var(--on-accent); color: var(--frame); border-radius: var(--radius-pill); padding: 6px 14px; font-size: 12px; }
+    /* rail — the vertical leg of the elbow: cap · three decorative pills · grow · cap (aria-hidden) */
+    [data-theme="lcars"] .rail { display: flex; grid-area: rail; flex-direction: column; gap: 7px; min-width: 0; }
+    .rail .cap { height: var(--elbow); background: var(--frame); border-radius: 8px 8px 0 var(--elbow); }
+    .rail .cap.bot { border-radius: 0 var(--elbow) 8px 8px; }
+    .rail .pill { min-height: 38px; padding: 10px 14px; border-radius: var(--radius-pill); background: var(--accent-3); color: var(--on-accent); font-family: var(--font-display); text-transform: uppercase; letter-spacing: .05em; font-size: 12px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .rail .pill .ix { opacity: .7; font-size: 10px; margin-left: auto; }
+    .rail .pill.p1 { background: var(--accent); } .rail .pill.p2 { background: var(--accent-2); } .rail .pill.p4 { background: var(--accent-4); color: var(--text-primary); }
+    .rail .grow { flex: 1; min-height: 24px; max-height: 40vh; background: var(--accent-4); border-radius: var(--radius-pill); }
+    /* ribbon — bottom bar */
+    [data-theme="lcars"] .ribbon {
+      display: flex; grid-area: foot; align-items: center; flex-wrap: wrap; gap: 16px; min-height: var(--foot-h); padding: 0 24px;
+      background: var(--frame); color: var(--on-accent); border-radius: 8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;
+      font-family: var(--font-display); text-transform: uppercase; letter-spacing: .06em; font-size: 12px;
+    }
+    .ribbon .spacer { flex: 1; }
+    /* the card under LCARS: an elbow-radius panel with a gold left stripe, display-face type, pills */
+    [data-theme="lcars"] .card { border: none; border-left: 8px solid var(--accent-3); border-radius: var(--radius-panel); padding: 24px 26px 22px; }
+    [data-theme="lcars"] .eyebrow { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .2em; font-size: 12px; }
+    [data-theme="lcars"] .wordmark { font-family: var(--font-display); text-transform: uppercase; letter-spacing: .08em; }
+    [data-theme="lcars"] .lbl { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .12em; }
+    [data-theme="lcars"] .field input { border: none; border-radius: var(--radius-pill); background: var(--surface-raised); padding: 10px 18px; }
+    [data-theme="lcars"] .field input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--crit); }
+    [data-theme="lcars"] .toggle { border: none; border-radius: var(--radius-pill); background: var(--accent-2); color: var(--on-accent); font-family: var(--font-display); }
+    [data-theme="lcars"] .toggle[aria-pressed="true"] { background: var(--accent-3); color: var(--on-accent); }
+    [data-theme="lcars"] .primary { border: none; border-radius: var(--radius-pill); font-family: var(--font-display); font-size: 16px; letter-spacing: .12em; }
+    [data-theme="lcars"] .msg.note { color: var(--warn); }
+
+    /* ---------- tiers (CSS px; mirror the console's gates) ---------- */
+    /* ≤900: one column — sweep / main / ribbon; the decorative rail hides (a login needs no nav band) */
+    @media (max-width: 900px) {
+      :root[data-theme="lcars"] { --sweep-h: 48px; --foot-h: 34px; }
+      [data-theme="lcars"] body { grid-template-columns: 1fr; grid-template-areas: "sweep" "main" "foot"; gap: 6px; padding: 6px; }
+      [data-theme="lcars"] .rail { display: none; }
+      [data-theme="lcars"] .sweep { border-radius: 24px 8px 8px 24px; padding: 6px 16px; }
+      [data-theme="lcars"] .ribbon { padding: 0 16px; font-size: 11px; }
+    }
+    /* ≤700 (phone): tighter card, the sweep's tag + the ribbon's sub-line drop so nothing can overrun */
+    @media (max-width: 700px) {
+      main { padding: 12px; }
+      .card { padding: 20px 18px 18px; gap: 12px; }
+      [data-theme="lcars"] .card { padding: 20px 20px 18px; }
+      .sweep .tag, .ribbon .sub { display: none; }
+    }
   </style>
   <script>
-    // Apply the console's persisted theme BEFORE first paint (no flash of the wrong theme):
-    // read the same localStorage key the console writes (app.js SETTINGS_KEY), validate the
-    // value against the known set, and fall back to crt.
+    // Apply the theme BEFORE first paint (no flash). LCARS is the default; the console's persisted
+    // choice (localStorage `nostromo-flag-settings` → console.theme, the key app.js writes) wins when
+    // it names a known theme.
     (function () {
       var THEMES = ['crt', 'light', 'dark', 'lcars'];
-      var t = 'crt';
+      var t = 'lcars';
       try {
         var s = JSON.parse(localStorage.getItem('nostromo-flag-settings') || '{}');
         if (s && s.console && THEMES.indexOf(s.console.theme) !== -1) t = s.console.theme;
-      } catch (_) { /* no / unreadable settings → crt */ }
+      } catch (_) { /* no / unreadable settings → lcars */ }
       document.documentElement.dataset.theme = t;
     })();
   </script>
 </head>
 <body>
-  <form id="f">
-    <h1>NOSTROMO FLAG BRIDGE</h1>
-    <div id="notice" role="status" hidden></div>
-    <input id="p" type="password" placeholder="console password" autofocus autocomplete="current-password" required />
-    <button type="submit">ENTER</button>
-    <div id="e" role="alert"></div>
-  </form>
+  <!-- LCARS elbow frame — sweep (top) · rail (left, decorative) · ribbon (bottom); hidden off-LCARS -->
+  <header class="sweep">
+    <span class="glyph" aria-hidden="true">◈</span>
+    <span class="tag">Fleet console</span>
+    <span class="spacer"></span>
+    <span class="swpill">Sign in</span>
+  </header>
+  <nav class="rail" aria-hidden="true">
+    <div class="cap"></div>
+    <div class="pill p1">Console <span class="ix">01</span></div>
+    <div class="pill p2">Access <span class="ix">02</span></div>
+    <div class="pill p4">Fleet <span class="ix">03</span></div>
+    <div class="grow"></div>
+    <div class="cap bot"></div>
+  </nav>
+
+  <main>
+    <form class="card" id="f" novalidate>
+      <span class="eyebrow">Flag Bridge</span>
+      <h1 class="wordmark">NOSTROMO</h1>
+      <p class="purpose">Fleet console — sign in with the Flag Bridge password.</p>
+      <label class="lbl" for="p">Console password</label>
+      <div class="field">
+        <input id="p" type="password" autocomplete="current-password" autofocus required aria-describedby="msg" />
+        <button class="toggle" id="togglepw" type="button" aria-pressed="false" aria-label="Show password" aria-controls="p">Show</button>
+      </div>
+      <button class="primary" id="enter" type="submit">Enter</button>
+      <!-- reserved two-line region: notice (expired) or error (wrong password) — never shifts the layout -->
+      <div class="msg" id="msg" role="status" aria-live="polite"></div>
+    </form>
+  </main>
+
+  <footer class="ribbon">
+    <span>Nostromo Flag Bridge</span><span class="spacer"></span><span class="sub">Fleet console</span>
+  </footer>
+
   <script>
-    // Session-expired message + `next` restore — the CLIENT half of the 401 →
-    // /login?reason=expired&next=<path> redirect (the server half lands in parallel).
-    // Defensive: `next` must be a same-origin path (a single leading "/", not "//" or "/\")
-    // or we go to "/", so a crafted link can never bounce a login to another host.
     var params = new URLSearchParams(location.search);
-    if (params.get('reason') === 'expired') {
-      var notice = document.getElementById('notice');
-      notice.textContent = 'Session expired — sign in to continue';
-      notice.hidden = false;
-    }
+    var msg = document.getElementById('msg');
+    var pw = document.getElementById('p');
+    function say(text, kind) { msg.textContent = text; msg.className = 'msg' + (kind ? ' ' + kind : ''); }
+    // Session-expired notice — the CLIENT half of the 401 → /login?reason=expired&next=<path> redirect.
+    if (params.get('reason') === 'expired') say('Session expired — sign in to continue', 'note');
+    // Show / hide the password — a real toggle with state for assistive tech.
+    document.getElementById('togglepw').addEventListener('click', function () {
+      var show = pw.type === 'password';
+      pw.type = show ? 'text' : 'password';
+      this.setAttribute('aria-pressed', show ? 'true' : 'false');
+      this.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+      this.textContent = show ? 'Hide' : 'Show';
+      pw.focus();
+    });
+    // `next` restore — defensive: must be a same-origin path (a single leading "/", not "//" or "/\")
+    // or we go to "/", so a crafted link can never bounce a login to another host.
     function safeNext() {
       var next = params.get('next') || '';
       return /^\/(?![\/\\])/.test(next) ? next : '/';
     }
     document.getElementById('f').addEventListener('submit', async (ev) => {
       ev.preventDefault();
+      if (!pw.value) { say('Enter the Flag Bridge password.', 'err'); pw.setAttribute('aria-invalid', 'true'); pw.focus(); return; }
+      pw.removeAttribute('aria-invalid');
+      say('', '');
       const r = await fetch('/login', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ password: document.getElementById('p').value }),
+        body: JSON.stringify({ password: pw.value }),
       });
       if (r.ok) location.href = safeNext();
-      else document.getElementById('e').textContent = 'access denied';
+      else { say('Access denied — that is not the Flag Bridge password.', 'err'); pw.setAttribute('aria-invalid', 'true'); pw.select(); }
     });
   </script>
 </body>
