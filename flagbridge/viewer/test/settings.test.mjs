@@ -4,13 +4,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SettingsModel, defaultConsoleSettings, THEMES } from '../assets/settings.mjs';
 
-test('defaults: view-safe, 5-min arm, XO confirm on, crt theme', () => {
+test('defaults: view-safe, 5-min arm, XO confirm on, LCARS theme (operator order 2026-09-06)', () => {
   const c = defaultConsoleSettings();
   assert.equal(c.globalReadOnly, false);
   assert.equal(c.armWindowMin, 5);
   assert.equal(c.xoConfirm, true);
   assert.equal(c.reducedMotion, false);
-  assert.equal(c.theme, 'crt');
+  assert.equal(c.theme, 'lcars');
+  assert.equal(THEMES[0], 'lcars', 'lcars is listed first (the default leads the picker)');
+  assert.deepEqual([...THEMES].sort(), ['crt', 'dark', 'lcars', 'light'], 'all four themes stay selectable');
+});
+
+test('a persisted theme always wins over the lcars default (existing users keep their choice)', () => {
+  const s = new SettingsModel({ console: { theme: 'crt' } });
+  assert.equal(s.console.theme, 'crt');
+  assert.equal(new SettingsModel({}).console.theme, 'lcars');
 });
 
 test('per-ship colour/nickname/read-only and local FORGET', () => {

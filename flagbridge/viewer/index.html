@@ -1,5 +1,8 @@
 <!doctype html>
-<html lang="en" data-theme="crt">
+<!-- LCARS ("Star Trek") is the DEFAULT theme (operator order 2026-09-06): the initial attribute is
+     lcars so there is no CRT flash before app.js applies a persisted choice (crt/light/dark stay
+     selectable in Settings; a persisted theme always wins). -->
+<html lang="en" data-theme="lcars">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -14,8 +17,10 @@
     /* ============ SHARED THEME-TOKEN CONTRACT (OP-4 PR-1) ============
        ONE semantic vocabulary, filled per theme; selected by :root[data-theme]. Names are the
        cross-surface contract (lcars-design-spec.json) so web + Flutter term mean the SAME token.
-       CRT-green is DEFAULT; light/dark/lcars override by VALUE. Token VALUES are frozen here —
-       OP-6 reworks only the LAYOUT that consumes them, so all 4 themes reskin one dashboard. */
+       The bare :root block holds the CRT-green values; light/dark/lcars override by VALUE, and the
+       <html data-theme> attribute (lcars by default since 2026-09-06) selects which applies. Token
+       VALUES are frozen here — OP-6 reworks only the LAYOUT that consumes them, so all 4 themes
+       reskin one dashboard. */
     :root {
       color-scheme: dark;
       --ground:#0b0f0b; --surface:#0d120d; --surface-raised:#101710; --surface-inset:#000;
@@ -73,12 +78,13 @@
     /* ============ TOP COMMAND BAR ============ */
     .cmdbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:22px;padding:12px 20px;
       background:var(--surface);border-bottom:1px solid var(--edge-bright);flex-wrap:wrap}
-    .wordmark{display:flex;align-items:baseline;gap:10px;white-space:nowrap}
+    .wordmark{display:flex;align-items:baseline;gap:10px;white-space:nowrap;min-width:0}
     .wordmark .glyph{color:var(--accent);font-size:20px}
     .wordmark .name{font-weight:700;font-size:17px;letter-spacing:.06em;color:var(--text-primary)}
     .wordmark .tier{font-size:10px;letter-spacing:.18em;color:var(--text-secondary);border:1px solid var(--edge);padding:2px 7px;border-radius:2px;text-transform:uppercase}
-    .fleet-chips{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-    .fleet-chips .chip{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-secondary)}
+    /* chips wrap BETWEEN chips (never inside one) onto a clean second row */
+    .fleet-chips{display:flex;align-items:center;gap:16px;flex-wrap:wrap;min-width:0}
+    .fleet-chips .chip{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-secondary);white-space:nowrap}
     .fleet-chips .chip b{color:var(--text-primary);font-weight:600}
     .qbadge{font-size:10.5px;font-weight:600;color:var(--on-accent);background:var(--warn);padding:1px 6px;border-radius:9px}
     .spacer{flex:1}
@@ -89,16 +95,24 @@
     a.logout{color:var(--text-secondary);text-decoration:none}
 
     /* ============ WORKSPACE GRID ============ */
-    main.workspace{display:grid;grid-template-columns:1.62fr 1fr;gap:18px;padding:20px;max-width:1760px;margin:0 auto;align-items:start}
+    /* P2 overrun sweep (measured, tools/overflow-audit.mjs): every `1fr` track is `minmax(0,1fr)`.
+       A bare 1fr is minmax(auto,1fr) — its floor is the column's MIN-CONTENT, so one unbreakable
+       thing (the 80-col xterm well, a URL in a question, a long login@host) grew the whole page to
+       622–943px and pushed everything off the right edge at 625/390px. */
+    main.workspace{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(0,1fr);gap:18px;padding:20px;max-width:1760px;margin:0 auto;align-items:start}
     /* §3.2 (R5), theme-independent: at ≤1180px the two .col wrappers dissolve so the five blocks
        become direct grid children in priority order — Wall → Inbox → Ship → Dock → Fleet Link.
        The Fleet Inbox (highest attention) lands in the first viewport, not below the drill-in. */
     @media (max-width:1180px){
-      main.workspace{grid-template-columns:1fr}
+      main.workspace{grid-template-columns:minmax(0,1fr)}
       main.workspace .col{display:contents}
       #fleetview{order:1} #questionsview{order:2} #drillview{order:3} #dockview{order:4} #rosterview{order:5}
+      /* first run: with no ships the DOCK panel follows the welcome hero (ties resolve in DOM order) */
+      body.no-ships #dockview{order:1}
     }
     .col{display:flex;flex-direction:column;gap:18px;min-width:0}
+    /* flex/grid children default to min-width:auto (= their min-content) — the overrun source */
+    main.workspace > *,.col > *,.panel-b,.panel-b > *,.section-head > *{min-width:0}
     .section-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:10px;flex-wrap:wrap}
 
     /* ---------- FLEET WALL ---------- */
@@ -109,39 +123,51 @@
     .ship.stale{border-left-color:var(--warn)}
     .ship.dark{border-left-color:var(--offline);opacity:.72}
     .ship.sel{border-color:var(--edge-selected);box-shadow:0 0 0 1px var(--edge-selected)}
-    .ship .top{display:flex;align-items:center;gap:8px}
-    .ship .call{font-size:13px;letter-spacing:.05em;color:var(--text-primary);font-weight:700}
-    .ship .xo{margin-left:auto;font-size:10.5px;color:var(--text-secondary)}
-    .ship .mission{font-size:11.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .staterow{display:flex;align-items:center;gap:8px}
-    .plan-pill{font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;padding:2px 7px;border-radius:2px;border:1px solid var(--edge);white-space:nowrap}
+    .ship > *{min-width:0}
+    .ship .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .ship .call{font-size:13px;letter-spacing:.05em;color:var(--text-primary);font-weight:700;min-width:0;overflow-wrap:anywhere}
+    .ship .xo{margin-left:auto;font-size:10.5px;color:var(--text-secondary);min-width:0;overflow-wrap:anywhere;text-align:right}
+    /* the mission line WRAPS to two lines (clamped) and carries the full text as a title — never a
+       one-line ellipsis that cuts a sentence with no way to read it */
+    .ship .mission{font-size:11.5px;color:var(--text-secondary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;line-height:1.45}
+    .staterow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .staterow > *{min-width:0}
+    .plan-pill{font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;padding:2px 7px;border-radius:2px;border:1px solid var(--edge);overflow-wrap:anywhere}
     .plan-pill.flight{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
     .plan-pill.done{color:var(--ok);border-color:var(--ok);background:var(--ok-soft)}
     .plan-pill.none{color:var(--text-secondary)}
     .plan-pill.dark{color:var(--crit);border-color:var(--crit);background:var(--crit-soft)}
     .dodbar{flex:1;height:6px;background:var(--surface-inset);border:1px solid var(--edge);border-radius:3px;overflow:hidden;min-width:30px}
     .dodbar i{display:block;height:100%;background:linear-gradient(90deg,var(--edge-bright),var(--accent))}
-    .ship .metrics{display:flex;gap:14px;font-size:11px;color:var(--text-secondary)}
+    .ship .metrics{display:flex;gap:14px;font-size:11px;color:var(--text-secondary);flex-wrap:wrap}
     .ship .metrics b{color:var(--text-primary);font-weight:600}
-    .ship .foot{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--text-ghost)}
+    .ship .foot{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--text-ghost);flex-wrap:wrap}
+    .ship .foot .fmeta{min-width:0;overflow-wrap:anywhere}
     .ship .notrep{color:var(--warn)}
 
     /* ---------- PANELS (drill-in / dock / roster) ---------- */
     .panel{background:var(--surface);border:1px solid var(--edge);border-radius:5px}
     .panel-h{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge);background:var(--surface-raised);flex-wrap:wrap}
-    .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700}
-    .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700;min-width:0;overflow-wrap:anywhere}
+    .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap;min-width:0}
+    .panel-h .hmeta > *{min-width:0;overflow-wrap:anywhere}
     .panel-h .hmeta b{color:var(--text-primary)}
     .panel-b{padding:14px}
 
     .crew-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-    .crew{display:flex;align-items:center;gap:8px;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:7px 10px}
-    .crew .cname{font-weight:600;color:var(--text-primary);font-size:12px}
-    .crew .cwhat{font-size:11px;color:var(--text-secondary)}
-    .crew .cmodel{font-size:10px;color:var(--text-ghost);border:1px solid var(--edge);padding:1px 5px;border-radius:2px}
+    /* a chip WRAPS its items onto lines (label keeps its natural width) rather than squeezing the
+       pane label to a few pixels beside a long topic */
+    .crew{display:flex;align-items:center;gap:6px 8px;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:7px 10px;max-width:100%;min-width:0;flex-wrap:wrap}
+    .crew > *{min-width:0}
+    .crew .cname{font-weight:600;color:var(--text-primary);font-size:12px;flex:none;max-width:100%;overflow-wrap:anywhere}
+    /* a pane's topic is a sentence: one line, ellipsis, the whole text in the title */
+    .crew .cwhat{font-size:11px;color:var(--text-secondary);max-width:34ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .crew .cmodel{font-size:10px;color:var(--text-ghost);border:1px solid var(--edge);padding:1px 5px;border-radius:2px;overflow-wrap:anywhere}
 
     /* SHIP terminal */
-    #shipterm{background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px;min-height:200px;padding:6px}
+    /* the xterm well is sized to its column (cols are re-fit in app.js) — never the page's min-width */
+    #drillship,#shipterm{min-width:0;max-width:100%}
+    #shipterm{background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px;min-height:200px;padding:6px;overflow:hidden}
     .shipbar{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
     .shipbar select,.shipbar button{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:11px;border-radius:2px;padding:3px 8px}
     #shipdot{font-size:10.5px;color:var(--text-secondary)}
@@ -156,15 +182,18 @@
     #ctlarm.armed{color:var(--ok);border-color:var(--edge-selected)}
     #ctlsend{background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:8px 16px}
     .ctlkeys{display:flex;gap:6px}
-    #ctlnote{flex-basis:100%;color:var(--text-secondary);min-height:1em;font-size:11.5px}
+    #ctlnote{flex-basis:100%;color:var(--text-secondary);min-height:1em;font-size:11.5px;overflow-wrap:anywhere}
     #ctlnote.err{color:var(--crit)}
+    .ctlpanel.viewonly{overflow-wrap:anywhere}
+    .ctlpanel select{max-width:100%;min-width:0}
     body.read-only .ctlpanel:not(.viewonly){opacity:.5}
 
     /* feeds */
-    .feeds{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
-    @media (max-width:640px){.feeds{grid-template-columns:1fr}}
-    .feed{background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px}
-    .feed .fh{padding:7px 11px;border-bottom:1px solid var(--edge);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary);display:flex;justify-content:space-between}
+    .feeds{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin-top:12px}
+    @media (max-width:640px){.feeds{grid-template-columns:minmax(0,1fr)}}
+    .feed{background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;min-width:0}
+    .feed .fh{padding:7px 11px;border-bottom:1px solid var(--edge);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary);display:flex;justify-content:space-between;gap:8px}
+    .feed .fh > *{min-width:0}
     .feed .fb{list-style:none;margin:0;padding:8px 11px;font-size:11px;color:var(--text-secondary);max-height:170px;overflow:auto}
     .actrow,.busrow{padding:2px 0;overflow-wrap:anywhere}
     .actrow .actpane{color:var(--text-primary)}
@@ -176,44 +205,68 @@
     .qcard.high{border-top-color:var(--crit)}
     .qcard + .qcard{margin-top:14px}
     .qhdr{display:flex;align-items:center;gap:8px;padding:10px 14px 0;font-size:11px;color:var(--text-secondary);flex-wrap:wrap}
+    .qhdr > *{min-width:0;overflow-wrap:anywhere}
+    .qhdr .age{white-space:nowrap}
     .ship-tag{font-size:10px;letter-spacing:.05em;color:var(--text-primary);border:1px solid var(--edge);padding:1px 6px;border-radius:2px}
     .sev{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:1px 7px;border-radius:2px}
     .sev.high{color:var(--crit);border:1px solid var(--crit);background:var(--crit-soft)}
     .sev.routine{color:var(--text-secondary);border:1px solid var(--edge)}
     .qhdr .age{margin-left:auto;color:var(--text-ghost)}
-    .qtext{padding:8px 14px 4px;font-size:14.5px;font-weight:600;color:var(--text-primary);line-height:1.4}
-    .qcontext{padding:2px 14px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6;max-width:64ch}
-    .qopts{display:flex;flex-direction:column;gap:7px;padding:0 14px 12px}
-    .qopt{display:flex;gap:10px;align-items:flex-start;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:9px 11px;cursor:pointer}
+    .qtext{padding:8px 14px 4px;font-size:14.5px;font-weight:600;color:var(--text-primary);line-height:1.4;overflow-wrap:anywhere}
+    .qcontext{padding:2px 14px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6;max-width:64ch;overflow-wrap:anywhere}
+    .qopts{display:flex;flex-direction:column;gap:7px;padding:0 14px 12px;min-width:0}
+    .qopt{display:flex;gap:10px;align-items:flex-start;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:9px 11px;cursor:pointer;min-width:0}
+    .qopt > span{min-width:0}
     .qopt:hover{border-color:var(--edge-bright)}
     .qopt input{margin:3px 0 0;accent-color:var(--accent);flex:none;width:auto}
     .qopt:has(.rec){border-color:var(--ok);background:var(--ok-soft)}
-    .qoptlabel{font-size:12.5px;color:var(--text-primary);font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-    .qopt .rec{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--on-accent);background:var(--accent);padding:2px 6px;border-radius:2px}
-    .qopt .qeff{display:block;font-size:11.5px;color:var(--text-secondary);line-height:1.5;margin-top:2px}
+    .qoptlabel{font-size:12.5px;color:var(--text-primary);font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
+    .qopt .rec{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--on-accent);background:var(--accent);padding:2px 6px;border-radius:2px;white-space:nowrap}
+    .qopt .qeff{display:block;font-size:11.5px;color:var(--text-secondary);line-height:1.5;margin-top:2px;overflow-wrap:anywhere}
     .qopt.qelse .qoptlabel{color:var(--text-secondary)}
     .qfree{width:100%;box-sizing:border-box;background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:9px;font:inherit;font-size:12.5px;margin:0 14px 12px;width:calc(100% - 28px)}
-    .qopts button{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:8px 18px}
+    /* the Answer / CONFIRM · <label> button wraps its text rather than running out of the card */
+    .qopts button{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:8px 18px;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left}
 
     /* ---------- DOCK ---------- */
-    form.dock{display:flex;flex-direction:column;gap:9px}
+    form.dock{display:flex;flex-direction:column;gap:12px;min-width:0}
     /* V4: dock inputs are constrained to their column (the unbounded endpoint input was the
        horizontal-scroll source at narrow widths). */
-    form.dock input{background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:8px 11px;font:inherit;font-size:12.5px;width:100%;min-width:0;box-sizing:border-box}
-    #dockpreview{border:1px dashed var(--edge-bright);border-radius:3px;padding:8px 10px;display:grid;gap:6px}
+    form.dock input{background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:9px 12px;font:inherit;font-size:13px;width:100%;min-width:0;box-sizing:border-box}
+    form.dock input[aria-invalid="true"]{border-color:var(--crit);box-shadow:0 0 0 1px var(--crit)}
+    /* P2 registration: labelled fields with real helper text (what the code is, where it comes from) */
+    .field{display:grid;gap:5px;min-width:0}
+    .field .fl{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);display:flex;gap:8px;align-items:baseline}
+    .field .fl .opt{font-size:10px;letter-spacing:.08em;color:var(--text-ghost);text-transform:none}
+    .field .fh{font-size:11.5px;color:var(--text-ghost);line-height:1.5;overflow-wrap:anywhere}
+    .field .fh code{font-size:11.5px;color:var(--text-secondary);background:var(--surface-inset);border:1px solid var(--edge);border-radius:3px;padding:0 5px;overflow-wrap:anywhere}
+    /* VERIFY → DOCK as visible progress: code · verify · dock, the current step lit, done steps ticked */
+    .dockprog{list-style:none;margin:0;padding:0;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+    .dockprog li{font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--text-ghost);border:1px solid var(--edge);border-radius:999px;padding:2px 9px;white-space:nowrap}
+    .dockprog li.on{color:var(--on-accent);background:var(--accent);border-color:var(--accent)}
+    .dockprog li.done{color:var(--ok);border-color:var(--ok)}
+    .dockprog li.done::before{content:"✓ "}
+    .dockprog li.err{color:var(--crit);border-color:var(--crit)}
+    #dockpreview{border:1px solid var(--ok);border-radius:4px;padding:10px 12px;display:grid;gap:8px;background:var(--ok-soft)}
     /* C1: `display:grid` above defeated the `hidden` attribute — the preview box was ALWAYS visible. */
     #dockpreview[hidden]{display:none}
     #dockpreview label{display:grid;gap:4px}
-    #dockmeta{color:var(--text-secondary);font-size:11px}
-    #dockmsg{color:var(--crit);min-height:1em;font-size:11.5px}
-    #dockbtn{background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--text-primary);border-radius:3px;padding:9px;text-transform:uppercase;font-size:11.5px}
+    #dockpreview .verified{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;min-width:0}
+    #dockpreview .vk{color:var(--ok);font-weight:700;letter-spacing:.06em;font-size:12px;white-space:nowrap}
+    #dockmeta{color:var(--text-secondary);font-size:11.5px;overflow-wrap:anywhere;min-width:0}
+    #dockmsg{color:var(--text-secondary);min-height:1em;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+    #dockmsg.err{color:var(--crit)}
+    #dockmsg.ok{color:var(--ok)}
+    #dockbtn{background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--text-primary);border-radius:3px;padding:10px;text-transform:uppercase;font-size:12px;letter-spacing:.08em;font-weight:700}
+    #dockbtn.go{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
 
     /* ---------- ROSTER / BUS ---------- */
     .roster ul{list-style:none;margin:0;padding:0}
-    .roster li{display:flex;align-items:center;gap:9px;padding:6px 14px;border-bottom:1px solid var(--edge);font-size:11.5px}
+    .roster li{display:flex;align-items:center;gap:9px;padding:6px 14px;border-bottom:1px solid var(--edge);font-size:11.5px;flex-wrap:wrap}
+    .roster li > *{min-width:0}
     .roster li:last-child{border-bottom:none}
-    .roster .rname{font-weight:600;color:var(--text-primary)}
-    .roster .rmeta{margin-left:auto;color:var(--text-ghost);font-size:10.5px}
+    .roster .rname{font-weight:600;color:var(--text-primary);overflow-wrap:anywhere}
+    .roster .rmeta{margin-left:auto;color:var(--text-ghost);font-size:10.5px;overflow-wrap:anywhere;text-align:right}
     .buslog{padding:8px 14px;font-size:10.5px;color:var(--text-ghost);max-height:110px;overflow:auto;border-top:1px solid var(--edge)}
     .buslog .busrow code{color:var(--text-secondary)}
 
@@ -256,7 +309,9 @@
     /* §3.1 (R1): the sweep row is `auto` (content height), never the fixed 56px — a wrapped
        header pushes the workspace DOWN instead of painting over the FLEET WALL heading. */
     /* V6: 100dvh so a mobile toolbar never leaves a dead band; the page (not a nested pane) scrolls. */
-    [data-theme="lcars"] body{display:grid;grid-template-columns:var(--rail-w) 1fr;grid-template-rows:auto 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;min-height:100dvh;font-family:var(--font-body)}
+    /* P2: the rail column grows to its widest pill (max-content) so a label can NEVER clip, whatever
+       face renders it; the main column is minmax(0,1fr) so content can't widen the page. */
+    [data-theme="lcars"] body{display:grid;grid-template-columns:minmax(var(--rail-w),max-content) minmax(0,1fr);grid-template-rows:auto 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;min-height:100dvh;font-family:var(--font-body)}
     [data-theme="lcars"] .cmdbar{grid-area:sweep;position:static;background:var(--frame);color:var(--on-accent);border:none;border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);min-height:var(--sweep-h);padding:8px 24px;row-gap:6px}
     [data-theme="lcars"] .cmdbar .wordmark .name,[data-theme="lcars"] .cmdbar .wordmark .glyph{color:var(--on-accent)}
     [data-theme="lcars"] .cmdbar .wordmark .name{font-family:var(--font-display);text-transform:uppercase}
@@ -268,13 +323,15 @@
     [data-theme="lcars"] #lcars-rail{grid-area:rail;display:flex;flex-direction:column;gap:7px;min-width:0}
     [data-theme="lcars"] .lc-cap{height:var(--elbow);background:var(--frame);border-radius:8px 8px 0 var(--elbow)}
     [data-theme="lcars"] .lc-cap.bot{border-radius:0 var(--elbow) 8px 8px}
-    [data-theme="lcars"] .lc-pill{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;text-align:right;text-decoration:none;padding:12px 14px;border-radius:var(--radius-pill);min-height:38px;display:flex;align-items:center;justify-content:flex-end;gap:8px}
+    [data-theme="lcars"] .lc-pill{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;text-align:right;text-decoration:none;padding:12px 14px;border-radius:var(--radius-pill);min-height:38px;display:flex;align-items:center;justify-content:flex-end;gap:8px;white-space:nowrap}
     [data-theme="lcars"] .lc-pill.p1{background:var(--accent)}
     [data-theme="lcars"] .lc-pill.p2{background:var(--accent-2)}
     [data-theme="lcars"] .lc-pill:hover{filter:brightness(1.12)}
     [data-theme="lcars"] .lc-grow{flex:1;background:var(--accent-4);border-radius:var(--radius-pill);min-height:24px}
     [data-theme="lcars"] .lc-brand{writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.35em;font-size:13px;padding:16px 0;border-radius:var(--radius-pill)}
-    [data-theme="lcars"] #lcars-foot{grid-area:foot;background:var(--frame);color:var(--on-accent);min-height:var(--foot-h);border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;display:flex;align-items:center;gap:18px;padding:0 24px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:12px}
+    /* the ribbon wraps BETWEEN its labels, never mid-word */
+    [data-theme="lcars"] #lcars-foot{grid-area:foot;background:var(--frame);color:var(--on-accent);min-height:var(--foot-h);border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;display:flex;align-items:center;gap:18px;padding:0 24px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:12px;flex-wrap:wrap;min-width:0}
+    [data-theme="lcars"] #lcars-foot span{white-space:nowrap}
     [data-theme="lcars"] #lcars-foot .sp{flex:1}
     [data-theme="lcars"] footer.credit{display:none}
     [data-theme="lcars"] .panel,[data-theme="lcars"] .qcard,[data-theme="lcars"] .ship{border-radius:var(--radius-panel)}
@@ -295,20 +352,23 @@
     /* compact tier 901–1180: narrower rail, smaller pills, no brand */
     @media (min-width:901px) and (max-width:1180px){
       :root[data-theme="lcars"]{--rail-w:96px;--elbow:32px}
-      [data-theme="lcars"] .lc-pill{font-size:12px;padding:10px 10px}
+      /* the pill index (88/99) drops at the compact tier so SETTINGS / LOG OUT fit in any face;
+         the rail column is minmax(96px,max-content) so the longest label sizes it, never clips */
+      [data-theme="lcars"] .lc-pill{font-size:12px;padding:10px 10px;letter-spacing:.03em}
+      [data-theme="lcars"] .lc-pill .ix{display:none}
       [data-theme="lcars"] .lc-brand{display:none}
     }
     /* §3.3 (R2): narrow/phone — ONE column sweep/rail/main/foot; the rail becomes a horizontal
        sticky pill band (no caps/grow/brand); pills ≥44px touch targets. */
     @media (max-width:900px){
       :root[data-theme="lcars"]{--sweep-h:48px;--foot-h:34px}
-      [data-theme="lcars"] body{grid-template-columns:1fr;grid-template-rows:auto auto 1fr auto;grid-template-areas:"sweep" "rail" "main" "foot";gap:6px;padding:6px}
+      [data-theme="lcars"] body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto 1fr auto;grid-template-areas:"sweep" "rail" "main" "foot";gap:6px;padding:6px}
       [data-theme="lcars"] #lcars-rail{flex-direction:row;flex-wrap:wrap;gap:6px;position:sticky;top:0;z-index:40;background:var(--ground);padding:2px 0}
       [data-theme="lcars"] .lc-cap,[data-theme="lcars"] .lc-grow,[data-theme="lcars"] .lc-brand{display:none}
       [data-theme="lcars"] .lc-pill{flex:1 1 auto;width:auto;justify-content:center;min-height:44px;padding:8px 10px;font-size:12px;text-align:center}
       [data-theme="lcars"] .lc-pill .ix{display:none}
       [data-theme="lcars"] .cmdbar{border-radius:24px 8px 8px 24px;padding:6px 16px;gap:10px 14px}
-      [data-theme="lcars"] #lcars-foot{padding:0 16px;font-size:11px}
+      [data-theme="lcars"] #lcars-foot{padding:0 16px;font-size:12px}
       [data-theme="lcars"] #lcars-foot .sub{display:none}
       /* §6: ≥44px touch targets on every control */
       .qopt,.qopts button,#dockbtn,.modal-h .close,.pill-btn,#ctlarm,#ctlsend,.ctlkey,.primary{min-height:44px}
@@ -319,9 +379,19 @@
     }
     @media (max-width:700px){
       [data-theme="lcars"] .cmdbar .chip .lbl{display:none}
-      [data-theme="lcars"] .cmdbar .wordmark .tier{display:none}
+      /* every theme: the wordmark drops its tier and Settings collapses to its glyph, so crt/light/
+         dark (which keep ⚙ Settings + Log out in the sweep) also fit the two-row band at 390px */
+      .cmdbar .wordmark .tier{display:none}
+      .cmdbar #settingsbtn .lbl{display:none}
+      .cmdbar #settingsbtn{padding:6px 9px}
+      /* P2: the sweep is a deliberate TWO-ROW band — wordmark + ● link pill on row 1, the fleet chips
+         on their own full row 2 — so the collapsed pill never wraps onto a row by itself. */
+      .cmdbar{gap:8px 12px}
+      .cmdbar .fleet-chips{order:5;flex-basis:100%;gap:12px}
+      .cmdbar .spacer{order:1}
+      .cmdbar .cmd-actions{order:2}
       main.workspace{padding:10px;gap:12px}
-      .fleet-wall{grid-template-columns:1fr}
+      .fleet-wall{grid-template-columns:minmax(0,1fr)}
       /* §6 / P0.1 (6): 12px minimum text — every 9–11.5px survivor floored (probe found minFont=11). */
       .ghost-note,.eyebrow,.ship .foot,.ship .xo,.ship .mission,.ship .metrics,.ship .tnum,.feed .fh,.feed .fb,.qhdr,.roster .rmeta,.roster li,.buslog,.crew .cwhat,.crew .cmodel,
       .plan-pill,.qbadge,.ship-tag,.sev,.qopt .rec,.qopt .qeff,#shipdot,#shipscroll,.shipbar select,.shipbar button,.wall-empty .copy,.wall-empty code,.feedempty,li.feedempty,
@@ -336,21 +406,68 @@
 
     /* ===== §4 designed empty states — no "—"-only panels, no black void ===== */
     .panel{min-height:0}
-    /* V8: the hero spans the full wall (no max-width on the panel — only the lede is capped). */
-    .wall-empty{grid-column:1 / -1;padding:16px 18px;display:flex;flex-direction:column;gap:12px}
-    .wall-empty .lede{margin:0;font-size:13px;color:var(--text-secondary);line-height:1.55;max-width:64ch}
-    .wall-empty .steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
-    .wall-empty .steps li{display:flex;gap:12px;align-items:baseline;font-size:12.5px;color:var(--text-primary);line-height:1.5}
-    .wall-empty .steps .n{color:var(--accent);font-weight:700;letter-spacing:.08em;flex:none;min-width:2.2em}
-    .wall-empty code{background:var(--surface-inset);border:1px solid var(--edge);border-radius:3px;padding:2px 6px;font-size:12px;color:var(--text-primary);overflow-wrap:anywhere}
-    .wall-empty .copy{font-size:11px;padding:2px 8px;margin-left:6px;background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px}
-    .primary{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:10px 18px;letter-spacing:.05em}
-    .qempty{padding:14px;font-size:12.5px;color:var(--text-secondary);line-height:1.5;border:1px dashed var(--edge);border-radius:4px}
+    /* ===== P2 FIRST-RUN REGISTRATION (operator order 2026-09-06): the 0-ships hero is the console's
+       WELCOME, designed to the #333 login welcome — gold left stripe, elbow radius, display-face
+       eyebrow + wordmark heading, a purpose line, a 3-step registration strip, one primary action.
+       NOTE: every font-size here is ≥12px on purpose — this block sits AFTER the ≤700 block in the
+       cascade, so a smaller base size here would win over the phone floor (the old `.copy` 11px). */
+    .wall-empty{grid-column:1 / -1;padding:22px 24px 20px;display:flex;flex-direction:column;gap:14px;border-left:8px solid var(--accent);min-width:0}
+    .wall-empty .eyebrow{letter-spacing:.2em}
+    .welcome-h{font-size:26px;line-height:1.15;letter-spacing:.04em;color:var(--text-primary);font-weight:700;text-transform:uppercase;overflow-wrap:anywhere}
+    .welcome-h .hl{color:var(--accent)}
+    .wall-empty .lede{margin:0;font-size:13.5px;color:var(--text-secondary);line-height:1.6;max-width:64ch;overflow-wrap:anywhere}
+    /* the registration strip: three numbered steps side by side at desktop, stacked on narrow */
+    /* step 01 (the command) takes a FULL row so `bin/nostromo-dock.sh mint` is never squeezed behind a
+       scroller at laptop widths (review-measured: 3 equal columns hid 25–88px of it at 901–1540px);
+       02 / 03 pair beneath it */
+    .wall-empty .steps{list-style:none;margin:4px 0 0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+    .wall-empty .steps .step:first-child{grid-column:1 / -1}
+    .wall-empty .step{display:flex;gap:12px;align-items:flex-start;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:14px 14px 13px;min-width:0}
+    .wall-empty .steps .n{color:var(--accent);font-weight:700;letter-spacing:.08em;flex:none;font-size:20px;line-height:1;min-width:2em}
+    .wall-empty .sbody{display:flex;flex-direction:column;gap:7px;min-width:0}
+    .wall-empty .st{font-size:13px;font-weight:700;color:var(--text-primary);line-height:1.35;overflow-wrap:anywhere}
+    .wall-empty .sd{font-size:12px;color:var(--text-secondary);line-height:1.5;overflow-wrap:anywhere}
+    /* the docking command: a copyable code block, its COPY button a separate pill (never "mintcopy");
+       the code block is the ONE designed horizontal scroller (data-scroll="x") — it never overflows
+       the step and never wraps mid-command */
+    .wall-empty .cmdblock{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+    /* flex:0 1 auto — the command keeps its natural width and the copy pill WRAPS under it; the
+       code only scrolls when it alone is wider than the step (never at ≥390px) */
+    .wall-empty code.cmd{display:block;flex:0 1 auto;min-width:0;max-width:100%;background:var(--surface-inset);border:1px solid var(--edge);border-radius:3px;padding:7px 10px;font-size:12.5px;color:var(--text-primary);white-space:nowrap;overflow-x:auto}
+    .wall-empty .copy{flex:none;font-size:12px;padding:6px 12px;background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--text-primary);border-radius:3px;letter-spacing:.06em;white-space:nowrap}
+    .wall-empty .copy:hover{border-color:var(--accent)}
+    .welcome-actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:4px}
+    .welcome-actions .ghost-note{font-size:12px;overflow-wrap:anywhere;min-width:0}
+    .primary{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:12px 22px;letter-spacing:.08em;font-size:13px;white-space:nowrap}
+    .qempty{padding:14px;font-size:12.5px;color:var(--text-secondary);line-height:1.5;border:1px dashed var(--edge);border-radius:4px;overflow-wrap:anywhere}
     .qempty .qflag{color:var(--text-ghost);margin-right:6px}
-    li.feedempty{padding:8px 14px;font-size:11.5px;color:var(--text-ghost)}
+    li.feedempty{padding:8px 14px;font-size:12px;color:var(--text-ghost);overflow-wrap:anywhere}
+    [data-theme="lcars"] .wall-empty{border-left-color:var(--accent-3);border-radius:var(--radius-panel)}
     [data-theme="lcars"] .wall-empty .eyebrow{color:var(--accent-3)}
-    [data-theme="lcars"] .wall-empty .steps .n{font-family:var(--font-display)}
-    [data-theme="lcars"] .primary,[data-theme="lcars"] .wall-empty .copy{border-radius:var(--radius-pill)}
+    [data-theme="lcars"] .welcome-h{font-family:var(--font-display);letter-spacing:.08em;font-size:30px}
+    [data-theme="lcars"] .welcome-h .hl{color:var(--accent-3)}
+    [data-theme="lcars"] .wall-empty .step{border:none;border-radius:var(--radius-panel);border-left:4px solid var(--accent-4);background:var(--surface-raised);padding:14px 16px 13px}
+    [data-theme="lcars"] .wall-empty .steps .n{font-family:var(--font-display);color:var(--accent-3)}
+    [data-theme="lcars"] .wall-empty .st{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:14px}
+    [data-theme="lcars"] .wall-empty code.cmd{border:none;border-radius:var(--radius-pill);padding:8px 14px}
+    [data-theme="lcars"] .primary{font-family:var(--font-display);font-size:16px;letter-spacing:.12em;border:none;border-radius:var(--radius-pill)}
+    [data-theme="lcars"] .wall-empty .copy{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase}
+    /* the DOCK panel under LCARS matches the login card's fields: pill inputs, display-face labels */
+    [data-theme="lcars"] .field .fl,[data-theme="lcars"] .dockprog li{font-family:var(--font-display);letter-spacing:.12em}
+    [data-theme="lcars"] .field .fl{color:var(--accent-3)}
+    [data-theme="lcars"] form.dock input{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);padding:10px 16px}
+    [data-theme="lcars"] form.dock input[aria-invalid="true"]{box-shadow:inset 0 0 0 2px var(--crit)}
+    [data-theme="lcars"] #dockbtn{font-family:var(--font-display);font-size:14px;letter-spacing:.12em;border-radius:var(--radius-pill)}
+    [data-theme="lcars"] #dockpreview{border-radius:var(--radius-panel)}
+    /* first run — with no ships the Inbox / Ship / Fleet Link panels demote to compact single rows
+       so the registration is the focus; the DOCK panel leads the aside at desktop */
+    body.no-ships .qempty{padding:9px 12px;font-size:12px;border-style:solid}
+    body.no-ships #drillview .panel-b{display:none}
+    body.no-ships #drillview .panel-h{border-bottom:none}
+    body.no-ships #rosterview .buslog{display:none}
+    body.no-ships #rosterview li.feedempty{padding:9px 14px}
+    @media (min-width:1181px){body.no-ships aside.col #dockview{order:-1}}
+    @media (max-width:900px){.wall-empty .steps{grid-template-columns:minmax(0,1fr)}}
 
     /* ===== P1 — stop lying, stop losing work (ux-spec §5, §9.2 C2–C6, §9.4 items 1–3) ===== */
     /* (C2) derived link state on the sweep pill — LIVE / STALE ≥8 s / LINK LOST */
@@ -362,10 +479,11 @@
     /* (§5.2 / C4 / C6) answer flow + computed display states */
     .qcard.answered{border-top-color:var(--ok)}
     .qcard.withdrawn,.qcard.cleared{opacity:.75}
-    .qcard .qstate{padding:10px 14px 12px;font-size:12.5px;color:var(--text-secondary)}
+    /* an operator's own free-text answer (any unbreakable token) wraps inside the card */
+    .qcard .qstate{padding:10px 14px 12px;font-size:12.5px;color:var(--text-secondary);overflow-wrap:anywhere;min-width:0}
     .qcard .qstate b{color:var(--ok);letter-spacing:.06em}
     .qcard.withdrawn .qstate b{color:var(--text-secondary)}
-    .qcard .qerr{margin:0 14px 12px;font-size:12px;color:var(--crit)}
+    .qcard .qerr{margin:0 14px 12px;font-size:12px;color:var(--crit);overflow-wrap:anywhere}
     .qcard .qerr:empty{display:none}
     .qopts button.confirm{background:var(--warn);border-color:var(--warn);color:var(--on-accent)}
     /* (V10) labelled attention groups on the wall */
@@ -382,6 +500,22 @@
     [data-theme="lcars"] .wall-group{font-family:var(--font-display);color:var(--accent-3)}
     [data-theme="lcars"] .wall-group.needs{color:var(--warn)}
     @media (max-width:700px){.wall-group,.ship .dodtxt{font-size:12px}}
+    /* rail nav feedback (operator bug 2026-09-06): a pill click REVEALS its section — a 1.2 s outline
+       the JS toggles (no animation, so it also shows under reduced motion) — and focuses it; the
+       programmatic focus itself draws no second ring. Works whether or not the page can scroll. */
+    #fleetview.reveal,#questionsview.reveal,#drillview.reveal,#dockview.reveal{outline:2px solid var(--edge-selected);outline-offset:6px;border-radius:4px}
+    #fleetview:focus,#questionsview:focus,#drillview:focus,#dockview:focus{outline:none}
+    #fleetview.reveal:focus,#questionsview.reveal:focus,#drillview.reveal:focus,#dockview.reveal:focus{outline:2px solid var(--edge-selected)}
+    /* P2 phone tier for the welcome hero (after everything else in the cascade; all ≥12px) */
+    @media (max-width:700px){
+      .wall-empty{padding:18px 16px 16px;border-left-width:6px}
+      .welcome-h{font-size:22px}
+      [data-theme="lcars"] .welcome-h{font-size:24px}
+      .wall-empty .steps .n{font-size:18px}
+      /* (a floor, never a shrink: .ship .call is 13px and stays out of this list) */
+      .wall-empty .sd,.field .fh,.field .fh code,#dockmeta,.dockprog li,.field .fl,.field .fl .opt,.crew .cname,.crew .cwhat,.crew .cmodel,.qopt .qeff{font-size:12px}
+      .primary{white-space:normal}
+    }
   </style>
 </head>
 <body>
@@ -394,7 +528,7 @@
       <!-- P1 (C2) liveness: the dot + text are DERIVED from poll success (LIVE / STALE / LINK LOST +
            "updated Ns ago"), never hard-coded. role=status so a state flip is announced. -->
       <span class="pill-btn" id="linkpill" role="status" aria-live="polite"><span class="link-dot" id="linkdot"></span> <span id="badge">connecting…</span></span>
-      <button class="pill-btn" id="settingsbtn" type="button">⚙ Settings</button>
+      <button class="pill-btn" id="settingsbtn" type="button" aria-label="Settings">⚙ <span class="lbl">Settings</span></button>
       <a class="pill-btn logout" href="#" id="logout">Log out</a>
     </div>
   </header>
@@ -435,17 +569,31 @@
         <div id="qlist"></div>
       </div>
 
+      <!-- P2 registration: labelled fields with real helper text, VERIFY → DOCK as visible progress
+           (code · verify · dock), inline errors on the field, a live status line. -->
       <div class="panel dock" id="dockview">
-        <div class="panel-h"><span class="htitle">⚓ Dock a ship</span><span class="hmeta">code → verify → dock</span></div>
+        <div class="panel-h"><span class="htitle">⚓ Dock a ship</span><span class="hmeta"><ol class="dockprog" id="dockprog" aria-label="Docking progress"><li data-step="code" class="on">code</li><li data-step="verify">verify</li><li data-step="dock">dock</li></ol></span></div>
         <div class="panel-b">
-          <form class="dock" id="dockform">
-            <input name="code" id="dockcode" placeholder="paste docking code (nk1…)" autocomplete="off" spellcheck="false" required />
-            <input name="nickname" id="docknick" placeholder="nickname (optional)" />
+          <form class="dock" id="dockform" novalidate>
+            <label class="field" for="dockcode">
+              <span class="fl">Docking code</span>
+              <input name="code" id="dockcode" placeholder="nk1…" autocomplete="off" spellcheck="false" required aria-describedby="dockcode-help" />
+              <span class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>bin/nostromo-dock.sh mint</code> on the ship.</span>
+            </label>
+            <label class="field" for="docknick">
+              <span class="fl">Nickname <span class="opt">optional</span></span>
+              <input name="nickname" id="docknick" placeholder="e.g. RIPLEY" autocomplete="off" aria-describedby="docknick-help" />
+              <span class="fh" id="docknick-help">How this ship is labelled on the wall. Defaults to its callsign.</span>
+            </label>
             <div id="dockpreview" hidden>
-              <label>endpoint <input name="endpoint" id="dockendpoint" placeholder="host:port" /></label>
-              <div id="dockmeta"></div>
+              <div class="verified"><span class="vk">✓ Verified</span><span id="dockmeta"></span></div>
+              <label class="field" for="dockendpoint">
+                <span class="fl">Endpoint</span>
+                <input name="endpoint" id="dockendpoint" placeholder="host:port" />
+                <span class="fh">Where this console reaches the ship's broker — pre-filled from the code; change it only if the ship is reached through another address.</span>
+              </label>
             </div>
-            <div id="dockmsg"></div>
+            <div id="dockmsg" role="status" aria-live="polite"></div>
             <button id="dockbtn" type="submit" disabled>VERIFY</button>
           </form>
         </div>

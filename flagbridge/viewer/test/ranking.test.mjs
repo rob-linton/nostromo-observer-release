@@ -37,6 +37,9 @@ test('each severity tier is derived from the taxonomy', () => {
   );
 
   assert.equal(deriveSeverity({ planDone: true }), 3, 'plan done = 3 (info)');
+  // the WIRE value is `plan-done` (#327 xo enum) — the old `plan_done` never matched anything
+  assert.equal(deriveSeverity({ xo: 'plan-done' }), 3, "xo 'plan-done' (wire spelling) = 3");
+  assert.notEqual(deriveSeverity({ xo: 'plan_done' }), 3, "the underscore spelling is not a wire value and must not rank as plan done");
   assert.equal(deriveSeverity({ newConsolePaired: true }), 3, 'new console = 3');
   assert.equal(
     deriveSeverity({ workers: [{ state: 'human_typing' }] }),

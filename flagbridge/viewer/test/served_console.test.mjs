@@ -60,7 +60,8 @@ test('SETTINGS is a DISMISSABLE modal overlay, never pinned to the page', () => 
 });
 
 test('all FOUR themes reskin the one layout through the token seam', () => {
-  assert.ok(/:root\s*\{[^}]*--ground/.test(html), 'crt (default) token block');
+  assert.ok(/:root\s*\{[^}]*--ground/.test(html), 'bare :root (crt values) token block');
+  assert.ok(/<html lang="en" data-theme="lcars">/.test(html), 'the initial <html data-theme> is lcars — the default, no CRT flash');
   assert.ok(/\[data-theme="light"\]/.test(html), 'light theme');
   assert.ok(/\[data-theme="dark"\]/.test(html), 'dark theme');
   assert.ok(/\[data-theme="lcars"\]/.test(html), 'lcars theme');
@@ -140,7 +141,7 @@ test('§3.3: ≤900px LCARS is one column sweep/rail/main/foot with a horizontal
   assert.ok(/\(min-width:901px\) and \(max-width:1180px\)\{[\s\S]*?--rail-w:96px/.test(html), 'compact tier narrows the rail to 96px');
   assert.ok(/\.cmdbar \.chip \.lbl\{display:none\}/.test(html) && /class="lbl"/.test(app), 'chip word labels drop ≤700px via .lbl spans');
   assert.ok(/#lcars-foot \.sub\{display:none\}/.test(html) && /<span class="sub">/.test(html), 'footer collapses to one span ≤900px');
-  assert.ok(/\.fleet-wall\{grid-template-columns:1fr\}/.test(html), 'wall is one column ≤700px');
+  assert.ok(/\.fleet-wall\{grid-template-columns:minmax\(0,1fr\)\}/.test(html), 'wall is one column ≤700px (minmax(0,1fr): the column can never grow past the viewport)');
   // Decision recorded in §3.3: .lc-grow stays flex:1 at desktop (NOT capped).
   assert.ok(/\.lc-grow\{flex:1;/.test(html), '.lc-grow is not capped at desktop');
 });
@@ -159,8 +160,8 @@ test('§3.4: SETTINGS + LOG OUT live in the rail as pills 88/99; nav pills numbe
 });
 
 test('§4: designed empty states — hero with the REAL docking command, single NO-SHIPS chip, drill/inbox/roster empties', () => {
-  assert.ok(/function wallEmptyHtml/.test(app) && /class="wall-empty panel"/.test(app), 'the zero-ships hero renders inside #wall');
-  assert.ok(/No ships docked/.test(app) && /class="steps"/.test(app) && /id="emptydock"/.test(app), 'hero has eyebrow, steps, and the DOCK A SHIP button');
+  assert.ok(/function wallEmptyHtml/.test(app) && /class="wall-empty panel welcome"/.test(app), 'the zero-ships hero (the welcome) renders inside #wall');
+  assert.ok(/No ships docked/.test(app) && /class="steps reg"/.test(app) && /id="emptydock"/.test(app), 'hero has eyebrow, steps, and the DOCK A SHIP button');
   // The docking command is the documented ship-side mint command, not invented (DEPLOY.md:274-275).
   assert.ok(/const DOCK_CMD = 'bin\/nostromo-dock\.sh mint'/.test(app), 'step 01 uses the real `bin/nostromo-dock.sh mint`');
   assert.ok(/id="copycmd"/.test(app) && /clipboard\.writeText\(DOCK_CMD\)/.test(app), 'copy button copies the command');
@@ -272,7 +273,7 @@ test('P1 (c): api() returns {ok:false,status,error} on non-2xx/throw and every c
 test('P1 (d) I3: a non-200 /api/ships/:id renders "data unavailable (HTTP n) — retrying", keeps the selection, never a phantom', () => {
   assert.ok(/function renderDrillUnavailable/.test(app) && /data unavailable \(\$\{esc\(failText\(res\)\)\}\) — retrying/.test(app), 'the drill sub-text');
   assert.ok(/#drillsub \.unavail\{color:var\(--warn\)\}/.test(html), 'rendered in --warn');
-  assert.ok(/if \(failed\(ship\)\) \{\s*renderDrillUnavailable\(ship\);\s*return;/.test(app), 'the selection stays; nothing else renders from the failed body');
+  assert.ok(/if \(failed\(ship\)\) \{[\s\S]{0,700}?renderDrillUnavailable\(ship\);\s*return;\s*\}/.test(app), 'inside the failed() block the retry path renders the unavailable line and returns — nothing renders from the failed body');
   assert.ok(/body\.error \|\| body\.message/.test(app), "w2's {ok:false,status:404,error} body is consumed");
 });
 
@@ -306,6 +307,139 @@ test('P1 (g): auto-select the highest-attention IDENTIFIED ship; UNIDENTIFIED ·
 test('P1 (h) C5: a settings change re-renders #drillcontrol live (Global read-only takes effect immediately)', () => {
   assert.ok(/const rerenderControl = \(\) => \{[\s\S]*?controlBuiltFor = null;[\s\S]*?buildControlPanel\(selectedShip, lastShipDetail\)/.test(app), 'the control bar is rebuilt from the cached detail');
   assert.ok(/const commit = \(msg\) => \{[\s\S]*?rerenderControl\(\)/.test(app), 'every setting commit re-renders control');
+});
+
+// ===== P2 (operator orders 2026-09-06): LCARS default · first-run registration welcome · label
+// overrun sweep (measured by tools/overflow-audit.mjs; the greppable rules are pinned here).
+const settingsSrc = read('assets/settings.mjs');
+
+test('P2 (1): LCARS is the DEFAULT theme — settings.mjs literal, THEMES lcars-first, <html data-theme="lcars">, app.js fallback', () => {
+  assert.ok(/theme: 'lcars'/.test(settingsSrc), "settings.mjs default reads literally theme: 'lcars'");
+  assert.ok(/export const THEMES = \['lcars', 'crt', 'light', 'dark'\]/.test(settingsSrc), 'THEMES lists lcars first and keeps all four');
+  assert.ok(/<html lang="en" data-theme="lcars">/.test(html), 'initial attribute is lcars (no CRT flash before the persisted choice applies)');
+  assert.ok(/THEMES\.includes\(c\.theme\) \? c\.theme : 'lcars'/.test(app), 'app.js falls back to lcars, never crt');
+  assert.ok(/THEME_LABELS = \{ lcars: 'LCARS · Star Trek \(default\)', crt: 'CRT green', light: 'Light', dark: 'Dark' \}/.test(app), 'the picker still offers all four, labelled');
+  assert.ok(/\[data-theme="crt"\] body::before/.test(html), 'the CRT scanline stays scoped to crt (selectable, not default)');
+});
+
+test('P2 (2): the first-run WELCOME — display heading, purpose line, 3-step strip, separated copy pill, helper text, progress states, compact rows', () => {
+  assert.ok(/class="welcome-h">No ships docked — <span class="hl">welcome aboard<\/span><\/h2>/.test(app), 'display-face heading NO SHIPS DOCKED — WELCOME ABOARD');
+  assert.ok(/\[data-theme="lcars"\] \.welcome-h\{font-family:var\(--font-display\)/.test(html), 'heading in Antonio under LCARS');
+  assert.ok(/\.wall-empty\{[^}]*border-left:8px solid var\(--accent\)/.test(html) && /\[data-theme="lcars"\] \.wall-empty\{border-left-color:var\(--accent-3\);border-radius:var\(--radius-panel\)\}/.test(html), 'gold stripe + elbow radius like the #333 login card');
+  assert.ok(/class="lede">The Flag Bridge shows every NOSTROMO ship/.test(app), 'one-line purpose');
+  assert.ok((app.match(/<li class="step"><span class="n">0[123]<\/span>/g) || []).length === 3, 'three numbered registration steps');
+  assert.ok(/<code class="cmd" id="dockcmd" data-scroll="x">\$\{esc\(DOCK_CMD\)\}<\/code><button class="copy" id="copycmd"/.test(app), 'the command is a code block with a SEPARATE copy button');
+  assert.ok(/\.wall-empty code\.cmd\{[^}]*overflow-x:auto/.test(html) && /\.wall-empty \.cmdblock\{[^}]*gap:10px/.test(html), 'overflow-x:auto on the code block only; a gap separates the pill');
+  assert.ok(/class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>bin\/nostromo-dock\.sh mint<\/code> on the ship\./.test(html), 'docking-code helper text');
+  assert.ok(/class="fh" id="docknick-help">How this ship is labelled on the wall/.test(html), 'nickname helper text');
+  assert.ok(/id="dockprog"/.test(html) && /data-step="code"/.test(html) && /data-step="verify"/.test(html) && /data-step="dock"/.test(html), 'code · verify · dock progress strip');
+  for (const st of ["case 'verifying':", "case 'verified':", "case 'docking':", "case 'docked':", "case 'error':"]) assert.ok(app.includes(st), `dock state ${st}`);
+  assert.ok(/VERIFYING…/.test(app) && /DOCKING…/.test(app) && /DOCKED ✓/.test(app) && /setAttribute\('aria-invalid', 'true'\)/.test(app), 'visible progress labels + inline field error');
+  assert.ok(/classList\.toggle\('no-ships', !ranked\.length\)/.test(app), 'body.no-ships toggled at zero ships');
+  assert.ok(/body\.no-ships #drillview \.panel-b\{display:none\}/.test(html) && /body\.no-ships #rosterview \.buslog\{display:none\}/.test(html) && /body\.no-ships \.qempty\{/.test(html), 'Ship / Fleet Link / Inbox demote to compact rows');
+  assert.ok(/body\.no-ships aside\.col #dockview\{order:-1\}/.test(html) && /body\.no-ships #dockview\{order:1\}/.test(html), 'DOCK leads at zero ships (desktop aside + narrow tiers)');
+  assert.ok(/SHIP · NONE SELECTED/.test(app), 'the drill title the gate asserts is unchanged');
+});
+
+test('P2 (3a): overrun sweep — every 1fr track is minmax(0,1fr); flex/grid text children get min-width:0', () => {
+  assert.ok(!/grid-template-columns:1fr\b(?!\))/.test(html.replace(/minmax\(0,1fr\)/g, 'X')), 'no bare 1fr track remains');
+  assert.ok(/main\.workspace\{[^}]*grid-template-columns:minmax\(0,1\.62fr\) minmax\(0,1fr\)/.test(html), 'workspace columns');
+  assert.ok(/\[data-theme="lcars"\] body\{[^}]*grid-template-columns:minmax\(var\(--rail-w\),max-content\) minmax\(0,1fr\)/.test(html), 'lcars body: rail grows to its widest pill, main cannot widen the page');
+  for (const rule of ['main.workspace > *,.col > *,.panel-b,.panel-b > *,.section-head > *{min-width:0}', '.ship > *{min-width:0}', '.staterow > *{min-width:0}', '.qhdr > *{min-width:0', '.qopt > span{min-width:0}', '.crew > *{min-width:0}', '.roster li > *{min-width:0}', '.panel-h .hmeta > *{min-width:0', '.feed .fh > *{min-width:0}', '#drillship,#shipterm{min-width:0'])
+    assert.ok(html.includes(rule), `min-width:0 rule: ${rule}`);
+});
+
+test('P2 (3b): overrun sweep — wrap or ellipsis WITH a title; nowrap only where wrapping between items is designed', () => {
+  // every selector styled with text-overflow:ellipsis must carry a title in its app.js template
+  const ellipsisSelectors = [...html.matchAll(/\n\s*([^{\n]+)\{[^}]*text-overflow:ellipsis/g)].map((m) => m[1].trim());
+  assert.ok(ellipsisSelectors.length >= 1, `non-vacuity: found ellipsis rules (${ellipsisSelectors.join(' | ')})`);
+  for (const sel of ellipsisSelectors) {
+    const cls = sel.split(/[\s.]/).filter(Boolean).pop();
+    assert.ok(new RegExp(`class="${cls}[^"]*" title="`).test(app), `${sel} → the template emits class="${cls}" WITH a title`);
+  }
+  // the 2-line mission clamp carries its title too
+  assert.ok(/\.ship \.mission\{[^}]*-webkit-line-clamp:2/.test(html) && /class="mission" title="\$\{esc\(missionPlain\)\}"/.test(app), 'mission: 2-line clamp + title');
+  for (const rule of ['.ship .call{', '.ship .xo{', '.ship .foot .fmeta{', '.qtext{', '.qcontext{', '.qoptlabel{', '.qopt .qeff{', '.roster .rname{', '.roster .rmeta{', '.crew .cname{', '.crew .cmodel{', '.panel-h .htitle{', '#dockmsg{', '#dockmeta{', '.field .fh{', '#ctlnote{'])
+    assert.ok(new RegExp(rule.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[^}]*overflow-wrap:anywhere').test(html), `${rule} wraps (overflow-wrap:anywhere)`);
+  assert.ok(/class="fmeta">/.test(app), 'the card footer text sits in a .fmeta span');
+  assert.ok(/\.fleet-chips \.chip\{[^}]*white-space:nowrap/.test(html) && /\.fleet-chips\{[^}]*flex-wrap:wrap/.test(html), 'chips never break inside; they wrap between chips');
+  assert.ok(/\[data-theme="lcars"\] \.lc-pill\{[^}]*white-space:nowrap/.test(html), 'rail pills never wrap mid-label');
+  assert.ok(/\[data-theme="lcars"\] #lcars-foot span\{white-space:nowrap\}/.test(html) && /#lcars-foot\{[^}]*flex-wrap:wrap/.test(html), 'the ribbon wraps between labels, never mid-word');
+  assert.ok(/\.qopts button\{[^}]*white-space:normal;overflow-wrap:anywhere/.test(html), 'Answer / CONFIRM · <label> wraps instead of overrunning the card');
+  assert.ok(!/footer\.credit\{[^}]*overflow-wrap:anywhere/.test(html), 'the credit footer keeps normal word wrapping');
+});
+
+test('P2 (3c): overrun amendments — compact rail fits its labels; ≤700 two-row sweep (no lone ● pill row); .copy ≥12px cascade fix', () => {
+  const compact = html.slice(html.indexOf('@media (min-width:901px) and (max-width:1180px)'), html.indexOf('@media (max-width:900px)'));
+  assert.ok(/\[data-theme="lcars"\] \.lc-pill \.ix\{display:none\}/.test(compact), 'compact tier drops the 88/99 index so SETTINGS / LOG OUT fit');
+  assert.ok(/\.cmdbar \.fleet-chips\{order:5;flex-basis:100%/.test(at700) && /\.cmdbar \.cmd-actions\{order:2\}/.test(at700), '≤700: chips take a full second row; the ● pill stays on row 1');
+  // the cascade bug w3's gate pinned (`.wall-empty .copy{font-size:11px}` sat AFTER the ≤700 block
+  // at equal specificity and won): a base rule after that block may set <12px ONLY if a LATER
+  // ≤700 rule floors that exact selector back to 12px.
+  const after700 = html.slice(html.indexOf('@media (max-width:700px)'));
+  const floors = new Set();
+  for (const blk of after700.matchAll(/@media \(max-width:700px\)\{([\s\S]*?)\n\s*\}/g))
+    for (const r of blk[1].matchAll(/([^{}]+)\{[^}]*font-size:12px/g)) for (const s of r[1].split(',')) floors.add(s.trim());
+  const smalls = [];
+  for (const r of after700.matchAll(/\n\s*([^@{}\n][^{\n]*)\{[^}]*font-size:(\d+(?:\.\d+)?)px/g)) if (Number(r[2]) < 12) smalls.push([r[1].trim(), Number(r[2])]);
+  assert.ok(smalls.length >= 1 && floors.size >= 2, `non-vacuity: scanned ${smalls.length} sub-12px base rules against ${floors.size} phone floors`);
+  const unfloored = smalls.filter(([sel]) => !sel.split(',').every((s) => floors.has(s.trim())));
+  assert.deepEqual(unfloored, [], `every sub-12px base rule after the ≤700 block is re-floored by a later phone rule (unfloored: ${JSON.stringify(unfloored)})`);
+  assert.ok(/\.wall-empty \.copy\{[^}]*font-size:12px/.test(html), '.copy is 12px');
+  assert.ok(/function fitShipTerm/.test(app) && /shipTerm\.resize\(cols/.test(app) && /new ResizeObserver/.test(app), 'the xterm well re-fits its columns to the well (the 80-col min-content driver)');
+});
+
+test('#327 ride-alongs: undocking the SELECTED ship clears the drill (no phantom from the truthy 404 object); ship-shape conformance', () => {
+  // the drill render is gated on failed() — never on the truthiness of api()'s {ok:false,...}
+  assert.ok(/const ship = await api\(`\/api\/ships\/\$\{encodeURIComponent\(id\)\}`\);[\s\S]{0,600}if \(failed\(ship\)\) \{/.test(app), 'drill render gated on failed(ship)');
+  assert.ok(/ship\.status === 404 && !wallEls\.has\(id\)/.test(app) && /Ship undocked — select another on the Fleet Wall\./.test(app), 'a 404 for a ship the fleet no longer lists clears the drill');
+  assert.ok(/selectedShip = null;\s*renderDrillEmpty\(wallEls\.size \?/.test(app), 'the stale selection is dropped');
+  // #327 documented ship shape: health enum, xo enum incl. plan-done, identified, summary_age_ms
+  const ranking = read('assets/ranking.mjs');
+  assert.ok(/ship\.xo === 'plan-done'/.test(ranking) && !/plan_done/.test(ranking), "ranking.mjs matches the wire value 'plan-done'");
+  for (const h of ["'online'", "'degraded'", "'unpaired'"]) assert.ok(app.includes(`h === ${h}`), `healthClass handles ${h} (link-lost falls through to LinkLost)`);
+  assert.ok(/typeof s\.identified === 'boolean' \? s\.identified/.test(app) && /typeof s\.summary_age_ms === 'number'/.test(app), 'identified + summary_age_ms consumed from the row');
+});
+
+test('operator bug 2026-09-06: rail nav pills are never a silent no-op — synchronous .sel, hash sync, reveal + focus, observer defers to the click', () => {
+  const body = app.slice(app.indexOf('function initRail'), app.indexOf('// ============ wiring'));
+  assert.ok(body.length > 200, 'initRail present (non-vacuity)');
+  assert.ok(/const setSel = \(hash\) => \{/.test(body) && /p\.classList\.toggle\('sel', on\)/.test(body), 'a setSel helper toggles .sel + aria-current');
+  assert.ok(/addEventListener\('click', \(ev\) => \{\s*ev\.preventDefault\(\);\s*go\(p\.getAttribute\('href'\), true\);/.test(body), 'a pill click goes through go() synchronously');
+  assert.ok(/const go = \(hash, fromClick\) => \{[\s\S]*?setSel\(hash\);[\s\S]*?scrollIntoView\([\s\S]*?reveal\(t\);/.test(body), 'go(): .sel first, then scroll (tall case), then reveal (always)');
+  assert.ok(/const reveal = \(t\) => \{[\s\S]*?setAttribute\('tabindex', '-1'\)[\s\S]*?classList\.add\('reveal'\)[\s\S]*?t\.focus\(\{ preventScroll: true \}\)/.test(body), 'reveal(): tabindex -1, a .reveal outline, programmatic focus — visible even when nothing scrolls');
+  assert.ok(/railPickUntil = Date\.now\(\) \+ REVEAL_MS/.test(body) && /if \(Date\.now\(\) < railPickUntil\) return;/.test(body), 'the IntersectionObserver never fights a click');
+  assert.ok(/syncHash\(false\);\s*window\.addEventListener\('hashchange', \(\) => syncHash\(true\)\)/.test(body), '.sel syncs to location.hash on load and on hashchange');
+  assert.ok(/else setSel\('#fleetview'\)/.test(body), 'no hash → FLEET is current');
+  assert.ok(/const first = RAIL_ORDER\.find\(\(id\) => inView\.has\(id\)\)/.test(body), 'scroll-spy picks the FIRST in-view section in reading order (two columns can both intersect)');
+  assert.ok(/#fleetview\.reveal,#questionsview\.reveal,#drillview\.reveal,#dockview\.reveal\{outline:2px solid var\(--edge-selected\)/.test(html), 'the reveal outline is styled (JS-timed, so it shows under reduced motion too)');
+  assert.ok(/#fleetview:focus,#questionsview:focus,#drillview:focus,#dockview:focus\{outline:none\}/.test(html), 'the programmatic focus draws no second ring');
+});
+
+test('adversarial-review fixes (P2): dock progress + failure semantics, stale-response guard, timer, in-flight read-only, Copy case', () => {
+  assert.ok(/state === 'docking' \|\| state === 'dockfail' \? 2/.test(app), 'DOCKING keeps code ✓ verify ✓ (the VERIFY tick never un-ticks during the POST)');
+  assert.ok(/dockfail: 'dock'/.test(app) && /case 'dockfail':/.test(app) && /setDockPhase\('dockfail', `Couldn't dock/.test(app), 'a DOCK-step failure is its own state (the code was fine)');
+  const dockfail = app.slice(app.indexOf("case 'dockfail':"), app.indexOf("case 'error':"));
+  assert.ok(!/aria-invalid/.test(dockfail) && /dockPreview\.hidden = false/.test(dockfail) && /dockBtn\.disabled = false/.test(dockfail), 'dockfail: no aria-invalid on the code, preview kept, ⚓ DOCK stays live');
+  assert.ok(/if \(dockPhase === 'dockfail'\) \{[\s\S]*?dock\.paste\(dockCode\.value\.trim\(\)\)[\s\S]*?dockPhase = 'verified';/.test(app) && !/if \(dockPhase === 'dockfail'\) \{[\s\S]{0,400}dockEndpoint\.value =/.test(app), 'retry from dockfail re-decodes silently WITHOUT overwriting an edited endpoint');
+  assert.ok(/if \(id !== selectedShip\) return;/.test(app), 'a stale /api/ships response for a former selection never renders or clears the drill');
+  assert.ok(/let dockedTimer = null;/.test(app) && /clearTimeout\(dockedTimer\);/.test(app) && /dockedTimer = setTimeout\(/.test(app), 'the DOCKED ✓ countdown is cancellable');
+  assert.ok(/dockCode\.readOnly = inFlight;\s*dockNick\.readOnly = inFlight;/.test(app), 'fields are read-only while a verify/dock is in flight');
+  assert.ok(/textContent = 'Copied'/.test(app) && /textContent = 'Copy'\)/.test(app) && />Copy<\/button>/.test(app), 'Copy → Copied → Copy (case preserved on non-uppercase themes)');
+});
+
+test('adversarial-review fixes (CSS lens): command never squeezed, .call never shrunk, answered text wraps, ribbon 12px, two-row sweep in every theme', () => {
+  assert.ok(/\.wall-empty \.steps\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/.test(html) && /\.wall-empty \.steps \.step:first-child\{grid-column:1 \/ -1\}/.test(html), 'step 01 (the command) takes a full row; 02/03 pair beneath');
+  const floor700 = at700.match(/\.wall-empty \.sd,[^{]*\{font-size:12px\}/);
+  assert.ok(floor700 && !floor700[0].includes('.ship .call'), 'the ≤700 floor list no longer shrinks the 13px callsign');
+  assert.ok(/\.qcard \.qstate\{[^}]*overflow-wrap:anywhere/.test(html) && /\.qcard \.qerr\{[^}]*overflow-wrap:anywhere/.test(html), 'an answered/errored card wraps its own text');
+  assert.ok(/\[data-theme="lcars"\] #lcars-foot\{padding:0 16px;font-size:12px\}/.test(html), 'the LCARS ribbon is 12px on the narrow tiers (the one sub-12px phone text the gate could not see)');
+  assert.ok(/\.cmdbar \.wordmark \.tier\{display:none\}/.test(at700) && /\.cmdbar #settingsbtn \.lbl\{display:none\}/.test(at700), '≤700 every theme drops the tier and collapses ⚙ Settings to its glyph');
+  assert.ok(/id="settingsbtn" type="button" aria-label="Settings">⚙ <span class="lbl">Settings<\/span>/.test(html), 'the Settings label is a span (glyph keeps an aria-label)');
+  // the audit tool now measures what the review found it could not: a scrolling designed scroller,
+  // and an ANSWERED card with a long token
+  const tool = read('tools/overflow-audit.mjs');
+  assert.ok(/designed scroller is scrolling/.test(tool) && /async function answerCheck/.test(tool) && /\/answer\$\/\.test\(u\)\) return json\(\{ ok: true \}\)/.test(tool), 'audit: data-scroll must not scroll; the free-text answer flow is exercised');
 });
 
 test('P1 (i) §3.4: rail current-section via IntersectionObserver (.sel + aria-current); scroll honours reduced motion', () => {

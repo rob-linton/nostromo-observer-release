@@ -1,0 +1,531 @@
+#!/usr/bin/env node
+if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") {
+  throw new Error("This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.");
+}
+
+// flagbridge/viewer/tools/overflow-audit.mjs — MEASURED label-overrun / clipping audit of the
+// console TREE (no deploy, no login): serves this viewer dir statically, installs a fetch override
+// for /api/* (empty · populated · long-label STRESS fleets), drives headless Chrome over raw CDP
+// (Node ≥22 built-in WebSocket; same discovery/launch pattern as bin/flagbridge-gate.mjs) and, at
+// every width × theme × state, walks the live DOM and reports every element whose text is
+//   clipped   — overflow hidden/clip and scrollWidth/Height > client (text cut off),
+//   spill     — a text-bearing box whose rect runs past its nearest framing box (label overruns an edge),
+//   offscreen — a rect past the viewport's right edge,
+//   noTitle   — text-overflow:ellipsis actually truncating with NO title tooltip,
+//   hscroll   — the document itself scrolls horizontally.
+// Output: <out>/findings.json + findings.md (deduped by kind+selector+text, with every tier it occurs
+// in) + a PNG per tier. `[data-scroll="x"]` marks the ONE designed horizontal scroller (the docking
+// command code block) and is exempt from x-overflow checks; xterm internals are skipped.
+//
+//   node tools/overflow-audit.mjs [--out DIR] [--widths 1680,1180,900,625,390] [--themes lcars,crt]
+//        [--states empty,populated,stress] [--label before|after]
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createNet } from 'node:net';
+import { createServer as createHttp } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const VIEWER = resolve(HERE, '..');
+const argv = process.argv.slice(2);
+const arg = (k, d) => {
+  const i = argv.indexOf(k);
+  return i >= 0 && argv[i + 1] != null ? argv[i + 1] : d;
+};
+const LABEL = arg('--label', 'audit');
+const OUT = resolve(arg('--out', join(VIEWER, '..', '..', 'reports', 'orchestrator', `w4-overflow-${LABEL}`)));
+const WIDTHS = arg('--widths', '1680,1180,900,625,390').split(',').map(Number);
+const THEMES = arg('--themes', 'lcars,crt').split(',');
+const STATES = arg('--states', 'empty,populated,stress').split(',');
+const NOFONTS = argv.includes('--nofonts');
+
+// ------------------------------------------------------------------ static server
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.woff': 'font/woff', '.png': 'image/png', '.json': 'application/json' };
+function serveViewer(port) {
+  const srv = createHttp((req, res) => {
+    let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    if (p === '/' || p === '/index.html') p = '/index.html';
+    const f = resolve(VIEWER, '.' + p);
+    // --nofonts: serve an EMPTY fonts.css so the display face falls back (Antonio → system-ui) —
+    // the widest face the rail/sweep pills can ever be asked to fit.
+    if (NOFONTS && p === '/assets/fonts.css') {
+      res.writeHead(200, { 'content-type': 'text/css' });
+      res.end('/* fonts disabled by --nofonts */');
+      return;
+    }
+    if (!f.startsWith(VIEWER) || !existsSync(f)) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, status: 404, error: 'not found' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': TYPES[extname(f)] || 'application/octet-stream' });
+    res.end(readFileSync(f));
+  });
+  return new Promise((r) => srv.listen(port, '127.0.0.1', () => r(srv)));
+}
+function freePort() {
+  return new Promise((res, rej) => {
+    const s = createNet();
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => res(port));
+    });
+    s.on('error', rej);
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ------------------------------------------------------------------ chrome + cdp
+function findChrome() {
+  for (const p of [process.env.FLAGBRIDGE_GATE_CHROME, '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser']) if (p && existsSync(p)) return p;
+  return null;
+}
+async function launchChrome(bin, port, udd, extra = []) {
+  const args = ['--headless=new', `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', `--user-data-dir=${udd}`, '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars', '--window-size=1680,1050', ...extra, 'about:blank'];
+  const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (d) => (stderr += d.toString()));
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) break;
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`);
+      if (r.ok) return { child, version: await r.json() };
+    } catch {
+      /* not up */
+    }
+    await sleep(150);
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    /* ignore */
+  }
+  throw new Error(`chrome did not expose DevTools on :${port}\n${stderr.slice(-600)}`);
+}
+class Cdp {
+  constructor(ws) {
+    this.ws = ws;
+    this.id = 0;
+    this.pending = new Map();
+    this.listeners = new Map();
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : ev.data.toString());
+      if (msg.id !== undefined && this.pending.has(msg.id)) {
+        const { resolve: ok, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
+        else ok(msg.result);
+      } else if (msg.method) for (const fn of this.listeners.get(`${msg.sessionId || ''}:${msg.method}`) || []) fn(msg.params);
+    });
+  }
+  static connect(url) {
+    return new Promise((res, rej) => {
+      const ws = new WebSocket(url);
+      ws.addEventListener('open', () => res(new Cdp(ws)));
+      ws.addEventListener('error', (e) => rej(new Error(`ws error: ${e.message || e}`)));
+    });
+  }
+  send(method, params = {}, sessionId) {
+    const id = ++this.id;
+    const msg = { id, method, params };
+    if (sessionId) msg.sessionId = sessionId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify(msg));
+    });
+  }
+  on(sessionId, method, fn) {
+    const k = `${sessionId || ''}:${method}`;
+    if (!this.listeners.has(k)) this.listeners.set(k, []);
+    this.listeners.get(k).push(fn);
+  }
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+async function navigate(b, S, url) {
+  const loaded = new Promise((r) => b.on(S, 'Page.loadEventFired', () => r()));
+  await b.send('Page.navigate', { url }, S);
+  await Promise.race([loaded, sleep(15000)]);
+}
+async function evalIn(b, S, expression, awaitPromise = false) {
+  const r = await b.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, S);
+  if (r.exceptionDetails) throw new Error(`page eval failed: ${r.exceptionDetails.text || ''} ${(r.exceptionDetails.exception || {}).description || ''}`.slice(0, 600));
+  return r.result ? r.result.value : undefined;
+}
+async function waitFor(b, S, expr, ms, label) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    try {
+      if (await evalIn(b, S, `!!(${expr})`)) return;
+    } catch {
+      /* mid-nav */
+    }
+    await sleep(120);
+  }
+  throw new Error(`timeout waiting for ${label}`);
+}
+
+// ------------------------------------------------------------------ synthetic fleets
+function fleets(state) {
+  if (state === 'empty') return { fleet: { ships: [] }, questions: { open_badge: 0, questions: [] }, ships: {} };
+  const stress = state === 'stress';
+  const L = (s, long) => (stress ? long : s);
+  const ship = (i, callsign, health, st, extra = {}) => ({
+    instance_id: `iid-${callsign.toLowerCase().replace(/[^a-z0-9]/g, '')}-${i}`,
+    callsign,
+    nickname: callsign,
+    endpoint: L(`10.0.0.${10 + i}:892${i}`, `fleet-gateway-${i}.internal.example-corporation.net:892${i}`),
+    login_host: L(`developer${i}@node-0${1 + (i % 2)}`, `developer${i}@flagship-primary-0${1 + (i % 2)}.test.example.invalid`),
+    health,
+    xo: L(['busy', 'idle', 'stalled', 'parked', 'busy', 'operator'][i % 6], 'awaiting-operator-authorisation'),
+    crew: 2 + (i % 3),
+    open_questions: i < 2 ? 1 : 0,
+    plan: { name: L(`Program ${callsign}`, `Program ${callsign} — NOSTROMO v3 Phase C+D headless stream-json workers and remote bridge consolidation`), state: st, loaded: true, summary: 'A one-sentence mission summary that is long enough to wrap on a narrow card, and in the stress fleet it keeps going for a while longer than any card can show.' },
+    dod: { done: i, total: 8 },
+    steps: { shipped: 3 * i, total: 31 },
+    ...extra,
+  });
+  const ships = [
+    ship(0, L('DALLAS', 'DALLAS-LONG-CALLSIGN-ALPHA-SEVEN'), 'online', 'IN_FLIGHT'),
+    ship(1, 'KANE', 'online', 'IN_FLIGHT'),
+    ship(2, 'RIPLEY', 'degraded', 'IN_FLIGHT'),
+    ship(3, 'LAMBERT', 'online', 'COMPLETE'),
+    ship(4, 'ASH', 'dark', 'NONE', { plan: null, dod: null, steps: null }),
+    ship(5, L('PARKER', 'unreported'), 'online', 'NONE', stress ? { callsign: '', nickname: '', crew: 0, instance_id: 'iid-9f3e2a7c5d1b4e6f' } : {}),
+  ];
+  const now = Date.now();
+  const q = (id, iid, callsign, sev, question, context, options, mins) => ({ schema: 'nostromo.question/1', id, instance_id: iid, callsign, severity: sev, question, context, options, asked_at: now - mins * 60000, seq: 1, status: 'open' });
+  const questions = [
+    q(L('DALLAS-q17', 'DALLAS-LONG-CALLSIGN-ALPHA-SEVEN-q17'), ships[0].instance_id, ships[0].callsign, 'high', L('Merge #6931 before or after the cert run?', 'Merge #6931 before or after the cert run, given https://github.com/example-corporation/very-long-repository-name/pull/6931#issuecomment-2987654321 and the 47-minute queue?'), L('The cert run needs the label regex; #6931 changes it.', 'The cert run needs the label regex; #6931 changes it. Merging after avoids a re-run but the run is queued now — see /var/log/nostromo/flagbridge/cert-run-2026-09-06T19-28-00Z-extremely-long-file-name.log for the queue state.'), [
+      { key: 1, label: L('before the cert run', 'before the cert run (rebase #6931 onto main first, then re-queue the certification run with the new label regex)'), effect: L('one re-run avoided', 'one re-run avoided; the queued run is cancelled and re-queued behind the two runs already in flight'), recommended: true },
+      { key: 2, label: 'after the cert run', effect: 'one extra run' },
+    ], 38),
+    q('KANE-q9', ships[1].instance_id, 'KANE', 'routine', 'Which of the two flaky tests should be quarantined first?', 'Both fail ~1 in 5 runs; neither blocks the PR gate today.', [], 12),
+  ];
+  const detail = {};
+  for (const s of ships) {
+    const panes = s.crew ? [0, 1, 2].slice(0, s.crew).map((k) => ({ id: `p-${k}`, label: L(k ? `w${k}` : 'xo', k ? `worker-${k}-sampleproject-clone-long-label` : 'controller-xo'), role: k ? 'worker' : 'controller', topic: L(k ? 'building the PR' : 'orchestrating', 'building the flagbridge console P2 registration screen and the label-overrun sweep across every tier'), model: L('Opus 4.8', 'Claude Fable 5.1 (1M context) ultracode'), ready: true, connected: true, paused: false })) : [];
+    detail[s.instance_id] = {
+      ...s,
+      scope: 'control',
+      crew_panes: panes,
+      summary: s.plan ? { generated_at: new Date(now - 6000).toISOString(), plan: { ...s.plan, master_plan_sha: '8975d64abc', dod: s.dod, steps: s.steps } } : null,
+      activity: [0, 1, 2, 3].map((k) => ({ pane: panes[k % Math.max(1, panes.length)] ? panes[k % panes.length].label : 'xo', text: L(`step ${k} done`, `step ${k} done — https://github.com/example-corporation/very-long-repository-name/pull/${6900 + k} merged as 5089b96f2e8a1c3d and redeployed to fleet-gateway-${k}.internal`) })),
+      bus: [0, 1, 2].map((k) => ({ kind: L('git_push', 'milestone_reached'), from: s.callsign || 'unreported', to: k ? 'broadcast' : '', summary: L(`main←#${6930 + k}`, `nb1|src=${(s.callsign || 'x').toLowerCase()}|k=milestone|ttl=3600|m=stage-3 floor PASS on fleet-gateway-${k}.internal with 14/14 lanes green after the very long rebase`) })),
+    };
+  }
+  return { fleet: { ships }, questions: { open_badge: questions.length, questions }, ships: detail };
+}
+
+/** Installed before app.js runs: /api/* → synthetic JSON (repeat polls return identical data,
+ *  so the keyed reconcile leaves the DOM alone); the pane WS is stubbed shut. */
+function initScript(P) {
+  const real = window.fetch.bind(window);
+  const json = (obj, status = 200) => Promise.resolve(new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } }));
+  window.fetch = (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('/api/fleet')) return json(P.fleet);
+    if (u.startsWith('/api/questions') && !/\/answer/.test(u)) return json(P.questions);
+    if (/^\/api\/questions\/[^/]+\/answer$/.test(u)) return json({ ok: true }); // the answer flow succeeds → ANSWERED · <text> renders
+    const m = u.match(/^\/api\/ships\/([^/?]+)$/);
+    if (m) {
+      const d = P.ships[decodeURIComponent(m[1])];
+      return d ? json(d) : json({ ok: false, status: 404, error: 'no such ship' }, 404);
+    }
+    if (u.startsWith('/api/')) return json({ ok: false, status: 404, error: 'stubbed' }, 404);
+    return real(url, opts);
+  };
+  class DeadWs {
+    constructor() {
+      setTimeout(() => this.onerror && this.onerror(new Event('error')), 0);
+    }
+    close() {}
+  }
+  window.WebSocket = DeadWs;
+  window.__auditInstalled = true;
+}
+
+/** The in-page measurement. Returns [{kind, sel, text, detail}]. */
+function measure(ctx) {
+  const out = [];
+  const iw = window.innerWidth;
+  const cs = (el) => getComputedStyle(el);
+  const skip = (el) => el.closest('.xterm, #shipterm, script, style') || el.tagName === 'SCRIPT' || el.tagName === 'STYLE';
+  const visible = (el) => el.getClientRects().length > 0 && cs(el).display !== 'none' && cs(el).visibility !== 'hidden';
+  const selOf = (el) => {
+    const parts = [];
+    let e = el;
+    for (let i = 0; e && e !== document.body && i < 4; i++, e = e.parentElement) {
+      const cls = String(e.className || '')
+        .split(/\s+/)
+        .filter((c) => c && !/^(sel|online|stale|dark|high|live|connecting|p[1-4]|ok|warn|crit|routine|none|flight|done|needs|running|answered|unid)$/.test(c))
+        .slice(0, 2)
+        .join('.');
+      parts.unshift(e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (cls ? '.' + cls : ''));
+    }
+    return parts.join(' > ');
+  };
+  const textOf = (el) => (el.value != null && el.tagName !== 'BUTTON' ? el.value || el.placeholder || '' : el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 48);
+  const textBearing = (el) => ['INPUT', 'BUTTON', 'SELECT', 'CODE', 'A'].includes(el.tagName) || Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim());
+  const FRAMES = '.panel, .ship, .qcard, .cmdbar, #lcars-rail, #lcars-foot, .crew, .chip, .lc-pill, .qopt, .modal-dialog, .wall-empty, .feed, .field, .step, main.workspace';
+  const sw = document.documentElement.scrollWidth;
+  if (sw > iw + 1) out.push({ kind: 'hscroll', sel: 'html', text: '', detail: `scrollWidth=${sw} innerWidth=${iw}` });
+  // Mobile emulation EXPANDS the layout viewport to the content's min-width instead of scrolling
+  // (the page renders zoomed-out) — innerWidth > the requested width is the same defect.
+  if (iw > ctx.width + 1) out.push({ kind: 'hscroll', sel: 'html', text: '', detail: `layout viewport expanded to ${iw}px for a ${ctx.width}px device (content min-width too wide)` });
+  const textExtent = (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const rr = range.getBoundingClientRect();
+    range.detach && range.detach();
+    return rr;
+  };
+  let scanned = 0;
+  for (const el of document.body.querySelectorAll('*')) {
+    if (skip(el) || !visible(el)) continue;
+    scanned++;
+    const st = cs(el);
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    const exemptX = el.hasAttribute('data-scroll') || el.closest('[data-scroll]');
+    // a DESIGNED scroller (the docking command) must not actually be scrolling — if it is, the
+    // command is cut off behind a scrollbar the operator may not see (review-measured at 901–1540px)
+    if (el.hasAttribute('data-scroll') && el.scrollWidth > el.clientWidth + 1) out.push({ kind: 'clipped', sel: selOf(el), text: textOf(el), detail: `designed scroller is scrolling: ${el.scrollWidth}>${el.clientWidth}px (the text is cut off)` });
+    const ox = st.overflowX;
+    const oy = st.overflowY;
+    const clipX = (ox === 'hidden' || ox === 'clip') && el.scrollWidth > el.clientWidth + 1;
+    const clipY = (oy === 'hidden' || oy === 'clip') && el.scrollHeight > el.clientHeight + 1 && el.clientHeight > 0;
+    if (clipX && !exemptX) {
+      const ell = st.textOverflow === 'ellipsis';
+      if (ell && !el.getAttribute('title')) out.push({ kind: 'noTitle', sel: selOf(el), text: textOf(el), detail: `ellipsis truncating ${el.scrollWidth}>${el.clientWidth}px with no title` });
+      else if (!ell) out.push({ kind: 'clipped', sel: selOf(el), text: textOf(el), detail: `overflow-x:${ox} scrollWidth=${el.scrollWidth} clientWidth=${el.clientWidth}` });
+    }
+    if (clipY && !/^(auto|scroll)$/.test(oy)) {
+      // a line-clamp is designed clipping only when it carries a title
+      const clamp = st.webkitLineClamp && st.webkitLineClamp !== 'none';
+      if (!(clamp && el.getAttribute('title'))) out.push({ kind: 'clipped', sel: selOf(el), text: textOf(el), detail: `overflow-y:${oy} scrollHeight=${el.scrollHeight} clientHeight=${el.clientHeight}` });
+    }
+    if (!exemptX && (ox === 'auto' || ox === 'scroll') && el.scrollWidth > el.clientWidth + 1) out.push({ kind: 'xscroll', sel: selOf(el), text: textOf(el), detail: `undesigned horizontal scroller ${el.scrollWidth}>${el.clientWidth}px` });
+    if (!textBearing(el) || exemptX) continue;
+    if (r.right > iw + 1) out.push({ kind: 'offscreen', sel: selOf(el), text: textOf(el), detail: `right=${Math.round(r.right)} > innerWidth=${iw}` });
+    const frame = el.parentElement && el.parentElement.closest(FRAMES);
+    if (frame && frame !== el) {
+      const fr = frame.getBoundingClientRect();
+      const fst = cs(frame);
+      const padR = parseFloat(fst.paddingRight) || 0;
+      const padL = parseFloat(fst.paddingLeft) || 0;
+      if (r.right > fr.right - padR + 1.5 || r.left < fr.left + padL - 1.5) out.push({ kind: 'spill', sel: selOf(el), text: textOf(el), detail: `box ${Math.round(r.left)}–${Math.round(r.right)} vs frame ${selOf(frame).split(' > ').pop()} content ${Math.round(fr.left + padL)}–${Math.round(fr.right - padR)}` });
+    }
+    // text wider than its own box with overflow visible = it visibly runs out of its box
+    if (st.overflowX === 'visible' && el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0 && st.display !== 'inline') out.push({ kind: 'overrun', sel: selOf(el), text: textOf(el), detail: `content ${el.scrollWidth}px in a ${el.clientWidth}px box (overflow visible)` });
+    // the glyph extent itself (a Range) — catches text that escapes LEFT (right-aligned pills) or
+    // vertically, which scrollWidth never reports.
+    if (st.overflowX === 'visible' && st.display !== 'inline' && !['INPUT', 'SELECT'].includes(el.tagName)) {
+      const tr = textExtent(el);
+      if (tr.width > 0 && (tr.left < r.left - 1.5 || tr.right > r.right + 1.5)) out.push({ kind: 'overrun', sel: selOf(el), text: textOf(el), detail: `glyphs ${Math.round(tr.left)}–${Math.round(tr.right)} escape the box ${Math.round(r.left)}–${Math.round(r.right)}` });
+    }
+  }
+  // non-vacuity: the walk must have examined a real page (hundreds of visible elements)
+  out.scanned = scanned;
+  return { scanned, findings: out };
+}
+
+/** Answer flow: type a long unbreakable token into the FIRST free-text (legacy) card and press
+ *  Answer so its `ANSWERED · <text>` state is on the page for the measure pass (the review found
+ *  `.qstate` un-wrapped and the fixtures never rendering an answered card). Idempotent: skips when
+ *  the card is already answered. Returns findings [{kind:'answer', …}] if the flip did not happen. */
+async function answerCheck() {
+  const out = [];
+  const card = [...document.querySelectorAll('#qlist .qcard')].find((c) => c.querySelector('.qfree:not([hidden])') && c.querySelector('button[data-id]'));
+  if (!card) return out; // already answered on this tab, or no free-text card in this state
+  const free = card.querySelector('.qfree');
+  free.value = 'sha256:0000000000000000000000000000000000000000000000000000000000000000-and-a-very-long-unbreakable-answer-token';
+  free.dispatchEvent(new Event('input', { bubbles: true }));
+  card.querySelector('button[data-id]').click();
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    if (card.querySelector('.qstate')) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!card.querySelector('.qstate')) out.push({ kind: 'answer', sel: 'article.qcard', text: card.dataset.id || '', detail: 'the free-text answer did not flip the card to ANSWERED within 3 s' });
+  return out;
+}
+
+/** Rail-nav behaviour (operator bug 2026-09-06): under LCARS every pill click must visibly
+ *  register — `.sel` + aria-current move to the pill, the target section gets `.reveal` and
+ *  focus — and, when the page (or the lcars main pane) can scroll, the target lands at the top.
+ *  Under crt the rail is hidden by design. Reduced motion is emulated by the runner so the
+ *  scroll is instant. Returns findings [{kind:'rail', sel, text, detail}]. */
+async function railCheck(ctx) {
+  const out = [];
+  const cs = (el) => getComputedStyle(el);
+  const rail = document.getElementById('lcars-rail');
+  const visible = (el) => !!el && el.getClientRects().length > 0 && cs(el).display !== 'none';
+  if (ctx.theme !== 'lcars') {
+    if (visible(rail)) out.push({ kind: 'rail', sel: 'nav#lcars-rail', text: '', detail: 'rail visible under a non-LCARS theme' });
+    return out;
+  }
+  if (!visible(rail)) {
+    out.push({ kind: 'rail', sel: 'nav#lcars-rail', text: '', detail: 'rail not visible under lcars' });
+    return out;
+  }
+  const pills = [...document.querySelectorAll('#lcars-rail a.lc-pill')];
+  if (pills.length !== 4) out.push({ kind: 'rail', sel: 'nav#lcars-rail', text: '', detail: `${pills.length} nav pills (expected 4)` });
+  const main = document.querySelector('main.workspace');
+  const scroller = () => {
+    const se = document.scrollingElement;
+    if (main && cs(main).overflowY === 'auto' && main.scrollHeight > main.clientHeight + 1) return main;
+    if (se.scrollHeight > se.clientHeight + 1) return se;
+    return null;
+  };
+  const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))));
+  for (const p of pills) {
+    const hash = p.getAttribute('href');
+    const t = document.querySelector(hash);
+    const sc = scroller();
+    const before = sc ? sc.scrollTop : 0;
+    p.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await settle();
+    const label = p.textContent.replace(/\s+/g, ' ').trim();
+    if (!p.classList.contains('sel') || p.getAttribute('aria-current') !== 'true') out.push({ kind: 'rail', sel: `a.lc-pill[href="${hash}"]`, text: label, detail: 'click did not set .sel + aria-current on the pill' });
+    const others = pills.filter((q) => q !== p && q.classList.contains('sel'));
+    if (others.length) out.push({ kind: 'rail', sel: `a.lc-pill[href="${hash}"]`, text: label, detail: `${others.length} other pill(s) still .sel` });
+    if (!t) {
+      out.push({ kind: 'rail', sel: `a.lc-pill[href="${hash}"]`, text: label, detail: 'target section missing' });
+      continue;
+    }
+    if (!t.classList.contains('reveal')) out.push({ kind: 'rail', sel: hash, text: label, detail: 'target did not get the .reveal outline' });
+    if (document.activeElement !== t) out.push({ kind: 'rail', sel: hash, text: label, detail: `target not focused (activeElement=${document.activeElement && document.activeElement.tagName})` });
+    if (sc) {
+      const top = t.getBoundingClientRect().top - (sc === main ? main.getBoundingClientRect().top : 0);
+      const atTop = Math.abs(top) <= 12;
+      const maxScroll = sc.scrollHeight - sc.clientHeight;
+      const pinned = sc.scrollTop >= maxScroll - 2; // the section is near the end: it cannot reach the top
+      if (!atTop && !pinned) out.push({ kind: 'rail', sel: hash, text: label, detail: `scrollable (${sc === main ? 'main.workspace' : 'page'}) but the target is ${Math.round(top)}px from the top (scrollTop ${before}→${sc.scrollTop})` });
+    }
+    if (location.hash !== hash) out.push({ kind: 'rail', sel: hash, text: label, detail: `location.hash is ${location.hash || '(empty)'}` });
+  }
+  // hash sync: a fresh load at #dockview must highlight DOCK without a click
+  history.replaceState(null, '', '#questionsview');
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+  await settle();
+  const inbox = document.querySelector('#lcars-rail a.lc-pill[href="#questionsview"]');
+  if (!inbox || !inbox.classList.contains('sel')) out.push({ kind: 'rail', sel: 'a.lc-pill[href="#questionsview"]', text: 'INBOX', detail: 'hashchange to #questionsview did not select INBOX' });
+  history.replaceState(null, '', ' ');
+  return out;
+}
+
+// ------------------------------------------------------------------ run
+async function main() {
+  const chrome = findChrome();
+  if (!chrome) {
+    console.error('overflow-audit: no Chrome found (set FLAGBRIDGE_GATE_CHROME)');
+    process.exit(2);
+  }
+  mkdirSync(OUT, { recursive: true });
+  const httpPort = await freePort();
+  const srv = await serveViewer(httpPort);
+  const cdpPort = await freePort();
+  const udd = mkdtempSync(join(tmpdir(), 'w4-overflow-'));
+  let launched;
+  try {
+    launched = await launchChrome(chrome, cdpPort, udd);
+  } catch {
+    launched = await launchChrome(chrome, cdpPort, udd, ['--no-sandbox']);
+  }
+  const cleanup = () => {
+    try {
+      launched.child.kill('SIGTERM');
+    } catch {
+      /* ignore */
+    }
+    try {
+      srv.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      rmSync(udd, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  };
+  process.on('SIGINT', () => {
+    cleanup();
+    process.exit(130);
+  });
+  const all = [];
+  try {
+    const browser = await Cdp.connect(launched.version.webSocketDebuggerUrl);
+    for (const state of STATES) {
+      const P = fleets(state);
+      const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId: S } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+      await browser.send('Page.enable', {}, S);
+      await browser.send('Runtime.enable', {}, S);
+      await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScript.toString()})(${JSON.stringify(P)})` }, S);
+      await browser.send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false }, S);
+      await navigate(browser, S, `http://127.0.0.1:${httpPort}/`);
+      const ready = state === 'empty' ? "!!document.querySelector('#wall .wall-empty')" : `document.querySelectorAll('#wall .ship').length===${P.fleet.ships.length} && document.querySelectorAll('#qlist .qcard').length===${P.questions.questions.length} && !!document.querySelector('#drillfeeds .feed')`;
+      await waitFor(browser, S, `!!window.__auditInstalled && (${ready})`, 15000, `${state}: first render`);
+      // answer the free-text card once per state so `ANSWERED · <long token>` is measured on every tier
+      if (state !== 'empty') {
+        const ans = await evalIn(browser, S, `(${answerCheck.toString()})()`, true);
+        for (const f of ans) all.push({ ...f, tier: `*/*/${state}` });
+        if (ans.length) console.log(`  ${state.padEnd(9)} answer-flow: ${ans.map((f) => f.detail).join('; ')}`);
+      }
+      for (const theme of THEMES) {
+        await evalIn(browser, S, `document.documentElement.dataset.theme=${JSON.stringify(theme)}; true`);
+        for (const width of WIDTHS) {
+          const mobile = width === 390;
+          await browser.send('Emulation.setDeviceMetricsOverride', { width, height: mobile ? 844 : 1050, deviceScaleFactor: 1, mobile }, S);
+          await evalIn(browser, S, 'new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(r,80))))', true);
+          const { scanned, findings } = await evalIn(browser, S, `(${measure.toString()})(${JSON.stringify({ width, theme, state })})`);
+          // a "clean" verdict over a page that was not there is no verdict — fail loudly
+          if (!(scanned >= 50)) throw new Error(`${theme}/${width}/${state}: only ${scanned} visible elements scanned — the page did not render (vacuous run)`);
+          for (const f of findings) all.push({ ...f, tier: `${theme}/${width}/${state}` });
+          // rail-nav behaviour (clicks every pill; reduced motion emulated → instant scroll)
+          await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] }, S);
+          const rail = await evalIn(browser, S, `(${railCheck.toString()})(${JSON.stringify({ width, theme, state })})`, true);
+          await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: '' }] }, S);
+          for (const f of rail) all.push({ ...f, tier: `${theme}/${width}/${state}` });
+          findings.push(...rail);
+          // restore the scroll position so the screenshot shows the top of the page
+          await evalIn(browser, S, "(document.querySelector('main.workspace')||{}).scrollTop=0; window.scrollTo(0,0); true");
+          const shot = await browser.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true }, S);
+          writeFileSync(join(OUT, `${LABEL}-${state}-${theme}-${width}.png`), Buffer.from(shot.data, 'base64'));
+          console.log(`  ${state.padEnd(9)} ${theme.padEnd(5)} ${String(width).padStart(4)}px  ${findings.length ? findings.length + ' finding(s)' : 'clean'}  (${scanned} elements scanned)`);
+        }
+      }
+      await browser.send('Target.closeTarget', { targetId });
+    }
+    browser.close();
+  } finally {
+    cleanup();
+  }
+  // dedupe by kind+sel+text, keep every tier
+  const byKey = new Map();
+  for (const f of all) {
+    const k = `${f.kind}|${f.sel}|${f.text}`;
+    if (!byKey.has(k)) byKey.set(k, { kind: f.kind, sel: f.sel, text: f.text, detail: f.detail, tiers: [] });
+    byKey.get(k).tiers.push(f.tier);
+  }
+  const rows = [...byKey.values()].sort((a, b) => a.kind.localeCompare(b.kind) || b.tiers.length - a.tiers.length);
+  writeFileSync(join(OUT, 'findings.json'), JSON.stringify({ label: LABEL, widths: WIDTHS, themes: THEMES, states: STATES, total: all.length, unique: rows.length, findings: rows }, null, 2));
+  const md = [`# overflow audit — ${LABEL}`, '', `${all.length} raw findings · ${rows.length} unique (kind · selector · text)`, '', '| kind | selector | text | detail (first) | tiers |', '|---|---|---|---|---|', ...rows.map((r) => `| ${r.kind} | \`${r.sel}\` | ${r.text.replace(/\|/g, '\\|')} | ${r.detail.replace(/\|/g, '\\|')} | ${r.tiers.length}: ${r.tiers.slice(0, 6).join(', ')}${r.tiers.length > 6 ? ' …' : ''} |`)];
+  writeFileSync(join(OUT, 'findings.md'), md.join('\n') + '\n');
+  console.log(`\noverflow-audit(${LABEL}): ${all.length} raw · ${rows.length} unique → ${join(OUT, 'findings.md')}`);
+  process.exit(0);
+}
+main().catch((e) => {
+  console.error('overflow-audit failed:', e.message || e);
+  process.exit(1);
+});

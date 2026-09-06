@@ -45,7 +45,8 @@ export function severityReasons(ship) {
     r.push({ severity: 2, reason: 'worker stuck / at a permission prompt' });
 
   // --- severity 3 (info) ---
-  if (ship.xo === 'plan_done' || ship.planDone) r.push({ severity: 3, reason: 'plan done, awaiting a new plan' });
+  // the WIRE value is `plan-done` (hyphen; #327's xo enum off|busy|idle|stalled|hung|parked|operator|plan-done)
+  if (ship.xo === 'plan-done' || ship.planDone) r.push({ severity: 3, reason: 'plan done, awaiting a new plan' });
   if (ship.newConsolePaired) r.push({ severity: 3, reason: 'new console paired' });
   if (countWorkers(ship, 'human_typing') > 0) r.push({ severity: 3, reason: 'human typing on a crew pane' });
 

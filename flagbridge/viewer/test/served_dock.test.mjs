@@ -32,16 +32,18 @@ test('app.js: two-step VERIFY→DOCK state machine, wired to DockFlow, nickname 
   assert.ok(/from '\.\/dock\.mjs'/.test(app), 'app.js imports dock.mjs');
   assert.ok(/new DockFlow\(\)/.test(app), 'app.js uses the DockFlow state machine');
   assert.ok(/from '\.\/nk1\.mjs'/.test(dockMjs), 'dock.mjs imports nk1.mjs');
-  // Two-phase single button.
+  // Two-phase single button — P2 (2026-09-06) made the phases VISIBLE progress states:
+  // idle → verifying… → verified (⚓ DOCK) → docking… → docked ✓, plus an inline error state.
   assert.ok(/setDockPhase/.test(app), 'a VERIFY/DOCK phase state machine exists');
   assert.ok(
-    /textContent = 'VERIFY'/.test(app) && /textContent = 'DOCK'/.test(app),
-    'the one button toggles VERIFY ↔ DOCK',
+    /textContent = 'VERIFY'/.test(app) && /textContent = '⚓ DOCK'/.test(app),
+    'the one button toggles VERIFY ↔ ⚓ DOCK',
   );
   assert.ok(
-    /dockPhase === 'dock'/.test(app) && /setDockPhase\('verify'\)/.test(app),
-    'editing the code after verifying reverts the button to VERIFY',
+    /dockPhase !== 'idle'\) dock\.reset\(\)/.test(app) && /setDockPhase\('idle'\)/.test(app),
+    'editing the code after verifying reverts the button to VERIFY (idle)',
   );
+  assert.ok(/dockPhase !== 'verified' \|\| dock\.state !== 'preview'/.test(app), 'DOCK only fires from the verified phase with a decoded preview');
   // Posts the decoded cred_hex + pin (never the raw code, never a typed cred).
   assert.ok(/cred_hex: toHex/.test(app) && /pin: Array\.from/.test(app), 'app.js posts decoded cred_hex + pin');
   assert.ok(!/fd\.get\('cred'\)/.test(app), 'app.js no longer treats a typed field as the cred');

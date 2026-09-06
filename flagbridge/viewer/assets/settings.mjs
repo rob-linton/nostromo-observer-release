@@ -4,7 +4,9 @@
 // (keychain, own TLS fingerprint, audit export, log-out-all). Pure model +
 // validation; the DOM binds to it. node --test covers it.
 
-export const THEMES = ['crt', 'light', 'dark', 'lcars'];
+// LCARS ("Star Trek") is the DEFAULT console theme (operator order 2026-09-06); crt / light /
+// dark stay selectable and a persisted choice always wins over the default.
+export const THEMES = ['lcars', 'crt', 'light', 'dark'];
 export const ARM_WINDOW_MIN = { min: 1, max: 60, default: 5 };
 
 export function defaultConsoleSettings() {
@@ -14,7 +16,7 @@ export function defaultConsoleSettings() {
     xoConfirm: true, // the XO second-arm confirm
     heartbeat: true, // the [FLAG] heartbeat to fleet-inform
     reducedMotion: false, // the no-perpetual-animation lever
-    theme: 'crt',
+    theme: 'lcars',
   };
 }
 

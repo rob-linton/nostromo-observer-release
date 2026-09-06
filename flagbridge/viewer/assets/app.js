@@ -123,7 +123,8 @@ function saveSettings() {
 }
 function applySettings() {
   const c = settings.console;
-  document.documentElement.dataset.theme = THEMES.includes(c.theme) ? c.theme : 'crt';
+  // LCARS is the default (operator order 2026-09-06); an unknown persisted value falls back to it.
+  document.documentElement.dataset.theme = THEMES.includes(c.theme) ? c.theme : 'lcars';
   document.body.classList.toggle('reduced-motion', !!c.reducedMotion);
   document.body.classList.toggle('read-only', !!c.globalReadOnly);
 }
@@ -198,18 +199,20 @@ function shipCardHtml(s) {
   const dark = hc.card === 'dark';
   const pill = planPill(s.plan, dark);
   const { dod, steps, pct } = planProgress(s);
-  const mission = s.identified ? (s.plan ? esc(s.plan.name || 'NO PLAN LOADED') : 'awaiting a MASTER_PLAN') : 'awaiting first XO report';
+  const missionPlain = s.identified ? (s.plan ? s.plan.name || 'NO PLAN LOADED' : 'awaiting a MASTER_PLAN') : 'awaiting first XO report';
   const q = s.openQuestions;
   const dodTxt = dod ? `${dod.done ?? 0}/${dod.total ?? 0}` : '—';
   const stepsTxt = steps ? fmtBar(progressBar(steps.shipped ?? steps.done, steps.total)) : '—';
+  // P2 overrun sweep: the mission is a 2-line clamp WITH the full text as its title; the footer
+  // text sits in a .fmeta span (min-width:0 + overflow-wrap) so a long login@host wraps in-card.
   return (
-    `<div class="top"><span class="dot ${hc.dot}"></span><span class="call">${esc(displayName(s))}</span>` +
+    `<div class="top"><span class="dot ${hc.dot}"></span><span class="call" title="${esc(displayName(s))}">${esc(displayName(s))}</span>` +
     `<span class="xo">XO ${esc(s.xo || '—')}</span>${q ? `<span class="qbadge">⚑ ${q}</span>` : ''}</div>` +
-    `<div class="mission">${mission}</div>` +
+    `<div class="mission" title="${esc(missionPlain)}">${esc(missionPlain)}</div>` +
     `<div class="staterow"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
     `<span class="dodbar"><i style="width:${pct}%"></i></span><span class="tnum dodtxt">${esc(dodTxt)}</span></div>` +
     `<div class="metrics"><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span></div>` +
-    `<div class="foot"><span class="dot ${hc.dot}" style="width:6px;height:6px"></span>${s.identified ? esc(hc.label) : '<span class="notrep">XO not reported yet</span>'} · ${esc(s.login_host || s.endpoint || '')}</div>`
+    `<div class="foot"><span class="dot ${hc.dot}" style="width:6px;height:6px"></span><span class="fmeta">${s.identified ? esc(hc.label) : '<span class="notrep">XO not reported yet</span>'} · ${esc(s.login_host || s.endpoint || '')}</span></div>`
   );
 }
 function shipCardHash(s) {
@@ -222,17 +225,26 @@ function shipCardHash(s) {
 // `POST /pairing/keys` → `pairing_mint` (broker/src/routes.rs:406) → nostromo_wire::encode.
 const DOCK_CMD = 'bin/nostromo-dock.sh mint';
 
+// P2 (operator order 2026-09-06): the 0-ships hero is the console's WELCOME — designed to the #333
+// login welcome (gold stripe, elbow radius, display-face heading, purpose line) with a three-step
+// registration strip. The docking command is a copyable code block with a SEPARATE copy pill.
 function wallEmptyHtml() {
   return (
-    `<div class="wall-empty panel">` +
+    `<div class="wall-empty panel welcome" id="welcome">` +
     `<span class="eyebrow">▚ No ships docked</span>` +
-    `<p class="lede">The Flag Bridge shows every NOSTROMO ship that docks here — its XO, crew, mission progress and the questions it needs answered.</p>` +
-    `<ol class="steps">` +
-    `<li><span class="n">01</span><span>On the ship, generate a docking code: <code id="dockcmd">${esc(DOCK_CMD)}</code><button class="copy" id="copycmd" type="button">copy</button> <span class="ghost-note">(or the XO window's DOCKING panel)</span></span></li>` +
-    `<li><span class="n">02</span><span>Paste it into DOCK A SHIP → VERIFY</span></li>` +
-    `<li><span class="n">03</span><span>DOCK — the ship appears here within ~10 s</span></li>` +
+    `<h2 class="welcome-h">No ships docked — <span class="hl">welcome aboard</span></h2>` +
+    `<p class="lede">The Flag Bridge shows every NOSTROMO ship that docks here — its XO, crew, mission progress and the questions it needs answered. Register your first ship in three steps.</p>` +
+    `<ol class="steps reg">` +
+    `<li class="step"><span class="n">01</span><div class="sbody"><span class="st">Mint a docking code on the ship</span>` +
+    `<div class="cmdblock"><code class="cmd" id="dockcmd" data-scroll="x">${esc(DOCK_CMD)}</code><button class="copy" id="copycmd" type="button" aria-label="Copy the docking command">Copy</button></div>` +
+    `<span class="sd">Run it in the ship's repo — or use the XO window's DOCKING panel. Either prints a one-time code that identifies the ship and how to reach it.</span></div></li>` +
+    `<li class="step"><span class="n">02</span><div class="sbody"><span class="st">Paste it into DOCK A SHIP → VERIFY</span>` +
+    `<span class="sd">The console decodes the code and shows the ship's endpoint and access scope before anything connects.</span></div></li>` +
+    `<li class="step"><span class="n">03</span><div class="sbody"><span class="st">DOCK — the ship appears here</span>` +
+    `<span class="sd">Within ~10 s its XO, crew, mission progress and open questions arrive on this wall.</span></div></li>` +
     `</ol>` +
-    `<button class="primary" id="emptydock" type="button">⚓ DOCK A SHIP</button>` +
+    `<div class="welcome-actions"><button class="primary" id="emptydock" type="button">⚓ DOCK A SHIP</button>` +
+    `<span class="ghost-note">Docking pairs this console with one ship's XO. Nothing is sent to a ship until you press DOCK.</span></div>` +
     `</div>`
   );
 }
@@ -245,7 +257,9 @@ function renderDrillEmpty(msg) {
   crewHash = subHash = feedHash = '';
   document.getElementById('drilldot').className = 'dot dark';
   document.getElementById('drilltitle').textContent = 'SHIP · NONE SELECTED';
-  document.getElementById('drillsub').innerHTML = '';
+  // first run: the hint lives in the header row too, because body.no-ships collapses the panel
+  // body to a single line (registration is the focus).
+  document.getElementById('drillsub').innerHTML = `<span>${esc(msg)}</span>`;
   document.getElementById('drillcrew').innerHTML = `<div class="feedempty">${esc(msg)}</div>`;
   document.getElementById('drillship').innerHTML = '';
   const ctl = document.getElementById('drillcontrol');
@@ -285,6 +299,9 @@ function renderFleet(data) {
   document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
 
   const wall = document.getElementById('wall');
+  // P2 first run: body.no-ships demotes the empty Inbox / Ship / Fleet Link panels to compact rows
+  // and leads the aside with DOCK, so the welcome + registration is the focus.
+  document.body.classList.toggle('no-ships', !ranked.length);
   if (!ranked.length) {
     wallEls.clear();
     wallOrder = '';
@@ -298,8 +315,8 @@ function renderFleet(data) {
       wall.querySelector('#copycmd').addEventListener('click', async (ev) => {
         try {
           await navigator.clipboard.writeText(DOCK_CMD);
-          ev.target.textContent = 'copied';
-          setTimeout(() => (ev.target.textContent = 'copy'), 1200);
+          ev.target.textContent = 'Copied';
+          setTimeout(() => (ev.target.textContent = 'Copy'), 1200);
         } catch (_) {
           /* clipboard unavailable — the command is visible to select by hand */
         }
@@ -391,8 +408,20 @@ async function selectShip(id) {
   }
 
   const ship = await api(`/api/ships/${encodeURIComponent(id)}`);
-  // (I3 / d) a non-200 never renders a phantom: keep the selection, say so, retry next poll.
+  // a response for a ship that is no longer the selection (a card click racing the poll's
+  // auto-select) must not render — or clear — the drill of the ship that IS selected
+  if (id !== selectedShip) return;
+  // (I3 / d) a non-200 never renders a phantom. `api()` returns a TRUTHY {ok:false,status,error}
+  // on failure, so the render is gated on `failed()` (ok === false), never on truthiness.
   if (failed(ship)) {
+    // #327: a DELETE undock of the selected ship → 404, and the fleet no longer lists it. Then the
+    // drill is CLEARED (no stale crew/feeds of a ship that is gone); otherwise keep the selection,
+    // say so, retry next poll.
+    if (ship && ship.status === 404 && !wallEls.has(id)) {
+      selectedShip = null;
+      renderDrillEmpty(wallEls.size ? 'Ship undocked — select another on the Fleet Wall.' : 'No ship docked — dock one to see its XO, crew, live terminal and feeds here.');
+      return;
+    }
     renderDrillUnavailable(ship);
     return;
   }
@@ -423,7 +452,8 @@ async function selectShip(id) {
     (panes
       .map((p) => {
         const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
-        return `<div class="crew"><span class="dot ${st}" style="width:7px;height:7px"></span><span class="cname">${esc(p.label || p.id || '')}</span><span class="cwhat">${esc(p.topic || roleDisplay(p.role))}</span>${p.model ? `<span class="cmodel">${esc(p.model)}</span>` : ''}</div>`;
+        const what = p.topic || roleDisplay(p.role);
+        return `<div class="crew"><span class="dot ${st}" style="width:7px;height:7px"></span><span class="cname">${esc(p.label || p.id || '')}</span><span class="cwhat" title="${esc(what)}">${esc(what)}</span>${p.model ? `<span class="cmodel">${esc(p.model)}</span>` : ''}</div>`;
       })
       .join('') || '<span class="feedempty">no crew reported yet — the roster fills in with the XO\'s first report</span>') +
     `</div>`;
@@ -617,12 +647,40 @@ function teardownShipTerminal() {
     shipTerm = null;
   }
 }
+// P2 overrun sweep: xterm's default 80 columns made the well ~594px wide — the min-content that
+// grew the whole page at ≤700px. The LOCAL view is re-fit to the well's width (the ship's pty
+// keeps its own size; long lines wrap in this view instead of widening the page).
+const TERM_FONT = '"SF Mono", Menlo, monospace';
+const TERM_PX = 12;
+let termCellW = 0;
+function measureTermCell() {
+  if (termCellW) return termCellW;
+  const c = document.createElement('canvas').getContext('2d');
+  c.font = `${TERM_PX}px ${TERM_FONT}`;
+  termCellW = c.measureText('W').width || 7.2;
+  return termCellW;
+}
+function fitShipTerm(termEl) {
+  if (!shipTerm || !termEl) return;
+  const inner = termEl.clientWidth - 12; // the well's 6px padding each side
+  if (inner <= 0) return;
+  const cols = Math.max(20, Math.floor(inner / measureTermCell()));
+  if (cols !== shipTerm.cols) shipTerm.resize(cols, shipTerm.rows || 24);
+}
+let termRo = null;
+function watchShipTerm(termEl) {
+  if (termRo) termRo.disconnect();
+  if (!('ResizeObserver' in window)) return;
+  termRo = new ResizeObserver(() => fitShipTerm(termEl));
+  termRo.observe(termEl);
+}
 function connectShipTerminal(id, paneId, termEl, dotEl) {
   teardownShipTerminal();
   termEl.innerHTML = '';
   // eslint-disable-next-line no-undef
-  shipTerm = new Terminal({ fontFamily: '"SF Mono", Menlo, monospace', fontSize: 12, scrollback: 5000, disableStdin: true, cursorBlink: false, convertEol: false, allowProposedApi: true });
+  shipTerm = new Terminal({ fontFamily: TERM_FONT, fontSize: TERM_PX, scrollback: 5000, disableStdin: true, cursorBlink: false, convertEol: false, allowProposedApi: true });
   shipTerm.open(termEl);
+  fitShipTerm(termEl);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const url = `${proto}://${location.host}/api/ships/${encodeURIComponent(id)}/ws?pane=${encodeURIComponent(paneId)}`;
   dotEl.textContent = '● connecting…';
@@ -663,6 +721,7 @@ function buildShipView(id, ship) {
   const scrollEl = el.querySelector('#shipscroll');
   paneSel.value = def;
   connectShipTerminal(id, def, termEl, dotEl);
+  watchShipTerm(termEl);
   paneSel.addEventListener('change', () => {
     scrollEl.style.display = 'none';
     connectShipTerminal(id, paneSel.value, termEl, dotEl);
@@ -844,7 +903,11 @@ function renderQuestions(data) {
     cardEls.clear();
     cardOrder = '';
     answered.clear();
-    list.innerHTML = '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
+    // first run (no ships): a compact single-line row so the registration hero is the focus
+    const empty = document.body.classList.contains('no-ships')
+      ? '<div class="qempty compact"><span class="qflag">⚑</span>No open questions — questions from docked ships land here.</div>'
+      : '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
+    if (list.innerHTML !== empty) list.innerHTML = empty;
     return;
   }
   const seen = new Set();
@@ -901,7 +964,8 @@ function renderQuestions(data) {
 function buildSettingsPanel() {
   const c = settings.console;
   const el = document.getElementById('settingsbody');
-  const themeOpts = THEMES.map((t) => `<option value="${t}"${t === c.theme ? ' selected' : ''}>${t}</option>`).join('');
+  const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark' };
+  const themeOpts = THEMES.map((t) => `<option value="${t}"${t === c.theme ? ' selected' : ''}>${THEME_LABELS[t] || t}</option>`).join('');
   el.innerHTML =
     `<div class="row"><label for="setTheme">Theme</label><select id="setTheme">${themeOpts}</select></div>` +
     `<div class="row"><label for="setArm">Arm window (min)</label><input id="setArm" type="number" min="${ARM_WINDOW_MIN.min}" max="${ARM_WINDOW_MIN.max}" value="${c.armWindowMin}" /></div>` +
@@ -973,50 +1037,138 @@ const dockEndpoint = document.getElementById('dockendpoint');
 const dockMeta = document.getElementById('dockmeta');
 const dockMsg = document.getElementById('dockmsg');
 const dockBtn = document.getElementById('dockbtn');
-let dockPhase = 'verify';
-function setDockPhase(phase) {
-  dockPhase = phase;
-  if (phase === 'dock') {
-    dockBtn.textContent = 'DOCK';
-    dockBtn.disabled = false;
-    dockPreview.hidden = false;
-  } else {
-    dockBtn.textContent = 'VERIFY';
-    dockBtn.disabled = dockCode.value.trim() === '';
-    dockPreview.hidden = true;
+// P2 registration: VERIFY → DOCK as VISIBLE progress. States: idle → verifying… → verified (the
+// endpoint shown) → docking… → docked ✓, with inline errors on the field. #dockprog lights the
+// current step and ticks the done ones; #dockmsg is the live status line (role=status).
+const dockProg = document.getElementById('dockprog');
+let dockPhase = 'idle';
+// `error` = the CODE failed (decode / empty); `dockfail` = the DOCK step failed (the code was fine)
+const DOCK_STEP = { idle: 'code', verifying: 'code', verified: 'verify', docking: 'dock', docked: 'dock', error: 'code', dockfail: 'dock' };
+function setDockProgress(state, errored) {
+  const steps = ['code', 'verify', 'dock'];
+  const cur = steps.indexOf(DOCK_STEP[state] || 'code');
+  // steps BEFORE the current one are done: verified → code ✓; docking / dockfail → code ✓ verify ✓
+  const doneUpTo = state === 'docked' ? 3 : state === 'docking' || state === 'dockfail' ? 2 : state === 'verified' ? 1 : 0;
+  if (!dockProg) return;
+  for (const li of dockProg.querySelectorAll('li')) {
+    const i = steps.indexOf(li.dataset.step);
+    li.className = state === 'docked' ? 'done' : i < doneUpTo ? 'done' : i === cur ? (errored ? 'err' : 'on') : '';
   }
 }
+function setDockMsg(text, kind) {
+  dockMsg.textContent = text || '';
+  dockMsg.className = kind || '';
+}
+let dockedTimer = null;
+function setDockPhase(phase, msg) {
+  dockPhase = phase;
+  clearTimeout(dockedTimer); // a previous DOCKED ✓ countdown never cuts a newer state short
+  const has = dockCode.value.trim() !== '';
+  const inFlight = phase === 'verifying' || phase === 'docking';
+  // the fields are read-only while a verify/dock is in flight, so a paste mid-flight can't be
+  // erased by the success reset or blamed by a failure
+  dockCode.readOnly = inFlight;
+  dockNick.readOnly = inFlight;
+  dockCode.removeAttribute('aria-invalid');
+  dockBtn.classList.remove('go');
+  switch (phase) {
+    case 'verifying':
+      dockBtn.textContent = 'VERIFYING…';
+      dockBtn.disabled = true;
+      dockPreview.hidden = true;
+      setDockMsg('Checking the docking code…');
+      break;
+    case 'verified':
+      dockBtn.textContent = '⚓ DOCK';
+      dockBtn.disabled = false;
+      dockBtn.classList.add('go');
+      dockPreview.hidden = false;
+      setDockMsg(msg || 'Verified — check the endpoint, then press DOCK.', 'ok');
+      break;
+    case 'docking':
+      dockBtn.textContent = 'DOCKING…';
+      dockBtn.disabled = true;
+      dockPreview.hidden = false;
+      setDockMsg('Docking — pairing this console with the ship…');
+      break;
+    case 'docked':
+      dockBtn.textContent = 'DOCKED ✓';
+      dockBtn.disabled = true;
+      dockPreview.hidden = true;
+      setDockMsg(msg, 'ok');
+      dockedTimer = setTimeout(() => {
+        if (dockPhase === 'docked') setDockPhase('idle');
+      }, 8000);
+      break;
+    case 'dockfail':
+      // the CODE was fine — the DOCK step failed: keep the preview (and any endpoint the operator
+      // edited), keep ⚓ DOCK live for a direct retry, mark the DOCK step, not the code field
+      dockBtn.textContent = '⚓ DOCK';
+      dockBtn.disabled = false;
+      dockBtn.classList.add('go');
+      dockPreview.hidden = false;
+      setDockMsg(msg, 'err');
+      break;
+    case 'error':
+      dockBtn.textContent = 'VERIFY';
+      dockBtn.disabled = !has;
+      dockPreview.hidden = true;
+      dockCode.setAttribute('aria-invalid', 'true');
+      setDockMsg(msg, 'err');
+      break;
+    default: // idle
+      dockBtn.textContent = 'VERIFY';
+      dockBtn.disabled = !has;
+      dockPreview.hidden = true;
+      setDockMsg(has ? 'Press VERIFY to decode the code.' : '');
+  }
+  setDockProgress(phase, phase === 'error' || phase === 'dockfail');
+}
 dockCode.addEventListener('input', () => {
-  if (dockPhase === 'dock') {
-    dock.reset();
-    dockMsg.textContent = '';
-    setDockPhase('verify');
-  } else dockBtn.disabled = dockCode.value.trim() === '';
+  if (dockPhase !== 'idle') dock.reset();
+  setDockPhase('idle');
 });
 document.getElementById('dockform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  if (dockPhase === 'verify') {
+  if (dockPhase === 'idle' || dockPhase === 'error') {
+    if (!dockCode.value.trim()) {
+      setDockPhase('error', 'Paste a docking code first.');
+      dockCode.focus();
+      return;
+    }
+    setDockPhase('verifying');
+    // decoding is synchronous; yield a frame so the VERIFYING… state is actually painted
+    await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 120)));
     const r = dock.paste(dockCode.value.trim());
     if (r.state === 'preview') {
       dockEndpoint.value = r.preview.endpoint;
-      dockMeta.textContent = `scope: ${r.preview.scopeHint} · ${r.preview.phrase}`;
-      dockMsg.textContent = '';
-      setDockPhase('dock');
+      dockMeta.textContent = `endpoint ${r.preview.endpoint} · scope ${r.preview.scopeHint} · ${r.preview.phrase}`;
+      setDockPhase('verified');
     } else {
-      dockMsg.textContent = r.error || 'invalid docking code';
-      setDockPhase('verify');
+      dock.reset();
+      setDockPhase('error', `Couldn't verify — ${r.error || 'that is not a docking code'}. Paste the code exactly as the ship printed it.`);
+      dockCode.focus();
     }
     return;
   }
-  if (dock.state !== 'preview') {
-    setDockPhase('verify');
+  if (dockPhase === 'dockfail') {
+    // retry DOCK directly: re-decode silently to bring DockFlow back to `preview` WITHOUT
+    // touching the endpoint field (an operator override survives the retry)
+    const r = dock.paste(dockCode.value.trim());
+    if (r.state !== 'preview') {
+      setDockPhase('error', `Couldn't verify — ${r.error || 'that is not a docking code'}.`);
+      return;
+    }
+    dockPhase = 'verified';
+  }
+  if (dockPhase !== 'verified' || dock.state !== 'preview') {
+    setDockPhase('idle');
     return;
   }
   const f = dock.decoded.fields;
   const endpoint = dockEndpoint.value.trim() || f.endpoint;
   dock.confirmPair();
-  dockBtn.disabled = true;
-  dockBtn.textContent = 'DOCKING…';
+  setDockPhase('docking');
   const res = await api('/api/dock', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -1027,51 +1179,90 @@ document.getElementById('dockform').addEventListener('submit', async (ev) => {
   if (ok) {
     ev.target.reset();
     dock.reset();
-    dockMsg.textContent = `✓ docked${res && res.instance_id ? ` · ${res.instance_id}` : ''} — it appears on the wall within ~10 s`;
-    dockMsg.style.color = 'var(--ok)';
+    setDockPhase('docked', `✓ Docked${res && res.instance_id ? ` · ${res.instance_id}` : ''} — the ship appears on the wall within ~10 s.`);
     setTimeout(() => {
-      dockMsg.textContent = '';
-      dockMsg.style.color = '';
+      if (dockPhase === 'docked') setDockPhase('idle');
     }, 8000);
-    setDockPhase('verify');
   } else {
-    dockMsg.style.color = '';
-    dockMsg.textContent = `Couldn't dock — ${dock.error || failText(res)}. Try again.`;
-    dockBtn.disabled = false;
-    dockBtn.textContent = 'DOCK';
+    // the DOCK step failed (the code was fine): DOCK stays live for a direct retry
+    setDockPhase('dockfail', `Couldn't dock — ${dock.error || failText(res)}. Press DOCK to try again, or edit the code and VERIFY.`);
   }
   schedulePoll(0);
 });
-setDockPhase('verify');
+setDockPhase('idle');
 
 // ============ (§3.4 / I4) rail: current-section observer + smooth, reduced-motion-aware scroll ============
+// Operator bug 2026-09-06: with a near-empty fleet the page does not scroll, so the pills'
+// scrollIntoView was a silent no-op and the IntersectionObserver never marked a current section
+// — the rail looked inert. A pill click must NEVER be silent: it sets `.sel` + aria-current
+// synchronously, reveals the target (a 1.2 s outline + programmatic focus, so it registers even
+// when nothing can scroll), still smooth-scrolls when the page is tall, and mirrors the hash.
+// `.sel` also syncs to location.hash on load and on hashchange (a refresh at #dockview shows DOCK).
+const RAIL_ORDER = ['fleetview', 'questionsview', 'drillview', 'dockview'];
+const REVEAL_MS = 1200;
+let railPickUntil = 0;
 function initRail() {
   const pills = [...document.querySelectorAll('#lcars-rail a.lc-pill')];
+  const setSel = (hash) => {
+    for (const p of pills) {
+      const on = p.getAttribute('href') === hash;
+      p.classList.toggle('sel', on);
+      if (on) p.setAttribute('aria-current', 'true');
+      else p.removeAttribute('aria-current');
+    }
+  };
+  const reveal = (t) => {
+    if (!t.hasAttribute('tabindex')) t.setAttribute('tabindex', '-1');
+    for (const el of document.querySelectorAll('.reveal')) el.classList.remove('reveal');
+    t.classList.add('reveal');
+    clearTimeout(t._revealT);
+    t._revealT = setTimeout(() => t.classList.remove('reveal'), REVEAL_MS);
+    try {
+      t.focus({ preventScroll: true });
+    } catch (_) {
+      /* focus is best-effort */
+    }
+  };
+  const go = (hash, fromClick) => {
+    const t = hash && document.querySelector(hash);
+    if (!t) return;
+    setSel(hash);
+    railPickUntil = Date.now() + REVEAL_MS; // the observer must not fight the click
+    t.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
+    reveal(t);
+    if (fromClick && location.hash !== hash) history.replaceState(null, '', hash);
+  };
   for (const p of pills) {
     p.addEventListener('click', (ev) => {
-      const t = document.querySelector(p.getAttribute('href'));
-      if (!t) return;
       ev.preventDefault();
-      t.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
-      history.replaceState(null, '', p.getAttribute('href'));
+      go(p.getAttribute('href'), true);
     });
   }
+  const syncHash = (revealIt) => {
+    const h = location.hash;
+    if (h && pills.some((p) => p.getAttribute('href') === h)) {
+      setSel(h);
+      if (revealIt) go(h, false);
+    } else setSel('#fleetview');
+  };
+  syncHash(false);
+  window.addEventListener('hashchange', () => syncHash(true));
   if (!('IntersectionObserver' in window)) return;
+  // scroll-spy for the tall case: the FIRST in-view section in reading order is current
+  const inView = new Set();
   const io = new IntersectionObserver(
     (entries) => {
       for (const en of entries) {
-        if (!en.isIntersecting) continue;
-        for (const p of pills) {
-          const on = p.getAttribute('href') === `#${en.target.id}`;
-          p.classList.toggle('sel', on);
-          if (on) p.setAttribute('aria-current', 'true');
-          else p.removeAttribute('aria-current');
-        }
+        if (en.isIntersecting) inView.add(en.target.id);
+        else inView.delete(en.target.id);
       }
+      if (Date.now() < railPickUntil) return;
+      const first = RAIL_ORDER.find((id) => inView.has(id));
+      if (first) setSel(`#${first}`);
     },
     { rootMargin: '-40% 0px -55% 0px' },
   );
-  for (const id of ['fleetview', 'questionsview', 'drillview', 'dockview']) {
+  for (const id of RAIL_ORDER) {
     const el = document.getElementById(id);
     if (el) io.observe(el);
   }
