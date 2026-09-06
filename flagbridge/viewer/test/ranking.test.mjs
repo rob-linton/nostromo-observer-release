@@ -22,6 +22,11 @@ test('each severity tier is derived from the taxonomy', () => {
   assert.equal(deriveSeverity({ xo: 'hung' }), 0, 'XO hung = 0');
 
   assert.equal(deriveSeverity({ openQuestions: 2 }), 1, 'open question = 1');
+  // OP-15: an UNREADABLE inbox must not rank as "nothing pending" — null is not zero
+  assert.equal(deriveSeverity({ openQuestions: null, openQuestionsKnown: false }), 1, 'unknown question count ranks as attention, not as zero');
+  assert.equal(deriveSeverity({ openQuestions: 0, openQuestionsKnown: true }), 99, 'a KNOWN zero stays a quiet ship');
+  assert.equal(deriveSeverity({}), 99, 'an ABSENT count keeps its old meaning — this change reinterprets nothing');
+  assert.match(severityReasons({ openQuestions: null, openQuestionsKnown: false, openQuestionsLastKnown: 2 }).map((x) => x.reason).join(' '), /unknown — inbox unreadable \(last known 2\)/, 'the reason says unknown and carries the last known figure');
   assert.equal(deriveSeverity({ operatorItems: 1 }), 1, 'operator item = 1');
   assert.equal(deriveSeverity({ escalations: 3 }), 1, 'escalations = 1');
   assert.equal(deriveSeverity({ workers: [{ state: 'error' }] }), 1, 'worker error = 1');

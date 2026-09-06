@@ -31,8 +31,19 @@ export function severityReasons(ship) {
   // --- severity 1 ---
   const operatorItems = ship.operatorItems || 0;
   if (operatorItems > 0) r.push({ severity: 1, reason: `${operatorItems} operator item(s)` });
-  const openQuestions = ship.openQuestions || 0;
-  if (openQuestions > 0) r.push({ severity: 1, reason: `${openQuestions} open question(s)` });
+  // OP-15: `openQuestions` is null when the console CANNOT READ the ship's inbox. `|| 0` would
+  // rank that ship as if it had nothing pending — the reassuring reading of a fact we do not
+  // have. An unreadable inbox is itself attention-worthy, so it ranks at the same severity as a
+  // real open question, carrying the last figure we could stand behind when there is one.
+  // EXPLICIT signals only: `openQuestionsKnown === false`, or an explicit `null` count (what the
+  // server sends for "cannot read"). An ABSENT field keeps its old meaning — no questions —
+  // so this cannot silently reinterpret a caller that never carried the field.
+  const inboxUnknown = ship.openQuestionsKnown === false || ship.openQuestions === null;
+  const openQuestions = typeof ship.openQuestions === 'number' ? ship.openQuestions : 0;
+  if (inboxUnknown) {
+    const last = typeof ship.openQuestionsLastKnown === 'number' ? ` (last known ${ship.openQuestionsLastKnown})` : '';
+    r.push({ severity: 1, reason: `open questions unknown — inbox unreadable${last}` });
+  } else if (openQuestions > 0) r.push({ severity: 1, reason: `${openQuestions} open question(s)` });
   if ((ship.escalations || 0) > 0) r.push({ severity: 1, reason: 'escalations' });
   if (countWorkers(ship, 'error') > 0) r.push({ severity: 1, reason: 'worker in error' });
 

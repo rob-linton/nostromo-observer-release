@@ -87,6 +87,12 @@
     .fleet-chips .chip{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-secondary);white-space:nowrap}
     .fleet-chips .chip b{color:var(--text-primary);font-weight:600}
     .qbadge{font-size:10.5px;font-weight:600;color:var(--on-accent);background:var(--warn);padding:1px 6px;border-radius:9px}
+    /* OP-15: an UNKNOWN count must never be mistakable for a real one. A count we can stand
+       behind is a SOLID badge with a number; one we cannot is HOLLOW with a '?' — different
+       fill, different border, different glyph, so the two differ at a glance in every theme. */
+    .qbadge.unknown{background:transparent;color:var(--warn);border:1px dashed var(--warn);padding:0 5px}
+    #inboxpill.unknown{border-color:var(--warn);color:var(--warn)}
+    #inboxpill.unknown .tnum{color:var(--warn)}
     .spacer{flex:1}
     .cmd-actions{display:flex;align-items:center;gap:10px}
     .pill-btn{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);padding:6px 11px;border-radius:3px;font-size:12px;display:flex;align-items:center;gap:7px}
@@ -332,6 +338,8 @@
     [data-theme="lcars"] .cmdbar .pill-btn{background:var(--on-accent);color:var(--frame);border:none;border-radius:var(--radius-pill);font-family:var(--font-display);text-transform:uppercase}
     /* the mockup's sw-pill.alt: the ⚑ INBOX pill in accent-2 */
     [data-theme="lcars"] .cmdbar .pill-btn.alt{color:var(--accent-2)}
+    [data-theme="lcars"] .cmdbar #inboxpill.unknown{color:var(--warn)}
+    [data-theme="lcars"] .qbadge.unknown{background:transparent;color:var(--warn);border:1px dashed var(--warn)}
     [data-theme="lcars"] .cmdbar .pill-btn.alt b{color:var(--accent-2)}
     [data-theme="lcars"] .cmdbar #themetoggle{color:var(--accent-3)}
     [data-theme="lcars"] .cmdbar a.logout{background:var(--on-accent);color:var(--accent-2);border-radius:var(--radius-pill);padding:6px 14px}
@@ -467,6 +475,10 @@
     .primary{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:12px 22px;letter-spacing:.08em;font-size:13px;white-space:nowrap}
     .qempty{padding:14px;font-size:12.5px;color:var(--text-secondary);line-height:1.5;border:1px dashed var(--edge);border-radius:4px;overflow-wrap:anywhere}
     .qempty .qflag{color:var(--text-ghost);margin-right:6px}
+    /* OP-15: an inbox we cannot vouch for is not the calm empty state */
+    .qempty.unknown{border-style:solid;border-color:var(--warn);color:var(--text-primary)}
+    .qempty.unknown .qflag{color:var(--warn)}
+    .qempty.unknown b{color:var(--warn)}
     li.feedempty{padding:8px 14px;font-size:12px;color:var(--text-ghost);overflow-wrap:anywhere}
     [data-theme="lcars"] .wall-empty{border-left-color:var(--accent-3);border-radius:var(--radius-panel)}
     [data-theme="lcars"] .wall-empty .eyebrow{color:var(--accent-3)}

@@ -231,7 +231,15 @@ function toRankShape(s) {
   return {
     ...s,
     nickname: shipLabel(s),
-    openQuestions: s.open_questions || 0,
+    // OP-15: `open_questions` is NULL when the console CANNOT READ this ship — never 0. Coercing
+    // it here (`|| 0`) is what turns "I cannot see" into "nothing pending", which is the exact
+    // confusion that cost an operator 47 minutes. Keep the three facts apart all the way to the
+    // pixels: the count (null when unknown), whether it is known, and the last figure we could
+    // stand behind.
+    openQuestions: typeof s.open_questions === 'number' ? s.open_questions : null,
+    openQuestionsKnown: s.open_questions_known === true || (s.open_questions_known === undefined && typeof s.open_questions === 'number'),
+    openQuestionsLastKnown: typeof s.open_questions_last_known === 'number' ? s.open_questions_last_known : null,
+    inboxState: typeof s.inbox_state === 'string' ? s.inbox_state : null,
     health: { kind: hc.kind, brokerOffline: !!s.broker_offline },
     summaryStale: hc.kind === 'Degraded',
     summaryAgeMs: typeof s.summary_age_ms === 'number' ? s.summary_age_ms : undefined,
@@ -240,7 +248,11 @@ function toRankShape(s) {
     _hc: hc,
   };
 }
-const groupOf = (s) => (s._hc.card === 'dark' ? 'dark' : s.openQuestions > 0 ? 'needs' : 'running');
+// A ship whose question count we CANNOT read needs the operator as much as one with a question:
+// the honest reading of "unknown" is "go and look", not "nothing to do".
+const inboxUnknown = (s) => !s.openQuestionsKnown;
+const needsYou = (s) => inboxUnknown(s) || (s.openQuestions || 0) > 0;
+const groupOf = (s) => (s._hc.card === 'dark' ? 'dark' : needsYou(s) ? 'needs' : 'running');
 const GROUPS = [
   ['needs', 'NEEDS YOU'],
   ['running', 'RUNNING'],
@@ -287,6 +299,13 @@ function shipCardHtml(s) {
   const { dod, steps } = planProgress(s);
   const missionPlain = s.identified ? (s.plan ? s.plan.name || 'NO PLAN LOADED' : 'awaiting a MASTER_PLAN') : 'awaiting first XO report';
   const q = s.openQuestions;
+  const qUnknown = inboxUnknown(s);
+  const lastKnown = s.openQuestionsLastKnown;
+  const qBadge = qUnknown
+    ? `<span class="qbadge unknown" title="question count unknown — the console cannot read this ship's inbox${lastKnown != null ? ` (last known ${lastKnown})` : ''}">⚑ ?</span>`
+    : q
+      ? `<span class="qbadge">⚑ ${q}</span>`
+      : '';
   const dodLab = dod ? `DoD ${dod.done ?? 0}/${dod.total ?? 0}` : 'DoD —';
   const stepsTxt = steps ? fmtBar(progressBar(steps.shipped ?? steps.done, steps.total)) : '—';
   const call = s.identified ? esc(shipLabel(s)) : `Unidentified<span class="id6">· ${esc(id6(s.instance_id))}</span>`;
@@ -297,7 +316,7 @@ function shipCardHtml(s) {
   return (
     `<div class="stripe" aria-hidden="true"></div>` +
     `<div class="top"><span class="call" title="${esc(displayName(s))}">${call}</span>${tag}` +
-    `<span class="xo">XO ${esc(s.xo || '—')}</span>${q ? `<span class="qbadge">⚑ ${q}</span>` : ''}</div>` +
+    `<span class="xo">XO ${esc(s.xo || '—')}</span>${qBadge}</div>` +
     `<div class="mission" title="${esc(missionPlain)}">${esc(missionPlain)}</div>` +
     meterHtml(dod ? dod.done : 0, dod ? dod.total : 0, dodLab) +
     `<div class="metrics"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span><span>fresh <b class="tnum">${esc(fmtAge(s.summaryAgeMs))}</b></span></div>` +
@@ -305,7 +324,7 @@ function shipCardHtml(s) {
   );
 }
 function shipCardHash(s) {
-  return JSON.stringify([cardStateOf(s), s._hc.kind, s.xo, s.openQuestions, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname, typeof s.summaryAgeMs === 'number' ? Math.round(s.summaryAgeMs / 1000) : null]);
+  return JSON.stringify([cardStateOf(s), s._hc.kind, s.xo, s.openQuestions, s.openQuestionsKnown, s.openQuestionsLastKnown, s.inboxState, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname, typeof s.summaryAgeMs === 'number' ? Math.round(s.summaryAgeMs / 1000) : null]);
 }
 
 // The REAL ship-side docking-code command (ux-spec §4.1 — never invented): DEPLOY.md:274-275
@@ -362,7 +381,7 @@ function renderDrillEmpty(msg) {
 function pickAutoSelect(ranked) {
   const ident = ranked.filter((s) => s.identified);
   const pool = ident.length ? ident : ranked;
-  const withQ = pool.filter((s) => s.openQuestions > 0);
+  const withQ = pool.filter(needsYou);
   return ((withQ[0] || pool[0]) || {}).instance_id || null;
 }
 
@@ -373,19 +392,25 @@ function renderFleet(data) {
   let online = 0,
     stale = 0,
     dark = 0,
-    openq = 0;
+    openq = 0,
+    openqUnknownShips = 0;
   for (const s of ranked) {
     if (s._hc.card === 'online') online++;
     else if (s._hc.card === 'stale') stale++;
     else dark++;
-    openq += s.openQuestions;
+    // sum only the counts we can stand behind; count the rest separately so the chip can say
+    // "at least N, and I cannot see M ships" instead of quietly under-reporting
+    if (inboxUnknown(s)) openqUnknownShips++;
+    else openq += s.openQuestions || 0;
   }
   document.getElementById('fleetchips').innerHTML = ranked.length
     ? `<span class="chip"><span class="dot ok"></span><b class="tnum">${ranked.length}</b> <span class="lbl">ships</span></span>` +
       `<span class="chip"><span class="dot ok"></span><b class="tnum">${online}</b> <span class="lbl">online</span></span>` +
       `<span class="chip"><span class="dot warn"></span><b class="tnum">${stale}</b> <span class="lbl">stale</span></span>` +
       `<span class="chip"><span class="dot dark"></span><b class="tnum">${dark}</b> <span class="lbl">dark</span></span>` +
-      (openq ? `<span class="chip"><span class="qbadge">⚑ ${openq}</span> <span class="lbl">open</span></span>` : '')
+      (openq || openqUnknownShips
+        ? `<span class="chip"><span class="qbadge${openqUnknownShips ? ' unknown' : ''}" title="${openqUnknownShips ? `at least ${openq} open — ${openqUnknownShips} ship(s) unreadable, so the true total is unknown` : `${openq} open`}">⚑ ${openq}${openqUnknownShips ? '+?' : ''}</span> <span class="lbl">open</span></span>`
+        : '')
     : `<span class="chip"><span class="dot dark"></span><b>NO SHIPS DOCKED</b></span>`;
   document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
   // P2.1 (1)+(5): the sweep's ● ONLINE pill and the footer's ● ONLINE mirror the FLEET-online state
@@ -1543,14 +1568,30 @@ function renderQuestions(data) {
   lastQuestions = data;
   const r = renderList(data.questions || [], Date.now());
   lastCards = r.cards;
-  document.getElementById('qbadge').textContent = `· ${r.openBadge} open`;
-  // P0.1 (8) attention-first on narrow: with open questions the Inbox precedes the wall.
-  document.body.classList.toggle('has-questions', r.openBadge > 0);
-  // P2.1 (1): the sweep's ⚑ N INBOX pill — the same count as the heading, hidden at 0
+  // OP-15 at the fleet level: /api/questions says whether its badge is the REAL total
+  // (`open_badge_known` / `unknown` / `ships_unreadable`). When it is not, the count is a LOWER
+  // BOUND and must not be shown as a fact — and the pill must NOT hide, because "I cannot see"
+  // is the one state the operator most needs to be told about.
+  const badgeKnown = data.open_badge_known !== false && data.unknown !== true;
+  const unreadable = Number(data.ships_unreadable ?? data.unreachable ?? 0) || 0;
+  // Prefer the SERVER's `open_badge`: it uses each ship's own vouched count, because the set of
+  // questions this console has received is only a LOWER BOUND on the fleet's pending total.
+  // Counting the received list locally would under-report by exactly the questions we never got —
+  // the same "confident number we cannot stand behind" this whole change is about.
+  const openCount = typeof data.open_badge === 'number' ? data.open_badge : r.openBadge;
+  const badgeText = badgeKnown ? `· ${openCount} open` : `· at least ${openCount} open · ${unreadable || '?'} ship(s) unreadable`;
+  document.getElementById('qbadge').textContent = badgeText;
+  // P0.1 (8) attention-first on narrow: with open questions — or with an inbox we cannot read —
+  // the Inbox precedes the wall.
+  document.body.classList.toggle('has-questions', openCount > 0 || !badgeKnown);
+  // P2.1 (1): the sweep's ⚑ N INBOX pill — the same count as the heading, hidden only at a
+  // count of zero that we can actually stand behind.
   const ip = document.getElementById('inboxpill');
   if (ip) {
-    ip.hidden = r.openBadge === 0;
-    document.getElementById('inboxcount').textContent = String(r.openBadge);
+    ip.hidden = badgeKnown && openCount === 0;
+    ip.classList.toggle('unknown', !badgeKnown);
+    ip.title = badgeKnown ? `${openCount} open question(s)` : `at least ${openCount} open — ${unreadable || 'some'} ship(s) unreadable, so the true total is unknown`;
+    document.getElementById('inboxcount').textContent = badgeKnown ? String(openCount) : `${openCount}+?`;
   }
   // P2.1 ANSWER ALL shows when at least one open card can be answered in bulk
   const aa = document.getElementById('answerall');
@@ -1561,10 +1602,16 @@ function renderQuestions(data) {
     cardEls.clear();
     cardOrder = '';
     answered.clear();
-    // first run (no ships): a compact single-line row so the registration hero is the focus
-    const empty = document.body.classList.contains('no-ships')
-      ? '<div class="qempty compact"><span class="qflag">⚑</span>No open questions — questions from docked ships land here.</div>'
-      : '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
+    // OP-15, the incident itself: an empty card list is NOT the same as "nothing pending". The
+    // console read `{"open_badge":0,"questions":[]}` while a ship it could not reach held a real
+    // question, and said "No open questions" — so an empty list may only claim that when the
+    // server vouches the badge is the true total. Otherwise say what is actually true: nothing
+    // RECEIVED, and N ship(s) we cannot read.
+    const empty = !badgeKnown
+      ? `<div class="qempty unknown"><span class="qflag">⚑ ?</span>No questions <b>received</b> — but ${unreadable || 'some'} ship(s) cannot be read, so this is <b>not</b> "nothing pending". Check those ships directly.</div>`
+      : document.body.classList.contains('no-ships')
+        ? '<div class="qempty compact"><span class="qflag">⚑</span>No open questions — questions from docked ships land here.</div>'
+        : '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
     if (list.innerHTML !== empty) list.innerHTML = empty;
     return;
   }

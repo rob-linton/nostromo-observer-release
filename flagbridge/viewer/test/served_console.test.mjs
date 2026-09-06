@@ -240,7 +240,7 @@ test('P0.1 (7): disabled buttons are visibly disabled', () => {
 
 test('P0.1 (8): attention-first on narrow — body.has-questions puts the Inbox before the wall ≤900', () => {
   assert.ok(/body\.has-questions #questionsview\{order:0\}/.test(at900), 'Inbox reorders first when questions are open');
-  assert.ok(/classList\.toggle\('has-questions', r\.openBadge > 0\)/.test(app), 'renderQuestions toggles body.has-questions');
+  assert.ok(/classList\.toggle\('has-questions', openCount > 0 \|\| !badgeKnown\)/.test(app), 'renderQuestions toggles body.has-questions — including when the badge is UNKNOWN');
 });
 
 // ===== P1 (ux-spec §9.6 row P1; §9.2 C2–C6; §9.4 items 1–3; §5.1/§5.2; §3.4) — one assertion set
@@ -298,7 +298,7 @@ test('P1 (e): answer flow — pending/disabled, ANSWERED flip, inline error + re
 });
 
 test('P1 (f): ranking — API rows mapped to ranking.mjs contract; wall rendered as NEEDS YOU / RUNNING / DARK groups', () => {
-  assert.ok(/function toRankShape/.test(app) && /openQuestions: s\.open_questions/.test(app) && /health: \{ kind: hc\.kind/.test(app) && /summaryStale:/.test(app) && /summaryAgeMs: typeof s\.summary_age_ms === 'number'/.test(app), 'openQuestions / health.kind / summaryStale / summaryAgeMs mapped');
+  assert.ok(/function toRankShape/.test(app) && /openQuestions: typeof s\.open_questions === 'number' \? s\.open_questions : null/.test(app) && /health: \{ kind: hc\.kind/.test(app) && /summaryStale:/.test(app) && /summaryAgeMs: typeof s\.summary_age_ms === 'number'/.test(app), 'openQuestions (null-preserving) / health.kind / summaryStale / summaryAgeMs mapped');
   assert.ok(/rankFleet\(\(data\.ships \|\| \[\]\)\.map\(toRankShape\)\)/.test(app), 'the attention sort fires on the mapped rows');
   assert.ok(/\['needs', 'NEEDS YOU'\]/.test(app) && /\['running', 'RUNNING'\]/.test(app) && /\['dark', 'DARK'\]/.test(app), 'three labelled groups in that order');
   assert.ok(/class="count">· \$\{members\.length\}/.test(app) && /\.wall-group\{grid-column:1 \/ -1/.test(html), 'each group header carries its count and spans the wall');
@@ -306,7 +306,7 @@ test('P1 (f): ranking — API rows mapped to ranking.mjs contract; wall rendered
 });
 
 test('P1 (g): auto-select the highest-attention IDENTIFIED ship; UNIDENTIFIED · <id6>; designed no-panes terminal well', () => {
-  assert.ok(/function pickAutoSelect/.test(app) && /filter\(\(s\) => s\.identified\)/.test(app) && /filter\(\(s\) => s\.openQuestions > 0\)/.test(app), 'identified first, open questions preferred');
+  assert.ok(/function pickAutoSelect/.test(app) && /filter\(\(s\) => s\.identified\)/.test(app) && /const withQ = pool\.filter\(needsYou\)/.test(app), 'identified first; a ship that needs you — open questions OR an unreadable inbox — preferred');
   assert.ok(/const isIdentified =/.test(app) && /typeof s\.identified === 'boolean' \? s\.identified/.test(app), "has label + crew panes, or w2's `identified` when present");
   assert.ok(/UNIDENTIFIED · \$\{id6\(s\.instance_id\)\}/.test(app) && /awaiting first XO report/.test(app), 'unreported ships are UNIDENTIFIED · <id6> + awaiting first XO report');
   assert.ok(/class="term-empty"/.test(app) && /\.term-empty\{border:1px dashed/.test(html), 'no-panes → a designed well, not a 200px black box');
@@ -538,7 +538,7 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
 test('P2.1 mockup fidelity: sweep pills · segmented meter · card anatomy · drill cascade · footer STARDATE/ONLINE · ANSWER ALL', () => {
   // (1) sweep pills
   assert.ok(/id="themetoggle"/.test(html) && /id="themename"/.test(html) && /function cycleTheme\(\)/.test(app) && /getElementById\('themetoggle'\)\.addEventListener\('click', cycleTheme\)/.test(app), '◱ THEME cycles + shows the current name');
-  assert.ok(/id="inboxpill"/.test(html) && /ip\.hidden = r\.openBadge === 0/.test(app) && /getElementById\('inboxcount'\)\.textContent = String\(r\.openBadge\)/.test(app), '⚑ N INBOX from the same count as the heading, hidden at 0');
+  assert.ok(/id="inboxpill"/.test(html) && /ip\.hidden = badgeKnown && openCount === 0/.test(app) && /textContent = badgeKnown \? String\(openCount\) : `\$\{openCount\}\+\?`/.test(app), '⚑ N INBOX from the same count as the heading, hidden only at a KNOWN zero');
   assert.ok(/id="onlinepill"/.test(html) && /function renderFleetOnline\(total, online\)/.test(app) && /`ONLINE · \$\{online\}\/\$\{total\}` : 'ONLINE · 0 SHIPS'/.test(app) && /else if \(online > 0\) cls = 'warn';/.test(app), '● ONLINE names the readout (the mockup word) with the count; the dot hue says all / some / none');
   assert.ok(/class="pill-btn sw-pill fleet dark" id="onlinepill"/.test(html) && /class="pill-btn sw-pill alt" id="inboxpill"/.test(html) && /class="pill-btn sw-pill" id="linkpill"/.test(html), 'the sweep pills carry the mockup\'s .sw-pill');
   assert.ok(/\.cmdbar \.pill-btn \.lbl,\.cmdbar \.pill-btn \.tname\{display:none\}/.test(at700), '≤700 every sweep pill collapses to its glyph / dot / count');
@@ -573,6 +573,48 @@ function stardate2026() {
   const end = new Date(2027, 0, 1);
   return ((2026 - 1947) * 1000 + ((d - start) / (end - start)) * 1000).toFixed(1);
 }
+
+test('OP-15 in the viewer: an UNKNOWN question count is never rendered as a confident zero', () => {
+  // The server sends `open_questions: null` when it CANNOT READ a ship's inbox, alongside
+  // open_questions_known / open_questions_last_known / inbox_state. `|| 0` in the render layer
+  // turns that into "nothing pending" — the exact confusion OP-15 removed one layer down.
+  assert.ok(!/openQuestions: s\.open_questions \|\| 0/.test(app), 'the `|| 0` coercion is GONE');
+  assert.ok(/openQuestions: typeof s\.open_questions === 'number' \? s\.open_questions : null/.test(app), 'null is preserved as null');
+  for (const f of ['open_questions_known', 'open_questions_last_known', 'inbox_state'])
+    assert.ok(app.includes(f), `the viewer consumes the server's ${f}`);
+  // one predicate, used by every consumer, so the three facts cannot drift apart
+  assert.ok(/const inboxUnknown = \(s\) => !s\.openQuestionsKnown;/.test(app) && /const needsYou = \(s\) => inboxUnknown\(s\) \|\| \(s\.openQuestions \|\| 0\) > 0;/.test(app), 'a single inboxUnknown / needsYou predicate');
+  // the CARD: unknown renders "⚑ ?", a real count renders the number, a known zero renders nothing
+  assert.ok(/const qBadge = qUnknown/.test(app) && /class="qbadge unknown"/.test(app) && /⚑ \?<\/span>/.test(app), 'unknown → a ⚑ ? badge');
+  assert.ok(/: q\s*\?\s*`<span class="qbadge">⚑ \$\{q\}<\/span>`\s*: ''/.test(app), 'a real count → the number; a known zero → no badge');
+  assert.ok(/last known \$\{lastKnown\}/.test(app), 'the unknown badge carries the last figure we could stand behind');
+  // the attention GROUPING and the auto-select both treat unknown as "go and look"
+  assert.ok(/const groupOf = \(s\) => \(s\._hc\.card === 'dark' \? 'dark' : needsYou\(s\) \? 'needs' : 'running'\)/.test(app), 'an unreadable inbox lands in NEEDS YOU, not RUNNING');
+  // the SWEEP CHIP reports a lower bound rather than a false total
+  assert.ok(/if \(inboxUnknown\(s\)\) openqUnknownShips\+\+;\s*else openq \+= s\.openQuestions \|\| 0;/.test(app), 'only known counts are summed');
+  assert.ok(/⚑ \$\{openq\}\$\{openqUnknownShips \? '\+\?' : ''\}/.test(app), 'the chip shows N+? when part of the fleet is unreadable');
+  // the FLEET badge reads the server's own known-flag, and never hides on an unknown
+  assert.ok(/const badgeKnown = data\.open_badge_known !== false && data\.unknown !== true;/.test(app), 'the fleet badge asks the server whether it is the real total');
+  assert.ok(/ip\.hidden = badgeKnown && openCount === 0;/.test(app), 'the INBOX pill hides only on a KNOWN zero — "cannot see" must stay visible');
+  assert.ok(/at least \$\{openCount\} open · \$\{unreadable \|\| '\?'\} ship\(s\) unreadable/.test(app), 'the heading says "at least N" when the total is unknown');
+  // the count itself comes from the SERVER's badge, not from counting the received list —
+  // the received set is only a lower bound on the fleet's pending total
+  assert.ok(/const openCount = typeof data\.open_badge === 'number' \? data\.open_badge : r\.openBadge;/.test(app), 'the authoritative open_badge is preferred over a local recount');
+  // THE INCIDENT ITSELF: an empty card list may only say "no open questions" when the server
+  // vouches the badge is the true total. `{"open_badge":0,"questions":[]}` from an unreadable
+  // fleet must NOT render as the calm empty state.
+  assert.ok(/const empty = !badgeKnown/.test(app), 'the empty state branches on badgeKnown FIRST');
+  assert.ok(/No questions <b>received<\/b>/.test(app) && /not<\/b> "nothing pending"/.test(app), 'an unvouched empty inbox says RECEIVED, and says it is not "nothing pending"');
+  assert.ok(/\.qempty\.unknown\{border-style:solid;border-color:var\(--warn\)/.test(html), 'and it does not look like the calm empty state');
+  // and the card hash notices a known<->unknown flip, or the poll reconcile would not repaint
+  assert.ok(/s\.openQuestions, s\.openQuestionsKnown, s\.openQuestionsLastKnown, s\.inboxState/.test(app), 'the card hash covers the unknown fields');
+  // VISUALLY distinct in every theme: a real count is solid, an unknown one is hollow with a ?
+  // (anchored per rule: the first cut of this assertion matched the LCARS rule too, so deleting
+  //  the BASE rule left it green — a mutation run caught it)
+  assert.ok(/\n\s*\.qbadge\.unknown\{background:transparent;color:var\(--warn\);border:1px dashed var\(--warn\);padding:0 5px\}/.test(html), 'BASE unknown badge: hollow + dashed, not the solid fill of a real count');
+  assert.ok(/\n\s*\[data-theme="lcars"\] \.qbadge\.unknown\{background:transparent;color:var\(--warn\);border:1px dashed var\(--warn\)\}/.test(html), 'and its own LCARS rule');
+  assert.ok(/#inboxpill\.unknown\{border-color:var\(--warn\)/.test(html) && /\[data-theme="lcars"\] \.qbadge\.unknown\{/.test(html) && /\[data-theme="lcars"\] \.cmdbar #inboxpill\.unknown\{/.test(html), 'and distinct under LCARS too, not only the token default');
+});
 
 test('P1 (i) §3.4: rail current-section via IntersectionObserver (.sel + aria-current); scroll honours reduced motion', () => {
   assert.ok(/function initRail/.test(app) && /new IntersectionObserver\(/.test(app), 'an IntersectionObserver drives the rail');
