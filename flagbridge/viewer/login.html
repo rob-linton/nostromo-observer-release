@@ -25,6 +25,11 @@
       --ok:#9f9; --warn:#fd8; --crit:#f99; --offline:#6a9a7f;
       --ok-soft:#0f2c1a; --warn-soft:#3a2f10; --crit-soft:#3a1414;
       --focus-ring:#2a3;
+      /* The DATA face, byte-aligned with index.html's base block. Defined HERE, in the base,
+         rather than only under LCARS: the base body rule below consumes it, so a theme that
+         does not override it (crt/light/dark) still gets the Plex face the console uses.
+         Console-side this token existed and login's did not, which is the whole drift. */
+      --font-data:'IBM Plex Mono',ui-monospace,monospace;
     }
     :root[data-theme="light"] {
       color-scheme: light;
@@ -66,7 +71,7 @@
     html, body { margin: 0; }
     body {
       background: var(--ground); color: var(--text-primary);
-      font-family: ui-monospace, Menlo, monospace; font-size: 14px; line-height: 1.5;
+      font-family: var(--font-data); font-size: 14px; line-height: 1.5;
       -webkit-font-smoothing: antialiased;
       min-height: 100vh;  /* fallback for browsers without dvh */
       min-height: 100dvh; /* dynamic viewport: correct under mobile URL bars */
@@ -122,7 +127,7 @@
     .flow li[data-state="now"] .n { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
     .flow li[data-state="now"] .t b { color: var(--text-primary); }
     .hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-tertiary); overflow-wrap: anywhere; }
-    .hint code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
+    .hint code { font-family: var(--font-data); font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
 
     /* ---------- the sign-in card ---------- */
     .card {
