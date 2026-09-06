@@ -6,20 +6,16 @@
   <title>NOSTROMO Flag Bridge</title>
   <!-- The live SHIP terminal (S6.4) renders a real pty with xterm.js. -->
   <link rel="stylesheet" href="/assets/xterm.css" />
-  <!-- LCARS display/body faces (Antonio + Inter). Only referenced under [data-theme="lcars"];
-       crt/light/dark keep the system mono stack, so this changes nothing for them. Offline
-       clients degrade to the condensed/sans fallbacks in --font-display/--font-body. -->
+  <!-- LCARS display/body faces (Antonio + Inter). Only referenced under [data-theme="lcars"]. -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Antonio:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" />
   <style>
     /* ============ SHARED THEME-TOKEN CONTRACT (OP-4 PR-1) ============
-       ONE semantic vocabulary, filled per theme; selected by :root[data-theme].
-       Names are the cross-surface contract (lcars-design-spec.json designs[3]) so
-       the web and the Flutter term mean the SAME token. CRT-green is the DEFAULT
-       (bare :root) and stays selectable; light/dark override by VALUE only —
-       ZERO visual change vs the old --bg/--fg/--sub/--panel/--line/--warn/--err
-       set this replaces. No :root[data-theme="lcars"] block yet (that is PR-2). */
+       ONE semantic vocabulary, filled per theme; selected by :root[data-theme]. Names are the
+       cross-surface contract (lcars-design-spec.json) so web + Flutter term mean the SAME token.
+       CRT-green is DEFAULT; light/dark/lcars override by VALUE. Token VALUES are frozen here —
+       OP-6 reworks only the LAYOUT that consumes them, so all 4 themes reskin one dashboard. */
     :root {
       color-scheme: dark;
       --ground:#0b0f0b; --surface:#0d120d; --surface-raised:#101710; --surface-inset:#000;
@@ -32,11 +28,11 @@
     }
     :root[data-theme="light"] {
       color-scheme: light;
-      --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#000;
+      --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#f4f8f4;
       --edge:#b7c7b7; --edge-bright:#3a7d52; --edge-selected:#6f6;
       --text-primary:#122016; --text-secondary:#2a6a4a; --text-tertiary:#3a7d52; --text-ghost:#5a8a6a;
       --accent:#3a7d52; --on-accent:#eef2ee;
-      --ok:#9f9; --warn:#8a5a00; --crit:#a33; --offline:#5a8a6a;
+      --ok:#2e8b57; --warn:#8a5a00; --crit:#a33; --offline:#5a8a6a;
       --ok-soft:#d6ecdd; --warn-soft:#efe2c0; --crit-soft:#f0d6d6;
       --focus-ring:#3a7d52;
     }
@@ -50,309 +46,325 @@
       --ok-soft:#12241a; --warn-soft:#2a2410; --crit-soft:#2a1414;
       --focus-ring:#5566aa;
     }
-    body { font-family: ui-monospace, Menlo, monospace; background: var(--ground); color: var(--text-primary); margin: 0; }
-    header { padding: 10px 14px; border-bottom: 1px solid var(--edge); letter-spacing: 2px; display: flex; gap: 10px; align-items: center; }
-    header button { margin: 0; }
-    main { display: grid; grid-template-columns: 1fr; gap: 16px; padding: 14px; max-width: 1100px; }
-    h2 { font-size: 13px; letter-spacing: 2px; color: var(--text-secondary); }
-    .card, .q { border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; }
-    #wall { display: grid; gap: 8px; }
-    .tile { border: 1px solid var(--edge); border-left: 6px solid var(--accent); padding: 8px 10px; cursor: pointer; background: var(--surface); }
-    .tile:hover { filter: brightness(1.15); }
-    .tile b { color: var(--text-primary); }
-    .tile .sub { color: var(--text-secondary); font-size: 12px; }
-    .tile .notrep { color: var(--warn); }
-    .drillhdr { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; flex-wrap: wrap; }
-    #drilltitle { color: var(--text-primary); font-size: 15px; }
-    #drillsub { color: var(--text-secondary); }
-    .crewrow { border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 6px 10px; margin: 5px 0; overflow-wrap: anywhere; }
-    .crewrow .role { color: var(--text-secondary); }
-    .crewrow .topic { color: var(--text-secondary); }
-    /* LIVE SHIP terminal (S6.4). */
-    .shipbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
-    .shipbar select, .shipbar button { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
-    #shipterm { border: 1px solid var(--edge); border-left: 4px solid var(--accent); background: var(--surface-inset); min-height: 260px; padding: 4px; }
-    #shipdot { color: var(--text-secondary); font-size: 12px; }
-    #shipscroll { max-height: 200px; overflow-y: auto; white-space: pre-wrap; border: 1px dashed var(--edge); padding: 6px; font-size: 12px; display: none; }
-    /* LIVE ACTIVITY + TRAFFIC LOG feeds (S6 Stage 2a) — scrollable, newest at the top. */
-    .feed { max-height: 240px; overflow-y: auto; border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 6px 10px; background: var(--surface); font-size: 12px; }
-    .actrow { padding: 1px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-    .actrow .actpane { color: var(--text-secondary); display: inline-block; min-width: 64px; }
-    .busrow { padding: 2px 0; overflow-wrap: anywhere; }
-    .busrow b { color: var(--text-secondary); }
-    .feedempty { color: var(--text-secondary); }
-    /* CONTROL panel (S6 Stage 2b) — arm-to-type send bar. */
-    .ctlpanel { border: 1px solid var(--edge); border-left: 4px solid var(--accent); padding: 8px 10px; margin: 6px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .ctlpanel.viewonly { border-left-color: var(--warn); color: var(--warn); }
-    .ctlpanel select, .ctlpanel input { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
-    #ctltext { flex: 1 1 240px; min-width: 180px; }
-    #ctlarm.armed { color: var(--ok); border-color: var(--edge-selected); }
-    #ctlnote { flex-basis: 100%; color: var(--text-secondary); min-height: 1em; }
-    #ctlnote.err { color: var(--crit); }
-    .ctlkeys { display: flex; gap: 6px; }
-    /* SETTINGS (settings.mjs SettingsModel). */
-    #settingsview .row { display: flex; gap: 10px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
-    #settingsview label { color: var(--text-secondary); }
-    #settingsview select, #settingsview input { font: inherit; padding: 5px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
-    body.reduced-motion * { animation: none !important; transition: none !important; }
-    body.read-only .ctlpanel:not(.viewonly) { opacity: .5; }
-    .q input { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); width: 60%; }
-    /* QUESTIONS UX (S6) — context paragraph + AskUserQuestion-style inline options. */
-    .qhdr { color: var(--text-secondary); font-size: 12px; }
-    .qcontext { margin: 6px 0; color: var(--text-primary); opacity: .92; line-height: 1.4; }
-    .qtext { font-weight: bold; margin: 6px 0; }
-    .qopts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
-    .qopt { display: block; border: 1px solid var(--edge); border-left: 3px solid var(--accent); padding: 7px 10px; cursor: pointer; }
-    .qopt:hover { filter: brightness(1.12); }
-    .qopt input { width: auto; margin-right: 8px; vertical-align: baseline; }
-    .qopt .qoptlabel { font-weight: bold; }
-    .qopt .qeff { display: block; color: var(--text-secondary); font-size: 12px; margin: 2px 0 0 24px; }
-    .qopt .rec { margin-left: 8px; font-size: 10px; font-weight: bold; letter-spacing: 1px; color: var(--on-accent); background: var(--accent); border-radius: 3px; padding: 1px 6px; text-transform: uppercase; }
-    .qopt.qelse { border-left-style: dashed; }
-    .qfree { width: 100%; box-sizing: border-box; }
-    .qopts button { align-self: flex-start; }
-    button { font: inherit; padding: 6px 10px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); cursor: pointer; }
-    button[disabled] { opacity: .45; cursor: not-allowed; }
-    form.dock { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    form.dock input { font: inherit; padding: 6px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
-    #dockcode { flex: 1 1 320px; min-width: 260px; }
-    #dockpreview { flex-basis: 100%; border: 1px solid var(--accent); border-left: 4px solid var(--accent); padding: 8px 10px; display: grid; gap: 6px; }
-    #dockpreview label { display: flex; gap: 8px; align-items: center; }
-    #dockendpoint { flex: 1 1 220px; }
-    #dockmeta { color: var(--text-secondary); }
-    #dockmsg { flex-basis: 100%; color: var(--crit); min-height: 1em; }
-    a.logout { margin-left: auto; color: var(--text-secondary); }
-    /* Phone (phone.mjs deviceMode) — single column, no horizontal scroll, bigger targets. */
-    body[data-device="phone"] main { padding: 8px; gap: 10px; }
-    body[data-device="phone"] .ctlpanel, body[data-device="phone"] .shipbar { flex-direction: column; align-items: stretch; }
-    body[data-device="phone"] #ctltext { min-width: 0; }
-    body[data-device="phone"] button, body[data-device="phone"] select, body[data-device="phone"] input { padding: 10px; }
 
-    /* ================= LCARS SKIN (OP-4 PR-2) — additive; scoped to [data-theme="lcars"] =========
-       Fills the SAME semantic token contract as crt/light/dark with the authentic TNG-LCARS
-       palette (orange-peel frame, lilac, golden-tanoi, red-damask). NO phosphor green — status is
-       distinct hue FAMILIES (blue/orange/gold/red/grey) + text labels + shape. Adds lcars-only
-       presentation tokens (--frame, --accent-2..4, radii, elbow/sweep/rail dims, Antonio/Inter
-       fonts) referenced ONLY by [data-theme="lcars"] rules. crt/light/dark are untouched. */
-    #lcars-rail, #lcars-foot { display: none; } /* scaffold hidden for crt/light/dark → zero change */
+    *{box-sizing:border-box}
+    html,body{margin:0}
+    body{background:var(--ground);color:var(--text-primary);font-family:ui-monospace,'IBM Plex Mono',Menlo,monospace;font-size:14px;line-height:1.5;min-height:100vh;-webkit-font-smoothing:antialiased}
+    h1,h2,h3{margin:0}
+    .tnum{font-variant-numeric:tabular-nums}
+    button{font-family:inherit;cursor:pointer}
+    :focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+    /* CRT scanline + vignette — scoped to the crt theme only (the validated look). */
+    [data-theme="crt"] body::before{content:"";position:fixed;inset:0;z-index:9999;pointer-events:none;
+      background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0 2px,rgba(0,20,8,.14) 2px 3px),radial-gradient(120% 90% at 50% 40%,rgba(0,0,0,0) 55%,rgba(0,0,0,.5) 100%);mix-blend-mode:multiply}
+    body.reduced-motion *{animation:none !important;transition:none !important}
 
-    :root[data-theme="lcars"] {
-      color-scheme: dark;
-      /* shared contract tokens — LCARS value-map */
-      --ground:#000000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000000;
+    .eyebrow{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);display:flex;align-items:center;gap:.6em}
+    .eyebrow .count{color:var(--accent)}
+    .ghost-note{font-size:11.5px;color:var(--text-ghost)}
+    .dot{width:9px;height:9px;border-radius:50%;flex:none;display:inline-block}
+    .dot.ok{background:var(--ok);box-shadow:0 0 7px var(--ok)}
+    .dot.warn{background:var(--warn);box-shadow:0 0 7px var(--warn)}
+    .dot.crit{background:var(--crit);box-shadow:0 0 7px var(--crit)}
+    .dot.dark{background:var(--offline)}
+
+    /* ============ TOP COMMAND BAR ============ */
+    .cmdbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:22px;padding:12px 20px;
+      background:var(--surface);border-bottom:1px solid var(--edge-bright);flex-wrap:wrap}
+    .wordmark{display:flex;align-items:baseline;gap:10px;white-space:nowrap}
+    .wordmark .glyph{color:var(--accent);font-size:20px}
+    .wordmark .name{font-weight:700;font-size:17px;letter-spacing:.06em;color:var(--text-primary)}
+    .wordmark .tier{font-size:10px;letter-spacing:.18em;color:var(--text-secondary);border:1px solid var(--edge);padding:2px 7px;border-radius:2px;text-transform:uppercase}
+    .fleet-chips{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+    .fleet-chips .chip{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-secondary)}
+    .fleet-chips .chip b{color:var(--text-primary);font-weight:600}
+    .qbadge{font-size:10.5px;font-weight:600;color:var(--on-accent);background:var(--warn);padding:1px 6px;border-radius:9px}
+    .spacer{flex:1}
+    .cmd-actions{display:flex;align-items:center;gap:10px}
+    .pill-btn{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);padding:6px 11px;border-radius:3px;font-size:12px;display:flex;align-items:center;gap:7px}
+    .pill-btn:hover{border-color:var(--edge-bright);color:var(--text-primary)}
+    .link-dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+    a.logout{color:var(--text-secondary);text-decoration:none}
+
+    /* ============ WORKSPACE GRID ============ */
+    main.workspace{display:grid;grid-template-columns:1.62fr 1fr;gap:18px;padding:20px;max-width:1760px;margin:0 auto;align-items:start}
+    @media (max-width:1180px){main.workspace{grid-template-columns:1fr}}
+    .col{display:flex;flex-direction:column;gap:18px;min-width:0}
+    .section-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:10px;flex-wrap:wrap}
+
+    /* ---------- FLEET WALL ---------- */
+    .fleet-wall{display:grid;grid-template-columns:repeat(auto-fill,minmax(232px,1fr));gap:12px}
+    .ship{position:relative;background:var(--surface);border:1px solid var(--edge);border-left:3px solid var(--offline);border-radius:4px;padding:12px 13px 11px;display:flex;flex-direction:column;gap:9px;cursor:pointer;text-align:left;color:inherit;transition:border-color .12s,transform .12s}
+    .ship:hover{border-color:var(--edge-bright);transform:translateY(-1px)}
+    .ship.online{border-left-color:var(--ok)}
+    .ship.stale{border-left-color:var(--warn)}
+    .ship.dark{border-left-color:var(--offline);opacity:.72}
+    .ship.sel{border-color:var(--edge-selected);box-shadow:0 0 0 1px var(--edge-selected)}
+    .ship .top{display:flex;align-items:center;gap:8px}
+    .ship .call{font-size:13px;letter-spacing:.05em;color:var(--text-primary);font-weight:700}
+    .ship .xo{margin-left:auto;font-size:10.5px;color:var(--text-secondary)}
+    .ship .mission{font-size:11.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .staterow{display:flex;align-items:center;gap:8px}
+    .plan-pill{font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;padding:2px 7px;border-radius:2px;border:1px solid var(--edge);white-space:nowrap}
+    .plan-pill.flight{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
+    .plan-pill.done{color:var(--ok);border-color:var(--ok);background:var(--ok-soft)}
+    .plan-pill.none{color:var(--text-secondary)}
+    .plan-pill.dark{color:var(--crit);border-color:var(--crit);background:var(--crit-soft)}
+    .dodbar{flex:1;height:6px;background:var(--surface-inset);border:1px solid var(--edge);border-radius:3px;overflow:hidden;min-width:30px}
+    .dodbar i{display:block;height:100%;background:linear-gradient(90deg,var(--edge-bright),var(--accent))}
+    .ship .metrics{display:flex;gap:14px;font-size:11px;color:var(--text-secondary)}
+    .ship .metrics b{color:var(--text-primary);font-weight:600}
+    .ship .foot{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--text-ghost)}
+    .ship .notrep{color:var(--warn)}
+
+    /* ---------- PANELS (drill-in / dock / roster) ---------- */
+    .panel{background:var(--surface);border:1px solid var(--edge);border-radius:5px}
+    .panel-h{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge);background:var(--surface-raised);flex-wrap:wrap}
+    .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700}
+    .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    .panel-h .hmeta b{color:var(--text-primary)}
+    .panel-b{padding:14px}
+
+    .crew-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+    .crew{display:flex;align-items:center;gap:8px;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:7px 10px}
+    .crew .cname{font-weight:600;color:var(--text-primary);font-size:12px}
+    .crew .cwhat{font-size:11px;color:var(--text-secondary)}
+    .crew .cmodel{font-size:10px;color:var(--text-ghost);border:1px solid var(--edge);padding:1px 5px;border-radius:2px}
+
+    /* SHIP terminal */
+    #shipterm{background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px;min-height:200px;padding:6px}
+    .shipbar{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+    .shipbar select,.shipbar button{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:11px;border-radius:2px;padding:3px 8px}
+    #shipdot{font-size:10.5px;color:var(--text-secondary)}
+    #shipscroll{max-height:180px;overflow:auto;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary);display:none;margin-top:8px}
+
+    /* control bar */
+    .ctlpanel{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+    .ctlpanel.viewonly{color:var(--warn);border:1px solid var(--edge);border-left:4px solid var(--warn);border-radius:3px;padding:8px 10px}
+    .ctlpanel select,.ctlpanel input{background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);font:inherit;border-radius:3px;padding:8px 11px}
+    #ctltext{flex:1 1 240px;min-width:160px}
+    #ctlarm{background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--warn);border-radius:3px;padding:8px 14px;font-size:11.5px;text-transform:uppercase}
+    #ctlarm.armed{color:var(--ok);border-color:var(--edge-selected)}
+    #ctlsend{background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:8px 16px}
+    .ctlkeys{display:flex;gap:6px}
+    #ctlnote{flex-basis:100%;color:var(--text-secondary);min-height:1em;font-size:11.5px}
+    #ctlnote.err{color:var(--crit)}
+    body.read-only .ctlpanel:not(.viewonly){opacity:.5}
+
+    /* feeds */
+    .feeds{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+    @media (max-width:640px){.feeds{grid-template-columns:1fr}}
+    .feed{background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px}
+    .feed .fh{padding:7px 11px;border-bottom:1px solid var(--edge);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary);display:flex;justify-content:space-between}
+    .feed .fb{list-style:none;margin:0;padding:8px 11px;font-size:11px;color:var(--text-secondary);max-height:170px;overflow:auto}
+    .actrow,.busrow{padding:2px 0;overflow-wrap:anywhere}
+    .actrow .actpane{color:var(--text-primary)}
+    .busrow b{color:var(--text-primary)}
+    .feedempty{color:var(--text-ghost);padding:8px 11px;font-size:11px}
+
+    /* ---------- FLEET INBOX ---------- */
+    .qcard{background:var(--surface);border:1px solid var(--edge);border-top:2px solid var(--edge-bright);border-radius:5px;overflow:hidden}
+    .qcard.high{border-top-color:var(--crit)}
+    .qcard + .qcard{margin-top:14px}
+    .qhdr{display:flex;align-items:center;gap:8px;padding:10px 14px 0;font-size:11px;color:var(--text-secondary);flex-wrap:wrap}
+    .ship-tag{font-size:10px;letter-spacing:.05em;color:var(--text-primary);border:1px solid var(--edge);padding:1px 6px;border-radius:2px}
+    .sev{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:1px 7px;border-radius:2px}
+    .sev.high{color:var(--crit);border:1px solid var(--crit);background:var(--crit-soft)}
+    .sev.routine{color:var(--text-secondary);border:1px solid var(--edge)}
+    .qhdr .age{margin-left:auto;color:var(--text-ghost)}
+    .qtext{padding:8px 14px 4px;font-size:14.5px;font-weight:600;color:var(--text-primary);line-height:1.4}
+    .qcontext{padding:2px 14px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6;max-width:64ch}
+    .qopts{display:flex;flex-direction:column;gap:7px;padding:0 14px 12px}
+    .qopt{display:flex;gap:10px;align-items:flex-start;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:9px 11px;cursor:pointer}
+    .qopt:hover{border-color:var(--edge-bright)}
+    .qopt input{margin:3px 0 0;accent-color:var(--accent);flex:none;width:auto}
+    .qopt:has(.rec){border-color:var(--ok);background:var(--ok-soft)}
+    .qoptlabel{font-size:12.5px;color:var(--text-primary);font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .qopt .rec{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--on-accent);background:var(--accent);padding:2px 6px;border-radius:2px}
+    .qopt .qeff{display:block;font-size:11.5px;color:var(--text-secondary);line-height:1.5;margin-top:2px}
+    .qopt.qelse .qoptlabel{color:var(--text-secondary)}
+    .qfree{width:100%;box-sizing:border-box;background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:9px;font:inherit;font-size:12.5px;margin:0 14px 12px;width:calc(100% - 28px)}
+    .qopts button{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:8px 18px}
+
+    /* ---------- DOCK ---------- */
+    form.dock{display:flex;flex-direction:column;gap:9px}
+    form.dock input{background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:8px 11px;font:inherit;font-size:12.5px}
+    #dockpreview{border:1px dashed var(--edge-bright);border-radius:3px;padding:8px 10px;display:grid;gap:6px}
+    #dockmeta{color:var(--text-secondary);font-size:11px}
+    #dockmsg{color:var(--crit);min-height:1em;font-size:11.5px}
+    #dockbtn{background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--text-primary);border-radius:3px;padding:9px;text-transform:uppercase;font-size:11.5px}
+
+    /* ---------- ROSTER / BUS ---------- */
+    .roster ul{list-style:none;margin:0;padding:0}
+    .roster li{display:flex;align-items:center;gap:9px;padding:6px 14px;border-bottom:1px solid var(--edge);font-size:11.5px}
+    .roster li:last-child{border-bottom:none}
+    .roster .rname{font-weight:600;color:var(--text-primary)}
+    .roster .rmeta{margin-left:auto;color:var(--text-ghost);font-size:10.5px}
+    .buslog{padding:8px 14px;font-size:10.5px;color:var(--text-ghost);max-height:110px;overflow:auto;border-top:1px solid var(--edge)}
+    .buslog .busrow code{color:var(--text-secondary)}
+
+    footer.credit{padding:14px 20px 30px;text-align:center;color:var(--text-ghost);font-size:11px}
+
+    /* ---------- SETTINGS: dismissable MODAL overlay (never pinned to the page flow) ---------- */
+    .modal{position:fixed;inset:0;z-index:200;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6)}
+    .modal[hidden]{display:none}
+    .modal-dialog{background:var(--surface);border:1px solid var(--edge-bright);border-radius:6px;max-width:460px;width:calc(100% - 40px);max-height:86vh;overflow:auto;box-shadow:0 20px 60px -20px #000}
+    .modal-h{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--edge);background:var(--surface-raised)}
+    .modal-h .htitle{font-weight:700;letter-spacing:.06em}
+    .modal-h .close{margin-left:auto;background:var(--surface);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:4px 10px;font-size:14px}
+    #settingsbody{padding:14px 16px}
+    #settingsbody .row{display:flex;gap:10px;align-items:center;margin:8px 0;flex-wrap:wrap}
+    #settingsbody label{color:var(--text-secondary)}
+    #settingsbody select,#settingsbody input{font:inherit;padding:5px;background:var(--surface-inset);color:var(--text-primary);border:1px solid var(--edge);border-radius:3px}
+
+    /* Phone */
+    body[data-device="phone"] main.workspace{padding:10px;gap:12px}
+    body[data-device="phone"] .ctlpanel{flex-direction:column;align-items:stretch}
+
+    /* ================= LCARS SKIN (OP-4 PR-2, adapted to the OP-6 dashboard) =================
+       Full-bleed elbow frame: header→orange sweep, left rail, bottom ribbon, the .workspace as
+       the main area. Scoped to [data-theme="lcars"] — crt/light/dark keep the normal flow. */
+    #lcars-rail,#lcars-foot{display:none}
+    :root[data-theme="lcars"]{
+      color-scheme:dark;
+      --ground:#000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000;
       --edge:#241f2b; --edge-bright:#FF9966; --edge-selected:#FFCC66;
       --text-primary:#F2E6D8; --text-secondary:#C89B7B; --text-tertiary:#C89B7B; --text-ghost:#7A6B5C;
-      --accent:#FF9966; --on-accent:#000000;
+      --accent:#FF9966; --on-accent:#000;
       --ok:#99CCFF; --warn:#FFCC66; --crit:#CC6666; --offline:#5A5A6E;
-      --ok-soft:#12202e; --warn-soft:#2a2410; --crit-soft:#2a1414;
-      --focus-ring:#99CCFF;
-      /* lcars-only presentation extras */
+      --ok-soft:#12202e; --warn-soft:#2a2410; --crit-soft:#2a1414; --focus-ring:#99CCFF;
       --frame:#FF9966; --accent-2:#CC99CC; --accent-3:#FFCC66; --accent-4:#664466;
-      --radius-pill:999px; --radius-panel:4px 22px 4px 4px; --radius-well:4px 4px 18px 4px;
+      --radius-pill:999px; --radius-panel:4px 22px 4px 4px;
       --elbow:44px; --sweep-h:56px; --rail-w:120px; --foot-h:40px;
       --font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif;
       --font-body:'Inter',system-ui,sans-serif;
-      --font-data:'IBM Plex Mono',ui-monospace,monospace;
     }
-
-    /* ---- full-bleed elbow-frame shell (fills the whole viewport; no dead black margins) ---- */
-    [data-theme="lcars"] body {
-      display:grid; grid-template-columns:var(--rail-w) 1fr; grid-template-rows:var(--sweep-h) 1fr auto;
-      grid-template-areas:"sweep sweep" "rail main" "rail foot"; gap:8px; padding:8px;
-      min-height:100vh; font-family:var(--font-body);
-    }
-    /* header = orange sweep; wordmark is clean Antonio ON the sweep — NO box behind it */
-    [data-theme="lcars"] header {
-      grid-area:sweep; background:var(--frame); color:var(--on-accent); border:none;
-      border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);
-      display:flex; align-items:center; gap:16px; padding:0 24px; letter-spacing:normal;
-    }
-    [data-theme="lcars"] header > span:first-child {
-      font-family:var(--font-display); font-weight:700; text-transform:uppercase;
-      letter-spacing:.12em; font-size:23px; color:var(--on-accent); background:none;
-    }
-    [data-theme="lcars"] header #badge {
-      font-family:var(--font-display); text-transform:uppercase; color:var(--on-accent);
-      font-size:13px; letter-spacing:.06em; background:none;
-    }
-    [data-theme="lcars"] header #settingsbtn {
-      margin-left:auto; background:var(--on-accent); color:var(--frame); border:none;
-      border-radius:var(--radius-pill); padding:7px 16px; font-family:var(--font-display);
-      text-transform:uppercase; letter-spacing:.06em; font-size:12px;
-    }
-    [data-theme="lcars"] header a.logout {
-      margin-left:0; background:var(--on-accent); color:var(--accent-2); text-decoration:none;
-      border-radius:var(--radius-pill); padding:7px 16px; font-family:var(--font-display);
-      text-transform:uppercase; letter-spacing:.06em; font-size:12px;
-    }
-
-    /* ---- left rail: stacked LCARS pill blocks + elbow caps + filler (fills the left) ---- */
-    [data-theme="lcars"] #lcars-rail { grid-area:rail; display:flex; flex-direction:column; gap:7px; min-width:0; }
-    [data-theme="lcars"] .lc-cap { height:var(--elbow); background:var(--frame); border-radius:8px 8px 0 var(--elbow); }
-    [data-theme="lcars"] .lc-cap.bot { border-radius:0 var(--elbow) 8px 8px; }
-    [data-theme="lcars"] .lc-pill {
-      background:var(--accent-3); color:var(--on-accent); font-family:var(--font-display);
-      text-transform:uppercase; letter-spacing:.05em; font-size:13px; text-align:right; text-decoration:none;
-      padding:12px 14px; border-radius:var(--radius-pill); min-height:38px; line-height:1;
-      display:flex; align-items:center; justify-content:flex-end; gap:8px;
-    }
-    [data-theme="lcars"] .lc-pill .ix { font-size:10px; opacity:.7; }
-    [data-theme="lcars"] .lc-pill:hover { filter:brightness(1.12); }
-    [data-theme="lcars"] .lc-pill.p1 { background:var(--accent); }
-    [data-theme="lcars"] .lc-pill.p2 { background:var(--accent-2); }
-    [data-theme="lcars"] .lc-pill.p3 { background:var(--accent-3); }
-    [data-theme="lcars"] .lc-grow { flex:1; background:var(--accent-4); border-radius:var(--radius-pill); min-height:24px; }
-    [data-theme="lcars"] .lc-brand {
-      writing-mode:vertical-rl; transform:rotate(180deg); text-align:center; background:var(--accent-2);
-      color:var(--on-accent); font-family:var(--font-display); text-transform:uppercase; letter-spacing:.35em;
-      font-size:13px; padding:16px 0; border-radius:var(--radius-pill);
-    }
-    /* ---- bottom ribbon (fills the bottom) ---- */
-    [data-theme="lcars"] #lcars-foot {
-      grid-area:foot; background:var(--frame); color:var(--on-accent); min-height:var(--foot-h);
-      border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px; display:flex; align-items:center;
-      gap:18px; padding:0 24px; font-family:var(--font-display); text-transform:uppercase; letter-spacing:.06em; font-size:12px;
-    }
-    [data-theme="lcars"] #lcars-foot .sp { flex:1; }
-
-    /* ---- main: two-column full-bleed (crt/light/dark keep the single-column stack) ---- */
-    [data-theme="lcars"] main {
-      grid-area:main; max-width:none; margin:0; padding:0; overflow:auto;
-      display:grid; grid-template-columns:1.55fr 1fr; gap:12px; align-items:start;
-    }
-    [data-theme="lcars"] #fleetview, [data-theme="lcars"] #drillview { grid-column:1; }
-    [data-theme="lcars"] #questionsview, [data-theme="lcars"] #dockview { grid-column:2; }
-    [data-theme="lcars"] #settingsview { grid-column:1 / -1; }
-    @media (max-width:1100px) {
-      [data-theme="lcars"] main { grid-template-columns:1fr; }
-      [data-theme="lcars"] #fleetview, [data-theme="lcars"] #drillview,
-      [data-theme="lcars"] #questionsview, [data-theme="lcars"] #dockview { grid-column:1; }
-    }
-
-    /* ---- headers / eyebrows: gold uppercase Antonio ---- */
-    [data-theme="lcars"] h2 { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.12em; color:var(--accent-3); font-size:14px; }
-    [data-theme="lcars"] #drilltitle { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.05em; color:var(--text-primary); }
-
-    /* ---- panels / cards / tiles → rounded LCARS blocks (asymmetric radius) ---- */
-    [data-theme="lcars"] .card, [data-theme="lcars"] .q, [data-theme="lcars"] .feed,
-    [data-theme="lcars"] .ctlpanel, [data-theme="lcars"] .crewrow, [data-theme="lcars"] #dockpreview {
-      border-radius:var(--radius-panel); border-top:none; border-right:none; border-bottom:none;
-    }
-    [data-theme="lcars"] .tile {
-      border-radius:var(--radius-panel); border:none; border-left:8px solid var(--accent);
-      background:var(--surface); padding:12px 15px;
-    }
-    [data-theme="lcars"] .tile b { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.04em; font-size:16px; }
-
-    /* ---- pills: options, control keys, action buttons, selects, inputs ---- */
-    [data-theme="lcars"] button, [data-theme="lcars"] select, [data-theme="lcars"] input, [data-theme="lcars"] .qopt {
-      border-radius:var(--radius-pill);
-    }
-    [data-theme="lcars"] button { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.05em; }
-    [data-theme="lcars"] .qopt { border:none; box-shadow:inset 3px 0 0 var(--accent-4); background:var(--surface-raised); padding:9px 15px; }
-    [data-theme="lcars"] .qopt.qelse { box-shadow:inset 3px 0 0 var(--accent-2); }
-    [data-theme="lcars"] .qopt .qoptlabel { font-family:var(--font-display); text-transform:uppercase; letter-spacing:.02em; }
-    /* recommended option → inset OK-blue rail; the .rec badge is orange (auto: --accent bg + --on-accent) */
-    [data-theme="lcars"] #qlist .qopt:has(.rec) { box-shadow:inset 4px 0 0 var(--ok); }
-    /* primary action pills — filled accent */
-    [data-theme="lcars"] #qlist button, [data-theme="lcars"] #dockbtn, [data-theme="lcars"] #ctlsend, [data-theme="lcars"] #ctlarm {
-      background:var(--accent); color:var(--on-accent); border:none; padding:9px 20px;
-    }
-    [data-theme="lcars"] #ctlarm.armed { background:var(--ok); color:var(--on-accent); }
-
-    /* ---- SHIP terminal well — rounded LCARS well, xterm content untouched ---- */
-    [data-theme="lcars"] #shipterm { border:none; border-radius:var(--radius-well); background:var(--surface-inset); }
-    [data-theme="lcars"] .shipbar select, [data-theme="lcars"] .shipbar button { border-radius:var(--radius-pill); border:none; background:var(--surface-raised); color:var(--text-primary); }
-
-    /* ---- drill-in header + back pill ---- */
-    [data-theme="lcars"] #drillback { background:var(--accent-2); color:var(--on-accent); border:none; padding:6px 16px; }
-    [data-theme="lcars"] .crewrow { background:var(--surface-raised); padding:7px 13px; border-left:6px solid var(--accent-3); }
-
-    /* ---- reduced-motion already honoured globally; LCARS adds only :hover transitions ---- */
+    [data-theme="lcars"] body{display:grid;grid-template-columns:var(--rail-w) 1fr;grid-template-rows:var(--sweep-h) 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;font-family:var(--font-body)}
+    [data-theme="lcars"] .cmdbar{grid-area:sweep;position:static;background:var(--frame);color:var(--on-accent);border:none;border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);padding:0 24px}
+    [data-theme="lcars"] .cmdbar .wordmark .name,[data-theme="lcars"] .cmdbar .wordmark .glyph{color:var(--on-accent)}
+    [data-theme="lcars"] .cmdbar .wordmark .name{font-family:var(--font-display);text-transform:uppercase}
+    [data-theme="lcars"] .cmdbar .wordmark .tier{color:var(--on-accent);border-color:var(--on-accent)}
+    [data-theme="lcars"] .cmdbar .chip,[data-theme="lcars"] .cmdbar .chip b{color:var(--on-accent)}
+    [data-theme="lcars"] .cmdbar .pill-btn{background:var(--on-accent);color:var(--frame);border:none;border-radius:var(--radius-pill);font-family:var(--font-display);text-transform:uppercase}
+    [data-theme="lcars"] .cmdbar a.logout{background:var(--on-accent);color:var(--accent-2);border-radius:var(--radius-pill);padding:6px 14px}
+    [data-theme="lcars"] main.workspace{grid-area:main;max-width:none;margin:0;padding:0;overflow:auto}
+    [data-theme="lcars"] #lcars-rail{grid-area:rail;display:flex;flex-direction:column;gap:7px;min-width:0}
+    [data-theme="lcars"] .lc-cap{height:var(--elbow);background:var(--frame);border-radius:8px 8px 0 var(--elbow)}
+    [data-theme="lcars"] .lc-cap.bot{border-radius:0 var(--elbow) 8px 8px}
+    [data-theme="lcars"] .lc-pill{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;text-align:right;text-decoration:none;padding:12px 14px;border-radius:var(--radius-pill);min-height:38px;display:flex;align-items:center;justify-content:flex-end;gap:8px}
+    [data-theme="lcars"] .lc-pill.p1{background:var(--accent)}
+    [data-theme="lcars"] .lc-pill.p2{background:var(--accent-2)}
+    [data-theme="lcars"] .lc-pill:hover{filter:brightness(1.12)}
+    [data-theme="lcars"] .lc-grow{flex:1;background:var(--accent-4);border-radius:var(--radius-pill);min-height:24px}
+    [data-theme="lcars"] .lc-brand{writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.35em;font-size:13px;padding:16px 0;border-radius:var(--radius-pill)}
+    [data-theme="lcars"] #lcars-foot{grid-area:foot;background:var(--frame);color:var(--on-accent);min-height:var(--foot-h);border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;display:flex;align-items:center;gap:18px;padding:0 24px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:12px}
+    [data-theme="lcars"] #lcars-foot .sp{flex:1}
+    [data-theme="lcars"] footer.credit{display:none}
+    [data-theme="lcars"] .panel,[data-theme="lcars"] .qcard,[data-theme="lcars"] .ship{border-radius:var(--radius-panel)}
+    [data-theme="lcars"] h2,[data-theme="lcars"] .eyebrow,[data-theme="lcars"] .htitle,[data-theme="lcars"] .ship .call{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.08em;color:var(--accent-3)}
+    [data-theme="lcars"] .ship .call{color:var(--text-primary)}
+    [data-theme="lcars"] button,[data-theme="lcars"] .qopt{border-radius:var(--radius-pill)}
+    [data-theme="lcars"] #ctlsend,[data-theme="lcars"] .qopts button,[data-theme="lcars"] #dockbtn{background:var(--accent);color:var(--on-accent);border:none}
   </style>
 </head>
 <body>
-  <header>
-    <span>NOSTROMO FLAG BRIDGE</span>
-    <span id="badge"></span>
-    <button id="settingsbtn" type="button">⚙ SETTINGS</button>
-    <a class="logout" href="#" id="logout">log out</a>
+  <!-- ============ COMMAND BAR ============ -->
+  <header class="cmdbar">
+    <div class="wordmark"><span class="glyph">◈</span><span class="name">NOSTROMO</span><span class="tier">Flag Bridge</span></div>
+    <div class="fleet-chips" id="fleetchips"></div>
+    <div class="spacer"></div>
+    <div class="cmd-actions">
+      <span class="pill-btn"><span class="link-dot"></span> <span id="badge">online</span></span>
+      <button class="pill-btn" id="settingsbtn" type="button">⚙ Settings</button>
+      <a class="pill-btn logout" href="#" id="logout">Log out</a>
+    </div>
   </header>
-  <main>
-    <!-- XO WALL = the fleet overview (one XO tile per ship, coloured); click a tile to
-         drill into that ship's XO-bridge-level detail (mission + crew roster + questions).
-         app.js mounts assets/wall.mjs + colours.mjs + mission.mjs. -->
-    <section id="fleetview">
-      <h2>XO WALL</h2>
-      <div id="wall"></div>
-    </section>
-    <!-- SETTINGS (§9.7 S6.4) — console theme / arm window / read-only / motion, bound to
-         assets/settings.mjs SettingsModel; persisted to localStorage. Hidden by default. -->
-    <section id="settingsview" hidden>
-      <h2>SETTINGS</h2>
-      <div id="settingsbody"></div>
-    </section>
-    <section id="drillview" hidden>
-      <div class="drillhdr">
-        <button id="drillback" type="button">‹ FLEET</button>
-        <b id="drilltitle"></b>
-        <span id="drillsub"></span>
-      </div>
-      <div id="drillmission"></div>
-      <div id="drillcrew"></div>
-      <!-- S6.4: the LIVE SHIP terminal — a real xterm.js pty for a selected pane, fed over a
-           WebSocket (snapshot first-frame + scrollback-on-demand). app.js mounts xterm.js. -->
-      <div id="drillship"></div>
-      <!-- S6 Stage 2b: the CONTROL panel — arm-to-type (VIEW vs CONTROL scope). Built once
-           per drill-in so the input + arm countdown survive the poll refresh. app.js mounts
-           assets/picker.mjs (ArmState). -->
-      <div id="drillcontrol"></div>
-      <!-- S6 Stage 2a: the LIVE ACTIVITY tail (per-worker output the console folds from the
-           ship's flag-wire `out` frames) + the TRAFFIC LOG (bus events) — the console's
-           XO-bridge NOSTROMO-LINK equivalent. app.js mounts assets/activity.mjs. -->
-      <div id="drillactivity"></div>
-      <div id="drillbus"></div>
-      <div id="drillq"></div>
-    </section>
-    <section id="questionsview"><h2>QUESTIONS <span id="qbadge"></span></h2><div id="qlist"></div></section>
-    <section id="dockview">
-      <h2>DOCK A SHIP</h2>
-      <!-- Paste the Docking Code (nk1…) — the endpoint + credential + pin are DECODED from
-           it (never typed blind). The decoded endpoint is pre-filled below and stays
-           EDITABLE so the operator can override it if the code carries the wrong interface
-           (multi-homed box: WG vs LAN). app.js wires assets/dock.mjs → assets/nk1.mjs. -->
-      <form class="dock" id="dockform">
-        <input name="code" id="dockcode" placeholder="paste docking code (nk1…)" autocomplete="off" spellcheck="false" required />
-        <input name="nickname" id="docknick" placeholder="nickname (optional)" />
-        <div id="dockpreview" hidden>
-          <label>endpoint <input name="endpoint" id="dockendpoint" placeholder="host:port" /></label>
-          <div id="dockmeta"></div>
+
+  <main class="workspace">
+    <!-- ============ LEFT: FLEET WALL + DRILL-IN (both always visible) ============ -->
+    <section class="col">
+      <div id="fleetview">
+        <div class="section-head">
+          <span class="eyebrow">Fleet Wall <span class="count" id="wallcount"></span></span>
+          <span class="ghost-note" id="wallnote"></span>
         </div>
-        <div id="dockmsg"></div>
-        <!-- Two-step: VERIFY (decode + reveal the editable endpoint to confirm/override)
-             then DOCK (post). Editing the code after verifying reverts to VERIFY. -->
-        <button id="dockbtn" type="submit" disabled>VERIFY</button>
-      </form>
+        <div class="fleet-wall" id="wall"></div>
+      </div>
+
+      <!-- DRILL-IN: the selected ship's live detail — always rendered inline, never hides the wall -->
+      <div class="panel" id="drillview">
+        <div class="panel-h">
+          <span class="dot ok" id="drilldot"></span>
+          <span class="htitle" id="drilltitle">—</span>
+          <span class="hmeta" id="drillsub"></span>
+        </div>
+        <div class="panel-b">
+          <div id="drillcrew"></div>
+          <!-- S6.4 live SHIP terminal (xterm.js pty for the selected pane) -->
+          <div id="drillship"></div>
+          <!-- S6 Stage 2b arm-to-type CONTROL bar -->
+          <div id="drillcontrol"></div>
+          <!-- S6 Stage 2a ACTIVITY + TRAFFIC feeds -->
+          <div id="drillfeeds"></div>
+        </div>
+      </div>
     </section>
+
+    <!-- ============ RIGHT: FLEET INBOX + DOCK + ROSTER ============ -->
+    <aside class="col">
+      <div id="questionsview">
+        <div class="section-head"><span class="eyebrow">Fleet Inbox <span class="count" id="qbadge"></span></span></div>
+        <div id="qlist"></div>
+      </div>
+
+      <div class="panel dock" id="dockview">
+        <div class="panel-h"><span class="htitle">⚓ Dock a ship</span><span class="hmeta">code → verify → dock</span></div>
+        <div class="panel-b">
+          <form class="dock" id="dockform">
+            <input name="code" id="dockcode" placeholder="paste docking code (nk1…)" autocomplete="off" spellcheck="false" required />
+            <input name="nickname" id="docknick" placeholder="nickname (optional)" />
+            <div id="dockpreview" hidden>
+              <label>endpoint <input name="endpoint" id="dockendpoint" placeholder="host:port" /></label>
+              <div id="dockmeta"></div>
+            </div>
+            <div id="dockmsg"></div>
+            <button id="dockbtn" type="submit" disabled>VERIFY</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="panel roster" id="rosterview">
+        <div class="panel-h"><span class="htitle">▚ Fleet link</span><span class="hmeta">roster · bus</span></div>
+        <ul id="rosterlist"></ul>
+        <div class="buslog" id="buslog"></div>
+      </div>
+    </aside>
   </main>
-  <!-- LCARS elbow-frame scaffold — the left rail + bottom ribbon that fill the screen under
-       [data-theme="lcars"]. display:none for crt/light/dark (zero visual change for them); the
-       body-grid + these blocks turn on only when the LCARS skin is selected. Rail nav links
-       jump to the on-page sections (single-scroll console). -->
+
+  <footer class="credit">NOSTROMO Flag Bridge — fleet console</footer>
+
+  <!-- SETTINGS — a dismissable MODAL overlay (hidden by default; closes on ✕ / backdrop / Esc). -->
+  <div class="modal" id="settingsview" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-label="Settings">
+      <div class="modal-h"><span class="htitle">SETTINGS</span><button class="close" id="settingsclose" type="button" aria-label="Close">✕</button></div>
+      <div id="settingsbody"></div>
+    </div>
+  </div>
+
+  <!-- LCARS elbow-frame scaffold — display:none for crt/light/dark; the body-grid turns these
+       on only under [data-theme="lcars"]. Rail links jump to the on-page sections. -->
   <nav id="lcars-rail">
     <div class="lc-cap"></div>
-    <a class="lc-pill p1" href="#fleetview">FLEET <span class="ix">01</span></a>
-    <a class="lc-pill p2" href="#questionsview">INBOX <span class="ix">02</span></a>
-    <a class="lc-pill p3" href="#dockview">DOCK <span class="ix">03</span></a>
-    <a class="lc-pill p2" href="#drillview">SHIP <span class="ix">04</span></a>
+    <a class="lc-pill p1" href="#fleetview">FLEET</a>
+    <a class="lc-pill p2" href="#questionsview">INBOX</a>
+    <a class="lc-pill p1" href="#dockview">DOCK</a>
+    <a class="lc-pill p2" href="#drillview">SHIP</a>
     <div class="lc-grow"></div>
     <div class="lc-brand">NOSTROMO</div>
     <div class="lc-cap bot"></div>
   </nav>
-  <footer id="lcars-foot">
-    <span>NOSTROMO FLAG BRIDGE</span><span class="sp"></span><span>FLEET CONSOLE · LCARS</span>
-  </footer>
-  <!-- xterm.js (vendored, same build as the bridge viewer) — exposes the global Terminal. -->
+  <footer id="lcars-foot"><span>NOSTROMO FLAG BRIDGE</span><span class="sp"></span><span>FLEET CONSOLE · LCARS</span></footer>
+
   <script src="/assets/xterm.js"></script>
   <script type="module" src="/assets/app.js"></script>
 </body>

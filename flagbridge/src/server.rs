@@ -452,6 +452,11 @@ impl FleetManager {
                         "name": sm.plan.name, "state": sm.plan.state,
                         "loaded": sm.plan.loaded, "summary": sm.plan.summary,
                     })),
+                    // OP-6 fleet-wall cards: surface the DoD/steps progress already parsed into
+                    // the plan's `extra` map, so a card shows the progress bar + N/M without a
+                    // per-ship drill-in fetch (no new endpoint).
+                    "dod": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("dod")).cloned(),
+                    "steps": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("steps")).cloned(),
                     "crew": s.roster.len(),
                     "open_questions": open,
                 })
@@ -1335,7 +1340,10 @@ mod tests {
         // Enabled → a fatal message that names the compliant path.
         let msg = reject_in_process_flagxo(true, &Some("/home/reviewer/nostromo-flag".into()))
             .expect("enabling the in-process Flag XO must be rejected");
-        assert!(msg.contains("REJECTED"), "message names the rejection: {msg}");
+        assert!(
+            msg.contains("REJECTED"),
+            "message names the rejection: {msg}"
+        );
         assert!(
             msg.contains("nostromo-flagxo.service"),
             "message points to the compliant unit: {msg}"

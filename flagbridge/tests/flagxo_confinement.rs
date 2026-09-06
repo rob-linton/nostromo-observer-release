@@ -27,7 +27,8 @@ fn flagxo_spawn_argv_enforces_the_deny_list() {
         .position(|a| a == "--disallowedTools")
         .expect("the flagxo spawn argv includes --disallowedTools");
     assert_eq!(
-        args[i + 1], "Bash,WebFetch,WebSearch",
+        args[i + 1],
+        "Bash,WebFetch,WebSearch",
         "the three denied tools follow the flag, comma-joined"
     );
     // Composes with (does not replace) bypass-permissions — so the flagxo never hangs
@@ -70,7 +71,10 @@ fn disallowed_list_matches_shipped_settings_deny() {
         .iter()
         .map(|s| s.as_str().unwrap().to_string())
         .collect();
-    assert!(!deny.is_empty(), "the shipped deny-list is non-empty (non-vacuous)");
+    assert!(
+        !deny.is_empty(),
+        "the shipped deny-list is non-empty (non-vacuous)"
+    );
 
     let enforced: Vec<String> = FLAGXO_DISALLOWED.iter().map(|s| s.to_string()).collect();
     assert_eq!(

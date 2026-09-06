@@ -277,7 +277,8 @@ impl FlagXoDriver {
 /// until the process is dropped.
 pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> anyhow::Result<()> {
     let mut driver = FlagXoDriver::new(now_ms());
-    let mut session = HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?;
+    let mut session =
+        HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?;
     let mut last_timer = now_ms();
     // Seed so the fleet lease is synced on the FIRST iteration (before any turn fires),
     // then renewed every TTL/2 (5-min TTL → ~2.5 min) so it never lapses between ticks.
@@ -344,7 +345,8 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
                     if let DriverAction::Respawn(kick) = driver.on_overflow(now_ms()) {
                         let old = std::mem::replace(
                             &mut session,
-                            HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?,
+                            HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED)
+                                .await?,
                         );
                         old.stop().await;
                         let _ = session.send_turn(&kick).await;
@@ -356,8 +358,10 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
             Ok(None) => {
                 // stdout closed → the process exited; respawn + re-orient.
                 tracing::warn!("flagxo session exited; respawning");
-                let old =
-                    std::mem::replace(&mut session, HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?);
+                let old = std::mem::replace(
+                    &mut session,
+                    HeadlessSession::spawn_with_disallowed(&cwd, false, FLAGXO_DISALLOWED).await?,
+                );
                 old.stop().await;
                 let _ = session.send_turn(&recovery_kickstarter()).await;
             }

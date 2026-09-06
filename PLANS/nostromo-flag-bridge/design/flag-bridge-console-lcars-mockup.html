@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en" data-theme="lcars">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flag Bridge · LCARS</title>
+
+
+
+<style>
+/* =========================================================================
+   NOSTROMO FLAG BRIDGE — LCARS skin, with the CRT phosphor skin kept as an
+   option. Both skins fill the SAME semantic + structural token names, so the
+   whole console swaps via one [data-theme] attribute (the design Workflow's
+   architecture — CSS custom properties here, a Dart ThemeExtension in Flutter).
+   Status uses DISTINCT hue FAMILIES + text labels + shape (critique: the warm
+   LCARS palette alone can't separate status; never rely on colour).
+   ========================================================================= */
+
+/* ---- LCARS skin (default) ---- */
+:root, :root[data-theme="lcars"]{
+  --ground:#000000; --panel:#141019; --panel-2:#1c1b22; --well:#000000;
+  --frame:#FF9966;                 /* orange-peel — signature elbow/sweep */
+  --accent-1:#FF9966; --accent-2:#CC99CC; --accent-3:#FFCC66; --accent-4:#664466;
+  /* status — distinct hue families */
+  --ok:#99CCFF;        /* anakiwa blue = online/ready/fresh */
+  --active:#FF9966;    /* orange = active / in-flight */
+  --warn:#FFCC66;      /* golden = stale / caution */
+  --crit:#CC6666;      /* red-damask = alert */
+  --dark:#5A5A6E;      /* grey-violet = dark / offline */
+  --text:#F2E6D8; --text-dim:#C89B7B; --text-faint:#7A6B5C; --on-accent:#000000;
+  --radius-pill:999px; --radius-panel:4px 22px 4px 4px; --radius-well:4px 4px 18px 4px;
+  --elbow:46px; --sweep-h:52px; --rail-w:112px;
+  --font-display:'Antonio', 'Arial Narrow', sans-serif;
+  --font-body:'Inter', system-ui, sans-serif;
+  --font-data:'IBM Plex Mono', ui-monospace, monospace;
+  --disp-spacing:.06em; --scanline:0; --pill-text-transform:uppercase;
+}
+/* ---- CRT phosphor skin (the option that stays) ---- */
+:root[data-theme="crt"]{
+  --ground:#060a07; --panel:#0b110c; --panel-2:#0e160f; --well:#040705;
+  --frame:#276b41;
+  --accent-1:#39ff88; --accent-2:#8dffb4; --accent-3:#2fae5f; --accent-4:#123a24;
+  --ok:#39ff88; --active:#ffc24b; --warn:#ffc24b; --crit:#ff5d5d; --dark:#5a6b60;
+  --text:#8dffb4; --text-dim:#5f8f70; --text-faint:#3c5c47; --on-accent:#03130a;
+  --radius-pill:4px; --radius-panel:4px; --radius-well:4px;
+  --elbow:8px; --sweep-h:46px; --rail-w:92px;
+  --font-display:'Silkscreen','IBM Plex Mono',monospace;
+  --font-body:'IBM Plex Mono', ui-monospace, monospace;
+  --font-data:'IBM Plex Mono', ui-monospace, monospace;
+  --disp-spacing:.02em; --scanline:1; --pill-text-transform:none;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--ground);color:var(--text);font-family:var(--font-body);font-size:14px;line-height:1.5;min-height:100vh;-webkit-font-smoothing:antialiased}
+/* CRT scanlines only when the CRT skin is active */
+body::before{content:"";position:fixed;inset:0;z-index:9999;pointer-events:none;opacity:var(--scanline);
+  background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0 2px,rgba(0,20,8,.18) 2px 3px),radial-gradient(120% 90% at 50% 40%,rgba(0,0,0,0) 55%,rgba(0,0,0,.5) 100%);mix-blend-mode:multiply}
+h1,h2,h3,h4{margin:0;text-wrap:balance}
+.tnum{font-variant-numeric:tabular-nums}
+button{font-family:inherit;cursor:pointer;border:none;color:inherit}
+:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.disp{font-family:var(--font-display);text-transform:uppercase;letter-spacing:var(--disp-spacing)}
+
+/* ============ APP SHELL: elbow frame (header sweep + left rail) ============ */
+.app{min-height:100vh;display:grid;grid-template-columns:var(--rail-w) 1fr;grid-template-rows:var(--sweep-h) 1fr auto;
+  grid-template-areas:"sweep sweep" "rail main" "rail footer";gap:8px;padding:0;background:var(--ground)}
+
+/* header sweep — orange bar that curls into the rail via the elbow */
+.sweep{grid-area:sweep;background:var(--frame);color:var(--on-accent);border-radius:calc(var(--sweep-h)) 8px 8px calc(var(--sweep-h));
+  display:flex;align-items:center;gap:18px;padding:0 22px 0 26px}
+.sweep .wm{font-family:var(--font-display);font-weight:700;font-size:20px;letter-spacing:.08em;text-transform:uppercase}
+.sweep .wm b{color:var(--on-accent);font-weight:700}
+.sweep .tag{font-family:var(--font-display);font-size:12px;letter-spacing:.18em;text-transform:uppercase;opacity:.8}
+.sweep .chips{display:flex;gap:14px;margin-left:8px;font-family:var(--font-display);font-size:13px;letter-spacing:.04em;text-transform:uppercase}
+.sweep .chips b{font-weight:700}
+.sweep .spacer{flex:1}
+.sweep .sw-pill{background:var(--on-accent);color:var(--frame);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;
+  font-size:12px;padding:7px 14px;border-radius:var(--radius-pill)}
+.sweep .sw-pill.alt{color:var(--accent-2)}
+
+/* left rail — the vertical leg of the elbow: a stack of LCARS pill buttons */
+.rail{grid-area:rail;display:flex;flex-direction:column;gap:7px}
+.rail .cap{height:var(--elbow);background:var(--frame);border-radius:8px 8px 0 var(--elbow)}
+.rail .cap.bot{border-radius:0 var(--elbow) 8px 8px}
+.pill{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display);text-transform:var(--pill-text-transform);
+  letter-spacing:.05em;font-size:13px;text-align:right;padding:10px 12px;border-radius:var(--radius-pill);line-height:1;min-height:34px;display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.pill .ix{font-size:10px;opacity:.7}
+.pill:hover{filter:brightness(1.12)}
+.pill.p1{background:var(--accent-1)} .pill.p2{background:var(--accent-2)} .pill.p3{background:var(--accent-3)}
+.pill.p4{background:var(--accent-4);color:var(--text)} .pill.sel{background:var(--ok);color:var(--on-accent)}
+.rail .grow{flex:1;background:var(--accent-4);border-radius:var(--radius-pill);min-height:20px}
+.main{align-items:stretch}
+.col{position:relative}
+.col::after{content:"";display:block;flex:1 1 40px;min-height:40px;background:var(--accent-4);border-radius:var(--radius-panel);opacity:.55}
+
+/* ============ MAIN CONTENT (sits in the crook of the elbow) ============ */
+.main{grid-area:main;min-width:0;display:grid;grid-template-columns:1.55fr 1fr;gap:14px;align-items:start}
+@media (max-width:1200px){.main{grid-template-columns:1fr}}
+.col{display:flex;flex-direction:column;gap:14px;min-width:0}
+.eyebrow{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.14em;font-size:13px;color:var(--accent-3);display:flex;align-items:center;gap:10px}
+.eyebrow .c{color:var(--text-dim)}
+.section-head{display:flex;align-items:center;justify-content:space-between}
+.ghost{font-size:11px;color:var(--text-faint)}
+
+/* ---- FLEET WALL: ship panels with a left status-elbow ---- */
+.wall{display:grid;grid-template-columns:repeat(auto-fill,minmax(258px,1fr));gap:12px}
+.ship{display:grid;grid-template-columns:14px 1fr;gap:0;background:var(--panel);border-radius:var(--radius-panel);overflow:hidden}
+.ship .stripe{background:var(--dark)}
+.ship.online .stripe{background:var(--ok)} .ship.active .stripe{background:var(--active)}
+.ship.stale .stripe{background:var(--warn)} .ship.dark .stripe{background:var(--dark)}
+.ship .body{padding:11px 13px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.ship.sel{outline:2px solid var(--ok);outline-offset:-1px}
+.ship .top{display:flex;align-items:center;gap:8px}
+.ship .call{font-family:var(--font-display);font-weight:700;text-transform:uppercase;letter-spacing:.05em;font-size:16px;color:var(--text)}
+.state-tag{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:10px;color:var(--on-accent);padding:2px 8px;border-radius:var(--radius-pill)}
+.state-tag.online{background:var(--ok)} .state-tag.active{background:var(--active)}
+.state-tag.stale{background:var(--warn)} .state-tag.dark{background:var(--dark);color:var(--text)}
+.ship .xo{margin-left:auto;font-size:10.5px;color:var(--text-dim);text-transform:uppercase;letter-spacing:.03em}
+.qbadge{font-family:var(--font-display);font-size:11px;color:var(--on-accent);background:var(--warn);padding:2px 8px;border-radius:var(--radius-pill)}
+.ship .mission{font-size:12px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meter{display:flex;gap:3px;align-items:center}
+.meter .seg{flex:1;height:9px;background:var(--panel-2);border-radius:var(--radius-pill)}
+.meter .seg.on{background:var(--accent-3)}
+.meter .lab{font-family:var(--font-data);font-size:11px;color:var(--text-dim);margin-left:6px}
+.ship .metrics{display:flex;gap:14px;font-family:var(--font-data);font-size:11px;color:var(--text-dim)}
+.ship .metrics b{color:var(--text);font-weight:600}
+.ship .foot{font-size:10.5px;color:var(--text-faint);text-transform:uppercase;letter-spacing:.03em}
+
+/* ---- DRILL-IN: terminal well + data cascade ---- */
+.panel{background:var(--panel);border-radius:var(--radius-panel);overflow:hidden}
+.panel .ph{background:var(--accent-4);color:var(--text);display:flex;align-items:center;gap:10px;padding:8px 14px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:13px}
+.panel .ph .hpill{background:var(--accent-1);color:var(--on-accent);font-size:11px;padding:2px 9px;border-radius:var(--radius-pill)}
+.panel .ph .meta{margin-left:auto;font-family:var(--font-data);font-size:11px;color:var(--text-dim);display:flex;gap:12px;text-transform:none;letter-spacing:0}
+.panel .pb{padding:13px}
+.drill{display:grid;grid-template-columns:1.4fr 1fr;gap:12px}
+@media (max-width:820px){.drill{grid-template-columns:1fr}}
+.crew-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:11px}
+.crew{display:flex;align-items:center;gap:8px;background:var(--panel-2);border-radius:var(--radius-pill);padding:5px 12px}
+.crew .cd{width:8px;height:8px;border-radius:50%}
+.crew .cn{font-family:var(--font-display);text-transform:uppercase;font-size:12px;color:var(--text)}
+.crew .cw{font-size:11px;color:var(--text-dim)}
+.crew .cm{font-family:var(--font-data);font-size:10px;color:var(--text-faint);border-left:1px solid var(--frame);padding-left:8px}
+.well{background:var(--well);border-radius:var(--radius-well);padding:0;overflow:hidden;border:1px solid var(--panel-2)}
+.well .wtab{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:11px;padding:4px 12px;display:inline-block;border-radius:0 0 12px 0}
+.well pre{margin:0;padding:8px 12px 12px;font-family:var(--font-data);font-size:11.5px;line-height:1.45;color:var(--text);white-space:pre-wrap}
+.well .cur{display:inline-block;width:7px;height:12px;background:var(--ok);vertical-align:-1px}
+.cascade{display:flex;flex-direction:column;gap:6px}
+.casc-h{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:11px;color:var(--accent-3);padding-top:2px}
+.crow{display:flex;align-items:center;gap:8px;background:var(--panel-2);border-radius:var(--radius-pill);padding:4px 12px;font-size:11.5px}
+.crow .nm{font-family:var(--font-display);text-transform:uppercase;font-size:11px}
+.crow .st{margin-left:auto;font-family:var(--font-data);font-size:10.5px;color:var(--text-dim)}
+.crow .chip{font-family:var(--font-display);font-size:9px;color:var(--on-accent);padding:1px 7px;border-radius:var(--radius-pill)}
+.chip.online{background:var(--ok)} .chip.stale{background:var(--warn)} .chip.dark{background:var(--dark);color:var(--text)}
+.barmeter{display:flex;align-items:center;gap:8px;background:var(--panel-2);border-radius:var(--radius-pill);padding:5px 12px}
+.barmeter .bg{flex:1;display:flex;gap:2px}
+.barmeter .bg i{flex:1;height:8px;background:var(--panel);border-radius:1px}
+.barmeter .bg i.on{background:var(--accent-2)}
+.barmeter .lb{font-family:var(--font-data);font-size:10px;color:var(--text-dim)}
+.tlog{font-family:var(--font-data);font-size:10.5px;color:var(--text-faint);padding:2px 4px;line-height:1.7}
+
+/* ---- FLEET INBOX ---- */
+.qcard{background:var(--panel);border-radius:var(--radius-panel);overflow:hidden}
+.qcard+.qcard{margin-top:13px}
+.qhead{display:flex;align-items:center;gap:8px;padding:9px 14px;background:var(--accent-4)}
+.qcard.high .qhead{background:var(--crit);color:var(--on-accent)}
+.qhead .shiptag{font-family:var(--font-display);text-transform:uppercase;font-size:11px;background:var(--on-accent);color:var(--text);padding:2px 8px;border-radius:var(--radius-pill)}
+.qcard.high .qhead .shiptag{color:var(--crit)}
+.qhead .sev{font-family:var(--font-display);text-transform:uppercase;font-size:10px;letter-spacing:.06em}
+.qhead .age{margin-left:auto;font-family:var(--font-data);font-size:11px}
+.qbody{padding:12px 14px}
+.qtext{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.02em;font-size:16px;color:var(--text);line-height:1.25}
+.qctx{font-family:var(--font-body);font-size:12.5px;color:var(--text-dim);line-height:1.6;margin:8px 0 12px;max-width:60ch}
+.opts{display:flex;flex-direction:column;gap:7px}
+.opt{display:flex;gap:11px;align-items:flex-start;background:var(--panel-2);border-radius:var(--radius-pill);padding:9px 14px;cursor:pointer}
+.opt.rec{background:var(--panel-2);box-shadow:inset 4px 0 0 var(--ok)}
+.opt input{margin:3px 0 0;accent-color:var(--ok);flex:none}
+.opt .ol{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.02em;font-size:13px;color:var(--text);display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.recbadge{font-family:var(--font-display);text-transform:uppercase;font-size:9px;color:var(--on-accent);background:var(--ok);padding:2px 7px;border-radius:var(--radius-pill)}
+.opt .od{font-family:var(--font-body);font-size:11.5px;color:var(--text-dim);line-height:1.5;margin-top:3px}
+.opt.other .ol{color:var(--text-dim)}
+.elsebox{display:none;margin-top:8px}
+.elsebox textarea{width:100%;background:var(--well);border:1px solid var(--panel-2);color:var(--text);border-radius:6px;padding:9px;font-family:var(--font-data);font-size:12px;min-height:52px;resize:vertical}
+.qact{display:flex;align-items:center;gap:12px;margin-top:12px}
+.qact .ans{background:var(--ok);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;padding:9px 22px;border-radius:var(--radius-pill)}
+.qact .why{font-size:11px;color:var(--text-faint)}
+
+/* ---- DOCK ---- */
+.dock .field{display:flex;flex-direction:column;gap:4px;margin-bottom:9px}
+.dock label{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:10.5px;color:var(--accent-3)}
+.dock input{background:var(--well);border:1px solid var(--panel-2);color:var(--text);border-radius:var(--radius-pill);padding:8px 14px;font-family:var(--font-data);font-size:12.5px}
+.dock .row2{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.dock .decoded{background:var(--panel-2);border-radius:var(--radius-pill);padding:8px 14px;font-family:var(--font-data);font-size:11px;color:var(--text-dim);display:flex;flex-wrap:wrap;gap:12px}
+.dock .decoded b{color:var(--ok)}
+.dock .verify{margin-top:6px;width:100%;background:var(--ok);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:13px;padding:10px;border-radius:var(--radius-pill)}
+
+/* ---- footer ribbon ---- */
+.footer{grid-area:footer;background:var(--frame);color:var(--on-accent);border-radius:8px calc(var(--sweep-h)) calc(var(--sweep-h)) 8px;
+  min-height:34px;display:flex;align-items:center;gap:18px;padding:0 22px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:11.5px}
+.footer .spacer{flex:1}
+</style>
+</head>
+<body inert>
+<div class="app">
+
+  
+  <header class="sweep">
+    <span class="wm"><b>NOS</b>TROMO</span>
+    <span class="tag">Flag Bridge</span>
+    <span class="chips">
+      <span><b class="tnum">6</b> SHIPS</span><span><b class="tnum">3</b> ONLINE</span>
+      <span><b class="tnum">1</b> STALE</span><span><b class="tnum">2</b> DARK</span>
+    </span>
+    <span class="spacer"></span>
+    <button class="sw-pill" id="themeToggle">◱ THEME · LCARS</button>
+    <span class="sw-pill alt">⚑ 2 INBOX</span>
+    <span class="sw-pill">● ONLINE</span>
+  </header>
+
+  
+  <nav class="rail">
+    <div class="cap"></div>
+    <button class="pill p1 sel">FLEET <span class="ix">01</span></button>
+    <button class="pill p2">INBOX <span class="ix">02</span></button>
+    <button class="pill p3">DOCK <span class="ix">03</span></button>
+    <button class="pill p2">SLOTS <span class="ix">04</span></button>
+    <button class="pill p3">LAYOUT <span class="ix">05</span></button>
+    <div class="grow"></div>
+    <button class="pill p4">SETTINGS <span class="ix">88</span></button>
+    <button class="pill p4">LOG OUT <span class="ix">99</span></button>
+    <div class="cap bot"></div>
+  </nav>
+
+  
+  <main class="main">
+    
+    <section class="col">
+      <div class="section-head"><span class="eyebrow">Fleet Wall <span class="c">· 6 ships</span></span>
+        <span class="ghost">Illustrative — RIPLEY live today; the rest come online this week (S7)</span></div>
+      <div class="wall" id="wall">
+        <article class="ship online sel" data-ship="RIPLEY"><div class="stripe"></div><div class="body">
+          <div class="top"><span class="call">RIPLEY</span><span class="state-tag online">Online</span><span class="xo">XO idle</span><span class="qbadge">⚑ 2</span></div>
+          <div class="mission">Auto-Classification Engine — stage 3</div>
+          <div class="meter"><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg"></span><span class="lab tnum">DoD 5/6</span></div>
+          <div class="metrics"><span>steps <b class="tnum">14/20</b></span><span>crew <b class="tnum">3</b></span><span>fresh <b class="tnum">6s</b></span></div>
+          <div class="foot">operator1@dev-box-1</div>
+        </div></article>
+        <article class="ship active" data-ship="DALLAS"><div class="stripe"></div><div class="body">
+          <div class="top"><span class="call">DALLAS</span><span class="state-tag active">Active</span><span class="xo">XO working</span></div>
+          <div class="mission">sampleproject — Purview parity sweep</div>
+          <div class="meter"><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg"></span><span class="seg"></span><span class="lab tnum">DoD 4/8</span></div>
+          <div class="metrics"><span>steps <b class="tnum">31/60</b></span><span>crew <b class="tnum">4</b></span><span>fresh <b class="tnum">2s</b></span></div>
+          <div class="foot">in flight</div>
+        </div></article>
+        <article class="ship online" data-ship="BRETT"><div class="stripe"></div><div class="body">
+          <div class="top"><span class="call">BRETT</span><span class="state-tag online">Online</span><span class="xo">XO idle</span></div>
+          <div class="mission">RCC SSH gateway — hardening</div>
+          <div class="meter"><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="lab tnum">DoD 8/8</span></div>
+          <div class="metrics"><span>steps <b class="tnum">44/44</b></span><span>crew <b class="tnum">2</b></span></div>
+          <div class="foot">plan complete · awaiting plan</div>
+        </div></article>
+        <article class="ship stale" data-ship="LAMBERT"><div class="stripe"></div><div class="body">
+          <div class="top"><span class="call">LAMBERT</span><span class="state-tag stale">Stale</span><span class="xo">XO ?</span></div>
+          <div class="mission">NAS cluster — rack-span replication</div>
+          <div class="meter"><span class="seg on"></span><span class="seg on"></span><span class="seg on"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="lab tnum">DoD 3/8</span></div>
+          <div class="metrics"><span>steps <b class="tnum">12/40</b></span><span>crew <b class="tnum">4</b></span></div>
+          <div class="foot">last summary 41m ago</div>
+        </div></article>
+        <article class="ship dark" data-ship="PARKER"><div class="stripe"></div><div class="body">
+          <div class="top"><span class="call">PARKER</span><span class="state-tag dark">Dark</span><span class="xo">—</span></div>
+          <div class="mission">Jackaroo ingest — docked, not up</div>
+          <div class="meter"><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="lab tnum">DoD —</span></div>
+          <div class="metrics"><span>steps <b class="tnum">—</b></span><span>crew <b class="tnum">0</b></span></div>
+          <div class="foot">no summary &gt; 2h</div>
+        </div></article>
+        <article class="ship dark" data-ship="KANE"><div class="stripe"></div><div class="body">
+          <div class="top"><span class="call">KANE</span><span class="state-tag dark">Dark</span><span class="xo">—</span></div>
+          <div class="mission">provisioning this week</div>
+          <div class="meter"><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="lab tnum">DoD —</span></div>
+          <div class="metrics"><span>steps <b class="tnum">—</b></span><span>crew <b class="tnum">0</b></span></div>
+          <div class="foot">not yet docked</div>
+        </div></article>
+      </div>
+
+      
+      <div class="panel">
+        <div class="ph"><span class="hpill" id="drillName">RIPLEY</span> DRILL-IN
+          <span class="meta"><span>source-revision-0356</span><span>DoD <b class="tnum" style="color:var(--text)">5/6</b></span><span>steps <b class="tnum" style="color:var(--text)">14/20</b></span><span style="color:var(--ok)">● fresh 6s</span></span></div>
+        <div class="pb">
+          <div class="crew-row">
+            <div class="crew"><span class="cd" style="background:var(--ok)"></span><span class="cn">xo</span><span class="cw">orchestrating the fleet</span><span class="cm">Opus 4.8</span></div>
+            <div class="crew"><span class="cd" style="background:var(--active)"></span><span class="cn">crew-1</span><span class="cw">wiring the console UI</span><span class="cm">Opus 4.8</span></div>
+            <div class="crew"><span class="cd" style="background:var(--ok)"></span><span class="cn">crew-2</span><span class="cw">awaiting next sprint</span><span class="cm">Sonnet 5</span></div>
+          </div>
+          <div class="drill">
+            <div class="well">
+              <span class="wtab">◤ LIVE FEED · p-xo</span>
+<pre>▸ assistant: rebased onto origin/main; re-running the stage-3 gate.
+  ⚙ Bash  ↳ tool_result
+▸ assistant: 5/6 DoD green — the classifier floor holds n=5 ($1.43).
+▸ assistant: awaiting the cert-run decision before merging #6931.
+[idle] turn complete · standing by <span class="cur"></span></pre>
+            </div>
+            <div class="cascade">
+              <div class="casc-h">Roster · 5 nodes</div>
+              <div class="crow"><span class="nm">RIPLEY</span><span class="chip online">RDY</span><span class="st tnum">6s</span></div>
+              <div class="crow"><span class="nm">DALLAS</span><span class="chip online">RDY</span><span class="st tnum">2s</span></div>
+              <div class="crow"><span class="nm">LAMBERT</span><span class="chip stale">STALE</span><span class="st tnum">41m</span></div>
+              <div class="crow"><span class="nm">PARKER</span><span class="chip dark">DARK</span><span class="st tnum">&gt;2h</span></div>
+              <div class="casc-h">Bus throughput</div>
+              <div class="barmeter"><div class="bg"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i><i></i><i></i></div><span class="lb tnum">06/h</span></div>
+              <div class="casc-h">Traffic</div>
+              <div class="tlog">git_push  main ← #6930<br>milestone  stage-3 floor PASS<br>heads_up  memory-promote</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    
+    <aside class="col">
+      <div class="section-head"><span class="eyebrow">Fleet Inbox <span class="c">· 2 open</span></span>
+        <button class="sw-pill" style="background:var(--accent-3);color:var(--on-accent)">ANSWER ALL ▸</button></div>
+
+      <article class="qcard high">
+        <div class="qhead"><span class="shiptag">RIPLEY</span><span class="sev">High</span><span>RIPLEY-q1</span><span class="age">4m</span></div>
+        <div class="qbody">
+          <h3 class="qtext">Merge #6931 before or after the cert run?</h3>
+          <p class="qctx">PR&nbsp;#6931 is the stage-3 auto-classification fix. The rung-2 certification run (≈$1.43, ~40&nbsp;min, paid) is queued right behind it. Merge first and the cert validates the fix directly — but a regression burns the paid run red. Merge after and the cert certifies the known-green baseline, so #6931 lands on a certified main. Sequencing call, not a spend call — the run is already authorized.</p>
+          <div class="opts">
+            <label class="opt rec"><input type="radio" name="q1" checked><span><span class="ol">Merge after the cert run <span class="recbadge">Recommended</span></span><span class="od">Cert certifies the known-green baseline; #6931 rebases onto a certified main. Safest, no extra spend.</span></span></label>
+            <label class="opt"><input type="radio" name="q1"><span><span class="ol">Merge before</span><span class="od">One run covers baseline + fix — but a #6931 regression fails the paid run and needs a re-run.</span></span></label>
+            <label class="opt"><input type="radio" name="q1"><span><span class="ol">Hold #6931 for its own cert</span><span class="od">Cleanest isolation, but a second paid run (~$1.43).</span></span></label>
+            <label class="opt other" data-else="e1"><input type="radio" name="q1"><span class="ol">✎ Something else…</span></label>
+          </div>
+          <div class="elsebox" id="e1"><textarea placeholder="Tell the XO exactly what to do…"></textarea></div>
+          <div class="qact"><button class="ans">Answer</button><span class="why">↩ sends a 🛰️ ack to the ship's XO</span></div>
+        </div>
+      </article>
+
+      <article class="qcard">
+        <div class="qhead"><span class="shiptag">RIPLEY</span><span class="sev">Routine</span><span>RIPLEY-q2</span><span class="age">12m</span></div>
+        <div class="qbody">
+          <h3 class="qtext">Bump the crew slot count to 5?</h3>
+          <p class="qctx">The next sprint has 6 parallel lanes but RIPLEY runs 4 crew slots. A 5th adds throughput, but each Opus crew is ≈2&nbsp;GB resident and shares the one build lock, and the box is at 80% disk and OOM-sensitive. The binding constraint is memory, not lane count.</p>
+          <div class="opts">
+            <label class="opt rec"><input type="radio" name="q2" checked><span><span class="ol">Keep 4 slots <span class="recbadge">Recommended</span></span><span class="od">Fits RAM + disk headroom; the 6 lanes queue two-deep with no OOM risk.</span></span></label>
+            <label class="opt"><input type="radio" name="q2"><span><span class="ol">Bump to 5</span><span class="od">+25% throughput; watch aggregate RSS and the 80% disk line.</span></span></label>
+            <label class="opt other" data-else="e2"><input type="radio" name="q2"><span class="ol">✎ Something else…</span></label>
+          </div>
+          <div class="elsebox" id="e2"><textarea placeholder="Tell the XO exactly what to do…"></textarea></div>
+          <div class="qact"><button class="ans">Answer</button><span class="why">↩ sends a 🛰️ ack to the ship's XO</span></div>
+        </div>
+      </article>
+
+      <div class="panel dock">
+        <div class="ph"><span class="hpill">⚓</span> DOCK A SHIP<span class="meta">code → verify → dock</span></div>
+        <div class="pb">
+          <div class="field"><label>Docking Code</label><input></div>
+          <div class="row2"><div class="field"><label>Nickname</label><input placeholder="RIPLEY"></div><div class="field"><label>Endpoint</label><input></div></div>
+          <div class="decoded"><span>scope <b>control</b></span><span>endpoint <b>192.0.2.163:8921</b></span><span>pin <b>river · anchor · delta</b></span></div>
+          <button class="verify">✓ Verified — Dock RIPLEY</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  
+  <footer class="footer">
+    <span>STARDATE 79xxx.x</span><span>● ONLINE</span><span class="spacer"></span>
+    <span>NOSTROMO FLAG BRIDGE · FLEET CONSOLE</span>
+  </footer>
+</div>
+
+
+</body>
+</html>

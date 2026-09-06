@@ -1,29 +1,24 @@
-// app.js — the minimal Flag Bridge console shell (S5.3). Reuses the tested pure
-// modules (ranking.mjs sort, questions.mjs render) against the daemon's JSON API,
-// polling every 2 s. The full FLEET/SHIP/DOCK/QUESTIONS DOM (xterm.js SHIP view,
-// arm-to-type, MISSION drawer) builds on this + the S6 modules in a follow-up.
+// app.js — the Flag Bridge console: ONE unified full-bleed dashboard (OP-6, matching the
+// validated mockup). The FLEET WALL (ship cards) + the DRILL-IN panel are both always visible
+// in the left column; the FLEET INBOX + DOCK + ROSTER fill the right aside; SETTINGS is a
+// dismissable modal (never pinned to the page). Keyed to the real /api/fleet, /api/questions,
+// /api/ships/:id data. All colour comes from the [data-theme] token seam (crt/lcars/light/dark).
 
 import { rankFleet } from './ranking.mjs';
-import { renderList, ageLabel } from './questions.mjs';
+import { renderList } from './questions.mjs';
 import { DockFlow } from './dock.mjs';
-import { WallModel, wallGrid } from './wall.mjs';
-import { shipColour, textTwin } from './colours.mjs';
-import { missionModel } from './mission.mjs';
+import { missionModel, progressBar } from './mission.mjs';
 import { activityModel, trafficModel } from './activity.mjs';
 import { ArmState } from './picker.mjs';
 import { SettingsModel, THEMES, ARM_WINDOW_MIN } from './settings.mjs';
-import { deviceMode, phoneArmLabel } from './phone.mjs';
+import { deviceMode } from './phone.mjs';
 
-// How many feed rows to show by default (the bounded ring is larger server-side).
 const VISIBLE_ACTIVITY = 40;
 const VISIBLE_BUS = 25;
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-// A {done,total}-shaped progress field (mission.mjs progressBar) renders as "N/M"; a
-// bare value renders as itself; missing → "—". Without this a progressBar object
-// stringifies to the literal "[object Object]" (the S6 render bug the visual pass caught).
 const fmtBar = (pb) => (pb && typeof pb === 'object' ? `${pb.done ?? '?'}/${pb.total ?? '?'}` : String(pb ?? '—'));
 
 async function api(url, opts) {
@@ -35,29 +30,36 @@ async function api(url, opts) {
   return r.json().catch(() => null);
 }
 
-// XO WALL — the fleet overview: one coloured XO tile per ship (attention-ordered via
-// rankFleet), each showing health · XO state · crew · open-question count · plan state,
-// and a "XO not reported yet" tell (§9.6/§9.7). Click a tile to drill into that ship.
+const shipLabel = (s) => s.callsign || s.nickname || s.endpoint || s.instance_id || '—';
+const roleDisplay = (r) => (r === 'controller' ? 'XO' : r === 'worker' ? 'Crew' : r || '');
+
+// health string → card state + dot class.
+function healthClass(health) {
+  const h = String(health || '').toLowerCase();
+  if (h === 'online') return { card: 'online', dot: 'ok', label: 'fresh' };
+  if (h === 'degraded') return { card: 'stale', dot: 'warn', label: 'STALE' };
+  return { card: 'dark', dot: 'dark', label: 'DARK' };
+}
+// plan.state → plan-pill class + label.
+function planPill(plan, dark) {
+  if (dark) return { cls: 'dark', label: 'Dark' };
+  const st = String((plan && plan.state) || '').toUpperCase();
+  if (st === 'IN_FLIGHT') return { cls: 'flight', label: 'In Flight' };
+  if (st === 'COMPLETE') return { cls: 'done', label: 'Complete' };
+  if (st === 'NONE' || st === '') return { cls: 'none', label: plan ? 'None' : 'No plan' };
+  return { cls: 'none', label: st };
+}
+
 let lastQuestions = { questions: [] };
-let drilledShip = null; // instance_id currently drilled into, or null (fleet view)
-let wall = new WallModel([]);
-
-// CONTROL panel (S6 Stage 2b) — the arm-to-type send bar, built ONCE per drill-in so the
-// input box + arm countdown survive the 2 s poll refresh (re-rendering it would wipe what
-// the operator is typing and reset the arm). `armState` is the picker.mjs state machine.
+let lastFleet = { ships: [] };
+let selectedShip = null; // instance_id currently shown in the drill-in
 let armState = new ArmState();
-let controlBuiltFor = null; // ship id the CONTROL panel is currently built for
-
-// LIVE SHIP terminal (S6.4) — an xterm.js pty for a selected pane, fed over a WebSocket.
-// Built once per drill-in (like the CONTROL panel) so it survives the poll refresh; the
-// pane selector reconnects it. `Terminal` is the xterm.js global from the <script> tag.
+let controlBuiltFor = null;
 let shipTerm = null;
 let shipWs = null;
-let shipViewFor = null; // ship id the SHIP terminal is currently built for
-let shipPane = null; // pane id currently streamed
+let shipViewFor = null;
 
-// SETTINGS (settings.mjs) — console theme / arm window / read-only / motion, persisted to
-// localStorage and applied to the DOM. One model for the whole console.
+// ---- SETTINGS (settings.mjs) — persisted; applied as the [data-theme] attr + body classes ----
 const SETTINGS_KEY = 'nostromo-flag-settings';
 function loadSettings() {
   try {
@@ -71,195 +73,179 @@ function saveSettings() {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings.toJSON()));
   } catch (_) {
-    /* private mode / quota — settings just don't persist */
+    /* private mode / quota */
   }
 }
-// Apply the console settings to the DOM: theme (a [data-theme] attribute on :root — the
-// shared token contract, OP-4 PR-1), reduced-motion, global read-only.
 function applySettings() {
   const c = settings.console;
-  // Theme is a [data-theme] attribute on :root so the CSS token maps select by value;
-  // reduced-motion / read-only stay body classes (they are state, not theme).
   document.documentElement.dataset.theme = THEMES.includes(c.theme) ? c.theme : 'crt';
   document.body.classList.toggle('reduced-motion', !!c.reducedMotion);
   document.body.classList.toggle('read-only', !!c.globalReadOnly);
 }
 
-function shipLabel(s) {
-  return s.callsign || s.nickname || s.endpoint;
+// ============ FLEET WALL + chips + roster ============
+function planProgress(s) {
+  // /api/fleet is enriched with dod/steps (from the summary); tolerate their absence.
+  const dod = s.dod && typeof s.dod === 'object' ? s.dod : null;
+  const steps = s.steps && typeof s.steps === 'object' ? s.steps : null;
+  const pct = dod && dod.total ? Math.round((100 * (dod.done || 0)) / dod.total) : 0;
+  return { dod, steps, pct };
+}
+
+function shipCardHtml(s, i) {
+  const hc = healthClass(s.health);
+  const dark = hc.card === 'dark';
+  const pill = planPill(s.plan, dark);
+  const { dod, steps, pct } = planProgress(s);
+  const mission = s.plan ? esc(s.plan.name || 'NO PLAN LOADED') : '— not reported —';
+  const q = s.open_questions || 0;
+  const dodTxt = dod ? `${dod.done ?? 0}/${dod.total ?? 0}` : '—';
+  const stepsTxt = steps ? fmtBar(progressBar(steps.shipped ?? steps.done, steps.total)) : '—';
+  const sel = s.instance_id === selectedShip ? ' sel' : '';
+  return (
+    `<button class="ship ${hc.card}${sel}" data-ship="${esc(s.instance_id || '')}">` +
+    `<div class="top"><span class="dot ${hc.dot}"></span><span class="call">${esc(shipLabel(s))}</span>` +
+    `<span class="xo">XO ${esc(s.xo || '—')}</span>${q ? `<span class="qbadge">⚑ ${q}</span>` : ''}</div>` +
+    `<div class="mission">${mission}</div>` +
+    `<div class="staterow"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
+    `<span class="dodbar"><i style="width:${pct}%"></i></span>` +
+    `<span class="tnum" style="font-size:11px;color:var(--text-secondary)">${esc(dodTxt)}</span></div>` +
+    `<div class="metrics"><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span></div>` +
+    `<div class="foot"><span class="dot ${hc.dot}" style="width:6px;height:6px"></span>${s.plan ? esc(hc.label) : '<span class="notrep">XO not reported yet</span>'} · ${esc(s.login_host || s.endpoint || '')}</div>` +
+    `</button>`
+  );
 }
 
 function renderFleet(data) {
-  const ships = rankFleet(
-    (data.ships || []).map((s) => ({ ...s, nickname: shipLabel(s), summaryAgeMs: 0, alerts: [] })),
-  );
-  document.getElementById('badge').textContent = `${ships.length} ships`;
+  lastFleet = data || { ships: [] };
+  const ships = rankFleet((data.ships || []).map((s) => ({ ...s, nickname: shipLabel(s), summaryAgeMs: 0, alerts: [] })));
 
-  // Model each ship as an XO-pane tile (colour + report state), for the wall + Stage-2 nav.
-  wall = new WallModel(
-    ships.map((s, i) => ({
-      shipId: s.instance_id,
-      callsign: shipLabel(s),
-      paneId: 'XO',
-      hasReported: !!s.plan,
-      colour: shipColour(s, i),
-    })),
-  );
+  // Command-bar chips: fleet totals.
+  let online = 0, stale = 0, dark = 0, openq = 0;
+  for (const s of ships) {
+    const c = healthClass(s.health).card;
+    if (c === 'online') online++;
+    else if (c === 'stale') stale++;
+    else dark++;
+    openq += s.open_questions || 0;
+  }
+  document.getElementById('fleetchips').innerHTML =
+    `<span class="chip"><span class="dot ok"></span><b class="tnum">${ships.length}</b> ships</span>` +
+    `<span class="chip"><span class="dot ok"></span><b class="tnum">${online}</b> online</span>` +
+    `<span class="chip"><span class="dot warn"></span><b class="tnum">${stale}</b> stale</span>` +
+    `<span class="chip"><span class="dot dark"></span><b class="tnum">${dark}</b> dark</span>` +
+    (openq ? `<span class="chip"><span class="qbadge">⚑ ${openq}</span> open</span>` : '');
+  document.getElementById('wallcount').textContent = `· ${ships.length} ship${ships.length === 1 ? '' : 's'}`;
+  document.getElementById('wallnote').textContent = ships.length ? '' : 'No ships docked yet — dock one below.';
 
   const el = document.getElementById('wall');
-  const grid = wallGrid(el.clientWidth || window.innerWidth || 1200, ships.length);
-  el.style.gridTemplateColumns = `repeat(${grid.cols}, minmax(0, 1fr))`;
-  el.innerHTML = ships
-    .map((s, i) => {
-      const c = shipColour(s, i);
-      const plan = s.plan ? `${esc(s.plan.name || 'NO PLAN LOADED')} · ${esc(s.plan.state || '')}` : 'no summary';
-      const rep = s.plan ? '' : '<span class="notrep"> · XO not reported yet</span>';
-      return `<div class="tile" data-ship="${esc(s.instance_id || '')}" style="border-left-color:${esc(c.hex)}">
-        <b>${esc(textTwin(shipLabel(s), c))}</b>
-        <div class="sub">${esc(s.health)} · XO ${esc(s.xo)} · ${s.crew || 0} crew · ? ${s.open_questions || 0}${rep}</div>
-        <div class="sub">${plan}</div>
-      </div>`;
-    })
-    .join('');
-  for (const t of el.querySelectorAll('.tile')) {
-    t.addEventListener('click', () => drillIn(t.dataset.ship));
-  }
+  el.innerHTML = ships.map(shipCardHtml).join('');
+  for (const t of el.querySelectorAll('.ship')) t.addEventListener('click', () => selectShip(t.dataset.ship));
+
+  // Roster panel (right aside) — one row per ship.
+  document.getElementById('rosterlist').innerHTML =
+    ships
+      .map((s) => {
+        const hc = healthClass(s.health);
+        return `<li><span class="dot ${hc.dot}"></span><span class="rname">${esc(shipLabel(s))}</span><span class="rmeta">${esc(hc.label)} · ${esc(s.xo || '')}</span></li>`;
+      })
+      .join('') || '<li><span class="rmeta">no ships</span></li>';
+
+  // Auto-select the top-ranked ship if none chosen yet, so the drill-in is never empty.
+  if (!selectedShip && ships.length) selectShip(ships[0].instance_id);
 }
 
-const roleDisplay = (r) => (r === 'controller' ? 'XO' : r === 'worker' ? 'Crew' : r || '');
-
-function paneStatus(p) {
-  if (p.paused) return 'paused';
-  if (p.user_active) return 'user-active';
-  if (p.connected === false) return 'disconnected';
-  return p.ready ? 'ready' : 'busy';
-}
-
-// DRILL-IN — one ship's XO-bridge-level detail: MISSION (mission.mjs from the full summary),
-// CREW (the live per-worker roster: role/label/status/topic/model), and that ship's QUESTIONS.
-async function drillIn(id) {
+// ============ DRILL-IN (always visible, inline; never hides the wall) ============
+async function selectShip(id) {
   if (!id) return;
+  const changed = id !== selectedShip;
+  selectedShip = id;
+  // Re-mark the selected card without a full re-render.
+  for (const c of document.querySelectorAll('#wall .ship')) c.classList.toggle('sel', c.dataset.ship === id);
+
   const ship = await api(`/api/ships/${encodeURIComponent(id)}`);
   if (!ship) return;
-  drilledShip = id;
-  document.getElementById('fleetview').hidden = true;
-  document.getElementById('drillview').hidden = false;
-  document.getElementById('drilltitle').textContent = shipLabel(ship);
-  document.getElementById('drillsub').textContent =
-    `${ship.health || ''} · XO ${ship.xo || ''} · ${ship.login_host || ship.endpoint || ''}`;
 
-  // MISSION
+  const hc = healthClass(ship.health);
   const m = missionModel(ship.summary, Date.now());
-  document.getElementById('drillmission').innerHTML = m.loaded
-    ? `<div class="card"><b>MISSION — ${esc(m.planName || '')} · ${esc(m.state)}</b>${m.sha ? ` · ${esc(String(m.sha).slice(0, 8))}` : ''}
-        <div class="sub">DoD ${esc(fmtBar(m.dod))} · steps ${esc(fmtBar(m.steps))} · fresh ${esc(m.freshness ?? '—')}</div>
-        ${m.llmParagraph ? `<div>${esc(m.llmParagraph)}</div>` : ''}
-        ${m.liveStatusDelta ? `<div><i>${esc(m.liveStatusDelta)}</i></div>` : ''}</div>`
-    : `<div class="card"><b>MISSION</b> — ${esc(m.notice)}</div>`;
+  const pill = planPill(ship.summary && ship.summary.plan ? { state: (ship.summary.plan.state || '') } : null, hc.card === 'dark');
+  document.getElementById('drilldot').className = `dot ${hc.dot}`;
+  document.getElementById('drilltitle').textContent = shipLabel(ship);
+  document.getElementById('drillsub').innerHTML = m.loaded
+    ? `<span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
+      (m.sha ? `<span>${esc(String(m.sha).slice(0, 8))}</span>` : '') +
+      `<span>DoD <b>${esc(fmtBar(m.dod))}</b></span><span>steps <b>${esc(fmtBar(m.steps))}</b></span>` +
+      `<span style="color:var(--ok)">● ${esc(m.freshness ?? 'fresh')}</span>`
+    : `<span>${esc(ship.health || '')} · XO ${esc(ship.xo || '')} · ${esc(ship.login_host || ship.endpoint || '')}</span>`;
 
-  // CREW (live roster)
+  // CREW roster
   const panes = ship.crew_panes || [];
-  const crew =
-    panes
-      .map(
-        (p) =>
-          `<div class="crewrow"><b>${esc(p.label || p.id || '')}</b> <span class="role">${esc(roleDisplay(p.role))}</span> · ${esc(paneStatus(p))} · idle ${p.idle_for_secs || 0}s${p.model ? ` · ${esc(p.model)}` : ''}${p.topic ? `<div class="topic">${esc(p.topic)}</div>` : ''}</div>`,
-      )
-      .join('') || '<div class="crewrow">no crew reported yet</div>';
-  document.getElementById('drillcrew').innerHTML = `<h2>CREW (${panes.length})</h2>${crew}`;
+  document.getElementById('drillcrew').innerHTML =
+    `<div class="crew-row">` +
+    (panes
+      .map((p) => {
+        const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
+        return `<div class="crew"><span class="dot ${st}" style="width:7px;height:7px"></span><span class="cname">${esc(p.label || p.id || '')}</span><span class="cwhat">${esc(p.topic || roleDisplay(p.role))}</span>${p.model ? `<span class="cmodel">${esc(p.model)}</span>` : ''}</div>`;
+      })
+      .join('') || '<span class="feedempty">no crew reported yet</span>') +
+    `</div>`;
 
-  // LIVE SHIP terminal (S6.4). Built once per drill-in; the pane selector reconnects it.
+  // LIVE terminal + CONTROL — built once per ship (survive the 2 s poll).
   if (shipViewFor !== id) {
     buildShipView(id, ship);
     shipViewFor = id;
   }
-
-  // LIVE ACTIVITY — the per-worker output tail the console folded from the ship's `out`
-  // frames (S6 Stage 2a). Rendered NEWEST-FIRST and capped to a visible tail (the bounded
-  // ring is 150 server-side) so it reads live at a glance, not an overwhelming wall.
-  const act = activityModel(ship.activity || []);
-  const shownAct = act.rows.slice(-VISIBLE_ACTIVITY).reverse();
-  const moreAct = act.count > shownAct.length ? ` · showing latest ${shownAct.length}` : '';
-  document.getElementById('drillactivity').innerHTML =
-    `<h2>ACTIVITY (${act.count})${moreAct}</h2>` +
-    (act.count
-      ? `<div class="feed">${shownAct
-          .map((r) => `<div class="actrow"><span class="actpane">${esc(r.pane)}</span> ${esc(r.text)}</div>`)
-          .join('')}</div>`
-      : '<div class="feedempty">no activity streamed yet</div>');
-
-  // TRAFFIC LOG — the bus events the console folded from the ship's `bus` frames (the
-  // XO-bridge NOSTROMO-LINK equivalent). Bus payloads are UNTRUSTED — activity.mjs formats
-  // them defensively and we escape every field before it hits the DOM. Newest-first + capped.
-  const traffic = trafficModel(ship.bus || []);
-  const shownBus = traffic.rows.slice(-VISIBLE_BUS).reverse();
-  const moreBus = traffic.count > shownBus.length ? ` · showing latest ${shownBus.length}` : '';
-  document.getElementById('drillbus').innerHTML =
-    `<h2>TRAFFIC LOG (${traffic.count})${moreBus}</h2>` +
-    (traffic.count
-      ? `<div class="feed">${shownBus
-          .map(
-            (r) =>
-              `<div class="busrow"><b>${esc(r.kind)}</b>${r.from ? ` · ${esc(r.from)}${r.to ? `→${esc(r.to)}` : ''}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</div>`,
-          )
-          .join('')}</div>`
-      : '<div class="feedempty">no bus traffic yet</div>');
-
-  // CONTROL — the arm-to-type send bar (S6 Stage 2b). Built ONCE per drill-in so the input
-  // + arm survive the 2 s poll refresh; only rebuilt when the drilled ship changes.
-  if (controlBuiltFor !== id) {
+  if (controlBuiltFor !== id || changed) {
     armState = new ArmState();
     buildControlPanel(id, ship);
     controlBuiltFor = id;
   }
 
-  // QUESTIONS for this ship (filtered from the last fleet-wide poll).
-  const qs = (lastQuestions.questions || []).filter((q) => q.instance_id === id);
-  const nowMs = Date.now();
-  document.getElementById('drillq').innerHTML =
-    `<h2>QUESTIONS (${qs.length})</h2>` +
-    (qs
-      .map(
-        (q) =>
-          `<div class="q"><b>${esc(q.id)}</b> · ${esc(q.severity)} · ${esc(ageLabel(q.asked_at, nowMs))} · ${esc(q.question)}</div>`,
-      )
-      .join('') || '<div class="q">none</div>');
+  // FEEDS: ACTIVITY + TRAFFIC (newest-first, capped).
+  const act = activityModel(ship.activity || []);
+  const shownAct = act.rows.slice(-VISIBLE_ACTIVITY).reverse();
+  const traffic = trafficModel(ship.bus || []);
+  const shownBus = traffic.rows.slice(-VISIBLE_BUS).reverse();
+  document.getElementById('drillfeeds').innerHTML =
+    `<div class="feeds">` +
+    `<div class="feed"><div class="fh"><span>Activity</span><span>${act.count}</span></div>` +
+    `<div class="fb">${shownAct.length ? shownAct.map((r) => `<div class="actrow"><span class="actpane">${esc(r.pane)}</span> ${esc(r.text)}</div>`).join('') : '<div class="feedempty">no activity yet</div>'}</div></div>` +
+    `<div class="feed"><div class="fh"><span>Traffic · Bus</span><span>${traffic.count}</span></div>` +
+    `<div class="fb">${shownBus.length ? shownBus.map((r) => `<div class="busrow"><b>${esc(r.kind)}</b>${r.from ? ` · ${esc(r.from)}${r.to ? `→${esc(r.to)}` : ''}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</div>`).join('') : '<div class="feedempty">no bus traffic yet</div>'}</div></div>` +
+    `</div>`;
+
+  // The roster/bus panel's buslog mirrors the selected ship's recent bus.
+  document.getElementById('buslog').innerHTML = shownBus.length
+    ? shownBus.map((r) => `<div class="busrow"><code>${esc(r.kind)}${r.from ? ` src=${esc(r.from)}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</code></div>`).join('')
+    : '<div class="busrow"><code>no bus traffic</code></div>';
 }
 
-// CONTROL panel — the arm-to-type send bar. A VIEW-scope console gets a locked notice; a
-// CONTROL/XO console gets a target selector + input + ARM (⌥⏎) + SEND + control keys, all
-// gated on a live arm. picker.mjs's ArmState is the source of truth for the arm window,
-// arm-drop-on-switch, and the XO second-arm confirm. The server re-checks the scope + XO
-// confirm (defense-in-depth) and the ship's control window is the real boundary.
+// ---- CONTROL panel (arm-to-type) ----
 function buildControlPanel(id, ship) {
   const el = document.getElementById('drillcontrol');
   const scope = ship.scope || 'view';
   if (settings.console.globalReadOnly) {
     el.className = 'ctlpanel viewonly';
-    el.innerHTML = '🔒 GLOBAL READ-ONLY — control is disabled fleet-wide (SETTINGS).';
+    el.textContent = '🔒 GLOBAL READ-ONLY — control is disabled fleet-wide (Settings).';
     return;
   }
   if (scope === 'view') {
     el.className = 'ctlpanel viewonly';
-    el.innerHTML = '🔒 VIEW — this console is paired for VIEW only (no control on this ship).';
+    el.textContent = '🔒 VIEW — this console is paired for VIEW only (no control on this ship).';
     return;
   }
   const panes = ship.crew_panes || [];
-  const opts = panes
-    .map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)} (${esc(roleDisplay(p.role))})</option>`)
-    .join('');
+  const opts = panes.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)} (${esc(roleDisplay(p.role))})</option>`).join('');
   el.className = 'ctlpanel';
   el.innerHTML =
-    `<h2 style="margin:0">CONTROL</h2>` +
+    `<button id="ctlarm" type="button">⌁ Arm control</button>` +
     `<select id="ctltarget">${opts}</select>` +
-    `<input id="ctltext" placeholder="type to send (⌥⏎ arms, Enter sends)" autocomplete="off" />` +
-    `<button id="ctlarm" type="button">🔒 VIEW</button>` +
-    `<button id="ctlsend" type="button" disabled>SEND</button>` +
+    `<input id="ctltext" placeholder="type to send — armed sends a real keystroke…" autocomplete="off" />` +
+    `<button id="ctlsend" type="button" disabled>SEND ⏎</button>` +
     `<span class="ctlkeys">` +
     `<button class="ctlkey" data-key="enter" type="button" disabled>⏎</button>` +
     `<button class="ctlkey" data-key="esc" type="button" disabled>esc</button>` +
-    `<button class="ctlkey" data-key="C-c" type="button" disabled>C-c</button>` +
-    `</span>` +
+    `<button class="ctlkey" data-key="C-c" type="button" disabled>C-c</button></span>` +
     `<span id="ctlnote"></span>`;
 
   const targetSel = el.querySelector('#ctltarget');
@@ -268,8 +254,7 @@ function buildControlPanel(id, ship) {
   const sendBtn = el.querySelector('#ctlsend');
   const note = el.querySelector('#ctlnote');
   const keyBtns = [...el.querySelectorAll('.ctlkey')];
-
-  const paneRole = (paneId) => (panes.find((p) => p.id === paneId) || {}).role;
+  const paneRole = (pid) => (panes.find((p) => p.id === pid) || {}).role;
   const setNote = (msg, isErr) => {
     note.textContent = msg || '';
     note.className = isErr ? 'err' : '';
@@ -277,12 +262,11 @@ function buildControlPanel(id, ship) {
   const refreshArm = () => {
     const now = Date.now();
     const armed = armState.isArmed(now);
-    armBtn.textContent = armState.label(now);
+    armBtn.textContent = armed ? armState.label(now) : '⌁ Arm control';
     armBtn.className = armed ? 'armed' : '';
     sendBtn.disabled = !armed;
     for (const b of keyBtns) b.disabled = !armed;
   };
-  // Keep the countdown live (and expire the arm) without re-rendering the panel.
   if (window.__ctlTimer) clearInterval(window.__ctlTimer);
   window.__ctlTimer = setInterval(refreshArm, 500);
 
@@ -291,7 +275,6 @@ function buildControlPanel(id, ship) {
     setNote('armed — CONTROL for 5 min');
     refreshArm();
   });
-  // Switching target drops the arm (picker.mjs arm-drop-on-switch) — must re-arm.
   targetSel.addEventListener('change', () => {
     const r = armState.dropOnSwitch();
     if (r.armDropped) setNote('target changed — arm dropped, re-arm to send');
@@ -299,20 +282,16 @@ function buildControlPanel(id, ship) {
   });
 
   async function send(text, pressEnter) {
-    const now = Date.now();
-    if (!armState.isArmed(now)) {
-      setNote('arm first (⌥⏎ or ARM)', true);
+    if (!armState.isArmed(Date.now())) {
+      setNote('arm first (⌁ Arm control)', true);
       return;
     }
     const paneId = targetSel.value;
     let confirm = false;
-    // The XO (controller) pane always needs `confirm:true` server-side. When SETTINGS
-    // xoConfirm is ON we gate it behind the second-arm dialog (§9.7); when OFF the operator
-    // has pre-authorised, so we still send confirm:true but skip the prompt.
     if (paneRole(paneId) === 'controller') {
       confirm = true;
       if (settings.console.xoConfirm && armState.state !== 'xo') {
-        armState.armXo(now);
+        armState.armXo(Date.now());
         if (!window.confirm(`Type into the XO of ${shipLabel(ship)}?\n\n"${text}"`)) {
           armState.dropOnSwitch();
           refreshArm();
@@ -330,17 +309,10 @@ function buildControlPanel(id, ship) {
     if (res && res.ok) {
       setNote(`sent to ${paneId}`);
       textInp.value = '';
-    } else {
-      setNote(`refused: ${(res && res.error) || 'send failed'}`, true);
-    }
+    } else setNote(`refused: ${(res && res.error) || 'send failed'}`, true);
     refreshArm();
   }
-
-  sendBtn.addEventListener('click', () => {
-    const t = textInp.value;
-    if (t) send(t, true);
-  });
-  // ⌥⏎ arms; Enter sends the current line.
+  sendBtn.addEventListener('click', () => textInp.value && send(textInp.value, true));
   textInp.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && ev.altKey) {
       ev.preventDefault();
@@ -352,11 +324,10 @@ function buildControlPanel(id, ship) {
       if (textInp.value) send(textInp.value, true);
     }
   });
-  // Control keys (C-c/esc/enter) — a raw key to the selected pane, same arm gate.
   for (const b of keyBtns) {
     b.addEventListener('click', async () => {
       if (!armState.isArmed(Date.now())) {
-        setNote('arm first (⌥⏎ or ARM)', true);
+        setNote('arm first (⌁ Arm control)', true);
         return;
       }
       const res = await api(`/api/ships/${encodeURIComponent(id)}/control`, {
@@ -364,29 +335,25 @@ function buildControlPanel(id, ship) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ pane_id: targetSel.value, key: b.dataset.key }),
       });
-      setNote(res && res.ok ? `sent ${b.dataset.key} to ${targetSel.value}` : `refused: ${(res && res.error) || 'failed'}`, !(res && res.ok));
+      setNote(res && res.ok ? `sent ${b.dataset.key}` : `refused: ${(res && res.error) || 'failed'}`, !(res && res.ok));
     });
   }
-
   refreshArm();
 }
 
-// LIVE SHIP terminal — a real xterm.js pty for a selected pane, streamed over a WebSocket
-// (snapshot first-frame + live output). A pane selector switches panes; a SCROLLBACK button
-// fetches deeper history on demand. Output-only (typing is the CONTROL panel's POST /input).
+// ---- LIVE SHIP terminal (xterm.js pty over WS) ----
 function b64ToBytes(b64) {
   const bin = atob(b64 || '');
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
-
 function teardownShipTerminal() {
   if (shipWs) {
     try {
       shipWs.close();
     } catch (_) {
-      /* already closing */
+      /* closing */
     }
     shipWs = null;
   }
@@ -394,35 +361,23 @@ function teardownShipTerminal() {
     try {
       shipTerm.dispose();
     } catch (_) {
-      /* already disposed */
+      /* disposed */
     }
     shipTerm = null;
   }
 }
-
 function connectShipTerminal(id, paneId, termEl, dotEl) {
   teardownShipTerminal();
-  shipPane = paneId;
   termEl.innerHTML = '';
   // eslint-disable-next-line no-undef
-  shipTerm = new Terminal({
-    fontFamily: '"SF Mono", Menlo, "Roboto Mono", monospace',
-    fontSize: 12,
-    scrollback: 5000,
-    disableStdin: true,
-    cursorBlink: false,
-    convertEol: false,
-    allowProposedApi: true,
-  });
+  shipTerm = new Terminal({ fontFamily: '"SF Mono", Menlo, monospace', fontSize: 12, scrollback: 5000, disableStdin: true, cursorBlink: false, convertEol: false, allowProposedApi: true });
   shipTerm.open(termEl);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const url = `${proto}://${location.host}/api/ships/${encodeURIComponent(id)}/ws?pane=${encodeURIComponent(paneId)}`;
   dotEl.textContent = '● connecting…';
   const ws = new WebSocket(url);
   shipWs = ws;
-  ws.onopen = () => {
-    dotEl.textContent = `● live · ${paneId}`;
-  };
+  ws.onopen = () => (dotEl.textContent = `● LIVE · ${paneId}`);
   ws.onmessage = (ev) => {
     let m;
     try {
@@ -432,31 +387,20 @@ function connectShipTerminal(id, paneId, termEl, dotEl) {
     }
     if ((m.t === 'snap' || m.t === 'out') && shipTerm) shipTerm.write(b64ToBytes(m.b64));
   };
-  ws.onclose = () => {
-    if (shipWs === ws) dotEl.textContent = '○ disconnected';
-  };
-  ws.onerror = () => {
-    dotEl.textContent = '○ error';
-  };
+  ws.onclose = () => shipWs === ws && (dotEl.textContent = '○ disconnected');
+  ws.onerror = () => (dotEl.textContent = '○ error');
 }
-
 function buildShipView(id, ship) {
   teardownShipTerminal();
   const el = document.getElementById('drillship');
   const panes = ship.crew_panes || [];
-  // Default to the XO (controller) pane, else the first.
   const def = (panes.find((p) => p.role === 'controller') || panes[0] || {}).id || '';
-  const opts = panes
-    .map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)} (${esc(roleDisplay(p.role))})</option>`)
-    .join('');
+  const opts = panes.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)}</option>`).join('');
   el.innerHTML =
-    `<h2>SHIP TERMINAL</h2>` +
-    `<div class="shipbar">` +
+    `<div class="shipbar"><span id="shipdot"></span>` +
     (panes.length ? `<select id="shippane">${opts}</select>` : '<span class="feedempty">no panes reported</span>') +
-    `<button id="shipscrollbtn" type="button">SCROLLBACK</button>` +
-    `<span id="shipdot"></span></div>` +
-    `<div id="shipterm"></div>` +
-    `<pre id="shipscroll"></pre>`;
+    `<button id="shipscrollbtn" type="button" style="margin-left:auto">⇊ Scrollback</button></div>` +
+    `<div id="shipterm"></div><pre id="shipscroll"></pre>`;
   const paneSel = el.querySelector('#shippane');
   const termEl = el.querySelector('#shipterm');
   const dotEl = el.querySelector('#shipdot');
@@ -466,31 +410,96 @@ function buildShipView(id, ship) {
     dotEl.textContent = '';
     return;
   }
-  if (paneSel) paneSel.value = def;
+  paneSel.value = def;
   connectShipTerminal(id, def, termEl, dotEl);
-  if (paneSel) {
-    paneSel.addEventListener('change', () => {
-      scrollEl.style.display = 'none';
-      connectShipTerminal(id, paneSel.value, termEl, dotEl);
-    });
-  }
-  // SCROLLBACK-on-demand: fetch deeper history for the current pane, show it above.
+  paneSel.addEventListener('change', () => {
+    scrollEl.style.display = 'none';
+    connectShipTerminal(id, paneSel.value, termEl, dotEl);
+  });
   scrollBtn.addEventListener('click', async () => {
-    const pane = paneSel ? paneSel.value : def;
+    const pane = paneSel.value;
     scrollBtn.disabled = true;
     const res = await api(`/api/ships/${encodeURIComponent(id)}/scrollback?pane=${encodeURIComponent(pane)}&lines=500`);
     scrollBtn.disabled = false;
-    if (res && res.ok) {
-      scrollEl.textContent = res.text || '(no scrollback)';
-      scrollEl.style.display = 'block';
-    } else {
-      scrollEl.textContent = `scrollback unavailable: ${(res && res.error) || 'failed'}`;
-      scrollEl.style.display = 'block';
-    }
+    scrollEl.textContent = res && res.ok ? res.text || '(no scrollback)' : `scrollback unavailable: ${(res && res.error) || 'failed'}`;
+    scrollEl.style.display = 'block';
   });
 }
 
-// SETTINGS panel — binds to the SettingsModel; every change persists + re-applies.
+// ============ FLEET INBOX (rich question cards) ============
+function questionCardHtml(c) {
+  const hdr =
+    `<div class="qhdr"><span class="ship-tag">${esc(c.callsign || '')}</span>` +
+    `<span class="sev ${c.severity === 'high' ? 'high' : 'routine'}">${esc(c.severity)}</span>` +
+    `<span>${esc(c.id)}</span><span class="age">${esc(c.ageStr)}</span></div>`;
+  const ctx = c.context ? `<p class="qcontext">${esc(c.context)}</p>` : '';
+  const qtext = `<h3 class="qtext">${esc(c.question)}</h3>`;
+  let body;
+  if (c.hasOptions) {
+    const opts = c.options
+      .map(
+        (o, i) =>
+          `<label class="opt qopt"><input type="radio" name="opt-${esc(c.id)}" value="${esc(o.key)}"${i === 0 ? ' checked' : ''}/>` +
+          `<span><span class="qoptlabel">${esc(o.label)}${o.recommended ? '<span class="rec">Recommended</span>' : ''}</span>` +
+          (o.effect ? `<span class="qeff">${esc(o.effect)}</span>` : '') +
+          `</span></label>`,
+      )
+      .join('');
+    body =
+      `<div class="qopts">${opts}` +
+      `<label class="opt qopt qelse"><input type="radio" name="opt-${esc(c.id)}" value="__free__"/><span class="qoptlabel">✎ Something else…</span></label></div>` +
+      `<input class="qfree" data-id="${esc(c.id)}" placeholder="Tell the XO exactly what to do…" hidden />` +
+      `<div class="qopts"><button data-id="${esc(c.id)}">Answer</button></div>`;
+  } else {
+    body = `<div class="qopts"><input class="qfree" data-id="${esc(c.id)}" placeholder="answer" /><button data-id="${esc(c.id)}">Answer</button></div>`;
+  }
+  return `<article class="qcard ${c.severity === 'high' ? 'high' : ''}" data-id="${esc(c.id)}">${hdr}${qtext}${ctx}${body}</article>`;
+}
+
+function renderQuestions(data) {
+  lastQuestions = data;
+  const r = renderList(data.questions || [], Date.now());
+  document.getElementById('qbadge').textContent = `· ${r.openBadge} open`;
+  const byId = new Map(r.cards.map((c) => [String(c.id), c]));
+  document.getElementById('qlist').innerHTML = r.cards.length
+    ? r.cards.map(questionCardHtml).join('')
+    : '<div class="feedempty">No open questions.</div>';
+
+  for (const radio of document.querySelectorAll('#qlist input[type="radio"]')) {
+    radio.addEventListener('change', () => {
+      const card = radio.closest('.qcard');
+      const free = card.querySelector('.qfree');
+      const wantFree = radio.value === '__free__' && radio.checked;
+      free.hidden = !wantFree;
+      if (wantFree) free.focus();
+    });
+  }
+  for (const b of document.querySelectorAll('#qlist button')) {
+    b.addEventListener('click', async () => {
+      const id = b.dataset.id;
+      const card = byId.get(id);
+      const cardEl = b.closest('.qcard');
+      const free = cardEl.querySelector('.qfree');
+      let body;
+      const checked = cardEl.querySelector('input[type="radio"]:checked');
+      if (card && card.hasOptions && checked && checked.value !== '__free__') {
+        const key = Number(checked.value);
+        const opt = card.options.find((o) => Number(o.key) === key);
+        body = { text: opt ? opt.label : String(key), option_key: key };
+      } else {
+        body = { text: free ? free.value : '' };
+      }
+      await api(`/api/questions/${encodeURIComponent(id)}/answer`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      poll();
+    });
+  }
+}
+
+// ============ SETTINGS modal ============
 function buildSettingsPanel() {
   const c = settings.console;
   const el = document.getElementById('settingsbody');
@@ -523,6 +532,7 @@ function buildSettingsPanel() {
   el.querySelector('#setReadOnly').addEventListener('change', () => {
     settings.toggle('globalReadOnly');
     commit();
+    if (selectedShip) selectShip(selectedShip);
   });
   el.querySelector('#setXoConfirm').addEventListener('change', () => {
     settings.toggle('xoConfirm');
@@ -537,122 +547,14 @@ function buildSettingsPanel() {
     commit();
   });
 }
-
-// PHONE (phone.mjs) — set the device class from the viewport so the CSS adapts, and relabel
-// the arm button on a phone (long-press semantics). Runs on load + resize.
-function applyDevice() {
-  const mode = deviceMode(window.innerWidth);
-  document.body.dataset.device = mode;
-  const arm = document.getElementById('ctlarm');
-  if (arm && mode === 'phone' && !arm.classList.contains('armed')) arm.textContent = phoneArmLabel(false);
+function openSettings() {
+  document.getElementById('settingsview').hidden = false;
+}
+function closeSettings() {
+  document.getElementById('settingsview').hidden = true;
 }
 
-function drillBack() {
-  drilledShip = null;
-  teardownShipTerminal();
-  shipViewFor = null;
-  controlBuiltFor = null; // rebuild the CONTROL panel fresh on the next drill-in
-  if (window.__ctlTimer) {
-    clearInterval(window.__ctlTimer);
-    window.__ctlTimer = null;
-  }
-  document.getElementById('drillview').hidden = true;
-  document.getElementById('fleetview').hidden = false;
-}
-document.getElementById('drillback').addEventListener('click', drillBack);
-
-// One question card (S6 QUESTIONS UX): a plain-English CONTEXT paragraph, the question, and
-// either AskUserQuestion-style radio options (preferred #1 badged "recommended") ending in a
-// "Something else…" free-text fallback, OR — for a legacy no-options question — today's bare
-// free-text box. Every dynamic field is escaped before the DOM.
-function questionCardHtml(c) {
-  const hdr = `<div class="qhdr"><b>${esc(c.id)}</b> · ${esc(c.severity)} · ${esc(c.ageStr)} · <i>${esc(c.stateLabel)}</i></div>`;
-  const ctx = c.context ? `<p class="qcontext">${esc(c.context)}</p>` : '';
-  const qtext = `<div class="qtext">${esc(c.question)}</div>`;
-  let body;
-  if (c.hasOptions) {
-    const opts = c.options
-      .map(
-        (o, i) =>
-          `<label class="qopt"><input type="radio" name="opt-${esc(c.id)}" value="${esc(o.key)}"${i === 0 ? ' checked' : ''}/>` +
-          `<span class="qoptlabel">${esc(o.label)}${o.recommended ? '<span class="rec">recommended</span>' : ''}</span>` +
-          (o.effect ? `<span class="qeff">${esc(o.effect)}</span>` : '') +
-          `</label>`,
-      )
-      .join('');
-    body =
-      `<div class="qopts">${opts}` +
-      `<label class="qopt qelse"><input type="radio" name="opt-${esc(c.id)}" value="__free__"/><span class="qoptlabel">Something else…</span></label>` +
-      `<input class="qfree" data-id="${esc(c.id)}" placeholder="your answer" hidden />` +
-      `<button data-id="${esc(c.id)}">SEND</button></div>`;
-  } else {
-    // BACKWARD-COMPAT: no options → today's free-text box (RIPLEY-q1/q2).
-    body = `<div class="qopts"><input class="qfree" data-id="${esc(c.id)}" placeholder="answer" /><button data-id="${esc(c.id)}">SEND</button></div>`;
-  }
-  return `<div class="q" data-id="${esc(c.id)}">${hdr}${ctx}${qtext}${body}</div>`;
-}
-
-function renderQuestions(data) {
-  lastQuestions = data;
-  document.getElementById('qbadge').textContent = data.open_badge ? `(${data.open_badge})` : '';
-  const r = renderList(data.questions || [], Date.now());
-  const byId = new Map(r.cards.map((c) => [String(c.id), c]));
-  document.getElementById('qlist').innerHTML = r.cards.map(questionCardHtml).join('');
-
-  // "Something else…" reveals the free-text box; any option radio hides it again.
-  for (const radio of document.querySelectorAll('#qlist input[type="radio"]')) {
-    radio.addEventListener('change', () => {
-      const card = radio.closest('.q');
-      const free = card.querySelector('.qfree');
-      const wantFree = radio.value === '__free__' && radio.checked;
-      free.hidden = !wantFree;
-      if (wantFree) free.focus();
-    });
-  }
-
-  for (const b of document.querySelectorAll('#qlist button')) {
-    b.addEventListener('click', async () => {
-      const id = b.dataset.id;
-      const card = byId.get(id);
-      const cardEl = b.closest('.q');
-      const free = cardEl.querySelector('.qfree');
-      let body;
-      const checked = cardEl.querySelector('input[type="radio"]:checked');
-      if (card && card.hasOptions && checked && checked.value !== '__free__') {
-        // A chosen option: send its key + label as the recorded answer text.
-        const key = Number(checked.value);
-        const opt = card.options.find((o) => Number(o.key) === key);
-        body = { text: opt ? opt.label : String(key), option_key: key };
-      } else {
-        // Free text (the "Something else…" path, or a legacy no-options card).
-        body = { text: free ? free.value : '' };
-      }
-      await api(`/api/questions/${encodeURIComponent(id)}/answer`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      poll();
-    });
-  }
-}
-
-async function poll() {
-  const f = await api('/api/fleet');
-  if (f) renderFleet(f);
-  const q = await api('/api/questions');
-  if (q) renderQuestions(q);
-  // Keep an open drill-in live (crew/mission/questions refresh on the 2 s cadence).
-  if (drilledShip) drillIn(drilledShip);
-}
-
-// DOCK: a TWO-STEP button. Paste a Docking Code → button reads VERIFY → click VERIFY to
-// decode via DockFlow (assets/dock.mjs → nk1.mjs), which reveals the endpoint (pre-filled
-// from the decoded addr:port, EDITABLE for the multi-homed override) + scope hint +
-// fingerprint phrase → button flips to DOCK → click DOCK to POST the (possibly-overridden)
-// endpoint plus the cred + pin DECODED from the code. Editing the code after verifying
-// reverts to VERIFY (a changed code must be re-verified). The operator never types the
-// address blind and never the credential; the code + nickname persist until a dock succeeds.
+// ============ DOCK ============
 const dock = new DockFlow();
 const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
 const dockCode = document.getElementById('dockcode');
@@ -662,8 +564,7 @@ const dockEndpoint = document.getElementById('dockendpoint');
 const dockMeta = document.getElementById('dockmeta');
 const dockMsg = document.getElementById('dockmsg');
 const dockBtn = document.getElementById('dockbtn');
-let dockPhase = 'verify'; // 'verify' → decode; 'dock' → post
-
+let dockPhase = 'verify';
 function setDockPhase(phase) {
   dockPhase = phase;
   if (phase === 'dock') {
@@ -672,93 +573,90 @@ function setDockPhase(phase) {
     dockPreview.hidden = false;
   } else {
     dockBtn.textContent = 'VERIFY';
-    dockBtn.disabled = dockCode.value.trim() === ''; // enabled the moment a code is present
+    dockBtn.disabled = dockCode.value.trim() === '';
     dockPreview.hidden = true;
   }
 }
-
-// Editing the code after verifying invalidates the preview → back to VERIFY. NOTE: never
-// touches the nickname (the persistence bug fix).
 dockCode.addEventListener('input', () => {
   if (dockPhase === 'dock') {
     dock.reset();
     dockMsg.textContent = '';
     setDockPhase('verify');
-  } else {
-    dockBtn.disabled = dockCode.value.trim() === '';
-  }
+  } else dockBtn.disabled = dockCode.value.trim() === '';
 });
-
 document.getElementById('dockform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-
-  // Step 1 — VERIFY: decode the pasted code, reveal the editable endpoint + scope/phrase.
   if (dockPhase === 'verify') {
     const r = dock.paste(dockCode.value.trim());
     if (r.state === 'preview') {
-      dockEndpoint.value = r.preview.endpoint; // pre-filled, editable
+      dockEndpoint.value = r.preview.endpoint;
       dockMeta.textContent = `scope: ${esc(r.preview.scopeHint)} · ${esc(r.preview.phrase)}`;
       dockMsg.textContent = '';
-      setDockPhase('dock'); // nickname + code left intact
+      setDockPhase('dock');
     } else {
       dockMsg.textContent = r.error || 'invalid docking code';
       setDockPhase('verify');
     }
     return;
   }
-
-  // Step 2 — DOCK: post the (possibly-overridden) endpoint + cred/pin from the code.
   if (dock.state !== 'preview') {
     setDockPhase('verify');
     return;
   }
   const f = dock.decoded.fields;
-  const endpoint = dockEndpoint.value.trim() || f.endpoint; // decoded, operator-overridable
+  const endpoint = dockEndpoint.value.trim() || f.endpoint;
   dock.confirmPair();
   dockBtn.disabled = true;
   const res = await api('/api/dock', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      endpoint,
-      cred_hex: toHex(f.cred), // credential from the code, never typed
-      pin: Array.from(f.pin), // 12-byte pin from the code
-      nickname: dockNick.value || null,
-    }),
+    body: JSON.stringify({ endpoint, cred_hex: toHex(f.cred), pin: Array.from(f.pin), nickname: dockNick.value || null }),
   });
   const ok = res && res.ok;
   dock.onPairResult(ok ? { ok: true } : { ok: false, error: res && res.error });
   if (ok) {
-    ev.target.reset(); // ONLY reset on success — clears code + nickname for the next ship
+    ev.target.reset();
     dock.reset();
     dockMsg.textContent = '';
     setDockPhase('verify');
   } else {
     dockMsg.textContent = dock.error || 'dock failed';
-    dockBtn.disabled = false; // DOCK stays clickable to retry
+    dockBtn.disabled = false;
   }
   poll();
 });
+setDockPhase('verify');
 
-setDockPhase('verify'); // initial: VERIFY, disabled until a code is pasted
-
+// ============ wiring ============
 document.getElementById('logout').addEventListener('click', async (ev) => {
   ev.preventDefault();
   await fetch('/logout', { method: 'POST' });
   location.href = '/login';
 });
-
-// SETTINGS — the ⚙ header button toggles the panel; the panel binds to the SettingsModel.
 buildSettingsPanel();
-document.getElementById('settingsbtn').addEventListener('click', () => {
-  const v = document.getElementById('settingsview');
-  v.hidden = !v.hidden;
+document.getElementById('settingsbtn').addEventListener('click', openSettings);
+document.getElementById('settingsclose').addEventListener('click', closeSettings);
+document.getElementById('settingsview').addEventListener('click', (ev) => {
+  if (ev.target.id === 'settingsview') closeSettings(); // backdrop click
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') closeSettings();
 });
 
-// Apply persisted settings + the device class up front, and re-apply the device on resize.
+function applyDevice() {
+  document.body.dataset.device = deviceMode(window.innerWidth);
+}
+
+async function poll() {
+  const f = await api('/api/fleet');
+  if (f) renderFleet(f);
+  const q = await api('/api/questions');
+  if (q) renderQuestions(q);
+  if (selectedShip) selectShip(selectedShip);
+}
+
 applySettings();
 applyDevice();
 window.addEventListener('resize', applyDevice);
-
 poll();
 setInterval(poll, 2000);
