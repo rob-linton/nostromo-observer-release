@@ -1412,6 +1412,39 @@ function toggleBridgeExpanded() {
   const btn = document.getElementById('drillexpand');
   if (btn) btn.addEventListener('click', toggleBridgeExpanded);
 }
+
+// ============ COLLAPSIBLE RIGHT-COLUMN BLOCKS ============
+// An explicit ALLOW-LIST of the blocks that may collapse, and the body class each one drives.
+// The Fleet Inbox is NOT here: whether it may collapse at all is the operator's call, and it is
+// the one block where collapsing has a safety edge (ANSWER ALL lives in its toolbar, so a
+// collapsed inbox would leave a live bulk-submit control above hidden cards whose radio :checked
+// state survives display:none untouched). Adding it needs that decision AND the guards, not just
+// another row in this table.
+//
+// State is TRANSIENT — nothing is written to storage. Persistence is also the operator's call,
+// and a persisted collapse is the one that can hide a question across a reload.
+const COLLAPSIBLE = { dock: 'dock-collapsed', link: 'link-collapsed' };
+function setBlockCollapsed(key, collapsed) {
+  const cls = COLLAPSIBLE[key];
+  if (!cls) return;
+  document.body.classList.toggle(cls, !!collapsed);
+  for (const b of document.querySelectorAll(`.hcollapse[data-collapse="${key}"]`)) {
+    b.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    const what = b.getAttribute('aria-label') || '';
+    const noun = what.replace(/^(Collapse|Expand) the /, '').replace(/ panel$/, '');
+    b.setAttribute('aria-label', `${collapsed ? 'Expand' : 'Collapse'} the ${noun} panel`);
+    b.title = collapsed ? 'Expand this panel' : 'Collapse this panel';
+  }
+}
+// Delegated, so it survives any future re-render of a header without needing to be re-bound.
+document.addEventListener('click', (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('.hcollapse[data-collapse]') : null;
+  if (!btn) return;
+  const key = btn.getAttribute('data-collapse');
+  if (!COLLAPSIBLE[key]) return;
+  ev.preventDefault();
+  setBlockCollapsed(key, btn.getAttribute('aria-expanded') !== 'false');
+});
 // keyboard: [ / ] cycle panes, never while typing in a field
 document.addEventListener('keydown', (ev) => {
   const typing =

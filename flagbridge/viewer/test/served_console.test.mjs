@@ -807,7 +807,7 @@ test('every drill section carries the SAME band, not three different treatments'
 test('the ship bridge expands to fill the window, and stays USABLE when it does', () => {
   assert.match(html, /<button class="hexpand" id="drillexpand"/, 'the control exists');
   // top-RIGHT of the ship-bridge header: it must sit after .hmeta, which takes margin-left:auto
-  const header = /<div class="panel-h">\s*\n\s*<span class="dot ok" id="drilldot">[\s\S]*?<\/div>/.exec(html);
+  const header = /<div class="panel-h">[\s\S]*?id="drillexpand"[\s\S]*?<\/div>/.exec(html);
   assert.ok(header, 'the drill header block is findable');
   assert.ok(
     header[0].indexOf('id="drillsub"') < header[0].indexOf('id="drillexpand"'),
@@ -834,4 +834,83 @@ test('the ship bridge expands to fill the window, and stays USABLE when it does'
   // aria-pressed makes it one toggle to a screen reader rather than two unrelated buttons
   assert.match(html, /id="drillexpand"[\s\S]{0,220}aria-pressed="false"/, 'it ships as an unpressed toggle');
   assert.match(app, /setAttribute\('aria-pressed', on \? 'true' : 'false'\)/, 'and the state is announced');
+});
+
+// ============ ROUND 8: band deltas, and collapsible right-column blocks ============
+
+test('the drill band opens flush-left and carries no shouting badge', () => {
+  // The health dot led the band and pushed the name pill in, breaking the mockup's flush-left
+  // inset. It moved to the END of the band — same signal, beside the freshness stamp.
+  const header = /<div class="panel-h">[\s\S]*?<\/div>/.exec(html);
+  assert.ok(header, 'the drill header block is findable');
+  assert.ok(
+    header[0].indexOf('id="drilltitle"') < header[0].indexOf('id="drilldot"'),
+    'the name pill comes BEFORE the health dot, so the band starts flush left',
+  );
+  assert.match(html, /\.panel-h #drilldot\{[^}]*order:98\}/, 'and it is ordered to the tail of the band');
+  // the dot is not deleted: removing the signal would be a different change from moving it
+  assert.match(app, /getElementById\('drilldot'\)\.className = `dot \$\{hc\.dot\}`/, 'the health writer still runs');
+
+  // The plan state was a filled pill; the mockup's band carries no state badge at all.
+  assert.match(html, /#drillsub \.plan-pill\{[^}]*background:transparent[^}]*border:none/, 'demoted to meta weight in the drill band');
+  assert.ok(!/#drillsub[^{]*\{[^}]*display:none/.test(html), 'demoted, not deleted — the fact is kept');
+  // and ONLY in the drill band: the wall cards' plan pills are in the mockup and must not move
+  assert.match(html, /\.ship .*\.plan-pill|\.plan-pill\{/, 'the base .plan-pill rule still exists for the wall');
+});
+
+test('the expand control reads at the band weight, not as a dark chip', () => {
+  const rule = /\[data-theme="lcars"\] \.panel-h \.hexpand\{([^}]*)\}/.exec(html);
+  assert.ok(rule, 'the lcars expand rule exists');
+  assert.match(rule[1], /background:transparent/, 'no filled chip on an already-busy band');
+  assert.ok(!/background:var\(--surface-raised\)/.test(rule[1]), 'specifically not the raised surface it used to carry');
+  // the accent fill is reserved for ENGAGED, where weight carries meaning
+  assert.match(html, /\.hexpand\[aria-pressed="true"\]\{[^}]*background:var\(--accent-3\)/, 'engaged still fills');
+});
+
+test('collapse targets each block by ID, because the three blocks are NOT the same shape', () => {
+  // A generic `.panel.collapsed .panel-b` is a NO-OP on FLEET LINK (no .panel-b) and misses the
+  // Inbox entirely (not a .panel). These assertions pin the shapes the allow-list depends on, so
+  // the day one of them is refactored the test fails rather than the feature going quietly dead.
+  assert.match(html, /<div class="panel dock" id="dockview">\s*\n\s*<div class="panel-h">/, '#dockview is a canonical panel');
+  assert.match(html, /id="dockview"[\s\S]{0,600}?<div class="panel-b" id="dockbody">/, 'and its body is a .panel-b');
+  const roster = /<div class="panel roster" id="rosterview">[\s\S]*?\n      <\/div>/.exec(html);
+  assert.ok(roster, '#rosterview block findable');
+  assert.ok(!/panel-b/.test(roster[0]), 'FLEET LINK has NO .panel-b — a generic rule would no-op here');
+  assert.match(roster[0], /<ul id="rosterlist">[\s\S]*?class="buslog"/, 'its content is two direct children');
+  const inbox = /<div id="questionsview">[\s\S]*?\n      <\/div>/.exec(html);
+  assert.ok(inbox, '#questionsview block findable');
+  assert.ok(!/class="panel[ "]/.test(inbox[0]), 'the Inbox is not a .panel at all');
+
+  // the rules name each block's REAL body region
+  assert.match(html, /body\.dock-collapsed #dockview \.panel-b\{display:none\}/, 'dock hides its .panel-b');
+  assert.match(html, /body\.link-collapsed #rosterview #rosterlist,\s*\n\s*body\.link-collapsed #rosterview \.buslog\{display:none\}/, 'fleet link hides BOTH its direct children');
+  // composes with the existing no-ships precedent rather than replacing it
+  assert.match(html, /body\.no-ships #rosterview \.buslog\{display:none\}/, 'the no-ships rule is untouched');
+});
+
+test('collapsing never mutates the DOM, and the Inbox is deliberately not collapsible', () => {
+  // Removing or rewriting nodes would destroy cardEls / answered / confirmArmed and a half-typed
+  // dock form. Collapse is a body class and CSS, nothing else.
+  const fn = /function setBlockCollapsed\([\s\S]*?\n\}/.exec(app);
+  assert.ok(fn, 'setBlockCollapsed exists');
+  assert.ok(!/innerHTML|remove\(\)|removeChild|replaceChildren/.test(fn[0]), 'it mutates no nodes');
+  assert.match(fn[0], /document\.body\.classList\.toggle\(cls, !!collapsed\)/, 'a body class drives it');
+
+  // The allow-list is literal, and the Inbox is NOT in it: collapsing the inbox would leave
+  // ANSWER ALL — which lives in its toolbar — above hidden cards whose :checked state survives.
+  const list = /const COLLAPSIBLE = \{([^}]*)\}/.exec(app);
+  assert.ok(list, 'the allow-list is literal, not derived from a selector');
+  assert.match(list[1], /dock:/, 'dock may collapse');
+  assert.match(list[1], /link:/, 'fleet link may collapse');
+  assert.ok(!/questions|inbox/i.test(list[1]), 'the Inbox is NOT collapsible — that is the operator\'s call, and it carries a live bulk-submit control');
+  assert.ok(!/inbox-collapsed/.test(html), 'and no inbox collapse rule shipped ahead of that decision');
+
+  // transient by construction: a persisted collapse can hide a question across a reload
+  assert.ok(!/localStorage|sessionStorage/.test(fn[0]), 'collapse state is not persisted');
+
+  // it is a real toggle to a screen reader, and says which region it controls
+  assert.match(html, /class="hcollapse"[^>]*data-collapse="dock"[^>]*aria-expanded="true"[^>]*aria-controls="dockbody"/, 'dock button is a wired toggle');
+  assert.match(html, /class="hcollapse"[^>]*data-collapse="link"[^>]*aria-controls="rosterlist buslog"/, 'link button names both regions it hides');
+  // chevron drawn in CSS for the same reason the expand icon is
+  assert.match(html, /\.panel-h \.hcollapse::before\{content:""[^}]*border-left:1\.5px solid currentColor/, 'the chevron is CSS, not a glyph');
 });

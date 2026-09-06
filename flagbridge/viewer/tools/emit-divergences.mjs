@@ -334,6 +334,47 @@ const ITEMS = [
       'the tile zoom control and the Zoom / Pause buttons are typed as U+26F6 and U+23F8. `fc-list \':charset=26F6\'` returns ZERO fonts on this Linux box, so they render as tofu boxes in every render taken here and on any Linux console with the same coverage. The labelled ones still read ("▯ Zoom"); the tile control is glyph-only and reads as nothing. The new expand button avoids this by drawing its icon in CSS; these predate it and are recorded with the measurement rather than swept in alongside an unrelated change.',
     verify: () => !/⛶|⏸/.test(appJs),
   },
+  // ================= ROUND 8 — the three band deltas the XO found by eye =================
+  {
+    id: 'drill-band-flush-left',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'closed',
+    note: 'the health dot led the drill band and pushed the name pill ~16px in; the mockup opens its band with the pill hard against the 14px padding edge. The dot moved to the TAIL of the band (order:98) rather than being deleted — same signal, no lost health state. Measured after: band x=136, padding-left 14px, first child x=150.',
+    verify: () => /\.panel-h #drilldot\{[^}]*order:98\}/.test(html) && /id="drilltitle"[\s\S]{0,400}id="drilldot"/.test(html),
+  },
+  {
+    id: 'drill-band-state-badge-demoted',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'closed',
+    note: 'the drill band opened its meta with a FILLED yellow IN FLIGHT pill; the mockup band carries no state badge at all, and the badge was the loudest thing in a row of quiet figures. Demoted to the meta\'s own weight and data face — the fact is kept, the shouting is not. Scoped to #drillsub so the WALL cards\' plan pills, which the mockup DOES draw, are untouched.',
+    verify: () => /#drillsub \.plan-pill\{[^}]*background:transparent[^}]*border:none/.test(html),
+  },
+  {
+    id: 'expand-control-band-weight',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'closed',
+    note: 'the expand control was filled with --surface-raised, making it the heaviest element on a band whose every other item is light-on-mauve. Now transparent with a hairline of the band\'s own text colour; the accent fill is reserved for ENGAGED, where weight carries meaning.',
+    verify: () => {
+      const r = /\[data-theme="lcars"\] \.panel-h \.hexpand\{([^}]*)\}/.exec(html);
+      return !!r && /background:transparent/.test(r[1]) && !/background:var\(--surface-raised\)/.test(r[1]);
+    },
+  },
+  {
+    id: 'collapsible-right-column-blocks',
+    surface: 'drill-in-and-dock',
+    kind: 'superset',
+    state: 'by_decision',
+    note: 'the operator asked for collapsible panels that fill the freed space. The mockup draws no collapse affordance and no collapsed state, so the treatment is a design choice. SHIPPED: DOCK and FLEET LINK collapse to their bands, by an ID ALLOW-LIST because the three right-column blocks are three different shapes (a generic .panel .panel-b rule is a no-op on FLEET LINK and misses the Inbox entirely); transient, CSS-only, no node mutation. DEFERRED to the operator: (a) whether the Fleet Inbox may collapse at all — its toolbar holds ANSWER ALL, so a collapsed inbox puts a live bulk-submit control above hidden cards whose radio :checked state survives display:none; (b) whether collapse persists — a persisted collapse hides a question across a reload; (c) whether "fill the space" means bounded growth or a true stretch, which needs align-items:start at index.html:122 changed; (d) whether a manually-collapsed FLEET LINK springs back open.',
+    verify: () =>
+      /const COLLAPSIBLE = \{[^}]*dock:[^}]*link:[^}]*\}/.test(appJs) &&
+      !/const COLLAPSIBLE = \{[^}]*(questions|inbox)/i.test(appJs) &&
+      /body\.dock-collapsed #dockview \.panel-b\{display:none\}/.test(html) &&
+      /body\.link-collapsed #rosterview #rosterlist/.test(html) &&
+      !/inbox-collapsed/.test(html),
+  },
   {
     id: 'traffic-log-kind-emphasis',
     surface: 'drill-in-and-dock',

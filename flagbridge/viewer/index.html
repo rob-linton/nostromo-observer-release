@@ -786,9 +786,60 @@
       linear-gradient(currentColor,currentColor) center/5px 4px no-repeat}
     .panel-h .hexpand:hover{background:var(--surface-raised)}
     .panel-h .hexpand:focus-visible{outline:2px solid var(--edge-selected);outline-offset:2px}
-    [data-theme="lcars"] .panel-h .hexpand{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);
-      color:var(--text-primary);font-family:var(--font-display);width:30px;height:22px}
-    [data-theme="lcars"] .panel-h .hexpand[aria-pressed="true"]{background:var(--accent-3);color:var(--on-accent)}
+    /* The control has to read at the BAND's weight, not as a dark chip punched into it: filling
+       it with --surface-raised made it the heaviest thing on a band whose every other element is
+       light-on-mauve. Transparent with a hairline of the band's own text colour; the accent fill
+       is reserved for ENGAGED, where weight means something. */
+    [data-theme="lcars"] .panel-h .hexpand{border:1px solid color-mix(in srgb,var(--text-primary) 45%,transparent);
+      border-radius:var(--radius-pill);background:transparent;color:var(--text-primary);
+      font-family:var(--font-display);width:30px;height:22px;opacity:.85}
+    [data-theme="lcars"] .panel-h .hexpand:hover{opacity:1;background:color-mix(in srgb,var(--text-primary) 12%,transparent)}
+    [data-theme="lcars"] .panel-h .hexpand[aria-pressed="true"]{background:var(--accent-3);color:var(--on-accent);border-color:var(--accent-3);opacity:1}
+    /* The drill band's plan state was a filled yellow pill; the mockup's band carries no state
+       badge at all, and the badge was the loudest thing in a row of quiet figures. Demoted to the
+       meta's own weight — the fact is kept, the shouting is not. Scoped to #drillsub so the WALL
+       cards' plan pills, which the mockup DOES draw, are untouched. */
+    #drillsub .plan-pill{background:transparent;border:none;color:var(--text-secondary);padding:0;font-weight:400}
+    /* no font-size here: the meta's own 11px is inherited, and the phone block re-floors
+       `.panel-h .hmeta` to 12px — an override would escape that floor (a guard caught it). */
+    [data-theme="lcars"] #drillsub .plan-pill{font-family:var(--font-data,ui-monospace,monospace);
+      text-transform:none;letter-spacing:0}
+    /* the health dot now closes the band rather than opening it */
+    .panel-h #drilldot{margin-left:10px;flex:0 0 auto;order:98}
+
+    /* ============ COLLAPSIBLE RIGHT-COLUMN BLOCKS ============
+       An ID ALLOW-LIST, deliberately, because the three right-column blocks are NOT uniform and
+       a generic `.panel.collapsed .panel-b{display:none}` silently covers only one of them:
+         #dockview       the only canonical panel — .panel-h + .panel-b
+         #rosterview     has a .panel-h but NO .panel-b; its content is #rosterlist + .buslog as
+                         DIRECT children, so the generic rule is a no-op here
+         #questionsview  not a .panel at all — a .section-head.inbox-head toolbar over two
+                         siblings, #qalerts + #qlist, so the generic rule misses it entirely
+       Each block therefore names its own body region. This composes with body.no-ships (which
+       already hides #rosterview .buslog) rather than fighting it: both are display:none, and
+       nothing here removes or rewrites a node, so cardEls / answered / confirmArmed and a
+       half-typed dock form all survive a collapse untouched.
+       The INBOX is deliberately absent — whether it may collapse at all is the operator's call,
+       and collapsing it is what would put ANSWER ALL above hidden cards. */
+    body.dock-collapsed #dockview .panel-b{display:none}
+    body.dock-collapsed #dockview .panel-h{border-bottom:none}
+    body.link-collapsed #rosterview #rosterlist,
+    body.link-collapsed #rosterview .buslog{display:none}
+    body.link-collapsed #rosterview .panel-h{border-bottom:none}
+
+    /* the toggle: a chevron DRAWN in CSS, for the same reason the expand icon is — no font on
+       this box covers the geometric arrows, so a typed glyph is a tofu box */
+    .panel-h .hcollapse{margin-left:8px;order:97;flex:0 0 auto;background:transparent;border:1px solid var(--edge);
+      color:var(--text-primary);border-radius:3px;width:26px;height:22px;padding:0;
+      display:inline-flex;align-items:center;justify-content:center}
+    .panel-h .hcollapse::before{content:"";display:block;width:7px;height:7px;
+      border-left:1.5px solid currentColor;border-bottom:1.5px solid currentColor;
+      transform:rotate(-45deg);margin-top:-3px}
+    .panel-h .hcollapse[aria-expanded="false"]::before{transform:rotate(135deg);margin-top:2px}
+    .panel-h .hcollapse:focus-visible{outline:2px solid var(--edge-selected);outline-offset:2px}
+    [data-theme="lcars"] .panel-h .hcollapse{border:1px solid color-mix(in srgb,var(--text-primary) 45%,transparent);
+      border-radius:var(--radius-pill);background:transparent;color:var(--text-primary);width:30px;height:22px;opacity:.85}
+    [data-theme="lcars"] .panel-h .hcollapse:hover{opacity:1;background:color-mix(in srgb,var(--text-primary) 12%,transparent)}
     /* `.hmeta` already takes margin-left:auto, so the button lands hard right after it. When the
        band wraps at a narrow width the button must not be carried off with the figures. */
     .panel-h .hexpand{order:99}
@@ -920,9 +971,13 @@
       <!-- DRILL-IN: the selected ship's live detail — always rendered inline, never hides the wall -->
       <div class="panel" id="drillview">
         <div class="panel-h">
-          <span class="dot ok" id="drilldot"></span>
+          <!-- the health dot sits at the RIGHT of the band, not before the name. Leading with it
+               pushed the name pill ~16px in and broke the mockup's flush-left inset, which starts
+               its band with the pill. Moving it costs no signal — it is the same dot, at the end,
+               beside the freshness stamp that already reads the link. -->
           <span class="htitle" id="drilltitle">—</span><span class="hlabel">Drill-in</span>
           <span class="hmeta" id="drillsub"></span>
+          <span class="dot ok" id="drilldot" title="Ship health"></span>
           <!-- Expand this ONE ship's bridge to fill the app window. Top-right of the ship-bridge
                header, where the eye already goes for panel controls; `aria-pressed` carries the
                state so it is a toggle to a screen reader, not two unrelated buttons. -->
@@ -955,8 +1010,8 @@
       <!-- P2 registration: labelled fields with real helper text, VERIFY → DOCK as visible progress
            (code · verify · dock), inline errors on the field, a live status line. -->
       <div class="panel dock" id="dockview">
-        <div class="panel-h"><span class="htitle">⚓ Dock a ship</span><span class="hmeta"><ol class="dockprog" id="dockprog" aria-label="Docking progress"><li data-step="code" class="on">code</li><li data-step="verify">verify</li><li data-step="dock">dock</li></ol></span></div>
-        <div class="panel-b">
+        <div class="panel-h"><span class="htitle">⚓ Dock a ship</span><span class="hmeta"><ol class="dockprog" id="dockprog" aria-label="Docking progress"><li data-step="code" class="on">code</li><li data-step="verify">verify</li><li data-step="dock">dock</li></ol></span><button class="hcollapse" type="button" data-collapse="dock" aria-expanded="true" aria-controls="dockbody" title="Collapse this panel" aria-label="Collapse the Dock a ship panel"></button></div>
+        <div class="panel-b" id="dockbody">
           <form class="dock" id="dockform" novalidate>
             <label class="field" for="dockcode">
               <span class="fl">Docking code</span>
@@ -983,7 +1038,7 @@
       </div>
 
       <div class="panel roster" id="rosterview">
-        <div class="panel-h"><span class="htitle">▚ Fleet link</span><span class="hmeta">roster · bus</span></div>
+        <div class="panel-h"><span class="htitle">▚ Fleet link</span><span class="hmeta">roster · bus</span><button class="hcollapse" type="button" data-collapse="link" aria-expanded="true" aria-controls="rosterlist buslog" title="Collapse this panel" aria-label="Collapse the Fleet link panel"></button></div>
         <ul id="rosterlist"></ul>
         <div class="buslog" id="buslog"></div>
       </div>

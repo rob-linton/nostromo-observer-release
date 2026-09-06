@@ -544,13 +544,26 @@ function checksScript(ctx) {
       const qtop = qv ? qv.getBoundingClientRect().top : NaN;
       add('inbox_in_first_viewport', Number.isFinite(qtop) && qtop < ih, `inbox top=${Math.round(qtop)} innerHeight=${ih}`);
     }
-    const cards = [...$$('#wall .ship'), ...$$('#qlist .qcard')].filter(visible);
+    // Per-SUBSET non-vacuity. The old guard was `cards.length > 0` over the two sets COMBINED,
+    // which the six wall ship cards satisfy on their own — so hiding every question card (a
+    // collapsed inbox, a render that never populated) stopped this from measuring question-card
+    // fit at all and it stayed green while covering half of what its name claims. `visible` is
+    // load-bearing here, so assert the SIZE of each subset against what the fixture guarantees.
+    const shipCards = $$('#wall .ship').filter(visible);
+    const qCards = $$('#qlist .qcard').filter(visible);
+    const cards = [...shipCards, ...qCards];
     const overflow = cards.filter((c) => {
       const r = c.getBoundingClientRect();
       const pw = c.parentElement ? c.parentElement.clientWidth : iw;
       return r.width > pw + 1 || r.right > iw + 1;
     }).length;
-    add('cards_fit_column', cards.length > 0 && overflow === 0, `${cards.length} cards, ${overflow} overflow`);
+    const subjectsOk = shipCards.length === 6 && qCards.length === 2;
+    add(
+      'cards_fit_column',
+      subjectsOk && overflow === 0,
+      `${shipCards.length}/6 ship + ${qCards.length}/2 question cards visible, ${overflow} overflow` +
+        (subjectsOk ? '' : ' — SUBJECT SET SHRANK: this check stopped measuring what it claims'),
+    );
   }
   return out;
 }
@@ -713,6 +726,20 @@ function overflowScript(ctx) {
     min_font_px = Number.isFinite(min) ? min : null;
   }
 
+  // WHICH REGIONS the scan actually covered. `scanned` is computed but only ever printed, and
+  // the self-test probe is absolutely positioned on <body>, so it is detected identically whether
+  // the page shows everything or nothing — neither notices the SUBJECT SET shrinking. Hiding a
+  // region with display:none drops its whole subtree out of `els` silently, and a clipped count
+  // of zero then goes green over a region that was never measured. Naming the regions is immune
+  // to element-count drift in a way a threshold on `scanned` is not, and each selector is the
+  // region's BODY, not its header, because a collapsed panel keeps its header text.
+  const REGION_SEL = { wall: '#wall', inbox: '#qlist', drill: '#drillview .panel-b', dock: '#dockview .panel-b', link: '#rosterlist' };
+  const regions = {};
+  for (const name of Object.keys(REGION_SEL)) {
+    const root = document.querySelector(REGION_SEL[name]);
+    regions[name] = root ? els.filter((e) => root.contains(e)).length : 0;
+  }
+
   // Self-test: the probe must have been reported as clipped; then drop it from the results.
   const probeHits = off.clipped.filter((x) => x.path.startsWith('div#__gateprobe'));
   const selftest = probeHits.length > 0;
@@ -720,7 +747,7 @@ function overflowScript(ctx) {
   counts.clipped -= probeHits.length;
   probe.remove();
 
-  return { counts, offenders: off, scanned: els.length - 1, sweep_h, min_font_px, min_font_el, selftest };
+  return { counts, offenders: off, scanned: els.length - 1, sweep_h, min_font_px, min_font_el, selftest, regions };
 }
 
 /** Login-page fit checks (#333): wordmark never clipped, password input + Show/Hide toggle
@@ -1228,11 +1255,29 @@ function fidelityChecks(f) {
 }
 
 /** Turn an overflowScript result into checks (prefix = 'ovf' | 'login'). */
-function overflowChecks(o, width, page, theme) {
+function overflowChecks(o, width, page, theme, state) {
   const out = [];
   const add = (id, pass, detail) => out.push({ id, pass: !!pass, detail: String(detail ?? '') });
   const p = page === 'login' ? 'login' : 'ovf';
   add(`${p}_selftest`, o.selftest, o.selftest ? 'probe detected' : 'the known-clipped probe was NOT detected — the detector is not scanning');
+  // NON-VACUITY OF THE SUBJECT SET. `${p}_clipped` reports "0 of N scanned" and asserts only the
+  // zero; N is printed and never checked. So anything that removes a region from the scan —
+  // display:none on a collapsed panel, a render that silently failed — shrinks what is measured
+  // while every count stays at zero and the whole overflow group reports clean. The probe cannot
+  // catch it either: it is position:absolute on <body> and fires at 100% coverage and at 1%.
+  // Assert the regions BY NAME instead. In the empty state the drill body and the roster are
+  // legitimately hidden (body.no-ships), so only the always-populated regions are required.
+  if (page === 'console' && o.regions) {
+    const required = state === 'empty' ? ['wall', 'inbox', 'dock'] : ['wall', 'inbox', 'drill', 'dock', 'link'];
+    const empty = required.filter((r) => !(o.regions[r] > 0));
+    add(
+      `${p}_subject_regions`,
+      empty.length === 0,
+      empty.length === 0
+        ? required.map((r) => `${r}=${o.regions[r]}`).join(' ')
+        : `NOT MEASURED: ${empty.join(', ')} — the scan covered no element in ${empty.length === 1 ? 'that region' : 'those regions'}, so a clean overflow verdict does not cover ${empty.length === 1 ? 'it' : 'them'} (${required.map((r) => `${r}=${o.regions[r]}`).join(' ')})`,
+    );
+  }
   add(`${p}_clipped`, o.counts.clipped === 0, `${o.counts.clipped} of ${o.scanned} scanned`);
   add(`${p}_ellipsized_no_title`, o.counts.ellipsized_no_title === 0, `${o.counts.ellipsized_no_title}`);
   add(`${p}_overrun`, o.counts.overrun === 0, `${o.counts.overrun}`);
@@ -1259,6 +1304,7 @@ function overflowBlock(o, width) {
     min_font_el: o.min_font_el || null,
     selftest: o.selftest,
     scanned: o.scanned,
+    regions: o.regions || null,
     offenders: o.offenders,
   };
 }
@@ -1361,7 +1407,7 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
           await metrics(S, width);
           await settle(S);
           const o = await evalIn(browser, S, `(${overflowScript.toString()})(${JSON.stringify({ width, page: 'login', maxOffenders: MAX_OFFENDERS })})`);
-          const checks = tagChecks([...(await evalIn(browser, S, `(${loginChecksScript.toString()})()`)), ...overflowChecks(o, width, 'login', theme)], theme);
+          const checks = tagChecks([...(await evalIn(browser, S, `(${loginChecksScript.toString()})()`)), ...overflowChecks(o, width, 'login', theme, null)], theme);
           await shot(S, `login-${width}-${theme}.png`);
           record({ width, theme, state: 'login', checks, overflow: overflowBlock(o, width) });
         }
@@ -1453,7 +1499,7 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
           if (theme === 'lcars' && width === 1680 && state !== 'empty') {
             inboxUx = await evalIn(browser, S, `(${inboxUnknownScript.toString()})(${JSON.stringify({ state })})`);
           }
-          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme), ...(fid ? fidelityChecks(fid) : []), ...(sup ? supersetChecks(sup, bridgeUnwired) : []), ...inboxUx], theme);
+          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme, state), ...(fid ? fidelityChecks(fid) : []), ...(sup ? supersetChecks(sup, bridgeUnwired) : []), ...inboxUx], theme);
           await shot(S, `after-${width}-${state}-${theme}.png`);
           record({ width, theme, state, drill, checks, overflow: overflowBlock(o, width), fidelity: fid, superset: sup });
         }
