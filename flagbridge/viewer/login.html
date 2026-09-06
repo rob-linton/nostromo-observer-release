@@ -4,28 +4,129 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>NOSTROMO Flag Bridge — Login</title>
+  <!-- Self-hosted display/body faces (P4-assets, UX spec §9.4 item 7): NO third-party
+       font request from the login page. Only referenced under [data-theme="lcars"]. -->
+  <link rel="stylesheet" href="/assets/fonts.css" />
   <style>
-    /* SHARED THEME-TOKEN CONTRACT (OP-4 PR-1) — login is pre-auth (no theme switcher), so it
-       paints the CRT default via bare :root. Values reproduce the current login look
-       byte-for-byte (its brighter #9f9 phosphor differs from the console body text by
-       pre-existing design); LCARS can reskin login later through the same [data-theme] seam. */
-    :root { color-scheme: dark; --ground:#0b0f0b; --surface:#0f140f; --text-primary:#9f9; --accent:#2a3; --crit:#f77; }
-    body { font-family: ui-monospace, Menlo, monospace; background: var(--ground); color: var(--text-primary);
-      display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-    form { display: flex; flex-direction: column; gap: 12px; width: 320px; }
-    h1 { font-size: 16px; letter-spacing: 2px; }
-    input, button { font: inherit; padding: 10px; background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent); }
-    #e { color: var(--crit); min-height: 1em; }
+    /* ============ SHARED THEME-TOKEN CONTRACT — mirrored from index.html (P4-assets, UX spec
+       §9.4 item 10). Login paints from the SAME token block as the console, selected by
+       :root[data-theme]; the theme is read from the console's persisted settings
+       (localStorage `nostromo-flag-settings` → console.theme) by the inline <script> in this
+       <head>, falling back to crt. Keep these four blocks byte-aligned with index.html. ====== */
+    :root {
+      color-scheme: dark;
+      --ground:#0b0f0b; --surface:#0d120d; --surface-raised:#101710; --surface-inset:#000;
+      --edge:#1c2a1c; --edge-bright:#2a3; --edge-selected:#6f6;
+      --text-primary:#cfe; --text-secondary:#8fb; --text-tertiary:#6a9a7f; --text-ghost:#4a6a54;
+      --accent:#2a3; --on-accent:#0b0f0b;
+      --ok:#9f9; --warn:#fd8; --crit:#f99; --offline:#6a9a7f;
+      --ok-soft:#0f2c1a; --warn-soft:#3a2f10; --crit-soft:#3a1414;
+      --focus-ring:#2a3;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#000;
+      --edge:#b7c7b7; --edge-bright:#3a7d52; --edge-selected:#6f6;
+      --text-primary:#122016; --text-secondary:#2a6a4a; --text-tertiary:#3a7d52; --text-ghost:#5a8a6a;
+      --accent:#3a7d52; --on-accent:#eef2ee;
+      --ok:#9f9; --warn:#8a5a00; --crit:#a33; --offline:#5a8a6a;
+      --ok-soft:#d6ecdd; --warn-soft:#efe2c0; --crit-soft:#f0d6d6;
+      --focus-ring:#3a7d52;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --ground:#0e0e12; --surface:#16161c; --surface-raised:#1c1c24; --surface-inset:#000;
+      --edge:#33343d; --edge-bright:#5566aa; --edge-selected:#6f6;
+      --text-primary:#dde; --text-secondary:#99a; --text-tertiary:#8888aa; --text-ghost:#66667a;
+      --accent:#5566aa; --on-accent:#0e0e12;
+      --ok:#9f9; --warn:#caa050; --crit:#e77; --offline:#8888aa;
+      --ok-soft:#12241a; --warn-soft:#2a2410; --crit-soft:#2a1414;
+      --focus-ring:#5566aa;
+    }
+    :root[data-theme="lcars"] {
+      color-scheme: dark;
+      /* shared contract tokens — LCARS value-map */
+      --ground:#000000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000000;
+      --edge:#241f2b; --edge-bright:#FF9966; --edge-selected:#FFCC66;
+      --text-primary:#F2E6D8; --text-secondary:#C89B7B; --text-tertiary:#C89B7B; --text-ghost:#7A6B5C;
+      --accent:#FF9966; --on-accent:#000000;
+      --ok:#99CCFF; --warn:#FFCC66; --crit:#CC6666; --offline:#5A5A6E;
+      --ok-soft:#12202e; --warn-soft:#2a2410; --crit-soft:#2a1414;
+      --focus-ring:#99CCFF;
+      /* lcars-only presentation extras */
+      --frame:#FF9966; --accent-2:#CC99CC; --accent-3:#FFCC66; --accent-4:#664466;
+      --radius-pill:999px; --radius-panel:4px 22px 4px 4px; --radius-well:4px 4px 18px 4px;
+      --elbow:44px; --sweep-h:56px; --rail-w:120px; --foot-h:40px;
+      --font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif;
+      --font-body:'Inter',system-ui,sans-serif;
+      --font-data:'IBM Plex Mono',ui-monospace,monospace;
+    }
+
+    /* ---- responsive login card (§9.4 item 10): dynamic viewport height, fluid width,
+            44px tap targets, a visible focus ring ---- */
+    * { box-sizing: border-box; }
+    body {
+      font-family: ui-monospace, Menlo, monospace; background: var(--ground); color: var(--text-primary);
+      display: flex; align-items: center; justify-content: center; margin: 0; padding: 16px;
+      min-height: 100vh;  /* fallback for browsers without dvh */
+      min-height: 100dvh; /* dynamic viewport: correct under mobile URL bars */
+    }
+    form { display: flex; flex-direction: column; gap: 12px; width: min(320px, calc(100% - 32px)); }
+    h1 { font-size: 16px; letter-spacing: 2px; margin: 0 0 4px; }
+    input, button {
+      font: inherit; padding: 10px 12px; min-height: 44px; width: 100%;
+      background: var(--surface); color: var(--text-primary); border: 1px solid var(--accent);
+    }
+    button { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+    #notice { color: var(--warn); }
+    #notice[hidden] { display: none; }
+    #e { color: var(--crit); min-height: 1.2em; }
+    /* ---- LCARS touches — only under [data-theme="lcars"] (the other themes are unaffected) ---- */
+    [data-theme="lcars"] body { font-family: var(--font-body); }
+    [data-theme="lcars"] h1, [data-theme="lcars"] button { font-family: var(--font-display); text-transform: uppercase; letter-spacing: .08em; }
+    [data-theme="lcars"] input, [data-theme="lcars"] button { border-radius: var(--radius-pill); border: none; }
+    [data-theme="lcars"] input { background: var(--surface-raised); }
+    [data-theme="lcars"] button { background: var(--accent); color: var(--on-accent); }
   </style>
+  <script>
+    // Apply the console's persisted theme BEFORE first paint (no flash of the wrong theme):
+    // read the same localStorage key the console writes (app.js SETTINGS_KEY), validate the
+    // value against the known set, and fall back to crt.
+    (function () {
+      var THEMES = ['crt', 'light', 'dark', 'lcars'];
+      var t = 'crt';
+      try {
+        var s = JSON.parse(localStorage.getItem('nostromo-flag-settings') || '{}');
+        if (s && s.console && THEMES.indexOf(s.console.theme) !== -1) t = s.console.theme;
+      } catch (_) { /* no / unreadable settings → crt */ }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
 </head>
 <body>
   <form id="f">
     <h1>NOSTROMO FLAG BRIDGE</h1>
-    <input id="p" type="password" placeholder="console password" autofocus autocomplete="current-password" />
-    <button>ENTER</button>
-    <div id="e"></div>
+    <div id="notice" role="status" hidden></div>
+    <input id="p" type="password" placeholder="console password" autofocus autocomplete="current-password" required />
+    <button type="submit">ENTER</button>
+    <div id="e" role="alert"></div>
   </form>
   <script>
+    // Session-expired message + `next` restore — the CLIENT half of the 401 →
+    // /login?reason=expired&next=<path> redirect (the server half lands in parallel).
+    // Defensive: `next` must be a same-origin path (a single leading "/", not "//" or "/\")
+    // or we go to "/", so a crafted link can never bounce a login to another host.
+    var params = new URLSearchParams(location.search);
+    if (params.get('reason') === 'expired') {
+      var notice = document.getElementById('notice');
+      notice.textContent = 'Session expired — sign in to continue';
+      notice.hidden = false;
+    }
+    function safeNext() {
+      var next = params.get('next') || '';
+      return /^\/(?![\/\\])/.test(next) ? next : '/';
+    }
     document.getElementById('f').addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const r = await fetch('/login', {
@@ -33,7 +134,7 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ password: document.getElementById('p').value }),
       });
-      if (r.ok) location.href = '/';
+      if (r.ok) location.href = safeNext();
       else document.getElementById('e').textContent = 'access denied';
     });
   </script>
