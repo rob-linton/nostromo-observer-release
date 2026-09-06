@@ -1547,7 +1547,21 @@ async function main() {
   summary.tag_vacuous = vacuous;
   summary.hard_failures += vacuous.length;
   const exitCode = summary.hard_failures ? 1 : 0;
-  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, target_kind: EXTERNAL_URL ? 'external' : 'tree-spawned', target_provenance: targetProv, release_embed_parity: embed, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, docs, results };
+  // WHAT THIS VERDICT IS ABOUT, recorded IN the artifact. A consumer that has to identify a
+  // run from its directory NAME is guessing: the ledger's intent check globbed
+  // `flagbridge-gate-main-*` and picked with `sorted()` — alphabetical, not chronological —
+  // so it read a superseded run; and separately, runs written under any other prefix (the
+  // default is `flagbridge-gate-<date>`) were invisible to that glob entirely. Both are the
+  // same defect: identity inferred from a path. `commit` + `generated_at` make the artifact
+  // self-identifying, so a selector can pick the newest run FOR A COMMIT exactly.
+  const commit = (() => {
+    try {
+      return execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
+    } catch {
+      return null;
+    }
+  })();
+  const verdict = { schema: 'flagbridge-gate/4', commit, generated_at: new Date().toISOString(), date: DATE, target: BASE, target_kind: EXTERNAL_URL ? 'external' : 'tree-spawned', target_provenance: targetProv, release_embed_parity: embed, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, docs, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));
