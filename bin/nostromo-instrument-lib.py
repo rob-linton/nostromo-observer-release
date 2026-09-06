@@ -51,6 +51,13 @@ _MISSING_HINTS = (
     "missing", "not found", "no such", "absent", "unreadable", "unavailable",
     "cannot read", "cannot see", "does not exist", "no orchestrator-", "no super-tick",
     "fetch failed", "not a git repo", "unparseable",
+    # The fleet/inbox source contract marks every cannot-see path with the literal
+    # word UNKNOWN ("UNKNOWN, not zero" / "UNKNOWN, not empty"). Without this the
+    # phrase matched no hint and a LOGIN FAILURE was classified INPUT_EMPTY, i.e.
+    # reported as "the subject genuinely produced nothing to measure" — precisely
+    # the false reading the two-cause split exists to prevent. Matched as a phrase,
+    # not a bare "unknown", so ordinary prose cannot trip it.
+    "unknown, not",
 )
 
 
@@ -260,13 +267,26 @@ def emit(
         status = VACUOUS
         vacuous_kind, missing_inputs = classify_vacuity(vacuous_reason, inputs)
         if vacuous_kind == INPUT_MISSING:
-            where = ", ".join(missing_inputs) if missing_inputs else "the expected location"
-            detail = (
-                f"VACUOUS (WIRING) — input NOT FOUND at {where}. "
-                f"This is a wiring bug, not a signal: the instrument was pointed at the "
-                f"wrong place (reports dir resolved from {reports_dir_origin()}). "
-                f"{vacuous_reason}".strip()
-            )
+            # Two shapes of "could not see", and they must not be worded the same:
+            # a concrete path that is absent IS a wiring bug (we looked in the wrong
+            # place); a source that answered UNKNOWN (login refused, unparseable body)
+            # is NOT — the wiring is fine and the subject is simply unreadable.
+            # Both stay INPUT_MISSING so the roll-up keys are unchanged, because the
+            # load-bearing distinction is still "cannot see" vs "genuinely empty".
+            if missing_inputs:
+                detail = (
+                    f"VACUOUS (WIRING) — input NOT FOUND at {', '.join(missing_inputs)}. "
+                    f"This is a wiring bug, not a signal: the instrument was pointed at the "
+                    f"wrong place (reports dir resolved from {reports_dir_origin()}). "
+                    f"{vacuous_reason}".strip()
+                )
+            else:
+                detail = (
+                    f"VACUOUS (CANNOT SEE) — the input could not be READ, so this is "
+                    f"UNKNOWN, not zero. It is NOT evidence that the subject is empty. "
+                    f"(reports dir resolved from {reports_dir_origin()}). "
+                    f"{vacuous_reason}".strip()
+                )
         else:
             detail = (
                 f"VACUOUS (DRIED UP) — input is PRESENT but contained 0 items "
@@ -304,7 +324,10 @@ def emit(
 
     marker = {PASS: "PASS", FAIL: "FAIL", VACUOUS: "VACUOUS"}[status]
     if status == VACUOUS:
-        marker += "(WIRING)" if vacuous_kind == INPUT_MISSING else "(DRIED-UP)"
+        if vacuous_kind == INPUT_MISSING:
+            marker += "(WIRING)" if missing_inputs else "(CANNOT-SEE)"
+        else:
+            marker += "(DRIED-UP)"
     print(
         f"[{ident} {slug}] {marker} checked={checked} findings={len(findings)} "
         f"reports={reports_dir()} <- {reports_dir_origin()} :: {detail}"
