@@ -786,3 +786,52 @@ test('P1 (i) §3.4: rail current-section via IntersectionObserver (.sel + aria-c
   assert.ok(/p\.classList\.toggle\('sel', on\)/.test(app) && /setAttribute\('aria-current', 'true'\)/.test(app), '.sel + aria-current on the matching pill');
   assert.ok(/behavior: reducedMotion\(\) \? 'auto' : 'smooth'/.test(app), 'scrollIntoView honours reduced motion');
 });
+
+// ============ ROUND 7: section bands, and expanding one ship's bridge to the window ============
+
+test('every drill section carries the SAME band, not three different treatments', () => {
+  // The operator's complaint was that the purple section band is applied inconsistently. Measured
+  // against the served tree: .panel-h carried it, the feed headers carried a lighter
+  // --surface-raised strip, and the pane grid carried nothing, which is why that region read as
+  // undelineated. One fill, one face, one padding, on all three.
+  const band = /\[data-theme="lcars"\] \.feed \.fh,\s*\n?\s*\[data-theme="lcars"\] \.shipbar\{([^}]*)\}/.exec(html);
+  assert.ok(band, 'the feed headers and the pane-grid bar share one band rule');
+  assert.match(band[1], /background:var\(--accent-4\)/, 'same fill as .panel-h');
+  assert.match(band[1], /font-family:var\(--font-display\)/, 'same display face as the mockup band');
+  assert.match(band[1], /padding:8px 14px/, "the mockup's band padding");
+  assert.match(html, /\[data-theme="lcars"\] \.panel-h\{[^}]*background:var\(--accent-4\)/, '.panel-h keeps the band it already had');
+  // the pane grid has to say WHAT the section is, or a band with only controls is still unlabelled
+  assert.match(app, /class="bandtitle">Live feed</, 'the pane-grid band carries the section title');
+});
+
+test('the ship bridge expands to fill the window, and stays USABLE when it does', () => {
+  assert.match(html, /<button class="hexpand" id="drillexpand"/, 'the control exists');
+  // top-RIGHT of the ship-bridge header: it must sit after .hmeta, which takes margin-left:auto
+  const header = /<div class="panel-h">\s*\n\s*<span class="dot ok" id="drilldot">[\s\S]*?<\/div>/.exec(html);
+  assert.ok(header, 'the drill header block is findable');
+  assert.ok(
+    header[0].indexOf('id="drillsub"') < header[0].indexOf('id="drillexpand"'),
+    'the button comes after the meta, i.e. hard right',
+  );
+  assert.match(html, /\.panel-h \.hexpand\{[^}]*order:99\}/, 'and stays right even when the band wraps');
+
+  // A LAYOUT toggle, not the Fullscreen API — everything must stay mounted so the controls keep working.
+  assert.match(app, /const EXPANDED_CLASS = 'bridge-expanded'/, 'expanding is a class on <body>');
+  assert.ok(!/requestFullscreen|webkitRequestFullscreen/.test(app), 'not the Fullscreen API, which exits for reasons the console cannot see');
+  assert.match(html, /body\.bridge-expanded #drillview\{[^}]*position:fixed[^}]*inset:8px/, 'the panel fills the app window');
+  assert.match(html, /body\.bridge-expanded #drillview \.panel-b\{[^}]*overflow:auto/, 'its body scrolls rather than clipping');
+  // The section banding must still read when the region fills the window.
+  assert.match(html, /body\.bridge-expanded #drillview \.panel-h\{[^}]*position:sticky/, 'the band stays visible while the body scrolls');
+
+  // The icon is DRAWN. U+26F6 is covered by no font on the Linux box this console runs on, so a
+  // glyph-only control would render as a tofu box and mean nothing.
+  assert.match(html, /\.panel-h \.hexpand::before\{content:""[^}]*border:1\.5px solid currentColor/, 'the icon is CSS, not a character');
+  assert.ok(!/id="drillexpand"[^>]*>[^<\s]/.test(html), 'the button ships no text glyph');
+
+  // Reversible from anywhere, and never left stranded over an empty panel.
+  assert.match(app, /ev\.key === 'Escape' && document\.body\.classList\.contains\(EXPANDED_CLASS\)/, 'Esc collapses');
+  assert.match(app, /document\.body\.classList\.remove\('bridge-expanded'\)/, 'losing the ship collapses it');
+  // aria-pressed makes it one toggle to a screen reader rather than two unrelated buttons
+  assert.match(html, /id="drillexpand"[\s\S]{0,220}aria-pressed="false"/, 'it ships as an unpressed toggle');
+  assert.match(app, /setAttribute\('aria-pressed', on \? 'true' : 'false'\)/, 'and the state is announced');
+});

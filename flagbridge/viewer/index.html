@@ -739,7 +739,80 @@
     .tlog b{color:var(--text-secondary);font-weight:600}
     [data-theme="lcars"] .tlog,[data-theme="lcars"] .barmeter .lb,[data-theme="lcars"] .crow .st{font-family:var(--font-data,ui-monospace,monospace)}
     [data-theme="lcars"] .feed{border:none;background:var(--surface-raised)}
-    [data-theme="lcars"] .feed .fh{font-family:var(--font-display);color:var(--accent-3);border-bottom-color:var(--surface)}
+    /* SECTION BANDS — one treatment, every section. The mockup marks every region with the same
+       solid accent-4 band (`.panel .ph`); production had THREE treatments in the drill: the band
+       on .panel-h, a lighter --surface-raised strip on the feed headers, and nothing at all above
+       the pane grid, which is why the region read as undelineated. Measured, not eyeballed: a
+       sweep for elements painted accent-4 returned DRILL-IN / DOCK / FLEET LINK and neither feed
+       header nor any ancestor of #shiptiles. These two rules bring the remaining sections up to
+       the same weight; the drill band itself already matched the mockup exactly. */
+    [data-theme="lcars"] .feed .fh,
+    [data-theme="lcars"] .shipbar{background:var(--accent-4);color:var(--text-primary);font-family:var(--font-display);
+      text-transform:uppercase;letter-spacing:.06em;font-size:13px;padding:8px 14px;border-bottom:none;
+      border-radius:var(--radius-panel,4px) var(--radius-panel,4px) 0 0}
+    [data-theme="lcars"] .feed .fh{border-bottom-color:var(--surface)}
+    /* the count on the right of a feed header is data, not a title — same reset the mockup's
+       `.ph .meta` applies so figures do not inherit the display face */
+    [data-theme="lcars"] .feed .fh > :last-child:not(:first-child){font-family:var(--font-data,ui-monospace,monospace);
+      text-transform:none;letter-spacing:0;color:var(--text-secondary)}
+    /* the pane-grid band carries the grid's own controls, so it needs the band's own spacing
+       rather than the toolbar's old free-floating margin */
+    [data-theme="lcars"] .shipbar{margin-bottom:0;gap:8px}
+    [data-theme="lcars"] .shipbar .bandtitle{font-family:var(--font-display);text-transform:uppercase;
+      letter-spacing:.06em;font-size:13px;color:var(--text-primary);margin-right:2px;white-space:nowrap}
+    /* the rows that continue the section sit flush under its band, inside the same region */
+    [data-theme="lcars"] .clients-bar{background:var(--surface-raised);margin-bottom:0;padding:6px 14px}
+    [data-theme="lcars"] .switcher{background:var(--surface-raised);padding:6px 14px;margin-bottom:0;
+      border-radius:0 0 var(--radius-panel,4px) var(--radius-panel,4px)}
+    [data-theme="lcars"] .drill{padding-top:10px}
+
+    /* ============ EXPAND THE SHIP BRIDGE TO FILL THE WINDOW ============
+       The operator asked for "a little full screen button on the right top of the ship bridge
+       window". `.hexpand` is that button: it sits at the right end of the ship-bridge header,
+       after the meta, so it reads as a panel control and not as content. Square, quiet, and
+       accent-filled only while ENGAGED, so the collapsed state adds no noise to a band that is
+       already carrying a name pill, a state chip and four figures. */
+    .panel-h .hexpand{margin-left:8px;flex:0 0 auto;background:transparent;border:1px solid var(--edge);
+      color:var(--text-primary);border-radius:3px;width:26px;height:22px;line-height:1;padding:0;font-size:12px;
+      display:inline-flex;align-items:center;justify-content:center}
+    /* The icon is DRAWN, not typed. `⛶` (U+26F6) is covered by no font on the Linux box this
+       console runs and renders on — `fc-list ':charset=26F6'` returns nothing — so a glyph-only
+       control would show as a tofu box and mean nothing. Borders always render.
+       collapsed: an empty frame to expand into · expanded: a frame with an inner block to
+       shrink back to. */
+    .panel-h .hexpand::before{content:"";display:block;width:11px;height:9px;border:1.5px solid currentColor;border-radius:1px}
+    .panel-h .hexpand[aria-pressed="true"]::before{box-shadow:inset 0 0 0 1.5px currentColor;border-color:currentColor}
+    .panel-h .hexpand[aria-pressed="true"]::before{width:11px;height:9px;background:
+      linear-gradient(currentColor,currentColor) center/5px 4px no-repeat}
+    .panel-h .hexpand:hover{background:var(--surface-raised)}
+    .panel-h .hexpand:focus-visible{outline:2px solid var(--edge-selected);outline-offset:2px}
+    [data-theme="lcars"] .panel-h .hexpand{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);
+      color:var(--text-primary);font-family:var(--font-display);width:30px;height:22px}
+    [data-theme="lcars"] .panel-h .hexpand[aria-pressed="true"]{background:var(--accent-3);color:var(--on-accent)}
+    /* `.hmeta` already takes margin-left:auto, so the button lands hard right after it. When the
+       band wraps at a narrow width the button must not be carried off with the figures. */
+    .panel-h .hexpand{order:99}
+
+    /* EXPANDED: the one ship's bridge fills the app window. A fixed panel rather than the
+       Fullscreen API — the API needs a gesture chain, exits for reasons the console cannot see,
+       and would take the page out of the console's own chrome. Everything stays mounted, so the
+       COLS selector, scrollback, ARM CONTROL and the key row keep working at full width, which
+       is the point: the expanded bridge has to be usable, not just larger. */
+    body.bridge-expanded #drillview{position:fixed;inset:8px;z-index:60;margin:0;max-width:none;
+      display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 60px rgba(0,0,0,.6)}
+    body.bridge-expanded #drillview .panel-b{flex:1 1 auto;min-height:0;overflow:auto}
+    /* the band must still read as a band when the region fills the window */
+    body.bridge-expanded #drillview .panel-h{flex:0 0 auto;position:sticky;top:0;z-index:2}
+    /* at full width the cascade keeps its column and the tiles take the rest */
+    body.bridge-expanded #drillview .tiles{min-height:52vh}
+    body.bridge-expanded #drillview .tile .term{min-height:220px}
+    /* the console behind it keeps its scroll position but must not scroll under the panel */
+    body.bridge-expanded{overflow:hidden}
+    /* a narrow window has no room for a side cascade; the expanded panel follows the same
+       single-column rule the drill already uses below 1180 */
+    @media (max-width:1180px){body.bridge-expanded #drillview .drill{grid-template-columns:minmax(0,1fr)}}
+    @media (max-width:700px){body.bridge-expanded #drillview{inset:4px}
+      body.bridge-expanded #drillview .tiles{min-height:40vh}}
     [data-theme="lcars"] .roster li{border-bottom-color:var(--surface-raised)}
     [data-theme="lcars"] .roster .rmeta,[data-theme="lcars"] .buslog{font-family:var(--font-data,ui-monospace,monospace)}
     [data-theme="lcars"] .qempty{border-radius:var(--radius-panel);border-color:var(--surface-raised)}
@@ -850,6 +923,12 @@
           <span class="dot ok" id="drilldot"></span>
           <span class="htitle" id="drilltitle">—</span><span class="hlabel">Drill-in</span>
           <span class="hmeta" id="drillsub"></span>
+          <!-- Expand this ONE ship's bridge to fill the app window. Top-right of the ship-bridge
+               header, where the eye already goes for panel controls; `aria-pressed` carries the
+               state so it is a toggle to a screen reader, not two unrelated buttons. -->
+          <button class="hexpand" id="drillexpand" type="button" aria-pressed="false"
+                  title="Expand this ship's bridge to fill the window (F · Esc to collapse)"
+                  aria-label="Expand ship bridge to fill the window"></button>
         </div>
         <div class="panel-b">
           <div id="drillcrew"></div>

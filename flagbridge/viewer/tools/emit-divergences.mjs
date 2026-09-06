@@ -66,7 +66,8 @@ if (!existsSync(outDir) || !statSync(outDir).isDirectory()) {
 }
 
 const htmlPath = join(VIEWER, 'index.html');
-let html, appJs, nk1;
+const MOCKUP_PATH = join(REPO, 'PLANS', 'nostromo-flag-bridge', 'design', 'flag-bridge-console-lcars-mockup.html');
+let html, appJs, nk1, mockup;
 try {
   html = readFileSync(htmlPath, 'utf8');
   appJs = readFileSync(join(VIEWER, 'assets', 'app.js'), 'utf8');
@@ -75,6 +76,16 @@ try {
   process.stderr.write(`cannot read a viewer source: ${e.message}\n`);
   process.exit(2);
 }
+// Round 7 asks a question about the DESIGN — "does the mockup specify a slots treatment?" —
+// so the mockup is an input to the register, not just the thing screenshots are compared to.
+try {
+  mockup = readFileSync(MOCKUP_PATH, 'utf8');
+} catch (e) {
+  process.stderr.write(`cannot read the design mockup: ${e.message}\n`);
+  process.exit(2);
+}
+/** The ordered `.casc-h` headings the DESIGN specifies for the drill's data cascade. */
+const mockupCascadeHeads = [...mockup.matchAll(/<div class="casc-h">([^<]*)<\/div>/g)].map((m) => m[1].trim());
 
 /** The text of one CSS rule body, or null when the rule is absent. */
 const rule = (selector) => {
@@ -267,6 +278,71 @@ const ITEMS = [
     note: 'the mockup draws ONE live-feed panel; live renders a selectable 1|2|3|4 tile grid (OP-7 bridge parity, driven and confirmed). Live is a superset — the mockup does not depict the capability.',
     verify: () => /function setGridCols/.test(appJs),
   },
+  // ================= ROUND 7 — the CREW SLOTS block, first comparison =================
+  // #425 added a block to the drill cascade that had never been compared to the design,
+  // because it did not exist until that PR. Both artefacts were re-rendered at 1440 and their
+  // `.casc-h` lists diffed (cascade-blocks.json in the round dir): the design specifies
+  // ROSTER / BUS THROUGHPUT / TRAFFIC, live renders ROSTER / CREW SLOTS / BUS THROUGHPUT /
+  // TRAFFIC. Nothing the design asks for is missing; one block it does not ask for is present.
+  {
+    id: 'crew-slots-block-beyond-design',
+    surface: 'drill-in-and-dock',
+    kind: 'superset',
+    state: 'by_decision',
+    note:
+      'live renders a CREW SLOTS block in the drill cascade; the design specifies no slots treatment there (its cascade is ROSTER / BUS THROUGHPUT / TRAFFIC). This is not a fidelity gap to close — production exceeds the design, so whether the block stays, and whether reading a ship\'s slot inventory counts as "a console surface" under the design README\'s rule (which would earn a rail pill 05), is the operator\'s call. Escalated 2026-09-07, undecided.',
+    verify: () =>
+      // non-vacuity FIRST: if the design's cascade cannot be found at all, this predicate must
+      // fail loudly rather than pass because it matched nothing.
+      mockupCascadeHeads.length >= 3 &&
+      !mockupCascadeHeads.some((h) => /slot/i.test(h)) &&
+      /casc-h">Crew slots/.test(appJs),
+  },
+  {
+    id: 'drill-centre-pane-grid-vs-single-feed',
+    surface: 'drill-in-and-dock',
+    kind: 'superset',
+    state: 'by_decision',
+    note:
+      'the mockup draws ONE curated LIVE FEED · P-XO panel in the drill centre. Live draws a four-pane grid with a COLS selector, Zoom / A- / A+ / Fit / All / Pause, ARM CONTROL, a send box and a key row. This is the ORIGINAL BRIDGE functionality the operator required be kept ("I could see the controller AND the workers in one full screen panel with selectable columns... terms autoscrolled, I could send prompts, change columns"), so the superset directive and "iterate until they match" pull against each other here and no amount of iterating closes it. Either the mockup is updated to draw the grid, or the drill-in is restructured to the single feed and the capability is lost. Operator\'s call; named, not resolved.',
+    verify: () => /function setGridCols/.test(appJs) && /id="colsctl"/.test(appJs),
+  },
+  {
+    id: 'ship-bridge-expand-to-window',
+    surface: 'drill-in-and-dock',
+    kind: 'superset',
+    state: 'by_decision',
+    note:
+      'the operator asked for "a little full screen button on the right top of the ship bridge window" that expands one ship\'s bridge to fill the app window. The mockup does not draw this control or the expanded state, so its visual treatment is a design choice, not a fidelity match: it is a quiet square in the header that fills with --accent-3 only while engaged, its icon is DRAWN in CSS because no font on this box covers U+26F6, and expanding is a layout class rather than the Fullscreen API so every control stays mounted and usable at full width. Presented for the operator, not marked closed.',
+    verify: () => /bridge-expanded/.test(appJs) && /class="hexpand"/.test(html) && /body\.bridge-expanded #drillview\{position:fixed/.test(html),
+  },
+  {
+    id: 'data-face-not-shipped',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
+    state: 'open',
+    note:
+      'measured while auditing the section bands: the console references `var(--font-data)` in five LCARS rules but NEVER DEFINES IT, and ships only Antonio + Inter, so every data surface (band meta, ship metrics, DoD labels, traffic log, bar-meter labels, roster ages, bus log) falls back to the OS default mono. The mockup defines --font-data as IBM Plex Mono and webfonts it. The fix is to self-host a mono beside the other two faces and define the variable — a deliberate asset addition, not a one-line patch, so it is recorded rather than slipped in. It spans BOTH surfaces (ship-card metrics and the drill cascade); it is counted against the wall surface, whose ship cards are its most visible instance, so it is counted once rather than twice. It is why that surface is no longer fidelity-converged — an over-claim rounds 1-5 missed, corrected rather than defended.',
+    verify: () => /--font-data:/.test(html),
+  },
+  {
+    id: 'glyph-only-controls-have-no-font-cover',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'open',
+    note:
+      'the tile zoom control and the Zoom / Pause buttons are typed as U+26F6 and U+23F8. `fc-list \':charset=26F6\'` returns ZERO fonts on this Linux box, so they render as tofu boxes in every render taken here and on any Linux console with the same coverage. The labelled ones still read ("▯ Zoom"); the tile control is glyph-only and reads as nothing. The new expand button avoids this by drawing its icon in CSS; these predate it and are recorded with the measurement rather than swept in alongside an unrelated change.',
+    verify: () => !/⛶|⏸/.test(appJs),
+  },
+  {
+    id: 'traffic-log-kind-emphasis',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'open',
+    note:
+      'surfaced by round 7 while diffing the cascade for the slots block. BOTH mockups draw TRAFFIC as uniform faint text ("git_push  main ← #6930"); live adds `.tlog b{font-weight:600}` and wraps the event kind, so the kind reads as a bold column. A real difference in a block neither of us had examined.',
+    verify: () => !/\.tlog b\{/.test(html),
+  },
 ];
 
 // ---- enforce: every declared state must agree with the tree -------------------------------
@@ -274,6 +350,14 @@ const problems = [];
 for (const it of provenanceOnly ? [] : ITEMS) {
   if (!['open', 'closed', 'by_decision', 'mockup_stale'].includes(it.state)) {
     problems.push(`${it.id}: unknown state "${it.state}"`);
+    continue;
+  }
+  // A SUPERSET item says live renders something the design never specifies. There is no design
+  // to match, so "closed" cannot be true of it — and "closed" is exactly the quiet disposal the
+  // operator ruled out when this kind was introduced: production exceeding the design is their
+  // call to make, not a gap for the worker to declare shut.
+  if (it.kind === 'superset' && it.state === 'closed') {
+    problems.push(`${it.id}: a superset item cannot be "closed" — the design specifies nothing to match. Use by_decision (the operator's call) or mockup_stale (the design is the stale artefact).`);
     continue;
   }
   if (it.verify == null) {
@@ -310,11 +394,22 @@ const count = (s) => ITEMS.filter((i) => i.state === s).length;
 // Within a surface, FIDELITY (does what is built match?) and COVERAGE (is what the design
 // specifies built at all?) are counted apart, because they are different questions and only
 // the first one converged.
+// A third kind joined in round 7: SUPERSET, where live renders something the design does not
+// specify at all. It is neither a fidelity gap nor a coverage gap, and bucketing it as
+// "fidelity" by falling through a default would make `fidelity_converged` mean the wrong thing.
+const KIND_BUCKET = { coverage: 'open_coverage', superset: 'open_superset', fidelity: 'open_fidelity' };
 const surfaces = {};
 for (const it of ITEMS) {
-  const s = (surfaces[it.surface] ||= { open: 0, open_fidelity: 0, open_coverage: 0, closed: 0, by_decision: 0, mockup_stale: 0 });
+  const s = (surfaces[it.surface] ||= { open: 0, open_fidelity: 0, open_coverage: 0, open_superset: 0, closed: 0, by_decision: 0, mockup_stale: 0 });
   s[it.state] += 1;
-  if (it.state === 'open') s[it.kind === 'coverage' ? 'open_coverage' : 'open_fidelity'] += 1;
+  if (it.state === 'open') {
+    const bucket = KIND_BUCKET[it.kind];
+    if (!bucket) {
+      process.stderr.write(`REFUSING TO EMIT — ${it.id}: unknown kind "${it.kind}", which would be miscounted\n`);
+      process.exit(1);
+    }
+    s[bucket] += 1;
+  }
 }
 for (const s of Object.values(surfaces)) s.fidelity_converged = s.open_fidelity === 0;
 let commit = arg('--commit');

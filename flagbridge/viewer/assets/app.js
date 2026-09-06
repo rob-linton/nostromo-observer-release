@@ -400,6 +400,11 @@ function renderDrillEmpty(msg) {
   crewHash = subHash = feedHash = cascadeHash = '';
   document.getElementById('drilldot').className = 'dot dark';
   document.getElementById('drilltitle').textContent = 'SHIP · NONE SELECTED';
+  // An EXPANDED bridge with no ship in it covers the whole console with an empty panel and no
+  // obvious way back to the wall. Losing the ship collapses it.
+  document.body.classList.remove('bridge-expanded');
+  const expandBtn = document.getElementById('drillexpand');
+  if (expandBtn) expandBtn.setAttribute('aria-pressed', 'false');
   // first run: the hint lives in the header row too, because body.no-ships collapses the panel
   // body to a single line (registration is the focus).
   document.getElementById('drillsub').innerHTML = `<span>${esc(msg)}</span>`;
@@ -1373,8 +1378,58 @@ function cyclePane(dir) {
   if (zoomPane) setZoom(next);
   else setActivePane(next);
 }
+// ============ EXPAND THE SHIP BRIDGE TO FILL THE WINDOW ============
+// The operator asked for "a little full screen button on the right top of the ship bridge
+// window" that expands one ship's bridge to the whole app window. This is a LAYOUT toggle, not
+// the browser Fullscreen API: the API needs a user-gesture chain, exits on its own for reasons
+// the console cannot see, and would take the page out of the console's own chrome. A class on
+// <body> keeps every control inside the panel — COLS, scrollback, ARM CONTROL, the key row —
+// mounted and wired, which is the whole point: the expanded bridge must stay USABLE, not just
+// bigger. Nothing is re-rendered, so no terminal is torn down by expanding.
+const EXPANDED_CLASS = 'bridge-expanded';
+function setBridgeExpanded(on) {
+  const btn = document.getElementById('drillexpand');
+  document.body.classList.toggle(EXPANDED_CLASS, !!on);
+  if (btn) {
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = on
+      ? "Collapse this ship's bridge back into the console (F · Esc)"
+      : "Expand this ship's bridge to fill the window (F · Esc to collapse)";
+    btn.setAttribute('aria-label', on ? 'Collapse ship bridge' : 'Expand ship bridge to fill the window');
+  }
+  // The pty tiles size themselves to their box, so the terminals must be told the box changed
+  // or the expanded grid renders at the collapsed width until the next resize.
+  try {
+    window.dispatchEvent(new Event('resize'));
+  } catch {
+    /* older engines */
+  }
+}
+function toggleBridgeExpanded() {
+  setBridgeExpanded(!document.body.classList.contains(EXPANDED_CLASS));
+}
+{
+  const btn = document.getElementById('drillexpand');
+  if (btn) btn.addEventListener('click', toggleBridgeExpanded);
+}
 // keyboard: [ / ] cycle panes, never while typing in a field
 document.addEventListener('keydown', (ev) => {
+  const typing =
+    /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement && document.activeElement.tagName) || '') ||
+    document.activeElement?.isContentEditable;
+  // Esc collapses from anywhere — an expanded panel covers the console, so there has to be a
+  // way out that does not depend on finding the button again.
+  if (ev.key === 'Escape' && document.body.classList.contains(EXPANDED_CLASS)) {
+    ev.preventDefault();
+    setBridgeExpanded(false);
+    return;
+  }
+  // `f` only when a ship is actually drilled into, and never while typing into the send box.
+  if ((ev.key === 'f' || ev.key === 'F') && !typing && !ev.metaKey && !ev.ctrlKey && !ev.altKey && tiles.size) {
+    ev.preventDefault();
+    toggleBridgeExpanded();
+    return;
+  }
   if (!tiles.size) return;
   const tag = (document.activeElement && document.activeElement.tagName) || '';
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || document.activeElement?.isContentEditable) return;
@@ -1400,6 +1455,9 @@ function buildShipView(id, ship) {
   const opts = ordered.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)}</option>`).join('');
   el.innerHTML =
     `<div class="shipbar">` +
+    // the section's own title, so the pane grid reads as a delineated region like every other
+    // section rather than as controls floating on the panel background
+    `<span class="bandtitle">Live feed</span>` +
     `<span class="cols-ctl" id="colsctl"><span class="lbl">Cols</span>${[1, 2, 3, 4].map((n) => `<button type="button" data-cols="${n}" aria-label="${n} column${n === 1 ? '' : 's'}">${n}</button>`).join('')}</span>` +
     `<select id="shippane" aria-label="focus a pane"><option value="">ALL PANES · GRID</option>${opts}</select>` +
     `<button id="shipprev" type="button" title="Previous pane ([)" aria-label="Previous pane">◀</button>` +
