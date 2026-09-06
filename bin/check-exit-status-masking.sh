@@ -96,6 +96,13 @@ EXCLUDE="masking-ok"
 DEFAULT_DIRS=(
     "$(dirname "$R")/sampleproject3/scripts"
     "$R/bin"
+    # The orchestrator's own skills. This is where the defect gets
+    # INSTITUTIONALISED rather than merely committed: a `/tick` step that reads a
+    # status from the wrong end of a pipe is re-run every ten minutes by every
+    # ship. Added 2026-09-07 with the command-text corpus; without it the .md
+    # scan would cover 22 blocks of incidental documentation and none of the
+    # command text that actually runs.
+    "$R/.nostromo-review-agent/commands"
 )
 
 usage() { sed -n '2,40p' "$0"; }
@@ -126,7 +133,20 @@ dirs = sys.argv[2:]
 # means to branch on: they reformat output and always succeed.
 FILTERS = r"(tail|head|sed|tee|column|fold|tr|cut|sort|uniq)"
 PIPE_TO_FILTER = re.compile(r"\|\s*" + FILTERS + r"\b")
-READS_STATUS   = re.compile(r"(^|\s|;)(\w+=)?\$\?")
+SQ_SPAN        = re.compile(r"'[^']*'")
+# A `"` is a LIVE boundary: `$?` EXPANDS inside double quotes, so
+# `echo "REBASE_EXIT=$?"` reads the status exactly as `rc=$?` does. Until
+# 2026-09-07 the boundary set was `(^|\s|;)` only, so that one form slipped
+# through — and it is the form the orchestrator wrote THREE times in a day,
+# reporting "clone pulled" while `git pull` was exiting 128, until the clone
+# had drifted 11 commits behind and two PRs were audited against code that
+# did not contain them. The guard existed, was healthy, scanned 387 files and
+# was blind to the only shape actually being written. Coverage of a class is
+# not coverage of the FORMS the class is written in.
+# Single-quoted spans are stripped FIRST, because `$?` never expands inside
+# them: that keeps `printf 'rc=$?\n'` fixtures DATA, which is what stops the
+# added `"` boundary from re-opening the false-positive family C3 was cut for.
+READS_STATUS   = re.compile(r'(^|[\s;"{(])(\w+=)?\$\?')
 # The `||` must belong to the SAME command as the pipe. Splitting on `;` first is what stops
 # `X="$(a | head -1)"; [ -n "$X" ] || fail` matching — there the `||` binds to `[ -n ]`, the
 # pipeline ended two tokens earlier, and the code is correct.
@@ -221,7 +241,7 @@ for d in dirs:
                     for nxt in lines[i + 1:i + 3]:
                         if not nxt.strip():
                             continue
-                        if READS_STATUS.search(nxt) and exclude not in nxt:
+                        if READS_STATUS.search(SQ_SPAN.sub(" ", nxt)) and exclude not in nxt:
                             hits.append((p, i + 1, "C1 PIPE-THEN-READ", ln.strip()[:96]))
                         break
                 # C2 — || or && after a pipe into a DISPLAY filter, same command only
@@ -242,19 +262,82 @@ for d in dirs:
                     for nxt in lines[i + 1:i + 3]:
                         if not nxt.strip():
                             continue
-                        if READS_STATUS.search(nxt) and exclude not in nxt:
+                        if READS_STATUS.search(SQ_SPAN.sub(" ", nxt)) and exclude not in nxt:
                             hits.append((p, i + 1, "C5 LOCAL SWALLOW", ln.strip()[:96]))
                         break
 
-# NON-VACUITY: a scan that examined no file is not a clean corpus.
-if scanned == 0:
-    print("CANNOT-TELL: zero shell files scanned — nothing was examined, which is not a pass.",
+# ---- CORPUS 2: committed COMMAND TEXT (fenced shell blocks in markdown) -----
+# The .sh walk above cannot see the corpus where this defect actually gets
+# INSTITUTIONALISED: the orchestrator's own skills. A `/tick` step reading
+# `git rebase ... | tail -4` then `echo "REBASE_EXIT=$?"` is committed text that
+# every ship re-runs every ten minutes — and it lives in .md, which nothing here
+# scanned. Measured 2026-09-07 across 231 tagged blocks: ZERO findings. So this
+# corpus is PREVENTIVE, not a save, and is described that way rather than being
+# presented as a catch.
+#
+# Only C1 and C2 are applied. C6 (a script's own trailing exit status) has no
+# meaning in a doc block — there is no process whose status a caller reads — and
+# asserting it would manufacture findings out of prose formatting. Only fences
+# explicitly tagged bash/sh/shell count: a bare ``` fence is as often OUTPUT as
+# commands, and judging output would be reporting on the wrong subject, which is
+# the very defect this file exists to catch.
+MD_FENCE_OPEN = re.compile(r"^\s*```(bash|sh|shell)\s*$")
+MD_FENCE_ANY = re.compile(r"^\s*```")
+md_blocks = 0
+for d in dirs:
+    for root, _, files in os.walk(d):
+        for fn in sorted(files):
+            if not fn.endswith(".md"):
+                continue
+            p = os.path.join(root, fn)
+            try:
+                lines = open(p, errors="replace").read().splitlines()
+            except OSError:
+                continue
+            inblk, blk_pipefail = False, False
+            for i, ln in enumerate(lines):
+                if MD_FENCE_ANY.match(ln):
+                    if inblk:
+                        inblk = False
+                    elif MD_FENCE_OPEN.match(ln):
+                        inblk, blk_pipefail = True, False
+                        md_blocks += 1
+                    continue
+                if not inblk or ln.lstrip().startswith("#") or exclude in ln:
+                    continue
+                if PIPEFAIL.match(ln):
+                    blk_pipefail = True
+                    continue
+                if blk_pipefail:
+                    continue
+                if PIPE_TO_FILTER.search(ln):
+                    for nxt in lines[i + 1:i + 3]:
+                        if not nxt.strip():
+                            continue
+                        if MD_FENCE_ANY.match(nxt):
+                            break
+                        if READS_STATUS.search(SQ_SPAN.sub(" ", nxt)) and exclude not in nxt:
+                            hits.append((p, i + 1, "C1 PIPE-THEN-READ (command text)",
+                                         ln.strip()[:96]))
+                        break
+                for seg in re.sub(r"\$\([^()]*\)", " ", ln).split(";"):
+                    if PIPE_OR.search(seg):
+                        hits.append((p, i + 1, "C2 PIPE-OR (command text)", seg.strip()[:96]))
+                        break
+
+# NON-VACUITY: a scan that examined no file is not a clean corpus. BOTH corpora
+# count — scanning only markdown is still a real scan — but examining neither is
+# not a pass.
+if scanned == 0 and md_blocks == 0:
+    print("CANNOT-TELL: zero shell files AND zero tagged command-text blocks "
+          "scanned — nothing was examined, which is not a pass.",
           file=sys.stderr)
     sys.exit(2)
 
 for p, n, cls, txt in hits:
     print(f"  {cls}\n    {p}:{n}\n    {txt}")
-print(f"\nscanned {scanned} shell file(s); {len(hits)} masking construction(s) found")
+print(f"\nscanned {scanned} shell file(s) + {md_blocks} command-text block(s); "
+      f"{len(hits)} masking construction(s) found")
 sys.exit(1 if hits else 0)
 PYEOF
 }
@@ -339,12 +422,42 @@ if [ "${SELFTEST}" = "1" ]; then
     # `masking-ok` magic string, which only ever excluded one author's convention.
     printf '#!/usr/bin/env bash\nprintf %s > "$t/x.sh"\n' "'bash g.sh | sed s/a/b/'" > "$t/a.sh"
     _arm "GAP2: a literal written to a file is DATA, not a defect" 0 "0 masking"
-    # NON-VACUITY on the scan itself.
+    # ---- the 2026-09-07 miss: `$?` inside DOUBLE quotes -----------------------
+    # The boundary set was `(^|\s|;)`, so a `"` before the name failed it and this
+    # exact form went undetected while three instances of it shipped in one day.
+    # `rc=$?` and bare `echo RC=$?` were caught the whole time; coverage of the
+    # CLASS was never coverage of the FORMS the class gets written in.
+    printf 'bash g.sh 2>&1 | sed "s/^/  /"\necho "RC=$?"\n' > "$t/a.sh"
+    _arm "C1: \$? inside DOUBLE quotes is caught" 1 "C1 PIPE-THEN-READ"
+    # MUST-NOT-FLAG. `${PIPESTATUS[0]}` is the CORRECT form. A detector that
+    # flagged the remedy would train people to delete it, and the next reader
+    # would restore the bug to make the gate quiet.
+    printf 'bash g.sh 2>&1 | tail -4\nrc=${PIPESTATUS[0]}\n' > "$t/a.sh"
+    _arm "MUST-NOT-FLAG: \${PIPESTATUS[0]} is the remedy" 0 "0 masking"
+    # MUST-NOT-FLAG. A SINGLE-quoted span is data: `$?` never expands there. This
+    # is what keeps the new `"` boundary from re-opening the false-positive family
+    # C3 was deliberately cut for.
+    printf 'bash g.sh | sed s/a/b/\nprintf %s\n' "'echo \"rc=\$?\"'" > "$t/a.sh"
+    _arm "MUST-NOT-FLAG: \$? in a single-quoted literal is data" 0 "0 masking"
+
+    # ---- corpus 2: committed COMMAND TEXT -------------------------------------
     rm -f "$t"/*.sh
+    printf 'Step 3 — rebase:\n```bash\ngit rebase origin/main 2>&1 | tail -4\necho "REBASE_EXIT=$?"\n```\n' > "$t/a.md"
+    _arm "COMMAND TEXT: the defect in a tagged block is caught" 1 "command text"
+    # An UNTAGGED fence is as often OUTPUT as commands. Judging it would be
+    # reporting on the wrong subject — this file's own founding defect.
+    printf 'Example output:\n```\ngit rebase origin/main 2>&1 | tail -4\necho "REBASE_EXIT=$?"\n```\n' > "$t/a.md"
+    _arm "MUST-NOT-FLAG: an untagged fence is not command text" 2 "CANNOT-TELL"
+    # pipefail inside the block suppresses, exactly as it does in a .sh file.
+    printf '```bash\nset -o pipefail\ngit rebase origin/main 2>&1 | tail -4\necho "RC=$?"\n```\n' > "$t/a.md"
+    _arm "COMMAND TEXT: pipefail in the block suppresses" 0 "0 masking"
+
+    # NON-VACUITY on the scan itself.
+    rm -f "$t"/*.sh "$t"/*.md
     _arm "CANNOT-TELL: an empty corpus is not a pass" 2 "CANNOT-TELL"
 
     rm -rf "$t"
-    [ "$arms" -ge 21 ] || { echo "VACUOUS self-test: $arms arms" >&2; exit 2; }
+    [ "$arms" -ge 27 ] || { echo "VACUOUS self-test: $arms arms" >&2; exit 2; }
     echo "$arms arms, $fails failed"
     [ "$fails" -eq 0 ] && exit 0 || exit 1
 fi
