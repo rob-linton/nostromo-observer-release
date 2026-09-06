@@ -79,6 +79,7 @@ REGISTRY=(
   # nothing regenerated the evidence. This PRODUCES it on every tick, so the
   # directive's freshness is prevented from lapsing rather than merely detected.
   "I15|inbox-path-e2e|local"
+  "I16|visual-signoff|network"
 )
 
 # ---- ONE thing that would clear each instrument ------------------------------
@@ -101,6 +102,7 @@ remedy_for() {
     I14) echo "use one of the eight categories tick.md Step 5 defines — put the nuance in reasoning_summary, never in a new category value" ;;
     I10) echo "resolve the aged escalation, or write an explicit stand-down row in escalations.jsonl" ;;
     I13) echo "give the ship a NAME: re-dock it with a nickname (console-side, no deploy) — or set NOSTROMO_CALLSIGN in its .env and restart its broker" ;;
+    I16) echo "OPEN the render AND the design with Read, compare region by region, and write reports/visual-signoff/pr-<N>.json in your OWN words — a count is not a look" ;;
     *)   echo "inspect the verdict JSON for this instrument" ;;
   esac
 }
@@ -112,7 +114,17 @@ remedy_for() {
 # need their actual source pointed at nothing.
 starve_env_for() {
   case "$1" in
-    I2|I3) echo "NOSTROMO_REPO_ROOT=$STARVE_NOTAREPO" ;;
+    # NOTE: I15 is deliberately ABSENT here and cannot be added. It pins its own
+    # subject at nostromo-instrument-inbox-path-e2e.py:80 with
+    #   REPO = pathlib.Path(__file__).resolve().parents[1]
+    # instead of lib.repo_root(), so NOSTROMO_REPO_ROOT does not move it and NO env
+    # can starve it: on any clone that has BUILT broker/target/debug/nostromo-broker
+    # it runs for real and exits 1, which the selftest scores as a broken guard.
+    # Pre-existing (origin/main's own runner reproduces it here); a fresh worktree
+    # hides it only by lacking the binary. Fixing it is a one-line change in I15,
+    # owned by the pane that added it (#430/#432) — an entry here would be a no-op
+    # that LOOKS like a fix, which is the exact defect class this suite exists for.
+    I2|I3|I16) echo "NOSTROMO_REPO_ROOT=$STARVE_NOTAREPO" ;;
     I5)    echo "NOSTROMO_REPO_ROOT=$STARVE_NOTAREPO NOSTROMO_CONTROLLER_REPO=$STARVE_NOTAREPO" ;;
     I6)    echo "NOSTROMO_INBOX_POLLER=$STARVE_EMPTY/no-such-poller.sh" ;;
     # Starve the AWS gates: point one at a repo with no reports dir, the other at a region
