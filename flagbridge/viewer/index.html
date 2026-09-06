@@ -563,7 +563,9 @@
     .tile pre.scrollback[hidden]{display:none}
     /* S11: who is on this bridge — this console + every console actively holding a pane */
     .clients-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)}
+    .clients-bar .lbl{letter-spacing:.14em;color:var(--text-ghost)}
     .clients-bar .client-box{background:var(--surface-raised);border:1px solid var(--warn);color:var(--text-primary);border-radius:3px;padding:2px 8px;white-space:nowrap}
+    .clients-bar .client-box .cnt{color:var(--text-secondary);font-size:10px}
     .clients-bar .client-box.me{border-color:var(--ok)}
     [data-theme="lcars"] .clients-bar .client-box{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display)}
     [data-theme="lcars"] .clients-bar .client-box.me{background:var(--ok)}
@@ -711,7 +713,7 @@
       [data-theme="lcars"] .welcome-h{font-size:24px}
       .wall-empty .steps .n{font-size:18px}
       /* (a floor, never a shrink: .ship .call is 13px and stays out of this list) */
-      .wall-empty .sd,.field .fh,.field .fh code,#dockmeta,.dockprog li,.field .fl,.field .fl .opt,.crew .cname,.crew .cn,.crew .cw,.crew .cm,.qopt .qeff,.clients-bar,.clients-bar .client-box,#pause .pausebadge:not(:empty){font-size:12px}
+      .wall-empty .sd,.field .fh,.field .fh code,#dockmeta,.dockprog li,.field .fl,.field .fl .opt,.crew .cname,.crew .cn,.crew .cw,.crew .cm,.qopt .qeff,.clients-bar,.clients-bar .client-box,.clients-bar .client-box .cnt,#pause .pausebadge:not(:empty){font-size:12px}
       .primary{white-space:normal}
     }
   </style>

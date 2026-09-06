@@ -228,7 +228,7 @@ function fleets(state) {
   ];
   const detail = {};
   for (const s of ships) {
-    const panes = s.crew ? [0, 1, 2].slice(0, s.crew).map((k) => ({ id: `p-${k}`, label: L(k ? `w${k}` : 'xo', k ? `worker-${k}-sampleproject-clone-long-label` : 'controller-xo'), role: k ? 'worker' : 'controller', topic: L(k ? 'building the PR' : 'orchestrating', 'building the flagbridge console P2 registration screen and the label-overrun sweep across every tier'), model: L('Opus 4.8', 'Claude Fable 5.1 (1M context) ultracode'), ready: true, connected: true, paused: false, headless: k > 0, cols: 120, rows: 30 })) : [];
+    const panes = s.crew ? [0, 1, 2].slice(0, s.crew).map((k) => ({ id: `p-${k}`, label: L(k ? `w${k}` : 'xo', k ? `worker-${k}-sampleproject-clone-long-label` : 'controller-xo'), role: k ? 'worker' : 'controller', topic: L(k ? 'building the PR' : 'orchestrating', 'building the flagbridge console P2 registration screen and the label-overrun sweep across every tier'), model: L('Opus 4.8', 'Claude Fable 5.1 (1M context) ultracode'), ready: true, connected: true, paused: false, headless: k > 0, cols: 120, rows: 30, console_active_by: 'flag@reviewnode' })) : [];
     detail[s.instance_id] = {
       ...s,
       scope: 'control',

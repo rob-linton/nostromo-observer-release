@@ -510,7 +510,10 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   assert.ok(/id="pause" type="button"/.test(region) && /function setPaused\(on\)/.test(region) && /t\.pending = \[\{ t: 'snap', b64, seq \}\]/.test(region) && /\(t\.pending = t\.pending \|\| \[\]\)\.push\(\{ t: 'out', b64, seq \}\)/.test(region) && /\(f\.t === 'snap' \? writeSnap : writeOut\)\(t, f\.b64, f\.seq\)/.test(region), 'S4: pause buffers snap/out per tile and resume flushes');
   // S11 clients bar from data the wire carries (this console + every console_active_by); the
   // ship's full paired-consoles list still needs a console API (flagged, not faked)
-  assert.ok(/id="clients" aria-label="Consoles on this bridge"/.test(region) && /class="client-box me"/.test(app) && /console_active_by/.test(app), 'S11: clients bar — this console + every console actively holding a pane');
+  // the renderer carries the ORIGINAL BRIDGE's name (bridge/viewer/assets/app.js:346) so a
+  // bridge-identifier parity grep finds it, not just the capability oracle
+  assert.ok(/id="clients" aria-label="Consoles on this bridge"/.test(region) && /function renderClients\(list\)/.test(app) && /renderClients\(panes\.map\(\(p\) => p\.console_active_by\)/.test(app), 'S11: clients bar — this console + every console actively holding a pane, via renderClients');
+  assert.ok(/add\('this console', true\)/.test(app) && /g\.n > 1 \? ` <span class="cnt">&times;\$\{g\.n\}<\/span>`/.test(app) && /\(you\)/.test(app), 'S11: the bridge\'s grouping — duplicates counted, YOU marked');
   // S14 before any stream: a headless tile shows its own [init] line, replaced by the first snap
   assert.ok(/term\.write\(`\\x1b\[2m \[init\] pane=\$\{sum\.label \|\| sum\.id\} model=/.test(region) && /\$\{sum\.headless \? ' headless' : ''\}/.test(region), 'S14: EVERY tile carries a readable [init] header before its first snap (space-padded: rows glue together in textContent)');
   assert.ok(/return `\\x1b\[2m \[init\] session=/.test(region) && /out \+= `\\x1b\[38;5;79m ▸ /.test(region), 'S14: every projected line keeps a whitespace boundary around its marker');

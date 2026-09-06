@@ -483,6 +483,36 @@ function renderFleet(data) {
   }
 }
 
+/** S11 CONNECTED CLIENTS — ported from the original bridge's `renderClients`
+ *  (bridge/viewer/assets/app.js:346): group the list, count duplicates, mark which entry is
+ *  YOU, and render one `.client-box` per group behind a label; an empty list clears the bar.
+ *
+ *  The bridge groups the viewers its own WS reports by IP. The console has no viewers API yet,
+ *  so the honest equivalent is: THIS console (always, marked "you") plus every console the ship
+ *  reports as actively holding one of its panes (`console_active_by` on the pane roster). The
+ *  ship's full paired-consoles list needs a console-side API — flagged, never faked.
+ */
+function renderClients(list) {
+  const bar = document.getElementById('clients');
+  if (!bar) return;
+  const groups = new Map(); // label -> {label, n, you}
+  const add = (label, you) => {
+    const g = groups.get(label) || { label, n: 0, you: false };
+    g.n += 1;
+    g.you = g.you || you;
+    groups.set(label, g);
+  };
+  add('this console', true); // the operator is always on their own bridge
+  for (const c of list || []) add(String(c), false);
+  let html = '<span class="lbl">Consoles</span>';
+  for (const g of groups.values()) {
+    const cnt = g.n > 1 ? ` <span class="cnt">&times;${g.n}</span>` : '';
+    const you = g.you ? ' <span class="cnt">(you)</span>' : '';
+    html += `<span class="client-box${g.you ? ' me' : ''}" title="${g.you ? 'this console' : 'active on a pane'}">${esc(g.label)}${cnt}${you}</span>`;
+  }
+  if (bar.innerHTML !== html) bar.innerHTML = html;
+}
+
 // ============ D3 / D4 / D6 — the drill's DATA CASCADE beside the LIVE FEED (mockup) ============
 // ROSTER · N NODES (the fleet, RDY / STALE / LOST + age) · BUS THROUGHPUT (events in the last
 // hour, 10 segments, full at 10 — the term sidebar's convention) · TRAFFIC (kind + summary).
@@ -622,13 +652,8 @@ async function selectShip(id) {
     shipPaneKey = paneKey;
   }
   renderCascade(ship);
-  // S11 clients bar — who is on this bridge: THIS console, plus every console the wire reports
-  // actively holding a pane (`console_active_by`). (The ship's full paired-consoles list needs
-  // a console API — flagged, not faked.)
-  const others = [...new Set(panes.map((p) => p.console_active_by).filter((x) => x && String(x).trim()))];
-  const clientsHtml = `<span class="client-box me" title="this console">◈ this console</span>${others.map((c) => `<span class="client-box" title="active on a pane">${esc(String(c))}</span>`).join('')}`;
-  const cb = document.getElementById('clients');
-  if (cb && cb.innerHTML !== clientsHtml) cb.innerHTML = clientsHtml;
+  // S11 clients bar: who else is on this ship's bridge right now (see renderClients)
+  renderClients(panes.map((p) => p.console_active_by).filter((x) => x && String(x).trim()));
   if (controlBuiltFor !== id) {
     armState = new ArmState();
     buildControlPanel(id, ship);
