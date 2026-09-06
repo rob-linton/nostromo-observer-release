@@ -18,6 +18,16 @@ THE REAL FAILURE IT COMES FROM
     This instrument makes the absence mechanical and loud.
 
 MECHANICAL DEFINITIONS (chosen here, so the check cannot drift into judgement)
+    SCAN ROOTS — the controller's reports dir AND every sibling clone's
+                 reports/orchestrator (w1/w4 render in their OWN trees; a
+                 controller-only walk sees 3 artifact files against 1601).
+                 Override with NOSTROMO_RENDER_ROOTS (colon-separated).
+    PROVENANCE — a render signs off ONLY if it records WHICH COMMIT it shows:
+                 a `commit`/`sha`/`head` key in any json beside the images, a
+                 `commit` sidecar file, or a `...-<sha>` directory name. A render
+                 with no recorded commit signs off NOTHING and is counted and
+                 named, so the gap reads as missing provenance rather than as
+                 missing work.
     UI PR      — any changed file path from `gh pr list --json files` that
                  startswith "term/lib/" OR contains "/ui/" OR contains
                  "viewer/" OR ends with .dart/.html/.css/.js/.mjs.
@@ -123,6 +133,7 @@ def collect_render_commits(roots):
     found = []
     unprovenanced = 0
     scanned = 0
+    newest_unprov = [0.0, ""]
     for root in roots:
         try:
             if not root.is_dir():
@@ -142,18 +153,36 @@ def collect_render_commits(roots):
                 if scanned > MAX_WALK_FILES:
                     break
                 commit = None
-                vp = os.path.join(dirpath, "verdict.json")
-                if os.path.isfile(vp):
+                # ANY json beside the images may record it — the gate writes
+                # verdict.json, an ad-hoc render writes findings.json. Also accept a
+                # plain `commit` sidecar, which is the cheapest thing a render script
+                # can drop (`git rev-parse HEAD > commit`).
+                for cand in sorted(n for n in filenames if n.lower().endswith(".json")):
                     try:
-                        with open(vp, encoding="utf-8") as fh:
+                        with open(os.path.join(dirpath, cand), encoding="utf-8") as fh:
                             v = json.load(fh)
-                        if isinstance(v, dict):
-                            for k in ("commit", "sha", "head", "commit_sha"):
-                                if isinstance(v.get(k), str) and v[k].strip():
-                                    commit = v[k].strip().lower()
-                                    break
                     except Exception:
-                        commit = None
+                        continue
+                    if not isinstance(v, dict):
+                        continue
+                    for k in ("commit", "sha", "head", "commit_sha", "git_head", "built_from"):
+                        val = v.get(k)
+                        if isinstance(val, str) and val.strip():
+                            commit = val.strip().lower()
+                            break
+                    if commit:
+                        break
+                if commit is None:
+                    for side in ("commit", "COMMIT", ".commit"):
+                        sp = os.path.join(dirpath, side)
+                        if os.path.isfile(sp):
+                            try:
+                                txt = open(sp, encoding="utf-8").read().strip().lower()
+                            except Exception:
+                                continue
+                            if txt and RX_ART_SHA.search("/" + txt + "/"):
+                                commit = txt.split()[0]
+                                break
                 if commit is None:
                     m = RX_ART_SHA.search(dirpath)
                     if m and any(c in m.group(1).lower() for c in "abcdef"):
@@ -162,9 +191,15 @@ def collect_render_commits(roots):
                     found.append((commit, dirpath))
                 else:
                     unprovenanced += 1
+                    try:
+                        mt = max(os.stat(os.path.join(dirpath, n)).st_mtime for n in imgs)
+                    except Exception:
+                        mt = 0.0
+                    if mt > newest_unprov[0]:
+                        newest_unprov[0], newest_unprov[1] = mt, dirpath
         except Exception:
             continue
-    return found, scanned, unprovenanced
+    return found, scanned, unprovenanced, newest_unprov[1]
 
 
 def _shows(repo, artifact_commit: str, pr_sha: str) -> bool:
@@ -284,7 +319,7 @@ def main() -> None:
         roots += [pathlib.Path(x) for x in extra.split(":") if x.strip()]
     else:
         roots += sorted(pathlib.Path(repo).resolve().parent.glob("*/reports/orchestrator"))
-    art, scanned, unprovenanced = collect_render_commits(roots)
+    art, scanned, unprovenanced, newest_unprov = collect_render_commits(roots)
     inputs.append(
         f"render_artifacts_with_commit={len(art)} of {scanned} images scanned; "
         f"{unprovenanced} artifact dir(s) recorded no commit"
@@ -312,15 +347,21 @@ def main() -> None:
             "title": (title if isinstance(title, str) else str(title))[:110],
             "mergedAt": pr.get("mergedAt"),
             "ui_files": ui_files[:3],
-            "why": ("no render artifact records a commit that includes this PR "
-                    "(mockup renders excluded)"),
+            "why": (
+                "no render artifact records a commit that includes this PR "
+                "(mockup renders excluded)"
+                + (f" — NOTE: {unprovenanced} render dir(s) in the scan record NO "
+                   f"commit at all, newest {os.path.basename(newest_unprov)}; a render "
+                   "may well exist for this PR but nothing says which commit it shows"
+                   if unprovenanced else "")
+            ),
         })
 
     checked = len(ui_prs)
     if findings:
         detail = (f"{len(findings)}/{checked} UI PRs merged in the last {window_h}h have "
-                  "NO render artifact recording a commit that INCLUDES the PR "
-                  "(mockup renders excluded)")
+                  "NO render recording a commit that INCLUDES the PR "
+                  f"({unprovenanced} render dir(s) record no commit)")
     else:
         detail = (f"all {checked} UI PRs merged in the last {window_h}h have a render "
                   f"render recording a commit that includes it "

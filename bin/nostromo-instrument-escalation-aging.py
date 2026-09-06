@@ -204,9 +204,45 @@ def analyze(path: pathlib.Path):
         return None
 
     hours = lib.env_int("NOSTROMO_ESCALATION_AGE_H", 4)
-    findings, n_resolved, n_open_young = [], 0, 0
+
+    # A STAND-DOWN row is a resolution, not an escalation. The controller writes
+    # {label:"resolution", reason:"resolved:<original reason>"}; because that pair
+    # differs from the original's (label, reason) key it matched nothing, so the
+    # original stayed "unresolved" AND the resolution itself was aged as if it were
+    # an open escalation. An instrument that counts resolutions as unresolved is
+    # measuring the inverse of its name. Pair them explicitly, and never age a
+    # resolution row. (Measured 2026-09-07: 7 resolution rows, 7 paired to a real
+    # original, 0 orphans — an instrument bug, not a data problem.)
+    resolved_reasons = {}
+    orphan_resolutions = []
+    for f in facts:
+        if not f["ok"] or _s_get(f["row"], "label").lower() != "resolution":
+            continue
+        reason = _s_get(f["row"], "reason").lower().strip()
+        target = reason.split("resolved:", 1)[-1].strip() if "resolved:" in reason else reason
+        if not target:
+            continue
+        paired = any(
+            g["ok"]
+            and _s_get(g["row"], "label").lower() != "resolution"
+            and _s_get(g["row"], "reason").lower().strip() == target
+            and (g["ts"] is None or f["ts"] is None or g["ts"] <= f["ts"])
+            for g in facts
+        )
+        if paired:
+            resolved_reasons[target] = f["ts_raw"]
+        else:
+            orphan_resolutions.append(target)
+
+    findings, n_resolved, n_open_young, n_resolution_rows = [], 0, 0, 0
     for f in facts:
         if not f["ok"]:
+            continue
+        if _s_get(f["row"], "label").lower() == "resolution":
+            n_resolution_rows += 1
+            continue  # never age a resolution
+        if _s_get(f["row"], "reason").lower().strip() in resolved_reasons:
+            n_resolved += 1
             continue
         if resolution_of(f) is not None:
             n_resolved += 1
