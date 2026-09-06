@@ -829,20 +829,15 @@ function b64ToBytes(b64) {
 }
 const TERM_FONT = '"SF Mono", Menlo, monospace';
 const TERM_PX = 12;
-const TERM_MIN_PX = 6; // xterm's DOM renderer renders nothing at 5px (measured)
+const TERM_MIN_PX = 6; // the smallest legible cell — the tile scales, the font never changes
+const MIN_TILE_SCALE = TERM_MIN_PX / TERM_PX; // 0.5 — a tile never shrinks past a 6px cell
+// `zoom` scales the layout box (no dead band, nothing clipped); `transform` is the fallback.
+const SUPPORTS_ZOOM = typeof CSS !== 'undefined' && !!CSS.supports && CSS.supports('zoom', '0.5');
 const tiles = new Map(); // paneId -> {el, termEl, term, ws, sum, state, lastSeq, dec, ndjBuf, ro, closed, retry}
 window.__flagTiles = tiles; // read-only debug handle for the measured audit (tools/overflow-audit.mjs --eval)
 let tilesShip = null;
 let activePane = null;
 let zoomPane = null;
-let cellRatio = 0;
-function measureCellRatio() {
-  if (cellRatio) return cellRatio;
-  const c = document.createElement('canvas').getContext('2d');
-  c.font = `${TERM_PX}px ${TERM_FONT}`;
-  cellRatio = (c.measureText('W').width || 7.2) / TERM_PX;
-  return cellRatio;
-}
 function disposeTile(t) {
   t.closed = true;
   clearTimeout(t.retry);
@@ -1012,60 +1007,60 @@ function applyOut(t, b64, seq) {
   }
   writeOut(t, b64, seq);
 }
-/** Keep the pty's cols×rows; scale the font so the columns fit the tile (5–14px) — S7 FIT
- *  WIDTH. A per-tile operator override (A− / A+) wins until Fit resets it. */
+/** Fit a tile to its column WITHOUT ever mutating the live terminal's font.
+ *
+ *  MEASURED 2026-09-06: setting `term.options.fontSize` on a live xterm PERMANENTLY blanks the
+ *  DOM renderer's rows at some widths — the buffer still holds every line, but nothing repaints
+ *  it (refresh / write / resize-cycle / clearTextureAtlas / re-open all measured ineffective).
+ *  That is what turned a narrow tile into a black box. So the pty keeps its cols x rows at a
+ *  fixed 12px and the tile is scaled VISUALLY with a CSS transform: the DOM the renderer owns is
+ *  never touched, so it can never stop painting. Text also stays in `textContent` at every scale.
+ *
+ *  S7 FIT WIDTH: A- / A+ set a per-tile scale override; Fit returns to automatic. A pty still
+ *  wider than its column at the 6px-equivalent floor scrolls inside the tile (data-scroll="term").
+ */
 function fitTile(t) {
   if (!t.term || t.closed) return;
+  const el = t.term.element; // the .xterm root — its LAYOUT box is unscaled
+  if (!el) return;
   const inner = t.termEl.clientWidth - 12; // the well's 6px padding each side
   if (inner <= 0) return;
-  const cols = Math.max(20, t.term.cols || 80);
-  // floor 6px: xterm's DOM renderer emits EMPTY rows at 5px (measured 2026-09-06) — a pty wider
-  // than its column at 6px scrolls inside the tile instead
-  const auto = Math.max(TERM_MIN_PX, Math.min(14, Math.floor(inner / (cols * measureCellRatio()))));
-  const fs = t.userFont != null ? Math.max(TERM_MIN_PX, Math.min(30, t.userFont)) : auto;
-  if (t.term.options.fontSize !== fs) {
-    t.term.options.fontSize = fs;
-    // xterm's DOM renderer does not always repaint its rows after a font change (measured: the
-    // buffer keeps the text, the rows go blank) — force a full repaint
-    repaintTile(t);
-  }
-  // the renderer rounds cell widths up: verify after layout and step the auto font down once
-  // if the screen is still wider than the tile (never a clipped column)
-  if (t.userFont == null && !t._fitCheck) {
-    t._fitCheck = true;
-    requestAnimationFrame(() => {
-      t._fitCheck = false;
-      if (t.closed || !t.term) return;
-      const screen = t.termEl.querySelector('.xterm-screen');
-      const cur = t.term.options.fontSize;
-      if (screen && screen.scrollWidth > t.termEl.clientWidth - 12 + 1 && cur > TERM_MIN_PX) {
-        t.term.options.fontSize = cur - 1;
-        repaintTile(t);
-      }
-    });
+  // measure at natural size first
+  el.style.zoom = '';
+  el.style.transform = 'none';
+  // `.xterm-screen` is the real content box (cols x cellWidth); the .xterm root just fills its parent
+  const screen = el.querySelector('.xterm-screen') || el;
+  const naturalW = screen.offsetWidth;
+  const naturalH = screen.offsetHeight;
+  if (!naturalW) return; // not laid out yet (hidden tile) — the ResizeObserver calls back
+  const auto = Math.min(1, inner / naturalW);
+  const s = Math.max(MIN_TILE_SCALE, Math.min(2, t.userScale != null ? t.userScale : auto));
+  if (SUPPORTS_ZOOM) {
+    // `zoom` scales the LAYOUT box too, so the well needs no height compensation and nothing is
+    // clipped; a transform would shrink the pixels while leaving a full-size box behind.
+    el.style.zoom = s === 1 ? '' : String(s);
+    t.termEl.style.height = '';
+  } else {
+    el.style.transformOrigin = '0 0';
+    el.style.transform = s === 1 ? 'none' : `scale(${s})`;
+    if (naturalH) t.termEl.style.height = `${Math.round(naturalH * s) + 12}px`;
   }
   followToLive(t);
 }
-function repaintTile(t) {
-  const paint = () => {
-    if (t.closed || !t.term) return;
-    try {
-      t.term.refresh(0, Math.max(0, t.term.rows - 1));
-    } catch (_) {
-      /* disposed */
-    }
-  };
-  paint(); // now (xterm applies the font synchronously; this queues the paint for the next frame)
-  requestAnimationFrame(paint); // and again after the renderer re-measured its cells
-}
-function bumpFont(t, delta) {
-  if (!t) return;
-  t.userFont = Math.max(TERM_MIN_PX, Math.min(30, (t.userFont != null ? t.userFont : t.term.options.fontSize) + delta));
+function bumpScale(t, delta) {
+  if (!t || !t.term || !t.term.element) return;
+  const cur = t.userScale != null ? t.userScale : (() => {
+    const st = t.term.element.style;
+    if (st.zoom) return Number(st.zoom) || 1;
+    const m = /scale\(([\d.]+)\)/.exec(st.transform || '');
+    return m ? Number(m[1]) : 1;
+  })();
+  t.userScale = Math.max(MIN_TILE_SCALE, Math.min(2, Number((cur + delta).toFixed(3))));
   fitTile(t);
 }
 function fitWidth(t) {
   if (!t) return;
-  t.userFont = null;
+  t.userScale = null; // back to automatic (fit the pty's width to the column)
   fitTile(t);
 }
 function setTileState(t, state, text) {
@@ -1293,7 +1288,7 @@ function buildShipView(id, ship) {
       ta.setAttribute('aria-hidden', 'true');
       ta.tabIndex = -1;
     }
-    const t = { el: tile, termEl, term, ws: null, sum, state: 'connecting', lastSeq: null, dec: null, ndjBuf: '', ro: null, closed: false, retry: null, backoff: 0, follow: true, userFont: null };
+    const t = { el: tile, termEl, term, ws: null, sum, state: 'connecting', lastSeq: null, dec: null, ndjBuf: '', ro: null, closed: false, retry: null, backoff: 0, follow: true, userScale: null };
     tile.addEventListener('click', () => setActivePane(sum.id));
     tile.querySelector('.zoom').addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -1324,8 +1319,8 @@ function buildShipView(id, ship) {
   el.querySelector('#shipprev').addEventListener('click', () => cyclePane(-1));
   el.querySelector('#shipnext').addEventListener('click', () => cyclePane(1));
   const focused = () => tiles.get(zoomPane || activePane);
-  el.querySelector('#fontminus').addEventListener('click', () => bumpFont(focused(), -1));
-  el.querySelector('#fontplus').addEventListener('click', () => bumpFont(focused(), 1));
+  el.querySelector('#fontminus').addEventListener('click', () => bumpScale(focused(), -0.1));
+  el.querySelector('#fontplus').addEventListener('click', () => bumpScale(focused(), 0.1));
   el.querySelector('#fitw').addEventListener('click', () => fitWidth(focused()));
   el.querySelector('#followall').addEventListener('click', () => tiles.forEach((t) => setFollow(t, true)));
   // S4 pause — a toggle; resuming flushes every tile's buffered frames in order

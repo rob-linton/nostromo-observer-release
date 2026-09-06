@@ -405,7 +405,11 @@ test('P2 (3c): overrun amendments — compact rail fits its labels; ≤700 two-r
   assert.ok(/\.wall-empty \.copy\{[^}]*font-size:12px/.test(html), '.copy is 12px');
   // the 80-col min-content driver: tiles keep the pty's columns and scale their FONT to the tile
   // (the bridge viewer's rule) — the well can never widen the page
-  assert.ok(/function fitTile\(t\)/.test(app) && /t\.term\.options\.fontSize = fs/.test(app) && /new ResizeObserver\(\(\) => fitTile\(t\)\)/.test(app), 'every terminal tile font-fits its column (never widens the page)');
+  // MEASURED 2026-09-06: mutating a live xterm's fontSize permanently blanks the DOM renderer's
+  // rows at some widths, so the tile is scaled with a CSS transform and the font is never touched.
+  assert.ok(/function fitTile\(t\)/.test(app) && /el\.style\.transform = s === 1 \? 'none' : `scale\(\$\{s\}\)`/.test(app) && /new ResizeObserver\(\(\) => fitTile\(t\)\)/.test(app), 'every terminal tile scales to its column (never widens the page)');
+  assert.ok(!/options\.fontSize =/.test(app), 'the live terminal font is NEVER mutated (it blanks xterm\'s DOM renderer — measured)');
+  assert.ok(/const MIN_TILE_SCALE = TERM_MIN_PX \/ TERM_PX/.test(app), 'a tile never shrinks past a 6px-equivalent cell');
   assert.ok(/#drillship,#shipterm\{min-width:0/.test(html) && /\.tile \.term\{[^}]*overflow:hidden/.test(html), 'the tile well is min-width:0 + overflow:hidden');
 });
 
@@ -487,7 +491,7 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   assert.ok(/function setZoom\(paneId\)/.test(region) && /grid\.classList\.toggle\('zoomed', !!zoomPane\)/.test(region) && /\.tiles\.zoomed > \.tile:not\(\.zoom\)\{display:none\}/.test(html), 'S5: zoom-to-focus');
   assert.ok(/<option value="">ALL PANES · GRID<\/option>/.test(region) && /#shippane'\)\.addEventListener\('change', \(ev\) => setZoom\(ev\.target\.value \|\| null\)\)/.test(region), 'S5: the pane dropdown is the focused mode');
   // S7 fit width + font ±
-  assert.ok(/function fitWidth\(t\)/.test(region) && /function bumpFont\(t, delta\)/.test(region) && /id="fitw"/.test(region) && /id="fontminus"/.test(region) && /id="fontplus"/.test(region), 'S7: A− / A+ / Fit');
+  assert.ok(/function fitWidth\(t\)/.test(region) && /function bumpScale\(t, delta\)/.test(region) && /id="fitw"/.test(region) && /id="fontminus"/.test(region) && /id="fontplus"/.test(region), 'S7: A− / A+ / Fit');
   // S8 next/prev + [ ] keys
   assert.ok(/function cyclePane\(dir\)/.test(region) && /ev\.key === '\['/.test(region) && /ev\.key === '\]'/.test(region) && /id="shipprev"/.test(region) && /id="shipnext"/.test(region), 'S8: ◀ ▶ + [ ] cycle panes');
   // S9 switcher strip
