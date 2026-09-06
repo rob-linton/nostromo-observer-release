@@ -33,10 +33,13 @@ pub mod digest;
 pub mod flagxo;
 pub mod fleet;
 pub mod inbox;
+pub mod inbox_store;
 pub mod model;
+pub mod peers;
 pub mod pin;
 pub mod screen;
 pub mod server;
+pub mod store;
 pub mod tls;
 pub mod wire;
 

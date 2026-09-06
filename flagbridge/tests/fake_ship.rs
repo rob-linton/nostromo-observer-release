@@ -473,7 +473,7 @@ async fn question_deltas_flow_through_the_adapter_into_the_inbox() {
     while Instant::now() < deadline && applied < 3 {
         match tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
             Ok(Some(HarnessEvent::Question { event, question })) => {
-                inbox.apply(event, *question);
+                inbox.apply(event, *question, 1_000 + applied as i64);
                 applied += 1;
             }
             Ok(Some(_)) => {}

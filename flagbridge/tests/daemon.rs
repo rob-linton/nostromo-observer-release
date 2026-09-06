@@ -140,6 +140,20 @@ async fn daemon_docks_ingests_a_question_and_routes_an_answer() {
         "question ingested into the inbox"
     );
 
+    // OP-15: the console reports the count as UNKNOWN until the link's replay window has
+    // settled — right after a connect an empty set means "still reading", not "clear", and
+    // saying `0` there is the exact conflation this release removes. Wait for it to settle
+    // before asserting a number.
+    let m = manager.clone();
+    assert!(
+        wait_until(
+            || m.fleet_snapshot()["ships"][0]["inbox_state"] == "live",
+            5,
+        )
+        .await,
+        "the ship's inbox becomes authoritative once the replay window settles"
+    );
+
     // FLEET snapshot carries the ship with its identity + one open question.
     let fleet = manager.fleet_snapshot();
     let ships = fleet["ships"].as_array().unwrap();

@@ -34,7 +34,9 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-use crate::adapter::{ControlKey, HarnessAdapter, InputOpts, Origin, OriginKind, PaneRef};
+use crate::adapter::{
+    ControlKey, HarnessAdapter, InputOpts, Origin, OriginKind, PaneRef, Rejection,
+};
 use crate::audit::AuditLog;
 use crate::bridge_adapter::{BridgeAdapter, BridgeConfig};
 use crate::digest::{render_digest, DigestPoster};
@@ -42,6 +44,7 @@ use crate::flagxo::mcp::FlagBridgeMcp;
 use crate::flagxo::{FlagBridgeTools, FleetSource, HarnessView};
 use crate::fleet::{controller_pane, derive_xo_state, XoState};
 use crate::inbox::{FleetInbox, Question};
+use crate::inbox_store::{AnswerOutbox, AnswerStore, PendingAnswer, QuestionStore};
 use crate::model::{Health, Identity, PairingRecord, PaneSummary, Scope, Secret, Summary};
 use crate::pin::{CertError, CertSource};
 use nostromo_slack::Slack;
@@ -55,6 +58,14 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// The 10-minute `/tick` cadence used to classify STALLED / stale summaries.
 const CADENCE_SECS: i64 = 600;
+
+/// How often the answer outbox is swept for deliverable entries. Short, like the broker
+/// bus's 3 s sweeper: the queue only exists because a ship was briefly unreachable, so the
+/// answer should go out as soon as it is back.
+const ANSWER_SWEEP_INTERVAL: Duration = Duration::from_secs(3);
+
+/// How often anything the console cannot vouch for is written to the log (OP-15 B6).
+const INBOX_WATCH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "viewer/"]
@@ -192,6 +203,318 @@ struct ShipState {
     /// the state so the `ships` map entry is the single atomic registration: whoever
     /// removes the entry (undock, same-id re-dock) holds exactly the tasks to abort.
     tasks: Vec<tokio::task::JoinHandle<()>>,
+
+    // ---- OP-15 link freshness -------------------------------------------------
+    // `health` above is a LATCHED value: it changes only when the stream says so. On
+    // 2026-09-06 that is precisely how the console rendered a confident `online` over a
+    // ship it had not read in 47 minutes — the value was written once at dock and nothing
+    // ever contradicted it. The four fields below are the evidence `link_view` derives
+    // the DISPLAYED state from, so "online" now has to be earned every poll.
+    /// Epoch-ms of the last inbound flag-wire frame of any kind.
+    last_frame_ms: i64,
+    /// Epoch-ms of the last heartbeat round trip (`ping`→`pong`). Proof the ship is
+    /// ANSWERING, which an open socket is not.
+    last_pong_ms: Option<i64>,
+    /// Last measured heartbeat RTT.
+    rtt_ms: u32,
+    /// When the CURRENT flag-wire link came up; `None` while it is down. The bridge
+    /// replays the ship's whole question set on a new connection, so this also dates the
+    /// backfill: questions confirmed at or after it are corroborated by this link.
+    stream_up_ms: Option<i64>,
+    /// Epoch-ms of the last SUCCESSFUL authenticated read (the health probe's
+    /// `GET /api/identity`, which carries the console's credential).
+    last_authed_ok_ms: Option<i64>,
+    /// Why the last authenticated read failed, verbatim from the ship or the transport.
+    last_authed_err: Option<String>,
+    /// The ship's OWN account of its inbox, off the roster frame (OP-15 ship side, #348).
+    /// Authoritative where present: the console's own set is only what it has RECEIVED,
+    /// and the gap between the two is exactly what went unnoticed on 2026-09-06.
+    ship_inbox: Option<crate::inbox::ShipInbox>,
+}
+
+/// How many consecutive failed authenticated probes make a ship DARK (§9.4.4).
+const DARK_AFTER_FAILED_POLLS: u32 = 3;
+
+/// A reconnect replay is considered complete this long after the link came up. The
+/// bridge's `send_initial` writes the roster, then every question the ship holds, then
+/// the pane snapshots, with no end-of-replay marker; rather than guess at a marker the
+/// console simply refuses to call the inbox authoritative until the burst has had time to
+/// land. Until then the ship's inbox reads `syncing`, never `0`.
+const REPLAY_SETTLE_MS: i64 = 1_500;
+
+/// What the console can HONESTLY say about one ship right now — derived every time it is
+/// asked, never latched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkView {
+    /// The card's `health` enum string.
+    health: &'static str,
+    /// Can the console currently read this ship? Gates every "known" claim below.
+    reachable: bool,
+    /// True when the console is showing data it has not been able to refresh.
+    stale: bool,
+    /// Whether the question set for this ship can be trusted right now (B5): the link is
+    /// up, its replay has landed, and authenticated reads are succeeding.
+    inbox_known: bool,
+    /// `live` | `syncing` | `unknown` — the one field a UI or an oracle can switch on.
+    inbox_state: &'static str,
+    /// Plain English, for the operator and the alert.
+    reason: String,
+    /// Epoch-ms we last had ANY evidence this ship was alive.
+    last_seen_ms: Option<i64>,
+}
+
+/// Derive the ship's link state from evidence, in precedence order.
+///
+/// The ordering matters and is the whole OP-15 correction: a credential refusal outranks
+/// everything (we are not paired), failing AUTHENTICATED reads outrank a live socket (an
+/// unauthenticated liveness signal must never mask an authed read that is failing), and a
+/// link that is up but not yet replayed is `syncing`, never `live`. Only a ship that is
+/// answering on both the socket AND the authenticated path reports `online`.
+fn link_view(s: &ShipState, now: i64) -> LinkView {
+    let last_seen_ms = [
+        s.last_authed_ok_ms,
+        s.last_pong_ms,
+        Some(s.last_frame_ms).filter(|v| *v > 0),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
+    // 0. The ship's own background tasks have stopped. `run_ship` ends for good on a
+    //    revoked credential, and a panic anywhere in it ends the task with no health
+    //    event at all — in which case the LATCHED health stays exactly as it was, which
+    //    for a ship that was working is `online`. A ship whose event loop is dead is
+    //    receiving nothing, whatever the last frame said.
+    if !s.tasks.is_empty() && s.tasks.iter().any(|t| t.is_finished()) {
+        return LinkView {
+            health: "link-lost",
+            reachable: false,
+            stale: true,
+            inbox_known: false,
+            inbox_state: "unknown",
+            reason: "this ship's event loop has stopped — the console is no longer receiving anything from it".into(),
+            last_seen_ms,
+        };
+    }
+
+    // 1. The ship refused our credential. Nothing else can be true over the top of it.
+    if let Health::Unpaired { .. } = s.health {
+        return LinkView {
+            health: "unpaired",
+            reachable: false,
+            stale: true,
+            inbox_known: false,
+            inbox_state: "unknown",
+            reason: "the ship refused this console's credential — re-dock it".into(),
+            last_seen_ms,
+        };
+    }
+
+    // 2. Authenticated reads are failing. This is the signal that was being ignored:
+    //    `poll_ship_health` counted the failures and nothing displayed them.
+    if s.failed_polls >= DARK_AFTER_FAILED_POLLS {
+        let why = s
+            .last_authed_err
+            .clone()
+            .unwrap_or_else(|| "no reply".into());
+        return LinkView {
+            health: "link-lost",
+            reachable: false,
+            stale: true,
+            inbox_known: false,
+            inbox_state: "unknown",
+            reason: format!(
+                "{} consecutive authenticated reads failed ({why}) — this console cannot see the ship",
+                s.failed_polls
+            ),
+            last_seen_ms,
+        };
+    }
+    if s.failed_polls > 0 {
+        let why = s
+            .last_authed_err
+            .clone()
+            .unwrap_or_else(|| "no reply".into());
+        return LinkView {
+            health: "degraded",
+            reachable: false,
+            stale: true,
+            inbox_known: false,
+            inbox_state: "unknown",
+            reason: format!(
+                "the last authenticated read failed ({why}) — showing the last state this console could read"
+            ),
+            last_seen_ms,
+        };
+    }
+
+    // 3. The flag-wire stream is down (dropped, or never came up).
+    let Some(up_at) = s.stream_up_ms else {
+        return LinkView {
+            health: "link-lost",
+            reachable: false,
+            stale: true,
+            inbox_known: false,
+            inbox_state: "unknown",
+            reason: "the flag-wire link is down — reconnecting".into(),
+            last_seen_ms,
+        };
+    };
+
+    // 4. The link is up but its replay has not landed yet.
+    if now.saturating_sub(up_at) < REPLAY_SETTLE_MS {
+        return LinkView {
+            health: "degraded",
+            reachable: true,
+            stale: true,
+            inbox_known: false,
+            inbox_state: "syncing",
+            reason: "the link has just come up — reading the ship's pending questions".into(),
+            last_seen_ms,
+        };
+    }
+
+    // 5. A broker-offline `Degraded` reported by the ship itself.
+    if matches!(s.health, Health::Degraded) {
+        return LinkView {
+            health: "degraded",
+            reachable: true,
+            stale: false,
+            inbox_known: ship_inbox_is_fresh(s),
+            inbox_state: if ship_inbox_is_fresh(s) {
+                "live"
+            } else {
+                "unknown"
+            },
+            reason: "the ship reports its broker is offline".into(),
+            last_seen_ms,
+        };
+    }
+
+    // 6. THE INCIDENT SHAPE: socket up, authenticated reads fine — and a Mission summary
+    //    45 minutes old. Everything the link can tell us is healthy, and the ship has
+    //    still not said anything for three quarters of an hour. Rendering that as `online`
+    //    is presenting silence as health, which is what the operator was shown. The rule
+    //    (summary older than three `/tick` cadences) is `fleet::derive_health`'s, called
+    //    here rather than re-stated so there is one definition of stale.
+    let summary_age_secs = s
+        .summary
+        .as_ref()
+        .and_then(|sm| summary_age_ms_at(&sm.generated_at, now))
+        .map(|ms| ms / 1000);
+    let derived = crate::fleet::derive_health(
+        crate::fleet::LinkStatus::Connected,
+        true,
+        summary_age_secs,
+        CADENCE_SECS,
+        Some(s.rtt_ms),
+        crate::model::LinkPath::Direct,
+    );
+    if matches!(derived, Health::Degraded) {
+        let mins = summary_age_secs.unwrap_or(0) / 60;
+        return LinkView {
+            health: "degraded",
+            reachable: true,
+            stale: true,
+            // The link is up and answering, so a FRESH ship-side inbox block is still
+            // trustworthy even though the ship's summary has gone quiet. Without one, the
+            // console cannot vouch for a ship that has stopped reporting.
+            inbox_known: ship_inbox_is_fresh(s),
+            inbox_state: if ship_inbox_is_fresh(s) { "live" } else { "unknown" },
+            reason: format!(
+                "the ship has not reported for {mins} minutes — the link is up but its XO has gone quiet"
+            ),
+            last_seen_ms,
+        };
+    }
+
+    // 7. The link is healthy — but if the SHIP has told us it cannot read its own inbox,
+    //    the console cannot vouch for a count either, however good the link is. Trusting
+    //    the link here would reintroduce the incident one hop upstream.
+    if !ship_inbox_known(s) {
+        let quiet = s
+            .ship_inbox
+            .as_ref()
+            .and_then(|i| i.stale_for_ms)
+            .map(human_ms)
+            .unwrap_or_else(|| "some time".into());
+        return LinkView {
+            health: "degraded",
+            reachable: true,
+            stale: true,
+            inbox_known: false,
+            inbox_state: "unknown",
+            reason: format!(
+                "the ship has not been able to read its own question store for {quiet} — its pending count is unknown, not zero"
+            ),
+            last_seen_ms,
+        };
+    }
+
+    LinkView {
+        health: "online",
+        reachable: true,
+        stale: false,
+        inbox_known: true,
+        inbox_state: "live",
+        reason: String::new(),
+        last_seen_ms,
+    }
+}
+
+/// Whether a COUNT for this ship can be stood behind, as far as the ship itself is
+/// concerned. An older bridge sends no block at all, and the console then falls back to
+/// its own received set — which the healthy link does vouch for. A block that says
+/// `fresh:false` is the ship telling us it could not read its own store, and that must
+/// make the console's number unknown too.
+fn ship_inbox_known(s: &ShipState) -> bool {
+    s.ship_inbox
+        .as_ref()
+        .is_none_or(|i| i.fresh && i.open.is_some())
+}
+
+/// The number of OPEN questions to report for a ship.
+///
+/// The ship's own figure wins when its bridge vouched for it, because the console's set is
+/// only what it has managed to RECEIVE — and a ship's replay is best-effort on the ship's
+/// side, so "I have received none" and "there are none" are different statements. Falls
+/// back to the console's own count for an older bridge that sends no block.
+fn authoritative_open(s: &ShipState, console_count: usize) -> Option<usize> {
+    match s.ship_inbox.as_ref() {
+        Some(i) if i.fresh => i.open.map(|n| n as usize),
+        Some(_) => None, // the ship tried to tell us and could not — that is an UNKNOWN
+        None => Some(console_count),
+    }
+}
+
+/// Question ids the ship says are open that the console has NOT received.
+///
+/// This is the detector for a hole with no other signal: a ship's reconnect replay is
+/// best-effort on the SHIP's side, so if its bridge's own broker read fails at that moment
+/// the console gets a roster and no questions — no error, no retry, and the console would
+/// report the resulting undercount as fact. Comparing the ship's `open_ids` against what
+/// the console actually holds turns that silent gap into a named list.
+///
+/// Empty when the ship is too old to send `open_ids`, or has not vouched for them.
+fn missing_question_ids(s: &ShipState, inbox: &FleetInbox) -> Vec<String> {
+    let Some(ship_inbox) = s.ship_inbox.as_ref().filter(|i| i.fresh) else {
+        return vec![];
+    };
+    let Some(ids) = ship_inbox.open_ids.as_ref() else {
+        return vec![];
+    };
+    ids.iter()
+        .filter(|id| inbox.get(id).is_none_or(|q| !q.is_open()))
+        .cloned()
+        .collect()
+}
+
+/// Whether the ship itself has vouched for its inbox recently (OP-15 ship side, #348).
+/// An older bridge sends no block at all, which is not a vouch.
+fn ship_inbox_is_fresh(s: &ShipState) -> bool {
+    s.ship_inbox
+        .as_ref()
+        .is_some_and(|i| i.fresh && i.open.is_some())
 }
 
 /// A no-op [`CertSource`] for the plaintext transport — never called while
@@ -216,23 +539,286 @@ pub struct FleetManager {
     client_id: String,
     /// Per-ship health-probe cadence (default 30 s; tests use a short one).
     poll_interval: Duration,
+    /// Flag-wire heartbeat timing applied to every ship's adapter: `(heartbeat, idle
+    /// limit, silent limit)`. Overridable so a test can exercise the real wedge-detection
+    /// path in milliseconds instead of the production minute.
+    link_timing: Option<(Duration, Duration, Duration)>,
+    /// The DURABLE dock records (decision-4 / DoD-3): every dock / re-dock / undock rewrites
+    /// `<dir>/peers.json` atomically and `restore_peers` re-docks them on boot, so a
+    /// `systemctl restart` never loses the operator's dock (the in-memory-only store did
+    /// exactly that until 2026-09-06). Keyed by instance_id.
+    peers: Mutex<std::collections::BTreeMap<String, crate::peers::PersistedPeer>>,
+    store: crate::peers::PeerStore,
+    /// OP-15 B3: the pending question set on disk, so a restart does not reset the
+    /// fleet's outstanding work to "nothing pending". Held behind its own `Arc` (rather
+    /// than reached through the manager) so a ship task can persist without holding a
+    /// reference back to the manager that owns it.
+    inbox_persist: Arc<InboxPersist>,
+    /// OP-15 B1/B7: answers the operator has given that the ship has not taken yet.
+    /// Bounded, deduped, retried and visible — modelled on the broker's push bus.
+    outbox: Mutex<AnswerOutbox>,
+    answer_store: AnswerStore,
+    /// Question ids whose answer is being POSTed to a ship RIGHT NOW. Two paths deliver
+    /// answers — the operator's `POST /api/questions/:id/answer` and the outbox sweeper —
+    /// and without this they can be in flight for the same question at the same time, so
+    /// the ship is asked twice. Held across the await; entries are removed on completion.
+    delivering: Mutex<std::collections::HashSet<String>>,
+}
+
+/// Holds a question id in the manager's in-flight set for the life of one delivery, and
+/// releases it however that delivery ends. `None` from [`InFlight::claim`] means another
+/// path is already POSTing this answer — the caller must not send a second one.
+struct InFlight<'a> {
+    set: &'a Mutex<std::collections::HashSet<String>>,
+    id: String,
+}
+
+impl<'a> InFlight<'a> {
+    fn claim(set: &'a Mutex<std::collections::HashSet<String>>, id: &str) -> Option<InFlight<'a>> {
+        if set.lock().unwrap().insert(id.to_string()) {
+            Some(InFlight {
+                set,
+                id: id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// A docked ship whose Fleet-Inbox the console cannot currently vouch for (OP-15 B5/B6).
+struct UnreadableShip {
+    instance_id: String,
+    label: Option<String>,
+    health: &'static str,
+    reason: String,
+    last_seen_ms: Option<i64>,
+    /// The last OPEN count the console could stand behind for this ship.
+    open_last_known: usize,
+    /// A fresh link still pulling the ship's replay — transient, not a fault, so it makes
+    /// the count UNKNOWN without raising an alert.
+    syncing: bool,
+}
+
+/// A duration in words, for operator-facing alert text ("4m", "2h 10m").
+fn human_ms(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    let rem = mins % 60;
+    if rem == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {rem}m")
+    }
+}
+
+/// Writes the pending question set to disk whenever it changes (OP-15 B3).
+///
+/// Separate from [`FleetManager`] on purpose: each ship's event task needs to persist the
+/// inbox the moment a question arrives, and handing those tasks an `Arc<FleetManager>`
+/// would close a reference cycle (manager → ships → task → manager) that outlives an
+/// undock. This owns only what the write needs.
+struct InboxPersist {
+    store: QuestionStore,
+    inbox: Arc<Mutex<FleetInbox>>,
+    /// The inbox revision last written — a no-change call is a cheap integer compare, not
+    /// a file write.
+    saved_revision: Mutex<u64>,
+}
+
+impl InboxPersist {
+    /// Write the current question set if it has moved since the last write. Called
+    /// synchronously on every inbox mutation, so a question that reached the console has
+    /// reached the disk before the console reports it.
+    fn flush(&self) {
+        let (revision, snapshot) = {
+            let inbox = self.inbox.lock().unwrap();
+            (inbox.revision(), inbox.snapshot_pending())
+        };
+        let mut saved = self.saved_revision.lock().unwrap();
+        if *saved == revision {
+            return;
+        }
+        match self.store.save(&snapshot) {
+            Ok(()) => *saved = revision,
+            Err(e) => {
+                // Loud, and NOT recorded as saved, so the next change retries.
+                tracing::error!(
+                    path = %self.store.path().display(),
+                    error = %e,
+                    pending = snapshot.len(),
+                    "could not persist the fleet inbox — pending questions will NOT survive a restart"
+                );
+            }
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.store.path()
+    }
 }
 
 impl FleetManager {
     pub fn new(dir: PathBuf, client_id: String) -> Self {
+        let inbox = Arc::new(Mutex::new(FleetInbox::new()));
         FleetManager {
             ships: DashMap::new(),
-            inbox: Arc::new(Mutex::new(FleetInbox::new())),
+            inbox: inbox.clone(),
             audit: AuditLog::new(dir.join("audit")),
             client_id,
             poll_interval: Duration::from_secs(30),
+            link_timing: None,
+            peers: Mutex::new(std::collections::BTreeMap::new()),
+            store: crate::peers::PeerStore::new(&dir),
+            inbox_persist: Arc::new(InboxPersist {
+                store: QuestionStore::new(&dir),
+                inbox: inbox.clone(),
+                saved_revision: Mutex::new(0),
+            }),
+            outbox: Mutex::new(AnswerOutbox::new()),
+            answer_store: AnswerStore::new(&dir),
+            delivering: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Where the durable dock records live (`<dir>/peers.json`).
+    pub fn peers_path(&self) -> &std::path::Path {
+        self.store.path()
+    }
+
+    /// The persisted dock records (instance ids), reachable or not.
+    pub fn persisted_peer_ids(&self) -> Vec<String> {
+        self.peers.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn write_peers(&self) {
+        let peers = self.peers.lock().unwrap();
+        if let Err(e) = self.store.save(&peers) {
+            // never fail a dock over the store — but say so loudly: the dock will not survive a restart
+            tracing::error!(path = %self.store.path().display(), error = %e, "could not persist the dock records — this dock will NOT survive a restart");
+        }
+    }
+
+    /// Record a successful dock durably. A record for the same ENDPOINT under a different
+    /// id (a re-provisioned ship) is superseded so it can't keep retrying forever.
+    fn remember_peer(&self, peer: crate::peers::PersistedPeer) {
+        {
+            let mut peers = self.peers.lock().unwrap();
+            let stale: Vec<String> = peers
+                .iter()
+                .filter(|(id, p)| **id != peer.instance_id && p.endpoint == peer.endpoint)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                peers.remove(&id);
+            }
+            // keep the first dock time across re-docks
+            let docked_at = peers
+                .get(&peer.instance_id)
+                .and_then(|p| p.docked_at.clone())
+                .or(peer.docked_at.clone());
+            peers.insert(
+                peer.instance_id.clone(),
+                crate::peers::PersistedPeer { docked_at, ..peer },
+            );
+        }
+        self.write_peers();
+    }
+
+    fn forget_peer(&self, id: &str) -> bool {
+        let removed = self.peers.lock().unwrap().remove(id).is_some();
+        if removed {
+            self.write_peers();
+        }
+        removed
+    }
+
+    /// Boot: load `peers.json` into the durable map FIRST (so any dock/undock that happens
+    /// while a ship is still unreachable never drops it from the file), then re-dock each
+    /// record in the background, retrying an unreachable ship every poll interval (min 5 s)
+    /// until it answers. Returns how many records were loaded.
+    pub fn restore_peers(self: &Arc<Self>) -> usize {
+        let loaded = self.store.load();
+        let n = loaded.len();
+        {
+            let mut peers = self.peers.lock().unwrap();
+            for p in &loaded {
+                peers.insert(p.instance_id.clone(), p.clone());
+            }
+        }
+        if n > 0 {
+            tracing::info!(path = %self.store.path().display(), ships = n, "restoring docked ships from peers.json");
+        }
+        for p in loaded {
+            let mgr = self.clone();
+            tokio::spawn(async move {
+                let every = mgr.poll_interval.max(Duration::from_secs(5));
+                let mut attempt: u32 = 0;
+                loop {
+                    // still wanted? (an undock while unreachable removes the record)
+                    if !mgr.peers.lock().unwrap().contains_key(&p.instance_id) {
+                        return;
+                    }
+                    let req = DockRequest {
+                        endpoint: p.endpoint.clone(),
+                        cred_hex: p.cred_hex.clone(),
+                        pin: if p.pin.is_empty() {
+                            None
+                        } else {
+                            Some(p.pin.clone())
+                        },
+                        nickname: p.nickname.clone(),
+                        client_label: p.client_label.clone(),
+                    };
+                    match mgr.dock(req).await {
+                        Ok(id) => {
+                            tracing::info!(ship = %id, endpoint = %p.endpoint, attempt, "restored docked ship");
+                            return;
+                        }
+                        Err(e) => {
+                            attempt += 1;
+                            if attempt <= 3 || attempt.is_multiple_of(20) {
+                                tracing::warn!(endpoint = %p.endpoint, attempt, error = %e, "restored ship unreachable — keeping its dock record, will retry");
+                            }
+                            tokio::time::sleep(every).await;
+                        }
+                    }
+                }
+            });
+        }
+        n
     }
 
     /// Override the per-ship health-poll cadence (tests use a short interval so a
     /// black-holed ship reaches DARK within three polls quickly).
     pub fn with_poll_interval(mut self, d: Duration) -> Self {
         self.poll_interval = d;
+        self
+    }
+
+    /// Override the flag-wire heartbeat timing for every ship (OP-15 B4). Production uses
+    /// the [`BridgeConfig`] defaults (20 s ping / 60 s idle / 600 s silent); tests shrink
+    /// them so the genuine wedge-detection path runs, rather than being asserted around.
+    pub fn with_link_timing(
+        mut self,
+        heartbeat: Duration,
+        idle: Duration,
+        silent: Duration,
+    ) -> Self {
+        self.link_timing = Some((heartbeat, idle, silent));
         self
     }
 
@@ -257,7 +843,22 @@ impl FleetManager {
         if let Some(label) = &req.client_label {
             cfg.client_label = label.clone();
         }
+        if let Some((hb, idle, silent)) = self.link_timing {
+            cfg.heartbeat_every = hb;
+            cfg.idle_limit = idle;
+            cfg.silent_limit = silent;
+        }
         let adapter = Arc::new(BridgeAdapter::new(cfg, Arc::new(NoCert)));
+        // the replayable dock record (persisted once the pair succeeds — decision-4 / DoD-3)
+        let persisted = crate::peers::PersistedPeer {
+            instance_id: String::new(),
+            endpoint: req.endpoint.clone(),
+            cred_hex: req.cred_hex.clone(),
+            pin: pin.clone(),
+            nickname: req.nickname.clone(),
+            client_label: req.client_label.clone(),
+            docked_at: Some(now_rfc3339()),
+        };
         let rec = PairingRecord {
             endpoint: req.endpoint.clone(),
             pin,
@@ -268,12 +869,35 @@ impl FleetManager {
             order: 0,
         };
         adapter.connect(&rec).await.map_err(|e| e.to_string())?;
-        let identity = adapter.identity().await.ok();
-        let instance_id = identity
-            .as_ref()
-            .map(|i| i.instance_id.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| req.endpoint.clone());
+        // GHOST-RECORD FIX (operator 2026-09-06): a dock that PAIRED but never IDENTIFIED used
+        // to be registered anyway — keyed by endpoint, identity None, health unpaired — a
+        // permanent phantom on the wall that made every real dock look "docked but DARK".
+        // The ship's bridge only learns a freshly consumed credential on its next (≤1 s)
+        // peer-cache refresh, so the first identity() can race it: retry briefly, and if the
+        // ship still does not identify, FAIL the dock honestly — nothing registered, nothing
+        // persisted, the DOCK panel shows why.
+        let mut identity: Option<Identity> = None;
+        let mut last_err = String::from("no identity");
+        for attempt in 0..8u32 {
+            match adapter.identity().await {
+                Ok(id) if !id.instance_id.is_empty() => {
+                    identity = Some(id);
+                    break;
+                }
+                Ok(_) => last_err = "the ship returned an empty instance_id".to_string(),
+                Err(e) => last_err = e.to_string(),
+            }
+            tracing::debug!(endpoint = %req.endpoint, attempt, error = %last_err, "ship not identified yet after /pair — retrying");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let Some(identity) = identity else {
+            tracing::warn!(endpoint = %req.endpoint, error = %last_err, "dock refused: the ship paired but never identified itself — not registering a ghost");
+            return Err(format!(
+                "paired, but the ship did not identify itself ({last_err}) — not docked; check the ship's bridge and try again"
+            ));
+        };
+        let instance_id = identity.instance_id.clone();
+        let identity = Some(identity);
 
         let ship = Arc::new(Mutex::new(ShipState {
             endpoint: req.endpoint.clone(),
@@ -290,6 +914,16 @@ impl FleetManager {
             activity: crate::activity::ActivityLog::default(),
             screens: Arc::new(crate::screen::PaneScreens::new()),
             tasks: vec![],
+            // The dock's own `identity()` above IS an authenticated read, and it just
+            // succeeded — that is the ship's first (and, until the stream comes up, only)
+            // evidence of life. The stream is NOT up yet, so the inbox reads `syncing`.
+            last_frame_ms: 0,
+            last_pong_ms: None,
+            rtt_ms: 0,
+            stream_up_ms: None,
+            last_authed_ok_ms: Some(now_ms()),
+            last_authed_err: None,
+            ship_inbox: None,
         }));
         let _ = self.audit.append(&crate::audit::AuditRow::pairing(
             crate::audit::AuditKind::Pair,
@@ -301,7 +935,14 @@ impl FleetManager {
         // entry a concurrent `undock` (or a same-id re-dock) removes carries exactly
         // the tasks keeping it alive — a stream can never outlive its registration.
         let inbox = self.inbox.clone();
-        let t_run = tokio::spawn(run_ship(ship.clone(), inbox, adapter.clone()));
+        let persist = self.inbox_persist.clone();
+        let on_inbox_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || persist.flush());
+        let t_run = tokio::spawn(run_ship(
+            ship.clone(),
+            inbox,
+            adapter.clone(),
+            on_inbox_change,
+        ));
         // Health probe (§9.4.4: DARK within three failed polls).
         let t_poll = tokio::spawn(poll_ship_health(ship.clone(), adapter, self.poll_interval));
         ship.lock().unwrap().tasks = vec![t_run, t_poll];
@@ -309,6 +950,11 @@ impl FleetManager {
             // A re-dock of the same id replaces — and aborts — the previous pair.
             abort_ship_tasks(&old);
         }
+        // durable: the dock now survives a restart (peers.json, atomic, 0600)
+        self.remember_peer(crate::peers::PersistedPeer {
+            instance_id: instance_id.clone(),
+            ..persisted
+        });
         Ok(instance_id)
     }
 
@@ -326,13 +972,32 @@ impl FleetManager {
             matches!(s.adapter.scope(), Some(Scope::Control) | Some(Scope::Xo))
         });
         let Some((_, ship)) = removed else {
-            return Err(if self.ships.contains_key(id) {
-                UndockError::ViewScope
-            } else {
-                UndockError::Unknown
-            });
+            if self.ships.contains_key(id) {
+                return Err(UndockError::ViewScope);
+            }
+            // A persisted dock whose ship is unreachable right now (still retrying from
+            // restore) has no live registration — an explicit undock must still forget it,
+            // or it would come back on the next boot.
+            let persisted_label = self
+                .peers
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|p| p.nickname.clone().unwrap_or_else(|| p.endpoint.clone()));
+            if let Some(label) = persisted_label {
+                self.forget_peer(id);
+                let _ = self.audit.append(&crate::audit::AuditRow::undock(
+                    Some(who.to_string()),
+                    id,
+                    Some(label.clone()),
+                ));
+                return Ok(Some(label));
+            }
+            return Err(UndockError::Unknown);
         };
         let label = ship_label(&ship.lock().unwrap());
+        // durable: the undock survives a restart too
+        self.forget_peer(id);
         // Stop the tasks that were keeping it alive — they are the ones recorded in the
         // very entry we just removed.
         abort_ship_tasks(&ship);
@@ -340,7 +1005,27 @@ impl FleetManager {
         // answer or resolve them (they would sit open for the daemon's lifetime).
         let dropped = self.inbox.lock().unwrap().remove_ship(id);
         if !dropped.is_empty() {
+            self.inbox_persist.flush();
             tracing::info!(ship = id, questions = ?dropped, "undock dropped the ship's inbox questions");
+        }
+        // …and so do any answers queued for it: with the ship undocked there is nothing
+        // left to deliver them to.
+        {
+            let mut ob = self.outbox.lock().unwrap();
+            let orphans: Vec<String> = ob
+                .all()
+                .iter()
+                .filter(|p| p.instance_id == id)
+                .map(|p| p.question_id.clone())
+                .collect();
+            for q in &orphans {
+                ob.remove(q);
+            }
+            if !orphans.is_empty() {
+                drop(ob);
+                self.persist_outbox();
+                tracing::warn!(ship = id, answers = ?orphans, "undock dropped queued answers for that ship");
+            }
         }
         let _ = self.audit.append(&crate::audit::AuditRow::undock(
             Some(who.to_string()),
@@ -351,21 +1036,260 @@ impl FleetManager {
     }
 
     /// Route an answer to the ship that owns the question (§9.6.1).
-    pub async fn answer(&self, id: &str, text: &str, option_key: Option<u8>) -> Result<(), String> {
+    ///
+    /// OP-15 B1/B7 — **an answer is delivered or visibly queued, never dropped.** Before
+    /// this, an answer given while the ship was unreachable returned an error and was
+    /// gone: the operator had typed it, the console had shown a failure, and the question
+    /// stayed open with no record that anyone had decided anything. A LINK failure now
+    /// enqueues the answer in the durable outbox (bounded, deduped by question id,
+    /// retried by the sweeper, listed in `/api/questions`), exactly as the broker's push
+    /// bus queues an undeliverable bus event.
+    ///
+    /// A failure that retrying cannot fix — the ship refused the answer, or this console
+    /// is view-scope — is still an immediate error. Queueing those would be theatre.
+    pub async fn answer(
+        &self,
+        id: &str,
+        text: &str,
+        option_key: Option<u8>,
+    ) -> Result<AnswerOutcome, String> {
         let owner = {
             let inbox = self.inbox.lock().unwrap();
             inbox.get(id).map(|q| q.instance_id.clone())
         };
         let owner = owner.ok_or_else(|| "unknown, answered, or expired question".to_string())?;
         let adapter = {
-            let ship = self.ships.get(&owner).ok_or("ship not docked")?;
-            let s = ship.value().lock().unwrap();
-            s.adapter.clone()
+            match self.ships.get(&owner) {
+                Some(ship) => {
+                    let s = ship.value().lock().unwrap();
+                    Some(s.adapter.clone())
+                }
+                // The question's ship is not docked right now — a restored question whose
+                // ship has not come back yet. That is a LINK problem, so it queues.
+                None => None,
+            }
         };
-        adapter
-            .answer_question(id, text, option_key)
-            .await
-            .map_err(|r| r.to_string())
+        // If the sweeper is already POSTing this same answer, do not send a second one —
+        // queue this text instead and let the retry carry the operator's latest word.
+        let claim = InFlight::claim(&self.delivering, id);
+        let failure = match (adapter, claim.is_some()) {
+            (_, false) => "a delivery for this question is already in flight".to_string(),
+            (None, _) => "ship not docked".to_string(),
+            (Some(a), _) => match a.answer_question(id, text, option_key).await {
+                Ok(()) => {
+                    // Delivered. Drop any earlier queued attempt for the same question.
+                    let had_queued = self.outbox.lock().unwrap().remove(id).is_some();
+                    if had_queued {
+                        self.persist_outbox();
+                    }
+                    tracing::info!(question = %id, ship = %owner, "answer accepted by the ship");
+                    return Ok(AnswerOutcome::Delivered);
+                }
+                Err(r) if is_retryable(&r) => r.to_string(),
+                Err(r) => return Err(r.to_string()),
+            },
+        };
+        drop(claim);
+        let entry = self.queue_answer(&owner, id, text, option_key, &failure);
+        tracing::warn!(
+            question = %id,
+            ship = %owner,
+            error = %failure,
+            attempts = entry.attempts,
+            "the ship did not take the answer — QUEUED for retry, not dropped"
+        );
+        Ok(AnswerOutcome::Queued {
+            reason: failure,
+            queued_at_ms: entry.queued_at_ms,
+        })
+    }
+
+    /// Put an answer in the durable outbox (or supersede the one already there).
+    fn queue_answer(
+        &self,
+        owner: &str,
+        id: &str,
+        text: &str,
+        option_key: Option<u8>,
+        error: &str,
+    ) -> PendingAnswer {
+        let now = now_ms();
+        let entry = {
+            let mut ob = self.outbox.lock().unwrap();
+            let attempts = ob.get(id).map(|p| p.attempts).unwrap_or(0) + 1;
+            ob.enqueue(PendingAnswer {
+                question_id: id.to_string(),
+                instance_id: owner.to_string(),
+                text: text.to_string(),
+                option_key,
+                queued_at_ms: now,
+                attempts,
+                last_attempt_ms: now,
+                last_error: error.to_string(),
+            })
+        };
+        self.persist_outbox();
+        entry
+    }
+
+    /// Persist the answer outbox. Loud on failure — a queued answer that is not on disk
+    /// is one restart away from being the silent drop this whole change exists to remove.
+    fn persist_outbox(&self) {
+        let snapshot = self.outbox.lock().unwrap().snapshot();
+        if let Err(e) = self.answer_store.save(&snapshot) {
+            tracing::error!(
+                path = %self.answer_store.path().display(),
+                error = %e,
+                pending = snapshot.len(),
+                "could not persist the answer outbox — queued answers will NOT survive a restart"
+            );
+        }
+    }
+
+    /// Start the manager's own background work (OP-15 B1/B6). Called by [`run`], and by
+    /// any other owner of a `FleetManager` — the retry that makes a queued answer more
+    /// than a list, and the alarm that makes an unreadable ship audible, belong to the
+    /// manager's lifecycle, not to one particular way of starting the daemon.
+    ///
+    /// Idempotent in effect: calling it twice merely sweeps twice as often.
+    pub fn start_background(self: &Arc<Self>) {
+        // The answer sweeper. Same shape as the broker bus's: a short timer that retries
+        // every queued item whose target is reachable again.
+        tokio::spawn({
+            let mgr = self.clone();
+            async move {
+                let mut ticker = tokio::time::interval(ANSWER_SWEEP_INTERVAL);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    mgr.sweep_answers().await;
+                }
+            }
+        });
+        // The alarm. The failure this whole change exists to remove was SILENT: the
+        // console knew it had not read a ship, and said so nowhere. Every minute,
+        // anything it cannot vouch for is written to the log at WARN.
+        tokio::spawn({
+            let mgr = self.clone();
+            async move {
+                let mut ticker = tokio::time::interval(INBOX_WATCH_INTERVAL);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    for a in mgr.alerts() {
+                        let kind = a.get("kind").and_then(Value::as_str).unwrap_or("alert");
+                        let msg = a.get("message").and_then(Value::as_str).unwrap_or("");
+                        tracing::warn!(alert = kind, "FLEET INBOX: {msg}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Boot: re-seat the pending questions and the queued answers (OP-15 B3). Returns
+    /// `(questions, answers)` restored.
+    pub fn restore_inbox(&self) -> (usize, usize) {
+        let stored = self.inbox_persist.store.load();
+        let questions = stored.len();
+        self.inbox.lock().unwrap().restore(stored);
+        // The restored revision is the baseline: nothing has changed yet, so do not
+        // rewrite the file until something does.
+        *self.inbox_persist.saved_revision.lock().unwrap() = self.inbox.lock().unwrap().revision();
+
+        let pending = self.answer_store.load();
+        let answers = pending.len();
+        self.outbox.lock().unwrap().restore(pending);
+        if questions > 0 || answers > 0 {
+            tracing::info!(
+                questions,
+                answers,
+                inbox = %self.inbox_persist.path().display(),
+                "restored the fleet inbox — pending work survived the restart"
+            );
+        }
+        (questions, answers)
+    }
+
+    /// One sweep of the answer outbox: expire what is too old, then retry every entry
+    /// whose ship is docked. Mirrors the broker bus sweeper — a bounded queue plus a
+    /// short timer is the whole mechanism.
+    pub async fn sweep_answers(&self) {
+        let now = now_ms();
+        let expired = self.outbox.lock().unwrap().expire(now);
+        let due: Vec<PendingAnswer> = self.outbox.lock().unwrap().snapshot();
+        let mut changed = !expired.is_empty();
+        for p in due {
+            let Some(adapter) = self.ships.get(&p.instance_id).map(|ship| {
+                let s = ship.value().lock().unwrap();
+                s.adapter.clone()
+            }) else {
+                continue; // ship still not docked — keep waiting, keep showing it
+            };
+            // The operator may be POSTing this same answer right now; one send, not two.
+            let Some(_claim) = InFlight::claim(&self.delivering, &p.question_id) else {
+                continue;
+            };
+            match adapter
+                .answer_question(&p.question_id, &p.text, p.option_key)
+                .await
+            {
+                Ok(()) => {
+                    self.outbox.lock().unwrap().remove(&p.question_id);
+                    changed = true;
+                    tracing::info!(
+                        question = %p.question_id,
+                        waited_ms = now.saturating_sub(p.queued_at_ms),
+                        "queued answer delivered on retry"
+                    );
+                }
+                Err(r) if is_retryable(&r) => {
+                    self.outbox
+                        .lock()
+                        .unwrap()
+                        .note_failure(&p.question_id, now, &r.to_string());
+                    changed = true;
+                }
+                Err(r) => {
+                    // The ship has refused it for good (already answered, expired,
+                    // view-scope). Stop retrying, but say so — never silently.
+                    self.outbox.lock().unwrap().remove(&p.question_id);
+                    changed = true;
+                    tracing::warn!(
+                        question = %p.question_id,
+                        reason = %r,
+                        "the ship permanently refused a queued answer — dropping it from the outbox"
+                    );
+                }
+            }
+        }
+        if changed {
+            self.persist_outbox();
+        }
+    }
+
+    /// Queued answers, for the API and for tests.
+    pub fn pending_answers(&self) -> Vec<PendingAnswer> {
+        self.outbox.lock().unwrap().snapshot()
+    }
+
+    /// How many docked ships the console currently cannot vouch for (drives the digest's
+    /// "I cannot know" caveat and the watch task's alarm).
+    pub fn unreadable_count(&self) -> usize {
+        let now = now_ms();
+        let inbox = self.inbox.lock().unwrap();
+        self.unreadable_ships(&inbox, now)
+            .iter()
+            .filter(|u| !u.syncing)
+            .count()
+    }
+
+    /// The live Fleet-Inbox alerts (OP-15 B6), for the watch task and for tests.
+    pub fn alerts(&self) -> Vec<Value> {
+        let now = now_ms();
+        let inbox = self.inbox.lock().unwrap();
+        let outbox = self.outbox.lock().unwrap();
+        let unreadable = self.unreadable_ships(&inbox, now);
+        self.inbox_alerts(&inbox, &unreadable, &outbox, now)
     }
 
     /// The scope the ship granted this console at pair (`view`/`control`/`xo`), or `None`
@@ -478,9 +1402,16 @@ impl FleetManager {
     /// ARCHITECTURE.md "Console API contracts"). `fleet_snapshot` emits exactly this per
     /// ship and `ship_detail` EXTENDS it with the drill-in extras, so a viewer can read
     /// any card field from either route. Every key is always present (`null` where
-    /// documented, never absent). `open` is the ship's open Fleet-Inbox count, computed
-    /// by the caller under the inbox lock (lock order is always inbox → ship).
-    fn ship_card(s: &ShipState, open: usize) -> serde_json::Map<String, Value> {
+    /// documented, never absent). `open` is the ship's open Fleet-Inbox count and
+    /// `pending_answers` its queued answers, both computed by the caller under their locks
+    /// (lock order is always inbox → outbox → ship).
+    fn ship_card(
+        s: &ShipState,
+        open: usize,
+        pending_answers: usize,
+        missing: &[String],
+    ) -> serde_json::Map<String, Value> {
+        let link = link_view(s, now_ms());
         let plan_state = s
             .summary
             .as_ref()
@@ -505,7 +1436,20 @@ impl FleetManager {
             "login_host": s.identity.as_ref().map(|i| format!("{}@{}", i.login, i.hostname)),
             // The enum strings: online|degraded|link-lost|unpaired and
             // off|busy|idle|stalled|hung|parked|operator|plan-done.
-            "health": health_str(&s.health),
+            //
+            // OP-15 B4: this is now DERIVED from evidence (`link_view`), not the latched
+            // value the stream last wrote. A ship whose authenticated reads are failing
+            // can no longer render "online" over data the console cannot refresh.
+            "health": link.health,
+            // The latched transport state, kept for diagnosis — `health` above is what
+            // the operator is shown.
+            "transport_health": health_str(&s.health),
+            "stale": link.stale,
+            "reachable": link.reachable,
+            "link_reason": link.reason,
+            "last_seen_ms": link.last_seen_ms,
+            "rtt_ms": s.rtt_ms,
+            "failed_polls": s.failed_polls,
             "xo": xo_str(xo),
             "identified": identified,
             "summary_age_ms": summary_age_ms,
@@ -519,7 +1463,28 @@ impl FleetManager {
             "dod": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("dod")).cloned(),
             "steps": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("steps")).cloned(),
             "crew": s.roster.len(),
-            "open_questions": open,
+            // What the SHIP says is pending, when its bridge is new enough to tell us —
+            // and how far behind the console's own received set is (OP-15 #348).
+            "ship_open_questions": s.ship_inbox.as_ref().and_then(|i| i.open),
+            "ship_inbox_fresh": s.ship_inbox.as_ref().map(|i| i.fresh),
+            "ship_inbox_stale_for_ms": s.ship_inbox.as_ref().and_then(|i| i.stale_for_ms),
+            "missing_questions": missing.len(),
+            "missing_question_ids": missing,
+            // OP-15 B5 — the number is `null` when the console CANNOT KNOW it, never 0.
+            // A `0` here used to mean two completely different things: "this ship has
+            // nothing pending" and "I have not been able to read this ship". The operator
+            // was shown the second as the first, and missed a real question for 47
+            // minutes. `null` + `open_questions_known` + `inbox_state` keep them apart;
+            // `open_questions_last_known` preserves the last figure we could stand behind.
+            "open_questions": match authoritative_open(s, open) {
+                Some(n) if link.inbox_known => json!(n),
+                _ => Value::Null,
+            },
+            "open_questions_known": link.inbox_known && authoritative_open(s, open).is_some(),
+            "open_questions_last_known": authoritative_open(s, open).unwrap_or(open),
+            "inbox_state": link.inbox_state,
+            // Answers the operator has given that this ship has not taken yet (B1/B7).
+            "pending_answers": pending_answers,
         });
         match card {
             Value::Object(m) => m,
@@ -529,23 +1494,35 @@ impl FleetManager {
 
     /// This ship's OPEN Fleet-Inbox questions (the card's `open_questions`).
     fn open_questions_for(inbox: &FleetInbox, s: &ShipState) -> usize {
-        let iid = s.identity.as_ref().map(|i| i.instance_id.as_str());
-        inbox
-            .active_sorted()
-            .iter()
-            .filter(|q| Some(q.instance_id.as_str()) == iid && q.is_open())
-            .count()
+        match s.identity.as_ref().map(|i| i.instance_id.as_str()) {
+            Some(iid) => inbox.open_count_for_ship(iid),
+            None => 0,
+        }
+    }
+
+    /// Answers queued for this ship (the card's `pending_answers`).
+    fn pending_answers_for(outbox: &AnswerOutbox, s: &ShipState) -> usize {
+        match s.identity.as_ref().map(|i| i.instance_id.as_str()) {
+            Some(iid) => outbox.count_for_ship(iid),
+            None => 0,
+        }
     }
 
     /// The FLEET snapshot the browser renders (one card per ship).
     pub fn fleet_snapshot(&self) -> Value {
         let inbox = self.inbox.lock().unwrap();
+        let outbox = self.outbox.lock().unwrap();
         let ships: Vec<Value> = self
             .ships
             .iter()
             .map(|e| {
                 let s = e.value().lock().unwrap();
-                Value::Object(Self::ship_card(&s, Self::open_questions_for(&inbox, &s)))
+                Value::Object(Self::ship_card(
+                    &s,
+                    Self::open_questions_for(&inbox, &s),
+                    Self::pending_answers_for(&outbox, &s),
+                    &missing_question_ids(&s, &inbox),
+                ))
             })
             .collect();
         json!({ "ships": ships })
@@ -558,9 +1535,15 @@ impl FleetManager {
     /// `None` if no such ship. (Console-half telemetry — no wire change.)
     pub fn ship_detail(&self, id: &str) -> Option<Value> {
         let inbox = self.inbox.lock().unwrap();
+        let outbox = self.outbox.lock().unwrap();
         let ship = self.ships.get(id)?;
         let s = ship.value().lock().unwrap();
-        let mut card = Self::ship_card(&s, Self::open_questions_for(&inbox, &s));
+        let mut card = Self::ship_card(
+            &s,
+            Self::open_questions_for(&inbox, &s),
+            Self::pending_answers_for(&outbox, &s),
+            &missing_question_ids(&s, &inbox),
+        );
         // The scope the ship granted this console (`view`/`control`/`xo`) — drives the
         // drill-in arm-to-type gate (S6 Stage 2b). `view` = read-only, no CONTROL panel.
         card.insert("scope".into(), json!(scope_str(s.adapter.scope())));
@@ -577,14 +1560,271 @@ impl FleetManager {
     }
 
     /// The Fleet-Inbox snapshot (the QUESTIONS screen).
+    ///
+    /// The shape is deliberately unable to state a number it cannot stand behind. The
+    /// incident this route caused read `{"open_badge":0,"questions":[]}` while a ship the
+    /// console had not read in 47 minutes held a live question — a `0` that meant "I
+    /// cannot see", rendered to the operator as "nothing pending". So the count now
+    /// travels with `badge_state` (`known` | `partial` | `unknown`), the list of ships
+    /// that could not be read, and the alerts that say so out loud (OP-15 B5/B6).
     pub fn questions_snapshot(&self) -> Value {
+        let now = now_ms();
         let inbox = self.inbox.lock().unwrap();
+        let outbox = self.outbox.lock().unwrap();
         let list: Vec<Value> = inbox
             .active_sorted()
             .iter()
-            .map(|q| serde_json::to_value(q).unwrap_or(json!({})))
+            .map(|e| {
+                let mut v = serde_json::to_value(&e.question).unwrap_or(json!({}));
+                if let Value::Object(m) = &mut v {
+                    m.insert("first_seen_ms".into(), json!(e.first_seen_ms));
+                    m.insert("last_confirmed_ms".into(), json!(e.last_confirmed_ms));
+                    // Whether the OWNING ship has corroborated this question on its
+                    // current link. False = carried over (a restart, or a link that has
+                    // since dropped) and still pending, but not freshly confirmed.
+                    let confirmed = self
+                        .ships
+                        .get(&e.question.instance_id)
+                        .and_then(|sh| sh.value().lock().unwrap().stream_up_ms)
+                        .is_some_and(|up| e.last_confirmed_ms >= up);
+                    m.insert("confirmed_by_ship".into(), json!(confirmed));
+                    m.insert(
+                        "answer_pending".into(),
+                        json!(outbox.get(&e.question.id).is_some()),
+                    );
+                }
+                v
+            })
             .collect();
-        json!({ "open_badge": inbox.open_count(), "questions": list })
+
+        let unreadable = self.unreadable_ships(&inbox, now);
+        let ships_total = self.ships.len();
+        let badge_state = if unreadable.is_empty() {
+            "known"
+        } else if unreadable.len() >= ships_total.max(1) {
+            "unknown"
+        } else {
+            "partial"
+        };
+        let unknown_ships: Vec<Value> = unreadable
+            .iter()
+            .map(|u| {
+                json!({
+                    "instance_id": u.instance_id,
+                    "label": u.label,
+                    "health": u.health,
+                    "reason": u.reason,
+                    "last_seen_ms": u.last_seen_ms,
+                    "open_questions_last_known": u.open_last_known,
+                })
+            })
+            .collect();
+        let alerts = self.inbox_alerts(&inbox, &unreadable, &outbox, now);
+        let known = unreadable.is_empty();
+        json!({
+            // The fleet's pending total. Where a ship's own bridge vouched for its count
+            // that figure is used, because the console's received set is only a lower
+            // bound on it. Read it together with `badge_state` — a number alone is what
+            // caused the incident.
+            "open_badge": self.fleet_open_badge(&inbox),
+            // What this console has actually RECEIVED, for comparison with the above.
+            "open_badge_received": inbox.open_count(),
+            // False whenever ANY docked ship could not be read — the count is then a
+            // lower bound, not the fleet's pending total.
+            "open_badge_known": known,
+            // The same fact under the two names a consumer is most likely to test for.
+            // A badge that cannot be trusted must be obvious however it is read.
+            "unknown": !known,
+            "unreachable": unreadable.len(),
+            "badge_state": badge_state,
+            "ships_total": ships_total,
+            "ships_unreadable": unreadable.len(),
+            "unknown_ships": unknown_ships,
+            "alerts": alerts,
+            "pending_answers": outbox.snapshot(),
+            "questions": list,
+        })
+    }
+
+    /// The fleet-wide open-question total: each ship's own figure where its bridge
+    /// vouched for one, else what this console has received from it.
+    fn fleet_open_badge(&self, inbox: &FleetInbox) -> usize {
+        let mut total = 0usize;
+        let mut counted_ships = std::collections::HashSet::new();
+        for e in self.ships.iter() {
+            let s = e.value().lock().unwrap();
+            let console_count = Self::open_questions_for(inbox, &s);
+            total += authoritative_open(&s, console_count).unwrap_or(console_count);
+            counted_ships.insert(e.key().clone());
+        }
+        // Questions the console holds for a ship that is no longer docked (restored from
+        // disk before its ship came back) are still pending work and still counted.
+        total
+            + inbox
+                .active_sorted()
+                .iter()
+                .filter(|e| {
+                    e.question.is_open() && !counted_ships.contains(&e.question.instance_id)
+                })
+                .count()
+    }
+
+    /// Every docked ship whose Fleet-Inbox the console cannot currently vouch for.
+    ///
+    /// Takes the inbox by reference rather than locking it: the caller already holds that
+    /// lock, and `std::sync::Mutex` is not reentrant.
+    fn unreadable_ships(&self, inbox: &FleetInbox, now: i64) -> Vec<UnreadableShip> {
+        self.ships
+            .iter()
+            .filter_map(|e| {
+                let s = e.value().lock().unwrap();
+                let link = link_view(&s, now);
+                if link.inbox_known {
+                    return None;
+                }
+                Some(UnreadableShip {
+                    instance_id: e.key().clone(),
+                    label: ship_label(&s),
+                    health: link.health,
+                    reason: link.reason,
+                    last_seen_ms: link.last_seen_ms,
+                    open_last_known: Self::open_questions_for(inbox, &s),
+                    syncing: link.inbox_state == "syncing",
+                })
+            })
+            .collect()
+    }
+
+    /// OP-15 B6 — the console must SAY when it cannot know.
+    ///
+    /// Three things get an alert: a ship that cannot be read while it is known to be
+    /// holding questions (the operator is waiting on something we cannot deliver), a ship
+    /// that cannot be read at all (we cannot even tell whether it is holding questions —
+    /// the actual 2026-09-06 failure), and an answer the operator gave that the ship has
+    /// not taken. `syncing` is not alerted: it is a normal sub-3-second state on a fresh
+    /// link, and alerting it would train the operator to ignore the channel.
+    fn inbox_alerts(
+        &self,
+        inbox: &FleetInbox,
+        unreadable: &[UnreadableShip],
+        outbox: &AnswerOutbox,
+        now: i64,
+    ) -> Vec<Value> {
+        let mut alerts = Vec::new();
+        // THE SHIP SAYS IT HAS QUESTIONS THIS CONSOLE HAS NEVER RECEIVED. There is no other
+        // signal for this: the ship's replay is best-effort on its own side, so a failed
+        // read there leaves the console quietly short and confident. Now it is named.
+        for e in self.ships.iter() {
+            let (iid, label, missing) = {
+                let s = e.value().lock().unwrap();
+                (
+                    e.key().clone(),
+                    ship_label(&s),
+                    missing_question_ids(&s, inbox),
+                )
+            };
+            if missing.is_empty() {
+                continue;
+            }
+            let name = label.unwrap_or_else(|| iid.clone());
+            alerts.push(json!({
+                "kind": "questions_missing_from_console",
+                "severity": "high",
+                "instance_id": iid,
+                "ship": name,
+                "missing": missing.len(),
+                "missing_question_ids": missing,
+                "message": format!(
+                    "{name} reports {} question(s) open that this console has NEVER received: {}. The count shown comes from the ship, not from what arrived here — open the ship's XO if you need the text.",
+                    missing.len(),
+                    missing.join(", ")
+                ),
+            }));
+        }
+        // A ship whose link is UP and settled, but which has not re-sent questions this
+        // console is still holding. The ship's own replay is best-effort: its bridge reads
+        // its broker once at connect and, if that read fails, sends the console a roster
+        // and NO questions — no error, no retry, and the delta feed never re-sends what it
+        // has already sent. Keeping the questions is the safe half (the console never
+        // drops to a false zero); saying they are uncorroborated is the honest half.
+        for e in self.ships.iter() {
+            let (iid, label, up_at) = {
+                let s = e.value().lock().unwrap();
+                if !link_view(&s, now).inbox_known {
+                    continue; // already covered by the unreadable list
+                }
+                (e.key().clone(), ship_label(&s), s.stream_up_ms)
+            };
+            let Some(up_at) = up_at else { continue };
+            let carried = inbox.unconfirmed_for_ship(&iid, up_at);
+            if carried == 0 {
+                continue;
+            }
+            let name = label.unwrap_or_else(|| iid.clone());
+            alerts.push(json!({
+                "kind": "inbox_unconfirmed",
+                "severity": "routine",
+                "instance_id": iid,
+                "ship": name,
+                "unconfirmed": carried,
+                "message": format!(
+                    "{name} has not re-sent {carried} question(s) this console is still holding since its link came up {} ago. They are shown as pending because dropping them would be a false all-clear — but they may already be resolved on the ship.",
+                    human_ms(now.saturating_sub(up_at))
+                ),
+            }));
+        }
+        for u in unreadable.iter().filter(|u| !u.syncing) {
+            let name = u.label.clone().unwrap_or_else(|| u.instance_id.clone());
+            let quiet = u
+                .last_seen_ms
+                .map(|t| format!("{} ago", human_ms(now.saturating_sub(t))))
+                .unwrap_or_else(|| "never".into());
+            if u.open_last_known > 0 {
+                alerts.push(json!({
+                    "kind": "unreachable_with_pending",
+                    "severity": "high",
+                    "instance_id": u.instance_id,
+                    "ship": name,
+                    "open_questions_last_known": u.open_last_known,
+                    "message": format!(
+                        "{name} is UNREACHABLE and was last known to be holding {} question(s). \
+                         They cannot be answered from here until the link is back. \
+                         Last heard from {quiet}: {}",
+                        u.open_last_known, u.reason
+                    ),
+                }));
+            } else {
+                alerts.push(json!({
+                    "kind": "inbox_unknown",
+                    "severity": "high",
+                    "instance_id": u.instance_id,
+                    "ship": name,
+                    "message": format!(
+                        "{name} cannot be read, so this console CANNOT KNOW whether it has \
+                         questions pending — treat its count as unknown, not zero. \
+                         Last heard from {quiet}: {}",
+                        u.reason
+                    ),
+                }));
+            }
+        }
+        for p in outbox.all() {
+            alerts.push(json!({
+                "kind": "answer_undelivered",
+                "severity": if p.attempts > 3 { "high" } else { "routine" },
+                "instance_id": p.instance_id,
+                "question_id": p.question_id,
+                "attempts": p.attempts,
+                "message": format!(
+                    "an answer to {} has been queued for {} and not yet accepted by the ship ({} attempt(s){}) — it is NOT lost, it will be delivered when the ship answers",
+                    p.question_id,
+                    human_ms(now.saturating_sub(p.queued_at_ms)),
+                    p.attempts,
+                    if p.last_error.is_empty() { String::new() } else { format!(": {}", p.last_error) },
+                ),
+            }));
+        }
+        alerts
     }
 
     /// The OPEN questions (owned) for the digest render (S5.6).
@@ -604,6 +1844,13 @@ impl FleetManager {
 /// viewer sees `null` ("never reported"), not a bogus 0.
 fn summary_age_ms_at(generated_at: &str, now: i64) -> Option<i64> {
     rfc3339_to_ms(generated_at).map(|g| now.saturating_sub(g).max(0))
+}
+
+/// The current wall-clock time as RFC 3339 (the dock record's `docked_at`).
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| String::from("1970-01-01T00:00:00Z"))
 }
 
 /// Parse a ship summary's rfc3339 `generated_at` into epoch-ms (drives LIVE/STALE/DARK).
@@ -682,7 +1929,12 @@ async fn digest_task(manager: Arc<FleetManager>, mut poster: DigestPoster) {
         let pending = manager.digest_pending_owned();
         let refs: Vec<&Question> = pending.iter().collect();
         let now = now_ms();
-        let text = render_digest(&refs, now, &hhmm_utc(), ships, 0);
+        // OP-15: the digest is the operator's off-console view of the fleet inbox, so it
+        // must carry the same "I cannot know" that the console does — a Slack line
+        // reading "No questions pending" over an unreadable ship is the incident again,
+        // in the one place the operator is most likely to trust it unexamined.
+        let unreadable = manager.unreadable_count();
+        let text = render_digest(&refs, now, &hhmm_utc(), ships, 0, unreadable);
         let _ = poster.update(&text, now, true).await;
         let _ = poster.flush(now).await;
         let _ = poster.heartbeat(ships, refs.len()).await;
@@ -692,6 +1944,37 @@ async fn digest_task(manager: Arc<FleetManager>, mut poster: DigestPoster) {
 fn hhmm_utc() -> String {
     let d = time::OffsetDateTime::now_utc();
     format!("{:02}:{:02}", d.hour(), d.minute())
+}
+
+/// What happened to an answer the operator gave (OP-15 B1/B7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerOutcome {
+    /// The ship accepted it.
+    Delivered,
+    /// The ship could not take it right now. It is on disk in the outbox and the sweeper
+    /// will keep trying — this is a "not yet", never a loss.
+    Queued { reason: String, queued_at_ms: i64 },
+}
+
+/// Whether a rejection is worth retrying.
+///
+/// Retryable = a state that clears on its own: the link, the ship's broker, a pane guard.
+/// Not retryable = a decision that will read the same on every attempt (this console is
+/// view-scope, the credential is refused, the write needs a confirm). Queueing one of
+/// those would tell the operator their answer is on its way when it never will be — the
+/// same false reassurance OP-15 exists to remove, pointed the other way.
+fn is_retryable(r: &Rejection) -> bool {
+    matches!(
+        r,
+        Rejection::Transport(_)
+            | Rejection::BrokerUnreachable
+            | Rejection::NotReady
+            | Rejection::Paused
+            | Rejection::UserActive
+            | Rejection::ConsoleActive
+            | Rejection::InactiveController
+            | Rejection::OutsideControlWindow
+    )
 }
 
 /// Why an undock was refused (P1-server). Mapped to HTTP by `api_undock`.
@@ -774,15 +2057,53 @@ async fn poll_ship_health(
     ticker.tick().await; // consume the immediate first tick
     loop {
         ticker.tick().await;
-        let ok = matches!(
-            tokio::time::timeout(Duration::from_secs(5), adapter.identity()).await,
-            Ok(Ok(_))
-        );
+        // An AUTHENTICATED read, deliberately: an unauthenticated liveness check (a bare
+        // `/healthz`) can answer 200 from a ship whose credential we no longer hold or
+        // whose broker is gone, which is exactly how a console ends up rendering a
+        // confident "online" over data it cannot actually fetch (OP-15 B4).
+        let outcome = tokio::time::timeout(Duration::from_secs(5), adapter.identity()).await;
+        let err = match outcome {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some("timed out after 5 s".to_string()),
+        };
+        // Re-read the Mission summary on the same authenticated cadence.
+        //
+        // The summary used to arrive ONLY on the roster frame, which the bridge re-sends
+        // only when the roster actually changes — and which stops entirely while the
+        // ship's broker is down. So the console could hold a stamp from whenever the link
+        // last happened to speak and have no way to learn the ship's XO had gone quiet
+        // since. Pulling it here gives the freshness signal a second, independent path
+        // instead of resting on one push that can silently stop. A failed or empty read
+        // NEVER replaces what we have — a transient 404 must not erase a real summary
+        // (the same rule the bridge applies to its own inbox snapshot).
+        if err.is_none() {
+            if let Ok(Ok(Some(fresh))) =
+                tokio::time::timeout(Duration::from_secs(5), adapter.summary()).await
+            {
+                ship.lock().unwrap().summary = Some(fresh);
+            }
+        }
         let mut s = ship.lock().unwrap();
-        if ok {
-            s.failed_polls = 0;
-        } else {
-            s.failed_polls = s.failed_polls.saturating_add(1);
+        match err {
+            None => {
+                s.failed_polls = 0;
+                s.last_authed_ok_ms = Some(now_ms());
+                s.last_authed_err = None;
+            }
+            Some(e) => {
+                s.failed_polls = s.failed_polls.saturating_add(1);
+                s.last_authed_err = Some(e.clone());
+                let failed = s.failed_polls;
+                drop(s);
+                // Say it out loud EVERY time. The failure that started this was silent:
+                // the counter went up and nothing anywhere reported it.
+                tracing::warn!(
+                    failed_polls = failed,
+                    error = %e,
+                    "authenticated read of a docked ship FAILED — the console cannot see this ship"
+                );
+            }
         }
     }
 }
@@ -791,17 +2112,55 @@ async fn run_ship(
     ship: Arc<Mutex<ShipState>>,
     inbox: Arc<Mutex<FleetInbox>>,
     adapter: Arc<BridgeAdapter>,
+    on_inbox_change: Arc<dyn Fn() + Send + Sync>,
 ) {
     use crate::adapter::HarnessEvent as Ev;
     let mut stream = adapter.subscribe(&[]);
     while let Some(ev) = stream.next().await {
+        // EVERY event is evidence the link is delivering. Recorded before the match so no
+        // variant can be added later that forgets to refresh it.
+        ship.lock().unwrap().last_frame_ms = now_ms();
         match ev {
             Ev::Identity(id) => ship.lock().unwrap().identity = Some(*id),
             Ev::Summary(s) => ship.lock().unwrap().summary = s.map(|b| *b),
             Ev::Roster(r) => ship.lock().unwrap().roster = r,
-            Ev::Health(h) => ship.lock().unwrap().health = h,
+            Ev::Health(h) => {
+                let mut s = ship.lock().unwrap();
+                // A link-lost / unpaired stream event also ends the backfill window: the
+                // question set stops being corroborated by a live link at that moment.
+                if !matches!(h, Health::Online { .. }) {
+                    s.stream_up_ms = None;
+                }
+                s.health = h;
+            }
+            // OP-15 B2: a fresh connection. The bridge answers it with the ship's CURRENT
+            // full state — including every question it still holds — so anything raised
+            // while this console was disconnected lands right here. `stream_up_ms` dates
+            // that window; until it settles the ship's inbox reads `syncing`, never `0`.
+            Ev::StreamUp { generation } => {
+                let mut s = ship.lock().unwrap();
+                s.stream_up_ms = Some(now_ms());
+                s.health = Health::Online {
+                    rtt_ms: s.rtt_ms,
+                    path: crate::model::LinkPath::Direct,
+                };
+                let ep = s.endpoint.clone();
+                drop(s);
+                tracing::info!(endpoint = %ep, generation, "flag-wire link up — reading the ship's pending questions");
+            }
+            Ev::ShipInbox(b) => ship.lock().unwrap().ship_inbox = Some(*b),
+            Ev::Pong { rtt_ms } => {
+                let mut s = ship.lock().unwrap();
+                s.last_pong_ms = Some(now_ms());
+                s.rtt_ms = rtt_ms;
+            }
             Ev::Question { event, question } => {
-                inbox.lock().unwrap().apply(event, *question);
+                let id = question.id.clone();
+                let transition = inbox.lock().unwrap().apply(event, *question, now_ms());
+                // Persist immediately: a question that reached the console but not the
+                // disk would vanish on the next restart — the hole this closes.
+                on_inbox_change();
+                tracing::info!(question = %id, ?event, ?transition, "fleet inbox updated");
             }
             // S6 Stage 2a: fold the per-worker output + bus events into the drill-in feed
             // (these were dropped before). Resolve the pane's display label from the live
@@ -835,6 +2194,21 @@ async fn run_ship(
             Ev::Bus(ev) => ship.lock().unwrap().activity.push_bus(ev),
             _ => {}
         }
+    }
+    // The subscription ended for good (a revoked credential — `subscribe` deliberately
+    // does not retry that). Nothing used to notice: the task simply completed, the ship
+    // stayed on the wall, and its card kept rendering whatever the last frame said while
+    // its question feed was permanently dead. Record it in the state the card is derived
+    // from, and say so.
+    {
+        let mut s = ship.lock().unwrap();
+        s.stream_up_ms = None;
+        let ep = s.endpoint.clone();
+        drop(s);
+        tracing::error!(
+            endpoint = %ep,
+            "the flag-wire subscription for a docked ship has ENDED — this console will receive no further questions from it until it is re-docked"
+        );
     }
 }
 
@@ -1282,13 +2656,38 @@ struct AnswerBody {
     option_key: Option<u8>,
 }
 
+/// `POST /api/questions/:id/answer`.
+///
+/// `200 {"ok":true,"delivered":true}` — the ship took it.
+/// `202 {"ok":true,"delivered":false,"queued":true,"reason":…}` — the ship could not be
+/// reached, so the answer is in the durable outbox and will be retried (OP-15 B1). A 202
+/// rather than a 200 so a client can tell "accepted" from "delivered" without guessing,
+/// and rather than an error because the answer is NOT lost.
+/// Anything else is a real refusal and keeps the existing error contract.
 async fn api_answer(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<AnswerBody>,
 ) -> Response {
     match state.manager.answer(&id, &body.text, body.option_key).await {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(AnswerOutcome::Delivered) => {
+            Json(json!({"ok": true, "delivered": true, "queued": false})).into_response()
+        }
+        Ok(AnswerOutcome::Queued {
+            reason,
+            queued_at_ms,
+        }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "delivered": false,
+                "queued": true,
+                "reason": reason,
+                "queued_at_ms": queued_at_ms,
+                "message": "the ship could not be reached — your answer is saved and will be delivered when it comes back",
+            })),
+        )
+            .into_response(),
         // An unknown/expired question is 400; a question whose ship is gone is the 404
         // `unknown ship` contract; a view-scope refusal is 403.
         Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
@@ -1502,6 +2901,23 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
         FleetManager::new(cfg.dir.clone(), cfg.client_id.clone())
             .with_poll_interval(Duration::from_millis(cfg.poll_interval_ms)),
     );
+    // Durable inbox (OP-15 B3) — BEFORE the docks, so a ship that reconnects immediately
+    // re-confirms questions the console is already holding rather than racing an empty
+    // set. A restart must never reset the fleet's pending work to "nothing pending".
+    let (restored_questions, restored_answers) = manager.restore_inbox();
+    tracing::info!(
+        questions = restored_questions,
+        answers = restored_answers,
+        "fleet inbox restored"
+    );
+
+    // Durable docks (decision-4 / DoD-3): re-dock every ship recorded in peers.json so a
+    // restart never loses the operator's dock; unreachable ships keep retrying in the background.
+    let restored = manager.restore_peers();
+    tracing::info!(peers = %manager.peers_path().display(), restored, "docked-ship records loaded");
+
+    // OP-15 B1/B6 — the answer sweeper and the alarm.
+    manager.start_background();
 
     // Digest poster (S5.6) — runs only when Slack is configured (token + channels).
     let slack = Slack::load(&cfg.dir);

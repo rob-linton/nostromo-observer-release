@@ -85,6 +85,26 @@ pub enum HarnessEvent {
         event: crate::inbox::QuestionEvent,
         question: Box<crate::inbox::Question>,
     },
+    /// The flag-wire link just came UP on a fresh WebSocket (OP-15 B2). The bridge's
+    /// `send_initial` answers a new connection with the ship's CURRENT full state —
+    /// roster, identity, summary and **every question the ship still holds** — so this
+    /// event marks the start of the backfill window: anything raised while the link was
+    /// down arrives immediately after it. `generation` counts connections on this
+    /// subscription, so a consumer can tell a reconnect from the first connect.
+    StreamUp {
+        generation: u64,
+    },
+    /// The ship's own account of its inbox, off the roster frame (OP-15 #348). The
+    /// console's own question set is what it has RECEIVED; this is what the ship SAYS is
+    /// pending. When they disagree the console is missing something, and can now say so.
+    ShipInbox(Box<crate::inbox::ShipInbox>),
+    /// A heartbeat round-trip completed (`ping` → `pong`). Distinct from "the socket is
+    /// open": a black-holed TCP connection stays open forever and delivers nothing, which
+    /// is exactly how a console can sit for 47 minutes rendering a confident `online`
+    /// over data it has not refreshed. A `Pong` is proof the ship is ANSWERING.
+    Pong {
+        rtt_ms: u32,
+    },
 }
 
 /// Options on an `input()` send. Mirrors the broker `InputBody` (§9.4.2 H7):

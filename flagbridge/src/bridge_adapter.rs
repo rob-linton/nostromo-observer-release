@@ -95,6 +95,18 @@ pub struct BridgeConfig {
     /// `https`, the adapter dials over TLS with a rustls config pinned to it
     /// (`crate::tls::pinned_client_config`), enforcing `sha256(SPKI)[:n] == pin`.
     pub pin: Vec<u8>,
+    /// How often the subscription sends a flag-wire `{"t":"ping"}` (OP-15 B4). The bridge
+    /// answers `{"t":"pong","ts":…}` echoing our stamp, so this both measures RTT and
+    /// proves the link is still ANSWERING rather than merely open.
+    pub heartbeat_every: Duration,
+    /// Drop and re-dial after this long with NO inbound frame of any kind, **once the
+    /// ship has proven it answers heartbeats**. A wedged half-open TCP connection is
+    /// otherwise indistinguishable from a quiet ship, and the console goes blind.
+    pub idle_limit: Duration,
+    /// The same limit for a ship that has never answered a heartbeat (an older bridge
+    /// with no `ping` handler). Much longer, because on such a ship total silence is not
+    /// evidence of a fault — we must not flap a healthy legacy link.
+    pub silent_limit: Duration,
 }
 
 impl BridgeConfig {
@@ -112,6 +124,9 @@ impl BridgeConfig {
             backoff: BackoffConfig::default(),
             verify_pin: true,
             pin: Vec::new(),
+            heartbeat_every: Duration::from_secs(20),
+            idle_limit: Duration::from_secs(60),
+            silent_limit: Duration::from_secs(600),
         }
     }
 }
@@ -195,14 +210,20 @@ impl BridgeAdapter {
         path: &str,
     ) -> Result<Option<T>, AdapterError> {
         let cred = self.credential().ok_or(AdapterError::NotConnected)?;
+        let url = self.url(path);
+        let bearer = nkc1_bearer(&cred);
         let resp = self
             .http
-            .get(self.url(path))
-            .bearer_auth(nkc1_bearer(&cred))
+            .get(&url)
+            .bearer_auth(&bearer)
             .send()
             .await
-            .map_err(|e| AdapterError::Transport(e.to_string()))?;
-        match resp.status().as_u16() {
+            .map_err(|e| {
+                tracing::warn!(url = %url, bearer = %redact_bearer(&bearer), error = %e, "ship GET transport error");
+                AdapterError::Transport(e.to_string())
+            })?;
+        let status = resp.status().as_u16();
+        match status {
             200 => {
                 let body = resp
                     .bytes()
@@ -216,8 +237,19 @@ impl BridgeAdapter {
                     .map_err(|e| AdapterError::Decode(e.to_string()))
             }
             204 | 404 => Ok(None),
-            401 => Err(AdapterError::Unauthorized),
-            s => Err(AdapterError::Transport(format!("status {s}"))),
+            401 => {
+                // Diagnostic (2026-09-06): the ship REFUSED the console's credential — log
+                // exactly what was sent (redacted) and what the ship said, so a refusal is
+                // never silent again.
+                let body = resp.text().await.unwrap_or_default();
+                tracing::warn!(url = %url, status, bearer = %redact_bearer(&bearer), ship_says = %body.chars().take(200).collect::<String>(), "ship refused the console credential (401)");
+                Err(AdapterError::Unauthorized)
+            }
+            s => {
+                let body = resp.text().await.unwrap_or_default();
+                tracing::warn!(url = %url, status = s, bearer = %redact_bearer(&bearer), ship_says = %body.chars().take(200).collect::<String>(), "ship GET failed");
+                Err(AdapterError::Transport(format!("status {s}")))
+            }
         }
     }
 }
@@ -235,6 +267,17 @@ fn now_ms() -> i64 {
 /// used on `/pair`, whose body carries the bare hex `cred` (broker hex-decodes it).
 fn nkc1_bearer(cred: &Secret) -> String {
     format!("nkc1_{}", cred.expose())
+}
+
+/// A log-safe rendering of a bearer: the scheme prefix, the first 4 hex chars and the
+/// length — enough to tell WHICH credential was presented, never enough to replay it.
+fn redact_bearer(bearer: &str) -> String {
+    let hexpart = bearer.strip_prefix("nkc1_").unwrap_or(bearer);
+    format!(
+        "nkc1_{}…({} hex chars)",
+        hexpart.chars().take(4).collect::<String>(),
+        hexpart.len()
+    )
 }
 
 /// Map a guard-rejection body to a typed [`Rejection`] (the broker's frozen reason
@@ -315,12 +358,16 @@ fn convert(
             broker,
             identity,
             summary,
+            inbox,
         } => {
             if let Some(id) = identity {
                 out.push(HarnessEvent::Identity(id));
             }
             if let Some(s) = summary {
                 out.push(HarnessEvent::Summary(Some(s)));
+            }
+            if let Some(i) = inbox {
+                out.push(HarnessEvent::ShipInbox(i));
             }
             out.push(HarnessEvent::Roster(panes));
             if broker.eq_ignore_ascii_case("offline") {
@@ -350,12 +397,21 @@ fn convert(
             });
         }
         Envelope::Question { event, question } => {
-            // Drop an unknown event value rather than crash the stream (§9.8 T5).
-            if let Some(ev) = crate::inbox::QuestionEvent::parse(&event) {
-                out.push(HarnessEvent::Question {
+            // Drop an unknown event value rather than crash the stream (§9.8 T5) — but
+            // SAY SO. This used to be a silent `if let`, so a newer ship emitting an
+            // event verb this console does not model (say `reopened`) had its question
+            // discarded with no trace anywhere. A dropped question must always leave a
+            // mark; an operator chasing a missing question needs this line.
+            match crate::inbox::QuestionEvent::parse(&event) {
+                Some(ev) => out.push(HarnessEvent::Question {
                     event: ev,
                     question,
-                });
+                }),
+                None => tracing::warn!(
+                    event = %event,
+                    question = %question.id,
+                    "DROPPED a fleet question: this console does not understand the event verb the ship used — it may be running newer software"
+                ),
             }
         }
         Envelope::Bus { ev } => out.push(HarnessEvent::Bus(ev)),
@@ -405,19 +461,46 @@ impl HarnessAdapter for BridgeAdapter {
             "client_label": self.cfg.client_label,
             "client_version": self.cfg.client_version,
         });
+        let pair_url = self.url("/pair");
+        tracing::info!(
+            url = %pair_url,
+            client_id = %rec.client_id,
+            client_label = %self.cfg.client_label,
+            cred = %redact_bearer(&nkc1_bearer(&rec.credential)),
+            pin_bytes = rec.pin.len(),
+            pinned_tls = self.cfg.verify_pin || !rec.pin.is_empty(),
+            "presenting the docking-code credential to the ship (POST /pair)"
+        );
         let resp = self
             .http
-            .post(self.url("/pair"))
+            .post(&pair_url)
             .json(&body)
             .send()
             .await
-            .map_err(|e| ConnectError::Transport(e.to_string()))?;
+            .map_err(|e| {
+                tracing::warn!(url = %pair_url, error = %e, "POST /pair transport error (pin/TLS or unreachable)");
+                ConnectError::Transport(e.to_string())
+            })?;
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
+        if status != 200 {
+            // Diagnostic (2026-09-06): the ship's answer to the docking code, verbatim (no secret in it)
+            tracing::warn!(url = %pair_url, status, ship_says = %text.chars().take(300).collect::<String>(), "ship REFUSED the docking code at /pair");
+        }
         match status {
             200 => {
                 let v: serde_json::Value =
                     serde_json::from_str(&text).map_err(|e| ConnectError::Decode(e.to_string()))?;
+                tracing::info!(
+                    url = %pair_url,
+                    ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
+                    scope = v.get("scope").and_then(|x| x.as_str()).unwrap_or("?"),
+                    first_bind = v.get("first_bind").and_then(|x| x.as_bool()),
+                    bound_client_id = v.get("client_id").and_then(|x| x.as_str()).unwrap_or("?"),
+                    instance_id = v.get("identity").and_then(|i| i.get("instance_id")).and_then(|x| x.as_str()).unwrap_or("?"),
+                    expires_at = v.get("expires_at").and_then(|x| x.as_i64()),
+                    "ship ACCEPTED the docking code (/pair 200)"
+                );
                 let instance_id = v
                     .get("identity")
                     .and_then(|i| i.get("instance_id"))
@@ -465,12 +548,24 @@ impl HarnessAdapter for BridgeAdapter {
         // default); a non-empty list narrows this connection to those panes via a
         // `sub` frame, re-sent on each reconnect (the XO WALL "controllers only").
         // Only snap/out are filtered; the control plane is always delivered.
+        //
+        // OP-15 B2/B4 — the subscription is HEARTBEATED. Before this, the inner read loop
+        // awaited `ws.next()` with no timeout, so a half-open TCP connection (no FIN, no
+        // RST, no bytes — a NAT/WireGuard drop, a peer reboot) parked the console forever:
+        // no reconnect, no replay, no link-lost event, and the ship's card kept rendering
+        // whatever it last knew. Now every `heartbeat_every` we send `{"t":"ping"}`; the
+        // bridge answers `{"t":"pong","ts":…}` echoing our stamp. Silence past the limit
+        // drops the socket, which re-dials and pulls the ship's FULL current question set
+        // down again (the bridge's `send_initial` replays it) — that is the backfill.
         let ws_url = format!("{}/ws", self.cfg.base_ws);
         let backoff_cfg = self.cfg.backoff;
         let credential = self.credential();
         let instance_id = self.instance_id();
         let sub_ids: Vec<String> = panes.iter().map(|p| p.pane_id.clone()).collect();
         let tls = self.tls.clone();
+        let heartbeat_every = self.cfg.heartbeat_every;
+        let idle_limit = self.cfg.idle_limit;
+        let silent_limit = self.cfg.silent_limit;
 
         stream! {
             let Some(cred) = credential else {
@@ -481,26 +576,78 @@ impl HarnessAdapter for BridgeAdapter {
             let bearer = nkc1_bearer(&cred);
             let mut cursors: HashMap<String, u64> = HashMap::new();
             let mut backoff = backoff_cfg.base;
+            let mut generation: u64 = 0;
+            // Set the first time this ship answers a heartbeat. Until then we hold the
+            // link open far longer on silence, so an older bridge with no `ping` handler
+            // is never flapped by a check it cannot satisfy.
+            let mut answers_heartbeat = false;
             loop {
                 match ws_connect(&ws_url, &bearer, tls.clone()).await {
-                    Ok(mut ws) => {
+                    Ok(ws) => {
                         backoff = backoff_cfg.base; // reset on a good connection
+                        generation = generation.saturating_add(1);
+                        // Split so the heartbeat can WRITE while the read half is parked
+                        // in `select!` — one `&mut ws` could not do both.
+                        let (mut tx, mut rx) = ws.split();
+                        // The backfill window opens here: the bridge answers a new
+                        // connection with the ship's whole current state.
+                        yield HarnessEvent::StreamUp { generation };
                         // Narrow the pane-output subscription if asked (empty = all).
                         if !sub_ids.is_empty() {
                             let frame = json!({ "t": "sub", "panes": sub_ids }).to_string();
-                            let _ = ws.send(WsMessage::Text(frame)).await;
+                            let _ = tx.send(WsMessage::Text(frame)).await;
                         }
-                        while let Some(msg) = ws.next().await {
-                            match msg {
-                                Ok(WsMessage::Text(t)) => {
-                                    if let Some(env) = Envelope::parse(&t) {
-                                        let mut evs = Vec::new();
-                                        convert(env, &instance_id, &mut cursors, &mut evs);
-                                        for ev in evs { yield ev; }
+                        let mut hb = tokio::time::interval(heartbeat_every);
+                        hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        hb.tick().await; // consume the immediate first tick
+                        let mut last_inbound = now_ms();
+                        let mut ping_sent_at: i64 = 0;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                msg = rx.next() => {
+                                    match msg {
+                                        Some(Ok(WsMessage::Text(t))) => {
+                                            last_inbound = now_ms();
+                                            if let Some(env) = Envelope::parse(&t) {
+                                                if let Envelope::Pong { ts } = env {
+                                                    answers_heartbeat = true;
+                                                    // The bridge echoes our stamp, so this
+                                                    // is a true round trip, not a guess.
+                                                    let sent = ts.unwrap_or(ping_sent_at);
+                                                    let rtt = last_inbound.saturating_sub(sent).clamp(0, u32::MAX as i64) as u32;
+                                                    yield HarnessEvent::Pong { rtt_ms: rtt };
+                                                    continue;
+                                                }
+                                                let mut evs = Vec::new();
+                                                convert(env, &instance_id, &mut cursors, &mut evs);
+                                                for ev in evs { yield ev; }
+                                            }
+                                        }
+                                        // Binary / WS-protocol control frames are not fleet
+                                        // events, but they ARE proof the peer is alive.
+                                        Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                                        Some(Ok(_)) => { last_inbound = now_ms(); }
                                     }
                                 }
-                                Ok(WsMessage::Close(_)) | Err(_) => break,
-                                _ => {}
+                                _ = hb.tick() => {
+                                    let limit = if answers_heartbeat { idle_limit } else { silent_limit };
+                                    let quiet_for = now_ms().saturating_sub(last_inbound);
+                                    if quiet_for >= limit.as_millis() as i64 {
+                                        tracing::warn!(
+                                            url = %ws_url,
+                                            quiet_ms = quiet_for,
+                                            answers_heartbeat,
+                                            "flag-wire link has gone silent — dropping it to re-dial and re-read the ship"
+                                        );
+                                        break;
+                                    }
+                                    ping_sent_at = now_ms();
+                                    let frame = json!({ "t": "ping", "ts": ping_sent_at }).to_string();
+                                    if tx.send(WsMessage::Text(frame)).await.is_err() {
+                                        break; // the write half is gone — re-dial
+                                    }
+                                }
                             }
                         }
                         // Socket dropped → link lost; reconnect after backoff.

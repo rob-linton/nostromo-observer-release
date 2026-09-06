@@ -83,7 +83,37 @@ pub fn render_digest(
     updated_hhmm: &str,
     total_ship_count: usize,
     attention_count: usize,
+    unreadable_ships: usize,
 ) -> String {
+    // OP-15 B5/B6 — "No questions pending" is a CLAIM about the whole fleet, and the
+    // console may not be entitled to make it. On 2026-09-06 this line was posted while a
+    // ship the console had not read in 47 minutes was holding a live question: an empty
+    // list rendered as an all-clear. When any ship cannot be read the digest now says so
+    // FIRST, and never says "no questions pending".
+    if unreadable_ships > 0 {
+        let seen = if pending.is_empty() {
+            "none visible".to_string()
+        } else {
+            format!("{} visible", pending.len())
+        };
+        let mut out = format!(
+            "⚠️ *PENDING QUESTIONS UNKNOWN* — {unreadable_ships} of {total_ship_count} ships cannot be read, so this is NOT an all-clear · {seen} · updated {updated_hhmm} by Flag Bridge"
+        );
+        for q in pending.iter().take(MAX_LINES) {
+            out.push('\n');
+            out.push_str(&digest_line(q, now_ms));
+        }
+        if pending.len() > MAX_LINES {
+            out.push_str(&format!(
+                "\n+{} more on the console",
+                pending.len() - MAX_LINES
+            ));
+        }
+        if out.chars().count() > HARD_CAP {
+            out = take_chars(&out, HARD_CAP);
+        }
+        return out;
+    }
     if pending.is_empty() {
         return format!(
             "No questions pending · {total_ship_count} ships · {attention_count} need attention (see console) · updated {updated_hhmm}"
@@ -110,7 +140,12 @@ pub fn render_digest(
 /// Whether a pinned message's text is (probably) our own digest — used to re-find
 /// it after a restart via `pins.list` (§9.6.1).
 fn is_digest_message(text: &str) -> bool {
-    text.contains("questions pending") || text.contains("digest paused")
+    // "PENDING QUESTIONS UNKNOWN" contains neither of the original markers, so it is
+    // matched explicitly — otherwise a restart while the fleet is unreadable would fail
+    // to re-find the pinned message and post a second one.
+    text.contains("questions pending")
+        || text.contains("digest paused")
+        || text.contains("PENDING QUESTIONS UNKNOWN")
 }
 
 /// Posts and maintains the single pinned digest message, coalescing edits and
@@ -280,7 +315,7 @@ mod tests {
 
     #[test]
     fn empty_digest_says_none_pending() {
-        let out = render_digest(&[], 0, "14:12", 7, 2);
+        let out = render_digest(&[], 0, "14:12", 7, 2, 0);
         assert_eq!(
             out,
             "No questions pending · 7 ships · 2 need attention (see console) · updated 14:12"
@@ -298,7 +333,7 @@ mod tests {
         );
         let b = q("KANE-q9", "KANE", Severity::Routine, 0, "split the PR?");
         let now = 38 * 60_000;
-        let out = render_digest(&[&a, &b], now, "14:12", 3, 1);
+        let out = render_digest(&[&a, &b], now, "14:12", 3, 1, 0);
         assert!(
             out.starts_with("*2 questions pending* across 2 ships · updated 14:12 by Flag Bridge")
         );
@@ -309,7 +344,7 @@ mod tests {
     fn lines_are_capped_at_160_chars() {
         let long = "x".repeat(400);
         let a = q("DALLAS-q1", "DALLAS", Severity::High, 0, &long);
-        let out = render_digest(&[&a], 0, "00:00", 1, 0);
+        let out = render_digest(&[&a], 0, "00:00", 1, 0, 0);
         let line = out.lines().nth(1).unwrap();
         assert!(
             line.chars().count() <= 160,
@@ -328,7 +363,7 @@ mod tests {
             .map(|i| q(&format!("S-q{i}"), "S", Severity::Routine, i, "hi"))
             .collect();
         let refs: Vec<&Question> = qs.iter().collect();
-        let out = render_digest(&refs, 100, "00:00", 5, 0);
+        let out = render_digest(&refs, 100, "00:00", 5, 0, 0);
         // header + 15 lines + "+10 more"
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 1 + 15 + 1);
@@ -342,7 +377,7 @@ mod tests {
             .map(|i| q(&format!("S-q{i}"), "S", Severity::Routine, i, &long))
             .collect();
         let refs: Vec<&Question> = qs.iter().collect();
-        let out = render_digest(&refs, 0, "00:00", 1, 0);
+        let out = render_digest(&refs, 0, "00:00", 1, 0, 0);
         assert!(out.chars().count() <= 3_800);
     }
 
@@ -353,5 +388,40 @@ mod tests {
         p.last_edit_ms = 10_000;
         assert!(!p.should_edit(12_000), "within 5 s window → coalesced");
         assert!(p.should_edit(15_000), "after 5 s → editable");
+    }
+
+    #[test]
+    fn an_unreadable_ship_never_renders_as_an_all_clear() {
+        // OP-15 B5/B6: the exact 2026-09-06 shape — nothing visible, but a ship the
+        // console cannot read. Saying "No questions pending" here is the incident.
+        let out = render_digest(&[], 0, "22:33", 3, 0, 1);
+        assert!(
+            !out.contains("No questions pending"),
+            "must not claim an all-clear it cannot support: {out}"
+        );
+        assert!(out.contains("UNKNOWN"), "says it cannot know: {out}");
+        assert!(
+            out.contains("1 of 3 ships cannot be read"),
+            "names the gap: {out}"
+        );
+        assert!(
+            is_digest_message(&out),
+            "still re-findable as our pinned digest"
+        );
+    }
+
+    #[test]
+    fn visible_questions_still_listed_when_other_ships_are_unreadable() {
+        let a = q("DALLAS-q1", "DALLAS", Severity::High, 0, "merge #6931?");
+        let out = render_digest(&[&a], 1_000, "22:33", 4, 0, 2);
+        assert!(out.contains("UNKNOWN"), "the caveat leads: {out}");
+        assert!(out.contains("1 visible"), "counts what it can see: {out}");
+        assert!(out.contains("DALLAS-q1"), "and still lists it: {out}");
+    }
+
+    #[test]
+    fn a_fully_readable_fleet_keeps_the_plain_all_clear() {
+        let out = render_digest(&[], 0, "14:12", 7, 2, 0);
+        assert!(out.starts_with("No questions pending"), "{out}");
     }
 }

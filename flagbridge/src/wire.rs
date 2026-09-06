@@ -46,6 +46,12 @@ pub enum Envelope {
         identity: Option<Box<Identity>>,
         #[serde(default)]
         summary: Option<Box<Summary>>,
+        /// The ship's own account of its Fleet Inbox (OP-15 ship side, #348): how many
+        /// questions are open on the ship RIGHT NOW and whether the bridge could actually
+        /// read them. Absent on an older bridge, which is why it is optional — the
+        /// console then falls back to counting what it has received.
+        #[serde(default)]
+        inbox: Option<Box<crate::inbox::ShipInbox>>,
     },
     Snap {
         id: String,

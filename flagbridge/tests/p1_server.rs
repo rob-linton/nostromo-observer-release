@@ -52,6 +52,15 @@ const DOCUMENTED_SHIP_FIELDS: &[&str] = &[
     "steps",
     "crew",
     "open_questions",
+    // OP-15 — the fields that keep "I cannot see" from rendering as "nothing pending".
+    "open_questions_known",
+    "open_questions_last_known",
+    "inbox_state",
+    "pending_answers",
+    "stale",
+    "reachable",
+    "link_reason",
+    "last_seen_ms",
 ];
 const DOCUMENTED_HEALTH: &[&str] = &["online", "degraded", "link-lost", "unpaired"];
 const DOCUMENTED_XO: &[&str] = &[
@@ -94,11 +103,21 @@ async fn ship_ws(State(cfg): State<ShipCfg>, up: WebSocketUpgrade) -> Response {
         cfg.ws_live.fetch_add(1, Ordering::SeqCst);
         let _guard = LiveGuard(cfg.ws_live.clone());
         if cfg.reports {
+            // A summary stamped a few seconds ago: `summary_age_ms` is a positive number
+            // (what this test asserts) AND the ship is genuinely current. A hardcoded past
+            // date used to serve both purposes, but since OP-15 a ship whose XO has not
+            // reported for over three `/tick` cadences reads `degraded`, not `online` —
+            // and this fixture is meant to be the HEALTHY ship.
+            let generated_at = time::OffsetDateTime::now_utc()
+                - time::Duration::seconds(5);
+            let generated_at = generated_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("rfc3339");
             let roster = json!({
                 "t": "roster", "broker": "online",
                 "identity": { "instance_id": cfg.iid, "login": "operator2", "hostname": "reviewnode", "callsign": cfg.callsign },
                 "summary": {
-                    "generated_at": "2026-09-04T12:00:00+10:00",
+                    "generated_at": generated_at,
                     "plan": {
                         // COMPLETE + a ready controller pane → the `plan-done` XO state.
                         "loaded": true, "name": "NOSTROMO Flag Bridge", "state": "COMPLETE",
@@ -260,6 +279,22 @@ async fn wait_ws_live(ship: &Ship, n: usize) {
 }
 
 /// Serve the REAL console router over loopback; returns the base URL.
+/// Wait until a ship's card reports an authoritative inbox (`inbox_state == "live"`).
+/// A fresh link reads `syncing` for a short settle window; asserting a count before that is
+/// asserting against a number the console has explicitly declined to vouch for.
+async fn wait_inbox_live(mgr: &Arc<FleetManager>, iid: &str) {
+    for _ in 0..120 {
+        let fleet = mgr.fleet_snapshot();
+        if let Some(c) = ships(&fleet).into_iter().find(|s| s["instance_id"] == iid) {
+            if c["inbox_state"] == "live" {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("ship {iid} never reached inbox_state=live");
+}
+
 async fn serve(mgr: Arc<FleetManager>) -> String {
     let auth = Arc::new(Auth::new("sekret".into()));
     let router = app(mgr, auth);
@@ -354,10 +389,28 @@ fn assert_card_shape(s: &Value, what: &str) {
         DOCUMENTED_XO.contains(&xo),
         "{what}: xo {xo:?} is not one of the documented values {DOCUMENTED_XO:?}"
     );
-    // Counts, not arrays (the drill-in carries the full `crew_panes` roster).
+    // A count, or `null` when the console cannot currently vouch for it (OP-15 B5) —
+    // never an array. `null` is only legal alongside `open_questions_known:false`, so the
+    // two can never disagree, and `open_questions_last_known` always carries the figure.
+    if s["open_questions"].is_null() {
+        assert_eq!(
+            s["open_questions_known"], false,
+            "{what}: a null open_questions must be declared unknown, not silently absent"
+        );
+        assert_ne!(
+            s["inbox_state"], "live",
+            "{what}: an unknown count must not claim a live inbox"
+        );
+    } else {
+        assert!(
+            s["open_questions"].is_u64(),
+            "{what}: open_questions is a count or null"
+        );
+        assert_eq!(s["open_questions_known"], true, "{what}: a count is known");
+    }
     assert!(
-        s["open_questions"].is_u64(),
-        "{what}: open_questions is a count"
+        s["open_questions_last_known"].is_u64(),
+        "{what}: the last figure the console could stand behind is always present"
     );
     assert!(s["crew"].is_u64(), "{what}: crew is a count");
     assert!(s["identified"].is_boolean(), "{what}: identified is a bool");
@@ -398,6 +451,11 @@ async fn ship_shape_has_every_documented_field_on_both_routes() {
     assert_eq!(dock(&mgr, b.endpoint.clone(), "DALLAS-NICK").await, IID_B);
     wait_roster(&mgr, IID_A).await;
     wait_open_questions(&mgr, 1).await;
+    // OP-15: a freshly-connected link is `syncing`, not `live` — the ship's replay is still
+    // arriving and an empty/partial set there is not evidence of an empty inbox. The card
+    // only claims `online` + a trustworthy count once that window has settled.
+    wait_inbox_live(&mgr, IID_A).await;
+    wait_inbox_live(&mgr, IID_B).await;
 
     let fleet = mgr.fleet_snapshot();
     let all = ships(&fleet);
