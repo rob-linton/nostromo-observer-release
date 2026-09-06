@@ -1,11 +1,12 @@
-// app.js — the Flag Bridge console: ONE unified full-bleed dashboard (OP-6, matching the
-// validated mockup). The FLEET WALL (ship cards) + the DRILL-IN panel are both always visible
-// in the left column; the FLEET INBOX + DOCK + ROSTER fill the right aside; SETTINGS is a
-// dismissable modal (never pinned to the page). Keyed to the real /api/fleet, /api/questions,
-// /api/ships/:id data. All colour comes from the [data-theme] token seam (crt/lcars/light/dark).
+// app.js — the Flag Bridge console: ONE unified full-bleed dashboard (OP-6) on the [data-theme]
+// token seam. P1 (ux-spec §5, §9.2 C2–C6, §9.4 items 1–3): the console never lies about itself
+// (derived liveness + backoff + pause-hidden), never destroys the operator's hands (keyed poll
+// reconcile — a card holding focus, a user-chosen radio or typed text is never rebuilt), every
+// submit ends in an explicit result (pending / ANSWERED / inline error / CONFIRM second press),
+// a 404 never renders a phantom ship, and the wall ranks by attention in labelled groups.
 
 import { rankFleet } from './ranking.mjs';
-import { renderList } from './questions.mjs';
+import { renderList, needsConfirm, confirmText } from './questions.mjs';
 import { DockFlow } from './dock.mjs';
 import { missionModel, progressBar } from './mission.mjs';
 import { activityModel, trafficModel } from './activity.mjs';
@@ -15,51 +16,95 @@ import { deviceMode } from './phone.mjs';
 
 const VISIBLE_ACTIVITY = 40;
 const VISIBLE_BUS = 25;
+const POLL_MS = 2000;
+const POLL_MAX_MS = 15000;
+const STALE_AFTER_S = 8;
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-
 const fmtBar = (pb) => (pb && typeof pb === 'object' ? `${pb.done ?? '?'}/${pb.total ?? '?'}` : String(pb ?? '—'));
+const hhmm = (ms) => {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+};
 
+// ---- (C3) api(): an explicit error contract. 2xx → the parsed body; non-2xx / network error →
+// {ok:false,status,error}. Callers test `failed(res)` and RENDER the failure — never silent.
 async function api(url, opts) {
-  const r = await fetch(url, opts);
-  if (r.status === 401) {
-    location.href = '/login';
-    return null;
+  try {
+    const r = await fetch(url, opts);
+    if (r.status === 401) {
+      location.href = `/login?reason=expired&next=${encodeURIComponent(location.pathname)}`;
+      return { ok: false, status: 401, error: 'session expired' };
+    }
+    let body = null;
+    try {
+      body = await r.json();
+    } catch (_) {
+      body = null;
+    }
+    if (!r.ok) {
+      // w2's `/api/ships/:id` 404 is `{ok:false,status:404,error}`; older bodies carry `error` only.
+      return { ok: false, status: r.status, error: (body && (body.error || body.message)) || r.statusText || `HTTP ${r.status}` };
+    }
+    return body;
+  } catch (e) {
+    return { ok: false, status: 0, error: String((e && e.message) || e || 'network error') };
   }
-  return r.json().catch(() => null);
 }
+const failed = (res) => !res || res.ok === false;
+const failText = (res) => (res && res.status ? `HTTP ${res.status}` : (res && res.error) || 'network error');
 
 const shipLabel = (s) => s.callsign || s.nickname || s.endpoint || s.instance_id || '—';
 const roleDisplay = (r) => (r === 'controller' ? 'XO' : r === 'worker' ? 'Crew' : r || '');
+const id6 = (s) => String(s || '').slice(-6);
 
-// health string → card state + dot class.
+// (§9.4 item 3) identified = has a label AND crew panes have reported (w2's `identified` wins
+// when present). An unreported ship renders as UNIDENTIFIED · <id6>, never as a bare "—".
+const isIdentified = (s, crewCount) =>
+  typeof s.identified === 'boolean' ? s.identified : !!(s.callsign || s.nickname) && (crewCount ?? s.crew ?? 0) > 0;
+const displayName = (s, crewCount) => (isIdentified(s, crewCount) ? shipLabel(s) : `UNIDENTIFIED · ${id6(s.instance_id)}`);
+
+// health (a string today; w2 may normalise to an enum object {kind}) → card state + dot class.
 function healthClass(health) {
-  const h = String(health || '').toLowerCase();
-  if (h === 'online') return { card: 'online', dot: 'ok', label: 'fresh' };
-  if (h === 'degraded') return { card: 'stale', dot: 'warn', label: 'STALE' };
-  return { card: 'dark', dot: 'dark', label: 'DARK' };
+  const raw = health && typeof health === 'object' ? health.kind : health;
+  const h = String(raw || '').toLowerCase();
+  if (h === 'online') return { card: 'online', dot: 'ok', label: 'fresh', kind: 'Online' };
+  if (h === 'degraded') return { card: 'stale', dot: 'warn', label: 'STALE', kind: 'Degraded' };
+  if (h === 'unpaired') return { card: 'dark', dot: 'dark', label: 'UNPAIRED', kind: 'Unpaired' };
+  return { card: 'dark', dot: 'dark', label: 'DARK', kind: 'LinkLost' };
 }
-// plan.state → plan-pill class + label.
 function planPill(plan, dark) {
   if (dark) return { cls: 'dark', label: 'Dark' };
   const st = String((plan && plan.state) || '').toUpperCase();
   if (st === 'IN_FLIGHT') return { cls: 'flight', label: 'In Flight' };
   if (st === 'COMPLETE') return { cls: 'done', label: 'Complete' };
-  if (st === 'NONE' || st === '') return { cls: 'none', label: plan ? 'None' : 'No plan' };
+  if (st === 'NONE' || st === '') return { cls: 'none', label: plan ? 'No plan loaded' : 'No plan' };
   return { cls: 'none', label: st };
 }
 
 let lastQuestions = { questions: [] };
-let lastFleet = { ships: [] };
-let selectedShip = null; // instance_id currently shown in the drill-in
+let selectedShip = null;
+let lastShipDetail = null;
 let armState = new ArmState();
 let controlBuiltFor = null;
 let shipTerm = null;
 let shipWs = null;
 let shipViewFor = null;
+// (a) keyed reconcile state
+const wallEls = new Map(); // instance_id -> {hash, el}
+let wallOrder = '';
+const cardEls = new Map(); // question id -> {hash, el}
+let cardOrder = '';
+const drafts = new Map(); // question id -> {optionKey, text}
+const answered = new Map(); // question id -> {text, at} (local flip until the poll reflects it)
+const confirmArmed = new Map(); // question id -> timeout (CONFIRM second press window)
+let feedHash = '';
+let crewHash = '';
+let subHash = '';
 
-// ---- SETTINGS (settings.mjs) — persisted; applied as the [data-theme] attr + body classes ----
+// ---- SETTINGS ----
 const SETTINGS_KEY = 'nostromo-flag-settings';
 function loadSettings() {
   try {
@@ -82,38 +127,93 @@ function applySettings() {
   document.body.classList.toggle('reduced-motion', !!c.reducedMotion);
   document.body.classList.toggle('read-only', !!c.globalReadOnly);
 }
+const reducedMotion = () =>
+  !!settings.console.reducedMotion || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
-// ============ FLEET WALL + chips + roster ============
+// ---- (C2) derived liveness: LIVE / STALE ≥8 s / LINK LOST, with an "updated Ns ago" stamp ----
+const link = { state: 'connecting', lastOk: 0, failures: 0, error: '' };
+function renderLink() {
+  const pill = document.getElementById('linkpill');
+  const badge = document.getElementById('badge');
+  if (!pill || !badge) return;
+  const age = link.lastOk ? Math.max(0, Math.round((Date.now() - link.lastOk) / 1000)) : null;
+  let st = link.state;
+  if (st === 'live' && age != null && age >= STALE_AFTER_S) st = 'stale';
+  pill.className = `pill-btn ${st}`;
+  badge.textContent =
+    st === 'live'
+      ? `LIVE · updated ${age ?? 0}s ago`
+      : st === 'stale'
+        ? `STALE · updated ${age}s ago`
+        : st === 'lost'
+          ? `LINK LOST${age != null ? ` · last ${age}s ago` : ''}${link.error ? ` · ${link.error}` : ''}`
+          : 'connecting…';
+}
+function markLinkOk() {
+  link.state = 'live';
+  link.lastOk = Date.now();
+  link.failures = 0;
+  link.error = '';
+  renderLink();
+}
+function markLinkFail(err) {
+  link.failures += 1;
+  link.state = 'lost';
+  link.error = err || '';
+  renderLink();
+}
+
+// ============ FLEET WALL — (V10) ranking-shape mapping + labelled attention groups ============
 function planProgress(s) {
-  // /api/fleet is enriched with dod/steps (from the summary); tolerate their absence.
   const dod = s.dod && typeof s.dod === 'object' ? s.dod : null;
   const steps = s.steps && typeof s.steps === 'object' ? s.steps : null;
   const pct = dod && dod.total ? Math.round((100 * (dod.done || 0)) / dod.total) : 0;
   return { dod, steps, pct };
 }
-
-function shipCardHtml(s, i) {
+// Map the API row to ranking.mjs's contract (openQuestions / health.kind / summaryStale /
+// summaryAgeMs). Consumes w2's normalised fields when present, else derives them.
+function toRankShape(s) {
   const hc = healthClass(s.health);
+  return {
+    ...s,
+    nickname: shipLabel(s),
+    openQuestions: s.open_questions || 0,
+    health: { kind: hc.kind, brokerOffline: !!s.broker_offline },
+    summaryStale: hc.kind === 'Degraded',
+    summaryAgeMs: typeof s.summary_age_ms === 'number' ? s.summary_age_ms : undefined,
+    alerts: [],
+    identified: isIdentified(s),
+    _hc: hc,
+  };
+}
+const groupOf = (s) => (s._hc.card === 'dark' ? 'dark' : s.openQuestions > 0 ? 'needs' : 'running');
+const GROUPS = [
+  ['needs', 'NEEDS YOU'],
+  ['running', 'RUNNING'],
+  ['dark', 'DARK'],
+];
+
+function shipCardInner(s) {
+  const hc = s._hc;
   const dark = hc.card === 'dark';
   const pill = planPill(s.plan, dark);
   const { dod, steps, pct } = planProgress(s);
-  const mission = s.plan ? esc(s.plan.name || 'NO PLAN LOADED') : '— not reported —';
-  const q = s.open_questions || 0;
+  const mission = s.identified ? (s.plan ? esc(s.plan.name || 'NO PLAN LOADED') : 'awaiting a MASTER_PLAN') : 'awaiting first XO report';
+  const q = s.openQuestions;
   const dodTxt = dod ? `${dod.done ?? 0}/${dod.total ?? 0}` : '—';
   const stepsTxt = steps ? fmtBar(progressBar(steps.shipped ?? steps.done, steps.total)) : '—';
-  const sel = s.instance_id === selectedShip ? ' sel' : '';
   return (
-    `<button class="ship ${hc.card}${sel}" data-ship="${esc(s.instance_id || '')}">` +
-    `<div class="top"><span class="dot ${hc.dot}"></span><span class="call">${esc(shipLabel(s))}</span>` +
+    `<div class="top"><span class="dot ${hc.dot}"></span><span class="call">${esc(displayName(s))}</span>` +
     `<span class="xo">XO ${esc(s.xo || '—')}</span>${q ? `<span class="qbadge">⚑ ${q}</span>` : ''}</div>` +
     `<div class="mission">${mission}</div>` +
     `<div class="staterow"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
-    `<span class="dodbar"><i style="width:${pct}%"></i></span>` +
-    `<span class="tnum" style="font-size:11px;color:var(--text-secondary)">${esc(dodTxt)}</span></div>` +
+    `<span class="dodbar"><i style="width:${pct}%"></i></span><span class="tnum dodtxt">${esc(dodTxt)}</span></div>` +
     `<div class="metrics"><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span></div>` +
-    `<div class="foot"><span class="dot ${hc.dot}" style="width:6px;height:6px"></span>${s.plan ? esc(hc.label) : '<span class="notrep">XO not reported yet</span>'} · ${esc(s.login_host || s.endpoint || '')}</div>` +
-    `</button>`
+    `<div class="foot"><span class="dot ${hc.dot}" style="width:6px;height:6px"></span>${s.identified ? esc(hc.label) : '<span class="notrep">XO not reported yet</span>'} · ${esc(s.login_host || s.endpoint || '')}</div>`
   );
+}
+function shipCardHash(s) {
+  return JSON.stringify([s._hc.card, s.xo, s.openQuestions, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname]);
 }
 
 // The REAL ship-side docking-code command (ux-spec §4.1 — never invented): DEPLOY.md:274-275
@@ -122,10 +222,6 @@ function shipCardHtml(s, i) {
 // `POST /pairing/keys` → `pairing_mint` (broker/src/routes.rs:406) → nostromo_wire::encode.
 const DOCK_CMD = 'bin/nostromo-dock.sh mint';
 
-const reducedMotion = () =>
-  !!settings.console.reducedMotion || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-
-// §4.1 zero-ships hero — rendered INSIDE #wall in place of the card grid.
 function wallEmptyHtml() {
   return (
     `<div class="wall-empty panel">` +
@@ -141,154 +237,230 @@ function wallEmptyHtml() {
   );
 }
 
-// §4.2 drill-in designed empty (no ships / none selected) — content-height, no "—" panel.
 function renderDrillEmpty(msg) {
   teardownShipTerminal();
   shipViewFor = null;
   controlBuiltFor = null;
+  lastShipDetail = null;
+  crewHash = subHash = feedHash = '';
   document.getElementById('drilldot').className = 'dot dark';
   document.getElementById('drilltitle').textContent = 'SHIP · NONE SELECTED';
   document.getElementById('drillsub').innerHTML = '';
   document.getElementById('drillcrew').innerHTML = `<div class="feedempty">${esc(msg)}</div>`;
   document.getElementById('drillship').innerHTML = '';
-  document.getElementById('drillcontrol').innerHTML = '';
-  document.getElementById('drillcontrol').className = '';
+  const ctl = document.getElementById('drillcontrol');
+  ctl.innerHTML = '';
+  ctl.className = '';
   document.getElementById('drillfeeds').innerHTML = '';
 }
 
-function renderFleet(data) {
-  lastFleet = data || { ships: [] };
-  const ships = rankFleet((data.ships || []).map((s) => ({ ...s, nickname: shipLabel(s), summaryAgeMs: 0, alerts: [] })));
+// (§9.4 item 3) auto-select the highest-attention IDENTIFIED ship (prefer open questions).
+function pickAutoSelect(ranked) {
+  const ident = ranked.filter((s) => s.identified);
+  const pool = ident.length ? ident : ranked;
+  const withQ = pool.filter((s) => s.openQuestions > 0);
+  return ((withQ[0] || pool[0]) || {}).instance_id || null;
+}
 
-  // Command-bar chips: fleet totals.
-  let online = 0, stale = 0, dark = 0, openq = 0;
-  for (const s of ships) {
-    const c = healthClass(s.health).card;
-    if (c === 'online') online++;
-    else if (c === 'stale') stale++;
+function renderFleet(data) {
+  const ranked = rankFleet((data.ships || []).map(toRankShape));
+
+  let online = 0,
+    stale = 0,
+    dark = 0,
+    openq = 0;
+  for (const s of ranked) {
+    if (s._hc.card === 'online') online++;
+    else if (s._hc.card === 'stale') stale++;
     else dark++;
-    openq += s.open_questions || 0;
+    openq += s.openQuestions;
   }
-  // §4.1 (I2): ONE "NO SHIPS DOCKED" chip at zero ships instead of four zeros; the word labels
-  // are wrapped in .lbl so the ≤700px LCARS tier can drop them (numbers + dots remain).
-  document.getElementById('fleetchips').innerHTML = ships.length
-    ? `<span class="chip"><span class="dot ok"></span><b class="tnum">${ships.length}</b> <span class="lbl">ships</span></span>` +
+  document.getElementById('fleetchips').innerHTML = ranked.length
+    ? `<span class="chip"><span class="dot ok"></span><b class="tnum">${ranked.length}</b> <span class="lbl">ships</span></span>` +
       `<span class="chip"><span class="dot ok"></span><b class="tnum">${online}</b> <span class="lbl">online</span></span>` +
       `<span class="chip"><span class="dot warn"></span><b class="tnum">${stale}</b> <span class="lbl">stale</span></span>` +
       `<span class="chip"><span class="dot dark"></span><b class="tnum">${dark}</b> <span class="lbl">dark</span></span>` +
       (openq ? `<span class="chip"><span class="qbadge">⚑ ${openq}</span> <span class="lbl">open</span></span>` : '')
     : `<span class="chip"><span class="dot dark"></span><b>NO SHIPS DOCKED</b></span>`;
-  document.getElementById('wallcount').textContent = `· ${ships.length} ship${ships.length === 1 ? '' : 's'}`;
+  document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
 
-  // The wall: ship cards, or the §4.1 first-run hero at zero ships (in place of the grid).
-  const el = document.getElementById('wall');
-  el.innerHTML = ships.length ? ships.map(shipCardHtml).join('') : wallEmptyHtml();
-  for (const t of el.querySelectorAll('.ship')) t.addEventListener('click', () => selectShip(t.dataset.ship));
-  const emptyDock = el.querySelector('#emptydock');
-  if (emptyDock) {
-    // "⚓ DOCK A SHIP" focuses the docking-code box (scrolls to it on narrow layouts).
-    emptyDock.addEventListener('click', () => {
-      const dc = document.getElementById('dockcode');
-      dc.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
-      dc.focus();
-    });
-  }
-  const copyCmd = el.querySelector('#copycmd');
-  if (copyCmd) {
-    copyCmd.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(DOCK_CMD);
-        copyCmd.textContent = 'copied';
-        setTimeout(() => (copyCmd.textContent = 'copy'), 1200);
-      } catch (_) {
-        /* clipboard unavailable — the command is visible to select by hand */
-      }
-    });
-  }
-
-  // Roster panel (right aside) — one row per ship.
-  document.getElementById('rosterlist').innerHTML =
-    ships
-      .map((s) => {
-        const hc = healthClass(s.health);
-        return `<li><span class="dot ${hc.dot}"></span><span class="rname">${esc(shipLabel(s))}</span><span class="rmeta">${esc(hc.label)} · ${esc(s.xo || '')}</span></li>`;
-      })
-      .join('') || '<li class="feedempty">no ships docked</li>';
-
-  if (!ships.length) {
-    // §4.2 / §4.4 zero-ships empties: a designed drill-in + roster bus log, not a black void.
+  const wall = document.getElementById('wall');
+  if (!ranked.length) {
+    wallEls.clear();
+    wallOrder = '';
+    if (!wall.querySelector('.wall-empty')) {
+      wall.innerHTML = wallEmptyHtml();
+      wall.querySelector('#emptydock').addEventListener('click', () => {
+        const dc = document.getElementById('dockcode');
+        dc.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
+        dc.focus();
+      });
+      wall.querySelector('#copycmd').addEventListener('click', async (ev) => {
+        try {
+          await navigator.clipboard.writeText(DOCK_CMD);
+          ev.target.textContent = 'copied';
+          setTimeout(() => (ev.target.textContent = 'copy'), 1200);
+        } catch (_) {
+          /* clipboard unavailable — the command is visible to select by hand */
+        }
+      });
+    }
+    document.getElementById('rosterlist').innerHTML = '<li class="feedempty">no ships docked</li>';
+    document.getElementById('buslog').innerHTML = '<div class="busrow"><code>no traffic yet</code></div>';
     selectedShip = null;
     renderDrillEmpty('No ship docked — dock one to see its XO, crew, live terminal and feeds here.');
-    document.getElementById('buslog').innerHTML = '<div class="busrow"><code>no traffic yet</code></div>';
     return;
   }
-  // Auto-select the top-ranked ship if none chosen yet, so the drill-in is never empty.
-  if (!selectedShip) selectShip(ships[0].instance_id);
+
+  // (a) keyed reconcile: patch each card in place only when its content hash changed; rebuild
+  // the wall's order only when the id sequence changed AND no card holds focus.
+  const seen = new Set();
+  const desired = [];
+  for (const [key, label] of GROUPS) {
+    const members = ranked.filter((s) => groupOf(s) === key);
+    if (!members.length) continue;
+    const hdr = document.createElement('div');
+    hdr.className = `wall-group ${key}`;
+    hdr.innerHTML = `${label} <span class="count">· ${members.length}</span>`;
+    desired.push(hdr);
+    for (const s of members) {
+      const id = s.instance_id;
+      seen.add(id);
+      const hash = shipCardHash(s);
+      let rec = wallEls.get(id);
+      if (!rec) {
+        const el = document.createElement('button');
+        el.className = 'ship';
+        el.dataset.ship = id;
+        el.type = 'button';
+        el.addEventListener('click', () => selectShip(id));
+        rec = { hash: '', el };
+        wallEls.set(id, rec);
+      }
+      if (rec.hash !== hash) {
+        rec.el.innerHTML = shipCardInner(s);
+        rec.hash = hash;
+      }
+      rec.el.className = `ship ${s._hc.card}${s.identified ? '' : ' unid'}${id === selectedShip ? ' sel' : ''}`;
+      rec.el.setAttribute('aria-pressed', id === selectedShip ? 'true' : 'false');
+      desired.push(rec.el);
+    }
+  }
+  for (const [id, rec] of wallEls) if (!seen.has(id)) {
+    rec.el.remove();
+    wallEls.delete(id);
+  }
+  const order = desired.map((n) => n.dataset.ship || n.className).join('|');
+  const focusInside = wall.contains(document.activeElement) && document.activeElement !== wall;
+  if (order !== wallOrder && !focusInside) {
+    wall.replaceChildren(...desired);
+    wallOrder = order;
+  } else if (!wall.children.length) {
+    wall.replaceChildren(...desired);
+    wallOrder = order;
+  }
+
+  document.getElementById('rosterlist').innerHTML = ranked
+    .map((s) => `<li><span class="dot ${s._hc.dot}"></span><span class="rname">${esc(displayName(s))}</span><span class="rmeta">${esc(s._hc.label)} · ${esc(s.xo || '')}</span></li>`)
+    .join('');
+
+  if (!selectedShip || !ranked.some((s) => s.instance_id === selectedShip)) {
+    const pick = pickAutoSelect(ranked);
+    if (pick) selectShip(pick);
+  }
 }
 
-// ============ DRILL-IN (always visible, inline; never hides the wall) ============
+// ============ DRILL-IN ============
+function renderDrillUnavailable(res) {
+  document.getElementById('drillsub').innerHTML = `<span class="unavail">data unavailable (${esc(failText(res))}) — retrying</span>`;
+  subHash = '';
+}
+
 async function selectShip(id) {
   if (!id) return;
   const changed = id !== selectedShip;
   selectedShip = id;
-  // Re-mark the selected card without a full re-render.
-  for (const c of document.querySelectorAll('#wall .ship')) c.classList.toggle('sel', c.dataset.ship === id);
+  for (const c of document.querySelectorAll('#wall .ship')) {
+    const on = c.dataset.ship === id;
+    c.classList.toggle('sel', on);
+    c.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  if (changed) {
+    document.getElementById('drilltitle').textContent = '…';
+    crewHash = subHash = feedHash = '';
+  }
 
   const ship = await api(`/api/ships/${encodeURIComponent(id)}`);
-  if (!ship) return;
+  // (I3 / d) a non-200 never renders a phantom: keep the selection, say so, retry next poll.
+  if (failed(ship)) {
+    renderDrillUnavailable(ship);
+    return;
+  }
+  lastShipDetail = ship;
 
+  const panes = ship.crew_panes || [];
+  const identified = isIdentified(ship, panes.length);
   const hc = healthClass(ship.health);
   const m = missionModel(ship.summary, Date.now());
-  const pill = planPill(ship.summary && ship.summary.plan ? { state: (ship.summary.plan.state || '') } : null, hc.card === 'dark');
+  const pill = planPill(ship.summary && ship.summary.plan ? { state: ship.summary.plan.state || '' } : null, hc.card === 'dark');
   document.getElementById('drilldot').className = `dot ${hc.dot}`;
-  document.getElementById('drilltitle').textContent = shipLabel(ship);
-  document.getElementById('drillsub').innerHTML = m.loaded
-    ? `<span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
-      (m.sha ? `<span>${esc(String(m.sha).slice(0, 8))}</span>` : '') +
-      `<span>DoD <b>${esc(fmtBar(m.dod))}</b></span><span>steps <b>${esc(fmtBar(m.steps))}</b></span>` +
-      `<span style="color:var(--ok)">● ${esc(m.freshness ?? 'fresh')}</span>`
-    : `<span>${esc(ship.health || '')} · XO ${esc(ship.xo || '')} · ${esc(ship.login_host || ship.endpoint || '')}</span>`;
+  document.getElementById('drilltitle').textContent = displayName(ship, panes.length);
+  const subHtml = !identified
+    ? `<span class="notrep">awaiting first XO report</span><span>${esc(ship.health || '')} · ${esc(ship.login_host || ship.endpoint || '')}</span>`
+    : m.loaded
+      ? `<span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
+        (m.sha ? `<span>${esc(String(m.sha).slice(0, 8))}</span>` : '') +
+        `<span>DoD <b>${esc(fmtBar(m.dod))}</b></span><span>steps <b>${esc(fmtBar(m.steps))}</b></span>` +
+        `<span style="color:var(--ok)">● ${esc(m.freshness ?? 'fresh')}</span>`
+      : `<span class="plan-pill none">No plan loaded</span><span>${esc(m.notice || '')}</span><span>${esc(ship.health || '')} · XO ${esc(ship.xo || '')}</span>`;
+  if (subHtml !== subHash) {
+    document.getElementById('drillsub').innerHTML = subHtml;
+    subHash = subHtml;
+  }
 
-  // CREW roster
-  const panes = ship.crew_panes || [];
-  document.getElementById('drillcrew').innerHTML =
+  const crewHtml =
     `<div class="crew-row">` +
     (panes
       .map((p) => {
         const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
         return `<div class="crew"><span class="dot ${st}" style="width:7px;height:7px"></span><span class="cname">${esc(p.label || p.id || '')}</span><span class="cwhat">${esc(p.topic || roleDisplay(p.role))}</span>${p.model ? `<span class="cmodel">${esc(p.model)}</span>` : ''}</div>`;
       })
-      .join('') || '<span class="feedempty">no crew reported yet</span>') +
+      .join('') || '<span class="feedempty">no crew reported yet — the roster fills in with the XO\'s first report</span>') +
     `</div>`;
+  if (crewHtml !== crewHash) {
+    document.getElementById('drillcrew').innerHTML = crewHtml;
+    crewHash = crewHtml;
+  }
 
-  // LIVE terminal + CONTROL — built once per ship (survive the 2 s poll).
-  if (shipViewFor !== id) {
+  if (shipViewFor !== id || (panes.length && !document.getElementById('shipterm'))) {
     buildShipView(id, ship);
     shipViewFor = id;
   }
-  if (controlBuiltFor !== id || changed) {
+  if (controlBuiltFor !== id) {
     armState = new ArmState();
     buildControlPanel(id, ship);
     controlBuiltFor = id;
   }
 
-  // FEEDS: ACTIVITY + TRAFFIC (newest-first, capped).
   const act = activityModel(ship.activity || []);
   const shownAct = act.rows.slice(-VISIBLE_ACTIVITY).reverse();
   const traffic = trafficModel(ship.bus || []);
   const shownBus = traffic.rows.slice(-VISIBLE_BUS).reverse();
-  document.getElementById('drillfeeds').innerHTML =
+  const feedsHtml =
     `<div class="feeds">` +
     `<div class="feed"><div class="fh"><span>Activity</span><span>${act.count}</span></div>` +
     `<div class="fb">${shownAct.length ? shownAct.map((r) => `<div class="actrow"><span class="actpane">${esc(r.pane)}</span> ${esc(r.text)}</div>`).join('') : '<div class="feedempty">no activity yet</div>'}</div></div>` +
     `<div class="feed"><div class="fh"><span>Traffic · Bus</span><span>${traffic.count}</span></div>` +
     `<div class="fb">${shownBus.length ? shownBus.map((r) => `<div class="busrow"><b>${esc(r.kind)}</b>${r.from ? ` · ${esc(r.from)}${r.to ? `→${esc(r.to)}` : ''}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</div>`).join('') : '<div class="feedempty">no bus traffic yet</div>'}</div></div>` +
     `</div>`;
-
-  // The roster/bus panel's buslog mirrors the selected ship's recent bus.
-  document.getElementById('buslog').innerHTML = shownBus.length
-    ? shownBus.map((r) => `<div class="busrow"><code>${esc(r.kind)}${r.from ? ` src=${esc(r.from)}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</code></div>`).join('')
-    : '<div class="busrow"><code>no bus traffic</code></div>';
+  // (a) hash-gated: the feeds rebuild only when their content changed (no scroll jump every 2 s).
+  if (feedsHtml !== feedHash) {
+    document.getElementById('drillfeeds').innerHTML = feedsHtml;
+    document.getElementById('buslog').innerHTML = shownBus.length
+      ? shownBus.map((r) => `<div class="busrow"><code>${esc(r.kind)}${r.from ? ` src=${esc(r.from)}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</code></div>`).join('')
+      : '<div class="busrow"><code>no bus traffic</code></div>';
+    feedHash = feedsHtml;
+  }
 }
 
 // ---- CONTROL panel (arm-to-type) ----
@@ -306,12 +478,17 @@ function buildControlPanel(id, ship) {
     return;
   }
   const panes = ship.crew_panes || [];
+  if (!panes.length) {
+    el.className = 'ctlpanel viewonly';
+    el.textContent = '⌁ Control appears once this ship\'s XO reports its crew panes.';
+    return;
+  }
   const opts = panes.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)} (${esc(roleDisplay(p.role))})</option>`).join('');
   el.className = 'ctlpanel';
   el.innerHTML =
     `<button id="ctlarm" type="button">⌁ Arm control</button>` +
-    `<select id="ctltarget">${opts}</select>` +
-    `<input id="ctltext" placeholder="type to send — armed sends a real keystroke…" autocomplete="off" />` +
+    `<select id="ctltarget" aria-label="target pane">${opts}</select>` +
+    `<input id="ctltext" placeholder="type to send — armed sends a real keystroke…" autocomplete="off" aria-label="text to send" />` +
     `<button id="ctlsend" type="button" disabled>SEND ⏎</button>` +
     `<span class="ctlkeys">` +
     `<button class="ctlkey" data-key="enter" type="button" disabled>⏎</button>` +
@@ -330,6 +507,7 @@ function buildControlPanel(id, ship) {
     note.textContent = msg || '';
     note.className = isErr ? 'err' : '';
   };
+  const armMs = () => Math.max(1, Number(settings.console.armWindowMin) || 5) * 60000;
   const refreshArm = () => {
     const now = Date.now();
     const armed = armState.isArmed(now);
@@ -338,14 +516,17 @@ function buildControlPanel(id, ship) {
     sendBtn.disabled = !armed;
     for (const b of keyBtns) b.disabled = !armed;
   };
+  const arm = () => {
+    armState.arm(Date.now());
+    // The Settings "Arm window" is honoured: picker.mjs arms for 5 min; re-base the expiry.
+    armState.expiresAt = Date.now() + armMs();
+    setNote(`armed — CONTROL for ${Math.round(armMs() / 60000)} min`);
+    refreshArm();
+  };
   if (window.__ctlTimer) clearInterval(window.__ctlTimer);
   window.__ctlTimer = setInterval(refreshArm, 500);
 
-  armBtn.addEventListener('click', () => {
-    armState.arm(Date.now());
-    setNote('armed — CONTROL for 5 min');
-    refreshArm();
-  });
+  armBtn.addEventListener('click', arm);
   targetSel.addEventListener('change', () => {
     const r = armState.dropOnSwitch();
     if (r.armDropped) setNote('target changed — arm dropped, re-arm to send');
@@ -363,7 +544,7 @@ function buildControlPanel(id, ship) {
       confirm = true;
       if (settings.console.xoConfirm && armState.state !== 'xo') {
         armState.armXo(Date.now());
-        if (!window.confirm(`Type into the XO of ${shipLabel(ship)}?\n\n"${text}"`)) {
+        if (!window.confirm(`Type into the XO of ${displayName(ship, panes.length)}?\n\n"${text}"`)) {
           armState.dropOnSwitch();
           refreshArm();
           setNote('XO send cancelled', true);
@@ -372,24 +553,23 @@ function buildControlPanel(id, ship) {
         armState.confirmXo(Date.now());
       }
     }
+    sendBtn.disabled = true;
     const res = await api(`/api/ships/${encodeURIComponent(id)}/input`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ pane_id: paneId, text, press_enter: pressEnter, confirm }),
     });
-    if (res && res.ok) {
+    if (!failed(res)) {
       setNote(`sent to ${paneId}`);
       textInp.value = '';
-    } else setNote(`refused: ${(res && res.error) || 'send failed'}`, true);
+    } else setNote(`refused: ${(res && res.error) || failText(res)}`, true);
     refreshArm();
   }
   sendBtn.addEventListener('click', () => textInp.value && send(textInp.value, true));
   textInp.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && ev.altKey) {
       ev.preventDefault();
-      armState.arm(Date.now());
-      setNote('armed — CONTROL for 5 min');
-      refreshArm();
+      arm();
     } else if (ev.key === 'Enter') {
       ev.preventDefault();
       if (textInp.value) send(textInp.value, true);
@@ -406,13 +586,13 @@ function buildControlPanel(id, ship) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ pane_id: targetSel.value, key: b.dataset.key }),
       });
-      setNote(res && res.ok ? `sent ${b.dataset.key}` : `refused: ${(res && res.error) || 'failed'}`, !(res && res.ok));
+      setNote(!failed(res) ? `sent ${b.dataset.key}` : `refused: ${(res && res.error) || failText(res)}`, failed(res));
     });
   }
   refreshArm();
 }
 
-// ---- LIVE SHIP terminal (xterm.js pty over WS) ----
+// ---- LIVE SHIP terminal ----
 function b64ToBytes(b64) {
   const bin = atob(b64 || '');
   const out = new Uint8Array(bin.length);
@@ -465,11 +645,15 @@ function buildShipView(id, ship) {
   teardownShipTerminal();
   const el = document.getElementById('drillship');
   const panes = ship.crew_panes || [];
+  if (!panes.length) {
+    // (§9.4 item 3) a designed no-panes well — never a 200px black box.
+    el.innerHTML = `<div class="term-empty">No panes reported yet — the live terminal appears once this ship's XO reports its crew.</div>`;
+    return;
+  }
   const def = (panes.find((p) => p.role === 'controller') || panes[0] || {}).id || '';
   const opts = panes.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)}</option>`).join('');
   el.innerHTML =
-    `<div class="shipbar"><span id="shipdot"></span>` +
-    (panes.length ? `<select id="shippane">${opts}</select>` : '<span class="feedempty">no panes reported</span>') +
+    `<div class="shipbar"><span id="shipdot"></span><select id="shippane" aria-label="pane">${opts}</select>` +
     `<button id="shipscrollbtn" type="button" style="margin-left:auto">⇊ Scrollback</button></div>` +
     `<div id="shipterm"></div><pre id="shipscroll"></pre>`;
   const paneSel = el.querySelector('#shippane');
@@ -477,10 +661,6 @@ function buildShipView(id, ship) {
   const dotEl = el.querySelector('#shipdot');
   const scrollBtn = el.querySelector('#shipscrollbtn');
   const scrollEl = el.querySelector('#shipscroll');
-  if (!panes.length) {
-    dotEl.textContent = '';
-    return;
-  }
   paneSel.value = def;
   connectShipTerminal(id, def, termEl, dotEl);
   paneSel.addEventListener('change', () => {
@@ -488,23 +668,39 @@ function buildShipView(id, ship) {
     connectShipTerminal(id, paneSel.value, termEl, dotEl);
   });
   scrollBtn.addEventListener('click', async () => {
-    const pane = paneSel.value;
     scrollBtn.disabled = true;
-    const res = await api(`/api/ships/${encodeURIComponent(id)}/scrollback?pane=${encodeURIComponent(pane)}&lines=500`);
+    const res = await api(`/api/ships/${encodeURIComponent(id)}/scrollback?pane=${encodeURIComponent(paneSel.value)}&lines=500`);
     scrollBtn.disabled = false;
-    scrollEl.textContent = res && res.ok ? res.text || '(no scrollback)' : `scrollback unavailable: ${(res && res.error) || 'failed'}`;
+    scrollEl.textContent = !failed(res) ? res.text || '(no scrollback)' : `scrollback unavailable: ${(res && res.error) || failText(res)}`;
     scrollEl.style.display = 'block';
   });
 }
 
-// ============ FLEET INBOX (rich question cards) ============
-function questionCardHtml(c) {
+// ============ FLEET INBOX — (a) keyed reconcile, (e) answer flow, (C6) display states ============
+function cardHash(c) {
+  // ageStr is EXCLUDED (it ticks every second) and patched separately.
+  return JSON.stringify([c.id, c.callsign, c.severity, c.question, c.context, c.options, c.state, c.stateLabel, answered.has(c.id)]);
+}
+function isLiveCard(el) {
+  if (!el) return false;
+  if (el.contains(document.activeElement)) return true;
+  if (el.querySelector('input[type="radio"][data-user]:checked')) return true;
+  const free = el.querySelector('.qfree');
+  return !!(free && free.value.trim());
+}
+function cardInner(c) {
   const hdr =
     `<div class="qhdr"><span class="ship-tag">${esc(c.callsign || '')}</span>` +
     `<span class="sev ${c.severity === 'high' ? 'high' : 'routine'}">${esc(c.severity)}</span>` +
     `<span>${esc(c.id)}</span><span class="age">${esc(c.ageStr)}</span></div>`;
-  const ctx = c.context ? `<p class="qcontext">${esc(c.context)}</p>` : '';
   const qtext = `<h3 class="qtext">${esc(c.question)}</h3>`;
+  // (C6) a non-open question renders its computed display state, not an answerable card.
+  const local = answered.get(c.id);
+  if (c.state !== 'open' || local) {
+    const label = local ? `ANSWERED · ${esc(local.text)} · ${hhmm(local.at)}` : c.state === 'withdrawn' ? `WITHDRAWN · ${esc(c.stateLabel)}` : esc(String(c.stateLabel || c.state).toUpperCase());
+    return `${hdr}${qtext}<div class="qstate"><b>${label.split(' · ')[0]}</b>${label.includes(' · ') ? ' · ' + label.split(' · ').slice(1).join(' · ') : ''}</div>`;
+  }
+  const ctx = c.context ? `<p class="qcontext">${esc(c.context)}</p>` : '';
   let body;
   if (c.hasOptions) {
     const opts = c.options
@@ -520,53 +716,184 @@ function questionCardHtml(c) {
       `<div class="qopts">${opts}` +
       `<label class="opt qopt qelse"><input type="radio" name="opt-${esc(c.id)}" value="__free__"/><span class="qoptlabel">✎ Something else…</span></label></div>` +
       `<input class="qfree" data-id="${esc(c.id)}" placeholder="Tell the XO exactly what to do…" hidden />` +
-      `<div class="qopts"><button data-id="${esc(c.id)}">Answer</button></div>`;
+      `<div class="qerr"></div><div class="qopts"><button data-id="${esc(c.id)}" type="button">Answer</button></div>`;
   } else {
-    body = `<div class="qopts"><input class="qfree" data-id="${esc(c.id)}" placeholder="answer" /><button data-id="${esc(c.id)}">Answer</button></div>`;
+    body = `<div class="qopts"><input class="qfree" data-id="${esc(c.id)}" placeholder="answer" /></div><div class="qerr"></div><div class="qopts"><button data-id="${esc(c.id)}" type="button">Answer</button></div>`;
   }
-  return `<article class="qcard ${c.severity === 'high' ? 'high' : ''}" data-id="${esc(c.id)}">${hdr}${qtext}${ctx}${body}</article>`;
+  return `${hdr}${qtext}${ctx}${body}`;
+}
+function cardClass(c) {
+  const local = answered.get(c.id);
+  const st = local ? 'answered' : c.state === 'open' ? '' : c.state.startsWith('answered') ? 'answered' : c.state;
+  return `qcard ${c.severity === 'high' ? 'high' : ''} ${st}`.trim();
+}
+function setErr(el, msg) {
+  const e = el.querySelector('.qerr');
+  if (e) e.textContent = msg || '';
+}
+function restoreDraft(el, id) {
+  const d = drafts.get(id);
+  if (!d) return;
+  if (d.optionKey != null) {
+    const r = el.querySelector(`input[type="radio"][value="${CSS.escape(String(d.optionKey))}"]`);
+    if (r) {
+      r.checked = true;
+      r.dataset.user = '1';
+    }
+  }
+  const free = el.querySelector('.qfree');
+  if (free && d.text) {
+    free.value = d.text;
+    if (d.optionKey === '__free__' || !el.querySelector('input[type="radio"]')) free.hidden = false;
+  }
+}
+function bindCard(el, c) {
+  for (const radio of el.querySelectorAll('input[type="radio"]')) {
+    radio.addEventListener('change', () => {
+      radio.dataset.user = '1';
+      const free = el.querySelector('.qfree');
+      const wantFree = radio.value === '__free__' && radio.checked;
+      if (free) {
+        free.hidden = !wantFree;
+        if (wantFree) free.focus();
+      }
+      drafts.set(c.id, { ...(drafts.get(c.id) || {}), optionKey: radio.value });
+    });
+  }
+  const free = el.querySelector('.qfree');
+  if (free) free.addEventListener('input', () => drafts.set(c.id, { ...(drafts.get(c.id) || {}), text: free.value }));
+  const btn = el.querySelector('button[data-id]');
+  if (btn) btn.addEventListener('click', () => submitAnswer(c, el, btn));
+}
+
+// (§5.2 / C3 / C4) pending → ANSWERED or inline error; empty free text blocked; high / GO-bearing
+// answers need a second press of the SAME button (CONFIRM · …), no modal.
+async function submitAnswer(c, el, btn) {
+  const checked = el.querySelector('input[type="radio"]:checked');
+  const free = el.querySelector('.qfree');
+  let body, label;
+  if (c.hasOptions && checked && checked.value !== '__free__') {
+    const key = Number(checked.value);
+    const opt = c.options.find((o) => Number(o.key) === key);
+    label = opt ? opt.label : String(key);
+    body = { text: label, option_key: key };
+  } else {
+    const t = ((free && free.value) || '').trim();
+    if (!t) {
+      setErr(el, 'Type an answer first (or pick an option).');
+      if (free) {
+        free.hidden = false;
+        free.focus();
+      }
+      return;
+    }
+    label = t;
+    body = { text: t };
+  }
+  const q = (lastQuestions.questions || []).find((x) => x.id === c.id) || { severity: c.severity, callsign: c.callsign, question: c.question };
+  if (needsConfirm(q, label) && !confirmArmed.has(c.id)) {
+    btn.textContent = `CONFIRM · ${label.length > 28 ? label.slice(0, 26) + '…' : label}`;
+    btn.classList.add('confirm');
+    btn.title = confirmText(q, label);
+    setErr(el, '');
+    const t = setTimeout(() => {
+      confirmArmed.delete(c.id);
+      btn.textContent = 'Answer';
+      btn.classList.remove('confirm');
+    }, 8000);
+    confirmArmed.set(c.id, t);
+    return;
+  }
+  clearTimeout(confirmArmed.get(c.id));
+  confirmArmed.delete(c.id);
+  btn.disabled = true;
+  btn.textContent = 'Sending…';
+  btn.classList.remove('confirm');
+  setErr(el, '');
+  const res = await api(`/api/questions/${encodeURIComponent(c.id)}/answer`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!failed(res)) {
+    answered.set(c.id, { text: label, at: Date.now() });
+    drafts.delete(c.id);
+    const rec = cardEls.get(c.id);
+    if (rec) {
+      rec.el.innerHTML = cardInner(c);
+      rec.el.className = cardClass(c);
+      rec.hash = cardHash(c);
+    }
+    schedulePoll(0);
+  } else {
+    setErr(el, `Couldn't send — ${failText(res)}. Try again.`);
+    btn.disabled = false;
+    btn.textContent = 'Answer';
+  }
 }
 
 function renderQuestions(data) {
   lastQuestions = data;
   const r = renderList(data.questions || [], Date.now());
   document.getElementById('qbadge').textContent = `· ${r.openBadge} open`;
-  const byId = new Map(r.cards.map((c) => [String(c.id), c]));
-  document.getElementById('qlist').innerHTML = r.cards.length
-    ? r.cards.map(questionCardHtml).join('')
-    : '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
+  // P0.1 (8) attention-first on narrow: with open questions the Inbox precedes the wall.
+  document.body.classList.toggle('has-questions', r.openBadge > 0);
+  const list = document.getElementById('qlist');
 
-  for (const radio of document.querySelectorAll('#qlist input[type="radio"]')) {
-    radio.addEventListener('change', () => {
-      const card = radio.closest('.qcard');
-      const free = card.querySelector('.qfree');
-      const wantFree = radio.value === '__free__' && radio.checked;
-      free.hidden = !wantFree;
-      if (wantFree) free.focus();
-    });
+  if (!r.cards.length) {
+    cardEls.clear();
+    cardOrder = '';
+    answered.clear();
+    list.innerHTML = '<div class="qempty"><span class="qflag">⚑</span>No open questions. When an XO needs a decision it lands here — answer it in place.</div>';
+    return;
   }
-  for (const b of document.querySelectorAll('#qlist button')) {
-    b.addEventListener('click', async () => {
-      const id = b.dataset.id;
-      const card = byId.get(id);
-      const cardEl = b.closest('.qcard');
-      const free = cardEl.querySelector('.qfree');
-      let body;
-      const checked = cardEl.querySelector('input[type="radio"]:checked');
-      if (card && card.hasOptions && checked && checked.value !== '__free__') {
-        const key = Number(checked.value);
-        const opt = card.options.find((o) => Number(o.key) === key);
-        body = { text: opt ? opt.label : String(key), option_key: key };
+  const seen = new Set();
+  const desired = [];
+  let anyLive = false;
+  for (const c of r.cards) {
+    const id = String(c.id);
+    seen.add(id);
+    const hash = cardHash(c);
+    let rec = cardEls.get(id);
+    if (!rec) {
+      const el = document.createElement('article');
+      el.dataset.id = id;
+      el.innerHTML = cardInner(c);
+      el.className = cardClass(c);
+      bindCard(el, c);
+      restoreDraft(el, id);
+      rec = { hash, el };
+      cardEls.set(id, rec);
+    } else {
+      const live = isLiveCard(rec.el);
+      if (live) anyLive = true;
+      if (rec.hash !== hash) {
+        if (!live) {
+          rec.el.innerHTML = cardInner(c);
+          rec.el.className = cardClass(c);
+          bindCard(rec.el, c);
+          restoreDraft(rec.el, id);
+          rec.hash = hash;
+        }
+        // live + changed: leave the operator's hands alone; it re-renders once they let go.
       } else {
-        body = { text: free ? free.value : '' };
+        const age = rec.el.querySelector('.qhdr .age');
+        if (age && age.textContent !== c.ageStr) age.textContent = c.ageStr;
       }
-      await api(`/api/questions/${encodeURIComponent(id)}/answer`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      poll();
-    });
+    }
+    desired.push(rec.el);
+  }
+  for (const [id, rec] of cardEls) if (!seen.has(id)) {
+    // (§5.2) an answered card is removed once the poll no longer lists it.
+    rec.el.remove();
+    cardEls.delete(id);
+    answered.delete(id);
+    drafts.delete(id);
+  }
+  const order = desired.map((n) => n.dataset.id).join('|');
+  if ((order !== cardOrder && !anyLive) || !list.querySelector('.qcard')) {
+    list.replaceChildren(...desired);
+    cardOrder = order;
   }
 }
 
@@ -576,17 +903,26 @@ function buildSettingsPanel() {
   const el = document.getElementById('settingsbody');
   const themeOpts = THEMES.map((t) => `<option value="${t}"${t === c.theme ? ' selected' : ''}>${t}</option>`).join('');
   el.innerHTML =
-    `<div class="row"><label>Theme</label><select id="setTheme">${themeOpts}</select></div>` +
-    `<div class="row"><label>Arm window (min)</label><input id="setArm" type="number" min="${ARM_WINDOW_MIN.min}" max="${ARM_WINDOW_MIN.max}" value="${c.armWindowMin}" /></div>` +
+    `<div class="row"><label for="setTheme">Theme</label><select id="setTheme">${themeOpts}</select></div>` +
+    `<div class="row"><label for="setArm">Arm window (min)</label><input id="setArm" type="number" min="${ARM_WINDOW_MIN.min}" max="${ARM_WINDOW_MIN.max}" value="${c.armWindowMin}" /></div>` +
     `<div class="row"><label><input id="setReadOnly" type="checkbox"${c.globalReadOnly ? ' checked' : ''}/> Global read-only (disable all control)</label></div>` +
     `<div class="row"><label><input id="setXoConfirm" type="checkbox"${c.xoConfirm ? ' checked' : ''}/> Require XO second-arm confirm</label></div>` +
     `<div class="row"><label><input id="setMotion" type="checkbox"${c.reducedMotion ? ' checked' : ''}/> Reduced motion</label></div>` +
     `<div class="row"><label><input id="setHeartbeat" type="checkbox"${c.heartbeat ? ' checked' : ''}/> [FLAG] heartbeat</label></div>` +
     `<div class="row" id="setNote"></div>`;
   const note = el.querySelector('#setNote');
+  // (C5) a settings change re-renders the control bar LIVE (not on the next drill render).
+  const rerenderControl = () => {
+    if (selectedShip && lastShipDetail) {
+      controlBuiltFor = null;
+      buildControlPanel(selectedShip, lastShipDetail);
+      controlBuiltFor = selectedShip;
+    }
+  };
   const commit = (msg) => {
     saveSettings();
     applySettings();
+    rerenderControl();
     if (msg) note.textContent = msg;
   };
   el.querySelector('#setTheme').addEventListener('change', (e) => {
@@ -600,29 +936,31 @@ function buildSettingsPanel() {
       e.target.value = settings.console.armWindowMin;
     } else commit(`arm window → ${settings.console.armWindowMin} min`);
   });
-  el.querySelector('#setReadOnly').addEventListener('change', () => {
-    settings.toggle('globalReadOnly');
-    commit();
-    if (selectedShip) selectShip(selectedShip);
-  });
-  el.querySelector('#setXoConfirm').addEventListener('change', () => {
-    settings.toggle('xoConfirm');
-    commit();
-  });
-  el.querySelector('#setMotion').addEventListener('change', () => {
-    settings.toggle('reducedMotion');
-    commit();
-  });
-  el.querySelector('#setHeartbeat').addEventListener('change', () => {
-    settings.toggle('heartbeat');
-    commit();
-  });
+  for (const [sel, key] of [
+    ['#setReadOnly', 'globalReadOnly'],
+    ['#setXoConfirm', 'xoConfirm'],
+    ['#setMotion', 'reducedMotion'],
+    ['#setHeartbeat', 'heartbeat'],
+  ]) {
+    el.querySelector(sel).addEventListener('change', () => {
+      settings.toggle(key);
+      commit();
+    });
+  }
 }
+let lastFocus = null;
 function openSettings() {
-  document.getElementById('settingsview').hidden = false;
+  lastFocus = document.activeElement;
+  const v = document.getElementById('settingsview');
+  v.hidden = false;
+  const first = v.querySelector('select, input, button');
+  if (first) first.focus();
 }
 function closeSettings() {
-  document.getElementById('settingsview').hidden = true;
+  const v = document.getElementById('settingsview');
+  if (v.hidden) return;
+  v.hidden = true;
+  if (lastFocus && lastFocus.focus) lastFocus.focus();
 }
 
 // ============ DOCK ============
@@ -661,7 +999,7 @@ document.getElementById('dockform').addEventListener('submit', async (ev) => {
     const r = dock.paste(dockCode.value.trim());
     if (r.state === 'preview') {
       dockEndpoint.value = r.preview.endpoint;
-      dockMeta.textContent = `scope: ${esc(r.preview.scopeHint)} · ${esc(r.preview.phrase)}`;
+      dockMeta.textContent = `scope: ${r.preview.scopeHint} · ${r.preview.phrase}`;
       dockMsg.textContent = '';
       setDockPhase('dock');
     } else {
@@ -678,25 +1016,66 @@ document.getElementById('dockform').addEventListener('submit', async (ev) => {
   const endpoint = dockEndpoint.value.trim() || f.endpoint;
   dock.confirmPair();
   dockBtn.disabled = true;
+  dockBtn.textContent = 'DOCKING…';
   const res = await api('/api/dock', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ endpoint, cred_hex: toHex(f.cred), pin: Array.from(f.pin), nickname: dockNick.value || null }),
   });
-  const ok = res && res.ok;
-  dock.onPairResult(ok ? { ok: true } : { ok: false, error: res && res.error });
+  const ok = !failed(res);
+  dock.onPairResult(ok ? { ok: true } : { ok: false, error: (res && res.error) || failText(res) });
   if (ok) {
     ev.target.reset();
     dock.reset();
-    dockMsg.textContent = '';
+    dockMsg.textContent = `✓ docked${res && res.instance_id ? ` · ${res.instance_id}` : ''} — it appears on the wall within ~10 s`;
+    dockMsg.style.color = 'var(--ok)';
+    setTimeout(() => {
+      dockMsg.textContent = '';
+      dockMsg.style.color = '';
+    }, 8000);
     setDockPhase('verify');
   } else {
-    dockMsg.textContent = dock.error || 'dock failed';
+    dockMsg.style.color = '';
+    dockMsg.textContent = `Couldn't dock — ${dock.error || failText(res)}. Try again.`;
     dockBtn.disabled = false;
+    dockBtn.textContent = 'DOCK';
   }
-  poll();
+  schedulePoll(0);
 });
 setDockPhase('verify');
+
+// ============ (§3.4 / I4) rail: current-section observer + smooth, reduced-motion-aware scroll ============
+function initRail() {
+  const pills = [...document.querySelectorAll('#lcars-rail a.lc-pill')];
+  for (const p of pills) {
+    p.addEventListener('click', (ev) => {
+      const t = document.querySelector(p.getAttribute('href'));
+      if (!t) return;
+      ev.preventDefault();
+      t.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
+      history.replaceState(null, '', p.getAttribute('href'));
+    });
+  }
+  if (!('IntersectionObserver' in window)) return;
+  const io = new IntersectionObserver(
+    (entries) => {
+      for (const en of entries) {
+        if (!en.isIntersecting) continue;
+        for (const p of pills) {
+          const on = p.getAttribute('href') === `#${en.target.id}`;
+          p.classList.toggle('sel', on);
+          if (on) p.setAttribute('aria-current', 'true');
+          else p.removeAttribute('aria-current');
+        }
+      }
+    },
+    { rootMargin: '-40% 0px -55% 0px' },
+  );
+  for (const id of ['fleetview', 'questionsview', 'drillview', 'dockview']) {
+    const el = document.getElementById(id);
+    if (el) io.observe(el);
+  }
+}
 
 // ============ wiring ============
 async function doLogout(ev) {
@@ -707,32 +1086,59 @@ async function doLogout(ev) {
 document.getElementById('logout').addEventListener('click', doLogout);
 buildSettingsPanel();
 document.getElementById('settingsbtn').addEventListener('click', openSettings);
-// §3.4: the LCARS rail SETTINGS (88) / LOG OUT (99) pills share the cmdbar handlers — under
-// [data-theme=lcars] the cmdbar copies are hidden, so each control is on screen exactly once.
 document.getElementById('railsettings').addEventListener('click', openSettings);
 document.getElementById('raillogout').addEventListener('click', doLogout);
 document.getElementById('settingsclose').addEventListener('click', closeSettings);
 document.getElementById('settingsview').addEventListener('click', (ev) => {
-  if (ev.target.id === 'settingsview') closeSettings(); // backdrop click
+  if (ev.target.id === 'settingsview') closeSettings();
 });
 document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') closeSettings();
 });
-
 function applyDevice() {
   document.body.dataset.device = deviceMode(window.innerWidth);
 }
 
-async function poll() {
-  const f = await api('/api/fleet');
-  if (f) renderFleet(f);
-  const q = await api('/api/questions');
-  if (q) renderQuestions(q);
-  if (selectedShip) selectShip(selectedShip);
+// ---- (C2) polling: in-flight guard, backoff to ~15 s while failing, immediate retry on
+// online / visible, paused while hidden. The 2 s cadence is unchanged when healthy.
+let pollTimer = null;
+let inFlight = false;
+function nextDelay() {
+  return link.failures ? Math.min(POLL_MAX_MS, POLL_MS * 2 ** Math.min(link.failures, 3)) : POLL_MS;
 }
+function schedulePoll(ms) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(poll, ms == null ? nextDelay() : ms);
+}
+async function poll() {
+  if (inFlight) return;
+  if (document.hidden) return; // paused while hidden; visibilitychange resumes
+  inFlight = true;
+  try {
+    const f = await api('/api/fleet');
+    if (failed(f)) throw new Error((f && f.error) || 'fleet unavailable');
+    const q = await api('/api/questions');
+    if (failed(q)) throw new Error((q && q.error) || 'questions unavailable');
+    markLinkOk();
+    renderFleet(f);
+    renderQuestions(q);
+    if (selectedShip) await selectShip(selectedShip);
+  } catch (e) {
+    markLinkFail(String((e && e.message) || e));
+  } finally {
+    inFlight = false;
+    schedulePoll();
+  }
+}
+window.addEventListener('online', () => schedulePoll(0));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) schedulePoll(0);
+});
+setInterval(renderLink, 1000);
 
 applySettings();
 applyDevice();
 window.addEventListener('resize', applyDevice);
+initRail();
+renderLink();
 poll();
-setInterval(poll, 2000);

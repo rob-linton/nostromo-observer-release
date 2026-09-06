@@ -6,10 +6,10 @@
   <title>NOSTROMO Flag Bridge</title>
   <!-- The live SHIP terminal (S6.4) renders a real pty with xterm.js. -->
   <link rel="stylesheet" href="/assets/xterm.css" />
-  <!-- LCARS display/body faces (Antonio + Inter). Only referenced under [data-theme="lcars"]. -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Antonio:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" />
+  <!-- LCARS display/body faces (Antonio + Inter), SELF-HOSTED (w6 P4-assets, #326): embedded
+       woff2 + @font-face{font-display:swap} — no third-party request on a private-link console,
+       identical rendering offline. Only referenced under [data-theme="lcars"]. -->
+  <link rel="stylesheet" href="/assets/fonts.css" />
   <style>
     /* ============ SHARED THEME-TOKEN CONTRACT (OP-4 PR-1) ============
        ONE semantic vocabulary, filled per theme; selected by :root[data-theme]. Names are the
@@ -53,6 +53,8 @@
     h1,h2,h3{margin:0}
     .tnum{font-variant-numeric:tabular-nums}
     button{font-family:inherit;cursor:pointer}
+    /* P0.1 (7): a disabled control must LOOK disabled (VERIFY/DOCK read live while inert). */
+    button:disabled,button[disabled]{opacity:.45;cursor:not-allowed}
     :focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
     /* CRT scanline + vignette — scoped to the crt theme only (the validated look). */
     [data-theme="crt"] body::before{content:"";position:fixed;inset:0;z-index:9999;pointer-events:none;
@@ -195,8 +197,13 @@
 
     /* ---------- DOCK ---------- */
     form.dock{display:flex;flex-direction:column;gap:9px}
-    form.dock input{background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:8px 11px;font:inherit;font-size:12.5px}
+    /* V4: dock inputs are constrained to their column (the unbounded endpoint input was the
+       horizontal-scroll source at narrow widths). */
+    form.dock input{background:var(--surface-inset);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;padding:8px 11px;font:inherit;font-size:12.5px;width:100%;min-width:0;box-sizing:border-box}
     #dockpreview{border:1px dashed var(--edge-bright);border-radius:3px;padding:8px 10px;display:grid;gap:6px}
+    /* C1: `display:grid` above defeated the `hidden` attribute — the preview box was ALWAYS visible. */
+    #dockpreview[hidden]{display:none}
+    #dockpreview label{display:grid;gap:4px}
     #dockmeta{color:var(--text-secondary);font-size:11px}
     #dockmsg{color:var(--crit);min-height:1em;font-size:11.5px}
     #dockbtn{background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--text-primary);border-radius:3px;padding:9px;text-transform:uppercase;font-size:11.5px}
@@ -248,7 +255,8 @@
     }
     /* §3.1 (R1): the sweep row is `auto` (content height), never the fixed 56px — a wrapped
        header pushes the workspace DOWN instead of painting over the FLEET WALL heading. */
-    [data-theme="lcars"] body{display:grid;grid-template-columns:var(--rail-w) 1fr;grid-template-rows:auto 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;font-family:var(--font-body)}
+    /* V6: 100dvh so a mobile toolbar never leaves a dead band; the page (not a nested pane) scrolls. */
+    [data-theme="lcars"] body{display:grid;grid-template-columns:var(--rail-w) 1fr;grid-template-rows:auto 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;min-height:100dvh;font-family:var(--font-body)}
     [data-theme="lcars"] .cmdbar{grid-area:sweep;position:static;background:var(--frame);color:var(--on-accent);border:none;border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);min-height:var(--sweep-h);padding:8px 24px;row-gap:6px}
     [data-theme="lcars"] .cmdbar .wordmark .name,[data-theme="lcars"] .cmdbar .wordmark .glyph{color:var(--on-accent)}
     [data-theme="lcars"] .cmdbar .wordmark .name{font-family:var(--font-display);text-transform:uppercase}
@@ -304,21 +312,32 @@
       [data-theme="lcars"] #lcars-foot .sub{display:none}
       /* §6: ≥44px touch targets on every control */
       .qopt,.qopts button,#dockbtn,.modal-h .close,.pill-btn,#ctlarm,#ctlsend,.ctlkey,.primary{min-height:44px}
+      /* V6: the PAGE scrolls on touch (momentum), not a nested 246px pane; the sticky rail band works. */
+      [data-theme="lcars"] main.workspace{overflow:visible}
+      /* P0.1 (8) attention-first on narrow: with open questions the Inbox precedes the wall. */
+      body.has-questions #questionsview{order:0}
     }
     @media (max-width:700px){
       [data-theme="lcars"] .cmdbar .chip .lbl{display:none}
       [data-theme="lcars"] .cmdbar .wordmark .tier{display:none}
       main.workspace{padding:10px;gap:12px}
       .fleet-wall{grid-template-columns:1fr}
-      /* §6: 12px minimum text */
-      .ghost-note,.eyebrow,.ship .foot,.ship .xo,.ship .mission,.ship .metrics,.feed .fh,.qhdr,.roster .rmeta,.buslog,.crew .cwhat,.crew .cmodel{font-size:12px}
+      /* §6 / P0.1 (6): 12px minimum text — every 9–11.5px survivor floored (probe found minFont=11). */
+      .ghost-note,.eyebrow,.ship .foot,.ship .xo,.ship .mission,.ship .metrics,.ship .tnum,.feed .fh,.feed .fb,.qhdr,.roster .rmeta,.roster li,.buslog,.crew .cwhat,.crew .cmodel,
+      .plan-pill,.qbadge,.ship-tag,.sev,.qopt .rec,.qopt .qeff,#shipdot,#shipscroll,.shipbar select,.shipbar button,.wall-empty .copy,.wall-empty code,.feedempty,li.feedempty,
+      #dockmeta,#dockmsg,#dockbtn,#ctlarm,#ctlnote,.panel-h .hmeta,.wordmark .tier,footer.credit,.qempty,.lc-pill .ix{font-size:12px}
+      /* P0.1 (5): the sweep's ● ONLINE pill collapses to its dot (text hidden) so it never wraps onto
+         its own row; the ⚑ open-questions chip stays. */
+      .cmdbar #badge{display:none}
+      .cmdbar #linkpill{padding:6px 8px;gap:0}
     }
     /* §6: reduced motion — no hover lift (smooth scroll is gated in JS too) */
     @media (prefers-reduced-motion:reduce){.ship,.ship:hover{transition:none;transform:none}}
 
     /* ===== §4 designed empty states — no "—"-only panels, no black void ===== */
     .panel{min-height:0}
-    .wall-empty{grid-column:1 / -1;padding:16px 18px;display:flex;flex-direction:column;gap:12px;max-width:72ch}
+    /* V8: the hero spans the full wall (no max-width on the panel — only the lede is capped). */
+    .wall-empty{grid-column:1 / -1;padding:16px 18px;display:flex;flex-direction:column;gap:12px}
     .wall-empty .lede{margin:0;font-size:13px;color:var(--text-secondary);line-height:1.55;max-width:64ch}
     .wall-empty .steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
     .wall-empty .steps li{display:flex;gap:12px;align-items:baseline;font-size:12.5px;color:var(--text-primary);line-height:1.5}
@@ -332,6 +351,37 @@
     [data-theme="lcars"] .wall-empty .eyebrow{color:var(--accent-3)}
     [data-theme="lcars"] .wall-empty .steps .n{font-family:var(--font-display)}
     [data-theme="lcars"] .primary,[data-theme="lcars"] .wall-empty .copy{border-radius:var(--radius-pill)}
+
+    /* ===== P1 — stop lying, stop losing work (ux-spec §5, §9.2 C2–C6, §9.4 items 1–3) ===== */
+    /* (C2) derived link state on the sweep pill — LIVE / STALE ≥8 s / LINK LOST */
+    #linkpill.live .link-dot{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+    #linkpill.stale .link-dot{background:var(--warn);box-shadow:0 0 8px var(--warn)}
+    #linkpill.lost .link-dot{background:var(--crit);box-shadow:0 0 8px var(--crit)}
+    #linkpill.lost{border-color:var(--crit)}
+    #linkpill.connecting .link-dot{background:var(--offline);box-shadow:none}
+    /* (§5.2 / C4 / C6) answer flow + computed display states */
+    .qcard.answered{border-top-color:var(--ok)}
+    .qcard.withdrawn,.qcard.cleared{opacity:.75}
+    .qcard .qstate{padding:10px 14px 12px;font-size:12.5px;color:var(--text-secondary)}
+    .qcard .qstate b{color:var(--ok);letter-spacing:.06em}
+    .qcard.withdrawn .qstate b{color:var(--text-secondary)}
+    .qcard .qerr{margin:0 14px 12px;font-size:12px;color:var(--crit)}
+    .qcard .qerr:empty{display:none}
+    .qopts button.confirm{background:var(--warn);border-color:var(--warn);color:var(--on-accent)}
+    /* (V10) labelled attention groups on the wall */
+    .wall-group{grid-column:1 / -1;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);display:flex;align-items:center;gap:8px;margin-top:4px}
+    .wall-group .count{color:var(--accent)}
+    .wall-group.needs{color:var(--warn)}
+    .wall-group.dark{color:var(--text-ghost)}
+    .ship.unid .call{color:var(--text-secondary);letter-spacing:.02em}
+    .ship .dodtxt{font-size:11px;color:var(--text-secondary)}
+    /* (§9.4 item 3) designed no-panes terminal well — never a 200px black box */
+    .term-empty{border:1px dashed var(--edge);border-radius:4px;padding:14px;font-size:12px;color:var(--text-ghost);line-height:1.5}
+    /* (I3) drill data-unavailable */
+    #drillsub .unavail{color:var(--warn)}
+    [data-theme="lcars"] .wall-group{font-family:var(--font-display);color:var(--accent-3)}
+    [data-theme="lcars"] .wall-group.needs{color:var(--warn)}
+    @media (max-width:700px){.wall-group,.ship .dodtxt{font-size:12px}}
   </style>
 </head>
 <body>
@@ -341,7 +391,9 @@
     <div class="fleet-chips" id="fleetchips"></div>
     <div class="spacer"></div>
     <div class="cmd-actions">
-      <span class="pill-btn"><span class="link-dot"></span> <span id="badge">online</span></span>
+      <!-- P1 (C2) liveness: the dot + text are DERIVED from poll success (LIVE / STALE / LINK LOST +
+           "updated Ns ago"), never hard-coded. role=status so a state flip is announced. -->
+      <span class="pill-btn" id="linkpill" role="status" aria-live="polite"><span class="link-dot" id="linkdot"></span> <span id="badge">connecting…</span></span>
       <button class="pill-btn" id="settingsbtn" type="button">⚙ Settings</button>
       <a class="pill-btn logout" href="#" id="logout">Log out</a>
     </div>
