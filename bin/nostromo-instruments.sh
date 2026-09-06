@@ -9,14 +9,14 @@ fi
 # Operator directive: "Add a plan to instrument as much as you can, don't rely
 # in model intention." Every recurring fleet failure gets a MECHANICAL check.
 #
-# Runs all thirteen instruments, writes one verdict JSON per instrument plus a
+# Runs all fourteen instruments, writes one verdict JSON per instrument plus a
 # roll-up, and EXITS NON-ZERO if ANY instrument FAILS **or reports itself
 # VACUOUS**. A vacuous instrument — one whose own input dried up — is a failure,
 # never a pass: an instrument that goes green because it stopped measuring
 # manufactures confidence, which is worse than having no instrument at all.
 #
 # Usage:
-#   bin/nostromo-instruments.sh              # run all thirteen (~12 s), write rollup
+#   bin/nostromo-instruments.sh              # run all fourteen (~12 s), write rollup
 #   bin/nostromo-instruments.sh --fast       # local-only tier (~0.3 s, no network)
 #   bin/nostromo-instruments.sh --list       # print the registry + tiers
 #   bin/nostromo-instruments.sh --only I8    # run one (by id or slug)
@@ -45,11 +45,12 @@ PY="${PYTHON:-python3}"
 # ---- the registry: id | slug | tier ------------------------------------------
 # TIERS are by COST and by FAILURE MODE, both measured (2026-09-06, this box):
 #   local   — pure local file reads. I1 30ms · I4 68ms · I7 49ms · I8 57ms
-#             I9 46ms · I10 46ms  => ~0.3 s for all six. Cannot hang.
+#             I9 46ms · I10 46ms · I14 45ms => ~0.35 s for all seven.
+#             Cannot hang.
 #   network — git / gh / HTTP.      I2 7.1s · I5 2.0s · I3 1.1s · I6 0.2s
 #             => ~10.4 s, and these are the only ones that can stall on a
 #             flaky remote. Full run measured at 12.1 s.
-# 12 s on a 600 s tick is ~2% duty, so the DEFAULT is still the full thirteen and
+# 12 s on a 600 s tick is ~2% duty, so the DEFAULT is still the full fourteen and
 # nothing is silently sampled. `--fast` exists for when the fleet is loaded or
 # the network is flaky: it runs the six local ones and says so in the roll-up.
 REGISTRY=(
@@ -68,6 +69,10 @@ REGISTRY=(
   "I11|cloud-spend-groundtruth|network"
   "I12|current-plan-budget|network"
   "I13|ship-unlabelled|network"
+  # The category-vocabulary guard. Added 2026-09-07 after the orchestrator stamped
+  # panes `cap_killed_turn`, an invented category, which made every category-keyed
+  # check silently blind to those panes while still counting them as covered.
+  "I14|category-vocabulary|local"
 )
 
 # ---- ONE thing that would clear each instrument ------------------------------
@@ -86,6 +91,7 @@ remedy_for() {
     I7)  echo "re-run the claimed check yourself, then append a receipt row to instruments/reruns.jsonl" ;;
     I8)  echo "write plan_progress_pct as a NUMBER 0-100 in the super-tick row, never prose" ;;
     I9)  echo "reactivate at most 2 panes per tick — stagger the rest to the next tick" ;;
+    I14) echo "use one of the eight categories tick.md Step 5 defines — put the nuance in reasoning_summary, never in a new category value" ;;
     I10) echo "resolve the aged escalation, or write an explicit stand-down row in escalations.jsonl" ;;
     I13) echo "give the ship a NAME: re-dock it with a nickname (console-side, no deploy) — or set NOSTROMO_CALLSIGN in its .env and restart its broker" ;;
     *)   echo "inspect the verdict JSON for this instrument" ;;
@@ -220,7 +226,7 @@ for e in "${REGISTRY[@]}"; do
   if [ -n "$ONLY" ] && [ "$ONLY" != "$id" ] && [ "$ONLY" != "$slug" ]; then continue; fi
   # --fast: run only the local-only tier. The skipped ones are NOT counted as
   # passing — the roll-up records tier=fast so a fast run can never be mistaken
-  # for a full one (the ledger requires all thirteen).
+  # for a full one (the ledger requires all fourteen).
   if [ -n "$TIER_FILTER" ] && [ "$tier" != "$TIER_FILTER" ]; then continue; fi
 
   vfile="$OUTDIR/$slug.json"
@@ -303,8 +309,8 @@ except ValueError: expected=10
 doc={"ts":datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
      "reports_dir":os.environ.get("ROLLUP_REPORTS",""),
      "reports_dir_origin":os.environ.get("ROLLUP_ORIGIN",""),
-     "tier":tier,                    # "full" = all thirteen; "fast" = local-only subset
-     "expected_total":expected,      # the ledger wants all thirteen enumerated
+     "tier":tier,                    # "full" = all fourteen; "fast" = local-only subset
+     "expected_total":expected,      # the ledger wants all fourteen enumerated
      "complete": (tier=="full" and len(rows)==expected),
      "total":len(rows),"passing":p,"failing":f,"vacuous":v,"missing":m,
      "vacuous_wiring":vw,"vacuous_dried_up":vd,
@@ -321,7 +327,7 @@ total=$((pass+fail+vac))
 echo "----"
 echo "ROLLUP[$RUN_TIER]: total=$total passing=$pass failing=$fail vacuous=$vac (wiring=$vac_wiring dried-up=$vac_dried) -> $OUTDIR/rollup.json"
 if [ "$RUN_TIER" = "fast" ]; then
-  echo "  NOTE: FAST tier — local-only instruments (I1 I4 I7 I8 I9 I10). The four"
+  echo "  NOTE: FAST tier — local-only instruments (I1 I4 I7 I8 I9 I10 I14). The four"
   echo "        network ones (I2 I3 I5 I6) were NOT run; rollup.ok stays false until"
   echo "        a full run. This is an explicit subset, not a silent sample."
 fi

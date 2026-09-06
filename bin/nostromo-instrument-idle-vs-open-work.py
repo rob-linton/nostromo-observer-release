@@ -17,8 +17,17 @@ THE REAL FAILURE IT COMES FROM
     model intention is not a control: this is the machine that makes it one.
 
 MECHANICAL DEFINITIONS (chosen here, so the verdict is reproducible)
-    idle          = last element of `last_categories` ∈ {"done", "idle_prompt"}.
-                    (Most recent is LAST in that list.)
+    vocabulary    = the closed category set PARSED FROM `.nostromo-review-agent/commands/tick.md`
+                    Step 5, never retyped here (a retyped copy only grades itself
+                    and drifts the moment Step 5 changes).
+    idle          = last element of `last_categories` is in the vocabulary and is
+                    NOT one of {"busy_progressing", "busy_stuck"} — those two are
+                    the only categories asserting a turn is in flight. Everything
+                    else (`idle_prompt`, `done`, `error`, `drifting`,
+                    `permission_prompt`, `unclear`) describes a parked pane that
+                    will not resume on its own. (Most recent is LAST in the list.)
+    unknown       = a category OUTSIDE that vocabulary. Counted, NAMED and FAILED
+                    — never skipped. See V6.
     idle_minutes  = now − `last_screen_at` (RFC3339, any offset), in minutes.
     open item     = a MASTER_PLAN line matching `^\\s*[-*]\\s*\\[ \\]` (a `- [x]`
                     line is CLOSED and never counts).
@@ -44,6 +53,12 @@ NON-VACUITY GUARDS (the deliverable — this check must never go green blind)
         label AND a parseable `last_screen_at` AND a readable most-recent
         category) → VACUOUS. Without this, a schema rename silently converts
         the instrument into a machine that always passes.
+    V6  a pane carries a category OUTSIDE the tick vocabulary → FINDING, naming
+        the category and the panes. Until 2026-09-07 this was a bare `continue`
+        that discarded the pane *after* counting it as evaluable, so the verdict
+        claimed full coverage over input it had thrown away — a check reporting
+        on panes it never examined. The vocabulary itself being unreadable is
+        VACUOUS, because then "unrecognised" cannot be told from "working".
 
 ENV KNOBS
     NOSTROMO_IDLE_MIN         idle threshold in minutes            (default 20)
@@ -77,7 +92,16 @@ _s.loader.exec_module(lib)
 IDENT = "I1"
 SLUG = "idle-vs-open-work"
 
-IDLE_CATEGORIES = {"done", "idle_prompt"}
+# The ONLY two categories that assert a turn is IN FLIGHT. Everything else in the
+# tick vocabulary describes a pane that is parked and will not resume on its own,
+# so "idle-ish" is derived as (vocabulary − working) rather than listed by hand.
+# Listing idle categories by hand is what broke this instrument: the list read
+# {"done", "idle_prompt"}, so a pane stamped `error` — the mapping tick.md gives
+# for `headless_state == "error"`, i.e. a headless worker whose last turn died and
+# which nothing will restart — was dropped on the floor. Measured 2026-09-07:
+# w3 and cso-w5 sat at headless_state=error for 228 minutes with 39 open plan
+# items while this instrument reported "no pane is idle".
+WORKING_CATEGORIES = frozenset({"busy_progressing", "busy_stuck"})
 CHECKBOX_RE = re.compile(r"^\s*[-*]\s*\[(?P<mark>[ xX])\]\s*(?P<text>.*)$")
 # Dashes/slashes count as word characters so "W1–W6" is not a mention of "w1".
 BOUNDARY = r"[0-9A-Za-z_\-‐‑‒–—/]"
@@ -269,11 +293,28 @@ def main():
             inputs=inputs + [broker_err],
         )
 
+    # ---- the category vocabulary: read from the tick skill, never retyped -- V6
+    known_categories, vocab_err = lib.tick_categories()
+    if vocab_err:
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=(
+                f"cannot read the pane-category vocabulary ({vocab_err}) — without "
+                "it an unrecognised category is indistinguishable from a working "
+                "pane, which is the exact silent-skip this instrument must not do"
+            ),
+            inputs=inputs + [str(lib.tick_skill_path())],
+        )
+    idle_categories = known_categories - WORKING_CATEGORIES
+
     # ---- evaluate every pane ---------------------------------------------- V5
     checked = len(panes)
     evaluable = 0
     matched_to_broker = 0
     idle_panes = 0
+    working_panes = 0
+    unknown_seen = {}
     findings = []
 
     for key, pane in panes:
@@ -292,7 +333,16 @@ def main():
         if not label or not category or idle_min is None:
             continue
         evaluable += 1
-        if category not in IDLE_CATEGORIES:
+        if category not in known_categories:
+            # LOUD, never a silent `continue`. The old code discarded the pane here
+            # while still counting it in `evaluable`, so the denominator claimed
+            # full coverage over input the instrument had thrown away. An invented
+            # category must be named and must fail — and it is NOT a reason to stop
+            # measuring this pane, because the broker's clock is independent of
+            # whatever the controller chose to stamp.
+            unknown_seen.setdefault(category, []).append(label)
+        elif category in WORKING_CATEGORIES:
+            working_panes += 1
             continue
         idle_panes += 1
         if idle_min <= threshold:
@@ -309,6 +359,7 @@ def main():
 
         findings.append(
             {
+                "kind": "idle_with_open_work",
                 "pane": key,
                 "label": label,
                 "idle_min": round(idle_min, 1),
@@ -331,19 +382,59 @@ def main():
             inputs=inputs,
         )
 
-    if findings:
-        who = ", ".join(f["label"] for f in findings[:4])
+    # An off-vocabulary category is its own finding: the controller invented a
+    # category, and every check keyed on the vocabulary is blind to those panes.
+    idle_findings = list(findings)
+    for cat, labels in sorted(unknown_seen.items()):
+        findings.append(
+            {
+                "kind": "unknown_category",
+                "category": cat,
+                "panes": sorted(set(labels)),
+                "valid_categories": sorted(known_categories),
+                "source": str(lib.tick_skill_path()),
+                "why": (
+                    f"category {cat!r} is not in the tick vocabulary; panes stamped "
+                    "with it are invisible to every category-keyed check"
+                ),
+            }
+        )
+
+    bad_vocab = ", ".join(
+        f"{c} ({'/'.join(sorted(set(v)))})" for c, v in sorted(unknown_seen.items())
+    )
+    # The denominator must describe what was actually MEASURED, partitioned. The
+    # old line said "N/N panes evaluable, 0 idle", which reads as full coverage
+    # even when panes were discarded unexamined.
+    census = (
+        f"{evaluable}/{checked} evaluable ({idle_panes} idle-ish, "
+        f"{working_panes} working, {len(unknown_seen)} off-vocabulary)"
+    )
+    if idle_findings and unknown_seen:
+        who = ", ".join(f["label"] for f in idle_findings[:3])
         detail = _clip(
-            f"{len(findings)} pane(s) idle >{threshold}m with unchecked plan "
-            f"items ({who}); {len(open_items)} open items in the ledger",
-            140,
+            f"{len(idle_findings)} pane(s) idle >{threshold}m with unchecked plan "
+            f"items ({who}); off-vocabulary category: {bad_vocab}; {census}",
+            180,
+        )
+    elif idle_findings:
+        who = ", ".join(f["label"] for f in idle_findings[:4])
+        detail = _clip(
+            f"{len(idle_findings)} pane(s) idle >{threshold}m with unchecked plan "
+            f"items ({who}); {len(open_items)} open items in the ledger; {census}",
+            180,
+        )
+    elif unknown_seen:
+        detail = _clip(
+            f"off-vocabulary category stamped by the controller: {bad_vocab} — "
+            f"panes so stamped are invisible to category-keyed checks; {census}",
+            180,
         )
     else:
         detail = _clip(
-            f"No pane is idle >{threshold}m with open lane work: {evaluable}/"
-            f"{checked} panes evaluable, {idle_panes} idle, "
+            f"No pane is idle >{threshold}m with open lane work: {census}, "
             f"{len(open_items)} open plan items",
-            140,
+            180,
         )
 
     lib.emit(

@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
+  printf "%s\n" 'This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.' >&2
+  return 78 2>/dev/null || exit 78
+fi
+
+# Category-vocabulary selftest — covers BOTH instruments that key on the tick
+# category vocabulary: I1 `idle-vs-open-work` and I14 `category-vocabulary`.
+#
+# Proves I1 goes RED for both of the defects that made it report full coverage
+# over panes it had discarded, and proves I14 catches an invented category in the
+# decision log (including a mangled variant of a REAL one, which defeats a naive
+# equality test while looking correct to a reader).
+#
+# WHY THIS EXISTS (2026-09-07). I1 reported "6/6 panes evaluable, 0 idle" while two
+# headless panes had been dead for 228 minutes with 39 open plan items.
+#   Defect A  the idle set was hand-listed as {"done","idle_prompt"}, so a pane
+#             stamped `error` — the category tick.md assigns to
+#             headless_state=="error", a worker whose last turn died and which
+#             nothing will restart — was never considered idle at all.
+#   Defect B  a category outside the vocabulary hit a bare `continue` AFTER the
+#             pane had been counted in `evaluable`. The denominator therefore
+#             claimed "I looked at all six" while the numerator said "none
+#             qualified", over input that was thrown away unexamined.
+#
+# It runs the instrument against FIXTURES it owns end to end, including a stub
+# broker on an ephemeral port. It never reads or writes the controller's live
+# pane-state.json and never touches the real broker: that file is rewritten every
+# tick, so mutating it to force a verdict would both race the controller and edit
+# a check's own input, which is the move this whole instrument family exists to
+# make unnecessary.
+#
+# It also runs the PRE-FIX instrument (from origin/main) against the identical
+# fixtures, so the evidence is a before/after on the same bytes rather than an
+# assertion that the new code looks right.
+#
+# Usage: bin/nostromo-instrument-category-selftest.sh   (exit 0 = pass, 1 = fail)
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+PY="${PYTHON:-python3}"
+ROOT="${TMPDIR:-/tmp}/nostromo-category-selftest-$(id -un)"
+rm -rf "$ROOT"; mkdir -p "$ROOT/fix" "$ROOT/out" "$ROOT/old"
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); printf 'PASS  %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf 'FAIL  %s\n' "$*"; }
+
+cleanup() { [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null; }
+trap cleanup EXIT
+
+# ---- a stub broker: /panes, bearer-authed, serving whatever we put in panes.json
+mkdir -p "$ROOT/term"; echo "selftest-token" > "$ROOT/term/token"
+cat > "$ROOT/broker.py" <<'PY'
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+SRC = sys.argv[1]
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if not self.path.startswith("/panes"):
+            self.send_response(404); self.end_headers(); return
+        body = open(SRC, "rb").read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+srv = HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_port, flush=True)
+srv.serve_forever()
+PY
+
+# ---- fixture writers ---------------------------------------------------------
+# $1 = category stamped on the dead pane, $2 = its idle seconds
+write_fixture() {
+  "$PY" - "$ROOT/fix" "$1" "$2" <<'PY'
+import json, sys, pathlib
+fix, category, idle = pathlib.Path(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+fix.mkdir(parents=True, exist_ok=True)
+# two panes: one genuinely working, one stamped with the category under test
+(fix / "pane-state.json").write_text(json.dumps({
+    "uuid-alive": {"label": "w9alive", "pane_id": "uuid-alive",
+                   "last_categories": ["busy_progressing", "busy_progressing"]},
+    "uuid-dead":  {"label": "w9dead",  "pane_id": "uuid-dead",
+                   "last_categories": ["busy_progressing", category]},
+}, indent=1))
+(fix / "panes.json").write_text(json.dumps([
+    {"label": "w9alive", "pane_id": "uuid-alive", "idle_for_secs": 5.0},
+    {"label": "w9dead",  "pane_id": "uuid-dead",  "idle_for_secs": idle},
+]))
+(fix / "PLAN.md").write_text(
+    "# fixture plan\n"
+    "- [ ] w9dead: finish the lane item that is demonstrably still open\n"
+    "- [ ] w9alive: something else entirely\n"
+    "- [x] w9dead: a closed item that must never count\n"
+)
+PY
+}
+
+start_broker() {
+  cleanup
+  "$PY" "$ROOT/broker.py" "$ROOT/fix/panes.json" > "$ROOT/port" 2>/dev/null &
+  SRV_PID=$!
+  for _ in $(seq 1 50); do [ -s "$ROOT/port" ] && break; sleep 0.1; done
+  PORT="$(cat "$ROOT/port")"
+  [ -n "$PORT" ] || { echo "FAIL  stub broker never bound"; exit 1; }
+}
+
+# run <script> -> prints "exit|detail", verdict JSON left at $ROOT/out/<slug>.json
+run_i1() {
+  rm -f "$ROOT/out/idle-vs-open-work.json"
+  env NOSTROMO_REPORTS_DIR="$ROOT/fix" \
+      NOSTROMO_INSTRUMENTS_DIR="$ROOT/out" \
+      NOSTROMO_MASTER_PLAN="$ROOT/fix/PLAN.md" \
+      OBSERVER_TERM_BROKER_URL="http://127.0.0.1:$PORT" \
+      NOSTROMO_REVIEW_OBSERVER_TERM_DIR="$ROOT/term" \
+      NOSTROMO_TICK_SKILL="${TICK_SKILL_OVERRIDE:-$REPO/.nostromo-review-agent/commands/tick.md}" \
+      "$PY" "$1" >"$ROOT/out/run.log" 2>&1
+  echo "$?"
+}
+detail() { "$PY" -c "import json;print(json.load(open('$ROOT/out/idle-vs-open-work.json'))['detail'])" 2>/dev/null; }
+kinds()  { "$PY" -c "import json;print(','.join(f.get('kind','?') for f in json.load(open('$ROOT/out/idle-vs-open-work.json'))['findings']))" 2>/dev/null; }
+blob()   { cat "$ROOT/out/idle-vs-open-work.json" 2>/dev/null; }
+
+NEW="$REPO/bin/nostromo-instrument-idle-vs-open-work.py"
+
+# ---- the PRE-FIX instrument, for a same-bytes before/after -------------------
+if git -C "$REPO" show origin/main:bin/nostromo-instrument-idle-vs-open-work.py \
+     > "$ROOT/old/nostromo-instrument-idle-vs-open-work.py" 2>/dev/null \
+   && git -C "$REPO" show origin/main:bin/nostromo-instrument-lib.py \
+     > "$ROOT/old/nostromo-instrument-lib.py" 2>/dev/null; then
+  OLD="$ROOT/old/nostromo-instrument-idle-vs-open-work.py"
+else
+  OLD=""
+  echo "NOTE  origin/main copy unavailable — skipping the before/after comparison"
+fi
+
+# ============================================================ CASE 1: junk stamp
+# A category the controller invented. Must be NAMED and must FAIL.
+write_fixture "cap_killed_turn" 12000
+start_broker
+rc="$(run_i1 "$NEW")"
+d="$(detail)"; k="$(kinds)"
+if [ "$rc" = 1 ] && printf '%s' "$k" | grep -q unknown_category; then
+  ok "junk category -> FAIL (exit 1), finding kinds: $k"
+else bad "junk category -> exit $rc kinds='$k' detail='$d'"; fi
+if blob | grep -qF 'cap_killed_turn'; then
+  ok "the invented category is NAMED in the verdict"
+else bad "verdict does not name the invented category"; fi
+if printf '%s' "$d" | grep -q 'off-vocabulary'; then
+  ok "detail line reports the off-vocabulary count, not bare coverage"
+else bad "detail line still claims coverage: $d"; fi
+if [ -n "$OLD" ]; then
+  rco="$(run_i1 "$OLD")"; do_="$(detail)"
+  if [ "$rco" = 0 ]; then ok "PRE-FIX passed the same bytes: \"$do_\""
+  else bad "pre-fix did not pass (exit $rco) — before/after is not a clean flip"; fi
+fi
+
+# ============================================================ CASE 2: dead pane
+# A VALID category (`error`) on a pane the broker says has been dead for hours.
+write_fixture "error" 13682
+start_broker
+rc="$(run_i1 "$NEW")"
+d="$(detail)"; k="$(kinds)"
+if [ "$rc" = 1 ] && printf '%s' "$k" | grep -q idle_with_open_work; then
+  ok "dead pane stamped 'error' -> FAIL (exit 1), kinds: $k"
+else bad "dead 'error' pane -> exit $rc kinds='$k' detail='$d'"; fi
+if blob | grep -q '"idle_min": 228'; then
+  ok "the finding carries the broker's real idleness (228 min)"
+else bad "finding lacks the measured idle time"; fi
+if [ -n "$OLD" ]; then
+  rco="$(run_i1 "$OLD")"; do_="$(detail)"
+  if [ "$rco" = 0 ]; then ok "PRE-FIX passed the same dead pane: \"$do_\""
+  else bad "pre-fix did not pass (exit $rco)"; fi
+fi
+
+# ============================================================ CASE 3: true green
+# Nothing wrong: the pane is working and barely idle. Must PASS, or the two cases
+# above prove nothing (a check that always fails is not a check).
+write_fixture "busy_progressing" 30
+start_broker
+rc="$(run_i1 "$NEW")"
+if [ "$rc" = 0 ]; then ok "healthy fleet -> PASS (exit 0): $(detail)"
+else bad "healthy fleet -> exit $rc: $(detail)"; fi
+
+# ============================================================ CASE 4: closed items
+# `done` on a long-idle pane whose items are all CLOSED is a genuine pass
+# (DIRECTIVE #0) — the instrument must not fire merely on idleness.
+write_fixture "done" 13682
+"$PY" -c "
+import pathlib
+p=pathlib.Path('$ROOT/fix/PLAN.md')
+p.write_text('# fixture plan\n- [x] w9dead: everything of mine is finished\n- [ ] w9alive: not mine\n')
+"
+start_broker
+rc="$(run_i1 "$NEW")"
+if [ "$rc" = 0 ]; then ok "idle but all own items closed -> PASS (correct, DIRECTIVE #0)"
+else bad "fired on a pane with no open items of its own -> exit $rc: $(detail)"; fi
+
+# ============================================================ CASE 5: no vocabulary
+# The vocabulary itself unreadable must be VACUOUS (exit 2): with no vocabulary,
+# "unrecognised" cannot be distinguished from "working".
+write_fixture "error" 13682
+start_broker
+rc="$(TICK_SKILL_OVERRIDE="$ROOT/no-such-tick.md" run_i1 "$NEW")"
+if [ "$rc" = 2 ]; then ok "unreadable vocabulary -> VACUOUS (exit 2)"
+else bad "unreadable vocabulary -> exit $rc (expected 2)"; fi
+# Do NOT let that override leak into the cases below. `VAR=x rc=$(...)` is a plain
+# assignment, not a command prefix, so it would persist for the rest of the script
+# and every later case would go vacuous on a missing tick.md — passing or failing
+# for a reason that has nothing to do with what it claims to test.
+unset TICK_SKILL_OVERRIDE
+if [ -z "${TICK_SKILL_OVERRIDE:-}" ]
+then ok "vocabulary override did not leak into later cases"
+else bad "TICK_SKILL_OVERRIDE leaked"; fi
+
+# ================================================== I14: the vocabulary guard
+I14="$REPO/bin/nostromo-instrument-category-vocabulary.py"
+LOGDIR="$ROOT/vocab"; mkdir -p "$LOGDIR"
+NOW="$($PY -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).isoformat())')"
+
+write_log() {  # $@ = category values, one row each
+  : > "$LOGDIR/orchestrator-2026-09-07.jsonl"
+  for c in "$@"; do
+    "$PY" -c "
+import json,sys
+print(json.dumps({'ts':'$NOW','tick':'t1','pane_id':'p1','label':'w9',
+                  'category':sys.argv[1],'action':'none',
+                  'reasoning_summary':'fixture'}))" "$c" >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
+  done
+}
+run_i14() {
+  rm -f "$ROOT/out/category-vocabulary.json"
+  env NOSTROMO_REPORTS_DIR="$LOGDIR" NOSTROMO_INSTRUMENTS_DIR="$ROOT/out" \
+      NOSTROMO_TICK_SKILL="${TICK_SKILL_OVERRIDE:-$REPO/.nostromo-review-agent/commands/tick.md}" \
+      "$PY" "$I14" >"$ROOT/out/i14.log" 2>&1
+  echo "$?"
+}
+v_detail() { "$PY" -c "import json;print(json.load(open('$ROOT/out/category-vocabulary.json'))['detail'])" 2>/dev/null; }
+
+# green control FIRST: a check that always fails proves nothing
+write_log idle_prompt 'done' busy_progressing error
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "I14 all-valid log -> PASS (exit 0)"
+else bad "I14 flagged a valid log -> exit $rc: $(v_detail)"; fi
+
+write_log idle_prompt cap_killed_turn 'done'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && grep -qF 'cap_killed_turn' "$ROOT/out/category-vocabulary.json"; then
+  ok "I14 invented category -> FAIL, named: $(v_detail)"
+else bad "I14 missed the invented category -> exit $rc: $(v_detail)"; fi
+
+# a REAL category with an arrow glued on: looks right, defeats equality
+write_log idle_prompt 'busy_stuck→redirected'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && grep -qF 'busy_stuck' "$ROOT/out/category-vocabulary.json"; then
+  ok "I14 mangled variant of a real category -> FAIL (not silently accepted)"
+else bad "I14 accepted a mangled category -> exit $rc: $(v_detail)"; fi
+
+# rows present but none categorised: unmeasurable, must be VACUOUS not green
+: > "$LOGDIR/orchestrator-2026-09-07.jsonl"
+"$PY" -c "
+import json;print(json.dumps({'ts':'$NOW','tick':'t1','action':'none'}))" \
+  >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
+rc="$(run_i14)"
+if [ "$rc" = 2 ]; then ok "I14 rows with no category -> VACUOUS (exit 2), not a pass"
+else bad "I14 uncategorised log -> exit $rc (expected 2)"; fi
+
+echo "---- pass=$PASS fail=$FAIL"
+[ "$FAIL" = 0 ]

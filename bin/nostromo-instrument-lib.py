@@ -30,6 +30,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -59,6 +60,54 @@ _MISSING_HINTS = (
     # not a bare "unknown", so ordinary prose cannot trip it.
     "unknown, not",
 )
+
+
+STEP5_HEADING = "## Step 5 — Categorize each pane"
+_CATEGORY_RE = re.compile(r"^-\s+\*\*`([a-z_]+)`\*\*\s*—", re.M)
+
+
+def tick_skill_path() -> pathlib.Path:
+    """The tick skill, which DEFINES the pane-category vocabulary."""
+    env = os.environ.get("NOSTROMO_TICK_SKILL")
+    if env:
+        return pathlib.Path(env)
+    return repo_root() / ".nostromo-review-agent" / "commands" / "tick.md"
+
+
+def tick_categories() -> tuple:
+    """(frozenset of valid pane categories, error or None) — parsed from tick.md.
+
+    The closed vocabulary is DEFINED in exactly one place, the tick skill's Step 5,
+    and is read from there rather than retyped into an instrument. A retyped copy
+    can only ever grade itself: it agrees with the doc on the day it is written and
+    then drifts silently the moment Step 5 gains or renames a category, at which
+    point the checks built on it start reporting confidently about the wrong set.
+
+    A vocabulary we cannot read is an ERROR, never an empty set — an empty set
+    would make every category "unknown" (or nothing unknown, depending on the
+    caller) from a parse failure alone. Callers must go VACUOUS on the error.
+    """
+    path = tick_skill_path()
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        return frozenset(), f"tick skill unreadable at {path}: {exc}"
+    if STEP5_HEADING not in text:
+        return frozenset(), f"tick skill has no {STEP5_HEADING!r} section ({path})"
+    region = text[text.index(STEP5_HEADING):]
+    nxt = re.search(r"^## Step 6", region, re.M)
+    if nxt:
+        region = region[: nxt.start()]
+    cats = frozenset(_CATEGORY_RE.findall(region))
+    # Teeth: a partial parse is the dangerous outcome. It yields a plausible-looking
+    # short vocabulary, which turns real categories into false "unknown" findings.
+    # Eight are defined today; anything under six means the bullet format moved.
+    if len(cats) < 6:
+        return frozenset(), (
+            f"only {len(cats)} categories parsed from Step 5 of {path} "
+            "(bullet format drift?) — the vocabulary is unmeasurable"
+        )
+    return cats, None
 
 
 def repo_root() -> pathlib.Path:
