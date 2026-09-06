@@ -58,7 +58,7 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 //       FLAGBRIDGE_GATE_OUT   (override the output dir)
 
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -75,6 +75,23 @@ const WIDTHS = [1680, 1180, 900, 625, 390];
 const THEMES = ['lcars', 'crt'];
 const STATES = ['empty', 'populated'];
 const MAX_OFFENDERS = 10;
+
+// MOCKUP FIDELITY — the operator's standing directive is "make production look like the
+// mockup". This file IS the design source of truth; the gate parses it rather than encoding
+// prose, so the design and the assertions can never drift apart.
+//
+// Two things the mockup annotates itself, which the checks honour:
+//   - `P<n> target` comments mark what production must grow (e.g. "segmented DoD meter (P2
+//     target; live = continuous .dodbar)") — these are exactly the fidelity assertions.
+//   - `.mock` marks MOCKUP-ONLY controls ("mockup-only controls (theme / state)"): the
+//     theme + state toggles. They are NOT production requirements — the mockup's own
+//     `#themeToggle` title says "the live console switches theme in SETTINGS" — so the
+//     sweep group requires the ONLINE and inbox-count pills but never a theme toggle.
+//
+// Non-vacuity: every group's matcher is first run against a PROBE built from the mockup's
+// own markup and must MATCH there. A matcher that cannot recognise the design it was
+// derived from is broken, and says so loudly instead of silently passing production.
+const MOCKUP = resolve(REPO, 'PLANS/nostromo-flag-bridge/design/flag-bridge-console-lcars-mockup.html');
 
 // Tracked-but-tagged checks. A tag names a check that FAILS today for a KNOWN, scheduled
 // reason and must not block the gate until that fix lands. Each entry is scoped to the
@@ -663,6 +680,169 @@ function loginChecksScript() {
   return out;
 }
 
+/** Slice the mockup into the fragments each fidelity group is derived from. Throws if any
+ *  anchor is missing — the mockup is the source of truth, so a fixture that cannot be cut
+ *  means the design moved and the gate must be re-derived, never silently skipped. */
+function readMockupFixtures() {
+  if (!existsSync(MOCKUP)) throw new Error(`mockup not found at ${MOCKUP} — the fidelity group cannot be derived`);
+  const src = readFileSync(MOCKUP, 'utf8');
+  const cut = (name, startRe, endStr) => {
+    const m = src.match(startRe);
+    if (!m) throw new Error(`mockup fixture '${name}': start anchor ${startRe} not found`);
+    const from = m.index;
+    const to = src.indexOf(endStr, from);
+    if (to < 0) throw new Error(`mockup fixture '${name}': end anchor ${JSON.stringify(endStr)} not found`);
+    return src.slice(from, to + endStr.length);
+  };
+  const fx = {
+    sweep: cut('sweep', /<header class="sweep">/, '</header>'),
+    ship: cut('ship', /<article class="ship [^"]*" data-ship="RIPLEY">/, '</article>'),
+    footer: cut('footer', /<footer class="footer"/, '</footer>'),
+    // The populated drill-in body: terminal well + crew row + data cascade.
+    drill: cut('drill', /<div class="pb po">/, '<!-- EMPTY (§4.2)'),
+  };
+  // The mockup's own gap annotations, carried into the verdict so a reader can see WHICH
+  // design promises the gate is enforcing.
+  fx.p_targets = [...src.matchAll(/P(\d) target[^)*]*/g)].map((m) => m[0].trim()).slice(0, 20);
+  return fx;
+}
+
+/** MOCKUP FIDELITY matchers, evaluated in-page. Each group is a pure structural matcher run
+ *  TWICE: against a probe built from the mockup's own markup (must match — non-vacuity) and
+ *  against the live document (the verdict). Structural only (elements/classes/counts/text),
+ *  never computed colour, so the probe needs none of the mockup's CSS. */
+function fidelityScript(ctx) {
+  const { fixtures } = ctx;
+  const q = (root, sel) => Array.from(root.querySelectorAll(sel));
+  const txt = (el) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+
+  // Each group: match(root) -> {pass, detail}. `root` is the probe container or document.
+  const GROUPS = {
+    // (1) SWEEP PILLS — mockup: `.sw-pill` status pills in the header sweep + a chip
+    //     carrying the `.qbadge` open-question count. `.mock` pills (theme/state) are
+    //     mockup-only per the mockup's own CSS comment and are NOT required.
+    fid_sweep_pills: (root) => {
+      const sweep = root.querySelector('.sweep, .cmdbar');
+      if (!sweep) return { pass: false, detail: 'no .sweep/.cmdbar in this root' };
+      const pills = q(sweep, '.sw-pill').filter((p) => !p.classList.contains('mock'));
+      const online = pills.some((p) => /ONLINE/i.test(txt(p)));
+      const inbox = q(sweep, '.qbadge').length > 0 || pills.some((p) => /⚑|open/i.test(txt(p)));
+      return {
+        pass: online && inbox,
+        detail: `non-mock .sw-pill=${pills.length} online=${online} inbox-count=${inbox}` + (pills.length ? ` [${pills.map(txt).slice(0, 4).join(' | ')}]` : ''),
+      };
+    },
+    // (2) DoD METER SEGMENTED — mockup: `.meter > .seg` per card ("P2 target; live =
+    //     continuous .dodbar"). A single continuous bar must NOT satisfy this.
+    fid_dod_segmented: (root) => {
+      const meters = q(root, '.meter');
+      const segs = q(root, '.meter .seg');
+      const cards = q(root, '.ship').length;
+      const continuous = q(root, '.dodbar').length;
+      return {
+        pass: meters.length > 0 && segs.length >= 2 * Math.max(1, meters.length) && continuous === 0,
+        detail: `.meter=${meters.length} .meter .seg=${segs.length} legacy .dodbar=${continuous} cards=${cards}`,
+      };
+    },
+    // (3) SHIP CARD — mockup: a 14px left status `.stripe` element ("P2 target; live = 3px
+    //     border") AND a TEXT health badge `.state-tag` ("status pill — distinct hue FAMILY
+    //     + text label + shape"), i.e. never colour-only.
+    fid_ship_card: (root) => {
+      const cards = q(root, '.ship');
+      if (!cards.length) return { pass: false, detail: 'no .ship cards in this root' };
+      const bad = [];
+      for (const c of cards) {
+        const stripe = c.querySelector('.stripe') || (parseFloat(getComputedStyle(c).borderLeftWidth) || 0) >= 8;
+        const tag = c.querySelector('.state-tag');
+        const tagText = tag && txt(tag).length > 0;
+        if (!stripe || !tagText) bad.push(`${c.dataset.ship || txt(c.querySelector('.call')) || '?'}(stripe=${!!stripe},badge=${!!tagText})`);
+      }
+      return { pass: bad.length === 0, detail: `${cards.length} cards, ${bad.length} missing stripe/text-badge${bad.length ? ': ' + bad.slice(0, 4).join(' ') : ''}` };
+    },
+    // (4) FOOTER STARDATE — mockup: `.footer .stardate` ("P4 target; live = wordmark + …").
+    fid_footer_stardate: (root) => {
+      const foot = root.querySelector('.footer, #lcars-foot');
+      if (!foot) return { pass: false, detail: 'no .footer/#lcars-foot in this root' };
+      const el = foot.querySelector('.stardate');
+      const has = !!el || /STARDATE/i.test(txt(foot));
+      return { pass: has, detail: has ? `stardate: "${txt(el || foot).slice(0, 40)}"` : `footer has no STARDATE: "${txt(foot).slice(0, 60)}"` };
+    },
+    // (5a) DRILL TERMINAL — mockup: the terminal `<pre>` lives in a `.well` carrying a
+    //      titled `.wtab` tab ("P2 target; live = shipbar select + SCROLLBACK"), not a bare box.
+    fid_drill_terminal_panel: (root) => {
+      const well = root.querySelector('.well');
+      const tab = well && well.querySelector('.wtab');
+      const pre = well && well.querySelector('pre');
+      return { pass: !!(well && tab && txt(tab).length && pre), detail: `.well=${!!well} .wtab=${!!tab}${tab ? ` "${txt(tab).slice(0, 28)}"` : ''} pre=${!!pre}` };
+    },
+    // (5b) CREW CHIPS — mockup: each `.crew` carries the node name `.cn`, its topic `.cw`
+    //      and its model `.cm`.
+    fid_drill_crew_chips: (root) => {
+      const crew = q(root, '.crew');
+      if (!crew.length) return { pass: false, detail: 'no .crew chips in this root' };
+      const bad = crew.filter((c) => !(c.querySelector('.cw') && txt(c.querySelector('.cw'))) || !(c.querySelector('.cm') && txt(c.querySelector('.cm'))));
+      return { pass: bad.length === 0, detail: `${crew.length} crew chips, ${bad.length} missing topic(.cw)/model(.cm)` };
+    },
+    // (5c) IN-DRILL ROSTER — mockup: `.cascade` with a `Roster` heading and `.crow` rows
+    //      each carrying a state pill `.chip`.
+    fid_drill_roster: (root) => {
+      const rows = q(root, '.crow');
+      const head = q(root, '.casc-h').some((h) => /roster/i.test(txt(h)));
+      const withPill = rows.filter((r) => r.querySelector('.chip') && txt(r.querySelector('.chip')).length).length;
+      return { pass: rows.length > 0 && head && withPill === rows.length, detail: `.crow=${rows.length} with-state-pill=${withPill} roster-heading=${head}` };
+    },
+    // (5d) BUS THROUGHPUT — mockup: `.barmeter .bg > i` segments (segmented, not one bar).
+    fid_drill_bus_segmented: (root) => {
+      const bm = root.querySelector('.barmeter');
+      const segs = bm ? q(bm, '.bg i').length : 0;
+      const head = q(root, '.casc-h').some((h) => /bus/i.test(txt(h)));
+      return { pass: !!bm && segs >= 4 && head, detail: `.barmeter=${!!bm} segments=${segs} bus-heading=${head}` };
+    },
+  };
+
+  // Build the probe from the mockup's own markup; every matcher must recognise it.
+  const probe = document.createElement('div');
+  probe.id = '__fidprobe';
+  probe.setAttribute('style', 'position:absolute;left:-99999px;top:0;width:1200px;height:1px;overflow:hidden;pointer-events:none');
+  probe.innerHTML = `<div class="sweep-wrap">${fixtures.sweep}</div><div class="wall">${fixtures.ship}</div>${fixtures.footer}<div class="panel">${fixtures.drill}</div>`;
+  document.body.appendChild(probe);
+
+  const out = {};
+  for (const [id, match] of Object.entries(GROUPS)) {
+    let probeRes, liveRes;
+    try {
+      probeRes = match(probe);
+    } catch (e) {
+      probeRes = { pass: false, detail: `probe threw: ${e.message}` };
+    }
+    try {
+      // Judge production against the document EXCLUDING the probe subtree.
+      probe.setAttribute('data-probe-hidden', '1');
+      const realRoot = document.body;
+      const saved = probe.innerHTML;
+      probe.innerHTML = ''; // the probe must never satisfy a live assertion
+      liveRes = match(realRoot);
+      probe.innerHTML = saved;
+    } catch (e) {
+      liveRes = { pass: false, detail: `live threw: ${e.message}` };
+    }
+    out[id] = { probe_ok: probeRes.pass, probe_detail: probeRes.detail, pass: liveRes.pass, detail: liveRes.detail };
+  }
+  probe.remove();
+  return out;
+}
+
+/** Turn a fidelityScript result into checks: one per group, plus the non-vacuity probe. */
+function fidelityChecks(f) {
+  const out = [];
+  for (const [id, r] of Object.entries(f)) {
+    // A matcher that cannot see the mockup is broken — surface that, not a production verdict.
+    if (!r.probe_ok) out.push({ id: `${id}__probe`, pass: false, detail: `MATCHER BROKEN — did not match the mockup fixture: ${r.probe_detail}` });
+    out.push({ id, pass: r.pass, detail: r.detail });
+  }
+  return out;
+}
+
 /** Turn an overflowScript result into checks (prefix = 'ovf' | 'login'). */
 function overflowChecks(o, width, page, theme) {
   const out = [];
@@ -702,7 +882,7 @@ function overflowBlock(o, width) {
 // ---------------------------------------------------------------------------------------
 // 5. The run.
 // ---------------------------------------------------------------------------------------
-async function runGate(chrome, password) {
+async function runGate(chrome, password, fixtures) {
   const port = await freePort();
   const udd = mkdtempSync(join(tmpdir(), 'flagbridge-gate-'));
   let launched = null;
@@ -860,9 +1040,15 @@ async function runGate(chrome, password) {
           await settle(S);
           const layout = await evalIn(browser, S, `(${checksScript.toString()})(${JSON.stringify({ width, theme, state })})`);
           const o = await evalIn(browser, S, `(${overflowScript.toString()})(${JSON.stringify({ width, page: 'console', maxOffenders: MAX_OFFENDERS })})`);
-          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme)], theme);
+          // MOCKUP FIDELITY: the mockup is the LCARS design with a ship selected, so the
+          // group runs on lcars + populated (structural, hence width-independent).
+          let fid = null;
+          if (theme === 'lcars' && state === 'populated') {
+            fid = await evalIn(browser, S, `(${fidelityScript.toString()})(${JSON.stringify({ fixtures })})`);
+          }
+          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme), ...(fid ? fidelityChecks(fid) : [])], theme);
           await shot(S, `after-${width}-${state}-${theme}.png`);
-          record({ width, theme, state, drill, checks, overflow: overflowBlock(o, width) });
+          record({ width, theme, state, drill, checks, overflow: overflowBlock(o, width), fidelity: fid });
         }
       }
       await browser.send('Target.closeTarget', { targetId });
@@ -881,17 +1067,20 @@ async function main() {
     process.exit(2);
   }
   const password = readPassword(); // never printed
+  // Derived from the mockup up-front: a missing/moved anchor must stop the run loudly.
+  const fixtures = readMockupFixtures();
+  console.log(`flagbridge-gate: mockup fixtures cut from ${MOCKUP.replace(REPO + '/', '')} (${fixtures.p_targets.length} P-target annotations)`);
   mkdirSync(OUT, { recursive: true });
 
   let run;
   try {
-    run = await runGate(chrome, password);
+    run = await runGate(chrome, password, fixtures);
   } catch (e) {
     if (!(e instanceof TransientError) && !TRANSIENT_RE.test(String(e.message))) throw e;
     // The console may be mid-restart (a crew deploy). Wait and try once more.
     console.log(`flagbridge-gate: console unreachable (${String(e.message).split('\n')[0].slice(0, 120)}) — waiting 20 s and retrying once`);
     await sleep(20000);
-    run = await runGate(chrome, password);
+    run = await runGate(chrome, password, fixtures);
   }
   const { results, chromeVersion } = run;
 
@@ -906,14 +1095,23 @@ async function main() {
   summary.tag_vacuous = vacuous;
   summary.hard_failures += vacuous.length;
   const exitCode = summary.hard_failures ? 1 : 0;
-  const verdict = { schema: 'flagbridge-gate/2', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, summary, results };
+  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, summary, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));
   for (const id of vacuous) console.log(`\nTAG VACUOUS: expected_red '${id}' passed in every applicable case — remove it from EXPECTED_RED (counted as a hard failure)`);
+  const fid = summary.fidelity;
+  if (fid.checked) {
+    console.log(`\nMOCKUP FIDELITY (vs ${MOCKUP.replace(REPO + '/', '')}; lcars × populated):`);
+    const one = results.find((r) => r.fidelity);
+    for (const [id, x] of Object.entries(one.fidelity))
+      console.log(`  ${x.pass ? 'MATCHES ' : 'RED     '} ${id.padEnd(26)} ${x.detail}${x.probe_ok ? '' : '   [MATCHER BROKEN: ' + x.probe_detail + ']'}`);
+    if (fid.matcher_broken.length) console.log(`  !! matcher(s) failed to recognise the mockup: ${fid.matcher_broken.join(', ')}`);
+  }
   const ov = summary.overflow;
   console.log(
     `\nflagbridge-gate: ${summary.pass}/${summary.total} checks pass · ${summary.expected_red_failing} expected_red failing · ${summary.hard_failures} HARD failures → exit ${exitCode}` +
+      `\nfidelity: ${fid.checked ? `${fid.failing.length} of ${new Set(Object.keys(results.find((r) => r.fidelity).fidelity)).size} groups RED (${fid.failing.join(', ') || 'none'})` : 'not run'}` +
       `\noverflow totals: clipped=${ov.clipped} ellipsized_no_title=${ov.ellipsized_no_title} overrun=${ov.overrun} overlap=${ov.overlap} rail_tight=${ov.rail_tight} sweep_rows_failing=${ov.sweep_rows_failing} min_font_failing=${ov.min_font_failing} selftest_failing=${ov.selftest_failing}`,
   );
   console.log(`verdict: ${join(OUT, 'verdict.json')}`);
@@ -962,6 +1160,7 @@ async function waitFor(browser, S, expression, timeoutMs, label, probeExpr) {
 function summarize(results) {
   let total = 0, pass = 0, red = 0, hard = 0;
   const overflow = { clipped: 0, ellipsized_no_title: 0, overrun: 0, overlap: 0, rail_tight: 0, sweep_rows_failing: 0, min_font_failing: 0, selftest_failing: 0 };
+  const fidelity = { groups: 0, failing: new Set(), matcher_broken: new Set() };
   for (const r of results) {
     for (const c of r.checks) {
       total++;
@@ -978,8 +1177,15 @@ function summarize(results) {
     if (o.sweep_rows_ok === false) overflow.sweep_rows_failing++;
     if (o.min_font_ok === false) overflow.min_font_failing++;
     if (!o.selftest) overflow.selftest_failing++;
+    if (r.fidelity) {
+      for (const [id, x] of Object.entries(r.fidelity)) {
+        fidelity.groups++;
+        if (!x.pass) fidelity.failing.add(id);
+        if (!x.probe_ok) fidelity.matcher_broken.add(id);
+      }
+    }
   }
-  return { total, pass, expected_red_failing: red, hard_failures: hard, overflow };
+  return { total, pass, expected_red_failing: red, hard_failures: hard, overflow, fidelity: { checked: fidelity.groups, failing: [...fidelity.failing].sort(), matcher_broken: [...fidelity.matcher_broken].sort() } };
 }
 
 function renderTable(results) {
