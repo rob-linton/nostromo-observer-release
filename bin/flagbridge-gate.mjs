@@ -811,8 +811,15 @@ function supersetScript(ctx) {
       return { pass: terms >= panes && panes >= 2, detail: `${terms} live terminal(s) for ${panes} pane(s)` + (terms < panes ? ' — a single-terminal selector is NOT the grid' : '') };
     },
     // S3 — autoscroll / follow-live (bridge #tobottom, focusToLive)
+    //   The bare alternative `live` used to be in this regex and made the check UNFAILABLE:
+    //   `controls()` folds an element's text into the haystack, and a ship card renders the
+    //   status word "LIVE" (app.js:301 `<span class="linkb live">…LIVE</span>`), so a card
+    //   matched and S3 reported "follow-live control: <the whole card text>". It would have
+    //   stayed green with every follow control deleted. Measured 2026-09-07 on main 32c3d48.
+    //   The idiom must name FOLLOWING or SCROLLING TO THE BOTTOM — a status word saying a
+    //   link is live is not a control.
     S3_autoscroll: (root) => {
-      const c = anyCtl(root, /tobottom|follow|live|⤓|⏬|scroll.*bottom|bottom.*live/);
+      const c = anyCtl(root, /tobottom|follow|⤓|⏬|scroll.*bottom|bottom.*live/);
       return { pass: c.length > 0, detail: c.length ? `follow-live control: "${txt(c[0].el) || c[0].el.id}"` : 'no follow-live / scroll-to-bottom control' };
     },
     // S4 — PAUSE output (bridge #pause, setPaused)
