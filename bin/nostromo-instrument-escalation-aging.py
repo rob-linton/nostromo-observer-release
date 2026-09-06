@@ -159,6 +159,25 @@ def analyze(path: pathlib.Path):
         if f["ok"]:
             groups.setdefault(f["key"], []).append(f)
 
+    # (4) RESOLUTION-ROW — the controller's ACTUAL convention, observed live on
+    # 2026-09-06: a row with label "resolution" and reason "resolved:<original
+    # reason>". That lands under a DIFFERENT (label, reason) key than the row it
+    # closes, so the same-key scan below could never see it — the instrument
+    # would keep reporting rows the controller had already stood down, cry wolf,
+    # and get ignored wholesale. Index closures by the reason they NAME.
+    closures_by_reason: dict = {}
+    for f in facts:
+        if not f["ok"]:
+            continue
+        label, reason = f["key"]
+        target = ""
+        if reason.startswith("resolved:"):
+            target = reason[len("resolved:"):].strip()
+        elif label == "resolution" and reason:
+            target = reason.strip()
+        if target:
+            closures_by_reason.setdefault(target, []).append(f)
+
     def resolution_of(f):
         """None if open, else a short string naming which rule closed it."""
         row = f.get("row")
@@ -166,6 +185,12 @@ def analyze(path: pathlib.Path):
             for field in RESOLUTION_FIELDS:
                 if field in row and _truthy(row.get(field)):
                     return "explicit:" + field
+        for later in closures_by_reason.get(f["key"][1], ()):
+            if later["idx"] <= f["idx"]:
+                continue
+            if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
+                continue
+            return "resolution-row"
         for later in groups.get(f["key"], ()):
             if later["idx"] <= f["idx"]:
                 continue

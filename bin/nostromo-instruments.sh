@@ -16,8 +16,9 @@ fi
 # manufactures confidence, which is worse than having no instrument at all.
 #
 # Usage:
-#   bin/nostromo-instruments.sh              # run all, write rollup, exit 0/1
-#   bin/nostromo-instruments.sh --list       # print the registry
+#   bin/nostromo-instruments.sh              # run all ten (~12 s), write rollup
+#   bin/nostromo-instruments.sh --fast       # local-only tier (~0.3 s, no network)
+#   bin/nostromo-instruments.sh --list       # print the registry + tiers
 #   bin/nostromo-instruments.sh --only I8    # run one (by id or slug)
 #   bin/nostromo-instruments.sh --selftest   # PROVE each instrument goes RED
 #                                            # (exit 2) when its input is starved
@@ -41,19 +42,47 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 PY="${PYTHON:-python3}"
 
-# ---- the registry: id | slug -------------------------------------------------
+# ---- the registry: id | slug | tier ------------------------------------------
+# TIERS are by COST and by FAILURE MODE, both measured (2026-09-06, this box):
+#   local   — pure local file reads. I1 30ms · I4 68ms · I7 49ms · I8 57ms
+#             I9 46ms · I10 46ms  => ~0.3 s for all six. Cannot hang.
+#   network — git / gh / HTTP.      I2 7.1s · I5 2.0s · I3 1.1s · I6 0.2s
+#             => ~10.4 s, and these are the only ones that can stall on a
+#             flaky remote. Full run measured at 12.1 s.
+# 12 s on a 600 s tick is ~2% duty, so the DEFAULT is still the full ten and
+# nothing is silently sampled. `--fast` exists for when the fleet is loaded or
+# the network is flaky: it runs the six local ones and says so in the roll-up.
 REGISTRY=(
-  "I1|idle-vs-open-work"
-  "I2|unmerged-work"
-  "I3|ux-render-signoff"
-  "I4|lane-collision"
-  "I5|controller-clone-fresh"
-  "I6|fleet-inbox-live"
-  "I7|claim-vs-rerun"
-  "I8|plan-progress-numeric"
-  "I9|turn-start-rate"
-  "I10|escalation-aging"
+  "I1|idle-vs-open-work|local"
+  "I2|unmerged-work|network"
+  "I3|ux-render-signoff|network"
+  "I4|lane-collision|local"
+  "I5|controller-clone-fresh|network"
+  "I6|fleet-inbox-live|network"
+  "I7|claim-vs-rerun|local"
+  "I8|plan-progress-numeric|local"
+  "I9|turn-start-rate|local"
+  "I10|escalation-aging|local"
 )
+
+# ---- ONE thing that would clear each instrument ------------------------------
+# A bare FAIL is not actionable. Each failing instrument prints the single next
+# action that would turn it green.
+remedy_for() {
+  case "$1" in
+    I1)  echo "nudge the idle pane with its next lane item — or tick the plan box if it is genuinely done" ;;
+    I2)  echo "open a PR for the listed branch(es); merge the green PR that is sitting" ;;
+    I3)  echo "render the merged UI PR and save the shot under reports/orchestrator/chrome-verify-<date>/" ;;
+    I4)  echo "give the overlapping file ONE owner — reassign the other lane" ;;
+    I5)  echo "pull the stale clone: git -C <repo> pull --rebase (commit or stash first if dirty)" ;;
+    I6)  echo "answer the pending fleet question(s); re-identify or prune the stale/ghost ship record" ;;
+    I7)  echo "re-run the claimed check yourself, then append a receipt row to instruments/reruns.jsonl" ;;
+    I8)  echo "write plan_progress_pct as a NUMBER 0-100 in the super-tick row, never prose" ;;
+    I9)  echo "reactivate at most 2 panes per tick — stagger the rest to the next tick" ;;
+    I10) echo "resolve the aged escalation, or write an explicit stand-down row in escalations.jsonl" ;;
+    *)   echo "inspect the verdict JSON for this instrument" ;;
+  esac
+}
 
 # ---- how to STARVE each instrument, for --selftest ---------------------------
 # Each entry is the env that removes that instrument's real input, so we can
@@ -85,10 +114,10 @@ PY
 
 # ---- --list ------------------------------------------------------------------
 if [ "${1:-}" = "--list" ]; then
-  printf '%-4s %-24s %s\n' ID SLUG SCRIPT
+  printf '%-4s %-24s %-8s %s\n' ID SLUG TIER SCRIPT
   for e in "${REGISTRY[@]}"; do
-    id="${e%%|*}"; slug="${e##*|}"
-    printf '%-4s %-24s %s\n' "$id" "$slug" "$(instrument_path "$slug")"
+    IFS='|' read -r id slug tier <<< "$e"
+    printf '%-4s %-24s %-8s %s\n' "$id" "$slug" "$tier" "$(instrument_path "$slug")"
   done
   exit 0
 fi
@@ -109,7 +138,8 @@ if [ "${1:-}" = "--selftest" ]; then
   echo "  empty input dir : $STARVE_EMPTY"
   bad=0; n=0
   for e in "${REGISTRY[@]}"; do
-    id="${e%%|*}"; slug="${e##*|}"; script="$(instrument_path "$slug")"
+    IFS='|' read -r id slug tier <<< "$e"
+    script="$(instrument_path "$slug")"
     n=$((n+1))
     if [ ! -f "$script" ]; then
       printf '  %-4s %-24s MISSING SCRIPT\n' "$id" "$slug"; bad=$((bad+1)); continue
@@ -136,8 +166,12 @@ if [ "${1:-}" = "--selftest" ]; then
 fi
 
 # ---- normal run --------------------------------------------------------------
-ONLY=""
-if [ "${1:-}" = "--only" ]; then ONLY="${2:-}"; fi
+ONLY=""; TIER_FILTER=""; RUN_TIER="full"
+case "${1:-}" in
+  --only) ONLY="${2:-}" ;;
+  --fast) TIER_FILTER="local"; RUN_TIER="fast" ;;
+  --full|"") : ;;
+esac
 
 OUTDIR="${NOSTROMO_INSTRUMENTS_DIR:-}"
 if [ -z "$OUTDIR" ]; then
@@ -164,12 +198,17 @@ echo "verdicts    : $OUTDIR"
 echo ""
 
 pass=0; fail=0; vac=0; missing=0; vac_wiring=0; vac_dried=0
-ROWS=""
+ROWS=""; REMEDIES=""
 printf '%-4s %-24s %-13s %8s  %s\n' ID SLUG STATUS CHECKED DETAIL
 
 for e in "${REGISTRY[@]}"; do
-  id="${e%%|*}"; slug="${e##*|}"; script="$(instrument_path "$slug")"
+  IFS='|' read -r id slug tier <<< "$e"
+  script="$(instrument_path "$slug")"
   if [ -n "$ONLY" ] && [ "$ONLY" != "$id" ] && [ "$ONLY" != "$slug" ]; then continue; fi
+  # --fast: run only the local-only tier. The skipped ones are NOT counted as
+  # passing — the roll-up records tier=fast so a fast run can never be mistaken
+  # for a full one (the ledger requires all ten).
+  if [ -n "$TIER_FILTER" ] && [ "$tier" != "$TIER_FILTER" ]; then continue; fi
 
   vfile="$OUTDIR/$slug.json"
   if [ ! -f "$script" ]; then
@@ -220,12 +259,17 @@ PY
   esac
   printf '%-4s %-24s %-13s %8s  %s\n' "$id" "$slug" "$shown" "${checked:-0}" "${detail:0:88}"
   ROWS="$ROWS$id|$slug|$status|${checked:-0}|${kind}|${detail}"$'\n'
+  if [ "$status" != "pass" ]; then
+    REMEDIES="$REMEDIES  $id $slug -> $(remedy_for "$id")"$'\n'
+  fi
 done
 
 # ---- roll-up -----------------------------------------------------------------
 export ROLLUP_ROWS="$ROWS"
 export ROLLUP_REPORTS="${RESOLVED%%	*}"
 export ROLLUP_ORIGIN="${RESOLVED##*	}"
+export ROLLUP_TIER="$RUN_TIER"
+export ROLLUP_EXPECTED="${#REGISTRY[@]}"
 "$PY" - "$OUTDIR/rollup.json" "$pass" "$fail" "$vac" "$missing" "$vac_wiring" "$vac_dried" <<'PY'
 import json,os,sys,datetime
 out,p,f,v,m = sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5])
@@ -240,12 +284,20 @@ for line in os.environ.get("ROLLUP_ROWS","").splitlines():
     except ValueError: checked=0
     rows.append({"id":i,"instrument":slug,"status":status,"checked":checked,
                  "vacuous_kind":kind,"detail":detail})
+tier=os.environ.get("ROLLUP_TIER","full")
+try: expected=int(os.environ.get("ROLLUP_EXPECTED","10"))
+except ValueError: expected=10
 doc={"ts":datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
      "reports_dir":os.environ.get("ROLLUP_REPORTS",""),
      "reports_dir_origin":os.environ.get("ROLLUP_ORIGIN",""),
+     "tier":tier,                    # "full" = all ten; "fast" = local-only subset
+     "expected_total":expected,      # the ledger wants all ten enumerated
+     "complete": (tier=="full" and len(rows)==expected),
      "total":len(rows),"passing":p,"failing":f,"vacuous":v,"missing":m,
      "vacuous_wiring":vw,"vacuous_dried_up":vd,
-     "ok": (f==0 and v==0 and len(rows)>0),
+     # `ok` requires a COMPLETE full run: a fast run is never "ok" on its own,
+     # so a cheap tick-time pass can never be mistaken for the hourly verdict.
+     "ok": (f==0 and v==0 and len(rows)>0 and tier=="full" and len(rows)==expected),
      "instruments":rows}
 tmp=out+".tmp"
 json.dump(doc,open(tmp,"w"),indent=1); open(tmp,"a").write("\n")
@@ -254,7 +306,12 @@ PY
 
 total=$((pass+fail+vac))
 echo "----"
-echo "ROLLUP: total=$total passing=$pass failing=$fail vacuous=$vac (wiring=$vac_wiring dried-up=$vac_dried) -> $OUTDIR/rollup.json"
+echo "ROLLUP[$RUN_TIER]: total=$total passing=$pass failing=$fail vacuous=$vac (wiring=$vac_wiring dried-up=$vac_dried) -> $OUTDIR/rollup.json"
+if [ "$RUN_TIER" = "fast" ]; then
+  echo "  NOTE: FAST tier — local-only instruments (I1 I4 I7 I8 I9 I10). The four"
+  echo "        network ones (I2 I3 I5 I6) were NOT run; rollup.ok stays false until"
+  echo "        a full run. This is an explicit subset, not a silent sample."
+fi
 if [ "$vac_wiring" -gt 0 ]; then
   echo "  NOTE: $vac_wiring vacuous(WIRING) — input not found where we looked. That is a"
   echo "        WIRING bug (wrong reports dir), NOT evidence the subject dried up."
@@ -265,6 +322,10 @@ if [ "$total" -eq 0 ]; then
 fi
 if [ "$fail" -gt 0 ] || [ "$vac" -gt 0 ]; then
   echo "RESULT: FAIL — $fail failing, $vac vacuous. A vacuous instrument is a FAILURE, not a pass."
+  if [ -n "$REMEDIES" ]; then
+    echo "ONE THING THAT WOULD CLEAR EACH:"
+    printf '%s' "$REMEDIES"
+  fi
   exit 1
 fi
 echo "RESULT: PASS — all $total instruments measured something and found no violations."
