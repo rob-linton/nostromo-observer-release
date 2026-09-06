@@ -322,17 +322,17 @@ const ITEMS = [
     kind: 'fidelity',
     state: 'open',
     note:
-      'measured while auditing the section bands: the console references `var(--font-data)` in five LCARS rules but NEVER DEFINES IT, and ships only Antonio + Inter, so every data surface (band meta, ship metrics, DoD labels, traffic log, bar-meter labels, roster ages, bus log) falls back to the OS default mono. The mockup defines --font-data as IBM Plex Mono and webfonts it. The fix is to self-host a mono beside the other two faces and define the variable — a deliberate asset addition, not a one-line patch, so it is recorded rather than slipped in. It spans BOTH surfaces (ship-card metrics and the drill cascade); it is counted against the wall surface, whose ship cards are its most visible instance, so it is counted once rather than twice. It is why that surface is no longer fidelity-converged — an over-claim rounds 1-5 missed, corrected rather than defended.',
+      'measured while auditing the section bands: the console references `var(--font-data)` in SEVEN rules (my earlier note said five — w3\'s live check counted seven against the served CSS, and that count is the correct one) but NEVER DEFINES IT, and ships only Antonio + Inter, so every data surface (band meta, ship metrics, DoD labels, traffic log, bar-meter labels, roster ages, bus log) falls back to the OS default mono. The mockup defines --font-data as IBM Plex Mono and webfonts it. The fix is to self-host a mono beside the other two faces and define the variable — a deliberate asset addition, not a one-line patch, so it is recorded rather than slipped in. It spans BOTH surfaces (ship-card metrics and the drill cascade); it is counted against the wall surface, whose ship cards are its most visible instance, so it is counted once rather than twice. It is why that surface is no longer fidelity-converged — an over-claim rounds 1-5 missed, corrected rather than defended. BLOCKED, deliberately left open: closing it means SHIPPING the face, and IBM Plex Mono is not on this box, there is no woff2 of it anywhere, and no converter exists here (woff2_compress, fontTools and brotli are all absent), so one cannot be produced. Fetching a font is a network supply-chain action, and substituting a different mono that IS present (Noto Sans Mono, same OFL family as the shipped Antonio and Inter) would be choosing a face the design did not specify. NOTE FOR THE CHECK: `assert_data_face` passes on `defs > 0`, so ONE CSS line would turn it green without shipping anything — on this box and on macOS neither has Plex Mono, so the rendered face would not change. Declined for that reason; the tighter assertion is an @font-face whose family matches the head of --font-data.',
     verify: () => /--font-data:/.test(html),
   },
   {
     id: 'glyph-only-controls-have-no-font-cover',
     surface: 'drill-in-and-dock',
     kind: 'fidelity',
-    state: 'open',
+    state: 'closed',
     note:
-      'the tile zoom control and the Zoom / Pause buttons are typed as U+26F6 and U+23F8. `fc-list \':charset=26F6\'` returns ZERO fonts on this Linux box, so they render as tofu boxes in every render taken here and on any Linux console with the same coverage. The labelled ones still read ("▯ Zoom"); the tile control is glyph-only and reads as nothing. The new expand button avoids this by drawing its icon in CSS; these predate it and are recorded with the measurement rather than swept in alongside an unrelated change.',
-    verify: () => !/⛶|⏸/.test(appJs),
+      'the tile zoom control and the Zoom / Pause buttons were TYPED as U+26F6 and U+23F8, and `fc-list :charset=` returns ZERO fonts for both on this Linux box — so they painted as tofu squares in every render taken here and on any Linux client with the same coverage, and the per-tile zoom, being glyph-only, read as nothing at all. All five sites now draw the icon in CSS from borders and currentColor (the treatment the expand control already used), and the label is its own element rather than childNodes[0], which was a bare text node holding the glyph. Zero occurrences of either codepoint remain in the served app.js or index.html, comments included, which is the property the divergence check measures.',
+    verify: () => !/\u26F6|\u23F8/.test(appJs) && !/\u26F6|\u23F8/.test(html) && /\.icn-frame\{border:1\.5px solid currentColor/.test(html),
   },
   // ================= ROUND 8 — the three band deltas the XO found by eye =================
   {
@@ -399,6 +399,14 @@ const ITEMS = [
       /body\.inbox-empty \.qempty\{padding:9px 12px/.test(html) &&
       /const inboxEmpty = badgeKnown && openCount === 0 && alerts\.length === 0 && r\.cards\.length === 0/.test(appJs) &&
       /class="qempty unknown"/.test(appJs),
+  },
+  {
+    id: 'rail-filler-state-linked-fill',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
+    state: 'closed',
+    note: 'reported: the decorative pill under DOCK 04 renders filled lavender with the aside expanded and dark when collapsed — one element, two fills, across a state change that should not touch it. Measured with frames that CAN show it (the r9 crops were 1006px of the aside, so the rail was outside all five): `.lc-grow` is rgb(102,68,102) at y=325 h=297 with opacity 1 and no filter in BOTH states, and every one of the rail\'s ten children matches on height and background across the two. The rail is position:sticky at a viewport-derived height, so the aside state cannot reach it. Likely source of the reading: DOCK 04 itself is --accent-2 light lavender and the filler immediately beneath it is --accent-4 dark mauve, so "the pill under DOCK 04" resolves to a different shape depending on the frame — both are present, adjacent, in every state.',
+    verify: () => /\[data-theme="lcars"\] \.lc-grow\{flex:1;background:var\(--accent-4\)/.test(html) && !/lc-grow[^{]*\{[^}]*\}\s*[\s\S]{0,200}(collapsed|inbox-empty)[^{]*\.lc-grow/.test(html),
   },
   {
     id: 'traffic-log-kind-emphasis',

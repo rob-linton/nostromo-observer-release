@@ -775,7 +775,7 @@
     .panel-h .hexpand{margin-left:8px;flex:0 0 auto;background:transparent;border:1px solid var(--edge);
       color:var(--text-primary);border-radius:3px;width:26px;height:22px;line-height:1;padding:0;font-size:12px;
       display:inline-flex;align-items:center;justify-content:center}
-    /* The icon is DRAWN, not typed. `⛶` (U+26F6) is covered by no font on the Linux box this
+    /* The icon is DRAWN, not typed. The fullscreen glyph U+26F6 is covered by no font on the box this
        console runs and renders on — `fc-list ':charset=26F6'` returns nothing — so a glyph-only
        control would show as a tofu box and mean nothing. Borders always render.
        collapsed: an empty frame to expand into · expanded: a frame with an inner block to
@@ -858,6 +858,25 @@
        shrink the one message the operator most needs to see. Mirrors the body.no-ships rule. */
     body.inbox-empty .qempty{padding:9px 12px;font-size:12px;border-style:solid}
 
+    /* ============ DRAWN CONTROL ICONS ============
+       `fc-list ':charset=26F6'` and `:charset=23F8` both return ZERO fonts on the Linux box this
+       console runs and renders on, so the zoom and pause controls were typed glyphs that painted
+       as tofu squares — and the per-tile zoom was glyph-ONLY, so it read as nothing at all.
+       Borders always render. `currentColor` keeps every icon on the button's own colour, so they
+       follow the four themes and the engaged states without a per-theme rule each. */
+    .icn{display:inline-block;flex:0 0 auto;box-sizing:border-box;width:11px;height:9px;vertical-align:-1px}
+    button > .icn:not(:only-child){margin-right:6px}
+    .icn-frame{border:1.5px solid currentColor;border-radius:1px}
+    .icn-grid{border:1.5px solid currentColor;border-radius:1px;
+      background:linear-gradient(currentColor,currentColor) center/1.5px 100% no-repeat,
+                 linear-gradient(currentColor,currentColor) center/100% 1.5px no-repeat}
+    .icn-pause{width:9px;height:10px;border-left:3px solid currentColor;border-right:3px solid currentColor}
+    .icn-play{width:0;height:0;border-left:8px solid currentColor;
+      border-top:5px solid transparent;border-bottom:5px solid transparent}
+    /* the tile's zoom is icon-only, so it needs to centre rather than sit on a text baseline */
+    .tile .zoom{display:inline-flex;align-items:center;justify-content:center}
+    .tile .zoom .icn{vertical-align:0}
+
     body.dock-collapsed #dockview .panel-b{display:none}
     body.dock-collapsed #dockview .panel-h{border-bottom:none}
     body.link-collapsed #rosterview #rosterlist,
@@ -906,7 +925,7 @@
     [data-theme="lcars"] .qempty{border-radius:var(--radius-panel);border-color:var(--surface-raised)}
     /* ===== RESTORED (operator 2026-09-06): the original bridge's MULTI-PANE GRID in the ship drill —
        every crew pane as a live LCARS-framed terminal tile, COLS 1|2|3|4 (persisted), click a tile
-       to SELECT it (ARM CONTROL retargets while the grid stays visible), ⛶ zoom-to-focus, the pane
+       to SELECT it (ARM CONTROL retargets while the grid stays visible), zoom-to-focus, the pane
        dropdown as the focused mode. Tiles keep the ship's pty size and scale their FONT to the
        column (text shrinks, content never clips). */
     .shipbar .cols-ctl{display:inline-flex;align-items:center;gap:4px}

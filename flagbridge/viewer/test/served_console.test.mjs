@@ -961,3 +961,31 @@ test('"no inbox messages" is decided in ONE place, and unknown is not empty', ()
   assert.match(app, /class="qempty unknown"/, 'the unreadable notice is a distinct, louder card');
   assert.match(app, /⚑ \?/, 'and carries the unknown flag rather than a confident one');
 });
+
+// ============ ROUND 10: no control is labelled with a glyph the client cannot render ============
+
+test('every control icon is DRAWN; no U+26F6 or U+23F8 is typed anywhere', () => {
+  // `fc-list ':charset=26F6'` and `:charset=23F8` both return ZERO fonts on the Linux box this
+  // console runs on, so a typed glyph paints as a tofu square — and the per-tile zoom was
+  // glyph-ONLY, so it read as nothing at all. Comments count too: the divergence check measures
+  // occurrences in the SERVED bytes, which include them.
+  assert.ok(!/⛶/.test(app) && !/⛶/.test(html), 'no U+26F6 anywhere, comments included');
+  assert.ok(!/⏸/.test(app) && !/⏸/.test(html), 'no U+23F8 anywhere, comments included');
+
+  // the icons exist and are built from borders + currentColor, so they follow every theme and
+  // every engaged state without a per-theme rule each
+  for (const cls of ['icn-frame', 'icn-grid', 'icn-pause', 'icn-play']) {
+    assert.match(html, new RegExp(`\\.${cls}\\{[^}]*currentColor`), `${cls} is drawn from currentColor`);
+  }
+  // all five former glyph sites now carry a drawn icon
+  assert.match(app, /<span class="icn icn-frame"><\/span>Zoom/, 'toolbar zoom');
+  assert.match(app, /<span class="icn icn-grid"><\/span>Grid/, 'toolbar zoom, zoomed state');
+  assert.match(app, /<span class="icn icn-pause"><\/span><span class="lbl">Pause<\/span>/, 'pause button');
+  assert.match(app, /class="zoom"[^>]*><span class="icn icn-frame"><\/span><\/button>/, 'the per-tile zoom, which was icon-only and read as nothing');
+
+  // the pause label is addressed by class, not by position. `childNodes[0]` was a bare text node
+  // holding the glyph; with an icon span first it would have clobbered the icon instead.
+  assert.ok(!/childNodes\[0\]\.textContent/.test(app), 'no positional label writes');
+  assert.match(app, /const lab = b\.querySelector\('\.lbl'\)/, 'the label is addressed by class');
+  assert.match(app, /icn\.className = 'icn ' \+ \(outputPaused \? 'icn-play' : 'icn-pause'\)/, 'and the icon swaps with the state');
+});

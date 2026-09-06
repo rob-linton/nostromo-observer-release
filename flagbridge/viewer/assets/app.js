@@ -965,7 +965,7 @@ function buildControlPanel(id, ship) {
 // with its own WebSocket to `/api/ships/:id/ws?pane=` (the console fans out the ship's per-pane
 // screen buffer: a `snap` replay, then live `out` frames). COLS 1|2|3|4 is operator-chosen and
 // persisted (settings.termCols); click a tile to SELECT it — ARM CONTROL / SEND retarget to it
-// while the grid stays visible; ⛶ zooms a tile to focus; the pane dropdown is the focused mode.
+// while the grid stays visible; the frame button zooms a tile to focus; the pane dropdown is the focused mode.
 // Tiles keep the ship's pty size (cols×rows from the roster) and scale their FONT to the column
 // (text shrinks, content never clips) — the bridge viewer's layout rule. Everything is disposed
 // on a ship switch (N terminals + N sockets never leak). Mechanics ported from
@@ -1108,7 +1108,14 @@ function updatePauseUI() {
   if (!b) return;
   b.classList.toggle('on', outputPaused);
   b.setAttribute('aria-pressed', outputPaused ? 'true' : 'false');
-  b.childNodes[0].textContent = outputPaused ? '▶ Resume' : '⏸ Pause';
+  // The icon is DRAWN and the label is its own element. It used to be `childNodes[0]`, a bare
+  // text node holding a typed U+23F8 — a glyph with ZERO font cover on this Linux box, so the
+  // control read as a tofu square. Addressing the label by class also stops the icon span from
+  // being clobbered the first time this runs.
+  const icn = b.querySelector('.icn');
+  if (icn) icn.className = 'icn ' + (outputPaused ? 'icn-play' : 'icn-pause');
+  const lab = b.querySelector('.lbl');
+  if (lab) lab.textContent = outputPaused ? 'Resume' : 'Pause';
   const badge = document.getElementById('pausebadge');
   if (badge) badge.textContent = outputPaused && pausedCount() ? String(pausedCount()) : '';
 }
@@ -1290,7 +1297,9 @@ function setZoom(paneId) {
   const sel = document.getElementById('shippane');
   if (sel && sel.value !== (zoomPane || '')) sel.value = zoomPane || '';
   const zb = document.getElementById('shipzoom');
-  if (zb) zb.textContent = zoomPane ? '⊞ Grid' : '⛶ Zoom';
+  // same reason as the pause control: U+26F6 has zero font cover here, so the frame icon is
+  // drawn and only the word is text.
+  if (zb) zb.innerHTML = zoomPane ? '<span class="icn icn-grid"></span>Grid' : '<span class="icn icn-frame"></span>Zoom';
   if (zoomPane) setActivePane(zoomPane);
   updateSwitcherActive();
   requestAnimationFrame(() => tiles.forEach(fitTile));
@@ -1495,10 +1504,10 @@ function buildShipView(id, ship) {
     `<select id="shippane" aria-label="focus a pane"><option value="">ALL PANES · GRID</option>${opts}</select>` +
     `<button id="shipprev" type="button" title="Previous pane ([)" aria-label="Previous pane">◀</button>` +
     `<button id="shipnext" type="button" title="Next pane (])" aria-label="Next pane">▶</button>` +
-    `<button id="shipzoom" type="button">⛶ Zoom</button>` +
+    `<button id="shipzoom" type="button"><span class="icn icn-frame"></span>Zoom</button>` +
     `<span class="font-ctl"><button id="fontminus" type="button" title="Smaller text" aria-label="Smaller text">A−</button><button id="fontplus" type="button" title="Larger text" aria-label="Larger text">A+</button><button id="fitw" type="button" title="Fit the pane's width" aria-label="Fit width">Fit</button></span>` +
     `<button id="followall" type="button" title="Follow live output on every pane" aria-label="Follow live on all panes">⤓ All</button>` +
-    `<button id="pause" type="button" title="Pause output (frames buffer; the screen freezes so history can be read)" aria-label="Pause output">⏸ Pause<span class="pausebadge" id="pausebadge"></span></button>` +
+    `<button id="pause" type="button" title="Pause output (frames buffer; the screen freezes so history can be read)" aria-label="Pause output" aria-pressed="false"><span class="icn icn-pause"></span><span class="lbl">Pause</span><span class="pausebadge" id="pausebadge"></span></button>` +
     `<button id="shipscrollbtn" type="button">⇊ Scrollback</button>` +
     `<span id="shipdot" class="link-led dark"></span></div>` +
     `<div class="clients-bar" id="clients" aria-label="Consoles on this bridge"></div>` +
@@ -1512,7 +1521,7 @@ function buildShipView(id, ship) {
     tile.innerHTML =
       `<div class="wtab-row"><span class="wtab" title="LIVE FEED · ${esc(sum.label || sum.id)}">◤ LIVE FEED · ${esc(sum.label || sum.id)}</span><span class="tstate connecting">● connecting…</span>` +
       `<span class="spacer"></span><button class="follow on" type="button" title="Following live output (click to pause)" aria-label="Follow live output">⤓</button>` +
-      `<button class="zoom" type="button" title="Zoom to this pane" aria-label="Zoom to ${esc(sum.label || sum.id)}">⛶</button></div>` +
+      `<button class="zoom" type="button" title="Zoom to this pane" aria-label="Zoom to ${esc(sum.label || sum.id)}"><span class="icn icn-frame"></span></button></div>` +
       `<div class="term" data-scroll="term"></div>` +
       `<pre class="scrollback" hidden></pre>`;
     const termEl = tile.querySelector('.term');
