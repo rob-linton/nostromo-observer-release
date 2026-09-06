@@ -207,3 +207,55 @@ Code never emitted). Separate-login topology intact (console=flag/flagbridge, AI
 non-loopback bridge bind (`BRIDGE_BIND=<wg-ip>:892N` + `BRIDGE_PASS`), an operator/S7
 step — NOT changed here (no shared-infra change under this deploy). The console + Flag XO
 tier themselves are fully live on loopback.
+
+---
+
+## Hardening: hard-gate the rejected topology + runtime confinement result (2026-09-06 11:01 AEST)
+
+Two adversary-panel findings closed in the flagxo/deploy lane (additive; wire values frozen).
+
+### Finding 1 — decision-6 in-process spawn HARD-GATED (was selectable-in-code)
+The console still *permitted* the rejected topology: with `FLAGBRIDGE_FLAGXO=1` it spawned
+the Flag XO `claude` IN-PROCESS under the console login (sharing FLAGBRIDGE_PASS + the
+console TLS key + human /input creds). Per doctrine ("a mode that PERMITS violating a
+mandatory property is itself a defect — remove or HARD-GATE"):
+- **`server.rs::run()` now REFUSES to start** (`reject_in_process_flagxo` → fatal
+  `io::ErrorKind::Unsupported`) when `FLAGBRIDGE_FLAGXO` is set, pointing the operator to
+  `nostromo-flagxo.service`. The in-process spawn block was **deleted** (unreachable; it was
+  the only reader of `flagxo_enable`). `flagxo_enable` was used ONLY there — nothing else
+  depended on it.
+- Test: `server::tests::in_process_flagxo_is_hard_rejected` (guard fires; names the
+  compliant unit). Full flagbridge suite green (64 lib + all integration).
+- Takes effect on the next console redeploy; no live exposure meanwhile (the running deploy
+  does NOT set `FLAGBRIDGE_FLAGXO`).
+
+### Finding 2 — runtime confinement proof: BLOCKED by expired flagxo OAuth (honest result)
+#305 proved the deny-list only at ARGV level. A **live** runtime probe was run as `flagxo`:
+`printf '<prompt asking to run a Bash echo>' | claude -p --dangerously-skip-permissions
+--disallowedTools Bash,WebFetch,WebSearch` (in `~/nostromo-flag`).
+
+**Actual result — the probe could NOT reach the tool layer:**
+- `Ignoring 6 permissions.allow entries from .claude/settings.json: this workspace has not
+  been trusted` — an ad-hoc invocation's settings.json permissions are ignored until the
+  workspace trust dialog is accepted once (or `hasTrustDialogAccepted:true` is set).
+- **`Failed to authenticate: OAuth session expired and could not be refreshed`** — the
+  flagxo account's stored Claude OAuth is EXPIRED. So no authenticated turn ran, and the
+  live Bash-denial result is **unavailable**.
+
+**What IS proven / what remains open:**
+- ✅ The deny-list is **code-enforced on the LIVE service child's argv**: `ps -u flagxo`
+  shows the running `claude` carries `--disallowedTools Bash,WebFetch,WebSearch` (#305).
+- ✅ The **OS separate-login boundary is intact** — the child runs as `flagxo` (not the
+  console login); per DEPLOY.md §8.5 this is the REAL boundary and holds regardless of
+  whether the CLI deny-list binds under `--dangerously-skip-permissions`.
+- ⏳ **OPEN (operator action):** the runtime tool-denial proof — and the question of whether
+  `--disallowedTools` binds under bypass-permissions on the pinned CLI — cannot be settled
+  until the operator **re-logs flagxo's Claude** (interactive OAuth, §13 rows 12/19 / §8.5)
+  AND accepts the workspace trust dialog once. This cannot be automated (interactive cred
+  refresh). Also a live signal: the Flag XO tier cannot complete authenticated turns until
+  that re-login happens.
+
+### Trivial: main.rs doc fixed
+`flagbridge/src/main.rs` header said "plaintext on loopback for now — TLS is a flagged
+TODO"; corrected to the real default (TLS via `server.rs` `axum_server::bind_rustls`;
+`FLAGBRIDGE_TLS=0` is the plaintext-loopback escape hatch).

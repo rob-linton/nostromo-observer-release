@@ -2,7 +2,9 @@
 //!
 //! Dials each paired ship's bridge, builds the fleet model + Fleet Inbox, writes the
 //! console audit log, and serves the viewer + a login-gated browser API on port 8930
-//! (plaintext on loopback for now — TLS is a flagged TODO in `server.rs`).
+//! over **TLS** with the console's own identity (`server.rs` binds via
+//! `axum_server::bind_rustls`; `FLAGBRIDGE_TLS=0` is the plaintext-loopback escape
+//! hatch for headless tests).
 
 fn main() -> std::io::Result<()> {
     if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1")) {

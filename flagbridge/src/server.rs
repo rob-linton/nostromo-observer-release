@@ -1191,9 +1191,36 @@ fn default_scrollback_lines() -> u32 {
 /// own `console.crt` leaf+CA chain from `tls.rs`); `FLAGBRIDGE_TLS=0` is the plaintext-loopback
 /// escape hatch for headless tests. The in-process flagxo `claude` trusts the TLS endpoint via
 /// `NODE_EXTRA_CA_CERTS=<dir>/console-ca.crt` (set on the spawn env when TLS is on).
+/// Decision-6 hard gate. The console must NEVER spawn the Flag XO in-process (that
+/// runs the AI's `claude` under the console login — sharing FLAGBRIDGE_PASS, the
+/// console TLS key, and the human `/input`+`/control` creds). Returns the fatal
+/// message when the operator tried to enable it (`FLAGBRIDGE_FLAGXO`), `None`
+/// otherwise. The compliant tier runs under its own `flagxo` login via
+/// `nostromo-flagxo.service` (DEPLOY.md §8).
+pub(crate) fn reject_in_process_flagxo(enable: bool, home: &Option<String>) -> Option<String> {
+    if !enable {
+        return None;
+    }
+    Some(format!(
+        "FLAGBRIDGE_FLAGXO is set (home={home:?}) — the in-process Flag XO spawn is \
+         REJECTED (decision-6: it runs the AI's `claude` under the console login, sharing \
+         FLAGBRIDGE_PASS + the console TLS key + the human /input+/control creds). Unset \
+         FLAGBRIDGE_FLAGXO and run the Flag XO under its own `flagxo` login via \
+         nostromo-flagxo.service (see DEPLOY.md §8)."
+    ))
+}
+
 pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
     if !cfg.bind.ip().is_loopback() {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Use a loopback console address for review"));
+    }
+    // HARD GATE (decision-6): the console must NEVER spawn the Flag XO in-process —
+    // that runs the AI's `claude` under the CONSOLE login, sharing FLAGBRIDGE_PASS,
+    // the console TLS key, and the human /input+/control creds (decision-6 REJECTED).
+    // Refuse to START rather than let any deploy select the rejected topology; the
+    // compliant tier runs under its own `flagxo` login via nostromo-flagxo.service.
+    if let Some(msg) = reject_in_process_flagxo(cfg.flagxo_enable, &cfg.flagxo_home) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, msg));
     }
     std::fs::create_dir_all(&cfg.dir)?;
     let manager = Arc::new(
@@ -1247,46 +1274,12 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
     }
     let tools = Arc::new(tools);
 
-    // F1: launch the Flag XO headless driver when enabled + a flagxo home is set (S8.5
-    // provides the operator `flagxo` login + a real `claude`). The driver shares THIS
-    // tools instance (one lease/audit/counter), drives a headless `claude` in the home,
-    // and that session reaches this console's `/mcp` via its `.mcp.json` — so we hand it
-    // the token + URL through the process env it inherits (the MCP-token handshake).
-    if cfg.flagxo_enable {
-        if let Some(home) = cfg.flagxo_home.clone() {
-            let scheme = if std::env::var("FLAGBRIDGE_TLS").as_deref() == Ok("0") {
-                "http"
-            } else {
-                "https"
-            };
-            // Set before the child spawns so the flagxo `claude` inherits them; the
-            // daemon itself no longer reads these (from_env already ran).
-            std::env::set_var("FLAGBRIDGE_MCP_TOKEN", &cfg.mcp_token);
-            std::env::set_var(
-                "FLAG_BRIDGE_MCP_URL",
-                format!("{scheme}://{}/mcp", cfg.bind),
-            );
-            // Under TLS (the shipped default) the flagxo's Node MCP client must TRUST the
-            // console's self-signed cert, or it reaches ZERO /mcp fleet tools. `tls.rs`
-            // mints `console-ca.crt` as the CA trust anchor for exactly this; hand its path
-            // to Node via NODE_EXTRA_CA_CERTS. Skipped under FLAGBRIDGE_TLS=0 (plaintext).
-            if scheme == "https" {
-                std::env::set_var("NODE_EXTRA_CA_CERTS", cfg.dir.join("console-ca.crt"));
-            }
-            let dtools = tools.clone();
-            let flag_id = cfg.client_id.clone();
-            tokio::spawn(async move {
-                tracing::info!(home = %home, "launching Flag XO headless driver");
-                if let Err(e) = crate::flagxo::driver::run(home, dtools, flag_id).await {
-                    tracing::error!("Flag XO driver exited: {e}");
-                }
-            });
-        } else {
-            tracing::warn!(
-                "FLAGBRIDGE_FLAGXO set but FLAGBRIDGE_FLAGXO_HOME unset — driver not launched"
-            );
-        }
-    }
+    // NOTE (decision-6): the console does NOT spawn the Flag XO in-process — that path
+    // was removed and is hard-gated at the top of `run()` (`reject_in_process_flagxo`).
+    // The Flag XO runs under its OWN `flagxo` login via `nostromo-flagxo.service`
+    // (`src/bin/nostromo-flagxo.rs`), which sets the MCP handshake env
+    // (FLAG_BRIDGE_MCP_URL / FLAGBRIDGE_MCP_TOKEN / NODE_EXTRA_CA_CERTS) from its own
+    // EnvironmentFile — never from this console process. See DEPLOY.md §8.
 
     // The flag-bridge MCP (`/mcp`, bearer-authed) alongside the browser console: the
     // Flag XO session dials it; the human viewer uses the cookie-gated `/api/*`.
@@ -1324,4 +1317,28 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
         .handle(handle)
         .serve(router.into_make_service())
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_in_process_flagxo;
+
+    // Decision-6 hard gate fires: an operator who sets FLAGBRIDGE_FLAGXO gets a fatal
+    // refusal (the console never spawns the AI in-process under its own login).
+    #[test]
+    fn in_process_flagxo_is_hard_rejected() {
+        // Disabled → no rejection (the normal, compliant case).
+        assert!(reject_in_process_flagxo(false, &None).is_none());
+        assert!(
+            reject_in_process_flagxo(false, &Some("/home/reviewer/nostromo-flag".into())).is_none()
+        );
+        // Enabled → a fatal message that names the compliant path.
+        let msg = reject_in_process_flagxo(true, &Some("/home/reviewer/nostromo-flag".into()))
+            .expect("enabling the in-process Flag XO must be rejected");
+        assert!(msg.contains("REJECTED"), "message names the rejection: {msg}");
+        assert!(
+            msg.contains("nostromo-flagxo.service"),
+            "message points to the compliant unit: {msg}"
+        );
+    }
 }
