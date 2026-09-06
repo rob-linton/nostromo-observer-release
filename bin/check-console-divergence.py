@@ -77,6 +77,13 @@ def fetch(url, path, want_console=False):
         cmd = ["curl", "-sk", "--max-time", "8"]
         if _JAR:
             cmd += ["-b", _JAR]
+        # `-f` makes curl FAIL on an HTTP error status. Without it, curl exits 0 for a 404 and
+        # hands back the error page — and a caller asking "did this asset serve?" reads that
+        # non-empty body as YES. Measured 2026-09-07: deleting a shipped .woff2 did not flip
+        # the data-face assertion, because the 404 page counted as the font being served. A
+        # check that treats "the server answered" as "the thing exists" is asking the wrong
+        # question, which is the defect this whole family is for.
+        cmd += ["-f"]
         p = subprocess.run(cmd + [f"{url}{path}"], capture_output=True, text=True, timeout=20)
         if p.returncode != 0:
             return None
@@ -105,28 +112,78 @@ def _looks_like_login(body):
 
 # ---- INDEPENDENT assertions: measure the served console, do not ask the artifact -----------
 def assert_data_face(url):
-    """`--font-data` must be DEFINED, not merely referenced with a fallback.
+    """The design's DATA FACE must be SHIPPED and SELECTABLE — not merely declared.
 
-    Verified 2026-09-07 against the served console AND the tree: the property is referenced in
-    SEVEN rules (the artifact's note says five) and defined in none. But every reference is
-    written `var(--font-data,ui-monospace,monospace)` — a fallback chain — so this is VALID
-    CSS that renders in the OS monospace face, NOT a broken rule and NOT tofu. It is a real
-    FIDELITY gap (the mockup webfonts IBM Plex Mono) and should be on the punch-list as a font
-    asset to ship, not as a CSS bug to hotfix. The assertion is therefore "is it defined yet",
-    which is what closing it means.
+    THE PROPERTY THIS USED TO TEST WAS WRONG, and it was wrong in the exact way this whole
+    family of checks exists to catch. It asserted `--font-data` is DEFINED. That would go
+    green the moment somebody wrote `--font-data: ui-monospace` — a declared variable,
+    changing nothing an operator can see. Measured 2026-09-07:
+
+      * assets/fonts/ ships exactly antonio-latin.woff2 and inter-latin.woff2. NO Plex.
+        The mockup loads four faces including IBM Plex Mono.
+      * the served body rule reads
+            font-family: ui-monospace,'IBM Plex Mono',Menlo,monospace
+        with the GENERIC FIRST, so Plex could never be selected even if it were shipped.
+
+    Undefined-ness was never the defect. The defect is that the design's face is absent and
+    unselectable, which is what the operator meant by "the font in the mock is MUCH more
+    readable". So this asserts both halves:
+
+      SELECTED — the first token of a monospace stack must be a NAMED face, not a generic.
+      SHIPPED  — that named face must have an @font-face whose src actually serves (HTTP 200).
+
+    Either half alone is satisfiable without changing what renders; together they are not.
     """
     css = fetch(url, "/index.html", want_console=True) or fetch(url, "/", want_console=True)
     if css is None:
         return None, ("served console unreachable, or it returned the LOGIN page rather than "
-                      "the console — set FLAGBRIDGE_PASS so this can authenticate. Refusing to "
-                      "count references in the wrong document.")
-    refs = len(re.findall(r"var\(\s*--font-data", css))
-    defs = len(re.findall(r"--font-data\s*:", css))
-    ok = defs > 0
-    return ok, (f"--font-data: {refs} reference(s), {defs} definition(s). "
-                + ("defined — the data face is shipped" if ok else
-                   "referenced with a ui-monospace fallback but never defined, so data "
-                   "surfaces render in OS mono rather than the mockup's face"))
+                      "the console — set FLAGBRIDGE_PASS. Refusing to judge CSS in the wrong "
+                      "document.")
+    GENERIC = {"ui-monospace", "monospace", "ui-sans-serif", "sans-serif", "serif",
+               "system-ui", "ui-serif", "cursive", "fantasy", "inherit", "initial"}
+    stacks = []
+    for m in re.finditer(r"--font-data\s*:\s*([^;}]+)", css):
+        stacks.append(("--font-data", m.group(1)))
+    for m in re.finditer(r"font-family\s*:\s*([^;}]*monospace[^;}]*)", css):
+        stacks.append(("font-family", m.group(1)))
+    if not stacks:
+        return None, "no monospace stack found in the served CSS — cannot locate the subject"
+
+    def first_token(v):
+        t = v.split(",")[0].strip().strip("'\"").strip()
+        # `var(--x, a, b)` -> the fallback chain's first real token
+        mm = re.match(r"var\(\s*--[\w-]+\s*,\s*(.+)$", t)
+        if mm:
+            t = mm.group(1).split(",")[0].strip().strip("'\"").strip()
+        return t
+
+    generic_first = [(k, v.strip()) for k, v in stacks if first_token(v).lower() in GENERIC]
+    named = {first_token(v) for k, v in stacks if first_token(v).lower() not in GENERIC}
+
+    # SHIPPED: an @font-face for a named face whose src actually serves.
+    shipped, unshipped = [], []
+    for face in sorted(named):
+        blocks = re.findall(r"@font-face\s*\{([^}]*)\}", css)
+        srcs = [b for b in blocks if face.lower() in b.lower()]
+        served = False
+        for b in srcs:
+            for u in re.findall(r"url\(\s*['\"]?([^'\")]+)", b):
+                path = u if u.startswith("/") else "/" + u.lstrip("./")
+                if fetch(url, path) is not None:
+                    served = True
+        (shipped if served else unshipped).append(face)
+
+    ok = not generic_first and bool(shipped)
+    bits = []
+    if generic_first:
+        k, v = generic_first[0]
+        bits.append(f"GENERIC FIRST in {k}: {v[:60]!r} — a shipped face could never be selected")
+    if unshipped:
+        bits.append(f"named but NOT served: {', '.join(unshipped[:3])}")
+    if shipped:
+        bits.append(f"shipped+served: {', '.join(shipped[:3])}")
+    return ok, ("data face shipped and selected first — " + "; ".join(bits) if ok
+                else "; ".join(bits) or "no named face selected first and none shipped")
 
 
 def assert_glyph_cover(url):
