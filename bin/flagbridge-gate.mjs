@@ -105,13 +105,13 @@ const MOCKUP = resolve(REPO, 'PLANS/nostromo-flag-bridge/design/flag-bridge-cons
 // History: `dockpreview_hidden_display_none` (C1) and `inbox_in_first_viewport` (P1) were
 // tagged until flagbridge #330 landed both fixes.
 const EXPECTED_RED = [
-  // Measured 2026-09-06: the sweep wraps to 3–4 rows (121–198px) at ≤700 under CRT ONLY —
-  // crt keeps the 22px row-gap and shows the chip labels/tier that the lcars ≤700 tier hides
-  // (lcars measures 56–96px and passes). Console fix pending (w4).
-  { id: 'ovf_sweep_rows', themes: ['crt'] },
   // (`min_font_12` — the `.wall-empty .copy` 11px cascade — was tagged here until the
   // console fix deployed on 2026-09-06; the vacuity guard flagged the stale tag and it was
   // removed the same day. The check enforces again.)
+  // (`ovf_sweep_rows` — the CRT sweep wrapping to 3–4 rows (121–198px) at ≤700 — was tagged
+  // until the console fix landed; measured at 88–89px against a 110px limit in all 8
+  // applicable cases on main 9303c40, so the vacuity guard flagged it and it was removed.
+  // The check enforces again at every width and theme.)
 ];
 const isExpectedRed = (id, theme) => EXPECTED_RED.some((t) => t.id === id && t.themes.includes(theme));
 

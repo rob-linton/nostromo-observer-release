@@ -35,13 +35,60 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { createServer as httpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const CONSOLE_BIN = process.env.FLAGBRIDGE_BIN || '/usr/local/bin/nostromo-flagbridge';
+// WHICH BINARY THIS GROUP TESTS. The rest of the gate drives a console over HTTP
+// (FLAGBRIDGE_GATE_URL); this group spawns its OWN console, so the two can silently
+// describe DIFFERENT builds. Defaulting to the INSTALLED binary made that the normal
+// case: a run "against current main" reported the inbox behaviour of whatever was last
+// deployed, which on 2026-09-06 was ~2h stale and inverted the verdict on three checks.
+// So: prefer this repo's own build, fall back to the installed one, and record the
+// provenance in the verdict either way (see binaryProvenance).
+const REPO_ROOT = join(import.meta.dirname, '..');
+const REPO_BUILDS = [join(REPO_ROOT, 'flagbridge/target/debug/nostromo-flagbridge'), join(REPO_ROOT, 'flagbridge/target/release/nostromo-flagbridge')];
+const CONSOLE_BIN = process.env.FLAGBRIDGE_BIN || REPO_BUILDS.find((p) => existsSync(p)) || '/usr/local/bin/nostromo-flagbridge';
+
+/** Is the binary under test at least as new as the newest console source it claims to be?
+ *  A binary older than the newest flagbridge/src file is testing superseded code, so the
+ *  group's verdict describes a build that no longer exists. Reported, never guessed at. */
+function binaryProvenance() {
+  const bin = CONSOLE_BIN;
+  let binMtime = 0;
+  try {
+    binMtime = statSync(bin).mtimeMs;
+  } catch {
+    return { path: bin, exists: false, stale: true, detail: 'binary not found' };
+  }
+  let newest = 0, newestFile = '';
+  const walk = (d) => {
+    let ents = [];
+    try {
+      ents = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith('.rs')) {
+        const m = statSync(p).mtimeMs;
+        if (m > newest) { newest = m; newestFile = p.replace(REPO_ROOT + '/', ''); }
+      }
+    }
+  };
+  walk(join(REPO_ROOT, 'flagbridge/src'));
+  const stale = newest > 0 && binMtime < newest;
+  return {
+    path: bin.replace(REPO_ROOT + '/', ''), exists: true, stale, newest_source: newestFile,
+    detail: newest === 0 ? `binary ${bin} (no flagbridge/src found to compare against)`
+      : stale ? `STALE: ${bin} predates ${newestFile} — this group is describing a build that is no longer the tree`
+        : `${bin} is newer than the newest console source (${newestFile})`,
+  };
+}
 const PASS = 'inbox-oracle-test-pass';
 const MCP_TOKEN = 'inbox-oracle-mcp-token';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -188,6 +235,9 @@ class FakeShip {
         if (q) {
           this.push({ t: 'question', event: 'answered', question: { ...q, status: 'answered', answer: { text: parsed.text || '', by: 'console:oracle', at: Date.now() } } });
           this.push({ t: 'question', event: 'acked', question: { ...q, status: 'acked', ack_at: Date.now() } });
+          // Reach a terminal state on the STORED record too, so the reconnect replay
+          // below re-announces only what is genuinely still pending.
+          q.status = 'acked';
         }
         this.json(res, 200, { ok: true });
       });
@@ -232,6 +282,20 @@ class FakeShip {
     // Opening frames the console expects on a fresh subscription.
     this.send(socket, { t: 'whoami', client_id: 'cid-oracle' });
     this.send(socket, { t: 'roster', panes: this.panes(), identity: this.identity(), summary: this.summary() });
+    // THE PENDING-QUESTION REPLAY. A real ship pushes its whole open set to every
+    // freshly-connected console — bridge/src/fanout.rs:681 calls send_initial(), which
+    // dials `/questions?since=0` and emits one question_envelope per pending question
+    // (fanout.rs:817-824), status `open` mapping to event `opened` (:246-251). The
+    // console never DIALS for this; the ship volunteers it. Omitting it here made the
+    // fixture model a ship that cannot exist, and turned B2 into a false RED against a
+    // console that recovers correctly. Modelled from the SERVER's emit path, because a
+    // fixture built only from the client's dial list is structurally blind to any frame
+    // the client never requests.
+    for (const q of this.pendingQuestions()) this.send(socket, { t: 'question', event: 'opened', question: q });
+  }
+  /** The still-open set — what a real ship would replay on reconnect. */
+  pendingQuestions() {
+    return this.raised.filter((q) => q.status === 'open');
   }
   send(socket, obj) {
     try {
@@ -369,6 +433,11 @@ export async function runInboxOracle() {
   // with the premise as the reason, so it reads as "could not be proven", not "fine".
   const add = (id, title, pass, detail, premise = 'ok') =>
     results.push({ id, title, pass: premise === 'ok' && !!pass, detail: String(detail), premise, premise_ok: premise === 'ok' });
+  // Provenance FIRST, so every verdict below is read against a named build rather than
+  // an assumed one. A stale binary does not invalidate the checks — it changes what they
+  // are about — so this is a loud failing row, not a thrown error.
+  const prov = binaryProvenance();
+  add('binary_under_test_is_current', 'the inbox group tests THIS tree, not a superseded build', !prov.stale, prov.detail);
   let ship = null;
   let cons = null;
   try {
@@ -509,6 +578,7 @@ export async function runInboxOracle() {
     passing: results.filter((r) => r.pass).map((r) => r.id),
     failing,
     results,
+    binary: prov,
     isolation: 'private nostromo-flagbridge instance (own NOSTROMO_REVIEW_FLAGBRIDGE_DIR + ephemeral port, FLAGBRIDGE_TLS=0); the operator dock is untouched',
   };
 }
