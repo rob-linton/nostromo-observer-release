@@ -46,7 +46,7 @@ Grounded in MASTER_PLAN §9.4.1 ("One picture"):
  │   stateless auth/fan-out shell     │     /api/identity /api/summary    │ a headless stream-json │
  │ nostromo-broker 127.0.0.1:891N     │  ← loopback: /identity /summary   │ claude in ~/nostromo-flag│
  │   ~/.observer-term/{token,         │     /pairing/* /bridge/announce   └──────────┬────────────┘
- │     pairing.json, console-id.key}  │                                              │ 🚩 verbs via Slack
+ │     pairing.json, console-identity}│                                              │ 🚩 verbs via Slack
  │ nostromo-term × N · XO pane        │  ← DOCKING panel mints the code              ▼  -plan / -ask
  └────────────────────────────────────┘                                    each ship's /tick polls
 ```
@@ -460,7 +460,9 @@ Repo-level companions: `bin/flagbridge-gate.{sh,mjs}` (the UX gate),
 Each **ship** is an unchanged NOSTROMO v3 harness on its own box/login:
 
 - `broker/` → **`nostromo-broker`** (loopback `127.0.0.1:891N`): the pty broker + MCP;
-  owns all federation state (`~/.observer-term/{token,pairing.json,console-id.key}`);
+  owns all federation state (`~/.observer-term/{token,pairing.json,console-identity.key}`
+  — the identity pair is `console-identity.{key,crt}`, `broker/src/identity.rs:171-186`;
+  the bridge serves TLS from those exact files);
   H7 console-lease + `origin` guards (`broker/src/registry.rs`, `SECURITY.md`).
 - `term/` → **`nostromo-term`** × N: the pty windows; the XO pane is `role=controller`,
   Crew panes are `role=worker`.
