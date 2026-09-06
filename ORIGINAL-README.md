@@ -32,6 +32,8 @@ observerd daemon + one terminal + remote bridge) in one command.
 | observerd | `backend/` | `nostromo-observer` | `127.0.0.1:8787` | Rust daemon; ingests Claude Code hooks → SQLite → WebSocket |
 | Bridge | `bridge/` | `nostromo-bridge` | `0.0.0.0:8911` | Optional password-gated remote viewer that reverse-proxies the broker (e.g. over WireGuard) |
 | Card UI | `app/` | `session_observer` | — (macOS app) | Optional Flutter desktop app: observerd's visual dashboard. Launched separately, not by `startup.sh` |
+| Flag Bridge console | `flagbridge/` | `nostromo-flagbridge` | `127.0.0.1:8930` (TLS) | Fleet console: dials N ships' bridges via a Docking Code, one browser dashboard (fleet wall / drill-in / Fleet Inbox / dock), loopback `/mcp` for the Flag XO. Runs as its own login (`flag`) — see `ARCHITECTURE.md` + `DEPLOY.md` |
+| Flag XO | `flagbridge/` | `nostromo-flagxo` | — (loopback `/mcp` client) | Optional fleet-level AI tier: a headless `claude` under its own login (`flagxo`) that reads the fleet through the console's `/mcp` and posts advisories (`DEPLOY.md` §8) |
 
 ---
 
@@ -224,10 +226,17 @@ cd term && flutter run -d macos                          # foreground with hot r
 
 # Card UI (Flutter, macOS) — optional, run separately
 cd app  && flutter pub get && flutter analyze && flutter run -d macos
+
+# Flag Bridge console + Flag XO (Rust; viewer is embedded, so viewer edits need a rebuild)
+cd flagbridge && flock /tmp/nostromo-cargo.lock cargo build --release -j 4 && cargo test
+cd flagbridge/viewer && node --test test/*.test.mjs            # viewer logic + served-surface gates
+A11Y_STRICT=1 node --test flagbridge/viewer/test/served_a11y.test.mjs   # P3 a11y gate (RED until P3)
+bin/flagbridge-gate.sh                                          # multi-width UX gate vs the LIVE console
 ```
 
 Each subdir also has its own `startup.sh` (`./broker/startup.sh`,
-`./term/startup.sh`, `./bridge/startup.sh`) that builds and launches just that piece.
+`./term/startup.sh`, `./bridge/startup.sh`, `./flagbridge/startup.sh`) that builds and
+launches just that piece.
 `term/startup.sh` bounces the broker by default; pass `--no-broker` to attach to a
 running one.
 

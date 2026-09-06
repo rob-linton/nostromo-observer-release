@@ -96,9 +96,19 @@ In the XO: `/orchestrate-stop` (or Ctrl+C). Crew and term
 windows keep running; you can take over typing directly. To stop the broker
 itself: `pkill -x nostromo-broker`.
 
+## Fleet console (Flag Bridge) — optional
+
+To watch (and, with a control-scope code, drive) several ships from one browser,
+stand up the **Flag Bridge** console (`flagbridge/`, `:8930`, its own `flag` login)
+per `DEPLOY.md`; then on each ship mint a **Docking Code** from the XO window's
+DOCKING panel (or `bin/nostromo-dock.sh mint`, never inside Claude Code) and paste it
+into the console's DOCK form: `code → VERIFY → DOCK`. Topology + the console's
+browser UI are in `ARCHITECTURE.md`.
+
 ## Files
 
 - `~/.observer-term/token` — bearer token (chmod 600)
+- `~/.observer-term/mint.token` — term-only Docking-Code mint token (Flag Bridge)
 - `~/.observer-term/audit-YYYY-MM-DD.jsonl` — server-side audit log
 - `~/.observer-term/recent.json` — recent Crew cwds (UI quality-of-life)
 - `~/.observer-term/broker.log` — broker stdout/stderr
