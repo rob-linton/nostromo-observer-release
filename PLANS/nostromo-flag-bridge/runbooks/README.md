@@ -9,6 +9,7 @@ time** — those are written as worked examples, not hypotheticals:
 | The console password was typed into a browser search box by our own automation and leaked to a search engine | [02 — stolen or lost console](02-stolen-or-lost-console.md) §"Leaked by our own tooling" |
 | The same ship was re-docked **four times** because the console's paired-ship store is memory-only and every restart wiped it | [03 — backup and rotation](03-backup-and-rotation.md) §"What survives a restart" |
 | A `nostromo-flagbridge` restart would have destroyed the operator's live dock, with nothing on disk to restore from | [06 — console host rebuild](06-console-host-rebuild.md) + [10 — console down](10-console-down.md), both pre-flight |
+| The console reported a ship `online` while its data was **36 minutes stale**, its identity had never been read, and a pending question was silently absent from the fleet view | [10 — console down, or degraded](10-console-down.md) §"The console is up but cannot see a ship" |
 
 ## The runbooks
 
@@ -23,7 +24,7 @@ time** — those are written as worked examples, not hypotheticals:
 | 07 | [Flag XO kill and respawn](07-flag-xo-kill-and-respawn.md) | The Flag XO is wedged, looping, or must be stopped |
 | 08 | [Slack token rotation](08-slack-token-rotation.md) | A ship's Slack bot token is rotated or revoked |
 | 09 | [Unexpected "new console paired"](09-unexpected-new-console-paired.md) | A console you did not dock appears bound to a ship |
-| 10 | [Console down](10-console-down.md) | The console is unreachable — what still works, and the recovery order |
+| 10 | [Console down, or degraded](10-console-down.md) | The console is unreachable (what still works, recovery order) — **or** it is up and lying: a ship reads `online` while the console cannot see it |
 | 11 | [Operator Slack id and scope](11-operator-slack-id-and-scope.md) | Add or remove an operator on chosen ships |
 
 ## Conventions used by every runbook
@@ -93,7 +94,17 @@ documentation shortcut:
    `flagbridge/src/fleet.rs` itself and its unit tests; nothing in the serve path
    builds a `ShipSignals`. Detection in runbook 09 is therefore **ship-side**
    (`GET /pairing` + the audit log), not a console notification.
-3. **A ship's `pairing.json`, `questions.json` and `console-identity.{key,crt}`
+3. **A ship's card health never ages, so `online` can mean "not heard from since
+   it docked".** `dock()` sets `Health::Online` and only an inbound `Ev::Health`
+   changes it; `derive_health` — which would mark a stale summary `degraded` — is
+   called only from `mod tests`; and `failed_polls`, incremented every 30 s by
+   `poll_ship_health`, is read only by the **Flag XO's** `classify_harness`, never
+   by `/api/fleet`. A ship whose identity was never read also reports
+   `open_questions: 0` on its card forever, because that count matches questions
+   against an identity that is `None` — so its questions exist in the inbox but
+   vanish from the wall and from the NEEDS YOU group. Runbook 10 carries the
+   detection command and the recovery.
+4. **A ship's `pairing.json`, `questions.json` and `console-identity.{key,crt}`
    do not exist until first use.** They are created on the first mint, the first
    question and the first `/identity` request respectively. On this box
    `console-identity.{crt,key}` appeared at 22:19 the moment a `GET /identity`
@@ -119,5 +130,5 @@ Record each outcome in this table as it happens.
 | 07 Flag XO kill and respawn | — | — | — |
 | 08 Slack token rotation | — | — | — |
 | 09 Unexpected new console paired | — | — | — |
-| 10 Console down | — | — | — |
+| 10 Console down / degraded | — | — | — |
 | 11 Operator Slack id and scope | — | — | — |
