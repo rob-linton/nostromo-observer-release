@@ -865,12 +865,9 @@ struct ListQuery {
 }
 
 async fn panes_list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> Json<Value> {
-    let filter = q.role.as_deref().and_then(|s| match s {
-        "worker" => Some(Role::Worker),
-        "controller" => Some(Role::Controller),
-        "all" => None,
-        _ => None,
-    });
+    // `?role=` keys on the frozen wire values; `all` (and anything unknown) yields
+    // no filter, which the branch below turns into "list everything".
+    let filter = q.role.as_deref().and_then(Role::from_wire);
     // When role param is absent we list everything; when "all" same; when
     // specific, filter.
     let panes = if q.role.is_none() || matches!(q.role.as_deref(), Some("all")) {
@@ -1716,11 +1713,10 @@ fn resolve_pane(state: &AppState, id: &str) -> Result<Arc<PaneState>, AppError> 
     state.registry.get(&parsed).ok_or(AppError::PaneNotFound)
 }
 
+/// The audit JSONL `role` field. Delegates to the ONE frozen mapper
+/// ([`Role::wire`]) — never hand-roll the strings here (DoD-1 wire freeze).
 fn role_str(r: Role) -> &'static str {
-    match r {
-        Role::Worker => "worker",
-        Role::Controller => "controller",
-    }
+    r.wire()
 }
 
 /// C-T: the pane summary plus, for a headless worker, its event-derived

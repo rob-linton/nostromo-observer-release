@@ -52,6 +52,33 @@ pub enum Role {
     Controller,
 }
 
+impl Role {
+    /// The FROZEN wire value (Flag Bridge wire freeze — MASTER_PLAN §3 decision 3,
+    /// §7 "Wire freeze", DoD-1). This is the SINGLE place a `Role` becomes a string
+    /// anywhere in the broker: `?role=`, `role_filter`, `layouts.json`, the audit
+    /// JSONL `role` field, the bus roster snapshot and the guard/env values all key
+    /// on these two byte strings. The Flag Bridge rename (XO / Crew / Flag Bridge)
+    /// is DISPLAY-ONLY and must never reach here. Pinned by `role_wire_pin`, and
+    /// `no_hand_rolled_role_strings` fails if a second mapper is ever hand-rolled.
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Role::Worker => "worker",
+            Role::Controller => "controller",
+        }
+    }
+
+    /// Parse the frozen wire value (the inverse of [`Role::wire`]). `None` for
+    /// anything else — including the display words `XO` / `CREW`, which are never
+    /// accepted on the wire.
+    pub fn from_wire(s: &str) -> Option<Role> {
+        match s {
+            "worker" => Some(Role::Worker),
+            "controller" => Some(Role::Controller),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerToTerm {
@@ -913,20 +940,121 @@ mod tests {
     #[test]
     fn role_wire_pin() {
         let cases = [
-            (Role::Controller, "\"controller\""),
-            (Role::Worker, "\"worker\""),
+            (Role::Controller, "controller", "\"controller\""),
+            (Role::Worker, "worker", "\"worker\""),
         ];
         let mut checked = 0;
-        for (role, expected) in cases {
+        for (role, wire, json) in cases {
+            // (a) serde — `layouts.json`, the WS frames, every typed body.
             assert_eq!(
                 serde_json::to_string(&role).unwrap(),
-                expected,
-                "Role wire value must stay frozen"
+                json,
+                "Role serde value must stay frozen"
             );
-            let back: Role = serde_json::from_str(expected).unwrap();
+            let back: Role = serde_json::from_str(json).unwrap();
             assert_eq!(back, role, "Role must round-trip from its frozen wire value");
+            // (b) `Role::wire` — the ONE mapper behind `?role=`, `role_filter`, the
+            // audit JSONL `role` field and the bus roster snapshot. Pinned to the
+            // literal AND to serde, so renaming either one alone still trips.
+            assert_eq!(role.wire(), wire, "Role::wire must stay frozen");
+            assert_eq!(
+                serde_json::to_string(&role).unwrap(),
+                format!("\"{}\"", role.wire()),
+                "serde and Role::wire must agree — one of them was renamed"
+            );
+            // (c) the parse side.
+            assert_eq!(
+                Role::from_wire(wire),
+                Some(role),
+                "Role::from_wire must accept its own frozen value"
+            );
             checked += 1;
         }
         assert_eq!(checked, 2, "non-vacuity: both Role variants must be checked");
+
+        // The DISPLAY names (Flag Bridge rename) must never parse as a wire value —
+        // if one ever does, a display string has leaked into a wire position.
+        let display_and_junk = [
+            "XO",
+            "xo",
+            "CREW",
+            "crew",
+            "Crew",
+            "Worker",
+            "Controller",
+            "WORKER",
+            "CONTROLLER",
+            "all",
+            "",
+        ];
+        let mut rejected = 0;
+        for s in display_and_junk {
+            assert_eq!(
+                Role::from_wire(s),
+                None,
+                "{s:?} must NOT parse as a role wire value"
+            );
+            rejected += 1;
+        }
+        assert_eq!(
+            rejected, 11,
+            "non-vacuity: every display/junk case was checked"
+        );
+    }
+
+    /// Wire-freeze tripwire, second half: `Role::wire` must remain the ONLY place a
+    /// `Role` is turned into a string. A future rename that hand-rolls a fresh
+    /// `Role::Controller => "…"` mapper somewhere else would slip past `role_wire_pin`
+    /// entirely (that is exactly how the audit-JSONL, bus-roster and `?role=` surfaces
+    /// were left unpinned before DoD-1). This scans the crate's own source for such a
+    /// mapper and fails if one reappears outside this file.
+    #[test]
+    fn no_hand_rolled_role_strings() {
+        // Cargo runs tests with CWD = the crate root, so `src` resolves.
+        let dir = std::path::Path::new("src");
+        let mut scanned = 0usize;
+        let mut offenders: Vec<String> = Vec::new();
+        let mut here = 0usize;
+        for entry in std::fs::read_dir(dir).expect("broker/src must be readable") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("source file");
+            scanned += 1;
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            for (i, line) in text.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue; // prose, not code
+                }
+                // `Role::Worker => "worker"` — an arm mapping a variant to a string.
+                let is_map = (t.starts_with("Role::Worker") || t.starts_with("Role::Controller"))
+                    && t.contains("=>")
+                    && t.split_once("=>").is_some_and(|(_, rhs)| rhs.contains('"'));
+                if !is_map {
+                    continue;
+                }
+                if name == "registry.rs" {
+                    here += 1;
+                } else {
+                    offenders.push(format!("{name}:{}: {t}", i + 1));
+                }
+            }
+        }
+        assert!(
+            scanned >= 10,
+            "non-vacuity: the scan must see the crate ({scanned} files)"
+        );
+        assert_eq!(
+            here, 2,
+            "non-vacuity: the canonical `Role::wire` mapper (2 arms) must be what the scan finds here"
+        );
+        assert!(
+            offenders.is_empty(),
+            "a Role→string mapper was hand-rolled outside `Role::wire`; route it through \
+             `Role::wire()` so the DoD-1 wire freeze keeps covering it:\n{}",
+            offenders.join("\n")
+        );
     }
 }

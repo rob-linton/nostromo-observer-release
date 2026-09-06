@@ -304,8 +304,7 @@ Future<void> spawnAnotherTerm(
     // requested pane (bypassing the launch screen). B5: hidden starts it with
     // its window ordered out.
     if (cwd != null && cwd.trim().isNotEmpty) {
-      env['OBSERVER_TERM_SPAWN_ROLE'] =
-          (role ?? Role.worker) == Role.controller ? 'controller' : 'worker';
+      env['OBSERVER_TERM_SPAWN_ROLE'] = roleWire(role ?? Role.worker);
       env['OBSERVER_TERM_SPAWN_CWD'] = cwd;
       if (label != null && label.trim().isNotEmpty) {
         env['OBSERVER_TERM_SPAWN_LABEL'] = label;
@@ -429,10 +428,7 @@ class TermApp extends StatelessWidget {
 Widget? _seededSpawnHome() {
   final cwd = Platform.environment['OBSERVER_TERM_SPAWN_CWD'];
   if (cwd == null || cwd.trim().isEmpty) return null;
-  final role = (Platform.environment['OBSERVER_TERM_SPAWN_ROLE'] ?? 'worker') ==
-          'controller'
-      ? Role.controller
-      : Role.worker;
+  final role = roleFromWire(Platform.environment['OBSERVER_TERM_SPAWN_ROLE']);
   final rawLabel = (Platform.environment['OBSERVER_TERM_SPAWN_LABEL'] ?? '').trim();
   final label = rawLabel.isEmpty
       ? cwd.split('/').where((e) => e.isNotEmpty).lastOrNull ?? cwd
@@ -907,9 +903,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // Nostromo dock icons: amber for the controller, phosphor-green for
       // workers (the green variant is also the static AppIcon, but set it
       // explicitly so the role is unambiguous in the dock).
-      setDockIcon('controller');
+      setDockIcon(roleWire(Role.controller));
     } else {
-      setDockIcon('worker');
+      setDockIcon(roleWire(Role.worker));
       // B5: a broker on-demand fleet spawn starts hidden — order the window out
       // once it's mapped (pty + WS keep running). The operator reveals it from
       // the sidebar or with set_worker_visible.
@@ -2024,8 +2020,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // B3: this term is the resident launcher (the controller). Fork a new
         // detached worker window seeded to boot straight into the slot cwd —
         // hidden by default (B5) for the managed fleet.
-        final role =
-            msg.role == 'controller' ? Role.controller : Role.worker;
+        final role = roleFromWire(msg.role);
         spawnAnotherTerm(
             role: role,
             cwd: msg.cwd,

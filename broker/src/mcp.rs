@@ -231,15 +231,19 @@ impl TermBroker {
         &self,
         Parameters(args): Parameters<ListPanesArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let filter = match args.role_filter.as_deref().unwrap_or("worker") {
-            "worker" => Some(Role::Worker),
-            "controller" => Some(Role::Controller),
-            "all" => None,
-            other => {
-                return Err(McpError::invalid_params(
-                    format!("unknown role_filter '{other}'"),
-                    None,
-                ));
+        // `role_filter` keys on the frozen wire values plus the literal `all`.
+        let raw = args.role_filter.as_deref().unwrap_or(Role::Worker.wire());
+        let filter = if raw == "all" {
+            None
+        } else {
+            match Role::from_wire(raw) {
+                Some(r) => Some(r),
+                None => {
+                    return Err(McpError::invalid_params(
+                        format!("unknown role_filter '{raw}'"),
+                        None,
+                    ));
+                }
             }
         };
         let panes = self.state.registry.list_with_role(filter);
@@ -1039,11 +1043,10 @@ impl TermBroker {
     }
 }
 
+/// The MCP `list_panes` / audit JSONL `role` field. Delegates to the ONE frozen
+/// mapper ([`Role::wire`]) — never hand-roll the strings here (DoD-1 wire freeze).
 fn role_str(r: Role) -> &'static str {
-    match r {
-        Role::Worker => "worker",
-        Role::Controller => "controller",
-    }
+    r.wire()
 }
 
 fn guard_to_result(g: GuardRejection) -> CallToolResult {

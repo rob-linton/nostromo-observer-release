@@ -784,7 +784,7 @@ class _BusSidebarState extends State<BusSidebar>
   /// B5: WORKERS n shown / m total + show-all / hide-all (controller only).
   Widget _workersControl() {
     final workers =
-        widget.model.roster.where((e) => e.role == 'worker').toList();
+        widget.model.roster.where((e) => e.role == roleWire(Role.worker)).toList();
     final total = workers.length;
     final shown = workers.where((e) => e.visible).length;
     void showAll() {
@@ -860,7 +860,7 @@ class _BusSidebarState extends State<BusSidebar>
           // visibility. Show the state on BOTH sides so it's clearly clickable:
           // ◉ = shown (click to hide), ∅ = hidden (click to show).
           final canToggle = widget.role == Role.controller &&
-              e.role == 'worker' &&
+              e.role == roleWire(Role.worker) &&
               widget.onSetWorkerVisible != null;
           final row = RichText(
             maxLines: 1,
@@ -983,7 +983,7 @@ class _BusSidebarState extends State<BusSidebar>
   (String, Color) _ledFor(PaneRosterEntry e) {
     if (!e.connected) return ('○', _red);
     if (e.paused) return ('◍', _dim);
-    if (e.role == 'controller') return ('◉', _bright);
+    if (e.role == roleWire(Role.controller)) return ('◉', _bright);
     if (e.userActive) return ('◐', _amber);
     if (e.ready) return ('●', _bright);
     return ('·', _dim);

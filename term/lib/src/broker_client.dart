@@ -23,6 +23,16 @@ enum Role { worker, controller }
 /// is the tripwire that pins them.
 String roleWire(Role role) => role == Role.worker ? 'worker' : 'controller';
 
+/// Parse a frozen wire value back into a [Role] (the inverse of [roleWire]).
+/// Anything that is not the exact byte string `controller` — including the
+/// DISPLAY words `XO` / `CREW` — is a worker, matching every read site's
+/// historical default. Like [roleWire], this is the ONLY place the term turns a
+/// wire string back into a role: the spawn env (`OBSERVER_TERM_SPAWN_ROLE`), the
+/// roster frames and the dock-icon arg all go through this pair, so
+/// `role_wire_test.dart` pins them all at once.
+Role roleFromWire(String? wire) =>
+    wire == 'controller' ? Role.controller : Role.worker;
+
 /// DISPLAY-ONLY name for a role (S1.1, §9.3): the per-harness AI controller is
 /// the **XO** (Executive Officer), the workers are the **Crew**. This is a pure
 /// UX rename — the wire value stays `controller`/`worker` (see [roleWire]).
@@ -170,7 +180,7 @@ class PaneRosterEntry {
   static PaneRosterEntry fromJson(Map<String, dynamic> j) => PaneRosterEntry(
         (j['pane_id'] as String?) ?? '',
         (j['label'] as String?) ?? '',
-        (j['role'] as String?) ?? 'worker',
+        (j['role'] as String?) ?? roleWire(Role.worker),
         (j['ready'] as bool?) ?? false,
         (j['paused'] as bool?) ?? false,
         (j['user_active'] as bool?) ?? false,
@@ -527,7 +537,7 @@ class BrokerClient {
           break;
         case 'spawn':
           _inbound.add(SpawnWorkerCmd(
-            (msg['role'] as String?) ?? 'worker',
+            (msg['role'] as String?) ?? roleWire(Role.worker),
             (msg['cwd'] as String?) ?? '',
             (msg['label'] as String?) ?? '',
             (msg['hidden'] as bool?) ?? false,

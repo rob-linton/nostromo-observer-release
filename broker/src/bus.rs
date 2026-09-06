@@ -305,11 +305,7 @@ pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
             PaneRosterSnapshot {
                 pane_id: p.pane_id.to_string(),
                 label: p.label.clone(),
-                role: match p.role {
-                    Role::Worker => "worker",
-                    Role::Controller => "controller",
-                }
-                .to_string(),
+                role: p.role.wire().to_string(),
                 ready: p.ready.load(Ordering::Relaxed),
                 paused: p.paused.load(Ordering::Relaxed),
                 user_active: ua > now,
@@ -557,10 +553,7 @@ async fn audit_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelop
             caller_addr: "127.0.0.1",
             caller_pane_id: None,
             target_pane_id: Some(&target),
-            role: Some(match pane.role {
-                Role::Worker => "worker",
-                Role::Controller => "controller",
-            }),
+            role: Some(pane.role.wire()),
             payload_len: Some(env.payload.len()),
             payload_blake3: Some(blake3_hex(env.payload.as_bytes())),
             guard_rejection: None, submitted: None,
