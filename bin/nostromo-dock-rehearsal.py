@@ -195,6 +195,42 @@ def main() -> int:
     step_setup("binaries present", True,
                {"broker": BROKER_SRC, "bridge": BRIDGE_SRC, "console": CONSOLE_SRC})
 
+    # THE RIG'S OWN PRECONDITIONS, checked before anything is claimed about the path.
+    #
+    # This instrument gave two different verdicts on two clones — "healthy" here and
+    # "the docking PATH is broken" on the controller's — and neither was a fact about
+    # the SYSTEM. The controller's bridge is a 2026-09-04 build that predates BOTH
+    # `/bridge/announce` AND `BRIDGE_TLS`; the console dials https, so the dock died on
+    # transport. An instrument whose verdict depends on which clone runs it is not an
+    # instrument, so a host that cannot host the rig must now say so as VACUOUS —
+    # never as a confident red about the docking path.
+    #
+    # The probe is a string search over the binary. That is crude, and it is honest
+    # about being crude: it tells you the capability was COMPILED IN, not that it works.
+    # It is the cheapest check that distinguishes "this host is too old to run the rig"
+    # from "the path broke", which is the distinction that was missing.
+    caps = []
+    for name, path, markers in (
+        ("bridge", BRIDGE, {"BRIDGE_TLS": "serve TLS (the console dials https to /pair)"}),
+        ("broker", BROKER, {"NOSTROMO_VPN_ADDR": "resolve the console endpoint without an announce"}),
+    ):
+        try:
+            blob = path.read_bytes()
+        except OSError as e:
+            caps.append(f"{name}: unreadable ({e})")
+            continue
+        for marker, why in markers.items():
+            if marker.encode() not in blob:
+                caps.append(f"{name} binary cannot {why} — no `{marker}` in {path}")
+    if caps:
+        step_setup("rig binaries capable", False,
+                   {"missing": caps, "bridge": BRIDGE_SRC, "broker": BROKER_SRC,
+                    "fix": "rebuild this clone's components: (cd bridge && cargo build --bin nostromo-bridge) "
+                           "&& (cd broker && cargo build --bin nostromo-broker)"},
+                   "this host is too old to HOST the rig — that is not a statement about the docking path")
+        return 2
+    step_setup("rig binaries capable", True, {"bridge": BRIDGE_SRC, "broker": BROKER_SRC})
+
     ship_dir = pathlib.Path(tempfile.mkdtemp(prefix="rehearse-ship-"))
     con_dir = pathlib.Path(tempfile.mkdtemp(prefix="rehearse-console-"))
     p_broker, p_bridge, p_console = free_port(), free_port(), free_port()
@@ -211,6 +247,15 @@ def main() -> int:
             "BROKER_BIND": f"127.0.0.1:{p_broker}",
             "NOSTROMO_CALLSIGN": "REHEARSE",
             "BRIDGE_BIND": f"{advertise}:{p_bridge}",
+            # THE RIG OWNS ITS OWN PRECONDITION. resolve_console_endpoint prefers the
+            # bridge's /bridge/announce and falls back to NOSTROMO_VPN_ADDR. Relying on
+            # the announce made the verdict depend on WHICH CLONE RAN IT: the controller
+            # clone's bridge binary is from 2026-09-04 and contains zero
+            # `BRIDGE_ADVERTISE` / `bridge/announce` strings — it predates the feature,
+            # so it never announces, the endpoint never resolves, and the mint failed
+            # there while passing here. Setting the fallback explicitly makes the rig
+            # self-sufficient and the verdict the same on every host.
+            "NOSTROMO_VPN_ADDR": advertise,
         })
         pb = subprocess.Popen([str(BROKER)], cwd=ship_dir, env=env,
                               stdout=open(ship_dir / "broker.log", "ab"), stderr=subprocess.STDOUT)
@@ -241,11 +286,28 @@ def main() -> int:
         minted, code_status, _ = http(f"http://127.0.0.1:{p_broker}/pairing/keys", token=mtok,
                                       body={"scope": "control", "label": "rehearsal", "hours": 1})
         code = minted.get("code") or ""   # NEVER printed
-        step("mint a docking code", bool(minted.get("ok")) and bool(code),
-             {"ok": minted.get("ok"), "error": minted.get("error"), "fix": minted.get("fix"),
+        err = str(minted.get("error") or "")
+        # The rig GUARANTEES a resolvable console endpoint (NOSTROMO_VPN_ADDR above). If the
+        # mint still refuses for that reason, the RIG is broken — a stale bridge/broker
+        # binary on this host, say — and this run says nothing about the docking path.
+        # Reporting it as a path failure is a confident false red about the system, which is
+        # worse than a false green because a failure is normally believed.
+        precondition = any(k in err for k in ("no bridge announce", "loopback", "bridge port unknown",
+                                              "console TLS identity unavailable"))
+        ev = {"ok": minted.get("ok"), "error": minted.get("error"), "fix": minted.get("fix"),
               "code_shape": f"{code[:4]}…{len(code)} chars" if code else None,
-              "fingerprint_phrase": minted.get("fingerprint_phrase"), "kid": minted.get("kid")},
-             "the mint refuses when the bridge address is loopback — that is the live ship's state today")
+              "fingerprint_phrase": minted.get("fingerprint_phrase"), "kid": minted.get("kid"),
+              "bridge_binary": BRIDGE_SRC, "broker_binary": BROKER_SRC}
+        if not code and precondition:
+            ev["rig_fault"] = ("the rig's own endpoint precondition failed. Most likely a STALE "
+                               "binary on this host: a bridge built before /bridge/announce, or a "
+                               "broker built before the NOSTROMO_VPN_ADDR fallback. Rebuild both: "
+                               "cargo build --bin nostromo-bridge && cargo build --bin nostromo-broker")
+            step_setup("mint a docking code", False, ev,
+                       "RIG fault, not a path failure — this run proves nothing either way")
+            return 2
+        step("mint a docking code", bool(minted.get("ok")) and bool(code), ev,
+             "the mint itself refused for a reason the rig does not control")
         if not code:
             return 1
 
