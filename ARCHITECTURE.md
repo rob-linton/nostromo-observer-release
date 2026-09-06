@@ -21,9 +21,9 @@ observerd) without changing it.
 > fonts, liveness / keyed reconcile / attention ranking, the a11y and multi-width
 > gates, the LCARS login) **plus #327** (one documented ship shape, the JSON error
 > contract, `DELETE /api/ships/:id` undock, login `next=`/`reason=expired` routing).
-> Every claim names the file/selector/test that carries it. One thing is described as
-> **LANDING**: the **LCARS-by-default console theme** (w4's in-flight branch) — on
-> `main` the console defaults to `crt`; only the login page defaults to LCARS (#333).
+> Every claim names the file/selector/test that carries it. The LCARS-by-default
+> console theme has since **landed**: `index.html` and `settings.mjs` both default to
+> `lcars`, matching the login page (#333) — see "Themes" below.
 > Whether reviewnode's `:8930` is *serving* this tree is a separate question that
 > `DEPLOY.md` §5 answers by hashing the served bytes — do not infer it from here.
 
@@ -246,7 +246,7 @@ CSS px from `index.html`:
 | Tier | Width | What changes (`index.html`) |
 |---|---|---|
 | Desktop | ≥ 1181 | two columns `1.62fr 1fr`; LCARS rail 120 · elbow 44 · sweep ≥ 56 · foot 40; brand shown |
-| Compact | 901 – 1180 | `@media (max-width:1180px)`: one **interleaved** column (`.col{display:contents}`) Wall → Inbox → Ship → Dock → Fleet Link, theme-independent; LCARS `@media (min-width:901px) and (max-width:1180px)` (`:296`): rail 96 · elbow 32 · 12 px pills · brand hidden |
+| Compact | 901 – 1180 | `@media (max-width:1180px)`: one **interleaved** column (`.col{display:contents}`) Wall → Inbox → Ship → Dock → Fleet Link, theme-independent; LCARS `@media (min-width:901px) and (max-width:1180px)`: rail 96 · elbow 32 · 12 px pills · brand hidden |
 | Narrow | ≤ 900 | `@media (max-width:900px)`: LCARS body becomes `sweep / rail / main / foot`; the rail is a **sticky horizontal pill band** (caps/grow/brand hidden, `.ix` hidden), every control ≥ 44 px, page scroll (no nested pane); with open questions the Inbox precedes the wall (`body.has-questions #questionsview{order:0}`) |
 | Phone | ≤ 700 | `@media (max-width:700px)`: chip labels + tier badge hidden, wall one column, 10 px padding, **12 px text floor**, the sweep's `● ONLINE` collapses to its dot |
 
@@ -303,7 +303,7 @@ Embedded in the binary, so the console makes no Google Fonts request. Guarded by
 rail · ribbon, `data-theme="lcars"` default, fluid wordmark, ≥ 44 px password field +
 show/hide toggle, `100dvh`). It reads `?reason=expired` (shows "Session expired — sign
 in to continue") and restores `?next=` only when it is a same-origin path
-(`/^\/(?![\/\\])/`, `:244-246`) — the client half of the server-vetted routing in the
+(`safeNext()`, `/^\/(?![\/\\])/`) — the client half of the server-vetted routing in the
 contracts section above.
 
 **Accessibility gate (#328).** `viewer/test/served_a11y.test.mjs` is the P3 RED→GREEN
