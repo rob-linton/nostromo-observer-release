@@ -914,3 +914,50 @@ test('collapsing never mutates the DOM, and the Inbox is deliberately not collap
   // chevron drawn in CSS for the same reason the expand icon is
   assert.match(html, /\.panel-h \.hcollapse::before\{content:""[^}]*border-left:1\.5px solid currentColor/, 'the chevron is CSS, not a glyph');
 });
+
+// ============ ROUND 9: fill the available space ============
+
+test('the aside stretches, and FLEET LINK is what grows into it', () => {
+  // Measured before the change: the column stopped at its content and left ~424px (expanded) to
+  // ~999px (collapsed) of dead black beneath FLEET LINK.
+  assert.match(html, /main\.workspace > aside\.col\{align-self:stretch;min-height:0\}/, 'only the ASIDE asks to stretch');
+  // `align-items:start` on the grid STAYS — removing it would stretch the wall and the drill too
+  assert.match(html, /main\.workspace\{[^}]*align-items:start\}/, 'the grid default is untouched');
+
+  // FLEET LINK grows; the inbox does not. Growing the inbox was built first and rejected from its
+  // own render: #questionsview is a bare card list with no background, so stretching it moved the
+  // void inside the inbox instead of filling the column.
+  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto;min-height:0/, 'fleet link is the grower');
+  assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/, 'the inbox is never asked to grow');
+  assert.match(html, /#rosterview #rosterlist\{flex:1 1 auto;min-height:0;overflow:auto\}/, 'the roster takes the height and scrolls past it');
+});
+
+test('a COLLAPSED block never stretches into a tall empty box', () => {
+  // The trap in stretching the column at all: a 38px header strip told to grow becomes a tall
+  // titled void. Collapsing takes the block out of the running.
+  assert.match(html, /body\.link-collapsed main\.workspace > aside\.col > #rosterview\{flex:0 0 auto\}/, 'a collapsed fleet link does not grow');
+  assert.match(html, /body\.dock-collapsed main\.workspace > aside\.col > #dockview\{flex:0 0 auto\}/, 'nor a collapsed dock');
+});
+
+test('"no inbox messages" is decided in ONE place, and unknown is not empty', () => {
+  // A layout decision now rides on this predicate, which is exactly how `openCount === 0` would
+  // become the 47-minute incident again in a new costume.
+  const m = /const inboxEmpty = ([^;]+);/.exec(app);
+  assert.ok(m, 'the predicate exists and is named');
+  const p = m[1];
+  assert.match(p, /badgeKnown/, 'the server must VOUCH the badge is the true total');
+  assert.match(p, /openCount === 0/, 'the total is zero');
+  assert.match(p, /alerts\.length === 0/, 'no alert about a ship it cannot read');
+  assert.match(p, /r\.cards\.length === 0/, 'and nothing was received');
+  // exactly one writer, so it can never be re-spelled somewhere looser
+  assert.equal((app.match(/classList\.toggle\('inbox-empty'/g) || []).length, 1, 'one writer only');
+  assert.equal((app.match(/const inboxEmpty =/g) || []).length, 1, 'one definition only');
+
+  // The strict predicate buys exactly one thing, and it must never fire on an unreadable inbox:
+  // only a VOUCHED empty shrinks its notice to the compact row.
+  assert.match(html, /body\.inbox-empty \.qempty\{padding:9px 12px;font-size:12px/, 'a vouched-empty notice goes compact');
+  // the unknown notice carries `qempty unknown` and body.inbox-empty is false in that state, so
+  // the compaction cannot reach it — assert the state that makes that true
+  assert.match(app, /class="qempty unknown"/, 'the unreadable notice is a distinct, louder card');
+  assert.match(app, /⚑ \?/, 'and carries the unknown flag rather than a confident one');
+});

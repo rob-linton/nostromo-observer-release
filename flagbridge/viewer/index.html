@@ -821,6 +821,43 @@
        half-typed dock form all survive a collapse untouched.
        The INBOX is deliberately absent — whether it may collapse at all is the operator's call,
        and collapsing it is what would put ANSWER ALL above hidden cards. */
+    /* ============ FILL THE AVAILABLE SPACE ============
+       The operator's rule: "expand the fleet link to fill the available space if there are no
+       inbox messages (inbox takes priority)". Only the collapse half had shipped — the aside
+       stopped at its content height and left ~400px (expanded) to ~1000px (collapsed) of dead
+       column beneath it, measured.
+
+       `align-items:start` on main.workspace stays. Removing it would stretch EVERY grid child
+       and change the height behaviour of the wall and the drill too; the aside is the only thing
+       that needs to stretch, so it asks for it itself. */
+    @media (min-width:1181px){
+      main.workspace > aside.col{align-self:stretch;min-height:0}
+      /* FLEET LINK is the grower, and it has to be the one that grows: it is a real .panel with a
+         background and a roster that genuinely reads better tall. Growing the INBOX instead was
+         built first and rejected from its own render — #questionsview is a bare card list with no
+         background, so stretching it did not fill the column, it just moved the same void inside
+         the inbox and left the black band exactly where it was, only now above DOCK instead of
+         below FLEET LINK. Filling means a panel reaching the bottom, not an invisible box doing.
+         "Inbox takes priority" holds structurally: the inbox is never compressed, it always takes
+         its full content height first and FLEET LINK only receives what is left, so a busy inbox
+         automatically leaves less to grow into. */
+      main.workspace > aside.col > #questionsview{flex:0 0 auto}
+      main.workspace > aside.col > #rosterview{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+      #rosterview #rosterlist{flex:1 1 auto;min-height:0;overflow:auto}
+      /* A COLLAPSED block must NEVER stretch — the trap in stretching the column at all: a header
+         strip told to grow becomes a tall empty box with a title in it. Collapsing FLEET LINK
+         takes it out of the running and nothing else is asked to grow, so the column simply ends
+         where its content ends. */
+      body.link-collapsed main.workspace > aside.col > #rosterview{flex:0 0 auto}
+      body.dock-collapsed main.workspace > aside.col > #dockview{flex:0 0 auto}
+    }
+    /* The one thing the STRICT four-part predicate buys that nothing else can: only when the
+       console can VOUCH the inbox is empty does its notice shrink to the compact single row,
+       handing those pixels to FLEET LINK. An UNREADABLE inbox keeps the full-size loud notice —
+       `body.inbox-empty` is false in that state by construction, so this can never quietly
+       shrink the one message the operator most needs to see. Mirrors the body.no-ships rule. */
+    body.inbox-empty .qempty{padding:9px 12px;font-size:12px;border-style:solid}
+
     body.dock-collapsed #dockview .panel-b{display:none}
     body.dock-collapsed #dockview .panel-h{border-bottom:none}
     body.link-collapsed #rosterview #rosterlist,

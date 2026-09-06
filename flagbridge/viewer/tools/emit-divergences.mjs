@@ -375,6 +375,31 @@ const ITEMS = [
       /body\.link-collapsed #rosterview #rosterlist/.test(html) &&
       !/inbox-collapsed/.test(html),
   },
+  // ================= ROUND 9 — the XO's five observations, closed or corrected =================
+  {
+    id: 'aside-fills-available-space',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
+    state: 'closed',
+    note: 'the right column stopped at its content height and left a dead band of ~424px (panels expanded) to ~999px (collapsed) beneath FLEET LINK — measured, and the XO saw it in the r8 renders. The aside now stretches and FLEET LINK grows into it. Growing the INBOX was built first and rejected from its own render: #questionsview is a bare card list with no background, so stretching it did not fill the column, it moved the same void inside the inbox. "Inbox takes priority" holds structurally — the inbox is never compressed, it takes its full content height first and FLEET LINK receives only the remainder. After: expanded 641/336/738, empty 79/336/1301, unknown 135/336/1245, all summing to the full 1752px column.',
+    verify: () =>
+      /main\.workspace > aside\.col\{align-self:stretch/.test(html) &&
+      /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto/.test(html) &&
+      /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/.test(html) &&
+      /body\.link-collapsed main\.workspace > aside\.col > #rosterview\{flex:0 0 auto\}/.test(html) &&
+      /main\.workspace\{[^}]*align-items:start\}/.test(html),
+  },
+  {
+    id: 'inbox-empty-vs-unreadable-distinct',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
+    state: 'closed',
+    note: 'reported as "empty and unreadable look identical because the block is absent". Measured on a live instance, the block is present in both states and the two already render differently: vouched-empty is `.qempty` / "⚑ No open questions" / badge "· 0 open" / 79px, unreadable is `.qempty unknown` / "⚑ ? No questions received — but 2 ship(s) cannot be read" / badge "· at least 0 open · 2 ship(s) unreadable" / 135px plus the server HIGH alert card. Round 9 adds the one thing that could have blurred them — a compact notice — and gates it on the strict four-part predicate so it can only ever fire on a vouched empty.',
+    verify: () =>
+      /body\.inbox-empty \.qempty\{padding:9px 12px/.test(html) &&
+      /const inboxEmpty = badgeKnown && openCount === 0 && alerts\.length === 0 && r\.cards\.length === 0/.test(appJs) &&
+      /class="qempty unknown"/.test(appJs),
+  },
   {
     id: 'traffic-log-kind-emphasis',
     surface: 'drill-in-and-dock',

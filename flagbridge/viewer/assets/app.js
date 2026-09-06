@@ -1797,6 +1797,19 @@ function renderQuestions(data) {
     if (alertsEl.innerHTML !== html) alertsEl.innerHTML = html;
     alertsEl.hidden = !html;
   }
+  // ---- THE ONE PLACE "the inbox has no messages" IS DECIDED ----
+  // The operator's rule is "expand the fleet link to fill the available space if there are no
+  // inbox messages (inbox takes priority)", so a layout decision now rides on this predicate —
+  // which makes spelling it `openCount === 0` the 47-minute incident again, in a new costume.
+  // EMPTY here means all four at once: the server VOUCHES the badge is the true total, that
+  // total is zero, it is raising no alerts about ships it cannot read, and nothing arrived.
+  // Unknown, partial, a lower bound, "reported but not received", and any alert are all NOT
+  // empty — in each of those the inbox keeps the space, which is also the right outcome: the
+  // block that cannot account for itself is the last one that should shrink.
+  // Before the first successful poll the class is simply absent, so the pre-poll state defaults
+  // to "not empty" by construction rather than by a flag someone has to remember to clear.
+  const inboxEmpty = badgeKnown && openCount === 0 && alerts.length === 0 && r.cards.length === 0;
+  document.body.classList.toggle('inbox-empty', inboxEmpty);
   const list = document.getElementById('qlist');
 
   if (!r.cards.length) {
