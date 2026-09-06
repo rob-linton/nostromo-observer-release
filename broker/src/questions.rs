@@ -20,6 +20,11 @@ pub const MAX_OPEN: usize = 20;
 pub const ASK_WINDOW_MS: i64 = 10 * 60 * 1000;
 pub const ASK_MAX_PER_WINDOW: usize = 6;
 pub const MAX_QUESTION_BYTES: usize = 4 * 1024;
+/// How many un-mintable questions the spool holds. Bounded so a broker stuck without a
+/// callsign for a week cannot grow questions.json without limit — but an overflow is
+/// COUNTED (`pending_overflow`), never silently discarded, because silence is the defect
+/// this whole mechanism exists to remove.
+pub const MAX_PENDING: usize = 50;
 pub const MAX_ANSWER_BYTES: usize = 2 * 1024;
 pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -42,6 +47,18 @@ pub enum Status {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QuestionOption {
+    /// The option's NUMBER — 1, 2, 3 … — not a name. The console renders it as the
+    /// keystroke the operator presses, and [`Answer::option_key`] echoes the same `u8`
+    /// back, so the type is load-bearing on both halves of the wire.
+    ///
+    /// Accepts a numeric STRING too (`"1"`), because `options_json` is hand-written JSON
+    /// and quoting a number there is a natural slip. A non-numeric key like `"go"` is
+    /// still refused — there is nothing to map it to — but now with a message that says
+    /// what the field is instead of a raw serde type error. (2026-09-07: `"key":"go"`
+    /// failed with `invalid type: string "go", expected u8`, and the tool description
+    /// documented the field only as `{key,label,…}`, which reads as a string key. That
+    /// cost a round trip.)
+    #[serde(deserialize_with = "de_option_key")]
     pub key: u8,
     pub label: String,
     /// One-line description of the option (what it does / its tradeoff). Accepts
@@ -51,6 +68,76 @@ pub struct QuestionOption {
     /// The preferred choice — the console orders it #1 and badges it "recommended".
     #[serde(default)]
     pub recommended: bool,
+}
+
+/// `key` is a number on the wire. Accept `1` and `"1"`; refuse `"go"` by name.
+fn de_option_key<'de, D>(d: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .filter(|v| *v <= u8::MAX as u64)
+            .map(|v| v as u8)
+            .ok_or_else(|| D::Error::custom("option `key` must be a whole number 0-255")),
+        serde_json::Value::String(s) => s.trim().parse::<u8>().map_err(|_| {
+            D::Error::custom(format!(
+                "option `key` must be the option's NUMBER (1, 2, 3 …), not a name — got {s:?}. \
+                 The operator presses this digit in the console and it comes back as `option_key`."
+            ))
+        }),
+        other => Err(D::Error::custom(format!(
+            "option `key` must be a number (1, 2, 3 …), got {other}"
+        ))),
+    }
+}
+
+/// A question the ship COULD NOT MINT, held so it is delayed rather than deleted.
+///
+/// The incident this exists for (2026-09-07): two `ask_operator` calls returned
+/// `{"ok":false,"error":"callsign-required"}` because the broker started before
+/// `NOSTROMO_CALLSIGN` was in `.env`. Both questions then ceased to exist — no artifact,
+/// no retry, no alarm. The consumer-side protections all guard questions that reached the
+/// inbox; this guards the ones that never got in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingAsk {
+    pub question: String,
+    pub severity: Severity,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    /// When the ship FIRST tried to ask. The operator-facing number: a question that has
+    /// been undeliverable for an hour is a different fact from one that just failed.
+    pub first_attempt_ms: i64,
+    pub last_attempt_ms: i64,
+    pub attempts: u32,
+    /// Verbatim reason from the last attempt, so the finding names the actual fault.
+    pub last_error: String,
+}
+
+/// What `ask_durable` did. Three outcomes, kept apart on purpose: an error string alone
+/// cannot distinguish "your question is safe and will retry" from "your question is gone".
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskOutcome {
+    /// Minted. The id is live in the inbox.
+    Minted(String),
+    /// Could not mint for a reason that may clear (no callsign yet, rate cap, open cap).
+    /// The question is on disk and the next poll re-attempts it.
+    Spooled { reason: String, pending: usize },
+    /// Could not mint for a reason retrying will never fix (too long). Not spooled —
+    /// but still reported, because a rejection the caller ignores is a lost question too.
+    Rejected { reason: String },
+}
+
+/// Is this failure worth holding the question for? `callsign-required` is the canonical
+/// yes: it is a deployment fault the operator fixes, and the question is still valid.
+fn is_retriable(reason: &str) -> bool {
+    reason == "callsign-required"
+        || reason.starts_with("rate-limited")
+        || reason.starts_with("open-cap")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -132,6 +219,15 @@ pub struct QuestionStore {
     /// operator clears it; until then the ship refuses to take Slack answers.
     #[serde(default)]
     pub duplicate_callsign_alert: bool,
+    /// Questions this ship tried to ask and could not mint. Rides the same atomic save as
+    /// the inbox itself, so a broker restart cannot lose them. `#[serde(default)]` so a
+    /// questions.json written before this existed still loads.
+    #[serde(default)]
+    pub pending: Vec<PendingAsk>,
+    /// How many spooled questions were dropped because the spool was full. Non-zero is a
+    /// severity-0 fact: the ship has been unable to ask for long enough to overflow.
+    #[serde(default)]
+    pub pending_overflow: u64,
 }
 
 impl QuestionStore {
@@ -181,6 +277,122 @@ impl QuestionStore {
         }
         std::fs::rename(&tmp, &path)?;
         Ok(())
+    }
+
+    /// Ask, and if it cannot be minted RIGHT NOW, hold it.
+    ///
+    /// This is the entry point every caller should use. `ask` returns a bare `Err(String)`,
+    /// and a caller that merely surfaces that string has deleted the question — which is
+    /// exactly what happened on 2026-09-07.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_durable(
+        &mut self,
+        instance_id: &str,
+        callsign: &str,
+        question: &str,
+        severity: Severity,
+        context: &str,
+        options: Vec<QuestionOption>,
+        now: i64,
+    ) -> AskOutcome {
+        match self.ask(
+            instance_id,
+            callsign,
+            question,
+            severity,
+            context,
+            options.clone(),
+            now,
+        ) {
+            Ok(id) => AskOutcome::Minted(id),
+            Err(reason) if is_retriable(&reason) => {
+                let norm = normalize(&redact(question));
+                // Same dedup rule as the inbox: a parked XO re-asking every tick must not
+                // fill the spool any more than it may fill the question list.
+                if let Some(p) = self
+                    .pending
+                    .iter_mut()
+                    .find(|p| normalize(&p.question) == norm)
+                {
+                    p.attempts += 1;
+                    p.last_attempt_ms = now;
+                    p.last_error = reason.clone();
+                    let pending = self.pending.len();
+                    return AskOutcome::Spooled { reason, pending };
+                }
+                if self.pending.len() >= MAX_PENDING {
+                    self.pending_overflow += 1;
+                    let pending = self.pending.len();
+                    return AskOutcome::Spooled { reason, pending };
+                }
+                self.pending.push(PendingAsk {
+                    question: redact(question),
+                    severity,
+                    context: redact(context),
+                    options,
+                    first_attempt_ms: now,
+                    last_attempt_ms: now,
+                    attempts: 1,
+                    last_error: reason.clone(),
+                });
+                let pending = self.pending.len();
+                AskOutcome::Spooled { reason, pending }
+            }
+            Err(reason) => AskOutcome::Rejected { reason },
+        }
+    }
+
+    /// Re-attempt every held question. Called on the broker's 20 s inbox cycle, so a fault
+    /// that clears turns into a real question without anyone remembering to retry.
+    /// Returns the ids that minted.
+    pub fn drain_pending(&mut self, instance_id: &str, callsign: &str, now: i64) -> Vec<String> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut minted = Vec::new();
+        let held = std::mem::take(&mut self.pending);
+        for mut p in held {
+            match self.ask(
+                instance_id,
+                callsign,
+                &p.question,
+                p.severity,
+                &p.context,
+                p.options.clone(),
+                now,
+            ) {
+                Ok(id) => minted.push(id),
+                Err(reason) if is_retriable(&reason) => {
+                    p.attempts += 1;
+                    p.last_attempt_ms = now;
+                    p.last_error = reason;
+                    self.pending.push(p);
+                }
+                // A held question that has become permanently unmintable is dropped from
+                // the spool but COUNTED, so it cannot leave silently.
+                Err(_) => self.pending_overflow += 1,
+            }
+        }
+        minted
+    }
+
+    /// The operator-facing view of the spool: what could not be asked, for how long, and
+    /// why. Empty when nothing is held, so a consumer can treat non-empty as the finding
+    /// without interpreting anything.
+    pub fn pending_report(&self, now: i64) -> Vec<serde_json::Value> {
+        self.pending
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "question": p.question,
+                    "severity": p.severity,
+                    "context": p.context,
+                    "attempts": p.attempts,
+                    "undelivered_for_ms": (now - p.first_attempt_ms).max(0),
+                    "last_error": p.last_error,
+                })
+            })
+            .collect()
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -524,6 +736,341 @@ mod tests {
         let q = s.questions.iter().find(|q| q.id == id).unwrap();
         let v = serde_json::to_value(q).unwrap();
         assert_eq!(v["context"], "", "no context → empty, not absent");
+    }
+
+    // ---- the PRODUCER half: a question that cannot be minted must not evaporate -------
+    //
+    // Measured incident, 2026-09-07: `ask_operator` was called twice and both returned
+    // {"ok":false,"error":"callsign-required"} — the broker had started before
+    // NOSTROMO_CALLSIGN was in .env. The two questions then CEASED TO EXIST: no artifact,
+    // no retry, no queue, no alarm. Two high-severity blockers would have evaporated
+    // silently if the orchestrator had not happened to read the error string.
+    //
+    // Every consumer-side protection shipped so far guards questions that made it INTO the
+    // inbox. Nothing guarded a question that never got in.
+
+    #[test]
+    fn a_question_that_cannot_be_minted_is_SPOOLED_not_lost() {
+        let mut s = QuestionStore::default();
+        // No callsign — the exact incident.
+        let r = s.ask_durable(
+            "iid",
+            "",
+            "the cert run needs a decision",
+            Severity::High,
+            "ctx",
+            vec![],
+            1000,
+        );
+        assert!(
+            matches!(r, AskOutcome::Spooled { .. }),
+            "a mint failure must SPOOL, got {r:?}"
+        );
+        assert_eq!(
+            s.pending.len(),
+            1,
+            "the question is on disk-backed state, not gone"
+        );
+        let p = &s.pending[0];
+        assert_eq!(p.question, "the cert run needs a decision", "verbatim");
+        assert_eq!(p.severity, Severity::High, "severity survives");
+        assert_eq!(
+            p.context, "ctx",
+            "context survives — it is what lets the operator decide"
+        );
+        assert_eq!(p.last_error, "callsign-required");
+        assert_eq!(p.attempts, 1);
+    }
+
+    #[test]
+    fn a_spooled_question_is_re_attempted_and_mints_once_the_fault_clears() {
+        let mut s = QuestionStore::default();
+        s.ask_durable(
+            "iid",
+            "",
+            "merge #6931 before or after the cert run?",
+            Severity::High,
+            "",
+            vec![],
+            1000,
+        );
+        assert_eq!(s.pending.len(), 1);
+        // The callsign arrives (the operator restarted the broker with .env fixed).
+        let minted = s.drain_pending("iid", "DALLAS", 2000);
+        assert_eq!(
+            minted.len(),
+            1,
+            "the spooled question mints on the next attempt"
+        );
+        assert!(
+            minted[0].starts_with("DALLAS-q"),
+            "and gets a real fleet id: {}",
+            minted[0]
+        );
+        assert!(s.pending.is_empty(), "and leaves the spool");
+        assert_eq!(s.questions.len(), 1, "it is now a real open question");
+        assert_eq!(
+            s.questions[0].question,
+            "merge #6931 before or after the cert run?"
+        );
+    }
+
+    #[test]
+    fn a_still_broken_mint_keeps_the_question_and_counts_the_attempt() {
+        let mut s = QuestionStore::default();
+        s.ask_durable("iid", "", "q", Severity::Routine, "", vec![], 1000);
+        let minted = s.drain_pending("iid", "", 2000); // still no callsign
+        assert!(minted.is_empty());
+        assert_eq!(
+            s.pending.len(),
+            1,
+            "still held — a retriable failure delays, never deletes"
+        );
+        assert_eq!(
+            s.pending[0].attempts, 2,
+            "and the attempt is counted so the age is visible"
+        );
+    }
+
+    #[test]
+    fn re_asking_a_spooled_question_does_not_duplicate_it() {
+        // A parked XO re-asking every tick must not fill the spool, exactly as it must not
+        // fill the inbox — the dedup rule that already governs `ask`.
+        let mut s = QuestionStore::default();
+        for i in 0..5 {
+            s.ask_durable(
+                "iid",
+                "",
+                "same question",
+                Severity::Routine,
+                "",
+                vec![],
+                1000 + i,
+            );
+        }
+        assert_eq!(s.pending.len(), 1, "one entry, five attempts");
+        assert_eq!(s.pending[0].attempts, 5);
+    }
+
+    #[test]
+    fn a_permanently_unmintable_question_is_NOT_spooled_forever() {
+        // Retrying a 5KB question never helps. It must still be LOUD, but it must not sit
+        // in the spool for ever pretending it is about to succeed.
+        let mut s = QuestionStore::default();
+        let huge = "x".repeat(MAX_QUESTION_BYTES + 1);
+        let r = s.ask_durable("iid", "DALLAS", &huge, Severity::Routine, "", vec![], 1000);
+        assert!(
+            matches!(r, AskOutcome::Rejected { .. }),
+            "a permanent failure is rejected, got {r:?}"
+        );
+        assert!(
+            s.pending.is_empty(),
+            "and not spooled — retrying it is not a plan"
+        );
+    }
+
+    #[test]
+    fn the_spool_is_bounded_and_says_so_rather_than_dropping_silently() {
+        let mut s = QuestionStore::default();
+        for i in 0..(MAX_PENDING + 3) {
+            s.ask_durable(
+                "iid",
+                "",
+                &format!("question {i}"),
+                Severity::Routine,
+                "",
+                vec![],
+                1000 + i as i64,
+            );
+        }
+        assert_eq!(s.pending.len(), MAX_PENDING, "bounded");
+        assert!(
+            s.pending_overflow >= 3,
+            "and the overflow is COUNTED, not silently discarded"
+        );
+    }
+
+    #[test]
+    fn the_spool_survives_a_round_trip_through_the_persisted_file() {
+        // The whole point is durability. If it does not serialise, it is a variable.
+        let mut s = QuestionStore::default();
+        s.ask_durable("iid", "", "survive me", Severity::High, "why", vec![], 1000);
+        let json = serde_json::to_string(&s).unwrap();
+        let back: QuestionStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pending.len(), 1);
+        assert_eq!(back.pending[0].question, "survive me");
+        assert_eq!(back.pending[0].severity, Severity::High);
+        // …and an OLD questions.json with no `pending` key still loads.
+        let old: QuestionStore =
+            serde_json::from_str(r#"{"questions":[],"seq":0,"counter":0}"#).unwrap();
+        assert!(old.pending.is_empty());
+    }
+
+    // ---- durability through the REAL persisted file --------------------------------
+    //
+    // The step that decides whether any of this is real: a spool that only lives in memory
+    // would have lost the two 2026-09-07 questions all over again on the next broker start.
+    // `NOSTROMO_REVIEW_OBSERVER_TERM_DIR` is process-global, so these serialise on one lock.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_term_dir<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prev = std::env::var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR").ok();
+        std::env::set_var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", dir.path());
+        let out = f(dir.path());
+        match prev {
+            Some(p) => std::env::set_var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", p),
+            None => std::env::remove_var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR"),
+        }
+        out
+    }
+
+    #[test]
+    fn the_incident_reproduced_a_held_question_survives_a_broker_restart() {
+        with_term_dir(|dir| {
+            // 1. THE INCIDENT: no callsign, and a high-severity question is asked.
+            let mut store = QuestionStore::load();
+            let out = store.ask_durable(
+                "iid",
+                "", // NOSTROMO_CALLSIGN was not in .env when the broker started
+                "Merge #6931 before or after the cert run?",
+                Severity::High,
+                "The cert run needs the label regex; #6931 changes it.",
+                vec![],
+                1_000,
+            );
+            match &out {
+                AskOutcome::Spooled { reason, pending } => {
+                    assert_eq!(reason, "callsign-required", "the real fault, named");
+                    assert_eq!(*pending, 1);
+                }
+                other => panic!("a mint failure must SPOOL, got {other:?}"),
+            }
+            store.save().expect("save");
+
+            // Genuinely on disk, not in a variable.
+            let path = dir.join("questions.json");
+            assert!(
+                path.exists(),
+                "questions.json must exist — this IS the durability claim"
+            );
+            let raw = std::fs::read_to_string(&path).expect("read");
+            assert!(raw.contains("Merge #6931 before or after the cert run?"));
+
+            // 2. THE BROKER RESTARTS. An in-memory queue loses the question exactly here.
+            let mut after = QuestionStore::load();
+            assert_eq!(
+                after.pending.len(),
+                1,
+                "the held question survived the restart"
+            );
+            assert_eq!(after.pending[0].severity, Severity::High);
+            assert_eq!(
+                after.pending[0].context, "The cert run needs the label regex; #6931 changes it.",
+                "and its context — without it the operator cannot decide"
+            );
+
+            // 3. The operator fixes .env; the next poll re-attempts it unprompted.
+            let minted = after.drain_pending("iid", "DALLAS", 2_000);
+            assert_eq!(minted.len(), 1, "it mints itself once the fault clears");
+            assert!(
+                minted[0].starts_with("DALLAS-q"),
+                "with a real fleet id: {}",
+                minted[0]
+            );
+            assert!(after.pending.is_empty());
+            after.save().expect("save");
+
+            // 4. And it is a real, answerable question after another restart.
+            let final_store = QuestionStore::load();
+            assert_eq!(
+                final_store.open_ids().len(),
+                1,
+                "one open question the operator can answer"
+            );
+        });
+    }
+
+    #[test]
+    fn the_spool_is_loud_the_moment_it_is_non_empty() {
+        let mut store = QuestionStore::default();
+        assert!(
+            store.pending_report(5_000).is_empty(),
+            "nothing held → nothing reported, so a consumer can treat non-empty as the finding"
+        );
+        store.ask_durable(
+            "iid",
+            "",
+            "a blocker nobody can see yet",
+            Severity::High,
+            "",
+            vec![],
+            1_000,
+        );
+        let report = store.pending_report(5_000);
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0]["question"], "a blocker nobody can see yet");
+        assert_eq!(
+            report[0]["last_error"], "callsign-required",
+            "the finding names the actual fault"
+        );
+        assert_eq!(
+            report[0]["undelivered_for_ms"], 4_000,
+            "and HOW LONG — a question stuck for an hour is a different fact from one that just failed"
+        );
+    }
+
+    #[test]
+    fn a_question_that_mints_normally_is_untouched_by_any_of_this() {
+        // The control. Without it every assertion above could pass on a broker that spools
+        // everything and mints nothing at all.
+        let mut store = QuestionStore::default();
+        match store.ask_durable(
+            "iid",
+            "RIPLEY",
+            "ordinary question",
+            Severity::Routine,
+            "",
+            vec![],
+            1_000,
+        ) {
+            AskOutcome::Minted(id) => assert!(id.starts_with("RIPLEY-q"), "{id}"),
+            other => panic!("a healthy ask must mint, got {other:?}"),
+        }
+        assert!(store.pending.is_empty(), "nothing spooled");
+        assert!(
+            store.pending_report(2_000).is_empty(),
+            "and nothing reported"
+        );
+    }
+
+    #[test]
+    fn option_key_is_a_number_and_says_so_when_it_is_not() {
+        // 2026-09-07: `"key":"go"` failed with `invalid type: string "go", expected u8`,
+        // and the tool description documented the field only as `{key,label,…}` — which
+        // reads as a string key. The wire is u8 (Answer::option_key echoes it back), so the
+        // fix is the description plus a message that names the field's meaning.
+        let v: Vec<QuestionOption> =
+            serde_json::from_str(r#"[{"key":1,"label":"before"}]"#).unwrap();
+        assert_eq!(v[0].key, 1, "a number is the wire form");
+        let v: Vec<QuestionOption> =
+            serde_json::from_str(r#"[{"key":"2","label":"after"}]"#).unwrap();
+        assert_eq!(
+            v[0].key, 2,
+            "a numeric string is accepted — quoting a number is a natural slip"
+        );
+        let e = serde_json::from_str::<Vec<QuestionOption>>(r#"[{"key":"go","label":"x"}]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("NUMBER"),
+            "the refusal names what the field is: {e}"
+        );
+        assert!(
+            !e.contains("expected u8"),
+            "and not a raw serde type error: {e}"
+        );
     }
 
     #[test]

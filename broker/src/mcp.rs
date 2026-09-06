@@ -644,7 +644,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'. context is an optional full plain-English context paragraph shown ABOVE the question in the console (the situation, why it's asked, what each choice implies) so the operator can decide without the terminal. options_json is an optional JSON array of {key,label,effect,recommended?} choices — put the PREFERRED option first with \"recommended\":true and the console badges it, ending in an implicit 'Something else…' free-text fallback. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}."
+        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'. context is an optional full plain-English context paragraph shown ABOVE the question in the console (the situation, why it's asked, what each choice implies) so the operator can decide without the terminal. options_json is an optional JSON array of {key,label,effect,recommended?} choices where key is the option's NUMBER (1, 2, 3 … — the digit the operator presses; a numeric string like \"1\" is accepted, a name like \"go\" is not) — put the PREFERRED option first with \"recommended\":true and the console badges it, ending in an implicit 'Something else…' free-text fallback. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}."
     )]
     async fn ask_operator(
         &self,
@@ -668,7 +668,7 @@ impl TermBroker {
         let result = {
             let mut store = self.state.questions.lock().await;
             let context = args.context.as_deref().unwrap_or("");
-            let r = store.ask(
+            let r = store.ask_durable(
                 &instance_id,
                 &callsign,
                 &args.question,
@@ -677,18 +677,33 @@ impl TermBroker {
                 options,
                 now,
             );
-            if r.is_ok() {
-                let _ = store.save();
-            }
+            // Persist on EVERY outcome, not just success: a spooled question that is only
+            // in memory is not durable, and an in-memory-only spool would have lost the
+            // 2026-09-07 questions all over again on the next broker start.
+            let _ = store.save();
             r
         };
         match result {
-            Ok(id) => {
+            crate::questions::AskOutcome::Minted(id) => {
                 self.audit_question(AuditKind::QuestionAsked, &id, args.question.len())
                     .await;
                 Ok(tool_ok(json!({"ok": true, "id": id})))
             }
-            Err(e) => Ok(tool_err(e)),
+            // The question could not be minted but has NOT been lost. `ok:false` still,
+            // because no id exists to answer — but `spooled` says the question survived,
+            // which a bare error string could never distinguish from deletion.
+            crate::questions::AskOutcome::Spooled { reason, pending } => {
+                self.audit_question(AuditKind::QuestionAsked, "spooled", args.question.len())
+                    .await;
+                Ok(tool_ok(json!({
+                    "ok": false,
+                    "error": reason,
+                    "spooled": true,
+                    "pending": pending,
+                    "note": "the question is HELD on disk and will be re-attempted every 20s until it mints — it is delayed, not lost. poll_answers reports it as pending_asks."
+                })))
+            }
+            crate::questions::AskOutcome::Rejected { reason } => Ok(tool_err(reason)),
         }
     }
 
@@ -710,7 +725,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Poll the Fleet Inbox for the XO: returns {answers:[answered-but-unacked question objects], open_ids:[...], flag_candidates:[{id,candidates}]} regardless of any cursor, so a cleared/overflowed XO re-orients each tick. Act on each answer, then ack_question(id)."
+        description = "Poll the Fleet Inbox for the XO: returns {answers:[answered-but-unacked question objects], open_ids:[...], flag_candidates:[{id,candidates}]} regardless of any cursor, so a cleared/overflowed XO re-orients each tick. Act on each answer, then ack_question(id). ALSO returns pending_asks: questions this ship COULD NOT mint (e.g. the broker has no NOSTROMO_CALLSIGN) and is holding on disk, each with attempts + undelivered_for_ms + last_error. A non-empty pending_asks is a first-class finding: the fleet has a question nobody can see yet. Fix the named fault and it mints itself within 20s."
     )]
     async fn poll_answers(
         &self,
@@ -729,9 +744,18 @@ impl TermBroker {
             .filter(|q| !q.flag_candidates.is_empty())
             .map(|q| json!({"id": q.id, "candidates": q.flag_candidates}))
             .collect();
-        Ok(tool_ok(
-            json!({"ok": true, "answers": answers, "open_ids": open_ids, "flag_candidates": flag_candidates}),
-        ))
+        // FIRST-CLASS, not an error string a model may or may not read. Every tick polls
+        // this; a non-empty `pending_asks` is a finding on its face — it names the question,
+        // how long it has been undeliverable, and the fault blocking it.
+        let pending_asks = store.pending_report(crate::time_util::now_millis());
+        Ok(tool_ok(json!({
+            "ok": true,
+            "answers": answers,
+            "open_ids": open_ids,
+            "flag_candidates": flag_candidates,
+            "pending_asks": pending_asks,
+            "pending_overflow": store.pending_overflow,
+        })))
     }
 
     #[tool(

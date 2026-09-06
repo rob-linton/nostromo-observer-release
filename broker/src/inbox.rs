@@ -238,10 +238,52 @@ pub async fn run_inbox_timer(state: AppState) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
+        let callsign = crate::identity::callsign().unwrap_or_default();
+
+        // THE SPOOL DRAIN RUNS FIRST, ABOVE BOTH GUARDS BELOW.
+        //
+        // This loop `continue`s when Slack is disabled and again when the callsign is
+        // empty — so a re-attempt placed inside the Slack cycle would be DEAD CODE in
+        // exactly the case it exists for: `callsign-required` is the fault that spooled the
+        // question, and it is also the fault that skips this loop. Re-attempting is not a
+        // Slack concern; a standalone ship with no token must still recover its questions.
+        {
+            let mut store = state.questions.lock().await;
+            if !store.pending.is_empty() {
+                let now = crate::time_util::now_millis();
+                let instance_id = crate::identity::instance_id().to_string();
+                let minted = store.drain_pending(&instance_id, &callsign, now);
+                let held = store.pending.len();
+                if !minted.is_empty() || held > 0 {
+                    if let Err(e) = store.save() {
+                        tracing::warn!("questions.json save failed: {e}");
+                    }
+                }
+                if !minted.is_empty() {
+                    tracing::info!(ids = ?minted, "spooled question(s) minted — a question the ship could not ask has reached the inbox");
+                }
+                if held > 0 {
+                    // Loud in the log too, not only in poll_answers: a question nobody can
+                    // see is the failure mode this whole mechanism exists to remove.
+                    let oldest = store
+                        .pending
+                        .iter()
+                        .map(|p| now - p.first_attempt_ms)
+                        .max()
+                        .unwrap_or(0);
+                    tracing::warn!(
+                        held,
+                        oldest_ms = oldest,
+                        reason = %store.pending.first().map(|p| p.last_error.clone()).unwrap_or_default(),
+                        "QUESTIONS UNDELIVERED — this ship has question(s) it cannot mint; the fleet cannot see them yet"
+                    );
+                }
+            }
+        }
+
         if !state.slack.enabled() {
             continue;
         }
-        let callsign = crate::identity::callsign().unwrap_or_default();
         if callsign.is_empty() {
             continue;
         }
