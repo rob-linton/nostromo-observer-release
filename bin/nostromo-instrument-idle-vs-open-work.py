@@ -62,9 +62,12 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import importlib.util
+import json
+import os
 import pathlib
 import re
 import sys
+import urllib.request
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
 _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
@@ -78,6 +81,51 @@ IDLE_CATEGORIES = {"done", "idle_prompt"}
 CHECKBOX_RE = re.compile(r"^\s*[-*]\s*\[(?P<mark>[ xX])\]\s*(?P<text>.*)$")
 # Dashes/slashes count as word characters so "W1–W6" is not a mention of "w1".
 BOUNDARY = r"[0-9A-Za-z_\-‐‑‒–—/]"
+
+
+
+def _broker_idle():
+    """{key: idle_seconds} from the broker's `GET /panes` — the INDEPENDENT subject.
+
+    Why not pane-state.json's `last_screen_at`: the controller rewrites that field
+    for every pane on every fire, so its age is bounded by the tick cadence and can
+    never cross a 20-minute threshold. The guard written for "panes parked 36
+    minutes" could not detect that condition by construction. Measured 2026-09-07:
+    last_screen_at ages were 0.5-6.5 min across six panes while the broker reported
+    w1 at 407 s — the two disagree, and only the broker's is the pane's real
+    idleness.
+
+    Returns (mapping, error). A broker we cannot read is an ERROR, never an empty
+    mapping: "could not measure" must never be reported as "nothing is idle".
+    """
+    base = (os.environ.get("OBSERVER_TERM_BROKER_URL") or "http://127.0.0.1:8910").rstrip("/")
+    tdir = os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") or str(pathlib.Path.home() / ".observer-term-review")
+    try:
+        token = pathlib.Path(tdir, "token").read_text(encoding="utf-8").strip()
+    except Exception as e:  # noqa: BLE001
+        return {}, f"broker token unreadable at {tdir}/token: {e}"
+    req = urllib.request.Request(
+        f"{base}/panes", headers={"Authorization": f"Bearer {token}"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            rows = json.loads(r.read().decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        return {}, f"broker {base}/panes unreachable: {e}"
+    if not isinstance(rows, list):
+        # /panes is a BARE ARRAY; a wrapper would mean the contract moved.
+        return {}, f"broker /panes returned {type(rows).__name__}, expected a list"
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        secs = row.get("idle_for_secs")
+        if not isinstance(secs, (int, float)):
+            continue
+        for k in (row.get("label"), row.get("pane_id")):
+            if isinstance(k, str) and k.strip():
+                out[k.strip().lower()] = float(secs)
+    return out, None
 
 
 def _panes(raw):
@@ -205,16 +253,42 @@ def main():
             inputs=inputs,
         )
 
+    # ---- the idleness subject: the BROKER, not our own file ---------------
+    broker_idle, broker_err = _broker_idle()
+    if broker_err:
+        # Not vacuous — LOUD. Being unable to measure idleness is a failure of the
+        # instrument's premise, and must never be reported as "no pane is idle".
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=(
+                "cannot read pane idleness from the broker "
+                f"({broker_err}) — idleness is unmeasurable, which is a FAILURE, "
+                "never 'no pane is idle'"
+            ),
+            inputs=inputs + [broker_err],
+        )
+
     # ---- evaluate every pane ---------------------------------------------- V5
     checked = len(panes)
     evaluable = 0
+    matched_to_broker = 0
     idle_panes = 0
     findings = []
 
     for key, pane in panes:
         label = _label(pane)
         category = _latest_category(pane)
-        idle_min = lib.age_minutes(pane.get("last_screen_at"))
+        # The BROKER's idleness, never the controller's own last_screen_at (which
+        # it rewrites every fire, capping the age at the tick cadence).
+        secs = None
+        for k in (label, pane.get("pane_id"), key):
+            if isinstance(k, str) and k.strip().lower() in broker_idle:
+                secs = broker_idle[k.strip().lower()]
+                break
+        idle_min = None if secs is None else secs / 60.0
+        if idle_min is not None:
+            matched_to_broker += 1
         if not label or not category or idle_min is None:
             continue
         evaluable += 1

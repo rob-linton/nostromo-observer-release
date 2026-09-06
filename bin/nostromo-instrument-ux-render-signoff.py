@@ -56,6 +56,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 
 import importlib.util
 import json
+import re
 import os
 import pathlib
 import sys
@@ -96,34 +97,89 @@ def is_ui_path(path) -> bool:
     )
 
 
-def collect_artifact_mtimes(root: pathlib.Path):
-    """Epoch mtimes of every render artifact under `root`. Never raises."""
-    mtimes = []
+RX_ART_SHA = re.compile(r"[-_/]([0-9a-f]{7,40})(?:[-_/]|$)", re.I)
+MOCKUP_TOKENS = ("mockup", "mock-up", "design-spec")
+
+
+def collect_render_commits(roots):
+    """[(commit, path)] for render artifacts that RECORD WHICH COMMIT THEY SHOW.
+
+    The old binding was an artifact mtime within +/-12h of a PR's mergedAt — no
+    content, no commit, no surface. One screenshot signed off every UI PR in a
+    24-hour span, and the newest artifact on disk was a render of the MOCKUP, so
+    UI PRs that nobody rendered inherited a green sign-off from it. That is the
+    machine backing of the exact claim the operator rejected in person ("this is
+    the mockup ... this is the actual ... they are not the same").
+
+    A render only signs off a change it could actually have SHOWN, so the binding
+    is the commit: an artifact taken at C signs off a PR whose merge commit is an
+    ANCESTOR of C. Provenance comes from a sibling `verdict.json` carrying a
+    `commit`, or from a directory named `...-<sha>`. Artifacts that record no
+    commit sign off nothing — they are counted and reported, never trusted.
+
+    Mockup renders are excluded outright: they are pictures of the design, not of
+    the built surface.
+    """
+    found = []
+    unprovenanced = 0
     scanned = 0
-    try:
-        if not root.is_dir():
-            return mtimes, scanned
-    except Exception:
-        return mtimes, scanned
-    try:
-        for dirpath, _dirnames, filenames in os.walk(root, onerror=lambda e: None):
-            for name in filenames:
-                scanned += 1
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+        except Exception:
+            continue
+        try:
+            for dirpath, _dirnames, filenames in os.walk(root, onerror=lambda e: None):
+                low_dir = dirpath.lower()
+                if any(t in low_dir for t in MOCKUP_TOKENS):
+                    continue
+                imgs = [n for n in filenames if n.lower().endswith(IMAGE_SUFFIXES)
+                        and not any(t in n.lower() for t in MOCKUP_TOKENS)]
+                if not imgs:
+                    continue
+                scanned += len(imgs)
                 if scanned > MAX_WALK_FILES:
-                    return mtimes, scanned
-                if not name.lower().endswith(IMAGE_SUFFIXES):
-                    continue
-                full = os.path.join(dirpath, name)
-                low = full.lower()
-                if not any(tok in low for tok in ARTIFACT_TOKENS):
-                    continue
-                try:
-                    mtimes.append(os.stat(full).st_mtime)
-                except Exception:
-                    continue
-    except Exception:
-        pass
-    return mtimes, scanned
+                    break
+                commit = None
+                vp = os.path.join(dirpath, "verdict.json")
+                if os.path.isfile(vp):
+                    try:
+                        with open(vp, encoding="utf-8") as fh:
+                            v = json.load(fh)
+                        if isinstance(v, dict):
+                            for k in ("commit", "sha", "head", "commit_sha"):
+                                if isinstance(v.get(k), str) and v[k].strip():
+                                    commit = v[k].strip().lower()
+                                    break
+                    except Exception:
+                        commit = None
+                if commit is None:
+                    m = RX_ART_SHA.search(dirpath)
+                    if m and any(c in m.group(1).lower() for c in "abcdef"):
+                        commit = m.group(1).lower()
+                if commit:
+                    found.append((commit, dirpath))
+                else:
+                    unprovenanced += 1
+        except Exception:
+            continue
+    return found, scanned, unprovenanced
+
+
+def _shows(repo, artifact_commit: str, pr_sha: str) -> bool:
+    """True when a render taken at `artifact_commit` INCLUDED `pr_sha`."""
+    if not artifact_commit or not pr_sha:
+        return False
+    # lib.run returns a TUPLE (returncode, stdout, stderr) — NOT an object with
+    # .returncode. Reading the attribute raised, the except swallowed it, and this
+    # returned False for every pair: the check could never say "yes", so every UI
+    # PR would have been reported unsigned forever. Caught only by insisting on a
+    # GREEN proof after the RED one.
+    rc = lib.run(["git", "merge-base", "--is-ancestor", pr_sha, artifact_commit], cwd=repo)
+    if isinstance(rc, tuple):
+        return rc[0] == 0
+    return getattr(rc, "returncode", 1) == 0
 
 
 def merged_epoch(value):
@@ -143,7 +199,6 @@ def merged_epoch(value):
 
 def main() -> None:
     window_h = max(0, lib.env_int("NOSTROMO_RENDER_WINDOW_H", 24))
-    slack_h = max(0, lib.env_int("NOSTROMO_RENDER_SLACK_H", 12))
     pr_limit = max(1, lib.env_int("NOSTROMO_RENDER_PR_LIMIT", 40))
     gh_timeout = max(5, lib.env_int("NOSTROMO_GH_TIMEOUT_S", 60))
 
@@ -151,7 +206,7 @@ def main() -> None:
     reports = lib.reports_dir()
     cmd = [
         "gh", "pr", "list", "--state", "merged", "--limit", str(pr_limit),
-        "--json", "number,title,mergedAt,files",
+        "--json", "number,title,mergedAt,files,mergeCommit",
     ]
     inputs = [f"gh:{' '.join(cmd)} (cwd={repo})", f"artifacts:{reports}"]
 
@@ -219,14 +274,37 @@ def main() -> None:
                     f"{window_h}h — nothing to sign off"),
         )
 
-    # --- the render artifacts on disk
-    mtimes, scanned = collect_artifact_mtimes(reports)
-    inputs.append(f"artifact_files={len(mtimes)} of {scanned} scanned")
+    # --- render artifacts that record WHICH COMMIT they show ----------------
+    # The clones are in the scan set: w1/w4 render in their OWN trees, so a walk
+    # of the controller reports dir alone contains no production render at all
+    # (measured 2026-09-07: 3 artifact files here vs 1601 across the clones).
+    roots = [reports]
+    extra = os.environ.get("NOSTROMO_RENDER_ROOTS")
+    if extra:
+        roots += [pathlib.Path(x) for x in extra.split(":") if x.strip()]
+    else:
+        roots += sorted(pathlib.Path(repo).resolve().parent.glob("*/reports/orchestrator"))
+    art, scanned, unprovenanced = collect_render_commits(roots)
+    inputs.append(
+        f"render_artifacts_with_commit={len(art)} of {scanned} images scanned; "
+        f"{unprovenanced} artifact dir(s) recorded no commit"
+    )
 
-    slack_s = slack_h * 3600.0
+    if not art:
+        # NON-VACUITY: no artifact records a commit, so nothing can legitimately
+        # sign off anything. Reporting a pass here is the original defect.
+        lib.vacuous(
+            ident=IDENT, slug=SLUG, inputs=inputs,
+            reason=(f"{scanned} render image(s) scanned across {len(roots)} root(s) but "
+                    f"NONE records the commit it shows ({unprovenanced} dir(s) without "
+                    "provenance) — no UI PR can be signed off"),
+        )
+
     findings = []
     for pr, ui_files, when in ui_prs:
-        if any(abs(m - when) <= slack_s for m in mtimes):
+        mc = pr.get("mergeCommit")
+        pr_sha = mc.get("oid") if isinstance(mc, dict) else None
+        if pr_sha and any(_shows(repo, c, pr_sha) for c, _p in art):
             continue
         title = pr.get("title")
         findings.append({
@@ -234,15 +312,19 @@ def main() -> None:
             "title": (title if isinstance(title, str) else str(title))[:110],
             "mergedAt": pr.get("mergedAt"),
             "ui_files": ui_files[:3],
+            "why": ("no render artifact records a commit that includes this PR "
+                    "(mockup renders excluded)"),
         })
 
     checked = len(ui_prs)
     if findings:
         detail = (f"{len(findings)}/{checked} UI PRs merged in the last {window_h}h have "
-                  f"NO render artifact within +/-{slack_h}h of merge")
+                  "NO render artifact recording a commit that INCLUDES the PR "
+                  "(mockup renders excluded)")
     else:
         detail = (f"all {checked} UI PRs merged in the last {window_h}h have a render "
-                  f"artifact within +/-{slack_h}h ({len(mtimes)} artifacts on disk)")
+                  f"render recording a commit that includes it "
+                  f"({len(art)} commit-bearing artifact(s) across {len(roots)} root(s))")
 
     lib.emit(
         ident=IDENT, slug=SLUG, checked=checked, findings=findings,
