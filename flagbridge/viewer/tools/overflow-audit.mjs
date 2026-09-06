@@ -462,6 +462,82 @@ async function answerCheck() {
  *  focus — and, when the page (or the lcars main pane) can scroll, the target lands at the top.
  *  Under crt the rail is hidden by design. Reduced motion is emulated by the runner so the
  *  scroll is instant. Returns findings [{kind:'rail', sel, text, detail}]. */
+// A FAKE PANE SOCKET, so the headless-projection capability can be tested with actual bytes.
+//
+// The gate's fixture stubs `window.fetch` and NOTHING else — no WebSocket — so not one byte of
+// pane output ever reaches a tile. Its S14_headless_readable check therefore asserts that
+// headless NDJSON is projected readably while ZERO headless NDJSON exists: the `readable` half
+// is satisfied by the `[init]` placeholder the viewer writes locally before any stream, and the
+// `raw.length === 0` half is a claim about an empty universe. Both halves pass on no data.
+//
+// This installs a WebSocket answering /api/ships/:id/ws with the real frame shape
+// ({t:'out', b64, seq}) carrying genuine stream-json rows, so the projection is exercised.
+function installPaneSocket() {
+  const NDJSON =
+    [
+      { type: 'system', subtype: 'init', session_id: 'sess-0123456789ab', model: 'Opus 4.8' },
+      { type: 'assistant', message: { content: [{ type: 'text', text: 'rebasing onto main before the gate run' }] } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash' }] } },
+      { type: 'result', subtype: 'success', is_error: false, result: 'gate 705/705' },
+    ]
+      .map((o) => JSON.stringify(o))
+      .join('\n') + '\n';
+  const Real = window.WebSocket;
+  window.WebSocket = function (url) {
+    const self = this;
+    this.readyState = 1;
+    this.close = () => { self.readyState = 3; };
+    this.send = () => {};
+    const u = String(url);
+    if (!/\/api\/ships\/[^/]+\/ws/.test(u)) return new Real(url);
+    // WHICH pane this socket is for decides WHICH bytes are correct. The fixture marks pane 0
+    // (the XO) as a pty pane and the workers as headless, and a pty pane is SUPPOSED to print
+    // its bytes verbatim. Feeding NDJSON to it produced a raw-JSON tile on the first run — a
+    // real finding about the fixture, not the viewer, and the reason this decides per pane.
+    const pane = decodeURIComponent((/[?&]pane=([^&]*)/.exec(u) || [, ''])[1]);
+    const headless = pane !== 'p-0';
+    const payload = headless ? NDJSON : 'xo $ cargo test --no-fail-fast\r\n705/705 checks pass\r\n';
+    setTimeout(() => {
+      if (typeof self.onopen === 'function') self.onopen({});
+      // btoa is latin1-only; a stream-json line is ASCII, which is the case under test.
+      if (typeof self.onmessage === 'function') self.onmessage({ data: JSON.stringify({ t: 'out', b64: btoa(payload), seq: 1 }) });
+    }, 40);
+  };
+  window.WebSocket.OPEN = 1;
+  window.__paneSocketInstalled = true;
+}
+
+// S14 HEADLESS PROJECTION — asserted against bytes that actually arrived.
+//
+// The capability: a headless (stream-json) pane's output is NDJSON, and the console must render
+// it as readable lines rather than dumping raw JSON at the operator. Testing that without ever
+// delivering a byte is the S2 shape — the fixture cannot produce the state the check names.
+function headlessCheck(ctx) {
+  const out = [];
+  const bad = (detail, sel = '#shiptiles .tile') => out.push({ kind: 'headless', sel, text: '', detail });
+  if (!window.__paneSocketInstalled) { bad('the pane-socket stub did not install — this run delivered no bytes and could assert nothing'); return out; }
+  const tiles = [...document.querySelectorAll('#shiptiles .tile')];
+  if (!tiles.length) { bad('no tiles rendered — drill-in absent, nothing to assert'); return out; }
+  const textOf = (t) => { const r = t.querySelector('.xterm-rows'); return r ? r.textContent : ''; };
+  // NON-VACUITY: the projection can only be judged if bytes landed. The `[init]` line the viewer
+  // writes locally does NOT count — it is exactly what makes a byte-free fixture look green.
+  const withStream = tiles.filter((t) => /(^|\s)(\u25b8|\u2699|\u21b3)/.test(textOf(t)));
+  // only HEADLESS tiles are judged for raw JSON: a pty tile printing its bytes verbatim is
+  // correct behaviour, and conflating the two is how a fixture bug reads as a viewer bug.
+  const headlessTiles = tiles.filter((t) => (t.dataset.pane || '') !== 'p-0');
+  const rawJson = headlessTiles.filter((t) => /\{"type"\s*:\s*"(assistant|user|result|system)"/.test(textOf(t)));
+  if (rawJson.length) { bad(`${rawJson.length} tile(s) show RAW NDJSON — the headless projection is not running: ${textOf(rawJson[0]).slice(0, 90)}`); return out; }
+  if (!withStream.length) {
+    const initOnly = tiles.filter((t) => /\[init\]/.test(textOf(t))).length;
+    bad(`no tile shows a PROJECTED line after real NDJSON was delivered; ${initOnly}/${tiles.length} show only the local [init] placeholder — which is what a byte-free fixture passes on`);
+    return out;
+  }
+  const joined = tiles.map(textOf).join(' ');
+  if (!/rebasing onto main/.test(joined)) bad('the projected line lost the assistant text it was supposed to carry');
+  if (!/\u2699\s*Bash/.test(joined)) bad('a tool_use event did not project to a tool line');
+  return out;
+}
+
 // EVERY CAPABILITY MUST BE ON SCREEN, not merely in the DOM.
 //
 // Measured 2026-09-07 against bin/flagbridge-gate.mjs: it defines
@@ -482,6 +558,17 @@ function visibilityCheck(ctx) {
   const out = [];
   const bad = (sel, detail) => out.push({ kind: 'invisible', sel, text: '', detail });
   // (capability, selector) — the elements the console's own parity claims rest on.
+  // Some capabilities are DELIBERATELY absent on a tier. That is design, not a defect — but a
+  // muted expectation is an unfalsifiable one, so each is stated with its rule and checked in
+  // BOTH directions: hidden where it should not be is a finding, and VISIBLE where it should
+  // be hidden is also a finding (the responsive rule has regressed).
+  //
+  // Worth recording separately: the gate runs OP-13 superset parity at [1680, 390] and reports
+  // sup_S1_cols PRESENT at 390, where this control does not exist for the user at all. Its
+  // matcher reads [data-cols] attributes, which are in the DOM either way.
+  const HIDDEN_BY_DESIGN = {
+    '.cols-ctl': { below: 700, rule: '@media (max-width:700px){.shipbar .cols-ctl{display:none}} — a phone gets one column anyway' },
+  };
   const CAPS = [
     ['S1 cols', '.cols-ctl'],
     ['S2 tiles', '#shiptiles'],
@@ -506,6 +593,12 @@ function visibilityCheck(ctx) {
     if (!el) continue;            // absent is the SUPERSET check's business, not this one
     matched += 1;
     const cs = getComputedStyle(el);
+    const design = HIDDEN_BY_DESIGN[sel];
+    const expectHidden = !!design && ctx.width < design.below;
+    if (expectHidden) {
+      if (seen(el)) bad(sel, `${cap}: VISIBLE at ${ctx.width}px where it is meant to be hidden — ${design.rule}`);
+      continue;
+    }
     if (!seen(el)) bad(sel, `${cap}: in the DOM but NOT RENDERED (display:${cs.display}) — a structural check would certify it`);
     else if (!sized(el)) bad(sel, `${cap}: rendered at zero size (${Math.round(el.getBoundingClientRect().width)}x${Math.round(el.getBoundingClientRect().height)})`);
     else if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) bad(sel, `${cap}: visibility:${cs.visibility} opacity:${cs.opacity} — occupies space, shows nothing`);
@@ -562,7 +655,11 @@ function silenceCheck(ctx) {
     if (/fresh/i.test(seen(el) || '')) bad(`${id} calls its silence "fresh" — that word means summary_age_ms on this card`);
   }
   // THE CONTROL. Without it this passes on a renderer that badges every ship silent.
-  const reporting = [...document.querySelectorAll('.ship')].filter((c) => !/^iid-silent-/.test(c.dataset.ship || ''));
+  // Key on the REAL marker, not an id prefix. The stress fleet contains a genuinely
+  // unreported ship (callsign '', crew 0) whose id does not start with iid-silent-, and the
+  // prefix version flagged it as a false positive on the first full run — the control was
+  // wrong, not the renderer.
+  const reporting = [...document.querySelectorAll('.ship')].filter((c) => !c.querySelector('.notrep'));
   const wrong = reporting.filter((c) => c.querySelector('.linkb .silent'));
   if (!reporting.length) bad('no reporting ships in the fixture — the control could not run');
   if (wrong.length) bad(`${wrong.length} ship(s) that DID report also show a silent clock: ${wrong.slice(0, 3).map((c) => c.dataset.ship).join(', ')}`);
@@ -691,6 +788,7 @@ async function main() {
         console.log(`  !! console.error: ${(p.args || []).map((a) => a.description || a.value).join(' ').slice(0, 200)}`);
       });
       if (!MOCKUP) await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScript.toString()})(${JSON.stringify(P)})` }, S);
+      if (!MOCKUP) await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installPaneSocket.toString()})()` }, S);
       await browser.send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false }, S);
       if (LIVE) {
         // log in INSIDE the browser (the cookie never leaves it); the password comes from the env
@@ -748,6 +846,9 @@ async function main() {
           const vis = await evalIn(browser, S, `(${visibilityCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
           for (const f of vis) all.push({ ...f, tier: `${theme}/${width}/${state}` });
           findings.push(...vis);
+          const headless = await evalIn(browser, S, `(${headlessCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
+          for (const f of headless) all.push({ ...f, tier: `${theme}/${width}/${state}` });
+          findings.push(...headless);
           const silence = await evalIn(browser, S, `(${silenceCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
           for (const f of silence) all.push({ ...f, tier: `${theme}/${width}/${state}` });
           findings.push(...silence);
