@@ -21,7 +21,10 @@ fi
 #   3. install the new binary atomically, keeping /usr/local/bin/nostromo-flagbridge.prev
 #   4. restart, wait for health, and AUTO-ROLL-BACK if it does not come back
 #   5. print the exact ship-side command to mint a fresh Docking Code (no secret in it)
-#   6. take that code on STDIN, decode it, and drive the re-dock itself
+#   6. take that code on STDIN, decode it, and drive the re-dock itself — dialling the
+#      address the code carries, or FLAGBRIDGE_ENDPOINT if the console reaches the ship
+#      somewhere else (the one thing in this sequence an operator could not guess, so the
+#      script names it up front AND again if the dial fails)
 #   7. run w2's postflight as the authoritative gate — AFTER the re-dock, so its
 #      "every ship still docked" check is a real verdict rather than a pre-excused failure
 #   8. prove the store is now on disk, 0600, and holds the ship — i.e. that the NEXT
@@ -75,6 +78,26 @@ SHIP_LOGIN="${FLAGBRIDGE_SHIP_LOGIN:-the ship operator}"
 # plain process so it exercises this script rather than a mock of it.
 RESTART_CMD="${FLAGBRIDGE_RESTART_CMD:-$SUDO systemctl restart $UNIT}"
 MAINPID_CMD="${FLAGBRIDGE_MAINPID_CMD:-$SUDO systemctl show -p MainPID --value $UNIT}"
+# Clear a latched failure before the ROLLBACK restart. Explicitly NOT load-bearing, and
+# measured twice rather than assumed:
+#   1. With the live unit's Restart=on-failure + RestartSec=3 against this host's systemd
+#      defaults (StartLimitIntervalSec=10s, StartLimitBurst=5), a fast-failing binary
+#      produces at most 4 starts in any 10 s window, so the rate limiter is not reachable
+#      by the live unit at all.
+#   2. Even when it IS reached (the rig manufactures that with RestartSec=1), removing this
+#      line does not break the rollback — proven by mutation: `systemctl restart` on a
+#      rate-limited unit recovers it by itself.
+# It is kept because it costs nothing and covers a unit left `failed` by something other
+# than the restart rate limiter, where `restart` alone may not be enough. Do not read its
+# presence as evidence that the rollback needs it.
+RESET_FAILED_CMD="${FLAGBRIDGE_RESET_FAILED_CMD:-$SUDO systemctl reset-failed $UNIT}"
+# The unit name handed to w2's gate as the SUBJECT of the run. Normally the same unit this
+# script restarts. Set it EMPTY when the unit is not one the gate can see in system scope —
+# a `systemd --user` unit in a rehearsal, say — so the gate takes its "not applicable"
+# branch instead of reading a same-named unit on this host that is NOT the subject. That
+# distinction is the whole point of the gate's check (#384); asserting a unit it cannot
+# identify would be worse than declining to name one.
+GATE_UNIT="${FLAGBRIDGE_GATE_UNIT-$UNIT}"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -99,6 +122,19 @@ req() {
 }
 
 sha_of() { [ -f "$1" ] && sha256sum "$1" 2>/dev/null | awk '{print $1}' || echo ""; }
+
+# One field out of a JSON object, or "" if it is absent / the input is not JSON. Used to
+# read the dock helper's verdict without letting a malformed line abort the run.
+jf() {
+  printf '%s' "$1" | python3 -c "
+import json,sys
+try:
+    v = json.load(sys.stdin).get(sys.argv[1])
+except Exception:
+    v = None
+print('' if v is None else v)
+" "$2" 2>/dev/null
+}
 short()  { printf '%.12s' "$1"; }
 
 recovery_line() {
@@ -185,16 +221,46 @@ write_dock_helper() {
   cat > "$SNAP_DIR/dock.mjs" <<'NODE'
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import net from 'node:net';
+
+/** `host:port`, `[v6]:port`, or either with an http(s):// prefix. */
+function splitEndpoint(ep) {
+  const bare = String(ep).replace(/^https?:\/\//, '').replace(/\/$/, '');
+  const m = bare.match(/^\[([^\]]+)\]:(\d+)$/) || bare.match(/^([^:]+):(\d+)$/);
+  return m ? { host: m[1], port: Number(m[2]) } : null;
+}
+
+/** Can anything on this host open a TCP connection to that address at all?
+ *  Grounds the diagnosis in a measurement instead of pattern-matching an error string. */
+function tcpProbe(host, port, ms = 4000) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host, port });
+    let settled = false;
+    const done = (ok, err) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch { /* already gone */ }
+      resolve({ ok, err });
+    };
+    sock.setTimeout(ms);
+    sock.once('connect', () => done(true, null));
+    sock.once('timeout', () => done(false, `no answer within ${ms} ms`));
+    sock.once('error', (e) => done(false, e.code || e.message));
+  });
+}
 
 const out = (o) => { process.stdout.write(JSON.stringify(o) + '\n'); process.exit(o.ok ? 0 : 1); };
 const base = process.env.FB_URL;
 const pass = process.env.FB_PASS;
+// TLS: the console serves a leaf signed by its own CA. When that CA is readable the shell
+// has already put it in NODE_EXTRA_CA_CERTS and verification stays ON; only if it is not
+// readable do we fall back to accepting the loopback identity unverified.
+const strict = process.env.FB_TLS_STRICT === '1';
 const nick = process.env.FB_NICK || null;
 // An operator-supplied endpoint wins over the one packed into the code, exactly as the
 // DOCK screen's endpoint field does.
 const override = process.env.FB_ENDPOINT || '';
-// Loopback, self-signed by design (the pin travels in the Docking Code, not a CA).
-if (base.startsWith('https:')) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+if (base.startsWith('https:') && !strict) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 const code = readFileSync(0, 'utf8').trim();
 if (!code) out({ ok: false, stage: 'read', error: 'no Docking Code on stdin' });
@@ -222,10 +288,22 @@ const res = await fetch(`${base}/api/dock`, {
   }),
 });
 const body = await res.json().catch(() => ({}));
+const target = override || f.endpoint;
 if (!res.ok || body.ok !== true) {
-  out({ ok: false, stage: 'dock', status: res.status, error: body.error || 'dock refused', endpoint: override || f.endpoint });
+  // Before reporting, establish whether the address is reachable AT ALL. "the ship refused
+  // us" and "nothing is listening there" need completely different things from the
+  // operator, and only one of them has an override that fixes it.
+  const parts = splitEndpoint(target);
+  const probe = parts ? await tcpProbe(parts.host, parts.port) : { ok: false, err: 'endpoint could not be parsed' };
+  out({
+    ok: false, stage: 'dock', status: res.status, error: body.error || 'dock refused',
+    endpoint: target,
+    endpoint_source: override ? 'override' : 'docking-code',
+    reachable: probe.ok ? 'yes' : 'no',
+    probe_error: probe.err || '',
+  });
 }
-out({ ok: true, stage: 'dock', instance_id: body.instance_id || null, endpoint: override || f.endpoint, scope_hint: f.scopeHint });
+out({ ok: true, stage: 'dock', instance_id: body.instance_id || null, endpoint: target, endpoint_source: override ? 'override' : 'docking-code', scope_hint: f.scopeHint, tls: strict ? 'verified-against-console-ca' : 'unverified-loopback' });
 NODE
   chmod 600 "$SNAP_DIR/dock.mjs"
 }
@@ -425,6 +503,9 @@ rollback_now() {
     return
   fi
   printf '\n\033[33mAUTO-ROLLBACK\033[0m — %s. Restoring the previous binary.\n' "$why"
+  # Clear any latched failure first, so the restart below cannot be refused by a unit that
+  # is merely in a bad state rather than genuinely unable to start.
+  $RESET_FAILED_CMD >/dev/null 2>&1
   $SUDO cp -f "$PREV" "$INSTALLED" && $RESTART_CMD
   if wait_healthy >/dev/null; then
     c_ok "rolled back: the console is answering again on the PREVIOUS binary"
@@ -465,6 +546,18 @@ step_mint_instructions() {
       {"ok":false,"error":...} reply means no code was minted — read the error.
     - the command above carries no secret: it reads the token from the ship's own file.
 
+  BEFORE YOU PASTE — the address this console will dial comes OUT of the code:
+
+    The code carries the address the SHIP advertises for itself, and that is what the
+    re-dock connects to. If this console reaches that ship at some OTHER address — over
+    a tunnel, through a NAT, on a second interface — the code cannot know it, and the
+    dock will fail with a plain connection error. In that case re-run as:
+
+        FLAGBRIDGE_ENDPOINT=<host:port> bash $0 redock
+
+    The code's credential and pin are still used; only the address is replaced. The
+    console will tell you if it hits this, and repeat the line above.
+
   Paste ONLY the nk1 code below. It is read straight into one short-lived process,
   never written to disk, never logged, and never shown again.
 
@@ -487,22 +580,78 @@ step_redock() {
   if ! req "$code" "no Docking Code was supplied — nothing to dock with"; then return 1; fi
 
   write_dock_helper
-  local out rc
+  # Verify the console's TLS against its OWN CA where we can read it; otherwise fall back.
+  local ca="$CONSOLE_HOME/console-ca.crt" strict=0 extra_ca=""
+  if [ -r "$ca" ]; then strict=1; extra_ca="$ca"; fi
+
+  # stdout ONLY. Merging stderr into this used to corrupt the JSON verdict: on an https
+  # console, node prints a NODE_TLS_REJECT_UNAUTHORIZED warning to stderr, the parse then
+  # failed, and a SUCCESSFUL re-dock was reported as a failure. The plaintext rig never
+  # triggered it; the live console serves TLS, so it would have.
+  local out rc err="$SNAP_DIR/dock.err"
   out="$(printf '%s' "$code" | FB_URL="$URL" FB_PASS="$pass" FB_NK1="$NK1_MJS" FB_NICK="$NICKNAME" \
-         FB_ENDPOINT="$ENDPOINT_OVERRIDE" node "$SNAP_DIR/dock.mjs" 2>&1)"
+         FB_ENDPOINT="$ENDPOINT_OVERRIDE" FB_TLS_STRICT="$strict" \
+         NODE_EXTRA_CA_CERTS="$extra_ca" NODE_NO_WARNINGS=1 \
+         node "$SNAP_DIR/dock.mjs" 2>"$err")"
   rc=$?
   code=""   # drop it from this shell's memory as soon as it has been used
   unset pass
   if [ $rc -ne 0 ]; then
-    c_bad "re-dock FAILED: $out"
-    c_info "nothing is broken by this — a dock that does not complete now leaves NO record"
-    c_info "(the ghost-record fix in #365); mint a fresh code and run: $0 redock"
+    local ep src reach perr derr
+    ep="$(jf "$out" endpoint)"
+    src="$(jf "$out" endpoint_source)"
+    reach="$(jf "$out" reachable)"
+    perr="$(jf "$out" probe_error)"
+    derr="$(jf "$out" error)"
+
+    if [ "$reach" = "no" ] && [ -n "$ep" ]; then
+      # THE ONE PLACE IN THIS SEQUENCE WHERE THE OPERATOR WOULD HAVE TO KNOW SOMETHING NO
+      # SCRIPT TOLD THEM. The address came out of the Docking Code — it is what the SHIP
+      # advertises for itself — so a bare connection error looks like the code is broken
+      # when the real answer is that this console reaches that ship somewhere else.
+      c_bad "re-dock FAILED: this console cannot reach $ep"
+      c_info ""
+      if [ "$src" = "docking-code" ]; then
+        c_info "  That address is not something you typed. It is baked INTO the Docking Code:"
+        c_info "  it is the address the SHIP advertises for itself. If this console reaches"
+        c_info "  that ship at a different address — a tunnel, a NAT, a second interface —"
+        c_info "  the code has no way to know that."
+      else
+        c_info "  That address came from FLAGBRIDGE_ENDPOINT, not from the Docking Code."
+      fi
+      c_info ""
+      c_info "  Probe: TCP connect to $ep -> ${perr:-refused}"
+      [ -n "$derr" ] && c_info "  Console said: $(printf '%s' "$derr" | head -c 160)"
+      c_info ""
+      c_info "  Re-run with the address this console CAN reach, keeping the SAME code —"
+      c_info "  its credential and its pin are still used; only the address is replaced:"
+      c_info ""
+      c_info "      FLAGBRIDGE_ENDPOINT=<host:port> bash $0 redock"
+      c_info ""
+      c_info "  Not sure which address? On the ship: \`ip -brief addr\` and check which of"
+      c_info "  its addresses this console can reach (\`nc -vz <host> <port>\`)."
+    else
+      c_bad "re-dock FAILED: ${derr:-${out:-$(head -c 300 "$err" 2>/dev/null)}}"
+      [ -n "$ep" ] && c_info "endpoint tried: $ep (from the ${src:-docking code}); it IS reachable, so this is a refusal, not a network problem"
+    fi
+    c_info ""
+    c_info "Nothing is broken by this — a dock that does not complete leaves NO record"
+    c_info "(the ghost-record fix in #365). Retry as often as you like."
     return 1
   fi
-  local iid
+  local iid tls
   iid="$(printf '%s' "$out" | python3 -c "import json,sys;print(json.load(sys.stdin).get('instance_id') or '')" 2>/dev/null)"
-  req "$iid" "the dock reported success but named no instance_id — refusing to call that a dock" || return 1
-  c_ok "re-docked: $iid"
+  if ! req "$iid" "the dock reported success but named no instance_id — refusing to call that a dock"; then
+    c_info "helper stdout: $(printf '%s' "$out" | head -c 300)"
+    [ -s "$err" ] && c_info "helper stderr: $(head -c 300 "$err")"
+    return 1
+  fi
+  tls="$(printf '%s' "$out" | python3 -c "import json,sys;print(json.load(sys.stdin).get('tls') or '')" 2>/dev/null)"
+  c_ok "re-docked: $iid (console TLS: ${tls:-unknown})"
+  if [ "$tls" = "unverified-loopback" ]; then
+    c_warn "the console's CA at $ca was not readable, so its certificate was NOT verified"
+    c_info "the SHIP-side pin is unaffected — that is checked by the console itself"
+  fi
   return 0
 }
 
@@ -512,7 +661,7 @@ step_postflight() {
   # the restart is still docked", which a first deploy is KNOWN to fail until the operator
   # re-docks. Running it here makes it an actual gate instead of a pre-excused failure.
   local out rc
-  out="$(FLAGBRIDGE_URL="$URL" FLAGBRIDGE_UNIT="$UNIT" FLAGBRIDGE_INSTALLED="$INSTALLED" \
+  out="$(FLAGBRIDGE_URL="$URL" FLAGBRIDGE_UNIT="$GATE_UNIT" FLAGBRIDGE_INSTALLED="$INSTALLED" \
          FLAGBRIDGE_BUILT="$BUILT" FLAGBRIDGE_HOME="$CONSOLE_HOME" FLAGBRIDGE_PEERS="$PEERS" \
          FLAGBRIDGE_SNAPSHOT_DIR="$SNAP_DIR" \
          bash "$DEPLOY_CHECK" postflight 2>&1)"
@@ -796,9 +945,17 @@ Environment (all optional; defaults target the live console):
   FLAGBRIDGE_URL ($URL) · FLAGBRIDGE_UNIT ($UNIT)
   FLAGBRIDGE_INSTALLED ($INSTALLED) · FLAGBRIDGE_BUILT ($BUILT)
   FLAGBRIDGE_HOME ($CONSOLE_HOME) · FLAGBRIDGE_PEERS ($PEERS)
-  FLAGBRIDGE_SHIP_BROKER ($SHIP_BROKER) · FLAGBRIDGE_NICKNAME · FLAGBRIDGE_ENDPOINT
+  FLAGBRIDGE_SHIP_BROKER ($SHIP_BROKER) · FLAGBRIDGE_NICKNAME
+  FLAGBRIDGE_ENDPOINT   dial the ship at THIS host:port instead of the address baked into
+                        the Docking Code. Needed when the console reaches the ship somewhere
+                        other than the address the ship advertises for itself (a tunnel, a
+                        NAT, a second interface). The code's credential and pin are still
+                        used — only the address is replaced.
   FLAGBRIDGE_AUTO_ROLLBACK ($AUTO_ROLLBACK) · FLAGBRIDGE_HEALTH_TIMEOUT ($HEALTH_TIMEOUT)
-  FLAGBRIDGE_RESTART_CMD · FLAGBRIDGE_MAINPID_CMD · FLAGBRIDGE_SUDO
+  FLAGBRIDGE_RESTART_CMD · FLAGBRIDGE_MAINPID_CMD · FLAGBRIDGE_RESET_FAILED_CMD · FLAGBRIDGE_SUDO
+  FLAGBRIDGE_GATE_UNIT  the unit name given to the deploy gate as this run's subject
+                        (default: FLAGBRIDGE_UNIT). Set it EMPTY for a unit the gate cannot
+                        see in system scope, e.g. a systemd --user unit in a rehearsal.
 EOF
 }
 
