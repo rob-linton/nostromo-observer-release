@@ -218,7 +218,12 @@ def main() -> None:
                 "why": f"the mockup ALWAYS shows {r['what']}, but production emits it only when "
                        f"`{g}` is truthy — a card with an empty {g} renders a visible SUBSET of "
                        f"the design while every presence-check still passes. Make it "
-                       f"unconditional, or declare conditional_ok with the reason.",
+                       f"unconditional; or FIX THE PRODUCER so the field is always populated "
+                       f"(measured 2026-09-07: `context` and `options_json` are Option<String> "
+                       f"with #[serde(default)] on ask_operator, and 2 of 6 real questions on "
+                       f"this ship carry neither — the guard is CORRECT, the data is the gap). "
+                       f"conditional_ok is for a guard that matches the DESIGN, never a way to "
+                       f"silence a real subset.",
             })
 
     if checked == 0:

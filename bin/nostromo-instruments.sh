@@ -112,7 +112,7 @@ remedy_for() {
     I10) echo "close it with the CANONICAL helper, never a hand-rolled row: bin/nostromo-escalation-close.py --match '<reason>' --state resolved|superseded|stood_down --reason '<why, with evidence>'. Hand-rolling is how a good-faith stand-down went unread for 9h on 2026-09-07" ;;
     I13) echo "give the ship a NAME: re-dock it with a nickname (console-side, no deploy) — or set NOSTROMO_CALLSIGN in its .env and restart its broker" ;;
     I16) echo "OPEN the render AND the design with Read, compare region by region, and write reports/visual-signoff/pr-<N>.json in your OWN words — a count is not a look" ;;
-    I17) echo "the mockup always shows this region but production emits it behind a data guard (or not at all) — make the emitter unconditional, or add conditional_ok with the reason to REGION_MAP" ;;
+    I17) echo "the mockup always shows this region but production emits it behind a data guard (or not at all) — make the emitter unconditional, or FIX THE PRODUCER so the field is always populated. Do NOT reach for conditional_ok to quiet a real subset: that is for a guard matching the DESIGN" ;;
     *)   echo "inspect the verdict JSON for this instrument" ;;
   esac
 }
