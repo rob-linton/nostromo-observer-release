@@ -93,6 +93,17 @@
     .pill-btn:hover{border-color:var(--edge-bright);color:var(--text-primary)}
     .link-dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
     a.logout{color:var(--text-secondary);text-decoration:none}
+    /* P2.1 sweep pills: theme cycle · ⚑ N INBOX (alt style) · ● fleet ONLINE (state classes) */
+    .pill-btn{line-height:1.2;text-decoration:none;white-space:nowrap}
+    .pill-btn .tname{letter-spacing:.08em;text-transform:uppercase}
+    .pill-btn.alt{color:var(--warn);border-color:var(--warn)}
+    .pill-btn.alt b{color:inherit}
+    #inboxpill[hidden]{display:none}
+    #onlinepill.ok .link-dot{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+    #onlinepill.warn .link-dot{background:var(--warn);box-shadow:0 0 8px var(--warn)}
+    #onlinepill.crit .link-dot{background:var(--crit);box-shadow:0 0 8px var(--crit)}
+    #onlinepill.dark .link-dot{background:var(--offline);box-shadow:none}
+    #onlinepill.crit{border-color:var(--crit)}
 
     /* ============ WORKSPACE GRID ============ */
     /* P2 overrun sweep (measured, tools/overflow-audit.mjs): every `1fr` track is `minmax(0,1fr)`.
@@ -160,9 +171,6 @@
     .crew{display:flex;align-items:center;gap:6px 8px;background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;padding:7px 10px;max-width:100%;min-width:0;flex-wrap:wrap}
     .crew > *{min-width:0}
     .crew .cname{font-weight:600;color:var(--text-primary);font-size:12px;flex:none;max-width:100%;overflow-wrap:anywhere}
-    /* a pane's topic is a sentence: one line, ellipsis, the whole text in the title */
-    .crew .cwhat{font-size:11px;color:var(--text-secondary);max-width:34ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .crew .cmodel{font-size:10px;color:var(--text-ghost);border:1px solid var(--edge);padding:1px 5px;border-radius:2px;overflow-wrap:anywhere}
 
     /* SHIP terminal */
     /* the xterm well is sized to its column (cols are re-fit in app.js) — never the page's min-width */
@@ -171,7 +179,6 @@
     .shipbar{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
     .shipbar select,.shipbar button{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:11px;border-radius:2px;padding:3px 8px}
     #shipdot{font-size:10.5px;color:var(--text-secondary)}
-    #shipscroll{max-height:180px;overflow:auto;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary);display:none;margin-top:8px}
 
     /* control bar */
     .ctlpanel{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
@@ -317,7 +324,13 @@
     [data-theme="lcars"] .cmdbar .wordmark .name{font-family:var(--font-display);text-transform:uppercase}
     [data-theme="lcars"] .cmdbar .wordmark .tier{color:var(--on-accent);border-color:var(--on-accent)}
     [data-theme="lcars"] .cmdbar .chip,[data-theme="lcars"] .cmdbar .chip b{color:var(--on-accent)}
+    /* mockup: the sweep chips are display-face uppercase (6 SHIPS · 3 ONLINE · …) */
+    [data-theme="lcars"] .cmdbar .chip{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.04em;font-size:13px}
     [data-theme="lcars"] .cmdbar .pill-btn{background:var(--on-accent);color:var(--frame);border:none;border-radius:var(--radius-pill);font-family:var(--font-display);text-transform:uppercase}
+    /* the mockup's sw-pill.alt: the ⚑ INBOX pill in accent-2 */
+    [data-theme="lcars"] .cmdbar .pill-btn.alt{color:var(--accent-2)}
+    [data-theme="lcars"] .cmdbar .pill-btn.alt b{color:var(--accent-2)}
+    [data-theme="lcars"] .cmdbar #themetoggle{color:var(--accent-3)}
     [data-theme="lcars"] .cmdbar a.logout{background:var(--on-accent);color:var(--accent-2);border-radius:var(--radius-pill);padding:6px 14px}
     [data-theme="lcars"] main.workspace{grid-area:main;max-width:none;margin:0;padding:0;overflow:auto}
     [data-theme="lcars"] #lcars-rail{grid-area:rail;display:flex;flex-direction:column;gap:7px;min-width:0}
@@ -393,13 +406,23 @@
       main.workspace{padding:10px;gap:12px}
       .fleet-wall{grid-template-columns:minmax(0,1fr)}
       /* §6 / P0.1 (6): 12px minimum text — every 9–11.5px survivor floored (probe found minFont=11). */
-      .ghost-note,.eyebrow,.ship .foot,.ship .xo,.ship .mission,.ship .metrics,.ship .tnum,.feed .fh,.feed .fb,.qhdr,.roster .rmeta,.roster li,.buslog,.crew .cwhat,.crew .cmodel,
-      .plan-pill,.qbadge,.ship-tag,.sev,.qopt .rec,.qopt .qeff,#shipdot,#shipscroll,.shipbar select,.shipbar button,.wall-empty .copy,.wall-empty code,.feedempty,li.feedempty,
+      .ghost-note,.eyebrow,.ship .foot,.ship .xo,.ship .mission,.ship .metrics,.ship .tnum,.feed .fh,.feed .fb,.qhdr,.roster .rmeta,.roster li,.buslog,.crew .cn,.crew .cw,.crew .cm,
+      .plan-pill,.qbadge,.ship-tag,.sev,.qopt .rec,.qopt .qeff,#shipdot,.tile pre.scrollback,.shipbar select,.shipbar button,.wall-empty .copy,.wall-empty code,.feedempty,li.feedempty,
       #dockmeta,#dockmsg,#dockbtn,#ctlarm,#ctlnote,.panel-h .hmeta,.wordmark .tier,footer.credit,.qempty,.lc-pill .ix{font-size:12px}
       /* P0.1 (5): the sweep's ● ONLINE pill collapses to its dot (text hidden) so it never wraps onto
          its own row; the ⚑ open-questions chip stays. */
       .cmdbar #badge{display:none}
       .cmdbar #linkpill{padding:6px 8px;gap:0}
+      /* P2.1: EVERY sweep pill collapses to its glyph / dot / count (theme name, ONLINE, INBOX,
+         Settings, Log out) and every theme's chips drop their word — so wordmark + pills share row 1
+         and the chips row 2 at 390px in crt/light/dark too (gate: sweep ≤110px) */
+      .cmdbar{padding:8px 12px}
+      .cmdbar .cmd-actions{gap:6px}
+      .cmdbar .pill-btn{padding:6px 8px;gap:4px}
+      .cmdbar .pill-btn .lbl,.cmdbar .pill-btn .tname{display:none}
+      .cmdbar #onlinepill{gap:0}
+      .cmdbar .chip .lbl{display:none}
+      .cmdbar .fleet-chips{gap:10px}
     }
     /* §6: reduced motion — no hover lift (smooth scroll is gated in JS too) */
     @media (prefers-reduced-motion:reduce){.ship,.ship:hover{transition:none;transform:none}}
@@ -458,6 +481,8 @@
     [data-theme="lcars"] form.dock input{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);padding:10px 16px}
     [data-theme="lcars"] form.dock input[aria-invalid="true"]{box-shadow:inset 0 0 0 2px var(--crit)}
     [data-theme="lcars"] #dockbtn{font-family:var(--font-display);font-size:14px;letter-spacing:.12em;border-radius:var(--radius-pill)}
+    /* the mockup's verified state: an ok-blue "✓ VERIFIED — DOCK <ship>" pill */
+    [data-theme="lcars"] #dockbtn.go{background:var(--ok);color:var(--on-accent);border:none}
     [data-theme="lcars"] #dockpreview{border-radius:var(--radius-panel)}
     /* first run — with no ships the Inbox / Ship / Fleet Link panels demote to compact single rows
        so the registration is the focus; the DOCK panel leads the aside at desktop */
@@ -506,6 +531,179 @@
     #fleetview.reveal,#questionsview.reveal,#drillview.reveal,#dockview.reveal{outline:2px solid var(--edge-selected);outline-offset:6px;border-radius:4px}
     #fleetview:focus,#questionsview:focus,#drillview:focus,#dockview:focus{outline:none}
     #fleetview.reveal:focus,#questionsview.reveal:focus,#drillview.reveal:focus,#dockview.reveal:focus{outline:2px solid var(--edge-selected)}
+    /* ===== P2.1 MOCKUP FIDELITY (operator escalation 2026-09-06) — the LCARS console matches
+       flag-bridge-console-lcars-mockup.html: (1) sweep pills · (2) segmented DoD meter · (3) ship
+       cards with a 14px health stripe, state-tag pills, display-face callsign, link badge · (4) the
+       drill-in: header band + name pill, pill crew chips, the LIVE FEED well with its gold tab, the
+       data cascade (roster rows with RDY/STALE/LOST chips, a segmented bus-throughput meter, traffic)
+       · (5) the footer's STARDATE · ● ONLINE · (6) accents on component chrome (bands, tags, meters).
+       Token VALUES stay frozen (the mockup's palette IS the lcars block); the question cards are
+       untouched. crt/light/dark share the anatomy through their own tokens. Sizes ≥12px or floored. */
+    .inbox-head{align-items:center}
+    .answerall{background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--text-primary);border-radius:3px;padding:6px 14px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
+    .answerall[hidden]{display:none}
+    .answerall.confirm{background:var(--warn);border-color:var(--warn);color:var(--on-accent)}
+    [data-theme="lcars"] .answerall{background:var(--accent-3);color:var(--on-accent);border:none;border-radius:var(--radius-pill);font-family:var(--font-display);font-size:12px}
+    [data-theme="lcars"] .answerall.confirm{background:var(--warn)}
+    /* (2) + (3) ship cards: stripe · callsign · state tag · XO · mission · segmented meter · metrics · link badge */
+    .fleet-wall{grid-template-columns:repeat(auto-fill,minmax(258px,1fr))}
+    .ship{border-left:none;padding:11px 13px 11px 27px;gap:8px;overflow:hidden}
+    /* the mockup's 14px status STRIPE is a real element (a hue family, never colour-only: the
+       state-tag carries the word) */
+    .ship .stripe{position:absolute;left:0;top:0;bottom:0;width:14px;background:var(--offline)}
+    .ship.online .stripe{background:var(--ok)} .ship.active .stripe{background:var(--accent)} .ship.stale .stripe{background:var(--warn)} .ship.dark .stripe{background:var(--offline)}
+    /* crew chips: node .cn · topic .cw · model .cm (the mockup's anatomy) */
+    .crew .cn{font-weight:600;color:var(--text-primary);font-size:12px;flex:none;max-width:100%;overflow-wrap:anywhere}
+    .crew .cw{font-size:11px;color:var(--text-secondary);max-width:34ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .crew .cm{font-size:10px;color:var(--text-ghost);border:1px solid var(--edge);padding:1px 5px;border-radius:2px;overflow-wrap:anywhere}
+    [data-theme="lcars"] .crew .cn{font-family:var(--font-display);text-transform:uppercase}
+    [data-theme="lcars"] .crew .cm{border:none;border-left:1px solid var(--frame);border-radius:0;padding:0 0 0 8px;font-family:var(--font-data,ui-monospace,monospace)}
+    /* per-tile scrollback surface (⇊ Scrollback fills the SELECTED tile's pre) */
+    .tile pre.scrollback{margin:0 8px 8px;max-height:180px;overflow:auto;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary)}
+    .tile pre.scrollback[hidden]{display:none}
+    /* S11: who is on this bridge — this console + every console actively holding a pane */
+    .clients-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)}
+    .clients-bar .client-box{background:var(--surface-raised);border:1px solid var(--warn);color:var(--text-primary);border-radius:3px;padding:2px 8px;white-space:nowrap}
+    .clients-bar .client-box.me{border-color:var(--ok)}
+    [data-theme="lcars"] .clients-bar .client-box{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display)}
+    [data-theme="lcars"] .clients-bar .client-box.me{background:var(--ok)}
+    /* S4: PAUSE buffers frames (the screen freezes so history can be read); the badge counts them */
+    #pause.on{color:var(--warn);border-color:var(--warn)}
+    #pause .pausebadge:not(:empty){margin-left:4px;background:var(--warn);color:var(--on-accent);border-radius:999px;padding:0 6px;font-size:10px}
+    [data-theme="lcars"] #pause.on{background:var(--warn);color:var(--on-accent)}
+    .ship.sel{border-color:var(--edge-selected);box-shadow:0 0 0 1px var(--edge-selected)}
+    .ship .call{font-size:15px;letter-spacing:.05em}
+    .ship .call .id6{font-size:12px;letter-spacing:0;text-transform:none;color:var(--text-ghost);margin-left:6px;font-weight:400}
+    .ship.unid .call{font-weight:500}
+    .state-tag{font-size:10px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--on-accent);padding:2px 8px;border-radius:999px;white-space:nowrap}
+    .state-tag.online{background:var(--ok)} .state-tag.active{background:var(--accent)} .state-tag.stale{background:var(--warn)} .state-tag.dark{background:var(--offline);color:var(--text-primary)}
+    .state-tag.none{background:transparent;color:var(--text-secondary);border:1px solid var(--text-ghost)}
+    .ship .xo{text-transform:uppercase;letter-spacing:.03em}
+    .meter{display:flex;gap:3px;align-items:center;min-width:0}
+    .meter .seg{flex:1;height:9px;background:var(--surface-raised);border-radius:999px;min-width:4px}
+    .meter .seg.on{background:var(--accent)}
+    .ship.dark .meter .seg.on{opacity:.55}
+    .meter .lab{font-size:11px;color:var(--text-secondary);margin-left:6px;white-space:nowrap;flex:none}
+    .ship .metrics{align-items:center}
+    .ship .metrics .plan-pill{font-size:9.5px;padding:1px 6px}
+    .linkb{display:inline-flex;align-items:center;gap:6px;letter-spacing:.06em;text-transform:uppercase;font-size:10px;padding:2px 8px;border-radius:999px;border:1px solid;white-space:nowrap}
+    .linkb.live{color:var(--ok);border-color:var(--ok)} .linkb.stale{color:var(--warn);border-color:var(--warn)} .linkb.lost{color:var(--crit);border-color:var(--crit)}
+    .linkb .dot{width:6px;height:6px}
+    .ship .foot{text-transform:uppercase;letter-spacing:.03em}
+    [data-theme="lcars"] .ship{background:var(--surface);border:none;border-radius:var(--radius-panel)}
+    [data-theme="lcars"] .ship.sel{outline:2px solid var(--ok);outline-offset:-1px;box-shadow:none}
+    [data-theme="lcars"] .ship .call{font-size:16px;letter-spacing:.05em}
+    [data-theme="lcars"] .ship.unid .call{color:var(--text-secondary)}
+    [data-theme="lcars"] .state-tag,[data-theme="lcars"] .linkb,[data-theme="lcars"] .ship .xo,[data-theme="lcars"] .ship .foot{font-family:var(--font-display)}
+    [data-theme="lcars"] .meter .seg.on{background:var(--accent-3)}
+    [data-theme="lcars"] .ship .metrics,[data-theme="lcars"] .meter .lab{font-family:var(--font-data,ui-monospace,monospace)}
+    /* (4) + (6) panels: accent-4 header bands with display-face titles; the drill's name pill */
+    [data-theme="lcars"] .panel{border:none;overflow:hidden}
+    [data-theme="lcars"] .panel-h{background:var(--accent-4);border-bottom:none;color:var(--text-primary);padding:8px 14px}
+    [data-theme="lcars"] .panel-h .htitle{color:var(--text-primary)}
+    [data-theme="lcars"] .panel-h .hmeta{font-family:var(--font-data,ui-monospace,monospace);color:var(--text-secondary)}
+    [data-theme="lcars"] #drillview .htitle{background:var(--accent);color:var(--on-accent);border-radius:var(--radius-pill);padding:2px 9px;font-size:11px;letter-spacing:.06em}
+    .hlabel{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)}
+    [data-theme="lcars"] .hlabel{font-family:var(--font-display);color:var(--text-primary)}
+    body.no-ships .hlabel{display:none}
+    [data-theme="lcars"] .crew{background:var(--surface-raised);border:none;border-radius:var(--radius-pill);padding:5px 12px}
+    [data-theme="lcars"] .crew .cname{font-family:var(--font-display);text-transform:uppercase}
+    /* the LIVE FEED well + the data cascade beside it */
+    /* the tile grid takes the width; the data cascade is a fixed 260px rail beside it at desktop
+       and drops below it on the narrower tiers (so COLS 2/3 actually get their columns) */
+    .drill{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:12px}
+    @media (max-width:1180px){.drill{grid-template-columns:minmax(0,1fr)}}
+    .well{background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px;overflow:hidden;min-width:0}
+    .well .wtab-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-right:8px}
+    /* the tab carries the full pane label as its title and ellipsises inside the tile (never overruns) */
+    .well .wtab{background:var(--accent);color:var(--on-accent);font-size:11px;letter-spacing:.05em;text-transform:uppercase;padding:4px 12px;border-radius:0 0 12px 0;display:inline-block;white-space:nowrap;font-weight:700;flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+    .well .wtab-row select,.well .wtab-row button{margin-left:0}
+    .well .wtab-row .spacer{flex:1}
+    .well #shipterm{border:none;border-radius:0;min-height:200px}
+    [data-theme="lcars"] .well{border-radius:var(--radius-well,4px 4px 18px 4px);border-color:var(--surface-raised)}
+    [data-theme="lcars"] .well .wtab{background:var(--accent-3);font-family:var(--font-display);font-weight:400}
+    .cascade{display:flex;flex-direction:column;gap:6px;min-width:0}
+    .casc-h{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary);padding-top:2px}
+    [data-theme="lcars"] .casc-h{font-family:var(--font-display);color:var(--accent-3)}
+    .crow{display:flex;align-items:center;gap:8px;background:var(--surface-raised);border-radius:999px;padding:4px 12px;font-size:11.5px;min-width:0}
+    .crow > *{min-width:0}
+    .crow .nm{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--text-primary);overflow-wrap:anywhere}
+    [data-theme="lcars"] .crow .nm{font-family:var(--font-display)}
+    .crow .st{margin-left:auto;font-size:10.5px;color:var(--text-secondary);white-space:nowrap}
+    .crow .chip{font-size:9px;font-weight:700;letter-spacing:.05em;color:var(--on-accent);padding:1px 7px;border-radius:999px;white-space:nowrap}
+    .crow .chip.online{background:var(--ok)} .crow .chip.stale{background:var(--warn)} .crow .chip.dark{background:var(--offline);color:var(--text-primary)}
+    [data-theme="lcars"] .crow .chip{font-family:var(--font-display);font-weight:400}
+    .barmeter{display:flex;align-items:center;gap:8px;background:var(--surface-raised);border-radius:999px;padding:5px 12px;min-width:0}
+    .barmeter .bg{flex:1;display:flex;gap:2px;min-width:0}
+    .barmeter .bg i{flex:1;height:8px;background:var(--surface);border-radius:1px;min-width:2px}
+    .barmeter .bg i.on{background:var(--accent)}
+    [data-theme="lcars"] .barmeter .bg i.on{background:var(--accent-2)}
+    .barmeter .lb{font-size:10px;color:var(--text-secondary);white-space:nowrap;flex:none}
+    .tlog{font-size:10.5px;color:var(--text-ghost);padding:2px 4px;line-height:1.7;overflow-wrap:anywhere}
+    .tlog b{color:var(--text-secondary);font-weight:600}
+    [data-theme="lcars"] .tlog,[data-theme="lcars"] .barmeter .lb,[data-theme="lcars"] .crow .st{font-family:var(--font-data,ui-monospace,monospace)}
+    [data-theme="lcars"] .feed{border:none;background:var(--surface-raised)}
+    [data-theme="lcars"] .feed .fh{font-family:var(--font-display);color:var(--accent-3);border-bottom-color:var(--surface)}
+    [data-theme="lcars"] .roster li{border-bottom-color:var(--surface-raised)}
+    [data-theme="lcars"] .roster .rmeta,[data-theme="lcars"] .buslog{font-family:var(--font-data,ui-monospace,monospace)}
+    [data-theme="lcars"] .qempty{border-radius:var(--radius-panel);border-color:var(--surface-raised)}
+    /* ===== RESTORED (operator 2026-09-06): the original bridge's MULTI-PANE GRID in the ship drill —
+       every crew pane as a live LCARS-framed terminal tile, COLS 1|2|3|4 (persisted), click a tile
+       to SELECT it (ARM CONTROL retargets while the grid stays visible), ⛶ zoom-to-focus, the pane
+       dropdown as the focused mode. Tiles keep the ship's pty size and scale their FONT to the
+       column (text shrinks, content never clips). */
+    .shipbar .cols-ctl{display:inline-flex;align-items:center;gap:4px}
+    .shipbar .cols-ctl .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);margin-right:2px}
+    .shipbar .cols-ctl button{min-width:30px;padding:3px 0}
+    .shipbar .cols-ctl button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+    .tiles{display:grid;gap:10px;min-width:0}
+    .tile{cursor:pointer;min-width:0}
+    .tile .wtab-row{cursor:default}
+    .tile .tstate{font-size:10.5px;color:var(--text-secondary);white-space:nowrap}
+    .tile .tstate.live{color:var(--ok)}
+    .tile .tstate.lost{color:var(--crit)}
+    .tile .zoom{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px;font-size:12px;padding:1px 7px;line-height:1.4}
+    .tile.sel{outline:2px solid var(--ok);outline-offset:-1px}
+    /* a pty wider than its column at the 5px minimum font scrolls INSIDE the tile (the operator chose
+       the columns) — never a clipped column, never a widened page */
+    .tile .term{padding:6px;min-height:120px;overflow:hidden;overflow-x:auto;background:var(--surface-inset)}
+    .tiles.zoomed > .tile:not(.zoom){display:none}
+    .tiles.zoomed{grid-template-columns:minmax(0,1fr) !important}
+    [data-theme="lcars"] .tile .zoom{border:none;border-radius:var(--radius-pill);background:var(--accent-4);color:var(--text-primary)}
+    [data-theme="lcars"] .tile.sel{outline-color:var(--ok)}
+    [data-theme="lcars"] .shipbar .cols-ctl button{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display)}
+    [data-theme="lcars"] .shipbar .cols-ctl button.on{background:var(--accent-3);color:var(--on-accent)}
+    /* OP-13 superset controls: S9 switcher strip · S12 link LED · S10 quick keys · S3 follow · S7 font/fit */
+    .switcher{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;min-width:0}
+    .swchip{display:inline-flex;align-items:center;gap:6px;background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);border-radius:999px;padding:4px 11px;font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
+    .swchip .dot{width:7px;height:7px}
+    .swchip .ix{font-size:9.5px;opacity:.7;letter-spacing:.08em}
+    .swchip.on{border-color:var(--ok);box-shadow:0 0 0 1px var(--ok)}
+    [data-theme="lcars"] .swchip{border:none;font-family:var(--font-display)}
+    [data-theme="lcars"] .swchip.on{background:var(--accent-3);color:var(--on-accent);box-shadow:none}
+    .link-led{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary);margin-left:auto;white-space:nowrap}
+    .link-led.ok{color:var(--ok)} .link-led.warn{color:var(--warn)} .link-led.crit{color:var(--crit)}
+    .link-led .dot{width:7px;height:7px}
+    .shipbar .font-ctl{display:inline-flex;gap:4px}
+    .tile .follow{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px;font-size:12px;padding:1px 7px;line-height:1.4}
+    .tile .follow.on{color:var(--ok);border-color:var(--ok)}
+    [data-theme="lcars"] .tile .follow{border:none;border-radius:var(--radius-pill);background:var(--accent-4);color:var(--text-primary)}
+    [data-theme="lcars"] .tile .follow.on{background:var(--ok);color:var(--on-accent)}
+    .qk-row{display:inline-flex;gap:4px;flex-wrap:wrap}
+    .qk{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;font:inherit;font-size:12px;min-width:32px;padding:6px 0}
+    [data-theme="lcars"] .qk{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display)}
+    [data-theme="lcars"] .qk:disabled{background:var(--surface-raised);color:var(--text-ghost)}
+    @media (max-width:900px){.qk,.tile .follow,.tile .zoom,.swchip{min-height:44px}}
+    @media (max-width:700px){.tiles{grid-template-columns:minmax(0,1fr) !important}.shipbar .cols-ctl{display:none}.tile .tstate,.shipbar .cols-ctl .lbl,.swchip,.link-led,.swchip .ix{font-size:12px}}
+    /* (5) the footer ribbon's left side: STARDATE · ● ONLINE (fleet-online, mirrors #onlinepill) */
+    #lcars-foot .stardate{white-space:nowrap}
+    #lcars-foot .online{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+    #lcars-foot .online .dot{width:7px;height:7px}
+    /* phone floor for the mockup-scaled fidelity type (the served test proves every sub-12px base
+       rule after the first ≤700 block is re-floored here) */
+    @media (max-width:700px){
+      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy{font-size:12px}
+    }
     /* P2 phone tier for the welcome hero (after everything else in the cascade; all ≥12px) */
     @media (max-width:700px){
       .wall-empty{padding:18px 16px 16px;border-left-width:6px}
@@ -513,7 +711,7 @@
       [data-theme="lcars"] .welcome-h{font-size:24px}
       .wall-empty .steps .n{font-size:18px}
       /* (a floor, never a shrink: .ship .call is 13px and stays out of this list) */
-      .wall-empty .sd,.field .fh,.field .fh code,#dockmeta,.dockprog li,.field .fl,.field .fl .opt,.crew .cname,.crew .cwhat,.crew .cmodel,.qopt .qeff{font-size:12px}
+      .wall-empty .sd,.field .fh,.field .fh code,#dockmeta,.dockprog li,.field .fl,.field .fl .opt,.crew .cname,.crew .cn,.crew .cw,.crew .cm,.qopt .qeff,.clients-bar,.clients-bar .client-box,#pause .pausebadge:not(:empty){font-size:12px}
       .primary{white-space:normal}
     }
   </style>
@@ -525,11 +723,18 @@
     <div class="fleet-chips" id="fleetchips"></div>
     <div class="spacer"></div>
     <div class="cmd-actions">
+      <!-- P2.1 sweep pills (mockup fidelity, operator 2026-09-06): ◱ THEME · <name> cycles the theme
+           in place (persists via settings.mjs) · ⚑ N INBOX (open-question count, hidden at 0, jumps to
+           the Inbox) · ● ONLINE (fleet-online state). #linkpill (LIVE / STALE / LINK LOST — the
+           console's own link liveness) stays distinct. ≤700 every pill collapses to its glyph/dot. -->
+      <button class="pill-btn sw-pill" id="themetoggle" type="button" aria-label="Cycle theme" title="Cycle theme (persists)">◱ <span class="lbl">THEME · </span><span class="tname" id="themename">LCARS</span></button>
+      <a class="pill-btn sw-pill alt" id="inboxpill" href="#questionsview" hidden aria-label="Open questions">⚑ <b class="tnum" id="inboxcount">0</b> <span class="lbl">INBOX</span></a>
+      <span class="pill-btn sw-pill fleet dark" id="onlinepill" role="status" aria-live="polite" title="fleet-online state"><span class="link-dot" id="fleetdot"></span> <span class="lbl" id="onlinetext">ONLINE · 0 SHIPS</span></span>
       <!-- P1 (C2) liveness: the dot + text are DERIVED from poll success (LIVE / STALE / LINK LOST +
            "updated Ns ago"), never hard-coded. role=status so a state flip is announced. -->
-      <span class="pill-btn" id="linkpill" role="status" aria-live="polite"><span class="link-dot" id="linkdot"></span> <span id="badge">connecting…</span></span>
+      <span class="pill-btn sw-pill" id="linkpill" role="status" aria-live="polite"><span class="link-dot" id="linkdot"></span> <span id="badge">connecting…</span></span>
       <button class="pill-btn" id="settingsbtn" type="button" aria-label="Settings">⚙ <span class="lbl">Settings</span></button>
-      <a class="pill-btn logout" href="#" id="logout">Log out</a>
+      <a class="pill-btn logout" href="#" id="logout" aria-label="Log out">⎋ <span class="lbl">Log out</span></a>
     </div>
   </header>
 
@@ -547,7 +752,7 @@
       <div class="panel" id="drillview">
         <div class="panel-h">
           <span class="dot ok" id="drilldot"></span>
-          <span class="htitle" id="drilltitle">—</span>
+          <span class="htitle" id="drilltitle">—</span><span class="hlabel">Drill-in</span>
           <span class="hmeta" id="drillsub"></span>
         </div>
         <div class="panel-b">
@@ -565,7 +770,9 @@
     <!-- ============ RIGHT: FLEET INBOX + DOCK + ROSTER ============ -->
     <aside class="col">
       <div id="questionsview">
-        <div class="section-head"><span class="eyebrow">Fleet Inbox <span class="count" id="qbadge"></span></span></div>
+        <!-- P2.1 (mockup fidelity): ANSWER ALL submits every open card's selected option in one go —
+             the same second-press CONFIRM rule as a single high / GO-bearing answer; hidden at 0. -->
+        <div class="section-head inbox-head"><span class="eyebrow">Fleet Inbox <span class="count" id="qbadge"></span></span><button class="answerall" id="answerall" type="button" hidden>Answer all ▸</button></div>
         <div id="qlist"></div>
       </div>
 
@@ -633,7 +840,9 @@
     <div class="lc-brand">NOSTROMO</div>
     <div class="lc-cap bot"></div>
   </nav>
-  <footer id="lcars-foot"><span>NOSTROMO FLAG BRIDGE</span><span class="sp"></span><span class="sub">FLEET CONSOLE · LCARS</span></footer>
+  <!-- P2.1 (5): the ribbon's left side — STARDATE (derived from the clock, ticks each minute) ·
+       ● ONLINE (fleet-online state, mirrors #onlinepill) — then the wordmark on the right. -->
+  <footer id="lcars-foot"><span class="stardate" id="stardate">STARDATE —</span><span class="online dark" id="footonline"><span class="dot dark"></span> NO SHIPS</span><span class="sp"></span><span>NOSTROMO FLAG BRIDGE</span><span class="sub">· FLEET CONSOLE · LCARS</span></footer>
 
   <script src="/assets/xterm.js"></script>
   <script type="module" src="/assets/app.js"></script>

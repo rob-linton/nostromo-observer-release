@@ -17,8 +17,13 @@ export function defaultConsoleSettings() {
     heartbeat: true, // the [FLAG] heartbeat to fleet-inform
     reducedMotion: false, // the no-perpetual-animation lever
     theme: 'lcars',
+    // the SHIP drill's live-terminal grid: operator-chosen column count (1–4), persisted like
+    // the theme (the original bridge's COLS 1|2|3|4 control, restored 2026-09-06)
+    termCols: 2,
   };
 }
+
+export const TERM_COLS = { min: 1, max: 4, default: 2 };
 
 export class SettingsModel {
   constructor(state = {}) {
@@ -80,6 +85,15 @@ export class SettingsModel {
   setTheme(theme) {
     if (!THEMES.includes(theme)) return { ok: false, reason: 'unknown theme' };
     this.console.theme = theme;
+    return { ok: true };
+  }
+  /** The drill's terminal-grid column count (1–4). */
+  setTermCols(n) {
+    const v = Math.round(Number(n));
+    if (!Number.isFinite(v) || v < TERM_COLS.min || v > TERM_COLS.max) {
+      return { ok: false, reason: `columns must be ${TERM_COLS.min}–${TERM_COLS.max}` };
+    }
+    this.console.termCols = v;
     return { ok: true };
   }
 

@@ -15,6 +15,18 @@ test('defaults: view-safe, 5-min arm, XO confirm on, LCARS theme (operator order
   assert.deepEqual([...THEMES].sort(), ['crt', 'dark', 'lcars', 'light'], 'all four themes stay selectable');
 });
 
+test('the drill terminal grid remembers its column count (1–4, default 2), like the theme', () => {
+  const s = new SettingsModel({});
+  assert.equal(s.console.termCols, 2, 'default two columns (the original bridge default)');
+  assert.deepEqual(s.setTermCols(3), { ok: true });
+  assert.equal(s.console.termCols, 3);
+  assert.equal(s.setTermCols(0).ok, false);
+  assert.equal(s.setTermCols(5).ok, false);
+  assert.equal(s.setTermCols('x').ok, false);
+  assert.equal(s.console.termCols, 3, 'a rejected value leaves the setting alone');
+  assert.equal(new SettingsModel(JSON.parse(JSON.stringify(s.toJSON()))).console.termCols, 3, 'persists through toJSON');
+});
+
 test('a persisted theme always wins over the lcars default (existing users keep their choice)', () => {
   const s = new SettingsModel({ console: { theme: 'crt' } });
   assert.equal(s.console.theme, 'crt');

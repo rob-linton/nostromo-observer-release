@@ -40,6 +40,20 @@ const WIDTHS = arg('--widths', '1680,1180,900,625,390').split(',').map(Number);
 const THEMES = arg('--themes', 'lcars,crt').split(',');
 const STATES = arg('--states', 'empty,populated,stress').split(',');
 const NOFONTS = argv.includes('--nofonts');
+// --mockup: render PLANS/…/flag-bridge-console-lcars-mockup.html (served from the repo root) at the
+//   same widths, screenshots only — the render-vs-render half of the mockup diff.
+// --live URL: log in to a RUNNING console (FLAGBRIDGE_PASS from the env) and render it as-is (no
+//   fetch override — a real docked ship's live ptys); screenshots + the overflow measure.
+// --termcols N: pre-seed the persisted settings (localStorage) so the drill grid renders N columns.
+// --eval EXPR: after the first render of each state, evaluate EXPR in the page and print the
+//   JSON result (a measurement hook — e.g. what text a rendered tile actually exposes).
+const EVAL = arg('--eval', '');
+const EVAL_DELAY = Number(arg('--eval-delay', '400')) || 0;
+const MOCKUP = argv.includes('--mockup');
+const LIVE = arg('--live', '');
+const TERMCOLS = Number(arg('--termcols', '0')) || 0;
+const REPO = resolve(VIEWER, '..', '..');
+const MOCKUP_PAGE = '/PLANS/nostromo-flag-bridge/design/flag-bridge-console-lcars-mockup.html';
 
 // ------------------------------------------------------------------ static server
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.woff': 'font/woff', '.png': 'image/png', '.json': 'application/json' };
@@ -47,7 +61,9 @@ function serveViewer(port) {
   const srv = createHttp((req, res) => {
     let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
     if (p === '/' || p === '/index.html') p = '/index.html';
-    const f = resolve(VIEWER, '.' + p);
+    // --mockup serves the REPO root (the mockup lives under PLANS/); otherwise the viewer dir
+    const ROOT = MOCKUP ? REPO : VIEWER;
+    const f = resolve(ROOT, '.' + p);
     // --nofonts: serve an EMPTY fonts.css so the display face falls back (Antonio → system-ui) —
     // the widest face the rail/sweep pills can ever be asked to fit.
     if (NOFONTS && p === '/assets/fonts.css') {
@@ -55,7 +71,7 @@ function serveViewer(port) {
       res.end('/* fonts disabled by --nofonts */');
       return;
     }
-    if (!f.startsWith(VIEWER) || !existsSync(f)) {
+    if (!f.startsWith(ROOT) || !existsSync(f)) {
       res.writeHead(404, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, status: 404, error: 'not found' }));
       return;
@@ -212,7 +228,7 @@ function fleets(state) {
   ];
   const detail = {};
   for (const s of ships) {
-    const panes = s.crew ? [0, 1, 2].slice(0, s.crew).map((k) => ({ id: `p-${k}`, label: L(k ? `w${k}` : 'xo', k ? `worker-${k}-sampleproject-clone-long-label` : 'controller-xo'), role: k ? 'worker' : 'controller', topic: L(k ? 'building the PR' : 'orchestrating', 'building the flagbridge console P2 registration screen and the label-overrun sweep across every tier'), model: L('Opus 4.8', 'Claude Fable 5.1 (1M context) ultracode'), ready: true, connected: true, paused: false })) : [];
+    const panes = s.crew ? [0, 1, 2].slice(0, s.crew).map((k) => ({ id: `p-${k}`, label: L(k ? `w${k}` : 'xo', k ? `worker-${k}-sampleproject-clone-long-label` : 'controller-xo'), role: k ? 'worker' : 'controller', topic: L(k ? 'building the PR' : 'orchestrating', 'building the flagbridge console P2 registration screen and the label-overrun sweep across every tier'), model: L('Opus 4.8', 'Claude Fable 5.1 (1M context) ultracode'), ready: true, connected: true, paused: false, headless: k > 0, cols: 120, rows: 30 })) : [];
     detail[s.instance_id] = {
       ...s,
       scope: 'control',
@@ -228,6 +244,21 @@ function fleets(state) {
 /** Installed before app.js runs: /api/* → synthetic JSON (repeat polls return identical data,
  *  so the keyed reconcile leaves the DOM alone); the pane WS is stubbed shut. */
 function initScript(P) {
+  // --termcols: the persisted column choice (settings.mjs reads this key) before app.js boots
+  if (P.termCols) {
+    try {
+      const k = 'nostromo-flag-settings';
+      const cur = JSON.parse(localStorage.getItem(k) || '{}');
+      cur.console = { ...(cur.console || {}), termCols: P.termCols };
+      localStorage.setItem(k, JSON.stringify(cur));
+    } catch (_) {
+      /* storage unavailable */
+    }
+  }
+  if (P.live) {
+    window.__auditInstalled = true;
+    return; // a LIVE console: no override, no stubbed sockets — the real thing
+  }
   const real = window.fetch.bind(window);
   const json = (obj, status = 200) => Promise.resolve(new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } }));
   window.fetch = (url, opts) => {
@@ -298,7 +329,9 @@ function measure(ctx) {
     const exemptX = el.hasAttribute('data-scroll') || el.closest('[data-scroll]');
     // a DESIGNED scroller (the docking command) must not actually be scrolling — if it is, the
     // command is cut off behind a scrollbar the operator may not see (review-measured at 901–1540px)
-    if (el.hasAttribute('data-scroll') && el.scrollWidth > el.clientWidth + 1) out.push({ kind: 'clipped', sel: selOf(el), text: textOf(el), detail: `designed scroller is scrolling: ${el.scrollWidth}>${el.clientWidth}px (the text is cut off)` });
+    // (data-scroll="term" — a terminal tile — may legitimately scroll when the operator picks more
+    // columns than its pty fits at the 5px minimum font; that is the designed fallback, not a cut)
+    if (el.getAttribute('data-scroll') === 'x' && el.scrollWidth > el.clientWidth + 1) out.push({ kind: 'clipped', sel: selOf(el), text: textOf(el), detail: `designed scroller is scrolling: ${el.scrollWidth}>${el.clientWidth}px (the text is cut off)` });
     const ox = st.overflowX;
     const oy = st.overflowY;
     const clipX = (ox === 'hidden' || ox === 'clip') && el.scrollWidth > el.clientWidth + 1;
@@ -465,19 +498,35 @@ async function main() {
   const all = [];
   try {
     const browser = await Cdp.connect(launched.version.webSocketDebuggerUrl);
-    for (const state of STATES) {
-      const P = fleets(state);
+    // --mockup / --live render ONE page (the mockup file, or the running console) — no synthetic
+    // fleet; the "state" is whatever that page shows
+    const states = MOCKUP ? ['mockup'] : LIVE ? ['live'] : STATES;
+    for (const state of states) {
+      const P = MOCKUP ? { termCols: TERMCOLS } : LIVE ? { live: true, termCols: TERMCOLS } : { ...fleets(state), termCols: TERMCOLS };
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
       const { sessionId: S } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
       await browser.send('Page.enable', {}, S);
       await browser.send('Runtime.enable', {}, S);
-      await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScript.toString()})(${JSON.stringify(P)})` }, S);
+      if (!MOCKUP) await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScript.toString()})(${JSON.stringify(P)})` }, S);
       await browser.send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false }, S);
-      await navigate(browser, S, `http://127.0.0.1:${httpPort}/`);
-      const ready = state === 'empty' ? "!!document.querySelector('#wall .wall-empty')" : `document.querySelectorAll('#wall .ship').length===${P.fleet.ships.length} && document.querySelectorAll('#qlist .qcard').length===${P.questions.questions.length} && !!document.querySelector('#drillfeeds .feed')`;
-      await waitFor(browser, S, `!!window.__auditInstalled && (${ready})`, 15000, `${state}: first render`);
+      if (LIVE) {
+        // log in INSIDE the browser (the cookie never leaves it); the password comes from the env
+        const pw = process.env.FLAGBRIDGE_PASS || '';
+        if (!pw) throw new Error('--live needs FLAGBRIDGE_PASS in the environment');
+        await navigate(browser, S, `${LIVE.replace(/\/$/, '')}/login`);
+        const ok = await evalIn(browser, S, `fetch('/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:${JSON.stringify(pw)}})}).then(r=>r.ok)`, true);
+        if (ok !== true) throw new Error('--live: login refused');
+        await navigate(browser, S, `${LIVE.replace(/\/$/, '')}/`);
+      } else if (MOCKUP) {
+        await navigate(browser, S, `http://127.0.0.1:${httpPort}${MOCKUP_PAGE}`);
+      } else {
+        await navigate(browser, S, `http://127.0.0.1:${httpPort}/`);
+      }
+      const ready = MOCKUP ? "!!document.querySelector('#wall')" : LIVE ? "!!document.querySelector('#wall .ship, #wall .wall-empty')" : state === 'empty' ? "!!document.querySelector('#wall .wall-empty')" : `document.querySelectorAll('#wall .ship').length===${P.fleet.ships.length} && document.querySelectorAll('#qlist .qcard').length===${P.questions.questions.length} && !!document.querySelector('#drillfeeds .feed')`;
+      await waitFor(browser, S, MOCKUP ? ready : `!!window.__auditInstalled && (${ready})`, 15000, `${state}: first render`);
+      if (LIVE) await sleep(2500); // let the live tiles connect + paint real pty output
       // answer the free-text card once per state so `ANSWERED · <long token>` is measured on every tier
-      if (state !== 'empty') {
+      if (!MOCKUP && !LIVE && state !== 'empty') {
         const ans = await evalIn(browser, S, `(${answerCheck.toString()})()`, true);
         for (const f of ans) all.push({ ...f, tier: `*/*/${state}` });
         if (ans.length) console.log(`  ${state.padEnd(9)} answer-flow: ${ans.map((f) => f.detail).join('; ')}`);
@@ -488,6 +537,19 @@ async function main() {
           const mobile = width === 390;
           await browser.send('Emulation.setDeviceMetricsOverride', { width, height: mobile ? 844 : 1050, deviceScaleFactor: 1, mobile }, S);
           await evalIn(browser, S, 'new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(r,80))))', true);
+          if (EVAL) {
+            // the measurement hook runs AT THIS TIER (after its settle), never at the initial render
+            await sleep(EVAL_DELAY);
+            const v = await evalIn(browser, S, `(async () => { const r = (${EVAL}); return JSON.stringify(await r); })()`, true);
+            console.log(`  ${state.padEnd(9)} ${theme.padEnd(5)} ${String(width).padStart(4)}px eval → ${String(v).slice(0, 1200)}`);
+          }
+          if (MOCKUP) {
+            // screenshots only — the mockup is the reference, not the thing under test
+            const shot = await browser.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true }, S);
+            writeFileSync(join(OUT, `${LABEL}-mockup-${theme}-${width}.png`), Buffer.from(shot.data, 'base64'));
+            console.log(`  mockup    ${theme.padEnd(5)} ${String(width).padStart(4)}px  rendered`);
+            continue;
+          }
           const { scanned, findings } = await evalIn(browser, S, `(${measure.toString()})(${JSON.stringify({ width, theme, state })})`);
           // a "clean" verdict over a page that was not there is no verdict — fail loudly
           if (!(scanned >= 50)) throw new Error(`${theme}/${width}/${state}: only ${scanned} visible elements scanned — the page did not render (vacuous run)`);

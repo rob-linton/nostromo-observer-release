@@ -92,6 +92,7 @@ let controlBuiltFor = null;
 let shipTerm = null;
 let shipWs = null;
 let shipViewFor = null;
+let shipPaneKey = ''; // the pane-id set the tile grid was built for
 // (a) keyed reconcile state
 const wallEls = new Map(); // instance_id -> {hash, el}
 let wallOrder = '';
@@ -121,12 +122,28 @@ function saveSettings() {
     /* private mode / quota */
   }
 }
+const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark' };
 function applySettings() {
   const c = settings.console;
   // LCARS is the default (operator order 2026-09-06); an unknown persisted value falls back to it.
-  document.documentElement.dataset.theme = THEMES.includes(c.theme) ? c.theme : 'lcars';
+  const theme = THEMES.includes(c.theme) ? c.theme : 'lcars';
+  document.documentElement.dataset.theme = theme;
   document.body.classList.toggle('reduced-motion', !!c.reducedMotion);
   document.body.classList.toggle('read-only', !!c.globalReadOnly);
+  // P2.1: the sweep's ◱ THEME pill always shows the CURRENT theme name
+  const tn = document.getElementById('themename');
+  if (tn) tn.textContent = theme.toUpperCase();
+  const tt = document.getElementById('themetoggle');
+  if (tt) tt.title = `Theme: ${THEME_LABELS[theme] || theme} — click to cycle`;
+  const sel = document.getElementById('setTheme');
+  if (sel && sel.value !== theme) sel.value = theme;
+}
+// P2.1 (mockup fidelity): one click cycles the theme in the sweep itself and persists it.
+function cycleTheme() {
+  const i = THEMES.indexOf(settings.console.theme);
+  settings.setTheme(THEMES[(i + 1) % THEMES.length]);
+  saveSettings();
+  applySettings();
 }
 const reducedMotion = () =>
   !!settings.console.reducedMotion || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -140,7 +157,7 @@ function renderLink() {
   const age = link.lastOk ? Math.max(0, Math.round((Date.now() - link.lastOk) / 1000)) : null;
   let st = link.state;
   if (st === 'live' && age != null && age >= STALE_AFTER_S) st = 'stale';
-  pill.className = `pill-btn ${st}`;
+  pill.className = `pill-btn sw-pill ${st}`; // keep .sw-pill (the mockup's sweep-pill class)
   badge.textContent =
     st === 'live'
       ? `LIVE · updated ${age ?? 0}s ago`
@@ -162,6 +179,42 @@ function markLinkFail(err) {
   link.state = 'lost';
   link.error = err || '';
   renderLink();
+}
+
+// ============ P2.1 (1)+(5): fleet-online pill + footer, STARDATE ============
+// ● ONLINE reflects the FLEET (all docked ships online → ONLINE · n/N; some → DEGRADED; none →
+// OFFLINE; no ships → NO SHIPS) — distinct from #linkpill, this console's own link liveness.
+function renderFleetOnline(total, online) {
+  // the mockup's ● ONLINE pill: the word stays ONLINE (it names the readout), the count says how
+  // many are, and the dot's hue says whether that is all (ok) / some (warn) / none (crit)
+  let cls;
+  if (!total) cls = 'dark';
+  else if (online === total) cls = 'ok';
+  else if (online > 0) cls = 'warn';
+  else cls = 'crit';
+  const txt = total ? `ONLINE · ${online}/${total}` : 'ONLINE · 0 SHIPS';
+  const pill = document.getElementById('onlinepill');
+  const t = document.getElementById('onlinetext');
+  if (pill) pill.className = `pill-btn sw-pill fleet ${cls}`; // keep .sw-pill (the mockup's sweep-pill class)
+  if (t) t.textContent = txt;
+  if (pill) pill.title = total ? `${online} of ${total} docked ships online` : 'no ships docked';
+  const foot = document.getElementById('footonline');
+  if (foot) {
+    foot.className = `online ${cls}`;
+    foot.innerHTML = `<span class="dot ${cls}"></span> ${esc(txt)}`;
+  }
+}
+// STARDATE: (year − 1947) × 1000 + the fraction of the year × 1000 — 2026-09-06 → 79681.7,
+// the mockup's "79xxx.x" shape, ticking as the clock moves.
+function stardate(d = new Date()) {
+  const start = new Date(d.getFullYear(), 0, 1);
+  const end = new Date(d.getFullYear() + 1, 0, 1);
+  const frac = (d - start) / (end - start);
+  return ((d.getFullYear() - 1947) * 1000 + frac * 1000).toFixed(1);
+}
+function renderStardate() {
+  const el = document.getElementById('stardate');
+  if (el) el.textContent = `STARDATE ${stardate()}`;
 }
 
 // ============ FLEET WALL — (V10) ranking-shape mapping + labelled attention groups ============
@@ -194,29 +247,65 @@ const GROUPS = [
   ['dark', 'DARK'],
 ];
 
+// P2.1 mockup fidelity: the card's hue family — ONLINE (blue) · ACTIVE (orange: an online ship
+// whose XO is working) · STALE (gold) · DARK (grey-violet). Drives the 14px stripe + the state tag.
+const STATE_LABEL = { online: 'Online', active: 'Active', stale: 'Stale', dark: 'Dark' };
+function cardStateOf(s) {
+  const card = s._hc.card;
+  if (card === 'online') return String(s.xo || '').toLowerCase() === 'busy' ? 'active' : 'online';
+  if (card === 'stale') return 'stale';
+  return 'dark';
+}
+function fmtAge(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min}m`;
+  const h = Math.floor(min / 60);
+  return `${h}h ${min % 60}m`;
+}
+// the SEGMENTED DoD meter (mockup): one segment per DoD item (capped at 12 segments, scaled)
+function meterHtml(done, total, label) {
+  const segs = total ? Math.max(1, Math.min(12, total)) : 6;
+  const on = total ? Math.round((Math.min(done || 0, total) / total) * segs) : 0;
+  let h = `<div class="meter" role="img" aria-label="${esc(label)}">`;
+  for (let i = 0; i < segs; i++) h += `<span class="seg${i < on ? ' on' : ''}"></span>`;
+  return `${h}<span class="lab tnum">${esc(label)}</span></div>`;
+}
+function linkBadge(s) {
+  const k = s._hc.kind;
+  if (k === 'Online') return '<span class="linkb live"><span class="dot ok"></span>LIVE</span>';
+  if (k === 'Degraded') return `<span class="linkb stale"><span class="dot warn"></span>STALE${typeof s.summaryAgeMs === 'number' ? ' · ' + esc(fmtAge(s.summaryAgeMs)) : ''}</span>`;
+  if (k === 'Unpaired') return '<span class="linkb lost"><span class="dot crit"></span>UNPAIRED</span>';
+  return '<span class="linkb lost"><span class="dot crit"></span>LINK LOST</span>';
+}
 function shipCardHtml(s) {
-  const hc = s._hc;
-  const dark = hc.card === 'dark';
+  const st = cardStateOf(s);
+  const dark = st === 'dark';
   const pill = planPill(s.plan, dark);
-  const { dod, steps, pct } = planProgress(s);
+  const { dod, steps } = planProgress(s);
   const missionPlain = s.identified ? (s.plan ? s.plan.name || 'NO PLAN LOADED' : 'awaiting a MASTER_PLAN') : 'awaiting first XO report';
   const q = s.openQuestions;
-  const dodTxt = dod ? `${dod.done ?? 0}/${dod.total ?? 0}` : '—';
+  const dodLab = dod ? `DoD ${dod.done ?? 0}/${dod.total ?? 0}` : 'DoD —';
   const stepsTxt = steps ? fmtBar(progressBar(steps.shipped ?? steps.done, steps.total)) : '—';
+  const call = s.identified ? esc(shipLabel(s)) : `Unidentified<span class="id6">· ${esc(id6(s.instance_id))}</span>`;
+  const tag = s.identified ? `<span class="state-tag ${st}">${STATE_LABEL[st]}</span>` : '<span class="state-tag none">No plan</span>';
+  const prov = !s.identified ? `docked · ${esc(s.endpoint || '')}` : dark ? `last known · ${esc(s.login_host || s.endpoint || '')}` : esc(s.login_host || s.endpoint || '');
   // P2 overrun sweep: the mission is a 2-line clamp WITH the full text as its title; the footer
   // text sits in a .fmeta span (min-width:0 + overflow-wrap) so a long login@host wraps in-card.
   return (
-    `<div class="top"><span class="dot ${hc.dot}"></span><span class="call" title="${esc(displayName(s))}">${esc(displayName(s))}</span>` +
+    `<div class="stripe" aria-hidden="true"></div>` +
+    `<div class="top"><span class="call" title="${esc(displayName(s))}">${call}</span>${tag}` +
     `<span class="xo">XO ${esc(s.xo || '—')}</span>${q ? `<span class="qbadge">⚑ ${q}</span>` : ''}</div>` +
     `<div class="mission" title="${esc(missionPlain)}">${esc(missionPlain)}</div>` +
-    `<div class="staterow"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
-    `<span class="dodbar"><i style="width:${pct}%"></i></span><span class="tnum dodtxt">${esc(dodTxt)}</span></div>` +
-    `<div class="metrics"><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span></div>` +
-    `<div class="foot"><span class="dot ${hc.dot}" style="width:6px;height:6px"></span><span class="fmeta">${s.identified ? esc(hc.label) : '<span class="notrep">XO not reported yet</span>'} · ${esc(s.login_host || s.endpoint || '')}</span></div>`
+    meterHtml(dod ? dod.done : 0, dod ? dod.total : 0, dodLab) +
+    `<div class="metrics"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span><span>fresh <b class="tnum">${esc(fmtAge(s.summaryAgeMs))}</b></span></div>` +
+    `<div class="foot">${linkBadge(s)}<span class="fmeta">${s.identified ? '' : '<span class="notrep">XO not reported yet · </span>'}${prov}</span></div>`
   );
 }
 function shipCardHash(s) {
-  return JSON.stringify([s._hc.card, s.xo, s.openQuestions, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname]);
+  return JSON.stringify([cardStateOf(s), s._hc.kind, s.xo, s.openQuestions, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname, typeof s.summaryAgeMs === 'number' ? Math.round(s.summaryAgeMs / 1000) : null]);
 }
 
 // The REAL ship-side docking-code command (ux-spec §4.1 — never invented): DEPLOY.md:274-275
@@ -252,9 +341,10 @@ function wallEmptyHtml() {
 function renderDrillEmpty(msg) {
   teardownShipTerminal();
   shipViewFor = null;
+  shipPaneKey = '';
   controlBuiltFor = null;
   lastShipDetail = null;
-  crewHash = subHash = feedHash = '';
+  crewHash = subHash = feedHash = cascadeHash = '';
   document.getElementById('drilldot').className = 'dot dark';
   document.getElementById('drilltitle').textContent = 'SHIP · NONE SELECTED';
   // first run: the hint lives in the header row too, because body.no-ships collapses the panel
@@ -278,6 +368,7 @@ function pickAutoSelect(ranked) {
 
 function renderFleet(data) {
   const ranked = rankFleet((data.ships || []).map(toRankShape));
+  lastRanked = ranked; // the drill's ROSTER · N NODES cascade reads the fleet from here
 
   let online = 0,
     stale = 0,
@@ -297,6 +388,9 @@ function renderFleet(data) {
       (openq ? `<span class="chip"><span class="qbadge">⚑ ${openq}</span> <span class="lbl">open</span></span>` : '')
     : `<span class="chip"><span class="dot dark"></span><b>NO SHIPS DOCKED</b></span>`;
   document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
+  // P2.1 (1)+(5): the sweep's ● ONLINE pill and the footer's ● ONLINE mirror the FLEET-online state
+  // (distinct from #linkpill, which is this console's own link liveness)
+  renderFleetOnline(ranked.length, online);
 
   const wall = document.getElementById('wall');
   // P2 first run: body.no-ships demotes the empty Inbox / Ship / Fleet Link panels to compact rows
@@ -358,7 +452,7 @@ function renderFleet(data) {
         rec.el.innerHTML = shipCardHtml(s);
         rec.hash = hash;
       }
-      rec.el.className = `ship ${s._hc.card}${s.identified ? '' : ' unid'}${id === selectedShip ? ' sel' : ''}`;
+      rec.el.className = `ship ${cardStateOf(s)}${s.identified ? '' : ' unid'}${id === selectedShip ? ' sel' : ''}`;
       rec.el.setAttribute('aria-pressed', id === selectedShip ? 'true' : 'false');
       desired.push(rec.el);
     }
@@ -377,13 +471,59 @@ function renderFleet(data) {
     wallOrder = order;
   }
 
+  // the mockup's FLEET LINK rows: RDY · 6s / STALE · 41m / LINK LOST · 2h 10m / UNIDENTIFIED · 40 s
+  const linkWord = (s) => (!s.identified ? 'UNIDENTIFIED' : s._hc.card === 'online' ? 'RDY' : s._hc.card === 'stale' ? 'STALE' : s._hc.kind === 'Unpaired' ? 'UNPAIRED' : 'LINK LOST');
   document.getElementById('rosterlist').innerHTML = ranked
-    .map((s) => `<li><span class="dot ${s._hc.dot}"></span><span class="rname">${esc(displayName(s))}</span><span class="rmeta">${esc(s._hc.label)} · ${esc(s.xo || '')}</span></li>`)
+    .map((s) => `<li><span class="dot ${s._hc.dot}"></span><span class="rname">${esc(displayName(s))}</span><span class="rmeta">${esc(linkWord(s))} · ${esc(fmtAge(s.summaryAgeMs))}</span></li>`)
     .join('');
 
   if (!selectedShip || !ranked.some((s) => s.instance_id === selectedShip)) {
     const pick = pickAutoSelect(ranked);
     if (pick) selectShip(pick);
+  }
+}
+
+// ============ D3 / D4 / D6 — the drill's DATA CASCADE beside the LIVE FEED (mockup) ============
+// ROSTER · N NODES (the fleet, RDY / STALE / LOST + age) · BUS THROUGHPUT (events in the last
+// hour, 10 segments, full at 10 — the term sidebar's convention) · TRAFFIC (kind + summary).
+let cascadeHash = '';
+let lastRanked = [];
+function busTs(ev) {
+  const o = ev && typeof ev === 'object' ? ev : {};
+  for (const k of ['ts_ms', 'at_ms', 'ts', 'at', 'time']) {
+    const v = o[k];
+    if (typeof v === 'number') return v > 1e12 ? v : v * 1000;
+    if (typeof v === 'string' && /^\d{4}-/.test(v)) {
+      const t = Date.parse(v);
+      if (!Number.isNaN(t)) return t;
+    }
+  }
+  return null;
+}
+function renderCascade(ship) {
+  const el = document.getElementById('drillcascade');
+  if (!el) return;
+  const rows = lastRanked
+    .map((s) => {
+      const chip = s._hc.card === 'online' ? ['online', 'RDY'] : s._hc.card === 'stale' ? ['stale', 'STALE'] : ['dark', 'LOST'];
+      return `<div class="crow${s.instance_id === ship.instance_id ? ' me' : ''}"><span class="nm">${esc(displayName(s))}</span><span class="chip ${chip[0]}">${chip[1]}</span><span class="st tnum">${esc(fmtAge(s.summaryAgeMs))}</span></div>`;
+    })
+    .join('');
+  const bus = Array.isArray(ship.bus) ? ship.bus : [];
+  const now = Date.now();
+  const stamped = bus.map(busTs).filter((t) => t != null);
+  const perHour = stamped.length ? stamped.filter((t) => now - t <= 3600e3).length : bus.length;
+  let segs = '';
+  for (let i = 0; i < 10; i++) segs += `<i${i < Math.min(10, perHour) ? ' class="on"' : ''}></i>`;
+  const traffic = trafficModel(bus).rows.slice(-4).reverse();
+  const tlog = traffic.length ? traffic.map((r) => `<b>${esc(r.kind)}</b>  ${esc(r.summary || (r.from ? `${r.from}${r.to ? '→' + r.to : ''}` : ''))}`).join('<br>') : '<span class="feedempty">no traffic yet</span>';
+  const html =
+    `<div class="casc-h">Roster · ${lastRanked.length} node${lastRanked.length === 1 ? '' : 's'}</div>${rows || '<div class="feedempty">no ships docked</div>'}` +
+    `<div class="casc-h">Bus throughput</div><div class="barmeter" role="img" aria-label="${perHour} bus events in the last hour"><div class="bg">${segs}</div><span class="lb tnum">${String(perHour).padStart(2, '0')}/h</span></div>` +
+    `<div class="casc-h">Traffic</div><div class="tlog">${tlog}</div>`;
+  if (html !== cascadeHash) {
+    el.innerHTML = html;
+    cascadeHash = html;
   }
 }
 
@@ -440,20 +580,31 @@ async function selectShip(id) {
       ? `<span class="plan-pill ${pill.cls}">${esc(pill.label)}</span>` +
         (m.sha ? `<span>${esc(String(m.sha).slice(0, 8))}</span>` : '') +
         `<span>DoD <b>${esc(fmtBar(m.dod))}</b></span><span>steps <b>${esc(fmtBar(m.steps))}</b></span>` +
-        `<span style="color:var(--ok)">● ${esc(m.freshness ?? 'fresh')}</span>`
+        `<span style="color:var(--ok)">● fresh ${esc(m.freshness || '—')}</span>`
       : `<span class="plan-pill none">No plan loaded</span><span>${esc(m.notice || '')}</span><span>${esc(ship.health || '')} · XO ${esc(ship.xo || '')}</span>`;
   if (subHtml !== subHash) {
     document.getElementById('drillsub').innerHTML = subHtml;
     subHash = subHtml;
   }
 
+  // D2: pane + TOPIC + MODEL badge. The topic comes from the pane itself, else from the
+  // ship summary's workers[] (matched by label — the XO's own topic line), else the role word.
+  const workers = (ship.summary && Array.isArray(ship.summary.workers) ? ship.summary.workers : []);
+  const topicOf = (p) => {
+    if (p.topic) return p.topic;
+    const w = workers.find((x) => x && x.label === p.label);
+    if (w && (w.topic || w.current_step)) return [w.topic, w.current_step].filter(Boolean).join(' · ');
+    return roleDisplay(p.role);
+  };
   const crewHtml =
     `<div class="crew-row">` +
     (panes
       .map((p) => {
         const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
-        const what = p.topic || roleDisplay(p.role);
-        return `<div class="crew"><span class="dot ${st}" style="width:7px;height:7px"></span><span class="cname">${esc(p.label || p.id || '')}</span><span class="cwhat" title="${esc(what)}">${esc(what)}</span>${p.model ? `<span class="cmodel">${esc(p.model)}</span>` : ''}</div>`;
+        const what = topicOf(p);
+        // the mockup's chip anatomy: .cn node · .cw topic · .cm model (a ship that reports no
+        // model shows "?" rather than dropping the badge)
+        return `<div class="crew"><span class="dot ${st}" style="width:7px;height:7px"></span><span class="cn">${esc(p.label || p.id || '')}</span><span class="cw" title="${esc(what)}">${esc(what)}</span><span class="cm" title="model">${esc(p.model || '?')}</span></div>`;
       })
       .join('') || '<span class="feedempty">no crew reported yet — the roster fills in with the XO\'s first report</span>') +
     `</div>`;
@@ -462,10 +613,22 @@ async function selectShip(id) {
     crewHash = crewHtml;
   }
 
-  if (shipViewFor !== id || (panes.length && !document.getElementById('shipterm'))) {
+  // rebuild the tile grid when the ship changes OR its pane set changes (a new crew pane, a
+  // pane gone); otherwise the tiles (and their sockets) persist across polls
+  const paneKey = panes.map((p) => p.id).join('|');
+  if (shipViewFor !== id || paneKey !== shipPaneKey) {
     buildShipView(id, ship);
     shipViewFor = id;
+    shipPaneKey = paneKey;
   }
+  renderCascade(ship);
+  // S11 clients bar — who is on this bridge: THIS console, plus every console the wire reports
+  // actively holding a pane (`console_active_by`). (The ship's full paired-consoles list needs
+  // a console API — flagged, not faked.)
+  const others = [...new Set(panes.map((p) => p.console_active_by).filter((x) => x && String(x).trim()))];
+  const clientsHtml = `<span class="client-box me" title="this console">◈ this console</span>${others.map((c) => `<span class="client-box" title="active on a pane">${esc(String(c))}</span>`).join('')}`;
+  const cb = document.getElementById('clients');
+  if (cb && cb.innerHTML !== clientsHtml) cb.innerHTML = clientsHtml;
   if (controlBuiltFor !== id) {
     armState = new ArmState();
     buildControlPanel(id, ship);
@@ -476,10 +639,23 @@ async function selectShip(id) {
   const shownAct = act.rows.slice(-VISIBLE_ACTIVITY).reverse();
   const traffic = trafficModel(ship.bus || []);
   const shownBus = traffic.rows.slice(-VISIBLE_BUS).reverse();
+  // S14 in the feed too: a headless pane's activity line is an NDJSON event — project it to the
+  // same readable line the tiles use (▸ text · ⚙ tool · ↳ tool_result), never raw JSON
+  const readable = (text) => {
+    const s = String(text || '').trim();
+    if (!/^\{"type"\s*:/.test(s)) return s;
+    try {
+      const out = ndjEventToLines(JSON.parse(s));
+      const plain = out.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r?\n$/, '').trim();
+      return plain || '·';
+    } catch (_) {
+      return s;
+    }
+  };
   const feedsHtml =
     `<div class="feeds">` +
     `<div class="feed"><div class="fh"><span>Activity</span><span>${act.count}</span></div>` +
-    `<div class="fb">${shownAct.length ? shownAct.map((r) => `<div class="actrow"><span class="actpane">${esc(r.pane)}</span> ${esc(r.text)}</div>`).join('') : '<div class="feedempty">no activity yet</div>'}</div></div>` +
+    `<div class="fb transcript">${shownAct.length ? shownAct.map((r) => `<div class="actrow"><span class="actpane">${esc(r.pane)}</span> ${esc(readable(r.text))}</div>`).join('') : '<div class="feedempty">no activity yet</div>'}</div></div>` +
     `<div class="feed"><div class="fh"><span>Traffic · Bus</span><span>${traffic.count}</span></div>` +
     `<div class="fb">${shownBus.length ? shownBus.map((r) => `<div class="busrow"><b>${esc(r.kind)}</b>${r.from ? ` · ${esc(r.from)}${r.to ? `→${esc(r.to)}` : ''}` : ''}${r.summary ? ` · ${esc(r.summary)}` : ''}</div>`).join('') : '<div class="feedempty">no bus traffic yet</div>'}</div></div>` +
     `</div>`;
@@ -524,6 +700,12 @@ function buildControlPanel(id, ship) {
     `<button class="ctlkey" data-key="enter" type="button" disabled>⏎</button>` +
     `<button class="ctlkey" data-key="esc" type="button" disabled>esc</button>` +
     `<button class="ctlkey" data-key="C-c" type="button" disabled>C-c</button></span>` +
+    // S10 QUICK KEYS (from the old bridge): one raw char into the pty, NO Enter — a real keypress
+    // for pickers / y-n prompts, not a pasted line. Same arm gate as SEND.
+    `<span class="qk-row" aria-label="quick keys">` +
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n'].map((ch) => `<button class="qk" data-char="${ch}" type="button" disabled title="send ${ch} (no Enter)">${ch}</button>`).join('') +
+    `<button class="qk" data-char=" " type="button" disabled title="send a space (no Enter)">␣</button>` +
+    `<button class="qk" data-char="\t" type="button" disabled title="send Tab (no Enter)">⇥</button></span>` +
     `<span id="ctlnote"></span>`;
 
   const targetSel = el.querySelector('#ctltarget');
@@ -532,6 +714,7 @@ function buildControlPanel(id, ship) {
   const sendBtn = el.querySelector('#ctlsend');
   const note = el.querySelector('#ctlnote');
   const keyBtns = [...el.querySelectorAll('.ctlkey')];
+  const qkBtns = [...el.querySelectorAll('.qk')];
   const paneRole = (pid) => (panes.find((p) => p.id === pid) || {}).role;
   const setNote = (msg, isErr) => {
     note.textContent = msg || '';
@@ -545,6 +728,7 @@ function buildControlPanel(id, ship) {
     armBtn.className = armed ? 'armed' : '';
     sendBtn.disabled = !armed;
     for (const b of keyBtns) b.disabled = !armed;
+    for (const b of qkBtns) b.disabled = !armed;
   };
   const arm = () => {
     armState.arm(Date.now());
@@ -561,6 +745,9 @@ function buildControlPanel(id, ship) {
     const r = armState.dropOnSwitch();
     if (r.armDropped) setNote('target changed — arm dropped, re-arm to send');
     refreshArm();
+    // the selected TILE follows the control target too (setActivePane only re-dispatches
+    // when the select's value differs, so the two never loop)
+    if (tiles.has(targetSel.value) && activePane !== targetSel.value) setActivePane(targetSel.value);
   });
 
   async function send(text, pressEnter) {
@@ -619,74 +806,298 @@ function buildControlPanel(id, ship) {
       setNote(!failed(res) ? `sent ${b.dataset.key}` : `refused: ${(res && res.error) || failText(res)}`, failed(res));
     });
   }
+  // S10: a quick key is ONE raw character with no Enter (a real keypress for a picker)
+  for (const b of qkBtns) b.addEventListener('click', () => send(b.dataset.char, false));
   refreshArm();
 }
 
-// ---- LIVE SHIP terminal ----
+// ---- LIVE SHIP terminal GRID (restored 2026-09-06 — the original bridge's signature view) ----
+// The ship's whole bridge at once: EVERY crew pane (controller + workers) is a live xterm TILE
+// with its own WebSocket to `/api/ships/:id/ws?pane=` (the console fans out the ship's per-pane
+// screen buffer: a `snap` replay, then live `out` frames). COLS 1|2|3|4 is operator-chosen and
+// persisted (settings.termCols); click a tile to SELECT it — ARM CONTROL / SEND retarget to it
+// while the grid stays visible; ⛶ zooms a tile to focus; the pane dropdown is the focused mode.
+// Tiles keep the ship's pty size (cols×rows from the roster) and scale their FONT to the column
+// (text shrinks, content never clips) — the bridge viewer's layout rule. Everything is disposed
+// on a ship switch (N terminals + N sockets never leak). Mechanics ported from
+// bridge/viewer/assets/app.js (per-pane xterm map, per-pane streaming NDJSON decoder, seq dedupe).
 function b64ToBytes(b64) {
   const bin = atob(b64 || '');
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
-function teardownShipTerminal() {
-  if (shipWs) {
-    try {
-      shipWs.close();
-    } catch (_) {
-      /* closing */
-    }
-    shipWs = null;
+const TERM_FONT = '"SF Mono", Menlo, monospace';
+const TERM_PX = 12;
+const TERM_MIN_PX = 6; // xterm's DOM renderer renders nothing at 5px (measured)
+const tiles = new Map(); // paneId -> {el, termEl, term, ws, sum, state, lastSeq, dec, ndjBuf, ro, closed, retry}
+window.__flagTiles = tiles; // read-only debug handle for the measured audit (tools/overflow-audit.mjs --eval)
+let tilesShip = null;
+let activePane = null;
+let zoomPane = null;
+let cellRatio = 0;
+function measureCellRatio() {
+  if (cellRatio) return cellRatio;
+  const c = document.createElement('canvas').getContext('2d');
+  c.font = `${TERM_PX}px ${TERM_FONT}`;
+  cellRatio = (c.measureText('W').width || 7.2) / TERM_PX;
+  return cellRatio;
+}
+function disposeTile(t) {
+  t.closed = true;
+  clearTimeout(t.retry);
+  try {
+    if (t.ro) t.ro.disconnect();
+  } catch (_) {
+    /* ignore */
   }
-  if (shipTerm) {
+  try {
+    if (t.ws) t.ws.close();
+  } catch (_) {
+    /* closing */
+  }
+  try {
+    if (t.term) t.term.dispose();
+  } catch (_) {
+    /* disposed */
+  }
+}
+/** Tear down EVERY tile (ship switch / no ship) — N terminals + N sockets released. */
+function teardownShipTerminal() {
+  for (const t of tiles.values()) disposeTile(t);
+  tiles.clear();
+  if (gridRo) {
+    gridRo.disconnect();
+    gridRo = null;
+  }
+  tilesShip = null;
+  activePane = null;
+  zoomPane = null;
+  shipTerm = null;
+  shipWs = null;
+}
+// headless (stream-json) panes: their bytes are NDJSON events, rendered as readable lines
+// (ported verbatim from bridge/viewer/assets/app.js ndjEventToLines / writeHeadless).
+// (every line is padded with a space either side — see the tile [init] note: xterm's DOM
+// renderer glues rows together in textContent, so a marker needs a whitespace boundary)
+function ndjEventToLines(v) {
+  const t = v.type;
+  if (t === 'system' && v.subtype === 'init') {
+    const sid = String(v.session_id || '').slice(0, 12);
+    return `\x1b[2m [init] session=${sid} model=${v.model || '?'} \x1b[0m\r\n`;
+  }
+  if (t === 'assistant') {
+    const c = v.message && v.message.content;
+    let text = '';
+    const tools = [];
+    if (typeof c === 'string') text = c;
+    else if (Array.isArray(c))
+      for (const b of c) {
+        if (b && b.type === 'text' && typeof b.text === 'string') text += b.text;
+        if (b && b.type === 'tool_use' && b.name) tools.push(b.name);
+      }
+    let out = '';
+    if (text.trim()) out += `\x1b[38;5;79m ▸ ${text.trim()} \x1b[0m\r\n`;
+    for (const tn of tools) out += `\x1b[2m  ⚙ ${tn} \x1b[0m\r\n`;
+    return out;
+  }
+  if (t === 'user') return `\x1b[2m  ↳ tool_result \x1b[0m\r\n`;
+  if (t === 'result') {
+    const ok = v.is_error ? '\x1b[31mERROR\x1b[0m' : '\x1b[32mok\x1b[0m';
+    const cost = (typeof v.total_cost_usd === 'number' ? v.total_cost_usd : 0).toFixed(4);
+    const tail = v.result ? ' — ' + String(v.result).slice(0, 80) : '';
+    return ` [result] ${ok} $${cost}${tail} \r\n`;
+  }
+  return ''; // stream_event / rate_limit_event / other → transcript noise, skip
+}
+function writeHeadless(t, bytes) {
+  // A PER-PANE streaming decoder — a shared one would splice a multi-byte UTF-8 char that
+  // straddles a frame boundary on one pane into another pane's stream.
+  if (!t.dec) t.dec = new TextDecoder();
+  t.ndjBuf = (t.ndjBuf || '') + t.dec.decode(bytes, { stream: true });
+  let idx;
+  while ((idx = t.ndjBuf.indexOf('\n')) >= 0) {
+    const line = t.ndjBuf.slice(0, idx).trim();
+    t.ndjBuf = t.ndjBuf.slice(idx + 1);
+    if (!line) continue;
+    let v;
     try {
-      shipTerm.dispose();
+      v = JSON.parse(line);
+    } catch (_) {
+      continue;
+    }
+    const out = ndjEventToLines(v);
+    if (out) t.term.write(out);
+  }
+}
+// S3 FOLLOW-LIVE (the operator's "terms autoscrolled"): while a tile follows, every frame ends
+// with scrollToBottom(); scrolling UP in a tile pauses following (history stays readable);
+// the tile's ⤓ button (or new output after a snap) resumes it. Per tile, like the old bridge.
+function followToLive(t) {
+  if (!t.follow || !t.term) return;
+  try {
+    t.term.scrollToBottom();
+  } catch (_) {
+    /* disposed */
+  }
+}
+function setFollow(t, on) {
+  t.follow = !!on;
+  const b = t.el.querySelector('.follow');
+  if (b) {
+    b.classList.toggle('on', t.follow);
+    b.title = t.follow ? 'Following live output (click to pause)' : 'Paused — click to follow live output';
+  }
+  if (t.follow) followToLive(t);
+}
+// S4 PAUSE (ported from the bridge): while paused, frames are BUFFERED per tile instead of
+// written, so the displayed screen freezes and history can be read without it scrolling; a
+// snap collapses a tile's buffer to itself; resume flushes every tile in order.
+let outputPaused = false;
+function pausedCount() {
+  let n = 0;
+  for (const t of tiles.values()) n += (t.pending || []).length;
+  return n;
+}
+function updatePauseUI() {
+  const b = document.getElementById('pause');
+  if (!b) return;
+  b.classList.toggle('on', outputPaused);
+  b.setAttribute('aria-pressed', outputPaused ? 'true' : 'false');
+  b.childNodes[0].textContent = outputPaused ? '▶ Resume' : '⏸ Pause';
+  const badge = document.getElementById('pausebadge');
+  if (badge) badge.textContent = outputPaused && pausedCount() ? String(pausedCount()) : '';
+}
+function setPaused(on) {
+  outputPaused = !!on;
+  if (!outputPaused) {
+    for (const t of tiles.values()) {
+      const q = t.pending || [];
+      t.pending = [];
+      for (const f of q) (f.t === 'snap' ? writeSnap : writeOut)(t, f.b64, f.seq);
+    }
+  }
+  updatePauseUI();
+}
+function writeSnap(t, b64, seq) {
+  t.term.reset();
+  if (t.sum.headless) {
+    t.ndjBuf = '';
+    t.dec = null;
+    writeHeadless(t, b64ToBytes(b64));
+  } else t.term.write(b64ToBytes(b64));
+  t.lastSeq = seq || 0;
+  followToLive(t);
+}
+function writeOut(t, b64, seq) {
+  if (seq != null && t.lastSeq != null && seq <= t.lastSeq) return;
+  if (t.sum.headless) writeHeadless(t, b64ToBytes(b64));
+  else t.term.write(b64ToBytes(b64));
+  if (seq != null) t.lastSeq = seq;
+  followToLive(t);
+}
+function applySnap(t, b64, seq) {
+  if (outputPaused) {
+    t.pending = [{ t: 'snap', b64, seq }]; // a snap supersedes everything buffered before it
+    updatePauseUI();
+    return;
+  }
+  writeSnap(t, b64, seq);
+}
+function applyOut(t, b64, seq) {
+  if (outputPaused) {
+    (t.pending = t.pending || []).push({ t: 'out', b64, seq });
+    updatePauseUI();
+    return;
+  }
+  writeOut(t, b64, seq);
+}
+/** Keep the pty's cols×rows; scale the font so the columns fit the tile (5–14px) — S7 FIT
+ *  WIDTH. A per-tile operator override (A− / A+) wins until Fit resets it. */
+function fitTile(t) {
+  if (!t.term || t.closed) return;
+  const inner = t.termEl.clientWidth - 12; // the well's 6px padding each side
+  if (inner <= 0) return;
+  const cols = Math.max(20, t.term.cols || 80);
+  // floor 6px: xterm's DOM renderer emits EMPTY rows at 5px (measured 2026-09-06) — a pty wider
+  // than its column at 6px scrolls inside the tile instead
+  const auto = Math.max(TERM_MIN_PX, Math.min(14, Math.floor(inner / (cols * measureCellRatio()))));
+  const fs = t.userFont != null ? Math.max(TERM_MIN_PX, Math.min(30, t.userFont)) : auto;
+  if (t.term.options.fontSize !== fs) {
+    t.term.options.fontSize = fs;
+    // xterm's DOM renderer does not always repaint its rows after a font change (measured: the
+    // buffer keeps the text, the rows go blank) — force a full repaint
+    repaintTile(t);
+  }
+  // the renderer rounds cell widths up: verify after layout and step the auto font down once
+  // if the screen is still wider than the tile (never a clipped column)
+  if (t.userFont == null && !t._fitCheck) {
+    t._fitCheck = true;
+    requestAnimationFrame(() => {
+      t._fitCheck = false;
+      if (t.closed || !t.term) return;
+      const screen = t.termEl.querySelector('.xterm-screen');
+      const cur = t.term.options.fontSize;
+      if (screen && screen.scrollWidth > t.termEl.clientWidth - 12 + 1 && cur > TERM_MIN_PX) {
+        t.term.options.fontSize = cur - 1;
+        repaintTile(t);
+      }
+    });
+  }
+  followToLive(t);
+}
+function repaintTile(t) {
+  const paint = () => {
+    if (t.closed || !t.term) return;
+    try {
+      t.term.refresh(0, Math.max(0, t.term.rows - 1));
     } catch (_) {
       /* disposed */
     }
-    shipTerm = null;
+  };
+  paint(); // now (xterm applies the font synchronously; this queues the paint for the next frame)
+  requestAnimationFrame(paint); // and again after the renderer re-measured its cells
+}
+function bumpFont(t, delta) {
+  if (!t) return;
+  t.userFont = Math.max(TERM_MIN_PX, Math.min(30, (t.userFont != null ? t.userFont : t.term.options.fontSize) + delta));
+  fitTile(t);
+}
+function fitWidth(t) {
+  if (!t) return;
+  t.userFont = null;
+  fitTile(t);
+}
+function setTileState(t, state, text) {
+  t.state = state;
+  const el = t.el.querySelector('.tstate');
+  if (el) {
+    el.className = `tstate ${state}`;
+    el.textContent = text;
   }
+  const chip = document.querySelector(`#switcher .swchip[data-sw="${CSS.escape(t.sum.id)}"] .dot`);
+  if (chip) chip.className = `dot ${state === 'live' ? 'ok' : state === 'lost' ? 'crit' : 'warn'}`;
+  updateShipDot();
 }
-// P2 overrun sweep: xterm's default 80 columns made the well ~594px wide — the min-content that
-// grew the whole page at ≤700px. The LOCAL view is re-fit to the well's width (the ship's pty
-// keeps its own size; long lines wrap in this view instead of widening the page).
-const TERM_FONT = '"SF Mono", Menlo, monospace';
-const TERM_PX = 12;
-let termCellW = 0;
-function measureTermCell() {
-  if (termCellW) return termCellW;
-  const c = document.createElement('canvas').getContext('2d');
-  c.font = `${TERM_PX}px ${TERM_FONT}`;
-  termCellW = c.measureText('W').width || 7.2;
-  return termCellW;
+// S12: the ship's link LED — N panes · M live, coloured by the worst tile state
+function updateShipDot() {
+  const dot = document.getElementById('shipdot');
+  if (!dot) return;
+  const all = [...tiles.values()];
+  const live = all.filter((t) => t.state === 'live').length;
+  const cls = !all.length ? 'dark' : live === all.length ? 'ok' : live ? 'warn' : 'crit';
+  dot.className = `link-led ${cls}`;
+  dot.innerHTML = `<span class="dot ${cls}"></span><span class="ledtext">${live}/${all.length} LIVE</span>`;
 }
-function fitShipTerm(termEl) {
-  if (!shipTerm || !termEl) return;
-  const inner = termEl.clientWidth - 12; // the well's 6px padding each side
-  if (inner <= 0) return;
-  const cols = Math.max(20, Math.floor(inner / measureTermCell()));
-  if (cols !== shipTerm.cols) shipTerm.resize(cols, shipTerm.rows || 24);
-}
-let termRo = null;
-function watchShipTerm(termEl) {
-  if (termRo) termRo.disconnect();
-  if (!('ResizeObserver' in window)) return;
-  termRo = new ResizeObserver(() => fitShipTerm(termEl));
-  termRo.observe(termEl);
-}
-function connectShipTerminal(id, paneId, termEl, dotEl) {
-  teardownShipTerminal();
-  termEl.innerHTML = '';
-  // eslint-disable-next-line no-undef
-  shipTerm = new Terminal({ fontFamily: TERM_FONT, fontSize: TERM_PX, scrollback: 5000, disableStdin: true, cursorBlink: false, convertEol: false, allowProposedApi: true });
-  shipTerm.open(termEl);
-  fitShipTerm(termEl);
+function connectTile(id, t) {
+  if (t.closed) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const url = `${proto}://${location.host}/api/ships/${encodeURIComponent(id)}/ws?pane=${encodeURIComponent(paneId)}`;
-  dotEl.textContent = '● connecting…';
+  const url = `${proto}://${location.host}/api/ships/${encodeURIComponent(id)}/ws?pane=${encodeURIComponent(t.sum.id)}`;
+  setTileState(t, 'connecting', '● connecting…');
   const ws = new WebSocket(url);
-  shipWs = ws;
-  ws.onopen = () => (dotEl.textContent = `● LIVE · ${paneId}`);
+  t.ws = ws;
+  if (t.sum.id === activePane) shipWs = ws;
+  ws.onopen = () => setTileState(t, 'live', `● LIVE · ${t.sum.id}`);
   ws.onmessage = (ev) => {
     let m;
     try {
@@ -694,44 +1105,256 @@ function connectShipTerminal(id, paneId, termEl, dotEl) {
     } catch (_) {
       return;
     }
-    if ((m.t === 'snap' || m.t === 'out') && shipTerm) shipTerm.write(b64ToBytes(m.b64));
+    if (m.t === 'snap') applySnap(t, m.b64, m.seq);
+    else if (m.t === 'out') applyOut(t, m.b64, m.seq);
   };
-  ws.onclose = () => shipWs === ws && (dotEl.textContent = '○ disconnected');
-  ws.onerror = () => (dotEl.textContent = '○ error');
+  ws.onclose = () => {
+    if (t.closed || t.ws !== ws) return;
+    setTileState(t, 'lost', '○ disconnected');
+    // bounded reconnect while the tile lives (a ship blip must not leave a dead tile)
+    t.backoff = Math.min(30000, (t.backoff || 1000) * 2);
+    t.retry = setTimeout(() => connectTile(id, t), t.backoff);
+  };
+  ws.onerror = () => setTileState(t, 'lost', '○ error');
 }
+function setActivePane(paneId) {
+  activePane = paneId;
+  for (const [pid, t] of tiles) t.el.classList.toggle('sel', pid === paneId);
+  const t = tiles.get(paneId);
+  shipTerm = t ? t.term : null;
+  shipWs = t ? t.ws : null;
+  // the ARM CONTROL target follows the selected tile (its change handler drops the arm — a
+  // retarget is a new decision, as on the original bridge)
+  const sel = document.getElementById('ctltarget');
+  if (sel && paneId && sel.value !== paneId) {
+    sel.value = paneId;
+    sel.dispatchEvent(new Event('change'));
+  }
+  updateSwitcherActive();
+}
+function setZoom(paneId) {
+  zoomPane = paneId && tiles.has(paneId) ? paneId : null;
+  const grid = document.getElementById('shiptiles');
+  if (grid) grid.classList.toggle('zoomed', !!zoomPane);
+  for (const [pid, t] of tiles) t.el.classList.toggle('zoom', pid === zoomPane);
+  const sel = document.getElementById('shippane');
+  if (sel && sel.value !== (zoomPane || '')) sel.value = zoomPane || '';
+  const zb = document.getElementById('shipzoom');
+  if (zb) zb.textContent = zoomPane ? '⊞ Grid' : '⛶ Zoom';
+  if (zoomPane) setActivePane(zoomPane);
+  updateSwitcherActive();
+  requestAnimationFrame(() => tiles.forEach(fitTile));
+}
+// the grid never allots a tile less than this (a usable floor); a pty wider than its column at
+// the 5px minimum font scrolls horizontally INSIDE the tile (data-scroll="term") rather than
+// clipping or overriding the operator's column choice
+const MIN_TILE_W = 200;
+const TILE_GAP = 10;
+let gridRo = null;
+function applyTermCols() {
+  const wanted = Math.max(1, Math.min(4, Number(settings.console.termCols) || 2));
+  const grid = document.getElementById('shiptiles');
+  // EFFECTIVE columns: the operator's choice, capped by what the grid's width can hold
+  const fit = grid && grid.clientWidth ? Math.max(1, Math.floor((grid.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP))) : wanted;
+  const n = Math.max(1, Math.min(wanted, fit));
+  if (grid) grid.style.gridTemplateColumns = `repeat(${n}, minmax(0, 1fr))`;
+  for (const b of document.querySelectorAll('#colsctl button')) {
+    b.classList.toggle('on', Number(b.dataset.cols) === wanted);
+    b.title = Number(b.dataset.cols) > fit ? `${b.dataset.cols} columns need a wider window (showing ${n})` : `${b.dataset.cols} column${b.dataset.cols === '1' ? '' : 's'}`;
+  }
+  if (grid && !gridRo && 'ResizeObserver' in window) {
+    gridRo = new ResizeObserver(() => {
+      const g = document.getElementById('shiptiles');
+      if (!g) return;
+      const f = Math.max(1, Math.floor((g.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP)));
+      const eff = Math.max(1, Math.min(Math.max(1, Math.min(4, Number(settings.console.termCols) || 2)), f));
+      const want = `repeat(${eff}, minmax(0, 1fr))`;
+      if (g.style.gridTemplateColumns !== want) applyTermCols();
+    });
+    gridRo.observe(grid);
+  }
+  requestAnimationFrame(() => tiles.forEach(fitTile));
+}
+// S9 pane SWITCHER strip: one chip per pane (state dot + label); click selects (and, when
+// zoomed or on a phone, focuses) it. S8: ◀ ▶ and the [ / ] keys cycle panes.
+function paneOrder() {
+  return [...tiles.keys()];
+}
+function renderSwitcher() {
+  const sw = document.getElementById('switcher');
+  if (!sw) return;
+  sw.innerHTML = paneOrder()
+    .map((pid) => {
+      const t = tiles.get(pid);
+      const label = t.sum.label || pid;
+      // the controller pane carries an XO tag unless its label already says so
+      const tag = t.sum.role === 'controller' && !/^xo$/i.test(label) ? '<span class="ix">XO</span>' : '';
+      // data-sw (not data-pane): the tiles are the panes; a chip is a pointer to one
+      return `<button type="button" class="swchip chip" data-sw="${esc(pid)}" aria-label="Pane ${esc(label)}"><span class="dot ${t.state === 'live' ? 'ok' : t.state === 'lost' ? 'crit' : 'warn'}"></span>${esc(label)}${tag}</button>`;
+    })
+    .join('');
+  for (const b of sw.querySelectorAll('.swchip')) {
+    b.addEventListener('click', () => {
+      const pid = b.dataset.sw;
+      if (zoomPane || deviceMode(window.innerWidth) === 'phone') setZoom(pid);
+      else setActivePane(pid);
+    });
+  }
+  updateSwitcherActive();
+}
+function updateSwitcherActive() {
+  for (const b of document.querySelectorAll('#switcher .swchip')) {
+    const on = b.dataset.sw === (zoomPane || activePane);
+    b.classList.toggle('on', on);
+    if (on) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+  }
+}
+function cyclePane(dir) {
+  const order = paneOrder();
+  if (!order.length) return;
+  const cur = zoomPane || activePane;
+  const i = Math.max(0, order.indexOf(cur));
+  const next = order[(i + dir + order.length) % order.length];
+  if (zoomPane) setZoom(next);
+  else setActivePane(next);
+}
+// keyboard: [ / ] cycle panes, never while typing in a field
+document.addEventListener('keydown', (ev) => {
+  if (!tiles.size) return;
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || document.activeElement?.isContentEditable) return;
+  if (ev.key === '[') {
+    ev.preventDefault();
+    cyclePane(-1);
+  } else if (ev.key === ']') {
+    ev.preventDefault();
+    cyclePane(1);
+  }
+});
 function buildShipView(id, ship) {
   teardownShipTerminal();
   const el = document.getElementById('drillship');
   const panes = ship.crew_panes || [];
   if (!panes.length) {
     // (§9.4 item 3) a designed no-panes well — never a 200px black box.
-    el.innerHTML = `<div class="term-empty">No panes reported yet — the live terminal appears once this ship's XO reports its crew.</div>`;
+    el.innerHTML = `<div class="term-empty">No panes reported yet — the live bridge appears once this ship's XO reports its crew.</div>`;
     return;
   }
-  const def = (panes.find((p) => p.role === 'controller') || panes[0] || {}).id || '';
-  const opts = panes.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)}</option>`).join('');
+  // controller first, then the crew in roster order
+  const ordered = [...panes.filter((p) => p.role === 'controller'), ...panes.filter((p) => p.role !== 'controller')];
+  const opts = ordered.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)}</option>`).join('');
   el.innerHTML =
-    `<div class="shipbar"><span id="shipdot"></span><select id="shippane" aria-label="pane">${opts}</select>` +
-    `<button id="shipscrollbtn" type="button" style="margin-left:auto">⇊ Scrollback</button></div>` +
-    `<div id="shipterm"></div><pre id="shipscroll"></pre>`;
-  const paneSel = el.querySelector('#shippane');
-  const termEl = el.querySelector('#shipterm');
-  const dotEl = el.querySelector('#shipdot');
+    `<div class="shipbar">` +
+    `<span class="cols-ctl" id="colsctl"><span class="lbl">Cols</span>${[1, 2, 3, 4].map((n) => `<button type="button" data-cols="${n}" aria-label="${n} column${n === 1 ? '' : 's'}">${n}</button>`).join('')}</span>` +
+    `<select id="shippane" aria-label="focus a pane"><option value="">ALL PANES · GRID</option>${opts}</select>` +
+    `<button id="shipprev" type="button" title="Previous pane ([)" aria-label="Previous pane">◀</button>` +
+    `<button id="shipnext" type="button" title="Next pane (])" aria-label="Next pane">▶</button>` +
+    `<button id="shipzoom" type="button">⛶ Zoom</button>` +
+    `<span class="font-ctl"><button id="fontminus" type="button" title="Smaller text" aria-label="Smaller text">A−</button><button id="fontplus" type="button" title="Larger text" aria-label="Larger text">A+</button><button id="fitw" type="button" title="Fit the pane's width" aria-label="Fit width">Fit</button></span>` +
+    `<button id="followall" type="button" title="Follow live output on every pane" aria-label="Follow live on all panes">⤓ All</button>` +
+    `<button id="pause" type="button" title="Pause output (frames buffer; the screen freezes so history can be read)" aria-label="Pause output">⏸ Pause<span class="pausebadge" id="pausebadge"></span></button>` +
+    `<button id="shipscrollbtn" type="button">⇊ Scrollback</button>` +
+    `<span id="shipdot" class="link-led dark"></span></div>` +
+    `<div class="clients-bar" id="clients" aria-label="Consoles on this bridge"></div>` +
+    `<div class="switcher" id="switcher" role="tablist" aria-label="Panes"></div>` +
+    `<div class="drill"><div class="tiles focus-stage" id="shiptiles"></div><div class="cascade" id="drillcascade"></div></div>`;
+  const grid = el.querySelector('#shiptiles');
+  for (const sum of ordered) {
+    const tile = document.createElement('div');
+    tile.className = 'well tile';
+    tile.dataset.pane = sum.id;
+    tile.innerHTML =
+      `<div class="wtab-row"><span class="wtab" title="LIVE FEED · ${esc(sum.label || sum.id)}">◤ LIVE FEED · ${esc(sum.label || sum.id)}</span><span class="tstate connecting">● connecting…</span>` +
+      `<span class="spacer"></span><button class="follow on" type="button" title="Following live output (click to pause)" aria-label="Follow live output">⤓</button>` +
+      `<button class="zoom" type="button" title="Zoom to this pane" aria-label="Zoom to ${esc(sum.label || sum.id)}">⛶</button></div>` +
+      `<div class="term" data-scroll="term"></div>` +
+      `<pre class="scrollback" hidden></pre>`;
+    const termEl = tile.querySelector('.term');
+    // eslint-disable-next-line no-undef
+    const term = new Terminal({ fontFamily: TERM_FONT, fontSize: TERM_PX, scrollback: 5000, disableStdin: true, cursorBlink: false, convertEol: false, allowProposedApi: true });
+    grid.appendChild(tile);
+    term.open(termEl);
+    // the ship's pty size, never re-wrapped (the font scales to the column instead)
+    if (sum.cols >= 2 && sum.rows >= 2) term.resize(sum.cols, sum.rows);
+    // a headless (stream-json) pane: its metadata as the transcript's own `[init]` line until
+    // the stream's first snap replaces it — never an empty black box, never raw JSON
+    // (each projected line is padded with a space either side: xterm's DOM renderer glues rows —
+    // and its own injected <style> text — together in textContent, so a marker needs a
+    // whitespace boundary to be found by any text scan)
+    // EVERY tile: its own [init] header until the first snap replaces it — true for any pane
+    // (headless or pty) and never a blank black box while the socket is still connecting
+    term.write(`\x1b[2m [init] pane=${sum.label || sum.id} model=${sum.model || '?'}${sum.headless ? ' headless' : ''}${sum.headless_state ? ' state=' + sum.headless_state : ''} · awaiting the stream \x1b[0m\r\n`);
+    // read-only mirror: xterm's hidden textarea must never open a keyboard / take focus
+    const ta = termEl.querySelector('.xterm-helper-textarea');
+    if (ta) {
+      ta.readOnly = true;
+      ta.setAttribute('inputmode', 'none');
+      ta.setAttribute('aria-hidden', 'true');
+      ta.tabIndex = -1;
+    }
+    const t = { el: tile, termEl, term, ws: null, sum, state: 'connecting', lastSeq: null, dec: null, ndjBuf: '', ro: null, closed: false, retry: null, backoff: 0, follow: true, userFont: null };
+    tile.addEventListener('click', () => setActivePane(sum.id));
+    tile.querySelector('.zoom').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setZoom(zoomPane === sum.id ? null : sum.id);
+    });
+    // S3: ⤓ toggles following; scrolling UP in the tile pauses it (history stays readable)
+    tile.querySelector('.follow').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setFollow(t, !t.follow);
+    });
+    term.onScroll((y) => {
+      const atBottom = y >= term.buffer.active.baseY;
+      if (!atBottom && t.follow) setFollow(t, false);
+    });
+    if ('ResizeObserver' in window) {
+      t.ro = new ResizeObserver(() => fitTile(t));
+      t.ro.observe(termEl);
+    }
+    tiles.set(sum.id, t);
+    connectTile(id, t);
+  }
+  tilesShip = id;
+  applyTermCols();
+  renderSwitcher();
+  setActivePane((ordered[0] || {}).id || null);
+  updateShipDot();
+  // S8 / S7 / S3 controls
+  el.querySelector('#shipprev').addEventListener('click', () => cyclePane(-1));
+  el.querySelector('#shipnext').addEventListener('click', () => cyclePane(1));
+  const focused = () => tiles.get(zoomPane || activePane);
+  el.querySelector('#fontminus').addEventListener('click', () => bumpFont(focused(), -1));
+  el.querySelector('#fontplus').addEventListener('click', () => bumpFont(focused(), 1));
+  el.querySelector('#fitw').addEventListener('click', () => fitWidth(focused()));
+  el.querySelector('#followall').addEventListener('click', () => tiles.forEach((t) => setFollow(t, true)));
+  // S4 pause — a toggle; resuming flushes every tile's buffered frames in order
+  el.querySelector('#pause').addEventListener('click', () => setPaused(!outputPaused));
+  updatePauseUI();
+  // S15 phone: one pane at a time by default (the switcher strip changes it), like the old bridge
+  if (deviceMode(window.innerWidth) === 'phone') setZoom((ordered[0] || {}).id || null);
+  for (const b of el.querySelectorAll('#colsctl button')) {
+    b.addEventListener('click', () => {
+      if (settings.setTermCols(b.dataset.cols).ok) {
+        saveSettings();
+        applyTermCols();
+      }
+    });
+  }
+  el.querySelector('#shippane').addEventListener('change', (ev) => setZoom(ev.target.value || null));
+  el.querySelector('#shipzoom').addEventListener('click', () => setZoom(zoomPane ? null : activePane));
+  // ⇊ Scrollback fills the SELECTED tile's own <pre> (the deeper history, on demand)
   const scrollBtn = el.querySelector('#shipscrollbtn');
-  const scrollEl = el.querySelector('#shipscroll');
-  paneSel.value = def;
-  connectShipTerminal(id, def, termEl, dotEl);
-  watchShipTerm(termEl);
-  paneSel.addEventListener('change', () => {
-    scrollEl.style.display = 'none';
-    connectShipTerminal(id, paneSel.value, termEl, dotEl);
-  });
   scrollBtn.addEventListener('click', async () => {
+    const pane = activePane || (ordered[0] || {}).id || '';
+    const t = tiles.get(pane);
+    if (!t) return;
+    const scrollEl = t.el.querySelector('pre.scrollback');
     scrollBtn.disabled = true;
-    const res = await api(`/api/ships/${encodeURIComponent(id)}/scrollback?pane=${encodeURIComponent(paneSel.value)}&lines=500`);
+    const res = await api(`/api/ships/${encodeURIComponent(id)}/scrollback?pane=${encodeURIComponent(pane)}&lines=500`);
     scrollBtn.disabled = false;
     scrollEl.textContent = !failed(res) ? res.text || '(no scrollback)' : `scrollback unavailable: ${(res && res.error) || failText(res)}`;
-    scrollEl.style.display = 'block';
+    scrollEl.hidden = false;
   });
 }
 
@@ -891,12 +1514,23 @@ async function submitAnswer(c, el, btn) {
   }
 }
 
+let lastCards = [];
 function renderQuestions(data) {
   lastQuestions = data;
   const r = renderList(data.questions || [], Date.now());
+  lastCards = r.cards;
   document.getElementById('qbadge').textContent = `· ${r.openBadge} open`;
   // P0.1 (8) attention-first on narrow: with open questions the Inbox precedes the wall.
   document.body.classList.toggle('has-questions', r.openBadge > 0);
+  // P2.1 (1): the sweep's ⚑ N INBOX pill — the same count as the heading, hidden at 0
+  const ip = document.getElementById('inboxpill');
+  if (ip) {
+    ip.hidden = r.openBadge === 0;
+    document.getElementById('inboxcount').textContent = String(r.openBadge);
+  }
+  // P2.1 ANSWER ALL shows when at least one open card can be answered in bulk
+  const aa = document.getElementById('answerall');
+  if (aa) aa.hidden = !r.cards.some((c) => c.state === 'open' && c.hasOptions && !answered.has(c.id));
   const list = document.getElementById('qlist');
 
   if (!r.cards.length) {
@@ -1078,13 +1712,16 @@ function setDockPhase(phase, msg) {
       dockPreview.hidden = true;
       setDockMsg('Checking the docking code…');
       break;
-    case 'verified':
-      dockBtn.textContent = '⚓ DOCK';
+    case 'verified': {
+      // the mockup's "✓ VERIFIED — DOCK RIPLEY": name the ship the code identifies
+      const who = (dockNick.value || (dock.preview && dock.preview.callsign) || '').trim();
+      dockBtn.textContent = `✓ VERIFIED — DOCK${who ? ' ' + who.toUpperCase() : ''}`;
       dockBtn.disabled = false;
       dockBtn.classList.add('go');
       dockPreview.hidden = false;
       setDockMsg(msg || 'Verified — check the endpoint, then press DOCK.', 'ok');
       break;
+    }
     case 'docking':
       dockBtn.textContent = 'DOCKING…';
       dockBtn.disabled = true;
@@ -1201,6 +1838,7 @@ setDockPhase('idle');
 const RAIL_ORDER = ['fleetview', 'questionsview', 'drillview', 'dockview'];
 const REVEAL_MS = 1200;
 let railPickUntil = 0;
+let railGo = null; // set by initRail; the sweep's ⚑ INBOX pill reuses it
 function initRail() {
   const pills = [...document.querySelectorAll('#lcars-rail a.lc-pill')];
   const setSel = (hash) => {
@@ -1232,6 +1870,7 @@ function initRail() {
     reveal(t);
     if (fromClick && location.hash !== hash) history.replaceState(null, '', hash);
   };
+  railGo = go;
   for (const p of pills) {
     p.addEventListener('click', (ev) => {
       ev.preventDefault();
@@ -1275,6 +1914,62 @@ async function doLogout(ev) {
   location.href = '/login';
 }
 document.getElementById('logout').addEventListener('click', doLogout);
+// P2.1 (1) sweep pills: ◱ THEME cycles + persists; ⚑ INBOX jumps to the Inbox (via the rail's go)
+document.getElementById('themetoggle').addEventListener('click', cycleTheme);
+document.getElementById('inboxpill').addEventListener('click', (ev) => {
+  if (railGo) {
+    ev.preventDefault();
+    railGo('#questionsview', true);
+  }
+});
+// P2.1 ANSWER ALL: every open card's selected option in one go — the same second-press
+// CONFIRM rule as a single high / GO-bearing answer (no modal); free-text cards without text skip.
+let answerAllTimer = null;
+document.getElementById('answerall').addEventListener('click', async () => {
+  const btn = document.getElementById('answerall');
+  const targets = [];
+  for (const c of lastCards) {
+    if (c.state !== 'open' || answered.has(c.id)) continue;
+    const rec = cardEls.get(String(c.id));
+    if (!rec) continue;
+    const el = rec.el;
+    const b = el.querySelector('button[data-id]');
+    if (!b || b.disabled) continue;
+    const checked = el.querySelector('input[type="radio"]:checked');
+    let label;
+    if (c.hasOptions && checked && checked.value !== '__free__') {
+      const opt = c.options.find((o) => Number(o.key) === Number(checked.value));
+      label = opt ? opt.label : String(checked.value);
+    } else {
+      const free = el.querySelector('.qfree');
+      label = ((free && free.value) || '').trim();
+      if (!label) continue; // nothing typed — never send an empty answer
+    }
+    const q = (lastQuestions.questions || []).find((x) => x.id === c.id) || c;
+    targets.push({ c, el, b, needs: needsConfirm(q, label) });
+  }
+  if (!targets.length) return;
+  if (targets.some((t) => t.needs) && !answerAllTimer) {
+    btn.textContent = `CONFIRM · answer ${targets.length}`;
+    btn.classList.add('confirm');
+    answerAllTimer = setTimeout(() => {
+      answerAllTimer = null;
+      btn.textContent = 'Answer all ▸';
+      btn.classList.remove('confirm');
+    }, 8000);
+    return;
+  }
+  clearTimeout(answerAllTimer);
+  answerAllTimer = null;
+  btn.textContent = 'Answer all ▸';
+  btn.classList.remove('confirm');
+  btn.disabled = true;
+  for (const t of targets) {
+    confirmArmed.set(t.c.id, 0); // the bulk CONFIRM covered it — submitAnswer sends straight away
+    await submitAnswer(t.c, t.el, t.b);
+  }
+  btn.disabled = false;
+});
 buildSettingsPanel();
 document.getElementById('settingsbtn').addEventListener('click', openSettings);
 document.getElementById('railsettings').addEventListener('click', openSettings);
@@ -1325,9 +2020,13 @@ window.addEventListener('online', () => schedulePoll(0));
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) schedulePoll(0);
 });
-setInterval(renderLink, 1000);
+setInterval(() => {
+  renderLink();
+  renderStardate();
+}, 1000);
 
 applySettings();
+renderStardate();
 applyDevice();
 window.addEventListener('resize', applyDevice);
 initRail();

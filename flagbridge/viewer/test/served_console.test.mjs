@@ -32,13 +32,13 @@ test('index.html IS a unified dashboard: command bar + workspace grid + wall + i
 test('the fleet wall renders rich ship cards from /api/fleet (name, status, mission, DoD bar, steps/crew)', () => {
   assert.ok(/function shipCardHtml/.test(app), 'app.js builds ship cards (name is an anchor for served_a11y.test.mjs too)');
   assert.ok(/className = `ship \$\{/.test(app), 'cards use the .ship class');
-  assert.ok(/class="dodbar"/.test(app) && /class="plan-pill/.test(app), 'card has a DoD bar + plan pill');
+  assert.ok(/class="meter"/.test(app) && /class="plan-pill/.test(app), 'card has a (segmented) DoD meter + plan pill');
   assert.ok(/class="mission"/.test(app) && /class="metrics"/.test(app), 'card shows mission + steps/crew metrics');
   assert.ok(/\/api\/fleet/.test(app), 'the wall is keyed to /api/fleet');
   assert.ok(/function selectShip/.test(app), 'clicking a card selects it (inline drill), not a screen swap');
   assert.ok(/function pickAutoSelect/.test(app) && /selectShip\(pick\)/.test(app), 'auto-selects a ship so the drill is never empty');
   // The .ship card styles exist + are token-driven.
-  assert.ok(/\.ship\{/.test(html) && /\.dodbar\b/.test(html) && /\.plan-pill\b/.test(html), 'wall-card styles present');
+  assert.ok(/\.ship\{/.test(html) && /\.meter \.seg\b/.test(html) && /\.plan-pill\b/.test(html), 'wall-card styles present (segmented meter)');
 });
 
 test('the drill-in is ALWAYS visible inline — selecting a ship never hides the wall', () => {
@@ -93,7 +93,7 @@ test('the LIVE SHIP terminal (xterm.js + WS pty) is mounted', () => {
   assert.ok(/id="drillship"/.test(html), 'a SHIP terminal region');
   assert.ok(/function buildShipView/.test(app) && /new Terminal\(/.test(app), 'xterm terminal is built');
   assert.ok(/\/api\/ships\/\$\{encodeURIComponent\(id\)\}\/ws\?pane=/.test(app) && /new WebSocket\(/.test(app), 'the pane WS is opened');
-  assert.ok(/b64ToBytes/.test(app) && /shipTerm\.write\(/.test(app), 'snap/out bytes written to the terminal');
+  assert.ok(/b64ToBytes/.test(app) && /t\.term\.write\(/.test(app) && /function applySnap/.test(app) && /function applyOut/.test(app), 'snap/out bytes written to each pane tile (seq-deduped)');
   assert.ok(/\/scrollback\?pane=/.test(app), 'scrollback-on-demand is wired');
 });
 
@@ -111,7 +111,7 @@ test('the ACTIVITY + TRAFFIC feeds render newest-first, capped, from /api/ships'
   assert.ok(/from '\.\/activity\.mjs'/.test(app), 'activity.mjs imported');
   assert.ok(/activityModel\(ship\.activity/.test(app) && /trafficModel\(ship\.bus/.test(app), 'feeds keyed to ship.activity/ship.bus');
   assert.ok(/slice\(-VISIBLE_ACTIVITY\)\.reverse\(\)/.test(app) && /slice\(-VISIBLE_BUS\)\.reverse\(\)/.test(app), 'newest-first + capped');
-  assert.ok(/esc\(r\.text\)/.test(app) && /esc\(r\.kind\)/.test(app), 'feed fields escaped (bus is untrusted)');
+  assert.ok(/esc\(readable\(r\.text\)\)/.test(app) && /esc\(r\.kind\)/.test(app), 'feed fields escaped (bus is untrusted) — the activity text after its readable projection');
 });
 
 test('the command bar + roster show fleet counts + per-ship rows from /api/fleet', () => {
@@ -223,7 +223,7 @@ test('P0.1 (6): the 12px floor ≤700 covers every small-text element (incl. .qb
   for (const sel of ['.ghost-note', '.eyebrow', '.ship .foot', '.ship .tnum', '.roster .rmeta', '.qbadge', '.sev', '.qopt .rec', '.qopt .qeff', '#shipdot', '#dockmeta', '#ctlnote', '.wall-empty code', '.qempty', '.lc-pill .ix'])
     assert.ok(at700.includes(sel), `floor covers ${sel}`);
   assert.ok(/\.wall-group,\.ship \.dodtxt\{font-size:12px\}/.test(at700), 'the P1 group header + DoD text are floored too');
-  assert.ok(/class="tnum dodtxt"/.test(app) && !/style="font-size:11px"/.test(app), 'the inline 11px DoD text became a class the floor can reach');
+  assert.ok(/class="lab tnum"/.test(app) && !/style="font-size:11px"/.test(app), 'the DoD text is the meter label (a class the floor can reach), never an inline 11px style');
 });
 
 test('P0.1 (7): disabled buttons are visibly disabled', () => {
@@ -252,7 +252,7 @@ test('P1 (a): keyed poll reconcile — #qlist/#wall/feeds patch by id; no wholes
 test('P1 (b): derived liveness — LIVE / STALE ≥8 s / LINK LOST from poll success; backoff, in-flight guard, hidden pause, online retry', () => {
   assert.ok(/const STALE_AFTER_S = 8/.test(app) && /function renderLink/.test(app), 'liveness derived from the last successful poll');
   assert.ok(/LIVE · updated \$\{age \?\? 0\}s ago/.test(app) && /STALE · updated/.test(app) && /LINK LOST/.test(app), 'three states + an "updated Ns ago" stamp');
-  assert.ok(/pill\.className = `pill-btn \$\{st\}`/.test(app) && /#linkpill\.live \.link-dot/.test(html) && /#linkpill\.stale \.link-dot/.test(html) && /#linkpill\.lost \.link-dot/.test(html), '#badge + .link-dot driven by the state class');
+  assert.ok(/pill\.className = `pill-btn sw-pill \$\{st\}`/.test(app) && /#linkpill\.live \.link-dot/.test(html) && /#linkpill\.stale \.link-dot/.test(html) && /#linkpill\.lost \.link-dot/.test(html), '#badge + .link-dot driven by the state class');
   assert.ok(/function markLinkFail/.test(app) && /link\.error = err/.test(app), 'error text carried into LINK LOST');
   assert.ok(/async function poll\(\) \{[\s\S]*?try \{[\s\S]*?\} catch \(e\) \{[\s\S]*?markLinkFail/.test(app), 'poll wrapped in try/catch');
   assert.ok(/const POLL_MAX_MS = 15000/.test(app) && /Math\.min\(POLL_MAX_MS, POLL_MS \* 2 \*\* Math\.min\(link\.failures, 3\)\)/.test(app), 'backoff to ~15 s while failing');
@@ -359,7 +359,7 @@ test('P2 (3b): overrun sweep — wrap or ellipsis WITH a title; nowrap only wher
   }
   // the 2-line mission clamp carries its title too
   assert.ok(/\.ship \.mission\{[^}]*-webkit-line-clamp:2/.test(html) && /class="mission" title="\$\{esc\(missionPlain\)\}"/.test(app), 'mission: 2-line clamp + title');
-  for (const rule of ['.ship .call{', '.ship .xo{', '.ship .foot .fmeta{', '.qtext{', '.qcontext{', '.qoptlabel{', '.qopt .qeff{', '.roster .rname{', '.roster .rmeta{', '.crew .cname{', '.crew .cmodel{', '.panel-h .htitle{', '#dockmsg{', '#dockmeta{', '.field .fh{', '#ctlnote{'])
+  for (const rule of ['.ship .call{', '.ship .xo{', '.ship .foot .fmeta{', '.qtext{', '.qcontext{', '.qoptlabel{', '.qopt .qeff{', '.roster .rname{', '.roster .rmeta{', '.crew .cn{', '.crew .cm{', '.panel-h .htitle{', '#dockmsg{', '#dockmeta{', '.field .fh{', '#ctlnote{'])
     assert.ok(new RegExp(rule.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[^}]*overflow-wrap:anywhere').test(html), `${rule} wraps (overflow-wrap:anywhere)`);
   assert.ok(/class="fmeta">/.test(app), 'the card footer text sits in a .fmeta span');
   assert.ok(/\.fleet-chips \.chip\{[^}]*white-space:nowrap/.test(html) && /\.fleet-chips\{[^}]*flex-wrap:wrap/.test(html), 'chips never break inside; they wrap between chips');
@@ -377,16 +377,36 @@ test('P2 (3c): overrun amendments — compact rail fits its labels; ≤700 two-r
   // at equal specificity and won): a base rule after that block may set <12px ONLY if a LATER
   // ≤700 rule floors that exact selector back to 12px.
   const after700 = html.slice(html.indexOf('@media (max-width:700px)'));
+  // brace-bounded parse of every ≤700 block (one-line or multi-line): the selectors of every rule
+  // whose body sets font-size:12px are the floors
   const floors = new Set();
-  for (const blk of after700.matchAll(/@media \(max-width:700px\)\{([\s\S]*?)\n\s*\}/g))
-    for (const r of blk[1].matchAll(/([^{}]+)\{[^}]*font-size:12px/g)) for (const s of r[1].split(',')) floors.add(s.trim());
+  const OPEN = '@media (max-width:700px){';
+  for (let at = after700.indexOf(OPEN); at >= 0; at = after700.indexOf(OPEN, at + 1)) {
+    let depth = 1;
+    let i = at + OPEN.length;
+    const start = i;
+    while (i < after700.length && depth > 0) {
+      if (after700[i] === '{') depth++;
+      else if (after700[i] === '}') depth--;
+      i++;
+    }
+    const content = after700.slice(start, i - 1);
+    for (const r of content.matchAll(/([^{}]+)\{([^{}]*)\}/g)) if (/font-size:12px/.test(r[2])) for (const s of r[1].split(',')) floors.add(s.trim().replace(/^\/\*[\s\S]*?\*\/\s*/, ''));
+  }
   const smalls = [];
-  for (const r of after700.matchAll(/\n\s*([^@{}\n][^{\n]*)\{[^}]*font-size:(\d+(?:\.\d+)?)px/g)) if (Number(r[2]) < 12) smalls.push([r[1].trim(), Number(r[2])]);
+  for (const r of after700.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const m = r[2].match(/font-size:(\d+(?:\.\d+)?)px/);
+    const sel = r[1].replace(/\/\*[\s\S]*?\*\//g, '').trim().split('\n').pop().trim();
+    if (m && Number(m[1]) < 12 && !sel.startsWith('@')) smalls.push([sel, Number(m[1])]);
+  }
   assert.ok(smalls.length >= 1 && floors.size >= 2, `non-vacuity: scanned ${smalls.length} sub-12px base rules against ${floors.size} phone floors`);
   const unfloored = smalls.filter(([sel]) => !sel.split(',').every((s) => floors.has(s.trim())));
   assert.deepEqual(unfloored, [], `every sub-12px base rule after the ≤700 block is re-floored by a later phone rule (unfloored: ${JSON.stringify(unfloored)})`);
   assert.ok(/\.wall-empty \.copy\{[^}]*font-size:12px/.test(html), '.copy is 12px');
-  assert.ok(/function fitShipTerm/.test(app) && /shipTerm\.resize\(cols/.test(app) && /new ResizeObserver/.test(app), 'the xterm well re-fits its columns to the well (the 80-col min-content driver)');
+  // the 80-col min-content driver: tiles keep the pty's columns and scale their FONT to the tile
+  // (the bridge viewer's rule) — the well can never widen the page
+  assert.ok(/function fitTile\(t\)/.test(app) && /t\.term\.options\.fontSize = fs/.test(app) && /new ResizeObserver\(\(\) => fitTile\(t\)\)/.test(app), 'every terminal tile font-fits its column (never widens the page)');
+  assert.ok(/#drillship,#shipterm\{min-width:0/.test(html) && /\.tile \.term\{[^}]*overflow:hidden/.test(html), 'the tile well is min-width:0 + overflow:hidden');
 });
 
 test('#327 ride-alongs: undocking the SELECTED ship clears the drill (no phantom from the truthy 404 object); ship-shape conformance', () => {
@@ -441,6 +461,101 @@ test('adversarial-review fixes (CSS lens): command never squeezed, .call never s
   const tool = read('tools/overflow-audit.mjs');
   assert.ok(/designed scroller is scrolling/.test(tool) && /async function answerCheck/.test(tool) && /\/answer\$\/\.test\(u\)\) return json\(\{ ok: true \}\)/.test(tool), 'audit: data-scroll must not scroll; the free-text answer flow is exercised');
 });
+
+// ===== OP-13 (operator directive 2026-09-06): the console is a SUPERSET of bridge/viewer. Every
+// old-bridge capability S1–S15 is pinned here at the served surface; a missing one is a regression.
+test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 focus+zoom+click-select · S7 fit width · S8 cycle · S9 switcher · S10 quick keys · S12 LED · S14 headless · S15 phone', () => {
+  const region = app.slice(app.indexOf('// ---- LIVE SHIP terminal GRID'), app.indexOf('// ============ FLEET INBOX'));
+  assert.ok(region.length > 2000, 'the tile-grid region exists (non-vacuity)');
+  // S1 COLS 1|2|3|4, persisted like the theme
+  assert.ok(/data-cols="\$\{n\}"/.test(region) && /settings\.setTermCols\(b\.dataset\.cols\)/.test(region) && /saveSettings\(\);/.test(region), 'S1: COLS buttons persist via settings.termCols');
+  assert.ok(/grid\.style\.gridTemplateColumns = `repeat\(\$\{n\}, minmax\(0, 1fr\)\)`/.test(region), 'S1: the bridge viewer column math');
+  assert.ok(/termCols: 2/.test(settingsSrc) && /setTermCols\(n\)/.test(settingsSrc), 'S1: settings.mjs carries termCols (default 2) + validator');
+  // S2 every crew pane at once, one live xterm + one WebSocket per pane, disposed on ship switch
+  assert.ok(/const tiles = new Map\(\)/.test(region) && /for \(const sum of ordered\) \{/.test(region) && /const term = new Terminal\(/.test(region), 'S2: per-pane xterm map');
+  assert.ok(/\/ws\?pane=\$\{encodeURIComponent\(t\.sum\.id\)\}/.test(region), 'S2: one WebSocket per pane tile');
+  assert.ok(/function teardownShipTerminal\(\) \{\s*for \(const t of tiles\.values\(\)\) disposeTile\(t\);/.test(region) && /t\.term\.dispose\(\)/.test(region) && /t\.ws\.close\(\)/.test(region), 'S2: N terminals + N sockets disposed on ship switch');
+  assert.ok(/term\.resize\(sum\.cols, sum\.rows\)/.test(region), 'S2: tiles keep the ship pty size (font scales, content never re-wraps)');
+  // S3 follow-live
+  assert.ok(/function followToLive\(t\)[\s\S]*?t\.term\.scrollToBottom\(\)/.test(region), 'S3: scrollToBottom while following');
+  assert.ok(/function applyOut[\s\S]*?followToLive\(t\);/.test(region) && /function applySnap[\s\S]*?followToLive\(t\);/.test(region), 'S3: every snap/out frame follows live');
+  assert.ok(/term\.onScroll\(\(y\) => \{[\s\S]*?setFollow\(t, false\)/.test(region), 'S3: scrolling up pauses following');
+  assert.ok(/class="follow on"/.test(region) && /id="followall"/.test(region), 'S3: per-tile ⤓ and ⤓ All buttons');
+  // S5/S6 click-a-tile-to-select retargets ARM CONTROL; zoom-to-focus; dropdown = focused mode
+  assert.ok(/tile\.addEventListener\('click', \(\) => setActivePane\(sum\.id\)\)/.test(region), 'S6: click a tile to select it');
+  assert.ok(/function setActivePane[\s\S]*?getElementById\('ctltarget'\)[\s\S]*?sel\.dispatchEvent\(new Event\('change'\)\)/.test(region), 'S6: the control target follows the selected tile');
+  assert.ok(/function setZoom\(paneId\)/.test(region) && /grid\.classList\.toggle\('zoomed', !!zoomPane\)/.test(region) && /\.tiles\.zoomed > \.tile:not\(\.zoom\)\{display:none\}/.test(html), 'S5: zoom-to-focus');
+  assert.ok(/<option value="">ALL PANES · GRID<\/option>/.test(region) && /#shippane'\)\.addEventListener\('change', \(ev\) => setZoom\(ev\.target\.value \|\| null\)\)/.test(region), 'S5: the pane dropdown is the focused mode');
+  // S7 fit width + font ±
+  assert.ok(/function fitWidth\(t\)/.test(region) && /function bumpFont\(t, delta\)/.test(region) && /id="fitw"/.test(region) && /id="fontminus"/.test(region) && /id="fontplus"/.test(region), 'S7: A− / A+ / Fit');
+  // S8 next/prev + [ ] keys
+  assert.ok(/function cyclePane\(dir\)/.test(region) && /ev\.key === '\['/.test(region) && /ev\.key === '\]'/.test(region) && /id="shipprev"/.test(region) && /id="shipnext"/.test(region), 'S8: ◀ ▶ + [ ] cycle panes');
+  // S9 switcher strip
+  assert.ok(/function renderSwitcher\(\)/.test(region) && /function updateSwitcherActive\(\)/.test(region) && /id="switcher" role="tablist"/.test(region), 'S9: the pane switcher strip');
+  // S10 quick keys (one raw char, no Enter, arm-gated)
+  assert.ok(/class="qk" data-char="\$\{ch\}"/.test(app) && /for \(const b of qkBtns\) b\.addEventListener\('click', \(\) => send\(b\.dataset\.char, false\)\)/.test(app) && /for \(const b of qkBtns\) b\.disabled = !armed;/.test(app), 'S10: one-tap raw keys into the pty, gated on ARM');
+  // S12 link LED
+  assert.ok(/function updateShipDot\(\)[\s\S]*?dot\.className = `link-led \$\{cls\}`/.test(region) && /class="ledtext"/.test(region), 'S12: the ship link LED');
+  // S13 bus throughput (the cascade) + S14 headless rendering + S15 phone
+  assert.ok(/function renderCascade\(ship\)/.test(app) && /class="barmeter"/.test(app) && /Bus throughput/.test(app), 'S13: the segmented bus-throughput meter');
+  assert.ok(/function ndjEventToLines\(v\)/.test(region) && /function writeHeadless\(t, bytes\)/.test(region) && /if \(t\.sum\.headless\)/.test(region), 'S14: headless (stream-json) panes render as readable lines');
+  assert.ok(/if \(deviceMode\(window\.innerWidth\) === 'phone'\) setZoom\(/.test(region), 'S15: a phone starts in focused mode');
+  // S4 PAUSE: frames buffer per tile while paused (a snap collapses the buffer), resume flushes in order
+  assert.ok(/id="pause" type="button"/.test(region) && /function setPaused\(on\)/.test(region) && /t\.pending = \[\{ t: 'snap', b64, seq \}\]/.test(region) && /\(t\.pending = t\.pending \|\| \[\]\)\.push\(\{ t: 'out', b64, seq \}\)/.test(region) && /\(f\.t === 'snap' \? writeSnap : writeOut\)\(t, f\.b64, f\.seq\)/.test(region), 'S4: pause buffers snap/out per tile and resume flushes');
+  // S11 clients bar from data the wire carries (this console + every console_active_by); the
+  // ship's full paired-consoles list still needs a console API (flagged, not faked)
+  assert.ok(/id="clients" aria-label="Consoles on this bridge"/.test(region) && /class="client-box me"/.test(app) && /console_active_by/.test(app), 'S11: clients bar — this console + every console actively holding a pane');
+  // S14 before any stream: a headless tile shows its own [init] line, replaced by the first snap
+  assert.ok(/term\.write\(`\\x1b\[2m \[init\] pane=\$\{sum\.label \|\| sum\.id\} model=/.test(region) && /\$\{sum\.headless \? ' headless' : ''\}/.test(region), 'S14: EVERY tile carries a readable [init] header before its first snap (space-padded: rows glue together in textContent)');
+  assert.ok(/return `\\x1b\[2m \[init\] session=/.test(region) && /out \+= `\\x1b\[38;5;79m ▸ /.test(region), 'S14: every projected line keeps a whitespace boundary around its marker');
+  assert.ok(/const readable = \(text\) => \{[\s\S]*?ndjEventToLines\(JSON\.parse\(s\)\)/.test(app) && /class="fb transcript"/.test(app), 'S14: the ACTIVITY feed projects NDJSON rows to readable lines');
+  // S2 counts panes by tile: the switcher chips point at panes with data-sw, never data-pane
+  assert.ok(/class="swchip chip" data-sw=/.test(region) && !/class="swchip[^"]*" data-pane=/.test(region), 'S2: chips use data-sw (a pane is counted once)');
+  // S5: the tiles container IS the focus stage; the grid option reads as the back control
+  assert.ok(/class="tiles focus-stage" id="shiptiles"/.test(region), 'S5: .focus-stage');
+  // each tile owns its scrollback surface
+  assert.ok(/<pre class="scrollback" hidden><\/pre>/.test(region) && /t\.el\.querySelector\('pre\.scrollback'\)/.test(region), 'per-tile scrollback <pre>');
+  assert.ok(/\['1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n'\]/.test(app), 'S10: quick keys 1-9, y, n');
+});
+
+test('P2.1 mockup fidelity: sweep pills · segmented meter · card anatomy · drill cascade · footer STARDATE/ONLINE · ANSWER ALL', () => {
+  // (1) sweep pills
+  assert.ok(/id="themetoggle"/.test(html) && /id="themename"/.test(html) && /function cycleTheme\(\)/.test(app) && /getElementById\('themetoggle'\)\.addEventListener\('click', cycleTheme\)/.test(app), '◱ THEME cycles + shows the current name');
+  assert.ok(/id="inboxpill"/.test(html) && /ip\.hidden = r\.openBadge === 0/.test(app) && /getElementById\('inboxcount'\)\.textContent = String\(r\.openBadge\)/.test(app), '⚑ N INBOX from the same count as the heading, hidden at 0');
+  assert.ok(/id="onlinepill"/.test(html) && /function renderFleetOnline\(total, online\)/.test(app) && /`ONLINE · \$\{online\}\/\$\{total\}` : 'ONLINE · 0 SHIPS'/.test(app) && /else if \(online > 0\) cls = 'warn';/.test(app), '● ONLINE names the readout (the mockup word) with the count; the dot hue says all / some / none');
+  assert.ok(/class="pill-btn sw-pill fleet dark" id="onlinepill"/.test(html) && /class="pill-btn sw-pill alt" id="inboxpill"/.test(html) && /class="pill-btn sw-pill" id="linkpill"/.test(html), 'the sweep pills carry the mockup\'s .sw-pill');
+  assert.ok(/\.cmdbar \.pill-btn \.lbl,\.cmdbar \.pill-btn \.tname\{display:none\}/.test(at700), '≤700 every sweep pill collapses to its glyph / dot / count');
+  // (2) segmented meter · (3) cards
+  assert.ok(/function meterHtml\(done, total, label\)/.test(app) && /class="seg\$\{i < on \? ' on' : ''\}"/.test(app) && /\[data-theme="lcars"\] \.meter \.seg\.on\{background:var\(--accent-3\)\}/.test(html), 'segmented gold DoD meter');
+  assert.ok(/<div class="stripe" aria-hidden="true"><\/div>/.test(app) && /\.ship \.stripe\{[^}]*width:14px/.test(html) && /\.ship\.online \.stripe\{background:var\(--ok\)\}/.test(html) && /\.ship\.active \.stripe\{background:var\(--accent\)\}/.test(html) && !/\.ship::before/.test(html), '14px health stripe as a real .stripe element (blue/orange/gold/grey families)');
+  assert.ok(/class="cn">/.test(app) && /class="cw" title="\$\{esc\(what\)\}"/.test(app) && /class="cm" title="model">\$\{esc\(p\.model \|\| '\?'\)\}/.test(app), 'crew chips: .cn node · .cw topic (ellipsis + title) · .cm model (? when unreported)');
+  assert.ok(/class="state-tag \$\{st\}"/.test(app) && /STATE_LABEL = \{ online: 'Online', active: 'Active', stale: 'Stale', dark: 'Dark' \}/.test(app) && /class="state-tag none">No plan/.test(app), 'state-tag pills ONLINE / ACTIVE / STALE / DARK / No plan');
+  assert.ok(/function linkBadge\(s\)/.test(app) && /class="linkb live"/.test(app) && /LINK LOST/.test(app), 'derived link badge LIVE / STALE · age / LINK LOST');
+  assert.ok(/class="id6">· \$\{esc\(id6\(s\.instance_id\)\)\}/.test(app), 'UNIDENTIFIED · id6 anatomy');
+  assert.ok(/\[data-theme="lcars"\] \.ship \.call\{font-size:16px/.test(html) && /\[data-theme="lcars"\] \.ship\{background:var\(--surface\);border:none;border-radius:var\(--radius-panel\)\}/.test(html), 'LCARS card: display-face callsign, elbow radius, no flat border');
+  // (4) drill: bands, name pill, LIVE FEED well, cascade
+  assert.ok(/\[data-theme="lcars"\] \.panel-h\{background:var\(--accent-4\)/.test(html) && /\[data-theme="lcars"\] #drillview \.htitle\{background:var\(--accent\)/.test(html) && /<span class="hlabel">Drill-in<\/span>/.test(html), 'accent-4 header bands + the name pill');
+  assert.ok(/class="wtab" title="LIVE FEED · \$\{esc\(sum\.label \|\| sum\.id\)\}">◤ LIVE FEED · /.test(app) && /\[data-theme="lcars"\] \.well \.wtab\{background:var\(--accent-3\)/.test(html) && /\.well \.wtab\{[^}]*text-overflow:ellipsis/.test(html), 'the LIVE FEED gold tab on every terminal tile (ellipsis WITH the full label as title)');
+  assert.ok(/Roster · \$\{lastRanked\.length\} node/.test(app) && /class="chip \$\{chip\[0\]\}"/.test(app) && /\['online', 'RDY'\]/.test(app) && /\['stale', 'STALE'\]/.test(app) && /\['dark', 'LOST'\]/.test(app), 'ROSTER · N NODES with RDY / STALE / LOST pills + ages');
+  assert.ok(/class="tlog"/.test(app) && /\.tlog b\{color:var\(--text-secondary\)/.test(html), 'labelled TRAFFIC list');
+  assert.ok(/● fresh \$\{esc\(m\.freshness \|\| '—'\)\}/.test(app), 'header metric row: sha · DoD · steps · ● fresh Ns');
+  assert.ok(/const topicOf = \(p\) => \{[\s\S]*?workers\.find/.test(app), 'crew chips: topic from the pane or the summary workers, model badge when present');
+  // (5) footer
+  assert.ok(/id="stardate"/.test(html) && /id="footonline"/.test(html) && /function stardate\(d = new Date\(\)\)/.test(app) && /\(d\.getFullYear\(\) - 1947\) \* 1000/.test(app), 'STARDATE · ● ONLINE on the ribbon');
+  // ANSWER ALL
+  assert.ok(/id="answerall"/.test(html) && /CONFIRM · answer \$\{targets\.length\}/.test(app) && /if \(!label\) continue;/.test(app), 'ANSWER ALL with the second-press CONFIRM rule; empty free text never sent');
+  // the app's formula for 2026-09-06 00:00 local ≈ (2026−1947)·1000 + (248/365)·1000; the Date
+  // math spans a DST change (AEDT→AEST adds an hour), so allow ±0.2
+  const expected = (2026 - 1947) * 1000 + (248 / 365) * 1000;
+  assert.ok(Math.abs(Number(stardate2026()) - expected) <= 0.2, `the stardate formula gives the mockup's 79xxx.x shape for 2026-09-06 (${stardate2026()} ≈ ${expected.toFixed(1)})`);
+  assert.ok(/^796\d\d\.\d$/.test(stardate2026()), 'and it is a 79xxx.x value');
+});
+function stardate2026() {
+  const d = new Date(2026, 8, 6, 0, 0, 0);
+  const start = new Date(2026, 0, 1);
+  const end = new Date(2027, 0, 1);
+  return ((2026 - 1947) * 1000 + ((d - start) / (end - start)) * 1000).toFixed(1);
+}
 
 test('P1 (i) §3.4: rail current-section via IntersectionObserver (.sel + aria-current); scroll honours reduced motion', () => {
   assert.ok(/function initRail/.test(app) && /new IntersectionObserver\(/.test(app), 'an IntersectionObserver drives the rail');
