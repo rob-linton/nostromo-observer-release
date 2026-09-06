@@ -507,6 +507,16 @@ async function main() {
       const { sessionId: S } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
       await browser.send('Page.enable', {}, S);
       await browser.send('Runtime.enable', {}, S);
+      // Surface page errors: a tool that only times out tells you nothing about WHY.
+      browser.on(S, 'Runtime.exceptionThrown', (p) => {
+        const d = (p && p.exceptionDetails) || {};
+        const msg = (d.exception && (d.exception.description || d.exception.value)) || d.text || 'exception';
+        console.log(`  !! page exception: ${String(msg).split('\n')[0].slice(0, 200)}`);
+      });
+      browser.on(S, 'Runtime.consoleAPICalled', (p) => {
+        if (!p || p.type !== 'error') return;
+        console.log(`  !! console.error: ${(p.args || []).map((a) => a.description || a.value).join(' ').slice(0, 200)}`);
+      });
       if (!MOCKUP) await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScript.toString()})(${JSON.stringify(P)})` }, S);
       await browser.send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false }, S);
       if (LIVE) {

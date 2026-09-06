@@ -472,8 +472,10 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   const region = app.slice(app.indexOf('// ---- LIVE SHIP terminal GRID'), app.indexOf('// ============ FLEET INBOX'));
   assert.ok(region.length > 2000, 'the tile-grid region exists (non-vacuity)');
   // S1 COLS 1|2|3|4, persisted like the theme
-  assert.ok(/data-cols="\$\{n\}"/.test(region) && /settings\.setTermCols\(b\.dataset\.cols\)/.test(region) && /saveSettings\(\);/.test(region), 'S1: COLS buttons persist via settings.termCols');
-  assert.ok(/grid\.style\.gridTemplateColumns = `repeat\(\$\{n\}, minmax\(0, 1fr\)\)`/.test(region), 'S1: the bridge viewer column math');
+  // the setter carries the ORIGINAL BRIDGE's name (bridge/viewer/assets/app.js:568) so a
+  // bridge-identifier parity grep finds it, not just the capability oracle
+  assert.ok(/data-cols="\$\{n\}"/.test(region) && /function setGridCols\(n\)/.test(app) && /setGridCols\(b\.dataset\.cols\)/.test(region) && /settings\.setTermCols\(n\)/.test(app) && /saveSettings\(\);/.test(app), 'S1: COLS buttons go through setGridCols and persist via settings.termCols');
+  assert.ok(/grid\.style\.gridTemplateColumns = `repeat\(\$\{effective\}, minmax\(0, 1fr\)\)`/.test(region), 'S1: the bridge viewer column math (the EFFECTIVE count — the ask capped by what the width can hold)');
   assert.ok(/termCols: 2/.test(settingsSrc) && /setTermCols\(n\)/.test(settingsSrc), 'S1: settings.mjs carries termCols (default 2) + validator');
   // S2 every crew pane at once, one live xterm + one WebSocket per pane, disposed on ship switch
   assert.ok(/const tiles = new Map\(\)/.test(region) && /for \(const sum of ordered\) \{/.test(region) && /const term = new Terminal\(/.test(region), 'S2: per-pane xterm map');

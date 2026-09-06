@@ -1146,16 +1146,25 @@ function setZoom(paneId) {
 const MIN_TILE_W = 200;
 const TILE_GAP = 10;
 let gridRo = null;
-function applyTermCols() {
+/** S1 COLS — the operator's column count for the tile grid. Ported from the original bridge's
+ *  `setGridCols` (bridge/viewer/assets/app.js:568): clamp 1..4, light the chosen button, re-lay
+ *  the grid. Two console-side additions: the choice PERSISTS (settings.termCols) and the grid
+ *  never allots a tile below MIN_TILE_W, so a narrow window shows fewer columns than asked while
+ *  the button keeps showing what the operator chose. Call with no argument to re-apply. */
+function setGridCols(n) {
+  if (n != null) {
+    const r = settings.setTermCols(n);
+    if (r.ok) saveSettings();
+  }
   const wanted = Math.max(1, Math.min(4, Number(settings.console.termCols) || 2));
   const grid = document.getElementById('shiptiles');
   // EFFECTIVE columns: the operator's choice, capped by what the grid's width can hold
   const fit = grid && grid.clientWidth ? Math.max(1, Math.floor((grid.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP))) : wanted;
-  const n = Math.max(1, Math.min(wanted, fit));
-  if (grid) grid.style.gridTemplateColumns = `repeat(${n}, minmax(0, 1fr))`;
+  const effective = Math.max(1, Math.min(wanted, fit)); // NOT `n` — that is the parameter
+  if (grid) grid.style.gridTemplateColumns = `repeat(${effective}, minmax(0, 1fr))`;
   for (const b of document.querySelectorAll('#colsctl button')) {
     b.classList.toggle('on', Number(b.dataset.cols) === wanted);
-    b.title = Number(b.dataset.cols) > fit ? `${b.dataset.cols} columns need a wider window (showing ${n})` : `${b.dataset.cols} column${b.dataset.cols === '1' ? '' : 's'}`;
+    b.title = Number(b.dataset.cols) > fit ? `${b.dataset.cols} columns need a wider window (showing ${effective})` : `${b.dataset.cols} column${b.dataset.cols === '1' ? '' : 's'}`;
   }
   if (grid && !gridRo && 'ResizeObserver' in window) {
     gridRo = new ResizeObserver(() => {
@@ -1164,7 +1173,7 @@ function applyTermCols() {
       const f = Math.max(1, Math.floor((g.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP)));
       const eff = Math.max(1, Math.min(Math.max(1, Math.min(4, Number(settings.console.termCols) || 2)), f));
       const want = `repeat(${eff}, minmax(0, 1fr))`;
-      if (g.style.gridTemplateColumns !== want) applyTermCols();
+      if (g.style.gridTemplateColumns !== want) setGridCols();
     });
     gridRo.observe(grid);
   }
@@ -1311,7 +1320,7 @@ function buildShipView(id, ship) {
     connectTile(id, t);
   }
   tilesShip = id;
-  applyTermCols();
+  setGridCols();
   renderSwitcher();
   setActivePane((ordered[0] || {}).id || null);
   updateShipDot();
@@ -1329,12 +1338,7 @@ function buildShipView(id, ship) {
   // S15 phone: one pane at a time by default (the switcher strip changes it), like the old bridge
   if (deviceMode(window.innerWidth) === 'phone') setZoom((ordered[0] || {}).id || null);
   for (const b of el.querySelectorAll('#colsctl button')) {
-    b.addEventListener('click', () => {
-      if (settings.setTermCols(b.dataset.cols).ok) {
-        saveSettings();
-        applyTermCols();
-      }
-    });
+    b.addEventListener('click', () => setGridCols(b.dataset.cols));
   }
   el.querySelector('#shippane').addEventListener('change', (ev) => setZoom(ev.target.value || null));
   el.querySelector('#shipzoom').addEventListener('click', () => setZoom(zoomPane ? null : activePane));
