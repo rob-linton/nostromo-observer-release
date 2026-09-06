@@ -18,8 +18,12 @@
 #
 # Usage:  bin/check-intent-ledger.sh [--json] [--write] [--self-test]
 #   --json   emit the result rows as JSON on stdout
-#   --write  write results back into operator-intent-ledger.json ONLY (the ack ledger is
-#            controller-owned + read-only here); atomic .tmp + rename
+#   --write  RUN + stamp check_result/check_exit into BOTH operator-intent-ledger.json AND
+#            directive-ack-ledger.json (run + stamp EVERY fire — hand-stamping check_exit is
+#            the banned "freshness field that never re-runs"). This closes the panel-[0]/[1]
+#            wiring gap: the keystone (check-intent-digest-grounded.sh) grounds a 'met' claim
+#            only on a RECORDED PASSING check, so the ack ledger's check_exit must be stamped
+#            by a real run, not a label. Atomic .tmp + rename each file.
 set -uo pipefail
 
 ORCH="${NOSTROMO_ORCH_REPORTS:-$HOME/src/nostromo-observer/reports/orchestrator}"
@@ -78,7 +82,7 @@ now = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 rows, ran, unknown, total = [], 0, 0, 0
 
-def process(directives, writable):
+def process(directives, src):
     global ran, unknown, total
     for e in directives:
         status0 = str(e.get("status", "")).lower()
@@ -89,13 +93,13 @@ def process(directives, writable):
         cmd = e.get("check_cmd")
         if not cmd:
             # NOT a pass. A directive with no runnable observable is a hole in the instrument.
-            if writable:
-                e["status"] = "UNKNOWN"
-                e["check_result"] = "NO check_cmd — cannot be measured mechanically. Write one or leave UNKNOWN."
-                e["last_checked"] = now
+            # Record the honest note; NEVER leave a stale check_exit that could read as passing.
+            e["status"] = "UNKNOWN"
+            e["check_result"] = "NO check_cmd — cannot be measured mechanically. Write one or leave UNKNOWN."
+            e["last_checked"] = now
+            e.pop("check_exit", None)
             unknown += 1
-            rows.append({"id": did, "status": "UNKNOWN", "exit": None, "out": "",
-                         "src": "intent" if writable else "ack"})
+            rows.append({"id": did, "status": "UNKNOWN", "exit": None, "out": "", "src": src})
             continue
         p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=180)
         out = (p.stdout + p.stderr).strip()
@@ -107,16 +111,16 @@ def process(directives, writable):
         else:
             status = "CHECK_BROKEN"       # ran and broke != never had a check
             out = f"CHECK ITSELF FAILED (exit {p.returncode}): {out}"
-        if writable:
-            e["status"] = status
-            e["check_result"] = out[:2000]
-            e["check_exit"] = p.returncode
-            e["last_checked"] = now
-        rows.append({"id": did, "status": status, "exit": p.returncode, "out": out[:400],
-                     "src": "intent" if writable else "ack"})
+        # Stamp the REAL run result into the directive (BOTH ledgers) — the same mechanism for
+        # intent and ack. This is the RUN, not a hand-stamp; persisted only on --write below.
+        e["status"] = status
+        e["check_result"] = out[:2000]
+        e["check_exit"] = p.returncode
+        e["last_checked"] = now
+        rows.append({"id": did, "status": status, "exit": p.returncode, "out": out[:400], "src": src})
 
-process(intent.get("directives", []), writable=True)
-process(ack.get("directives", []), writable=False)   # ack is controller-owned; read-only
+process(intent.get("directives", []), "intent")
+process(ack.get("directives", []), "ack")   # ack now RUN + stamped too (closes the wiring gap)
 
 # NON-VACUITY GUARD (1/2): nothing to check at all.
 if total == 0:
@@ -136,11 +140,16 @@ intent["_checks_unrunnable"] = unknown
 intent["_coverage"] = f"{ran}/{total} non-superseded directives (BOTH ledgers) have a runnable observable"
 
 if want_write:
-    # Write back ONLY the intent ledger (the ack ledger is controller-owned and has no
-    # check_cmd to record). Atomic tmp + rename.
-    tmp = intent_path + ".tmp"
-    open(tmp, "w").write(json.dumps(intent, indent=1))
-    os.replace(tmp, intent_path)
+    # Persist BOTH ledgers — the intent stamping is unchanged; the ack ledger is now RUN +
+    # stamped the same way (its per-directive check_result/check_exit set above), so the
+    # keystone can ground a 'met' ack claim on a recorded passing check. All other ack fields
+    # are preserved (only status/check_result/check_exit/last_checked are the instrument's).
+    # Atomic tmp + rename each.
+    ack["_last_run"] = now
+    for path, obj in ((intent_path, intent), (ack_path, ack)):
+        tmp = path + ".tmp"
+        open(tmp, "w").write(json.dumps(obj, indent=1))
+        os.replace(tmp, path)
 
 if want_json:
     print(json.dumps({"summary": summary, "coverage": intent["_coverage"], "rows": rows}, indent=1))

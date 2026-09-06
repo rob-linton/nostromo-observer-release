@@ -6,10 +6,12 @@
 # grounded — INTENT_VERDICT:CLEAN passed on narration.
 #
 # GROUNDED now means: EVERY non-superseded directive in BOTH ledgers carries a runnable check
-# (non-empty check_cmd) AND, for a 'met' claim, a recorded PASSING check (check_exit == 0). A
-# status with no check_cmd, or a 'met' with no passing check, is UNGROUNDED = bad. The digest
-# MUST carry a machine line:  INTENT_VERDICT: CLEAN | DRIFT | UNKNOWN, and CLEAN is REJECTED
-# (exit 1) while any directive is ungrounded.
+# (non-empty check_cmd) AND a recorded PASSING check (check_exit == 0). A directive with no
+# check_cmd, or whose check did NOT pass / was never run (check_exit != 0 or absent — this
+# includes VIOLATED (exit 1) and CHECK_BROKEN (exit 2)), is UNGROUNDED = bad. The digest MUST
+# carry a machine line:  INTENT_VERDICT: CLEAN | DRIFT | UNKNOWN, and CLEAN is REJECTED (exit 1)
+# while any directive is ungrounded. (check-intent-ledger.sh --write RUNS + stamps check_exit
+# into BOTH ledgers every fire, so these are real recorded results, never hand-stamped.)
 #
 # The LIVE ledgers are in the CONTROLLER repo (the worker-clone copies are gitignored/stale);
 # read from there. Override with $NOSTROMO_ORCH_REPORTS.
@@ -44,13 +46,16 @@ for path in sys.argv[1:]:
         tot += 1
         cc = x.get("check_cmd")
         if not (isinstance(cc, str) and cc.strip()):
-            ung += 1            # a label with no check behind it
+            ung += 1            # a label with no runnable check behind it
             continue
-        if status == "met":
-            # a 'met' claim needs a RECORDED PASSING check, not just a stamped status
-            ce = x.get("check_exit")
-            if not (ce == 0 or str(ce).strip() == "0"):
-                ung += 1
+        # CLEAN is grounded ONLY on a RECORDED PASSING check (check_exit==0), for EVERY
+        # non-superseded directive regardless of its status label: a 'met' with no passing
+        # check, a VIOLATED (exit 1), a CHECK_BROKEN (exit 2), or an un-stamped directive
+        # (absent check_exit — never run) all ungrounds CLEAN. The digest cannot claim
+        # no-drift over a directive whose observable did not pass or was never measured.
+        ce = x.get("check_exit")
+        if not (ce == 0 or str(ce).strip() == "0"):
+            ung += 1
 print(ung, tot)
 PY
 )
@@ -71,7 +76,7 @@ if [ "$VERDICT" = "CLEAN" ]; then
   fi
   if [ "$UNGROUNDED" -gt 0 ]; then
     echo "VIOLATED: INTENT_VERDICT: CLEAN but $UNGROUNDED/$TOTAL non-superseded directive(s) are UNGROUNDED "
-    echo "  (status with no runnable check_cmd, or 'met' with no passing check) across both ledgers — ungrounded"
+    echo "  (no runnable check_cmd, or a check that did not pass / was never run — check_exit != 0) across both ledgers"
     exit 1
   fi
 fi
