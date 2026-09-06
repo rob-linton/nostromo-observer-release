@@ -222,21 +222,23 @@ own credentials + `nkc1_` per ship (`SECURITY.md`).
 selector / module / test that carries it.
 
 **One unified full-bleed dashboard (#322).** `index.html` is one page,
-`main.workspace` (`grid-template-columns:1.62fr 1fr`, `:92`): the FLEET WALL
+`main.workspace` (`main.workspace{grid-template-columns:...}`): the FLEET WALL
 (`#fleetview` → `#wall`), the inline SHIP drill-in (`#drillview`, with the live
 xterm.js pane terminal over `/api/ships/:id/ws`), the FLEET INBOX aside
 (`#questionsview` → `#qlist`), DOCK (`#dockview`, `#dockcode` → `#dockpreview` →
 `#dockbtn` VERIFY/DOCK) and the FLEET LINK roster (`#rosterview`), with SETTINGS as a
 dismissable modal (`#settingsview`, `role=dialog aria-modal`). Guarded by
-`viewer/test/served_console.test.mjs` (35 tests: the mockup layout actually mounted,
+`viewer/test/served_console.test.mjs` (46 tests: the mockup layout actually mounted,
 every module wired — the "merged-but-unwired" defect class).
 
 **Themes.** Four skins on one `[data-theme]` token seam
-(`assets/settings.mjs` `THEMES = ['crt','light','dark','lcars']`, persisted in
-`localStorage` `nostromo-flag-settings`). **The console's default is `crt`**
-(`index.html:2` `data-theme="crt"`, `settings.mjs:17`); LCARS is picked in SETTINGS.
-Making LCARS the console default is **LANDING (w4)**. The **login page** already
-defaults to LCARS (`login.html:2`, #333) and honours the persisted console choice.
+(`assets/settings.mjs` `THEMES = ['lcars','crt','light','dark']`, persisted in
+`localStorage` `nostromo-flag-settings`). **The console's default is `lcars`** —
+`index.html` opens with `data-theme="lcars"` so there is no CRT flash before a persisted
+choice applies, `defaultConsoleSettings` returns `theme: 'lcars'`, and `applySettings`
+falls back to it for an unknown value; `crt`/`light`/`dark` stay selectable in SETTINGS and
+a persisted choice always wins. The **login page** defaults to LCARS too (`login.html`,
+#333) and honours the persisted console choice.
 
 **Responsive LCARS tiers + designed empty states (#325, spec §3–§4).** Measured in
 CSS px from `index.html`:
@@ -244,18 +246,18 @@ CSS px from `index.html`:
 | Tier | Width | What changes (`index.html`) |
 |---|---|---|
 | Desktop | ≥ 1181 | two columns `1.62fr 1fr`; LCARS rail 120 · elbow 44 · sweep ≥ 56 · foot 40; brand shown |
-| Compact | 901 – 1180 | `@media (max-width:1180px)` (`:96`): one **interleaved** column (`.col{display:contents}`) Wall → Inbox → Ship → Dock → Fleet Link, theme-independent; LCARS `@media (min-width:901px) and (max-width:1180px)` (`:296`): rail 96 · elbow 32 · 12 px pills · brand hidden |
-| Narrow | ≤ 900 | `@media (max-width:900px)` (`:303`): LCARS body becomes `sweep / rail / main / foot`; the rail is a **sticky horizontal pill band** (caps/grow/brand hidden, `.ix` hidden), every control ≥ 44 px, page scroll (no nested pane); with open questions the Inbox precedes the wall (`body.has-questions #questionsview{order:0}`) |
-| Phone | ≤ 700 | `@media (max-width:700px)` (`:320`): chip labels + tier badge hidden, wall one column, 10 px padding, **12 px text floor**, the sweep's `● ONLINE` collapses to its dot |
+| Compact | 901 – 1180 | `@media (max-width:1180px)`: one **interleaved** column (`.col{display:contents}`) Wall → Inbox → Ship → Dock → Fleet Link, theme-independent; LCARS `@media (min-width:901px) and (max-width:1180px)` (`:296`): rail 96 · elbow 32 · 12 px pills · brand hidden |
+| Narrow | ≤ 900 | `@media (max-width:900px)`: LCARS body becomes `sweep / rail / main / foot`; the rail is a **sticky horizontal pill band** (caps/grow/brand hidden, `.ix` hidden), every control ≥ 44 px, page scroll (no nested pane); with open questions the Inbox precedes the wall (`body.has-questions #questionsview{order:0}`) |
+| Phone | ≤ 700 | `@media (max-width:700px)`: chip labels + tier badge hidden, wall one column, 10 px padding, **12 px text floor**, the sweep's `● ONLINE` collapses to its dot |
 
-The LCARS rail is `<nav id="lcars-rail" aria-label="Sections">` (`:474`) with six
+The LCARS rail is `<nav id="lcars-rail" aria-label="Sections">` with six
 pills — `FLEET 01 · INBOX 02 · SHIP 03 · DOCK 04 · SETTINGS 88 · LOG OUT 99`
 (`#railsettings`, `#raillogout`; the sweep's own SETTINGS/LOG OUT are hidden under
-LCARS, `:294`). Zero ships renders a first-run hero inside `#wall` (`.wall-empty`:
+LCARS, `.cmdbar #settingsbtn{display:none}`). Zero ships renders a first-run hero inside `#wall` (`.wall-empty`:
 eyebrow · lede · the three steps · `bin/nostromo-dock.sh mint` + copy · ⚓ DOCK A
 SHIP), a single `NO SHIPS DOCKED` chip, `SHIP · NONE SELECTED`, one empty-inbox line
 and an empty roster — never a "—"-only panel. `@media (prefers-reduced-motion:reduce)`
-is honoured in CSS (`:335`).
+is honoured in CSS (`prefers-reduced-motion:reduce`).
 
 **Self-hosted fonts (#326).** `assets/fonts.css` declares Antonio 400/500/600/700 and
 Inter 400/500/600 from `assets/fonts/{antonio-latin,inter-latin}.woff2` (variable
@@ -264,14 +266,14 @@ Embedded in the binary, so the console makes no Google Fonts request. Guarded by
 `viewer/test/served_login.test.mjs` (10 tests).
 
 **Liveness, reconcile, feedback, ranking (#330 / #331; `assets/app.js`).**
-- **Derived liveness badge** (`renderLink`, `:133-149`): the sweep's `#linkpill` /
+- **Derived liveness badge** (`renderLink`): the sweep's `#linkpill` /
   `#badge` read `LIVE · updated Ns ago`, `STALE · updated Ns ago` once the last good
   poll is ≥ 8 s old (`STALE_AFTER_S`), or `LINK LOST · last Ns ago · <error>` after a
   failed poll — the console never claims data it does not have.
 - **Poll** every 2 s (`POLL_MS`), in-flight-guarded, backing off to ≤ 15 s while
   failing (`POLL_MAX_MS`, `2^min(failures,3)`), **paused while the tab is hidden** and
-  resumed on `visibilitychange` (`:1102-1135`).
-- **Keyed poll reconcile** (`:315-330`): each ship card is patched in place only when
+  resumed on `visibilitychange` (`poll`/`schedulePoll`).
+- **Keyed poll reconcile** (`renderFleet`/`wallEls`/`shipCardHash`, `isLiveCard`): each ship card is patched in place only when
   its content hash changes; the wall's order is rebuilt only when the id sequence
   changed **and no card holds focus** — a card the operator is on, a chosen radio or
   typed text is never destroyed by a poll.
@@ -279,18 +281,18 @@ Embedded in the binary, so the console makes no Google Fonts request. Guarded by
   offline/unpaired/XO off/hung → 1 operator items/open questions/worker error → 2
   stalled/summary stale/usage ≥ 90 %/intent violated → 3 info) and sorts
   attention-first, then summary age, then name; the wall renders labelled groups
-  **NEEDS YOU** (open questions) / **RUNNING** / **DARK** (`GROUPS`, `:191-193`), each
+  **NEEDS YOU** (open questions) / **RUNNING** / **DARK** (`GROUPS`), each
   with a count. It consumes the server's `summary_age_ms` / `identified` when present.
 - **Health → card state** (`healthClass`): `online` → fresh, `degraded` → STALE,
   `unpaired` → UNPAIRED, `link-lost` (anything else) → DARK — from the `health` enum
   string in the contract above.
 - **UNIDENTIFIED ship:** a docked ship whose `identified` is `false` renders as
-  `UNIDENTIFIED · <last 6 of instance_id>` (`displayName`, `:64-67`), never a bare
+  `UNIDENTIFIED · <last 6 of instance_id>` (`displayName`), never a bare
   "—" (the viewer derives it from label + crew when the flag is absent).
-- **404 handling:** `api()` (`:40-55`) reads the `{ok:false,status,error}` contract
+- **404 handling:** `api()` reads the `{ok:false,status,error}` contract
   (falling back to a bare `{error}`), and a ship fetch that 404s never renders a
   phantom card.
-- **Answer feedback** (Fleet Inbox, `:679-811`): every submit ends in an explicit
+- **Answer feedback** (Fleet Inbox, `submitAnswer`): every submit ends in an explicit
   state — pending → `ANSWERED` / inline error — and a **high-severity question, or any
   answer containing a standalone `GO`, needs a CONFIRM second press** that repeats the
   ship + question + answer (`assets/questions.mjs::needsConfirm/confirmText`). Typing

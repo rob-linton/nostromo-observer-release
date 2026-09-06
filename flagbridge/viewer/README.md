@@ -28,7 +28,19 @@ node --test test/nk1.test.mjs test/ranking.test.mjs
   `applyOut` in `bridge/viewer/assets/app.js`), the same invariant this crate's
   `BridgeAdapter` enforces on the Rust side.
 - The headless NDJSON transcript renderer (`ndjEventToLines`/`writeHeadless`).
-- The pause/focus/grid machinery and the NOSTROMO-LINK traffic rail.
+- The pause / focus / grid machinery — `setPaused` / `setZoom` / `setGridCols` / `fitTile`,
+  ported by name so a parity audit finds them: frames buffer per tile while paused (a snap
+  collapses the buffer), one pane focuses (`cyclePane`, `[`/`]` to move), COLS 1|2|3|4 is
+  persisted, and each tile is scaled to its column (see the note below).
+- The traffic rail — `renderCascade` (ROSTER · BUS THROUGHPUT · TRAFFIC) and `renderClients`
+  (who else is on this bridge).
+
+One deliberate divergence from the bridge: the bridge fits a pane by changing
+`term.options.fontSize`. Measured on Chrome 150 (2026-09-06), mutating a LIVE xterm's
+font permanently blanks its DOM-renderer rows at some widths — the buffer keeps every
+line but nothing repaints it, and `refresh`/`write`/`resize`/`clearTextureAtlas`/`open`
+all fail to bring it back. `fitTile` therefore scales the tile with `zoom` (or a
+`transform` fallback) and never touches the font.
 
 ## What the console adds on top (S5.4+)
 
