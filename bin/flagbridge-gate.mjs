@@ -1394,6 +1394,8 @@ async function main() {
     { id: 'docs_no_partial_claims', pass: docs.counts.PARTIAL === 0, detail: `${docs.counts.PARTIAL} claim(s) are PARTIALLY true (never rounded up to pass)` },
     { id: 'docs_no_unverifiable_claims', pass: docs.counts.UNVERIFIABLE === 0, detail: `${docs.counts.UNVERIFIABLE} shipped-state claim(s) name nothing checkable` },
   ];
+  const bst = selfTestBuckets();
+  docChecks.push({ id: 'buckets_selftest', pass: bst.ok, detail: bst.detail });
   for (const c of docChecks) c.expected_red = false;
   results.push({ width: 0, theme: '-', state: 'docs', checks: docChecks });
   console.log(`  docs: checked=${docs.checked} ${JSON.stringify(docs.counts)} failing=${docs.failing.length}`);
@@ -1414,30 +1416,43 @@ async function main() {
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));
   for (const id of vacuous) console.log(`\nTAG VACUOUS: expected_red '${id}' passed in every applicable case — remove it from EXPECTED_RED (counted as a hard failure)`);
+  // Print the AGGREGATE state per capability, not the first case's — reading one case and
+  // labelling it PRESENT is how the table came to say PRESENT while the summary said MISSING.
+  const stateOfCap = (b, id) => (b.partial.includes(id) ? 'PARTIAL ' : b.missing.includes(id) ? 'MISSING ' : 'PRESENT ');
+  const caseNote = (b, id) => (b.partial.includes(id) ? `passes ${b.cases[id].pass.join(',')} · FAILS ${b.cases[id].fail.join(',')} — ` : '');
+  const detailFor = (key, id, wantFail) => {
+    const row = results.find((r) => r[key] && r[key][id] && !r[key][id].skipped && (wantFail ? !r[key][id].pass : true));
+    return row ? row[key][id] : null;
+  };
   const fid = summary.fidelity;
   if (fid.checked) {
     console.log(`\nMOCKUP FIDELITY (vs ${MOCKUP.replace(REPO + '/', '')}; lcars × populated):`);
-    const one = results.find((r) => r.fidelity);
-    for (const [id, x] of Object.entries(one.fidelity))
-      console.log(`  ${x.pass ? 'MATCHES ' : 'RED     '} ${id.padEnd(26)} ${x.detail}${x.probe_ok ? '' : '   [MATCHER BROKEN: ' + x.probe_detail + ']'}`);
+    for (const id of Object.keys(fid.cases)) {
+      const x = detailFor('fidelity', id, fid.failing.includes(id)) || {};
+      const st = fid.partial.includes(id) ? 'PARTIAL ' : fid.missing.includes(id) ? 'RED     ' : 'MATCHES ';
+      console.log(`  ${st} ${id.padEnd(26)} ${caseNote(fid, id)}${x.detail}${x.probe_ok === false ? '   [MATCHER BROKEN: ' + x.probe_detail + ']' : ''}`);
+    }
     if (fid.matcher_broken.length) console.log(`  !! matcher(s) failed to recognise the mockup: ${fid.matcher_broken.join(', ')}`);
   }
   const sup = summary.superset;
   if (sup.checked) {
-    const one = results.find((r) => r.superset);
     console.log(`\nOP-13 SUPERSET PARITY (vs bridge/viewer; populated + drilled, ${SUPERSET_WIDTHS.join('/')}px):`);
-    for (const [id, x] of Object.entries(one.superset)) {
+    for (const id of Object.keys(sup.cases)) {
+      const failing = sup.missing.includes(id) || sup.partial.includes(id);
+      const x = detailFor('superset', id, failing) || {};
       const a = bridge.anchors[id.split('_')[0]] || {};
       const anch = a.fn ? `${a.fn.name}():${a.fn.line}` : a.markup || '';
-      console.log(`  ${x.pass ? 'PRESENT ' : 'MISSING '} ${id.padEnd(24)} ${String(anch).padEnd(24)} ${x.detail}${x.probe_ok ? '' : '  [MATCHER BROKEN]'}`);
+      console.log(`  ${stateOfCap(sup, id)} ${id.padEnd(24)} ${String(anch).padEnd(24)} ${caseNote(sup, id)}${x.detail}${x.probe_ok === false ? '  [MATCHER BROKEN]' : ''}`);
     }
     for (const id of bridgeUnwired) console.log(`  n/a      ${id.padEnd(24)} ${'dead code in bridge'.padEnd(24)} defined but never called — no parity requirement`);
   }
+  for (const v of summary.bucket_violations) console.log(`\nBUCKET VIOLATION: ${v} — the buckets must be a partition; this is a bug in summarize() (counted as a hard failure)`);
   const ov = summary.overflow;
   console.log(
     `\nflagbridge-gate: ${summary.pass}/${summary.total} checks pass · ${summary.expected_red_failing} expected_red failing · ${summary.hard_failures} HARD failures → exit ${exitCode}` +
-      `\nsuperset: ${sup.checked ? `${sup.missing.length}/${sup.present.length + sup.missing.length} capabilities MISSING (${sup.missing.join(', ') || 'none'})` : 'not run'}` +
-      `\nfidelity: ${fid.checked ? `${fid.failing.length} of ${new Set(Object.keys(results.find((r) => r.fidelity).fidelity)).size} groups RED (${fid.failing.join(', ') || 'none'})` : 'not run'}` +
+      `\nsuperset: ${sup.checked ? `${sup.missing.length} MISSING (${sup.missing.join(', ') || 'none'}) · ${sup.partial.length} PARTIAL (${sup.partial.map((id) => `${id} fails ${sup.cases[id].fail.join(',')}`).join('; ') || 'none'}) · ${sup.present.length} present of ${Object.keys(sup.cases).length}` : 'not run'}` +
+      `\nfidelity: ${fid.checked ? `${fid.missing.length} RED (${fid.missing.join(', ') || 'none'}) · ${fid.partial.length} PARTIAL (${fid.partial.join(', ') || 'none'}) of ${Object.keys(fid.cases).length} groups` : 'not run'}` +
+      `${summary.bucket_violations.length ? `\nbucket violations: ${summary.bucket_violations.length} (present ∩ missing ∩ partial must be empty)` : ''}` +
       `\noverflow totals: clipped=${ov.clipped} ellipsized_no_title=${ov.ellipsized_no_title} overrun=${ov.overrun} overlap=${ov.overlap} rail_tight=${ov.rail_tight} sweep_rows_failing=${ov.sweep_rows_failing} min_font_failing=${ov.min_font_failing} selftest_failing=${ov.selftest_failing}`,
   );
   console.log(`verdict: ${join(OUT, 'verdict.json')}`);
@@ -1483,17 +1498,83 @@ async function waitFor(browser, S, expression, timeoutMs, label, probeExpr) {
   throw new Error(`timeout waiting for ${label}${observed ? ` — observed ${observed}` : ''}`);
 }
 
+// A capability/group is probed once per CASE (theme × width). Collapsing those cases with
+// `(pass ? present : missing).add(id)` puts anything that passes in one case and fails in
+// another into BOTH sets at once — the S14 contradiction. Bucket per capability instead,
+// so a mixed result gets the third state it actually has (PARTIAL) rather than two
+// contradictory ones. `cases` keeps the per-case split so PARTIAL is actionable.
+function bucketByCase(acc) {
+  const present = [], missing = [], partial = [], cases = {};
+  for (const [id, v] of acc) {
+    cases[id] = { pass: v.pass.slice().sort(), fail: v.fail.slice().sort() };
+    if (v.fail.length === 0) present.push(id);
+    else if (v.pass.length === 0) missing.push(id);
+    else partial.push(id);
+  }
+  return { present: present.sort(), missing: missing.sort(), partial: partial.sort(), cases };
+}
+
+// The impossible state made impossible rather than merely absent: the three buckets are a
+// partition, so any pairwise intersection is a bug in this aggregation itself. Reported as
+// a LOUD hard failure — never silently reconciled.
+function assertDisjoint(group, b) {
+  const viol = [];
+  for (const [an, a, bn, c] of [['present', b.present, 'missing', b.missing], ['present', b.present, 'partial', b.partial], ['missing', b.missing, 'partial', b.partial]]) {
+    const both = a.filter((id) => c.includes(id));
+    if (both.length) viol.push(`${group}: ${both.join(', ')} in BOTH ${an} and ${bn}`);
+  }
+  return viol;
+}
+
+// Teeth for the assertion above: a detector that has quietly stopped detecting reports the
+// same clean run as a genuinely clean one. Prove on EVERY run that assertDisjoint still
+// fires on a known-overlapping input, and that a partition still passes.
+function selfTestBuckets() {
+  const overlapping = { present: ['A', 'B'], missing: ['B'], partial: [] };
+  const clean = { present: ['A'], missing: ['B'], partial: ['C'] };
+  const caught = assertDisjoint('selftest', overlapping);
+  const quiet = assertDisjoint('selftest', clean);
+  // Also prove the bucketer itself partitions a mixed capability rather than double-filing it.
+  const b = bucketByCase(new Map([['M', { pass: ['x'], fail: ['y'] }], ['P', { pass: ['x'], fail: [] }], ['G', { pass: [], fail: ['y'] }]]));
+  const partitions = b.partial.join() === 'M' && b.present.join() === 'P' && b.missing.join() === 'G';
+  const ok = caught.length === 1 && quiet.length === 0 && partitions;
+  return { ok, detail: ok ? 'assertDisjoint fires on an overlapping input, stays quiet on a partition, and bucketByCase files a mixed capability as PARTIAL only' : `DETECTOR BROKEN — caught=${caught.length} (want 1) quiet=${quiet.length} (want 0) partitions=${partitions}` };
+}
+
 function summarize(results) {
   let total = 0, pass = 0, red = 0, hard = 0;
   const overflow = { clipped: 0, ellipsized_no_title: 0, overrun: 0, overlap: 0, rail_tight: 0, sweep_rows_failing: 0, min_font_failing: 0, selftest_failing: 0 };
-  const fidelity = { groups: 0, failing: new Set(), matcher_broken: new Set() };
-  const superset = { checked: 0, present: new Set(), missing: new Set(), matcher_broken: new Set() };
+  const fidAcc = new Map(), supAcc = new Map();
+  const fidelity = { groups: 0, matcher_broken: new Set() };
+  const superset = { checked: 0, matcher_broken: new Set() };
+  const note = (acc, id, ok, label) => {
+    if (!acc.has(id)) acc.set(id, { pass: [], fail: [] });
+    acc.get(id)[ok ? 'pass' : 'fail'].push(label);
+  };
   for (const r of results) {
     for (const c of r.checks) {
       total++;
       if (c.pass) pass++;
       else if (c.expected_red) red++;
       else hard++;
+    }
+    const label = `${r.theme}@${r.width}`;
+    // NOT gated on r.overflow: these groups run on rows that need not carry an overflow
+    // block, and an early `continue` here would silently zero a whole group.
+    if (r.superset) {
+      for (const [id, x] of Object.entries(r.superset)) {
+        if (x.skipped) continue;
+        superset.checked++;
+        note(supAcc, id, x.pass, label);
+        if (!x.probe_ok) superset.matcher_broken.add(id);
+      }
+    }
+    if (r.fidelity) {
+      for (const [id, x] of Object.entries(r.fidelity)) {
+        fidelity.groups++;
+        note(fidAcc, id, x.pass, label);
+        if (!x.probe_ok) fidelity.matcher_broken.add(id);
+      }
     }
     const o = r.overflow;
     if (!o) continue;
@@ -1505,23 +1586,17 @@ function summarize(results) {
     if (o.sweep_rows_ok === false) overflow.sweep_rows_failing++;
     if (o.min_font_ok === false) overflow.min_font_failing++;
     if (!o.selftest) overflow.selftest_failing++;
-    if (r.superset) {
-      for (const [id, x] of Object.entries(r.superset)) {
-        if (x.skipped) continue;
-        superset.checked++;
-        (x.pass ? superset.present : superset.missing).add(id);
-        if (!x.probe_ok) superset.matcher_broken.add(id);
-      }
-    }
-    if (r.fidelity) {
-      for (const [id, x] of Object.entries(r.fidelity)) {
-        fidelity.groups++;
-        if (!x.pass) fidelity.failing.add(id);
-        if (!x.probe_ok) fidelity.matcher_broken.add(id);
-      }
-    }
   }
-  return { total, pass, expected_red_failing: red, hard_failures: hard, overflow, fidelity: { checked: fidelity.groups, failing: [...fidelity.failing].sort(), matcher_broken: [...fidelity.matcher_broken].sort() }, superset: { checked: superset.checked, present: [...superset.present].sort(), missing: [...superset.missing].sort(), matcher_broken: [...superset.matcher_broken].sort() } };
+  const supB = bucketByCase(supAcc), fidB = bucketByCase(fidAcc);
+  const bucket_violations = [...assertDisjoint('superset', supB), ...assertDisjoint('fidelity', fidB)];
+  hard += bucket_violations.length;
+  return {
+    total, pass, expected_red_failing: red, hard_failures: hard, overflow, bucket_violations,
+    // `failing` = missing ∪ partial: anything not clean in every case. Kept so a consumer
+    // reading only `failing` can never read a PARTIAL as a pass.
+    fidelity: { checked: fidelity.groups, failing: [...fidB.missing, ...fidB.partial].sort(), missing: fidB.missing, partial: fidB.partial, cases: fidB.cases, matcher_broken: [...fidelity.matcher_broken].sort() },
+    superset: { checked: superset.checked, present: supB.present, missing: supB.missing, partial: supB.partial, cases: supB.cases, matcher_broken: [...superset.matcher_broken].sort() },
+  };
 }
 
 function renderTable(results) {
