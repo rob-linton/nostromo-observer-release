@@ -18,8 +18,18 @@ THE REAL FAILURE IT CAME FROM
     mechanical form of that rule: the worker's word is not a control.
 
 MECHANICAL DEFINITION (the choice this instrument makes)
-    CLAIM   — one row of the NEWEST top-level `orchestrator-*.jsonl` in
-              reports_dir() whose combined free text
+    CLAIM   — from EITHER of two sources, because the decision log alone was
+              empty by construction (measured 2026-09-07: 84 rows, 0 claims —
+              it is an ORCHESTRATION record, "#371 merged" / "left alone", and
+              carries no test verdicts, so this instrument passed by emptiness
+              every run since it was written):
+              A1. one row of the NEWEST top-level `orchestrator-*.jsonl` in
+                  reports_dir(), and
+              A2. a MERGED PR whose title+body asserts green — where this
+                  fleet's green claims actually live ("179 passed, 0 failed"),
+                  and what the receipts already cite (#343, PR #376). A `gh`
+                  failure is reported as an ERROR, never as "no claims".
+              A row/PR whose combined free text
                   reasoning_summary + str(action_result) + str(payload)
               contains, case-insensitively, any of:
                   "tests green", "all tests pass", "clippy clean",
@@ -36,7 +46,12 @@ MECHANICAL DEFINITION (the choice this instrument makes)
     CORROBORATED — some receipt row R exists with
                   R.exit_code == 0                       (the re-run passed)
               AND R.ts >= claim.ts                       (re-ran AFTER the claim)
-              AND norm(R.claim_ref) matches one of the claim's REFS
+              AND one of R's REFS matches one of the claim's REFS, where R's
+                  refs come from `claim_ref` AND from the identifiers embedded
+                  in `claim_source`/`claim`/`target`/`artifact` prose — the way
+                  the fleet's real receipts name their subject (measured: all 4
+                  were quality=green, but 3 carried an empty ref and could never
+                  link to anything)
               where norm() lowercases and strips a leading '#'/'pr'; two hex
               tokens match when one is a >=7-char prefix of the other.
     FINDING — {ts, label, claim, corroborated: false} for every claim that is
@@ -79,7 +94,9 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import importlib.util
+import json
 import os
+import subprocess
 import pathlib
 import re
 import sys
@@ -103,6 +120,15 @@ CLAIM_PHRASES = (
 )
 # "12/12 pass", "7 / 7 green", "40/40 passing"
 RX_RATIO = re.compile(r"\b\d+\s*/\s*\d+\s+(?:tests?\s+)?(?:pass\w*|green)\b", re.I)
+# The form this fleet ACTUALLY writes in PR bodies: "179 passed, 0 failed" and
+# "116 passed / 0 failed" — comma OR slash (both measured in real bodies).
+# Measured 2026-09-07: only 1 of 12 merged PRs matched the phrase list above,
+# while this shape appears throughout. A non-zero failed count is NOT a green
+# claim — it is an honest red report — so the zero is part of the pattern.
+RX_PASSFAIL = re.compile(r"\b(\d+)\s+passed\s*[,/]\s*0+\s+failed\b", re.I)
+# "`shellcheck -S warning` clean", "shellcheck clean" — the tool name and the
+# verdict separated by markup the phrase list cannot span.
+RX_TOOL_CLEAN = re.compile(r"\b(shellcheck|clippy|cargo fmt|flutter analyze)\b[^.\n]{0,40}\bclean\b", re.I)
 RX_SHA = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 RX_PR = re.compile(r"(?:#|\bpr\s*#?\s*)(\d{1,6})\b", re.I)
 RX_WS = re.compile(r"\s+")
@@ -186,11 +212,12 @@ def _matched_phrase(text_lower: str):
                 return phrase, None          # a genuine, unquoted assertion
             suppressed = suppressed or (phrase, why)
             start = text_lower.find(needle, start + 1)
-    for m in RX_RATIO.finditer(text_lower):
-        why = _suppression(text_lower, m.start(), m.end())
-        if why is None:
-            return m.group(0).strip(), None
-        suppressed = suppressed or (m.group(0).strip(), why)
+    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN):
+        for m in rx.finditer(text_lower):
+            why = _suppression(text_lower, m.start(), m.end())
+            if why is None:
+                return m.group(0).strip(), None
+            suppressed = suppressed or (m.group(0).strip(), why)
     if suppressed:
         return None, f"{suppressed[0]} ({suppressed[1]})"
     return None, None
@@ -266,6 +293,96 @@ def _refs_for(row, text: str) -> list:
         if r and r not in out:
             out.append(r)
     return out
+
+
+def _receipt_refs(r: dict) -> list:
+    """Every identifier THIS receipt points at.
+
+    `claim_ref` is the documented field, but the receipts the fleet actually
+    writes name their subject in prose instead — `claim_source: "PR #376 (a92b757)"`,
+    `claim: "w3: OP-7 COLS control is WIRED"`. Measured 2026-09-07: all four real
+    receipts were quality=green, yet three carried an EMPTY ref and so could never
+    link to anything. Harvest the same identifiers from that prose that a claim
+    exposes, so a receipt written the way people actually write them still counts.
+    """
+    refs = []
+    val = _norm_ref(r.get("claim_ref"))
+    if val:
+        refs.append(val)
+    prose = " ".join(
+        str(r.get(k, "")) for k in ("claim_source", "claim", "claimed", "target", "artifact")
+    )
+    for tok in RX_SHA.findall(prose):
+        low = tok.lower()
+        if any(c in "abcdef" for c in low):
+            refs.append(low)
+    for num in RX_PR.findall(prose):
+        refs.append(_norm_ref(num))
+    out = []
+    for x in refs:
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def _pr_claims(now, window_h: float) -> tuple:
+    """INPUT A2 — merged PRs whose body asserts green.
+
+    The decision log is an ORCHESTRATION record ("#371 merged", "left alone"): it
+    carries no test verdicts, and structurally will not (measured 2026-09-07: 84
+    rows, 0 green claims). This fleet's green claims live in PR bodies — "cargo
+    test 116 passed / 0 failed" — and that is exactly what the receipts cite
+    (#343, PR #376). Pointing the claim side here is what makes the instrument
+    measure something real instead of passing by emptiness.
+
+    Returns (claims, error). A `gh` failure is an ERROR, never an empty list:
+    "no claims" and "could not ask" must never look the same.
+    """
+    try:
+        out = subprocess.run(
+            ["gh", "pr", "list", "--state", "merged", "--limit", "80",
+             "--json", "number,title,body,mergedAt,mergeCommit"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception as e:  # noqa: BLE001 — any failure is reported, never swallowed
+        return [], f"gh unavailable: {e}"
+    if out.returncode != 0:
+        return [], f"gh exited {out.returncode}: {(out.stderr or '').strip()[:160]}"
+    try:
+        prs = json.loads(out.stdout or "[]")
+    except Exception as e:  # noqa: BLE001
+        return [], f"gh output unparseable: {e}"
+
+    claims = []
+    cutoff_min = window_h * 60.0
+    for pr in prs:
+        num = pr.get("number")
+        if not num:
+            continue
+        text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+        phrase, _why = _matched_phrase(text.lower())
+        if not phrase:
+            continue
+        ts = _aware(lib.parse_ts(pr.get("mergedAt")))
+        if ts is not None:
+            age = (now - ts).total_seconds() / 60.0
+            if age > cutoff_min or age < -cutoff_min:
+                continue
+        refs = [_norm_ref(str(num))]
+        sha = (pr.get("mergeCommit") or {}).get("oid") if isinstance(pr.get("mergeCommit"), dict) else None
+        if isinstance(sha, str) and sha:
+            refs.append(sha.lower())
+        claims.append(
+            {
+                "ts": pr.get("mergedAt") or "",
+                "ts_dt": ts,
+                "label": f"PR #{num}",
+                "phrase": phrase,
+                "text": text[:400],
+                "refs": refs,
+            }
+        )
+    return claims, None
 
 
 def _ref_match(receipt_ref: str, claim_refs: list) -> bool:
@@ -375,12 +492,21 @@ def main() -> None:
             }
         )
 
+    # INPUT A2 — merged PRs that assert green (where this fleet's claims live).
+    pr_claims, pr_err = _pr_claims(now, window_h)
+    claims.extend(pr_claims)
+
+    # A gh failure must NEVER read as "no claims" — that is the very confusion this
+    # instrument exists to stop. Surface it in the reason.
+    pr_note = f"; PR claim source UNAVAILABLE ({pr_err})" if pr_err else ""
+
     if not claims:
         lib.vacuous(
             ident=IDENT,
             slug=SLUG,
             reason=(
                 f"0 green claims in the last {window_h}h of {claim_log.name} "
+                f"or in merged PRs{pr_note} "
                 f"({len(rows)} rows scanned) — nothing to corroborate"
             ),
             inputs=[claim_log, rerun_path],
@@ -399,7 +525,7 @@ def main() -> None:
             code = None
         receipts.append(
             {
-                "ref": _norm_ref(r.get("claim_ref")),
+                "refs": _receipt_refs(r),
                 "exit_code": code,
                 "ts": _aware(lib.parse_ts(r.get("ts"))),
                 "by": r.get("by") or r.get("rerun_by"),
@@ -413,7 +539,7 @@ def main() -> None:
     # the fleet's REAL receipts (2026-09-06: the #343 re-run recorded
     # independent/verdict/measured but no exit_code, so a receipt that existed
     # could never link — "mechanism in place, not in the path").
-    green = [r for r in receipts if r["quality"] == "green" and r["ref"]]
+    green = [r for r in receipts if r["quality"] == "green" and r["refs"]]
 
     # ---- the check ------------------------------------------------------
     findings = []
@@ -421,9 +547,10 @@ def main() -> None:
     for c in claims:
         ok = False
         for r in green:
-            if not _ref_match(r["ref"], c["refs"]):
+            hit = next((rr for rr in r["refs"] if _ref_match(rr, c["refs"])), None)
+            if hit is None:
                 continue
-            linked_refs.add(r["ref"])
+            linked_refs.add(hit)
             if c["ts_dt"] is not None:
                 if r["ts"] is None or r["ts"] < c["ts_dt"]:
                     continue  # re-run predates the claim: proves nothing
@@ -449,15 +576,23 @@ def main() -> None:
     # claim lived somewhere this instrument cannot see (a PR/commit message
     # rather than the decision log), which is a coverage gap, not a broken promise.
     orphans = [
-        {"claim_ref": r["ref"], "by": r["by"], "quality": r["quality"]}
+        {"claim_refs": r["refs"], "by": r["by"], "quality": r["quality"]}
         for r in receipts
-        if r["ref"] and r["quality"] == "green" and r["ref"] not in linked_refs
+        if r["refs"] and r["quality"] == "green"
+        and not any(rr in linked_refs for rr in r["refs"])
     ]
     unusable = [
-        {"claim_ref": r["ref"], "by": r["by"],
+        {"claim_refs": r["refs"], "by": r["by"],
          "why": "no exit_code and no stated verdict"}
         for r in receipts
         if r["quality"] == "unusable"
+    ]
+    # A green receipt that names NOTHING linkable is its own coverage gap: the
+    # re-run happened but can never be attached to what it corroborated.
+    unreferenced = [
+        {"by": r["by"], "quality": r["quality"], "why": "no claim_ref and no ref in its prose"}
+        for r in receipts
+        if r["quality"] == "green" and not r["refs"]
     ]
 
     checked = len(claims)
@@ -483,9 +618,9 @@ def main() -> None:
     for s in suppressed[:6]:
         print(f"    suppressed [{s['why']}] {s['label']} {s['ts']} :: {s['excerpt'][:110]}")
     for o in orphans[:6]:
-        print(f"    orphan receipt ref={o['claim_ref']} by={o['by']} — matches no claim in window")
+        print(f"    orphan receipt refs={o['claim_refs']} by={o['by']} — matches no claim in window")
     for u in unusable[:6]:
-        print(f"    unusable receipt ref={u['claim_ref']} — {u['why']}")
+        print(f"    unusable receipt refs={u['claim_refs']} — {u['why']}")
     lib.emit(
         ident=IDENT,
         slug=SLUG,
