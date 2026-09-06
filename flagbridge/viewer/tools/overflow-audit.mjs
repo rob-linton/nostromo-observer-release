@@ -19,7 +19,7 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 //
 //   node tools/overflow-audit.mjs [--out DIR] [--widths 1680,1180,900,625,390] [--themes lcars,crt]
 //        [--states empty,populated,stress] [--label before|after]
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createNet } from 'node:net';
 import { createServer as createHttp } from 'node:http';
@@ -40,6 +40,65 @@ const WIDTHS = arg('--widths', '1680,1180,900,625,390').split(',').map(Number);
 const THEMES = arg('--themes', 'lcars,crt').split(',');
 const STATES = arg('--states', 'empty,populated,stress').split(',');
 const NOFONTS = argv.includes('--nofonts');
+
+// ---- artefact provenance --------------------------------------------------------------
+// A render is evidence about a TREE, and until now this file recorded which widths and themes
+// it used but never WHICH TREE. That made the whole class of "was this ever looked at?"
+// unanswerable: the fleet's render instrument reported PR #401 as having no render artifact
+// while these PNGs sat on disk, because nothing bound them to a commit.
+//
+// The honest part is `dirty`. A render taken over uncommitted edits does not show any commit —
+// it shows HEAD PLUS something no one else can reconstruct. Recording the sha alone would let
+// that be read as "this is what <sha> looks like", which is the same wrong-subject error as
+// judging a gate verdict from a stale binary. So the dirty file list travels with it, scoped
+// to the files a render actually depends on (the viewer), not the whole repo.
+function gitProvenance() {
+  const gitRaw = (...a) => {
+    try {
+      return execFileSync('git', ['-C', VIEWER, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      return '';
+    }
+  };
+  const git = (...a) => gitRaw(...a).trim();
+  const commit = git('rev-parse', 'HEAD');
+  if (!commit) return { commit: null, note: 'not a git checkout — this render cannot be bound to a tree' };
+  // Only the viewer: a dirty file elsewhere in the repo does not change what these pixels show.
+  // NOT `git()` — its .trim() strips the leading space of porcelain's first status line, and
+  // the fixed 3-char slice then eats a character off that one path. Measured: the first entry
+  // came back as "lagbridge/..." while every later entry was correct, which is exactly the
+  // shape of bug that survives a casual read of the output.
+  // -z is also NUL-separated, so a path containing a space or a newline cannot corrupt the list.
+  const dirty = gitRaw('status', '--porcelain', '-z', '--', '.')
+    .split('\0')
+    .filter(Boolean)
+    .map((e) => e.slice(3))
+    .filter(Boolean);
+  // Self-check: every path we claim is dirty must exist. A parse that eats a character still
+  // produces a plausible-looking list (it did — "lagbridge/..."), and nothing downstream would
+  // ever notice, because a provenance block is trusted precisely because it is machine-written.
+  const missing = dirty.filter((f) => !existsSync(join(VIEWER, '..', '..', f)));
+  let pr = null;
+  try {
+    const j = execFileSync('gh', ['pr', 'view', '--json', 'number,headRefName'], { cwd: VIEWER, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    pr = JSON.parse(j).number ?? null;
+  } catch {
+    pr = null; // no PR open for this branch yet, or gh unavailable — absence, not zero
+  }
+  return {
+    commit,
+    short: commit.slice(0, 7),
+    branch: git('rev-parse', '--abbrev-ref', 'HEAD') || null,
+    subject: git('log', '-1', '--format=%s') || null,
+    pr,
+    dirty: dirty.length > 0,
+    dirty_files: dirty,
+    // non-empty means the list above is CORRUPT and must not be trusted
+    dirty_files_unresolvable: missing,
+    // stated explicitly so a consumer does not have to infer it from `dirty`
+    shows: dirty.length ? `commit ${commit.slice(0, 7)} PLUS ${dirty.length} uncommitted viewer file(s) — NOT a faithful render of any commit` : `commit ${commit.slice(0, 7)} exactly`,
+  };
+}
 // --mockup: render PLANS/…/flag-bridge-console-lcars-mockup.html (served from the repo root) at the
 //   same widths, screenshots only — the render-vs-render half of the mockup diff.
 // --live URL: log in to a RUNNING console (FLAGBRIDGE_PASS from the env) and render it as-is (no
@@ -555,6 +614,7 @@ async function main() {
     process.exit(130);
   });
   const all = [];
+  const shots = []; // every PNG written, recorded so findings.json can name its own artefacts
   try {
     const browser = await Cdp.connect(launched.version.webSocketDebuggerUrl);
     // --mockup / --live render ONE page (the mockup file, or the running console) — no synthetic
@@ -616,6 +676,7 @@ async function main() {
             // screenshots only — the mockup is the reference, not the thing under test
             const shot = await browser.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true }, S);
             writeFileSync(join(OUT, `${LABEL}-mockup-${theme}-${width}.png`), Buffer.from(shot.data, 'base64'));
+            shots.push({ file: `${LABEL}-mockup-${theme}-${width}.png`, theme, width, state: 'mockup' });
             console.log(`  mockup    ${theme.padEnd(5)} ${String(width).padStart(4)}px  rendered`);
             continue;
           }
@@ -637,6 +698,7 @@ async function main() {
           await evalIn(browser, S, "(document.querySelector('main.workspace')||{}).scrollTop=0; window.scrollTo(0,0); true");
           const shot = await browser.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true }, S);
           writeFileSync(join(OUT, `${LABEL}-${state}-${theme}-${width}.png`), Buffer.from(shot.data, 'base64'));
+          shots.push({ file: `${LABEL}-${state}-${theme}-${width}.png`, theme, width, state });
           console.log(`  ${state.padEnd(9)} ${theme.padEnd(5)} ${String(width).padStart(4)}px  ${findings.length ? findings.length + ' finding(s)' : 'clean'}  (${scanned} elements scanned)`);
         }
       }
@@ -654,11 +716,38 @@ async function main() {
     byKey.get(k).tiers.push(f.tier);
   }
   const rows = [...byKey.values()].sort((a, b) => a.kind.localeCompare(b.kind) || b.tiers.length - a.tiers.length);
-  writeFileSync(join(OUT, 'findings.json'), JSON.stringify({ label: LABEL, widths: WIDTHS, themes: THEMES, states: STATES, total: all.length, unique: rows.length, findings: rows }, null, 2));
+  const provenance = gitProvenance();
+  if (provenance.dirty_files_unresolvable && provenance.dirty_files_unresolvable.length) {
+    console.error(`overflow-audit: provenance is CORRUPT — ${provenance.dirty_files_unresolvable.length} claimed-dirty path(s) do not exist: ${provenance.dirty_files_unresolvable.join(', ')}`);
+    process.exitCode = 1;
+  }
+  writeFileSync(
+    join(OUT, 'findings.json'),
+    JSON.stringify(
+      {
+        schema: 'flagbridge-render-audit/2',
+        label: LABEL,
+        // WHICH TREE these pixels show. Without this a render cannot prove anything about a PR.
+        provenance,
+        // the artefacts themselves, so a consumer does not have to guess the naming scheme
+        renders: shots,
+        widths: WIDTHS,
+        themes: THEMES,
+        states: STATES,
+        total: all.length,
+        unique: rows.length,
+        findings: rows,
+      },
+      null,
+      2,
+    ),
+  );
   const md = [`# overflow audit — ${LABEL}`, '', `${all.length} raw findings · ${rows.length} unique (kind · selector · text)`, '', '| kind | selector | text | detail (first) | tiers |', '|---|---|---|---|---|', ...rows.map((r) => `| ${r.kind} | \`${r.sel}\` | ${r.text.replace(/\|/g, '\\|')} | ${r.detail.replace(/\|/g, '\\|')} | ${r.tiers.length}: ${r.tiers.slice(0, 6).join(', ')}${r.tiers.length > 6 ? ' …' : ''} |`)];
   writeFileSync(join(OUT, 'findings.md'), md.join('\n') + '\n');
   console.log(`\noverflow-audit(${LABEL}): ${all.length} raw · ${rows.length} unique → ${join(OUT, 'findings.md')}`);
-  process.exit(0);
+  // honour a provenance failure: a hard exit(0) here would have swallowed it, which is the
+  // same class of defect as reading a gate's exit code without checking WHAT failed.
+  process.exit(process.exitCode || 0);
 }
 main().catch((e) => {
   console.error('overflow-audit failed:', e.message || e);
