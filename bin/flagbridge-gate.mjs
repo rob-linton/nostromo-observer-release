@@ -7,9 +7,13 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 // the OVERFLOW / CLIPPING detector — both codified from the controller's manual Chrome-MCP
 // passes so they can never regress silently.
 //
-// Drives the LIVE console (default https://127.0.0.1:8930) over raw Chrome DevTools
-// Protocol — no puppeteer, no downloads, no global installs: Node ≥22's built-in
-// WebSocket + a local Chrome (`google-chrome` / `chromium` / the puppeteer cache).
+// Drives a console over raw Chrome DevTools Protocol — no puppeteer, no downloads, no
+// global installs: Node >=22's built-in WebSocket + a local Chrome (`google-chrome` /
+// `chromium` / the puppeteer cache). BY DEFAULT it spawns a console FROM THIS TREE, so a
+// verdict is about the tree it was run in; set FLAGBRIDGE_GATE_URL to drive an existing
+// console (e.g. the live one) instead. Either way `target_serves_current_tree` reports
+// whether the target's served bytes match flagbridge/viewer, so a verdict can never
+// silently describe a different build.
 //
 // CONSOLE: for each width {1680,1180,900,625,390(mobile)} × theme {lcars,crt} × state
 // {empty,populated} it installs a deterministic fetch override (synthetic 6-ship /
@@ -51,8 +55,9 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 // to the logged-in target during the run window (a pipe transport would close this).
 //
 // Usage:  bin/flagbridge-gate.sh            (or: node bin/flagbridge-gate.mjs)
-//   env FLAGBRIDGE_GATE_URL   (default https://127.0.0.1:8930)
-//       FLAGBRIDGE_ENV_FILE   (default /home/reviewer/.nostromo-flag-review/env)
+//   env FLAGBRIDGE_GATE_URL   (UNSET = spawn a console from this tree; set = drive that URL)
+//       FLAGBRIDGE_BIN        (which binary to spawn; default this tree's debug/release build)
+//       FLAGBRIDGE_ENV_FILE   (default /home/reviewer/.nostromo-flag-review/env; only read for an external URL)
 //       FLAGBRIDGE_PASS       (skips the sudo read if set by the caller)
 //       FLAGBRIDGE_GATE_CHROME (explicit browser binary)
 //       FLAGBRIDGE_GATE_OUT   (override the output dir)
@@ -64,12 +69,20 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { runInboxOracle } from './flagbridge-inbox-oracle.mjs';
+import { artifactProvenance, runInboxOracle, spawnTreeConsole } from './flagbridge-inbox-oracle.mjs';
 import { runDocOracle } from './flagbridge-doc-oracle.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..');
-const BASE = (process.env.FLAGBRIDGE_GATE_URL || 'https://127.0.0.1:8930').replace(/\/$/, '');
+// THE TARGET. Every URL-driven group below (login, console layout, overflow, mockup
+// fidelity, superset parity) judges OUR console against a source of truth that lives in
+// THIS TREE — the UX spec, the LCARS mockup, bridge/viewer. None of them wants the
+// deployed build. This used to default to https://127.0.0.1:8930, the LIVE PRODUCTION
+// console, so a caller who forgot FLAGBRIDGE_GATE_URL measured whatever was last deployed
+// and reported it as "current main" (on 2026-09-06 that was ~2.5 h and 8 PRs stale). The
+// default is now a console spawned from this tree; the live URL is explicit opt-in.
+const EXTERNAL_URL = (process.env.FLAGBRIDGE_GATE_URL || '').replace(/\/$/, '');
+let BASE = EXTERNAL_URL; // resolved in main(): external if opted into, else the tree console
 const ENV_FILE = process.env.FLAGBRIDGE_ENV_FILE || '/home/reviewer/.nostromo-flag-review/env';
 const DATE = new Date().toISOString().slice(0, 10);
 const OUT = process.env.FLAGBRIDGE_GATE_OUT || join(REPO, 'reports', 'orchestrator', `flagbridge-gate-${DATE}`);
@@ -1163,6 +1176,7 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
   let launched = null;
   let browser = null;
   const results = [];
+  let servedAssets = [];
   // Defined BEFORE launch so an early failure (connect refused, launch failed) never
   // orphans Chrome or leaks the profile; awaits the child's exit before removing it.
   const cleanup = async () => {
@@ -1277,6 +1291,11 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
         sessionId,
       );
       if (!r.result || r.result.value !== true) throw new Error('login refused (check FLAGBRIDGE_PASS / the console)');
+      // PROVENANCE OF THE SERVED SURFACE, collected here because this page already holds
+      // the session cookie and (for an https target) the cert exception. Hash in-page and
+      // compare to the tree in Node: bytes are the only honest answer to "is this target
+      // running what I am about to report on?".
+      servedAssets = await evalIn(browser, sessionId, `(${servedAssetsScript.toString()})(${JSON.stringify(viewerAssetPaths())})`, true);
       await browser.send('Target.closeTarget', { targetId });
       console.log('console (logged in):');
     }
@@ -1338,7 +1357,7 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
     process.off('SIGINT', onInt);
     await cleanup();
   }
-  return { results, chromeVersion: launched.version.Browser };
+  return { results, chromeVersion: launched.version.Browser, servedAssets };
 }
 
 async function main() {
@@ -1347,7 +1366,24 @@ async function main() {
     console.error('flagbridge-gate: no Chrome/Chromium found (google-chrome, google-chrome-stable, chromium, ~/.cache/puppeteer). Not downloading one. Set FLAGBRIDGE_GATE_CHROME.');
     process.exit(2);
   }
-  const password = readPassword(); // never printed
+  // Resolve the target BEFORE anything else, and say plainly which one it is: a verdict
+  // read as "current main" must never quietly be about production.
+  let treeConsole = null;
+  let password;
+  if (EXTERNAL_URL) {
+    BASE = EXTERNAL_URL;
+    password = readPassword(); // never printed
+    console.log(`flagbridge-gate: target=${BASE} (EXTERNAL, via FLAGBRIDGE_GATE_URL) — provenance is checked against this tree below`);
+  } else {
+    treeConsole = await spawnTreeConsole();
+    // Registered immediately: a throw anywhere below (or a Ctrl-C) must not orphan the
+    // console we just started.
+    process.on('exit', () => treeConsole && treeConsole.stop());
+    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { if (treeConsole) treeConsole.stop(); process.exit(130); });
+    BASE = treeConsole.base;
+    password = treeConsole.password;
+    console.log(`flagbridge-gate: target=${BASE} (spawned from ${treeConsole.bin.replace(REPO + '/', '')}) — set FLAGBRIDGE_GATE_URL to drive an existing console instead`);
+  }
   // Derived from the mockup up-front: a missing/moved anchor must stop the run loudly.
   const fixtures = readMockupFixtures();
   const bridge = readBridgeFixtures();
@@ -1366,7 +1402,18 @@ async function main() {
     await sleep(20000);
     run = await runGate(chrome, password, fixtures, bridge, bridgeUnwired);
   }
-  const { results, chromeVersion } = run;
+  const { results, chromeVersion, servedAssets } = run;
+
+  // ---- TARGET PROVENANCE: does the console we just measured actually serve THIS tree?
+  // Every group above judges our console against tree-side sources of truth, so a target
+  // serving different bytes makes all of them describe a different build. One loud check,
+  // the same mechanism the inbox group uses for its binary.
+  const targetProv = artifactProvenance({ kind: 'served', base: BASE, observed: servedAssets });
+  console.log(`\ntarget provenance: ${targetProv.detail}`);
+  results.push({
+    width: 0, theme: '-', state: 'target',
+    checks: [{ id: 'target_serves_current_tree', pass: !targetProv.stale, detail: targetProv.detail, expected_red: false }],
+  });
 
   // ---- OP-15: the Fleet-Inbox oracle (its own private console + fake ship; the operator's
   // dock is never touched). Non-vacuity: `checked === 0` is a LOUD failure, never a skip.
@@ -1411,7 +1458,7 @@ async function main() {
   summary.tag_vacuous = vacuous;
   summary.hard_failures += vacuous.length;
   const exitCode = summary.hard_failures ? 1 : 0;
-  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, docs, results };
+  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, target_kind: EXTERNAL_URL ? 'external' : 'tree-spawned', target_provenance: targetProv, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, docs, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));
@@ -1456,6 +1503,7 @@ async function main() {
       `\noverflow totals: clipped=${ov.clipped} ellipsized_no_title=${ov.ellipsized_no_title} overrun=${ov.overrun} overlap=${ov.overlap} rail_tight=${ov.rail_tight} sweep_rows_failing=${ov.sweep_rows_failing} min_font_failing=${ov.min_font_failing} selftest_failing=${ov.selftest_failing}`,
   );
   console.log(`verdict: ${join(OUT, 'verdict.json')}`);
+  if (treeConsole) treeConsole.stop();
   process.exit(exitCode);
 }
 
@@ -1464,6 +1512,40 @@ async function navigate(browser, S, url) {
   const r = await browser.send('Page.navigate', { url }, S);
   if (r && r.errorText) throw new TransientError(`navigate ${url}: ${r.errorText}`);
   await Promise.race([loaded, sleep(15000)]);
+}
+
+/** The static viewer assets this tree holds, as the routes the console serves them on.
+ *  Only `flagbridge/viewer/assets/*` — `index.html`/`login.html` are served through routes
+ *  that redirect or inject state, so a byte comparison there would false-fail. */
+function viewerAssetPaths() {
+  const dir = join(REPO, 'flagbridge/viewer/assets');
+  if (!existsSync(dir)) return [];
+  // Files only — a subdirectory (e.g. assets/fonts/) is not a served route and would 404.
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && !e.name.startsWith('.'))
+    .map((e) => `/assets/${e.name}`)
+    .sort();
+}
+
+/** IN-PAGE: fetch each asset from the live target and hash it, so the comparison is against
+ *  the bytes the target actually serves rather than anything it claims about itself. */
+async function servedAssetsScript(paths) {
+  const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const out = [];
+  for (const p of paths) {
+    try {
+      const r = await fetch(p, { cache: 'no-store' });
+      if (!r.ok) {
+        out.push({ path: p, error: `HTTP ${r.status}` });
+        continue;
+      }
+      const buf = await r.arrayBuffer();
+      out.push({ path: p, bytes: buf.byteLength, sha256: hex(await crypto.subtle.digest('SHA-256', buf)) });
+    } catch (e) {
+      out.push({ path: p, error: String((e && e.message) || e).slice(0, 80) });
+    }
+  }
+  return out;
 }
 
 async function evalIn(browser, S, expression, awaitPromise = false) {

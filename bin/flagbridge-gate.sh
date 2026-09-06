@@ -5,15 +5,19 @@ if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
 fi
 
 # bin/flagbridge-gate.sh — one-command wrapper for the Flag Bridge console multi-width UX
-# gate (ux-spec §8). Runs bin/flagbridge-gate.mjs in the foreground against the live
-# console over raw CDP (no downloads, no installs). Exit is non-zero on any failed check
-# not tagged expected_red.
+# gate (ux-spec §8). Runs bin/flagbridge-gate.mjs in the foreground over raw CDP (no
+# downloads, no installs). Exit is non-zero on any failed check not tagged expected_red.
 #
-#   bin/flagbridge-gate.sh
-#   FLAGBRIDGE_GATE_URL=https://127.0.0.1:8930 bin/flagbridge-gate.sh
+#   bin/flagbridge-gate.sh                                    # spawns a console from THIS TREE
+#   FLAGBRIDGE_GATE_URL=https://127.0.0.1:8930 bin/flagbridge-gate.sh   # drive the LIVE console
 #
-# Needs: node >= 22 (built-in WebSocket) and a local Chrome/Chromium; reads
-# FLAGBRIDGE_PASS via `sudo -n cat /home/reviewer/.nostromo-flag-review/env` (never printed).
+# The default is the tree, not production: pointing at the deployed console and reporting
+# the verdict as "current main" is how a forgotten env var becomes a false verdict. The
+# `target_serves_current_tree` check reports the target's provenance either way.
+#
+# Needs: node >= 22 (built-in WebSocket) and a local Chrome/Chromium, plus a built console
+# binary for the default (cd flagbridge && cargo build --bin nostromo-flagbridge). Only the
+# external-URL path reads FLAGBRIDGE_PASS via `sudo -n cat` (never printed).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if ! command -v node >/dev/null 2>&1; then

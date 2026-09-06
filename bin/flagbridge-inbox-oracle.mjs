@@ -35,7 +35,7 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { createServer as httpServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -52,11 +52,59 @@ const REPO_ROOT = join(import.meta.dirname, '..');
 const REPO_BUILDS = [join(REPO_ROOT, 'flagbridge/target/debug/nostromo-flagbridge'), join(REPO_ROOT, 'flagbridge/target/release/nostromo-flagbridge')];
 const CONSOLE_BIN = process.env.FLAGBRIDGE_BIN || REPO_BUILDS.find((p) => existsSync(p)) || '/usr/local/bin/nostromo-flagbridge';
 
+/** ONE provenance mechanism for every artifact the gate can point at.
+ *
+ *  Two kinds, same verdict shape ({kind, stale, detail}) so the verdict records them
+ *  identically and a caller can emit one loud check for either:
+ *
+ *    {kind:'binary', path}          — a spawned console: is the binary at least as new as
+ *                                     the newest flagbridge/src file?
+ *    {kind:'served', base, observed} — a console reached over HTTP: do the bytes it SERVES
+ *                                     match this tree's flagbridge/viewer? `observed` is
+ *                                     [{path, sha256, bytes}] gathered from the running
+ *                                     target (the gate collects it in-page, where the
+ *                                     session cookie and TLS exception already exist).
+ *
+ *  The served kind exists because a URL target is the same defect one layer up: pointing at
+ *  a deployed console and reporting the verdict as "current main". Bytes are the only
+ *  honest test there — an mtime says nothing about what a remote process has embedded.
+ */
+export function artifactProvenance(target) {
+  return target.kind === 'served' ? servedProvenance(target) : binaryProvenance(target.path);
+}
+
+/** Compare what the target SERVES against what this tree HOLDS, file by file. */
+function servedProvenance({ base, observed }) {
+  const viewer = join(REPO_ROOT, 'flagbridge/viewer');
+  const mismatches = [], missing = [];
+  let checked = 0;
+  for (const o of observed || []) {
+    const rel = String(o.path).replace(/^\//, '');
+    const treeFile = join(viewer, rel);
+    // Skip anything that is not a regular file in the tree: a served-only route (an API
+    // path) or a subdirectory, neither of which the console serves as a static asset.
+    if (!existsSync(treeFile) || !statSync(treeFile).isFile()) continue;
+    checked++;
+    if (o.error) { missing.push(`${o.path} (${o.error})`); continue; }
+    const treeSha = createHash('sha256').update(readFileSync(treeFile)).digest('hex');
+    if (treeSha !== o.sha256) mismatches.push(`${o.path} served=${o.bytes}B tree=${statSync(treeFile).size}B`);
+  }
+  // A provenance check that compared NOTHING must never pass — that is the exact shape of
+  // a guard reporting success once its own input has dried up.
+  const stale = checked === 0 || mismatches.length > 0 || missing.length > 0;
+  return {
+    kind: 'served', base, checked, mismatches, missing, stale,
+    detail: checked === 0 ? `NO ASSETS COMPARED against ${base} — this proves nothing about what it serves`
+      : stale ? `STALE: ${base} serves ${mismatches.length} asset(s) that differ from this tree${missing.length ? ` and ${missing.length} unreadable` : ''} — the verdict below describes a DIFFERENT build than flagbridge/viewer (${[...mismatches, ...missing].slice(0, 3).join('; ')})`
+        : `${base} serves all ${checked} viewer asset(s) byte-identical to this tree`,
+  };
+}
+
 /** Is the binary under test at least as new as the newest console source it claims to be?
  *  A binary older than the newest flagbridge/src file is testing superseded code, so the
  *  group's verdict describes a build that no longer exists. Reported, never guessed at. */
-function binaryProvenance() {
-  const bin = CONSOLE_BIN;
+export function binaryProvenance(binPath) {
+  const bin = binPath || CONSOLE_BIN;
   let binMtime = 0;
   try {
     binMtime = statSync(bin).mtimeMs;
@@ -420,6 +468,40 @@ async function until(fn, timeoutMs = 6000, everyMs = 200) {
 }
 const listed = (qres, id) => ((qres.json && qres.json.questions) || []).filter((q) => String(q.id) === id);
 const badge = (qres) => (qres.json ? qres.json.open_badge : undefined);
+
+/** Spawn a console FROM THIS TREE for the rest of the gate to drive.
+ *
+ *  The gate's URL-driven groups (login, console layout, overflow, fidelity, superset) all
+ *  judge OUR console against tree-side sources of truth — the UX spec, the LCARS mockup,
+ *  bridge/viewer. None of them wants the deployed build, so defaulting the target to the
+ *  live console meant a forgotten env var silently turned every one of those verdicts into
+ *  a statement about production. This is the safe default; the live URL is opt-in.
+ *
+ *  TLS is off (plain http on an ephemeral port), which also spares Chrome a self-signed
+ *  cert exception, and the password is ours, so no sudo read of the production env file. */
+export async function spawnTreeConsole() {
+  if (!existsSync(CONSOLE_BIN)) {
+    throw new Error(`no console binary to spawn at ${CONSOLE_BIN} — build one first (cd ${REPO_ROOT}/flagbridge && cargo build --bin nostromo-flagbridge), or set FLAGBRIDGE_GATE_URL to drive an existing console`);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'gate-console-'));
+  const c = new PrivateConsole(dir);
+  await c.start();
+  return {
+    base: c.base, password: PASS, dir, bin: CONSOLE_BIN,
+    stop() {
+      try {
+        c.proc.kill();
+      } catch {
+        /* already gone */
+      }
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------------------
 // The seven scenarios.
