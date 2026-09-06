@@ -73,6 +73,12 @@ REGISTRY=(
   # panes `cap_killed_turn`, an invented category, which made every category-keyed
   # check silently blind to those panes while still counting them as covered.
   "I14|category-vocabulary|local"
+  # The Fleet-Inbox end-to-end path. Added 2026-09-07 because the ledger's
+  # fleet-inbox-bulletproof observable sat CHECK_BROKEN for four hours saying only
+  # "STALE EVIDENCE … cannot prove LIVE compliance" — it was right to refuse, but
+  # nothing regenerated the evidence. This PRODUCES it on every tick, so the
+  # directive's freshness is prevented from lapsing rather than merely detected.
+  "I15|inbox-path-e2e|local"
 )
 
 # ---- ONE thing that would clear each instrument ------------------------------
@@ -83,6 +89,7 @@ remedy_for() {
     I1)  echo "nudge the idle pane with its next lane item — or tick the plan box if it is genuinely done" ;;
     I2)  echo "open a PR for the listed branch(es); merge the green PR that is sitting" ;;
     I3)  echo "render the merged UI PR and save the shot under reports/orchestrator/chrome-verify-<date>/" ;;
+    I15) echo "a leg of the question path is broken — read reports/orchestrator/inbox-path-e2e/verdict.json: it names the leg (mint|inbox|visible|answer|ack|held|retried) and prints the evidence matched. VACUOUS means the broker binary is missing: cd broker && cargo build --bin nostromo-broker" ;;
     I4)  echo "give the overlapping file ONE owner — reassign the other lane" ;;
     I5)  echo "pull the stale clone: git -C <repo> pull --rebase (commit or stash first if dirty)" ;;
     I6)  echo "answer the pending fleet question(s); re-identify or prune the stale/ghost ship record" ;;
