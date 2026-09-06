@@ -374,6 +374,24 @@ impl VaultEntry {
 pub struct Vault {
     #[serde(default)]
     pub accounts: BTreeMap<String, VaultEntry>,
+    /// When the last account swap completed, epoch ms. 0 = never swapped.
+    ///
+    /// THIS LIVES HERE RATHER THAN IN `usage-config.json`, and the distinction is the
+    /// point. `usage-config.json` is OPERATOR-AUTHORED: a human edits it, keeps comments
+    /// in it, and may hand-pin `autoswap` there. Writing a machine timestamp into that
+    /// file would churn it on every swap and race a hand edit against a broker write.
+    /// `autoswap` belongs there because it IS a configuration choice someone might set;
+    /// a swap timestamp is not a choice anyone would make — it is derived runtime state.
+    ///
+    /// The vault is already this subsystem's broker-owned store: same module, 0600,
+    /// atomic (tmp + fsync + rename), loaded at startup, and already written DURING the
+    /// swap itself. So the timestamp rides an existing write — no new file, no new IO
+    /// path, no new failure mode.
+    ///
+    /// `#[serde(default)]` so a vault written before this field loads as 0 = never
+    /// swapped, which is exactly the old behaviour.
+    #[serde(default)]
+    pub last_swap_ms: i64,
 }
 
 impl Vault {
@@ -1173,10 +1191,10 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
         return;
     }
 
-    // Cooldown gate (anti-thrash).
+    // Cooldown gate (anti-thrash). Now persisted, so it survives a restart.
     let now = now_millis();
     let last = state.usage_last_swap_ms.load(Ordering::Relaxed);
-    if last > 0 && now - last < cfg.swap_cooldown_secs * 1000 {
+    if cooldown_blocks(last, now, cfg.swap_cooldown_secs) {
         return;
     }
     match perform_swap(state, &target_key).await {
@@ -1191,6 +1209,79 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
         ),
         Err(e) => tracing::warn!("auto-swap failed: {e}"),
     }
+}
+
+/// Is the anti-thrash cooldown currently blocking a swap?
+///
+/// This was an inline expression until the timestamp became persistent. Persisting it
+/// introduced two states that could not previously exist, and both of them fail toward
+/// BLOCKING a legitimate swap — the dangerous direction — so each is handled explicitly
+/// rather than falling out of the arithmetic:
+///
+/// * **A stamp older than the window is simply EXPIRED.** That is the natural reading and
+///   it already fell out of `elapsed < window`, but it is now load-bearing: after a long
+///   shutdown the broker reads a timestamp from days ago, and it must not refuse to swap.
+///   Enforcing a cooldown across a restart is the fix; enforcing it forever is a new bug.
+///
+/// * **A stamp in the FUTURE does not block.** `now - last` goes negative and compares
+///   less-than, so the naive expression would block — potentially for as long as the skew
+///   lasts. This happens when the clock is set back (NTP correction, a VM restored from a
+///   snapshot) or when `usage-accounts.json` is copied between boxes. Refusing every swap
+///   until wall-clock catches up would be a silent, self-inflicted outage of failover, so
+///   a future stamp is treated as no cooldown and reported.
+///
+/// `cooldown_secs <= 0` disables the gate outright, and the multiply saturates so a
+/// nonsense config cannot wrap into a negative window.
+pub fn cooldown_blocks(last_swap_ms: i64, now_ms: i64, cooldown_secs: i64) -> bool {
+    let elapsed = now_ms.saturating_sub(last_swap_ms);
+    if last_swap_ms > 0 && cooldown_secs > 0 && elapsed < 0 {
+        tracing::warn!(
+            last_swap_ms,
+            now_ms,
+            "last swap is stamped in the FUTURE — clock moved back, or the vault came from \
+             another host. Treating the cooldown as expired rather than blocking failover."
+        );
+    }
+    cooldown_remaining_ms(last_swap_ms, now_ms, cooldown_secs) > 0
+}
+
+/// How much of the cooldown is left, in ms. `0` means nothing is blocking.
+///
+/// `cooldown_blocks` is defined as `remaining > 0`, so the number the ACCOUNTS panel shows
+/// and the decision the poller makes are the SAME computation. Two expressions of one rule
+/// is how a UI comes to read "0s remaining" while the gate still refuses — and that
+/// divergence would be invisible, because nothing compares them.
+///
+/// Pure: no logging, because `GET /usage` calls this on every poll and a warning on that
+/// path would be emitted continuously for as long as a clock skew lasted.
+pub fn cooldown_remaining_ms(last_swap_ms: i64, now_ms: i64, cooldown_secs: i64) -> i64 {
+    if last_swap_ms <= 0 || cooldown_secs <= 0 {
+        return 0;
+    }
+    let elapsed = now_ms.saturating_sub(last_swap_ms);
+    if elapsed < 0 {
+        return 0; // a stamp from the future: see cooldown_blocks
+    }
+    let window = cooldown_secs.saturating_mul(1000);
+    if elapsed < window {
+        window - elapsed
+    } else {
+        0
+    }
+}
+
+/// Stamp the anti-thrash cooldown, in memory AND on disk.
+///
+/// The in-memory store alone is what made the cooldown forgettable: every restart seeded
+/// it to 0, so a broker that had just swapped came back believing it never had, and would
+/// swap again immediately — precisely the thrash the window exists to prevent, on the one
+/// occasion the box is least stable.
+async fn record_swap_now(state: &AppState) {
+    let now = now_millis();
+    state.usage_last_swap_ms.store(now, Ordering::Relaxed);
+    let mut vault = state.usage_vault.lock().await;
+    vault.last_swap_ms = now;
+    vault.save_or_warn("account swap: anti-thrash cooldown timestamp");
 }
 
 /// Swap the live credentials file to `target_key`'s account, under Claude's own
@@ -1263,9 +1354,7 @@ pub async fn perform_swap(state: &AppState, target_key: &str) -> anyhow::Result<
     write_creds_atomic(&creds_path, &new_file)?;
     drop(lock);
 
-    state
-        .usage_last_swap_ms
-        .store(now_millis(), Ordering::Relaxed);
+    record_swap_now(state).await;
     // IMMEDIATE feedback: flip `is_active` on the current snapshot + rebroadcast
     // so the panel's "active" tag jumps to the new account (and its ACTIVATE
     // button disappears) right away, instead of looking dead until the next
@@ -1780,8 +1869,10 @@ mod tests {
         let src = WHOLE
             .split_once("\n#[cfg(test)]")
             .map(|(prod, _)| prod)
-            .expect("usage.rs no longer has a #[cfg(test)] module — this guard cannot split \
-                     production code from tests and would scan its own assertion messages");
+            .expect(
+                "usage.rs no longer has a #[cfg(test)] module — this guard cannot split \
+                     production code from tests and would scan its own assertion messages",
+            );
         let src_owned = src.to_string();
         let src: &str = &src_owned;
 
@@ -1801,6 +1892,151 @@ mod tests {
             "a vault persist discards its Result. A failed write is then invisible: the change \
              takes effect in memory, the panel redraws as if it stuck, and the next broker \
              restart silently reverts it. Use save_or_warn(<what>) instead."
+        );
+    }
+
+    /// The cooldown window itself: blocks inside it, not at or past the boundary.
+    #[test]
+    fn cooldown_blocks_inside_the_window_only() {
+        let last = 1_000_000i64;
+        let win = 900i64; // seconds, the shipped default
+        assert!(
+            cooldown_blocks(last, last, win),
+            "an instant after the swap"
+        );
+        assert!(
+            cooldown_blocks(last, last + 899_999, win),
+            "1ms before the window closes"
+        );
+        assert!(
+            !cooldown_blocks(last, last + 900_000, win),
+            "exactly at the boundary the window is over"
+        );
+        assert!(
+            !cooldown_blocks(last, last + 900_001, win),
+            "past the boundary"
+        );
+    }
+
+    /// A cooldown older than the window is EXPIRED, not sticky.
+    ///
+    /// This is the reverse hazard of persisting the stamp: a broker that was down for a day
+    /// reads a day-old timestamp, and must not refuse to swap because of it. Enforcing the
+    /// cooldown across a restart is the fix; enforcing it forever would be a new bug that
+    /// disables failover exactly when a long outage has made it most needed.
+    #[test]
+    fn a_cooldown_older_than_the_window_does_not_block() {
+        let day = 24 * 60 * 60 * 1000i64;
+        assert!(!cooldown_blocks(1_000_000, 1_000_000 + day, 900));
+        assert!(!cooldown_blocks(1_000_000, 1_000_000 + 365 * day, 900));
+    }
+
+    /// Never swapped, or the gate disabled, never blocks.
+    #[test]
+    fn no_prior_swap_and_a_disabled_gate_never_block() {
+        assert!(!cooldown_blocks(0, 5_000_000, 900), "0 = never swapped");
+        assert!(
+            !cooldown_blocks(-1, 5_000_000, 900),
+            "a nonsense negative stamp"
+        );
+        assert!(
+            !cooldown_blocks(4_999_000, 5_000_000, 0),
+            "cooldown disabled"
+        );
+        assert!(
+            !cooldown_blocks(4_999_000, 5_000_000, -900),
+            "a nonsense negative window"
+        );
+    }
+
+    /// A stamp in the FUTURE must not block.
+    ///
+    /// The naive `now - last < window` blocks here, because the difference is negative and
+    /// every negative is less than the window — so a clock set back (NTP correction, a VM
+    /// restored from a snapshot) or a vault copied from another host would silently disable
+    /// failover until wall-clock caught up. That state could not arise while the stamp lived
+    /// only in memory; persisting it created it, so it is handled explicitly.
+    #[test]
+    fn a_future_stamp_does_not_block() {
+        let now = 5_000_000i64;
+        assert!(
+            !cooldown_blocks(now + 1, now, 900),
+            "one ms into the future"
+        );
+        assert!(
+            !cooldown_blocks(now + 365 * 24 * 3600 * 1000, now, 900),
+            "a year of skew"
+        );
+        // And prove the naive expression really would have blocked, so this test is
+        // measuring a difference rather than restating an obvious truth.
+        let last = now + 60_000;
+        assert!(
+            now - last < 900 * 1000,
+            "the old inline expression blocks on a future stamp"
+        );
+    }
+
+    /// An enormous configured window cannot wrap into a negative one.
+    #[test]
+    fn an_absurd_cooldown_saturates_rather_than_wrapping() {
+        assert!(
+            cooldown_blocks(1, 2, i64::MAX),
+            "saturating_mul keeps the window positive"
+        );
+    }
+
+    /// The decision and the readout must never disagree.
+    ///
+    /// `cooldown_blocks` is written as `remaining > 0`, so this cannot fail today — which is
+    /// the point of asserting it: the next person who "optimises" the gate back into its own
+    /// inline expression reintroduces the possibility of a panel that reads 0s remaining
+    /// while the poller still refuses to swap, and nothing else would compare them.
+    #[test]
+    fn the_gate_and_the_readout_agree_everywhere() {
+        let last = 1_000_000i64;
+        let mut checked = 0;
+        for win in [0i64, 1, 900, 86_400] {
+            for offset in [-60_000i64, -1, 0, 1, 899_999, 900_000, 900_001, 86_400_000] {
+                let now = last + offset;
+                assert_eq!(
+                    cooldown_blocks(last, now, win),
+                    cooldown_remaining_ms(last, now, win) > 0,
+                    "disagreement at window={win}s offset={offset}ms"
+                );
+                checked += 1;
+            }
+        }
+        // NON-VACUITY: a loop that iterated nothing would pass silently, and both directions
+        // must actually occur or the assertion is only ever checking one of them.
+        assert_eq!(checked, 32, "the comparison grid shrank");
+        assert!(
+            cooldown_blocks(last, last + 1, 900),
+            "the blocking case is reachable"
+        );
+        assert!(
+            !cooldown_blocks(last, last + 900_001, 900),
+            "the clear case is reachable"
+        );
+    }
+
+    /// The vault carries the stamp across a save/load, and a vault written before this
+    /// field existed still loads — as 0, which is exactly the old behaviour.
+    #[test]
+    fn vault_round_trips_the_swap_stamp_and_tolerates_older_files() {
+        let mut v = Vault::default();
+        v.last_swap_ms = 1_788_000_000_000;
+        let json = serde_json::to_string(&v).unwrap();
+        let back: Vault = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.last_swap_ms, 1_788_000_000_000,
+            "the stamp survives a round trip"
+        );
+
+        let old_file = r#"{"accounts":{}}"#;
+        let old: Vault = serde_json::from_str(old_file).unwrap();
+        assert_eq!(
+            old.last_swap_ms, 0,
+            "a pre-existing vault loads as never-swapped"
         );
     }
 

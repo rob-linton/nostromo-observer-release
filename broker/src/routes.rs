@@ -1787,9 +1787,26 @@ async fn layout_delete(
 
 async fn usage_get(State(state): State<AppState>) -> Json<Value> {
     let accounts = (*state.usage.load_full()).clone();
+    // The anti-thrash cooldown, made visible. It used to gate silently — the poller found a
+    // target, hit the window, and `return`ed with no log and nothing in the API, so an
+    // operator watching a capped account had no way to tell "no swap is warranted" from
+    // "a swap is warranted but suppressed for another 11 minutes". Now it is persisted
+    // across restarts too, so it can be in force on a broker that has only just started,
+    // which makes it that much less guessable.
+    let last_swap_ms = state.usage_last_swap_ms.load(Ordering::Relaxed);
+    let cooldown_secs = state.usage_config.swap_cooldown_secs;
+    let remaining = crate::usage::cooldown_remaining_ms(
+        last_swap_ms,
+        crate::time_util::now_millis(),
+        cooldown_secs,
+    );
     Json(json!({
         "autoswap": state.usage_autoswap.load(Ordering::Relaxed),
         "accounts": accounts,
+        "last_swap_ms": last_swap_ms,
+        "swap_cooldown_secs": cooldown_secs,
+        "cooldown_active": remaining > 0,
+        "cooldown_remaining_ms": remaining,
     }))
 }
 

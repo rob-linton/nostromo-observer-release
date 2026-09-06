@@ -28,7 +28,20 @@ set -uo pipefail
 
 REPO=/home/reviewer/src/cso-w6
 BIN="${BROKER_BIN:-$REPO/broker/target/debug/nostromo-broker}"
-PORT="${PROOF_PORT:-8916}"
+
+# Pick a free port. Both of this repo's proof scripts used to hardcode one, which collides on
+# a box where several lanes share a login — cso-w5 and cso-w6 both run as the same user, and
+# a stray process on the default port made this script report "broker would not start", a
+# failure that reads like a code fault and is not one.
+pick_port() {
+  local start="$1" p
+  for p in $(seq "$start" $((start + 40))); do
+    if [ "$(ss -ltn 2>/dev/null | grep -c ":$p ")" -eq 0 ]; then printf '%s' "$p"; return 0; fi
+  done
+  printf '%s' "$start"   # nothing free in range; let the bind fail loudly rather than guess
+}
+
+PORT="${PROOF_PORT:-$(pick_port 8916)}"
 REPO_WSCLIENT="$REPO/bin/lib/ws-send-frame.py"
 URL="http://127.0.0.1:$PORT"
 

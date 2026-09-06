@@ -23,6 +23,43 @@ pub struct AppState {
     pub inner: Arc<AppStateInner>,
 }
 
+/// THE RULE FOR A NEW FIELD — read this before adding one.
+///
+/// Two fields here were bugs of exactly the same shape, found six weeks apart, and both were
+/// invisible until a restart: `usage_autoswap` (#443) and `usage_last_swap_ms`. Both looked
+/// like ordinary runtime state. The test below forces every field to be classified, but the
+/// classification needs a rule, and it is one question:
+///
+///   **If the broker restarts right now, is this value still true of the world — and if so,
+///   who tells the broker again?**
+///
+/// If it is still true and the answer is "nobody", it must be on disk. Three things can be
+/// the answer, and only the third is a defect:
+///
+///   1. **The referent died with the process.** `geometry_pending` correlates in-flight
+///      geometry requests; those requests cannot outlive the process that issued them, so
+///      there is nothing left to be true about. `geometry_req_seq` and `started_at_ms` are
+///      the same: they describe THIS process. Correctly ephemeral.
+///
+///   2. **A peer re-asserts it.** Pane `paused` is not persisted, and that is fine because
+///      the term keeps its own copy and pushes it again on every reconnect
+///      (`term/lib/main.dart`: `if (connected && _paused) setPausedLocal(true)`). Same for
+///      the rest of the pane flags, for `harness_summary` and `console_announce` — their
+///      source re-sends them — and for `usage`, which the next poll re-derives. Correctly
+///      ephemeral, but note this is a claim about OTHER code: if the term ever stops
+///      re-asserting, `paused` silently becomes case 3.
+///
+///   3. **Nothing does, and the value is still true.** `usage_last_swap_ms` recorded that
+///      credentials had actually been rewritten — a fact about a file that is still sitting
+///      on disk after the restart, unchanged. Nobody re-supplies it, so a restart made the
+///      broker believe a swap it had just performed never happened. That is a bug, and it
+///      must be persisted.
+///
+/// One thing worth checking after you classify: **which way does losing it fail?** Both bugs
+/// here failed toward ACTION — a forgotten cooldown permits a swap that would have been
+/// refused, a forgotten toggle re-arms failover the operator had turned off. State whose loss
+/// permits an action deserves more suspicion than state whose loss merely blocks one.
+///
 pub struct AppStateInner {
     pub registry: Registry,
     pub audit: AuditLog,
@@ -130,6 +167,29 @@ impl AppState {
 
         let usage_config = UsageConfig::load();
         let usage_vault = Vault::load();
+        // The anti-thrash cooldown is RESTORED, not reset. Seeding this to 0 meant a broker
+        // that had just swapped came back believing it never had, so the ~15 min window was
+        // not enforced across a restart — and a restart is exactly when a fresh swap is most
+        // likely to be wrong. A stamp older than the window reads as expired on its own
+        // (see usage::cooldown_blocks), so restoring it cannot block a legitimate swap.
+        // Report an impossible stamp HERE, at the moment it is first observed, rather than
+        // only where it is used. `cooldown_blocks` also warns, but that runs solely on the
+        // poller's swap path — which never executes with the poller disabled or auto-swap
+        // off, so a clock-skew condition could otherwise sit undetected indefinitely. It is
+        // not clamped: if the clock is corrected forward later the stamp becomes meaningful
+        // again, and clamping would throw that away to tidy a value that already reads as
+        // expired.
+        let boot_now = now_millis();
+        if usage_vault.last_swap_ms > boot_now {
+            tracing::warn!(
+                last_swap_ms = usage_vault.last_swap_ms,
+                now_ms = boot_now,
+                "restored swap cooldown is stamped in the FUTURE — the clock moved back, or \
+                 usage-accounts.json came from another host. Treating it as expired; failover \
+                 is NOT blocked."
+            );
+        }
+        let usage_last_swap_ms = AtomicI64::new(usage_vault.last_swap_ms);
         // effective_autoswap(), NOT autoswap_default: the explicit setting written
         // by POST /usage/autoswap must win here, or the toggle reverts on restart.
         let usage_autoswap = AtomicBool::new(usage_config.effective_autoswap());
@@ -154,7 +214,7 @@ impl AppState {
                 usage_config,
                 usage_vault: Mutex::new(usage_vault),
                 usage_autoswap,
-                usage_last_swap_ms: AtomicI64::new(0),
+                usage_last_swap_ms,
                 usage_http,
                 slack,
                 slots: Mutex::new(slots),
@@ -188,7 +248,9 @@ impl AppState {
                 usage_config: UsageConfig::default(),
                 usage_vault: Mutex::new(Vault::default()),
                 usage_autoswap: AtomicBool::new(false),
-                usage_last_swap_ms: AtomicI64::new(0),
+                // Seeded from the same source as the real constructor (an empty vault, so
+                // 0) rather than a hardcoded 0, so the two cannot drift apart.
+                usage_last_swap_ms: AtomicI64::new(Vault::default().last_swap_ms),
                 usage_http: crate::usage::build_client(),
                 slack: crate::slack::Slack::disabled(),
                 slots: Mutex::new(crate::slots::SlotStore::default()),
@@ -238,4 +300,109 @@ fn load_or_generate_token(path: &PathBuf) -> anyhow::Result<String> {
     f.write_all(b"\n")?;
     f.sync_all()?;
     Ok(token)
+}
+
+#[cfg(test)]
+mod state_field_census {
+    /// Every field of `AppStateInner` must be deliberately classified as persisted or
+    /// ephemeral. Adding one fails this test until you pick a side.
+    ///
+    /// This exists because the alternative — a doc comment nobody re-reads — already failed
+    /// twice. `usage_autoswap` (#443) and `usage_last_swap_ms` were both added as plain
+    /// runtime state, both looked ordinary, and both silently reverted on every restart until
+    /// somebody went looking. Neither would have survived being made to answer the question
+    /// in the doc comment above this struct, so the test's whole job is to make that question
+    /// unavoidable at the moment the field is written.
+    ///
+    /// It deliberately does NOT try to verify the classification — a source scan cannot tell
+    /// whether a peer re-asserts a value. It forces a human to decide, and records what they
+    /// decided so the next reader can disagree with something specific.
+    #[test]
+    fn every_appstate_field_is_classified() {
+        const SRC: &str = include_str!("state.rs");
+
+        // Restored from disk at startup, or a fact about the world that outlives the process.
+        const PERSISTED: &[&str] = &[
+            "token",              // ~/.nostromo-review-term/token
+            "token_path",         // derived from the configured dir
+            "mint_token",         // mint.token
+            "bridge_token",       // bridge.token
+            "layouts",            // layouts.json
+            "slack",              // slack.token + operator allowlist
+            "slots",              // slots.json
+            "questions",          // the fleet inbox store
+            "pairing",            // pairing.json
+            "usage_config",       // usage-config.json
+            "usage_vault",        // usage-accounts.json
+            "usage_autoswap",     // usage-config.json (#443)
+            "usage_last_swap_ms", // usage-accounts.json — the anti-thrash cooldown
+        ];
+
+        // Correctly ephemeral: the referent died with the process, a peer re-asserts it, or
+        // the next cycle re-derives it. See the rule on AppStateInner for which is which.
+        const EPHEMERAL: &[&str] = &[
+            "registry",         // panes; each term re-registers and re-asserts its own flags
+            "audit",            // a writer, not state (its rows are already durable)
+            "bus",              // a writer plus an in-memory ring; rows are written as they happen
+            "started_at_ms",    // describes THIS process, by definition
+            "geometry_pending", // in-flight requests cannot outlive the process that issued them
+            "geometry_req_seq", // in-process correlation counter
+            "usage",            // the snapshot; the next poll re-derives it
+            "usage_http",       // an HTTP client
+            "harness_summary",  // its source re-pushes it
+            "console_announce", // its source re-pushes it
+        ];
+
+        let body = SRC
+            .split_once("pub struct AppStateInner {")
+            .and_then(|(_, rest)| rest.split_once("\n}"))
+            .map(|(body, _)| body)
+            .expect("AppStateInner is no longer declared the way this census parses it");
+
+        let mut fields: Vec<&str> = Vec::new();
+        for line in body.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("pub ") {
+                if let Some((name, _)) = rest.split_once(':') {
+                    if !name.contains(' ') && !name.contains('(') {
+                        fields.push(name);
+                    }
+                }
+            }
+        }
+
+        // NON-VACUITY: a parse that found nothing would satisfy every assertion below.
+        assert!(
+            fields.len() >= 20,
+            "the field census parsed only {} fields out of AppStateInner. Either the struct \
+             shrank dramatically or the parse broke — fix the parse before trusting a pass.",
+            fields.len()
+        );
+
+        for f in &fields {
+            let p = PERSISTED.contains(f);
+            let e = EPHEMERAL.contains(f);
+            assert!(
+                p || e,
+                "AppStateInner.{f} is not classified. Read the rule on AppStateInner and ask: \
+                 if the broker restarts right now, is this value still true of the world, and \
+                 if so who tells the broker again? If nobody does, it needs persisting; add it \
+                 to PERSISTED and make it so. If the referent dies with the process, or a peer \
+                 re-asserts it, or the next cycle re-derives it, add it to EPHEMERAL with the \
+                 reason. Two fields that skipped this question shipped as restart-losing bugs."
+            );
+            assert!(
+                !(p && e),
+                "AppStateInner.{f} is listed as BOTH persisted and ephemeral"
+            );
+        }
+
+        for f in PERSISTED.iter().chain(EPHEMERAL.iter()) {
+            assert!(
+                fields.contains(f),
+                "'{f}' is classified here but no longer exists on AppStateInner — remove the \
+                 stale entry rather than leaving the census describing a struct that changed."
+            );
+        }
+    }
 }
