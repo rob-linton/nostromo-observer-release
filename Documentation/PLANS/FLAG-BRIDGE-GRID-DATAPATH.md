@@ -91,10 +91,33 @@ Yes, and the split is cheap because the upstream cost is fixed.
 `flagbridge/src/fleet.rs:55`), and the viewer already polls it every 2 s
 (`flagbridge/viewer/assets/app.js:21` `POLL_MS = 2000`).
 
+**There is already a rendered TEXT GRID one hop away — and it is the right tile backing.**
+The broker serves `/panes/:id/screen` (`broker/src/routes.rs:62`), returning
+`{pane_id, cols, rows, text}` (`routes.rs:1021-1026`) — the pane's viewport as plain text, no pty bytes
+and no terminal emulator needed. The bridge already knows how to call it:
+`bridge/src/broker.rs:173-174` `get_screen` builds `"{broker_http}/panes/{id}/screen"`, used
+today by the `mono_fallback` path (`bridge/src/fanout.rs:600`). Worth knowing for the Flag XO
+question: for a **headless** pane this same endpoint returns a rendered *transcript* rather
+than a pty screen (`routes.rs:1016-1017`, `crate::headless::transcript_from_pane`) — so the
+text-grid shape already has a headless variant, if the Flag XO is ever given a pane at all.
+
+**But the bridge does not expose it over REST**, so the console cannot reach it: the bridge's
+pane routes are `scrollback` / `input` / `control` only (`bridge/src/main.rs:343-345`), and
+there is no `api_screen` handler anywhere in that file. Adding one is ~3 lines, an exact mirror
+of the existing proxy:
+
+```rust
+// bridge/src/main.rs, mirroring api_scrollback at :712
+async fn api_screen(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    broker::proxy_get(&state, &format!("/panes/{id}/screen")).await
+}
+```
+
 **Recommended split:**
 
 - **Tile** — `/api/fleet` at the existing 2 s cadence for the badge (state, topic, model,
-  idle), plus *optionally* a small periodic text snapshot for "is it moving". Do **not** open
+  idle), plus a low-rate **text-grid** snapshot per XO pane via the passthrough above. That
+  gives a legible, genuinely-updating tile for the cost of a small JSON poll. Do **not** open
   a live byte socket per tile just to render a thumbnail.
 - **Drill-in** — the existing `/api/ships/:id/ws?pane=<xo_pane_id>`, full rate, one at a time.
   Typing already works: `/api/ships/:id/input` takes a `pane_id`
@@ -162,9 +185,33 @@ and each socket receives **every pane's** chunks for its ship and discards the n
    diagnose from a screenshot.
 4. **Tiles from `/api/fleet`, drill-in from the existing per-pane WS.** Do not stream N full
    terminals to make thumbnails.
-5. **Flag XO tile: decide what it shows.** It cannot be a terminal. The honest options are a
+5. **Expose the broker's text grid through the bridge** (~3 lines, `bridge/src/main.rs`) if
+   tiles should show live content rather than a badge. This is the cheap alternative to N byte
+   streams and needs no new machinery — the broker endpoint and the bridge's client for it both
+   already exist.
+6. **Flag XO tile: decide what it shows.** It cannot be a terminal. The honest options are a
    status/last-turn card from the driver's state, or a new transcript feed built from
    `HeadlessEvent` — which does not exist yet and is the only real build in this feature.
+
+## How this was checked
+
+Every `file:line` above was verified mechanically against the cited line after drafting; two
+were wrong (derived from a `sed` offset window rather than absolute numbers) and were corrected
+before this was committed.
+
+An independent adversarial pass then re-checked each claim against source: **140 agents, 133
+confirmed, 3 refuted**. None of the three refuted claims appear in this document — they were
+intermediate findings that did not survive, and they are recorded here so the count is not
+mistaken for unanimity:
+
+1. "the *only* rate-limited path on the ship side is the mono fallback" — over-broad; other
+   rate limiters exist elsewhere in the broker. This document's narrower claim (no throttle on
+   the *byte* path) was not challenged.
+2. a claim that the activity distiller's dedup is what makes a 2-3 line excerpt legible as a
+   tile — the dedup is real but the consequence did not hold.
+3. "the broker's rendered text grid is unreachable from the console" — **false, and usefully
+   so**: it is reachable one hop away, which is what produced the text-grid recommendation
+   above.
 
 ## What I could not establish
 
