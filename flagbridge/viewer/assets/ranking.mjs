@@ -13,6 +13,10 @@
 // A ship carries whatever S5.2 populates; every field is optional and defaulted,
 // so a half-known ship (only health + nickname) still ranks sensibly.
 
+import { SILENT_WARN_MS } from './silence.mjs';
+
+// A coarse duration for the RANKING REASON only (the card renders its own via fmtAge).
+const fmtSilence = (ms) => (ms >= 3600000 ? `${Math.floor(ms / 3600000)}h` : `${Math.round(ms / 60000)}m`);
 export const SEVERITY = { CRITICAL: 0, HIGH: 1, WARN: 2, INFO: 3, NONE: 99 };
 
 /** Every triggered (severity, reason) for a ship — the ATTENTION detail. */
@@ -50,6 +54,15 @@ export function severityReasons(ship) {
   // --- severity 2 ---
   if (ship.xo === 'stalled') r.push({ severity: 2, reason: 'XO stalled' });
   if (ship.summaryStale) r.push({ severity: 2, reason: 'summary stale' });
+  // A ship that has NEVER reported ranks with a stale summary once it has been silent past
+  // one /tick cycle. Its link is healthy, so nothing else here fires for it — which is
+  // precisely how one sat at the bottom of the wall looking fine for six hours (#389/#396).
+  // EXPLICIT signals only, the same discipline as the inbox predicate above: `identified`
+  // must be literally false AND `dockAgeMs` a real number. An absent field keeps its old
+  // meaning, so this cannot re-rank a caller that never carried either.
+  if (ship.identified === false && typeof ship.dockAgeMs === 'number' && ship.dockAgeMs >= SILENT_WARN_MS) {
+    r.push({ severity: 2, reason: `docked ${fmtSilence(ship.dockAgeMs)} ago and has never reported` });
+  }
   if ((ship.usagePct ?? 0) >= 90) r.push({ severity: 2, reason: 'usage >=90%' });
   if (ship.intentViolated) r.push({ severity: 2, reason: 'intent violated' });
   if (countWorkers(ship, 'stuck') + countWorkers(ship, 'permission') > 0)

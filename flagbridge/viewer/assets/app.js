@@ -14,6 +14,7 @@ import { ArmState } from './picker.mjs';
 import { SettingsModel, THEMES, ARM_WINDOW_MIN } from './settings.mjs';
 import { deviceMode } from './phone.mjs';
 import { groupClients, SOURCE } from './clients.mjs';
+import { silenceOf } from './silence.mjs';
 
 const VISIBLE_ACTIVITY = 40;
 const VISIBLE_BUS = 25;
@@ -246,6 +247,9 @@ function toRankShape(s) {
     health: { kind: hc.kind, brokerOffline: !!s.broker_offline },
     summaryStale: hc.kind === 'Degraded',
     summaryAgeMs: typeof s.summary_age_ms === 'number' ? s.summary_age_ms : undefined,
+    // #396's dock clock — the ONLY age a ship that never reported has. Typed, not coerced:
+    // null means the console cannot say how long, which is not the same as zero.
+    dockAgeMs: typeof s.dock_age_ms === 'number' ? s.dock_age_ms : null,
     alerts: [],
     identified: isIdentified(s),
     _hc: hc,
@@ -299,7 +303,15 @@ function meterHtml(done, total, label) {
 }
 function linkBadge(s) {
   const k = s._hc.kind;
-  if (k === 'Online') return '<span class="linkb live"><span class="dot ok"></span>LIVE</span>';
+  if (k === 'Online') {
+    // A ship that has never reported is ONLINE and says nothing else — which is how one
+    // docked six hours ago read identically to one docked thirty seconds ago (#396). The
+    // link verdict stays LIVE, because it IS live; what follows it is the silence, not a
+    // freshness claim about data that was never sent.
+    const q = silenceOf(s);
+    const clock = q ? ` · <span class="silent ${esc(q.level)}" title="${esc(q.title)}">${esc(q.label)}${q.age === null ? ' ?' : ' ' + esc(fmtAge(q.age))}</span>` : '';
+    return `<span class="linkb live"><span class="dot ok"></span>LIVE${clock}</span>`;
+  }
   if (k === 'Degraded') return `<span class="linkb stale"><span class="dot warn"></span>STALE${typeof s.summaryAgeMs === 'number' ? ' · ' + esc(fmtAge(s.summaryAgeMs)) : ''}</span>`;
   if (k === 'Unpaired') return '<span class="linkb lost"><span class="dot crit"></span>UNPAIRED</span>';
   return '<span class="linkb lost"><span class="dot crit"></span>LINK LOST</span>';
@@ -335,8 +347,18 @@ function shipCardHtml(s) {
     `<div class="foot">${linkBadge(s)}<span class="fmeta">${s.identified ? '' : '<span class="notrep">XO not reported yet · </span>'}${prov}</span></div>`
   );
 }
+// What the silent clock will actually DISPLAY. Hashing this (not `dockAgeMs`) is what keeps
+// a ticking clock from re-rendering every card every second while still repainting the moment
+// the text or the severity changes.
+function silenceKey(s) {
+  const q = silenceOf(s);
+  return q ? `${q.level}:${q.age === null ? '?' : fmtAge(q.age)}` : null;
+}
 function shipCardHash(s) {
-  return JSON.stringify([cardStateOf(s), s._hc.kind, s.xo, s.openQuestions, s.openQuestionsKnown, s.openQuestionsLastKnown, s.inboxState, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname, typeof s.summaryAgeMs === 'number' ? Math.round(s.summaryAgeMs / 1000) : null]);
+  return JSON.stringify([cardStateOf(s), s._hc.kind, s.xo, s.openQuestions, s.openQuestionsKnown, s.openQuestionsLastKnown, s.inboxState, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname, typeof s.summaryAgeMs === 'number' ? Math.round(s.summaryAgeMs / 1000) : null,
+    // the silent clock, hashed as its RENDERED form rather than raw ms: the card must
+    // repaint when the displayed text changes and NOT once a second for every ship.
+    silenceKey(s)]);
 }
 
 // The REAL ship-side docking-code command (ux-spec §4.1 — never invented): DEPLOY.md:274-275

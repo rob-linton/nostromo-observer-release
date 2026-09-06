@@ -614,6 +614,20 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   // accepts any non-empty <span> and the label span is one. Pinning the loop head is what
   // makes this suite able to fail on a gutted capability.
   assert.ok(/for \(const g of model\.boxes\) \{/.test(app), 'S11: the renderer iterates the grouped model — not a dead loop with the right strings inside it');
+  // THE SILENT-SHIP CLOCK (#396 render half). A ship that never reported is Online and says
+  // nothing else, so at six hours it read identically to one docked thirty seconds ago.
+  assert.ok(/import \{ silenceOf \} from '\.\/silence\.mjs';/.test(app), 'silence: the decision is a testable module, not inline');
+  assert.ok(/dockAgeMs: typeof s\.dock_age_ms === 'number' \? s\.dock_age_ms : null,/.test(app), "silence: #396's field is typed, and an unknown stays null rather than becoming a zero");
+  // the LINK arm must CONSUME it — the whole finding of #395 was that pinning a computation
+  // is not pinning its use, so this anchors on the rendered expression inside linkBadge
+  assert.ok(/const q = silenceOf\(s\);/.test(app) && /const clock = q \? ` · <span class="silent \$\{esc\(q\.level\)\}"/.test(app), 'silence: linkBadge renders the clock');
+  assert.ok(/return `<span class="linkb live"><span class="dot ok"><\/span>LIVE\$\{clock\}<\/span>`;/.test(app), 'silence: and the Online badge actually interpolates it — not a variable computed and dropped');
+  // it must be in the card hash or the clock renders once and then never ticks
+  assert.ok(/silenceKey\(s\)\]\);/.test(app) && /function silenceKey\(s\) \{/.test(app), 'silence: the card repaints when the displayed clock changes');
+  // severity is carried in COLOUR too — a duration alone is easy to skim past
+  assert.ok(/\n\s*\.linkb \.silent\.warn\{color:var\(--warn\)\}/.test(html) && /\n\s*\.linkb \.silent\.crit\{color:var\(--crit\)\}/.test(html) && /\n\s*\.linkb \.silent\.new\{color:var\(--text-secondary\)\}/.test(html), 'silence: new/warn/crit are visually distinct');
+  // and it must NOT be dressed as a freshness claim — `fresh` means summary_age_ms on this card
+  assert.ok(!/silent[^`"]{0,20}fresh/i.test(app), 'silence: the clock never calls itself fresh — it measures the ABSENCE of a report');
   // S14 before any stream: a headless tile shows its own [init] line, replaced by the first snap
   assert.ok(/term\.write\(`\\x1b\[2m \[init\] pane=\$\{sum\.label \|\| sum\.id\} model=/.test(region) && /\$\{sum\.headless \? ' headless' : ''\}/.test(region), 'S14: EVERY tile carries a readable [init] header before its first snap (space-padded: rows glue together in textContent)');
   assert.ok(/return `\\x1b\[2m \[init\] session=/.test(region) && /out \+= `\\x1b\[38;5;79m ▸ /.test(region), 'S14: every projected line keeps a whitespace boundary around its marker');

@@ -216,6 +216,12 @@ function fleets(state) {
     ship(3, 'LAMBERT', 'online', 'COMPLETE'),
     ship(4, 'ASH', 'dark', 'NONE', { plan: null, dod: null, steps: null }),
     ship(5, L('PARKER', 'unreported'), 'online', 'NONE', stress ? { callsign: '', nickname: '', crew: 0, instance_id: 'iid-9f3e2a7c5d1b4e6f' } : {}),
+    // THE SILENT-SHIP CLOCK (#396). Three ships that DOCKED and never reported anything,
+    // spanning the range the render has to distinguish. Their link is healthy — that is the
+    // whole difficulty: every other signal on these cards says "fine".
+    ship(6, 'BRETT', 'online', 'NONE', { identified: false, callsign: '', nickname: '', crew: 0, plan: null, dod: null, steps: null, open_questions: 0, instance_id: 'iid-silent-new-0006', dock_age_ms: 30 * 1000 }),
+    ship(7, 'JONES', 'online', 'NONE', { identified: false, callsign: '', nickname: '', crew: 0, plan: null, dod: null, steps: null, open_questions: 0, instance_id: 'iid-silent-old-0007', dock_age_ms: 6 * 3600 * 1000 }),
+    ship(8, 'HOLDEN', 'online', 'NONE', { identified: false, callsign: '', nickname: '', crew: 0, plan: null, dod: null, steps: null, open_questions: 0, instance_id: 'iid-silent-unk-0008', dock_age_ms: null }),
   ];
   const now = Date.now();
   const q = (id, iid, callsign, sev, question, context, options, mins) => ({ schema: 'nostromo.question/1', id, instance_id: iid, callsign, severity: sev, question, context, options, asked_at: now - mins * 60000, seq: 1, status: 'open' });
@@ -397,6 +403,59 @@ async function answerCheck() {
  *  focus — and, when the page (or the lcars main pane) can scroll, the target lands at the top.
  *  Under crt the rail is hidden by design. Reduced motion is emulated by the runner so the
  *  scroll is instant. Returns findings [{kind:'rail', sel, text, detail}]. */
+// THE SILENT-SHIP CLOCK — a DOM assertion, deliberately not a source grep.
+//
+// #395 established that a grep-level test cannot see a gutted renderer: a string inside dead
+// code greps identically to one inside live code. So the ONE oracle that can prove the wall
+// actually shows this reads the rendered page. If the field arrives and the renderer ignores
+// it, every `.silent` element disappears and this fails.
+function silenceCheck(ctx) {
+  const out = [];
+  const card = (iid) => document.querySelector(`.ship[data-ship="${iid}"]`);
+  const clock = (iid) => { const c = card(iid); return c ? c.querySelector('.linkb .silent') : null; };
+  const seen = (el) => (el ? el.textContent.trim() : null);
+  const colour = (el) => (el ? getComputedStyle(el).color : null);
+  const bad = (detail, sel = '.linkb .silent') => out.push({ kind: 'silence', sel, text: '', detail });
+
+  const NEW = 'iid-silent-new-0006', OLD = 'iid-silent-old-0007', UNK = 'iid-silent-unk-0008';
+  // non-vacuity FIRST: a check whose fixture never rendered proves nothing, and reporting
+  // "clean" over a page that has no silent ships on it is the failure this guards against.
+  const cards = [NEW, OLD, UNK].filter((i) => card(i));
+  if (cards.length !== 3) {
+    bad(`fixture did not render: only ${cards.length}/3 silent ships on the wall — this run measured nothing`);
+    return out;
+  }
+  // Distinguish "the renderer ignores the field" from "the fixture stopped producing silent
+  // ships" — a guard that misreports its own cause sends the next reader down the wrong path.
+  // `.notrep` renders only for a ship the console has no report from, so it identifies which.
+  const silentByFixture = [NEW, OLD, UNK].filter((i) => card(i).querySelector('.notrep'));
+  if (silentByFixture.length !== 3) {
+    bad(`FIXTURE DRIFT, not a render bug: only ${silentByFixture.length}/3 fixture ships are unreported — this run could not test the clock`);
+    return out;
+  }
+  const eNew = clock(NEW), eOld = clock(OLD), eUnk = clock(UNK);
+  if (!eNew || !eOld || !eUnk) {
+    bad(`the wall IGNORES dock_age_ms: only ${[eNew, eOld, eUnk].filter(Boolean).length}/3 unreported ships render a clock`);
+    return out;
+  }
+  // the defect, stated as an assertion: thirty seconds and six hours must not look the same
+  if (seen(eNew) === seen(eOld)) bad(`30s and 6h render IDENTICALLY ("${seen(eNew)}") — the exact state this closes`);
+  if (colour(eNew) === colour(eOld)) bad(`30s and 6h share a colour (${colour(eOld)}) — a duration alone is easy to skim past`);
+  if (!eOld.classList.contains('crit')) bad(`a 6h silent ship is not marked critical (classes: ${eOld.className})`);
+  if (!eNew.classList.contains('new')) bad(`a 30s silent ship is not marked new (classes: ${eNew.className})`);
+  if (!seen(eUnk) || eUnk.classList.contains('new')) bad(`an UNKNOWN dock age renders as "${seen(eUnk)}" / ${eUnk.className} — unknown must not read as harmless`);
+  // it must not be dressed as a freshness claim about data the ship never sent
+  for (const [id, el] of [[NEW, eNew], [OLD, eOld], [UNK, eUnk]]) {
+    if (/fresh/i.test(seen(el) || '')) bad(`${id} calls its silence "fresh" — that word means summary_age_ms on this card`);
+  }
+  // THE CONTROL. Without it this passes on a renderer that badges every ship silent.
+  const reporting = [...document.querySelectorAll('.ship')].filter((c) => !/^iid-silent-/.test(c.dataset.ship || ''));
+  const wrong = reporting.filter((c) => c.querySelector('.linkb .silent'));
+  if (!reporting.length) bad('no reporting ships in the fixture — the control could not run');
+  if (wrong.length) bad(`${wrong.length} ship(s) that DID report also show a silent clock: ${wrong.slice(0, 3).map((c) => c.dataset.ship).join(', ')}`);
+  return out;
+}
+
 async function railCheck(ctx) {
   const out = [];
   const cs = (el) => getComputedStyle(el);
@@ -570,6 +629,10 @@ async function main() {
           await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: '' }] }, S);
           for (const f of rail) all.push({ ...f, tier: `${theme}/${width}/${state}` });
           findings.push(...rail);
+          // the silent-ship clock, asserted in the DOM (see silenceCheck)
+          const silence = await evalIn(browser, S, `(${silenceCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
+          for (const f of silence) all.push({ ...f, tier: `${theme}/${width}/${state}` });
+          findings.push(...silence);
           // restore the scroll position so the screenshot shows the top of the page
           await evalIn(browser, S, "(document.querySelector('main.workspace')||{}).scrollTop=0; window.scrollTo(0,0); true");
           const shot = await browser.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true }, S);

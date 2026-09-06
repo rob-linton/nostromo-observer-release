@@ -113,3 +113,18 @@ test('compareCards is a total order (antisymmetric on the sample)', () => {
   assert.ok(compareCards(b, a) < 0, 'b sorts before a');
   assert.equal(compareCards(a, a), 0, 'reflexive');
 });
+
+test('a ship that has never reported ranks with a stale summary once it passes one /tick cycle', () => {
+  // The operator's complaint at its root: the link is healthy, so NOTHING else in the
+  // taxonomy fires for a silent ship. Without this it sits at severity 99 — "no attention" —
+  // at the bottom of the wall, looking fine, for as long as it stays quiet.
+  const silent = { identified: false, dockAgeMs: 11 * 60 * 1000 };
+  assert.equal(deriveSeverity(silent), 2, 'past a /tick cycle it wants attention');
+  assert.match(severityReasons(silent).map((x) => x.reason).join(' | '), /never reported/);
+  // …and NOT before. A harness still coming up is not a fault.
+  assert.equal(deriveSeverity({ identified: false, dockAgeMs: 30 * 1000 }), 99, 'thirty seconds in is normal');
+  // explicit signals only — the discipline that broke the fixtures last time it was skipped
+  assert.equal(deriveSeverity({ dockAgeMs: 6 * 3600 * 1000 }), 99, 'an ABSENT identified must not re-rank');
+  assert.equal(deriveSeverity({ identified: true, dockAgeMs: 6 * 3600 * 1000 }), 99, 'a REPORTING ship is not silent');
+  assert.equal(deriveSeverity({ identified: false }), 99, 'and no dock age means no claim');
+});
