@@ -87,7 +87,14 @@ def process(directives, src):
     for e in directives:
         status0 = str(e.get("status", "")).lower()
         did = e.get("id", "?")
-        if status0 == "superseded":
+        # RETIREMENT MUST BE READ FROM THE FIELD THE RETIRER WROTE. This tested only the
+        # status STRING, so a row retired by stamping `superseded_at`/`superseded_by` (which
+        # is what supersession records, and what the reconciler honours) was NOT recognised
+        # here: the writer re-ran its check_cmd and re-stamped a status over the retirement,
+        # every pass. That is how console-recheck-vs-mockup-no-overrun kept re-asserting MET
+        # from a frozen 19:39 artifact after being retired — the retirement was recorded in a
+        # field the writer does not read. Same shape as "a view is not a binding".
+        if status0 == "superseded" or e.get("superseded_at") or e.get("superseded_by"):
             continue                      # not counted, not checked
         total += 1
         cmd = e.get("check_cmd")

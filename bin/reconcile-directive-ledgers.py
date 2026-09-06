@@ -69,6 +69,12 @@ SEVERITY = ["CHECK_BROKEN", "VIOLATED", "STALE", "UNKNOWN", "open", "MET"]
 FLOOR_INTENT, FLOOR_ACK = 3, 10
 
 READS_ARTIFACT = re.compile(r"json\.load|open\(|glob\.glob|\bcat\b|test -s|-f ")
+# A path that does not start at / is resolved against the CALLER's cwd, so the same check
+# returns a different verdict depending on who runs it from where. Measured 2026-09-07 on
+# console-recheck-vs-mockup-no-overrun: `open('reports/orchestrator/...')` exited 0 from the
+# controller repo and 1 from two other directories — the ledger's verdict for that directive
+# depended on the caller's working directory, which is not a property a verdict may have.
+RELATIVE_READ = re.compile(r"""(?:open|load)\(\s*['"](?!/)[\w.][^'"]*['"]|(?:test -s|-f)\s+(?!/)[\w.]""")
 HAS_GUARD = re.compile(r"ledger-artifact-fresh|getmtime|st_mtime|-newer|STALE|max-age")
 
 
@@ -129,7 +135,7 @@ def main() -> int:
             if rid:
                 by_id[rid][src] = r
 
-    reconciled, disagreements, unguarded = [], [], []
+    reconciled, disagreements, unguarded, cwd_dependent = [], [], [], []
     for rid, srcs in sorted(by_id.items()):
         cands = [(src, r.get("status"), r) for src, r in srcs.items()]
         cands.sort(key=lambda c: rank(c[1]))
@@ -169,6 +175,11 @@ def main() -> int:
                 unguarded.append({"id": rid, "ledger": src, "check_cmd": cmd[:160],
                                   "why": "reads an artifact with no freshness guard — it "
                                          "cannot tell a live measurement from a frozen one"})
+            if cmd.strip() and RELATIVE_READ.search(cmd):
+                cwd_dependent.append({"id": rid, "ledger": src, "check_cmd": cmd[:160],
+                                      "why": "reads a RELATIVE path — the verdict depends on "
+                                             "the caller's cwd, so the same check answers "
+                                             "differently for different callers"})
         reconciled.append(entry)
 
     not_met = [e for e in reconciled if (e["status"] or "UNKNOWN") != "MET"]
@@ -181,6 +192,7 @@ def main() -> int:
         "rule": "STRICT WINS — " + " > ".join(SEVERITY),
         "directives": len(reconciled), "status_counts": dict(counts),
         "disagreements": disagreements, "unguarded_artifact_checks": unguarded,
+        "cwd_dependent_checks": cwd_dependent,
         "not_met": [e["id"] for e in not_met],
         "reconciled": reconciled,
     }
@@ -247,6 +259,11 @@ def main() -> int:
             print(f"    [{u['ledger']}] {u['id']}")
         if not unguarded:
             print("    none")
+        print(f"\n  CWD-DEPENDENT CHECKS ({len(cwd_dependent)}) — verdict depends on who runs them:")
+        for c in cwd_dependent[:10]:
+            print(f"    [{c['ledger']}] {c['id']}")
+        if not cwd_dependent:
+            print("    none")
         print(f"\n  NOT MET ({len(not_met)}): {', '.join(e['id'] for e in not_met) or 'none'}")
         if wrote_back:
             print(f"\n  WROTE BACK ({len(wrote_back)}) — the losing rows now carry the strict verdict:")
@@ -254,7 +271,7 @@ def main() -> int:
                 print(f"    [{w['ledger']}] {w['id']}: {w['was']} -> {w['now']}")
         print(f"\nwrote {OUT}")
 
-    return 1 if (disagreements or unguarded or not_met) else 0
+    return 1 if (disagreements or unguarded or cwd_dependent or not_met) else 0
 
 
 if __name__ == "__main__":
