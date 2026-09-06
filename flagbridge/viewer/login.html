@@ -89,9 +89,26 @@
        text, so neither column carries an internal void (L3). Stretching the card to match the
        welcome was tried and rejected: it put ~200px of empty panel around the form. */
     .stage {
-      width: 100%; max-width: 1080px; margin: 0 auto; display: grid; gap: 28px; align-items: center;
-      grid-template-columns: minmax(0, 1.05fr) minmax(320px, 430px);
+      width: 100%; max-width: 1240px; margin: 0 auto; display: grid; gap: 24px 32px; align-items: center;
+      grid-template-columns: minmax(0, 1.05fr) minmax(320px, 460px);
+      grid-template-areas: "welcome card" "stripe stripe";
     }
+    .welcome { grid-area: welcome; }
+    .card { grid-area: card; }
+    /* the stripe closes the composition along the bottom and carries the link facts at EVERY
+       width — the rail is hidden below 900px, so without this a phone never learns which
+       console it is signing into. */
+    .stripe {
+      grid-area: stripe; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 24px;
+      border-top: 1px solid var(--edge); padding-top: 14px; min-width: 0;
+    }
+    .stripe .hint { flex: 1 1 320px; margin: 0; }
+    .stripe .facts { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; }
+    .stripe .facts .k { color: var(--text-ghost); }
+    .stripe .facts .v { color: var(--text-secondary); overflow-wrap: anywhere; }
+    [data-theme="lcars"] .stripe { border-top: 2px solid var(--accent-4); }
+    [data-theme="lcars"] .stripe .facts { font-family: var(--font-display); letter-spacing: .12em; }
+    [data-theme="lcars"] .stripe .facts .v { color: var(--accent-3); }
     .welcome { display: flex; flex-direction: column; justify-content: center; gap: 14px; min-width: 0; }
     /* the three steps of first run — the REAL flow the rail mirrors (L5) */
     .flow { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
@@ -188,8 +205,14 @@
        scrolling wall). On the login the filler is what carries the rail DOWN to the bottom cap,
        so capping it is exactly what left the frame hanging in mid-air: the leg must reach the
        ribbon for the elbow to close. */
+    /* the leg is SEGMENTED — proportional blocks that together reach the bottom cap, rather
+       than one flat slab carrying a single word (authentic LCARS, and far less dead weight). */
+    .rail .seg { border-radius: var(--radius-pill); min-height: 18px; }
+    .rail .seg.a { flex: 1 1 0; background: var(--accent-4); }
+    .rail .seg.b { flex: 0 0 26px; background: var(--accent-3); opacity: .8; }
+    .rail .seg.c { flex: 0 0 14px; background: var(--frame); opacity: .55; }
     .rail .grow {
-      flex: 1; min-height: 40px; background: var(--accent-2); color: var(--on-accent);
+      flex: 2 1 0; min-height: 40px; background: var(--accent-2); color: var(--on-accent);
       border-radius: var(--radius-pill); font-family: var(--font-display); text-transform: uppercase;
       letter-spacing: .35em; font-size: 12px; writing-mode: vertical-rl; transform: rotate(180deg);
       display: flex; align-items: center; justify-content: center; padding: 14px 0; overflow: hidden;
@@ -222,10 +245,24 @@
     [data-theme="lcars"] .flowhead { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .2em; }
 
     /* ---------- tiers (CSS px; mirror the console's gates) ---------- */
+    /* >=1181 (desktop): the composition is given room to BREATHE rather than sitting as a small
+       block in a large canvas — a bigger hero wordmark, roomier steps, larger step markers. This
+       only ever raises sizes, so the 12px floor is untouched. */
+    @media (min-width: 1181px) {
+      .wordmark { font-size: clamp(28px, 6vw, 56px); }
+      .purpose { font-size: 15px; }
+      .welcome { gap: 18px; }
+      .flow { gap: 16px; }
+      .flow li { grid-template-columns: 34px 1fr; gap: 14px; }
+      .flow .n { font-size: 13px; line-height: 30px; height: 30px; }
+      .flow .t { font-size: 14px; }
+      .stage { gap: 28px 32px; }
+      .card { padding: 26px 28px 24px; }
+    }
     /* ≤1180: the stage folds to ONE column — welcome above the card, both centred and capped
        so neither stretches across a wide-but-not-desktop window. */
     @media (max-width: 1180px) {
-      .stage { grid-template-columns: minmax(0, 1fr); max-width: 560px; gap: 20px; justify-items: stretch; }
+      .stage { grid-template-columns: minmax(0, 1fr); grid-template-areas: "welcome" "card" "stripe"; max-width: 560px; gap: 20px; justify-items: stretch; }
       .card { width: 100%; }
     }
     /* ≤900: one column — sweep / main / ribbon; the decorative rail hides (a login needs no nav band) */
@@ -272,20 +309,23 @@
     <span class="glyph" aria-hidden="true">◈</span>
     <span class="tag">Fleet console</span>
     <span class="spacer"></span>
-    <span class="swpill">Access · 02</span>
+    <span class="swpill" id="swstep">Step 1 of 3</span>
   </header>
   <!-- The rail is a GRAPHIC ECHO of the .flow list below (same three steps, same states), so it
        is aria-hidden: the accessible copy is announced once, from the flow list. -->
   <nav class="rail" aria-hidden="true">
     <div class="cap"></div>
     <ol class="steps">
-      <li class="pill p1" data-state="done">Console <span class="ix">01</span></li>
-      <li class="pill p2" data-state="now">Access <span class="ix">02</span></li>
-      <li class="pill p4" data-state="next">Fleet <span class="ix">03</span></li>
+      <li class="pill p1" data-step="signin" data-state="now">Sign in <span class="ix">01</span></li>
+      <li class="pill p2" data-step="dock" data-state="next">Dock <span class="ix">02</span></li>
+      <li class="pill p4" data-step="fleet" data-state="next">Fleet <span class="ix">03</span></li>
     </ol>
     <div class="block"><span class="k">Link</span><span class="v" id="linkstate">Local</span></div>
     <div class="block"><span class="k">Console</span><span class="v" id="hoststate">&nbsp;</span></div>
     <div class="grow">Nostromo</div>
+    <div class="seg a"></div>
+    <div class="seg b"></div>
+    <div class="seg c"></div>
     <div class="cap bot"></div>
   </nav>
 
@@ -300,26 +340,27 @@
           private link.</p>
         <p class="purpose">Sign in with the Flag Bridge password to bring the fleet up.</p>
         <h2 class="eyebrow flowhead" id="flowhead">What happens next</h2>
-        <ol class="flow" aria-labelledby="flowhead">
-          <li data-state="now"><span class="n" aria-hidden="true">1</span>
+        <!-- THE CANONICAL SEQUENCE. Every visible ordinal on this page — the rail pills, the
+             card's "Step N of M" and the sweep pill — is stamped FROM this list at load, so a
+             future edit here moves them all and they cannot disagree the way they did on the
+             first render (rail said ACCESS 02 while this list said 1). -->
+        <ol class="flow" id="flow" aria-labelledby="flowhead">
+          <li data-step="signin" data-label="Sign in" data-state="now"><span class="n" aria-hidden="true">1</span>
             <span class="t"><b>Sign in.</b> You are here — the console password is the only thing
               between you and the fleet.</span></li>
-          <li data-state="next"><span class="n" aria-hidden="true">2</span>
+          <li data-step="dock" data-label="Dock" data-state="next"><span class="n" aria-hidden="true">2</span>
             <span class="t"><b>Dock your first ship.</b> Mint a Docking Code on that ship, then
               paste it into DOCK. Nothing is sent until you have checked its fingerprint.</span></li>
-          <li data-state="next"><span class="n" aria-hidden="true">3</span>
+          <li data-step="fleet" data-label="Fleet" data-state="next"><span class="n" aria-hidden="true">3</span>
             <span class="t"><b>Watch the fleet.</b> Every ship lands on one wall, ordered by what
               needs you first.</span></li>
         </ol>
-        <p class="hint">No ship docked yet? The wall walks you through it as soon as you are in —
-          the code comes from <code>bin/nostromo-dock.sh mint</code> on the ship, or its XO
-          window's DOCKING panel.</p>
       </section>
 
       <form class="card" id="f" novalidate aria-labelledby="cardtitle">
         <div class="cardhead">
           <h2 id="cardtitle">Sign in</h2>
-          <span class="step-of">Step 2 of 3</span>
+          <span class="step-of" id="stepof">Step 1 of 3</span>
         </div>
         <label class="lbl" for="p">Console password</label>
         <div class="field">
@@ -330,6 +371,16 @@
         <!-- reserved two-line region: notice (expired) or error (wrong password) — never shifts the layout -->
         <div class="msg" id="msg" role="status" aria-live="polite"></div>
       </form>
+
+      <div class="stripe">
+        <p class="hint">No ship docked yet? The wall walks you through it as soon as you are in —
+          the code comes from <code>bin/nostromo-dock.sh mint</code> on the ship, or its XO
+          window's DOCKING panel.</p>
+        <p class="facts">
+          <span><span class="k">Link</span> <span class="v linkstate2">Local</span></span>
+          <span><span class="k">Console</span> <span class="v hoststate2">&nbsp;</span></span>
+        </p>
+      </div>
     </div>
   </main>
 
@@ -347,6 +398,37 @@
     document.getElementById('linkstate').textContent = location.protocol === 'https:' ? 'TLS' : 'Local';
     // WHICH console you are signing into — useful the moment a fleet has more than one.
     document.getElementById('hoststate').textContent = location.host;
+    for (var el of document.querySelectorAll('.linkstate2')) el.textContent = location.protocol === 'https:' ? 'TLS' : 'Local';
+    for (var el2 of document.querySelectorAll('.hoststate2')) el2.textContent = location.host;
+
+    // ---- ONE canonical step sequence -------------------------------------------------
+    // The flow list (#flow) is the only place the sequence is written down. Every other
+    // visible ordinal is stamped from it here: the rail pill numerals + states, the card's
+    // "Step N of M", and the sweep pill. The first render shipped two numbering systems that
+    // disagreed on screen (card "Step 2 of 3" beside flow item "1. Sign in") because the rail
+    // and the flow shared a STATE vocabulary but not ORDINALS. Deriving them removes the class.
+    (function stampSteps() {
+      var flow = [].slice.call(document.querySelectorAll('#flow > li'));
+      if (!flow.length) return;
+      var current = 0;
+      flow.forEach(function (li, i) {
+        var ord = i + 1;
+        var n = li.querySelector('.n');
+        if (n) n.textContent = String(ord);
+        if (li.dataset.state === 'now') current = ord;
+        var pill = document.querySelector('.rail .pill[data-step="' + li.dataset.step + '"]');
+        if (pill) {
+          pill.dataset.state = li.dataset.state;
+          var ix = pill.querySelector('.ix');
+          if (ix) ix.textContent = (ord < 10 ? '0' : '') + ord;
+        }
+      });
+      var text = 'Step ' + current + ' of ' + flow.length;
+      var stepof = document.getElementById('stepof');
+      var swstep = document.getElementById('swstep');
+      if (stepof) stepof.textContent = text;
+      if (swstep) swstep.textContent = text;
+    })();
     function say(text, kind) { msg.textContent = text; msg.className = 'msg' + (kind ? ' ' + kind : ''); }
     // Session-expired notice — the CLIENT half of the 401 → /login?reason=expired&next=<path> redirect.
     if (params.get('reason') === 'expired') say('Session expired — sign in to continue', 'note');

@@ -84,9 +84,15 @@ test('L4 — there IS a first-run experience: what this is, what happens next, h
 
 test('L1/L3 — the canvas is composed: a two-column stage, centred, that folds to one column', () => {
   assert.ok(/<div class="stage">/.test(login), 'the welcome + card share one composed stage');
-  assert.ok(/\.stage\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1\.05fr\) minmax\(320px, 430px\)/.test(login),
+  assert.ok(/\.stage\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1\.05fr\) minmax\(320px, 460px\)/.test(login),
     'desktop: welcome column beside a bounded card column');
-  assert.ok(/\.stage\s*\{[^}]*max-width:\s*1080px/.test(login), 'the stage is capped so it stays a composition, not a stretch');
+  assert.ok(/\.stage\s*\{[^}]*max-width:\s*1240px/.test(login), 'the stage is capped so it stays a composition, not a stretch');
+  // the stripe closes the composition along the bottom AND carries the link facts at every
+  // width — below 900px the rail is hidden, so this is the only place a phone learns them.
+  assert.ok(/grid-template-areas:\s*"welcome card" "stripe stripe"/.test(login), 'a full-width stripe row closes the stage');
+  assert.ok(/<div class="stripe">/.test(login), 'the stripe is in the markup');
+  assert.ok(/class="v linkstate2"/.test(login) && /class="v hoststate2"/.test(login), 'the stripe carries the link + console facts');
+  assert.ok(/@media \(max-width: 1180px\)[^@]*grid-template-areas:\s*"welcome" "card" "stripe"/.test(login), 'the stripe still spans when folded');
   assert.ok(/main\s*\{[^}]*place-items:\s*center/.test(login), 'the stage is centred in the canvas');
   assert.ok(/@media \(max-width: 1180px\)[^@]*\.stage\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/.test(login),
     '≤1180 folds to a single column');
@@ -98,10 +104,12 @@ test('L5 — the rail pills are a real progress indicator (done / current / next
   const rail = /<nav class="rail"[\s\S]*?<\/nav>/.exec(login);
   assert.ok(rail, 'the rail is present');
   assert.ok(/<ol class="steps">/.test(rail[0]), 'the rail steps are an ordered list');
+  // On the login screen NO step is complete yet — the honest states are current + next. The
+  // `done` style stays defined because the stamper applies whatever state the flow list names.
   for (const st of ['done', 'now', 'next']) {
-    assert.ok(new RegExp(`data-state="${st}"`).test(rail[0]), `rail carries a ${st} step`);
     assert.ok(new RegExp(`\\.rail \\.pill\\[data-state="${st}"\\]\\s*\\{`).test(login), `${st} is styled distinctly`);
   }
+  assert.ok(/data-state="now"/.test(rail[0]) && /data-state="next"/.test(rail[0]), 'the rail shows a current step and steps still to come');
   // the SAME state vocabulary drives the accessible flow list, so the two can never disagree
   assert.ok(/\.flow li\[data-state="now"\]/.test(login), 'the flow list uses the same state vocabulary');
   assert.ok(/class="rail" aria-hidden="true"/.test(login), 'the rail stays a graphic echo (announced once, from the flow list)');
@@ -114,6 +122,54 @@ test('L6 — no undifferentiated LCARS mass: the rail blocks carry labels and li
     'the link value is computed from what the page can actually observe');
   assert.ok(/<div class="grow">Nostromo<\/div>/.test(login), 'the filler carries the wordmark instead of being empty mass');
   assert.ok(/\.rail \.grow\s*\{[^}]*writing-mode:\s*vertical-rl/.test(login), 'the filler reads as a vertical brand block');
+});
+
+test('ONE canonical sequence: the card ordinal, the flow list and the rail agree — and are derived', () => {
+  // The first render shipped TWO numbering systems that disagreed ON SCREEN: the card read
+  // "STEP 2 OF 3" beside a flow list whose first item was "1. Sign in", because the rail and
+  // the flow shared a state vocabulary but not ordinals. The mechanical gate passed that screen
+  // 8/8 and never saw it. This is the assertion that would have caught it.
+  const flowBlock = /<ol class="flow" id="flow"[^>]*>([\s\S]*?)<\/ol>/.exec(login);
+  assert.ok(flowBlock, 'the canonical flow list is identifiable (#flow)');
+  const items = [...flowBlock[1].matchAll(/<li\s+data-step="([a-z]+)"\s+data-label="([^"]+)"\s+data-state="(now|next|done)"/g)];
+  assert.ok(items.length >= 3, `the canonical sequence has >=3 steps (got ${items.length})`); // non-vacuity
+  const total = items.length;
+  const currentIndex = items.findIndex((m) => m[3] === 'now') + 1;
+  assert.ok(currentIndex > 0, 'exactly one step is the current one');
+
+  // (a) the card's ordinal EQUALS the flow list's current-step ordinal, and its total EQUALS
+  //     the number of steps — the two numbers the operator sees side by side.
+  const card = /<span class="step-of" id="stepof">Step (\d+) of (\d+)<\/span>/.exec(login);
+  assert.ok(card, 'the card states its step as "Step N of M"');
+  assert.equal(Number(card[1]), currentIndex, 'card ordinal == flow list current-step ordinal');
+  assert.equal(Number(card[2]), total, 'card total == number of steps in the canonical list');
+
+  // (b) the sweep pill says the same thing (it is visible at the same time on desktop).
+  const sweep = /<span class="swpill" id="swstep">Step (\d+) of (\d+)<\/span>/.exec(login);
+  assert.ok(sweep, 'the sweep pill states the step');
+  assert.equal(sweep[1], card[1], 'sweep ordinal == card ordinal');
+  assert.equal(sweep[2], card[2], 'sweep total == card total');
+
+  // (c) the rail mirrors the SAME steps in the SAME order with the SAME ordinals and labels.
+  const railBlock = /<ol class="steps">([\s\S]*?)<\/ol>/.exec(login);
+  assert.ok(railBlock, 'the rail steps list is identifiable');
+  const pills = [...railBlock[1].matchAll(/<li class="pill [^"]*" data-step="([a-z]+)" data-state="(now|next|done)">([^<]*)<span class="ix">(\d+)<\/span>/g)];
+  assert.equal(pills.length, total, `the rail has one pill per canonical step (got ${pills.length} of ${total})`);
+  items.forEach((it, i) => {
+    assert.equal(pills[i][1], it[1], `rail pill ${i + 1} is the same step key as flow item ${i + 1}`);
+    assert.equal(pills[i][2], it[3], `rail pill ${i + 1} carries the same state as flow item ${i + 1}`);
+    assert.equal(Number(pills[i][4]), i + 1, `rail pill ${i + 1} carries ordinal ${i + 1}`);
+    assert.equal(pills[i][3].trim(), it[2], `rail pill ${i + 1} label matches the flow's data-label`);
+  });
+
+  // (d) and the ordinals are DERIVED at runtime from the one list, so an edit to the flow moves
+  //     every visible number instead of leaving a second one behind.
+  assert.ok(/function stampSteps\(\)/.test(login), 'a stamper derives the ordinals');
+  assert.ok(/document\.querySelectorAll\('#flow > li'\)/.test(login), 'the stamper reads the canonical list');
+  for (const target of ["querySelector\\('\\.rail \\.pill\\[data-step=", "getElementById\\('stepof'\\)", "getElementById\\('swstep'\\)"]) {
+    assert.ok(new RegExp(target).test(login), `the stamper writes ${target}`);
+  }
+  assert.ok(/pill\.dataset\.state = li\.dataset\.state/.test(login), 'the stamper copies state from the canonical list to the rail');
 });
 
 test('the password field: show/hide toggle with state, autofocus, a primary pill, 44px targets', () => {
