@@ -89,6 +89,84 @@ def main() -> int:
     for inst in sweep["instances"]:
         by_tag[inst.get("project") or "(untagged)"].append(inst)
 
+    # PER-INSTANCE, when the account has resource-level Cost Explorer enabled. This is the
+    # defensible granularity: an actual billed figure per instance id, not instance-type
+    # arithmetic. It is NOT always available (resource-level data is an opt-in that costs
+    # extra and only covers ~14 days), so the report records WHICH granularity it used
+    # rather than quietly degrading to tag-level and presenting it as per-instance.
+    per_instance, granularity = {}, "tag-level (resource-level Cost Explorer unavailable)"
+    try:
+        vols = {}
+        for inst in sweep["instances"]:
+            if inst.get("project"):
+                v = aws_json(["ec2", "describe-volumes", "--region", inst["region"],
+                              "--filters", f"Name=attachment.instance-id,Values={inst['instance_id']}",
+                              "--query", "Volumes[].VolumeId"], timeout=90)
+                vols[inst["instance_id"]] = v or []
+        res = collections.defaultdict(dict)
+        for svc in ("Amazon Elastic Compute Cloud - Compute", "EC2 - Other"):
+            data = aws_json([
+                "ce", "get-cost-and-usage-with-resources",
+                "--time-period", f"Start={start.isoformat()},End={end.isoformat()}",
+                "--granularity", "DAILY", "--metrics", "UnblendedCost",
+                "--filter", json.dumps({"Dimensions": {"Key": "SERVICE", "Values": [svc]}}),
+                "--group-by", "Type=DIMENSION,Key=RESOURCE_ID",
+            ], timeout=300)
+            for period in data.get("ResultsByTime", []):
+                day = period["TimePeriod"]["Start"][:10]
+                for grp in period.get("Groups", []):
+                    rid = grp["Keys"][0]
+                    res[rid][day] = res[rid].get(day, 0.0) + float(grp["Metrics"]["UnblendedCost"]["Amount"])
+        month_start = end.replace(day=1).isoformat()
+
+        def stats(series):
+            mtd = sum(v for k, v in series.items() if k >= month_start)
+            last = sorted(series.items())[-7:]
+            return mtd, (sum(v for _, v in last) / len(last) if last else 0.0)
+
+        for inst in sweep["instances"]:
+            if not inst.get("project"):
+                continue
+            iid = inst["instance_id"]
+            cm, cr = stats(res.get(iid, {}))
+            om = orr = 0.0
+            for vol in vols.get(iid, []):
+                a_, b_ = stats(res.get(vol, {}))
+                om += a_; orr += b_
+            per_instance[iid] = {
+                "instance_id": iid, "instance_type": inst["instance_type"],
+                "region": inst["region"], "project": inst["project"],
+                "name": inst.get("name"), "launch_time": inst.get("launch_time"),
+                "mtd_usd": round(cm + om, 2),
+                "usd_per_day": round(cr + orr, 4),
+                "usd_per_month": round((cr + orr) * DAYS_IN_MONTH, 2),
+                "compute_usd_per_day": round(cr, 4), "ebs_usd_per_day": round(orr, 4),
+                "volumes": vols.get(iid, []),
+            }
+        if per_instance:
+            granularity = "per-instance (resource-level Cost Explorer), compute + attached EBS"
+    except Exception as exc:  # noqa: BLE001 — degrade LOUDLY to tag-level, never silently
+        granularity = f"tag-level — per-instance unavailable: {type(exc).__name__}: {str(exc)[:120]}"
+
+    # Does anything DISCOUNT these? Unblended cost is only equal to recoverable spend if no
+    # Reserved Instance or Savings Plan is covering the usage — otherwise terminating an
+    # instance stops the usage but not the commitment, and the "saving" is imaginary.
+    coverage = {"reserved_instances": None, "savings_plans": None, "purchase_types": {}}
+    try:
+        pt = aws_json([
+            "ce", "get-cost-and-usage",
+            "--time-period", f"Start={start.isoformat()},End={end.isoformat()}",
+            "--granularity", "MONTHLY", "--metrics", "UnblendedCost",
+            "--group-by", "Type=DIMENSION,Key=PURCHASE_TYPE",
+        ])
+        agg = collections.defaultdict(float)
+        for period in pt.get("ResultsByTime", []):
+            for grp in period.get("Groups", []):
+                agg[grp["Keys"][0]] += float(grp["Metrics"]["UnblendedCost"]["Amount"])
+        coverage["purchase_types"] = {k: round(v, 2) for k, v in agg.items() if v > 0.01}
+    except Exception:  # noqa: BLE001
+        pass
+
     rows = []
     for tag, total in per_tag.items():
         if total < 0.005:
@@ -121,6 +199,9 @@ def main() -> int:
         "untagged_standing_infra_usd_per_month": infra_mo,
         "account_total_usd_per_month": round(fleet_mo + infra_mo, 2),
         "by_project": rows,
+        "cost_granularity": granularity,
+        "per_instance": sorted(per_instance.values(), key=lambda r: -r["usd_per_month"]),
+        "discount_coverage": coverage,
         "currency": "USD",
         "read_only": True,
         "method": "EC2 describe (what runs) joined to Cost Explorer UnblendedCost by the "
@@ -141,6 +222,19 @@ def main() -> int:
     print(f"  PLAN-TAGGED (the fleet's own spend)        ${fleet_mo:>10,.2f}/mo")
     print(f"  UNTAGGED standing infrastructure          ${infra_mo:>10,.2f}/mo")
     print(f"  ACCOUNT TOTAL                             ${fleet_mo + infra_mo:>10,.2f}/mo")
+    if per_instance:
+        print(f"\nPER-INSTANCE (plan-tagged) — {granularity}")
+        print(f"  {'INSTANCE':<21}{'TYPE':<13}{'MTD $':>9}{'$/mo':>10}  NAME")
+        for r in sorted(per_instance.values(), key=lambda r: -r["usd_per_month"]):
+            print(f"  {r['instance_id']:<21}{r['instance_type']:<13}{r['mtd_usd']:>9.2f}"
+                  f"{r['usd_per_month']:>10.2f}  {str(r['name'])[:34]}")
+        pt = coverage.get("purchase_types") or {}
+        print(f"  purchase types over the window: {pt or 'unknown'}")
+        if set(pt) - {"On Demand Instances"}:
+            print("  NOTE: a non-on-demand purchase type is present — unblended cost may NOT "
+                  "equal recoverable spend.")
+    else:
+        print(f"\nPER-INSTANCE: NOT AVAILABLE — {granularity}")
     print(f"\nwrote {out}")
     return 0
 
