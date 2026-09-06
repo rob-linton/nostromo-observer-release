@@ -27,6 +27,15 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 
+# Was the caller explicit about the target? Captured BEFORE defaulting, because the
+# unit subject depends on it: every other knob's default describes the live console
+# AS A TARGET, but a unit name is host-global. A rehearsal that points URL/HOME at a
+# rig and leaves FLAGBRIDGE_UNIT unset must NOT have the unit silently stay aimed at
+# the operator's box — that mixes live-host data into a rig verdict.
+URL_EXPLICIT=0; [ -n "${FLAGBRIDGE_URL:-}" ] && URL_EXPLICIT=1
+HOME_EXPLICIT=0; [ -n "${FLAGBRIDGE_HOME:-}" ] && HOME_EXPLICIT=1
+UNIT_EXPLICIT=0; [ -n "${FLAGBRIDGE_UNIT:-}" ] && UNIT_EXPLICIT=1
+
 URL="${FLAGBRIDGE_URL:-https://127.0.0.1:8930}"
 UNIT="${FLAGBRIDGE_UNIT:-nostromo-flagbridge}"
 INSTALLED="${FLAGBRIDGE_INSTALLED:-/usr/local/bin/nostromo-flagbridge}"
@@ -58,6 +67,21 @@ hdr()    { printf '\n=== %s ===\n' "$1"; }
 # ---- helpers ---------------------------------------------------------------
 
 sha_of() { [ -f "$1" ] && sha256sum "$1" 2>/dev/null | awk '{print $1}' || echo ""; }
+
+# Which systemd unit — if any — is the SUBJECT of this run? Pure function of the
+# three "was it explicit" flags plus systemd's availability, so the selftest can
+# exercise every branch without a systemd on the box.
+#   explicit   the caller named a unit; that IS the declared subject
+#   default    nothing was overridden, so the target is the live console and the
+#              default unit really does describe it
+#   n/a        the target was pointed elsewhere (a rig) but no unit was named —
+#              this host's unit is NOT the subject and must not be read
+#   nosystemd  no systemctl here at all
+unit_subject() { # $1 unit_explicit  $2 url_explicit  $3 home_explicit  $4 have_systemctl
+  [ "$4" = "1" ] || { echo nosystemd; return; }
+  [ "$1" = "1" ] && { echo explicit; return; }
+  if [ "$2" = "1" ] || [ "$3" = "1" ]; then echo "n/a"; else echo default; fi
+}
 
 # jq is not guaranteed on the box; python3 is (the whole fleet relies on it).
 pyjson() { python3 -c "$1" 2>/dev/null; }
@@ -250,9 +274,36 @@ postflight() {
   done
   if [ "$code" = "200" ]; then
     c_ok "service is back: /healthz 200 after ${waited}s"
-    if command -v systemctl >/dev/null 2>&1; then
-      c_info "unit: $(systemctl is-active "$UNIT" 2>/dev/null), since $(systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null)"
-    fi
+    # The unit must be the SUBJECT of this run, not merely a unit that exists on this
+    # host. Reading the live unit during a rig rehearsal mixes host data into the
+    # verdict — the same "checked a different subject than the one under test" class
+    # this gate exists to catch.
+    local have_sc=0; command -v systemctl >/dev/null 2>&1 && have_sc=1
+    case "$(unit_subject "$UNIT_EXPLICIT" "$URL_EXPLICIT" "$HOME_EXPLICIT" "$have_sc")" in
+      nosystemd)
+        c_info "no systemctl on this host — unit state not applicable"
+        ;;
+      "n/a")
+        c_info "unit check NOT APPLICABLE: the target is $URL (set explicitly) and no FLAGBRIDGE_UNIT names a unit for it — this host's '$UNIT' is NOT the subject, so it is not read"
+        ;;
+      explicit|default)
+        local load act since
+        load="$(systemctl show "$UNIT" -p LoadState --value 2>/dev/null)"
+        if [ "$load" != "loaded" ]; then
+          # Non-vacuity: a named subject we cannot find is a FAILURE, not a whisper.
+          # This previously printed "inactive" and passed.
+          c_bad "unit '$UNIT' is not loaded on this host (LoadState=${load:-unknown}) — the subject of this run cannot be identified"
+        else
+          act="$(systemctl is-active "$UNIT" 2>/dev/null)"
+          since="$(systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null)"
+          if [ "$act" = "active" ]; then
+            c_ok "unit '$UNIT' is active (since $since)"
+          else
+            c_bad "unit '$UNIT' is $act — it answered /healthz but its unit is not active"
+          fi
+        fi
+        ;;
+    esac
   else
     c_bad "service did NOT come back within ${HEALTH_TIMEOUT}s (/healthz -> ${code:-no response})"
     summary postflight; return
@@ -397,6 +448,26 @@ selftest() {
 
   out="$(ships_unpaired '[{"instance_id":"iid-A","health":"unpaired"},{"instance_id":"iid-B","health":"online"}]')"
   [ "$out" = "iid-A" ] && c_ok "ships_unpaired: a de-authenticated ship is named ($out)" || c_bad "ships_unpaired missed one (got '$out')"
+
+  # HERMETICITY: the unit subject must follow the target. A rehearsal that points the
+  # URL/HOME at a rig and names no unit must NOT read this host's unit — that is how a
+  # rig run printed the live console's "active since 21:21:19" into its verdict.
+  #                          unit_x url_x home_x systemctl
+  [ "$(unit_subject 0 0 0 1)" = "default" ] \
+    && c_ok "unit_subject: nothing overridden -> the live unit IS the subject" \
+    || c_bad "unit_subject: default target should resolve to 'default'"
+  [ "$(unit_subject 0 1 0 1)" = "n/a" ] \
+    && c_ok "unit_subject: rig URL, no unit named -> NOT APPLICABLE (host unit not read)" \
+    || c_bad "unit_subject: a rig URL must never fall back to this host's unit"
+  [ "$(unit_subject 0 0 1 1)" = "n/a" ] \
+    && c_ok "unit_subject: rig FLAGBRIDGE_HOME, no unit named -> NOT APPLICABLE" \
+    || c_bad "unit_subject: a rig dir must never fall back to this host's unit"
+  [ "$(unit_subject 1 1 1 1)" = "explicit" ] \
+    && c_ok "unit_subject: an explicitly named unit is the declared subject" \
+    || c_bad "unit_subject: an explicit unit must be honoured"
+  [ "$(unit_subject 1 1 1 0)" = "nosystemd" ] \
+    && c_ok "unit_subject: no systemctl -> not applicable, never a guess" \
+    || c_bad "unit_subject: absent systemd must be reported, not assumed"
 
   # The peers-in-binary probe must distinguish a binary that has the string from
   # one that does not — otherwise the whole gate is vacuous.
