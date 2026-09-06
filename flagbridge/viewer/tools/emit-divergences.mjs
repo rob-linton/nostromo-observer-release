@@ -58,11 +58,13 @@ if (!existsSync(outDir) || !statSync(outDir).isDirectory()) {
 }
 
 const htmlPath = join(VIEWER, 'index.html');
-let html;
+let html, appJs, nk1;
 try {
   html = readFileSync(htmlPath, 'utf8');
+  appJs = readFileSync(join(VIEWER, 'assets', 'app.js'), 'utf8');
+  nk1 = readFileSync(join(VIEWER, 'assets', 'nk1.mjs'), 'utf8');
 } catch (e) {
-  process.stderr.write(`cannot read ${htmlPath}: ${e.message}\n`);
+  process.stderr.write(`cannot read a viewer source: ${e.message}\n`);
   process.exit(2);
 }
 
@@ -78,6 +80,8 @@ const rule = (selector) => {
 const ITEMS = [
   {
     id: 'severity-chip',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'quiet inline text, no pill box (mockup .qhead .sev)',
     verify: () => {
@@ -87,6 +91,8 @@ const ITEMS = [
   },
   {
     id: 'flag-bridge-tag',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'plain tracked text beside the wordmark, not a bordered box (mockup .sweep .tag)',
     verify: () => {
@@ -96,6 +102,8 @@ const ITEMS = [
   },
   {
     id: 'option-label-typography',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'option LABELS in the display face, uppercase; the effect line stays body face (mockup .opt .ol / .od)',
     verify: () => {
@@ -105,6 +113,8 @@ const ITEMS = [
   },
   {
     id: 'severity-band',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'severity-coloured header band; .sev takes its colour FROM the band (mockup .qhead / .qcard.high .qhead)',
     verify: () => {
@@ -119,6 +129,8 @@ const ITEMS = [
   },
   {
     id: 'answer-pill',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'ANSWER is the mockup pill: --ok fill, display face, uppercase (mockup .qact .ans)',
     verify: () => {
@@ -128,6 +140,8 @@ const ITEMS = [
   },
   {
     id: 'answer-row-stacking',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'the ANSWER button and its ack hint sit in a ROW; .qact now overrides .qopts{flex-direction:column} (mockup .qact)',
     verify: () => {
@@ -137,6 +151,8 @@ const ITEMS = [
   },
   {
     id: 'recommended-option-weight',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'the recommended option keeps its siblings background and is marked by a 4px inset bar (mockup .opt.rec)',
     verify: () => {
@@ -146,6 +162,8 @@ const ITEMS = [
   },
   {
     id: 'qcard-border-lcars',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'under LCARS the card carries no border at all, as the mockup has it; the hairline stays for crt/light/dark',
     verify: () => {
@@ -155,6 +173,8 @@ const ITEMS = [
   },
   {
     id: 'qcard-top-rule',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'closed',
     note: 'the 2px accent top rule is gone — it competed with the filled band (mockup .qcard has no border)',
     verify: () => {
@@ -165,22 +185,86 @@ const ITEMS = [
   // ---- held open by OPERATOR DECISION, not by oversight. These must not block MET. ----
   {
     id: 'question-body-case',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'by_decision',
     note: 'the mockup uppercases the question; we keep sentence case. Uppercase removes the word-shape cues that carry long prose, and the question is what the operator acts on. Controller agreed 2026-09-07.',
     verify: () => !/\.qtext\{[^}]*text-transform:uppercase/.test(html),
   },
   {
     id: 'card-status-vocabulary',
+    surface: 'wall-sweep-rail-inbox',
+    kind: 'fidelity',
     state: 'by_decision',
     note: 'live has an ACTIVE state the mockup does not; the mockup has PLAN COMPLETE / AWAITING PLAN wording. A product decision for the operator, not a fidelity gap — no mechanical form.',
     verify: null,
+  },
+  // ================= ROUND 6 — the drill-in + DOCK surface =================
+  // Rounds 1-5 never examined these. Driving the dock flow (paste -> VERIFY) was what made
+  // them decidable rather than guessed; one candidate divergence died that way (see below).
+  {
+    id: 'dock-button-names-ship',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'closed',
+    note: 'the mockup reads "VERIFIED — DOCK RIPLEY". Live does too — my first probe set the nickname AFTER VERIFY, and the label is computed inside the verify handler, so it had already rendered. Re-driven in the right order it reads "✓ VERIFIED — DOCK RIPLEY". A probe artefact, not a divergence.',
+    verify: () => /DOCK\$\{who \? ' ' \+ who\.toUpperCase\(\) : ''\}/.test(appJs),
+  },
+  {
+    id: 'dock-meta-order-and-pin-label',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'open',
+    note: 'mockup: "scope control · endpoint 10.0.0.12:8921 · pin <words>". Live: "endpoint … · scope … · <words>" — same three facts, different order, and the fingerprint words carry no "pin" label.',
+    verify: () => /dockMeta\.textContent = `scope /.test(appJs) && /· pin \$\{/.test(appJs),
+  },
+  {
+    id: 'dock-identity-fields-side-by-side',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'open',
+    note: 'mockup puts NICKNAME and ENDPOINT in one row; live stacks them (nickname above, endpoint inside the verified panel).',
+    verify: () => /dock-idrow/.test(html),
+  },
+  {
+    id: 'dock-code-shown-in-full',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'open',
+    note: 'the mockup shows the pasted code truncated ("nk1_R9x…c2f7"); live leaves the whole live credential on screen. Cosmetic in the mockup, but a Docking Code IS the credential, so the truncation is worth having.',
+    verify: () => /elideCode|truncateCode|maskDockCode/.test(appJs),
+  },
+  {
+    id: 'dock-fingerprint-word-count',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'mockup_stale',
+    note: 'the mockup prints three words ("r1ver · anchor · delta"); the real phrase is FIVE, from the first 5 bytes of sha256(SPKI) — live prints five and is CORRECT. The mockup is the stale artefact; nothing to change in the console.',
+    verify: () => /fingerprintPhrase/.test(nk1) && /preview\.phrase/.test(appJs),
+  },
+  {
+    id: 'inbox-cap-plus-n-more',
+    surface: 'drill-in-and-dock',
+    kind: 'coverage',
+    backlog: 'P2',
+    state: 'open',
+    note: 'the mockup caps the inbox at 5 cards and adds a "+N MORE" dense strip; live renders every card. The design README tracks this as a P2 backlog row — scheduled, not missed, but still a difference the operator would see.',
+    verify: () => /qmore|\+\$\{[^}]*\} more/i.test(appJs),
+  },
+  {
+    id: 'drill-multi-pane-grid',
+    surface: 'drill-in-and-dock',
+    kind: 'fidelity',
+    state: 'mockup_stale',
+    note: 'the mockup draws ONE live-feed panel; live renders a selectable 1|2|3|4 tile grid (OP-7 bridge parity, driven and confirmed). Live is a superset — the mockup does not depict the capability.',
+    verify: () => /function setGridCols/.test(appJs),
   },
 ];
 
 // ---- enforce: every declared state must agree with the tree -------------------------------
 const problems = [];
 for (const it of ITEMS) {
-  if (!['open', 'closed', 'by_decision'].includes(it.state)) {
+  if (!['open', 'closed', 'by_decision', 'mockup_stale'].includes(it.state)) {
     problems.push(`${it.id}: unknown state "${it.state}"`);
     continue;
   }
@@ -198,6 +282,9 @@ for (const it of ITEMS) {
   if (it.state === 'closed' && !ok) problems.push(`${it.id}: declared CLOSED but the tree does not show it — refusing to under-count 'open'`);
   if (it.state === 'open' && ok) problems.push(`${it.id}: declared OPEN but the tree already shows it closed — the register is stale`);
   if (it.state === 'by_decision' && !ok) problems.push(`${it.id}: held by_decision, but the tree no longer matches that decision`);
+  // `mockup_stale` says the MOCKUP is the wrong artefact and LIVE is right, so live must still
+  // be in the state we claim — otherwise the label is just an excuse for a divergence.
+  if (it.state === 'mockup_stale' && !ok) problems.push(`${it.id}: called mockup_stale, but live is not in the state that claim rests on`);
 }
 
 if (problems.length) {
@@ -210,6 +297,18 @@ if (problems.length) {
 
 // ---- counts are DERIVED from the register, never typed ------------------------------------
 const count = (s) => ITEMS.filter((i) => i.state === s).length;
+// PER-SURFACE breakdown. A single `open` spanning two surfaces is how "it matches" became
+// untrue before: rounds 1-5 covered the wall/sweep/rail/inbox, round 6 the drill-in and DOCK.
+// Within a surface, FIDELITY (does what is built match?) and COVERAGE (is what the design
+// specifies built at all?) are counted apart, because they are different questions and only
+// the first one converged.
+const surfaces = {};
+for (const it of ITEMS) {
+  const s = (surfaces[it.surface] ||= { open: 0, open_fidelity: 0, open_coverage: 0, closed: 0, by_decision: 0, mockup_stale: 0 });
+  s[it.state] += 1;
+  if (it.state === 'open') s[it.kind === 'coverage' ? 'open_coverage' : 'open_fidelity'] += 1;
+}
+for (const s of Object.values(surfaces)) s.fidelity_converged = s.open_fidelity === 0;
 let commit = arg('--commit');
 if (!commit) {
   try {
@@ -223,12 +322,16 @@ const payload = {
   round,
   commit,
   generated_at: new Date().toISOString(),
+  // `open` is the field bin/check-mockup-parity-live.py reads. It is the TOTAL across surfaces
+  // and both kinds: an unbuilt design row is as much "they do not match yet" as a wrong colour.
   open: count('open'),
   closed: count('closed'),
   by_decision: count('by_decision'),
+  mockup_stale: count('mockup_stale'),
+  surfaces,
   emitted_by: 'flagbridge/viewer/tools/emit-divergences.mjs',
   verified_against: 'flagbridge/viewer/index.html',
-  items: ITEMS.map(({ id, state, note }) => ({ id, state, note })),
+  items: ITEMS.map(({ id, surface, kind, state, note, backlog }) => ({ id, surface, kind, state, note, ...(backlog ? { backlog } : {}) })),
 };
 
 const dest = join(outDir, 'divergences.json');
