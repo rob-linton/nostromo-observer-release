@@ -89,7 +89,7 @@ const OUT = process.env.FLAGBRIDGE_GATE_OUT || join(REPO, 'reports', 'orchestrat
 
 const WIDTHS = [1680, 1180, 900, 625, 390];
 const THEMES = ['lcars', 'crt'];
-const STATES = ['empty', 'populated'];
+const STATES = ['empty', 'populated', 'unknown'];
 const MAX_OFFENDERS = 10;
 
 // MOCKUP FIDELITY — the operator's standing directive is "make production look like the
@@ -299,8 +299,17 @@ async function launchChrome(bin, port, userDataDir, extra = []) {
  *  something to truncate — the detector's subject set must not be vacuous by construction.
  *  The ship detail mirrors server.rs `ship_detail()` (identity/roster/summary/activity) so
  *  the drill-in renders and its crew rows, control bar and feeds get scanned too. */
-function syntheticFleet(populated) {
-  if (!populated) return { fleet: { ships: [] }, questions: { open_badge: 0, questions: [] }, ship: null };
+function syntheticFleet(state) {
+  const populated = state !== 'empty';
+  // THE UNKNOWN-INBOX STATE. Until 2026-09-07 this fixture only ever emitted a KNOWN count
+  // (`open_questions` on every ship, `open_badge` on the payload), so the gate never once
+  // exercised the path the operator's incident actually took: a console that cannot read a
+  // ship's inbox must say so, not print a confident number. Shapes below mirror
+  // flagbridge/src/server.rs `questions_snapshot()` (:1645-1668) and the ship fields
+  // app.js:242-244 reads — copied from the server, not invented, so the fixture cannot
+  // drift into testing a payload the console will never see.
+  const unknownState = state === 'unknown';
+  if (!populated) return { fleet: { ships: [] }, questions: { open_badge: 0, open_badge_known: true, unknown: false, questions: [] }, ship: null };
   const ship = (i, callsign, health, state, extra = {}) => ({
     instance_id: `iid-${callsign.toLowerCase()}-${i}`,
     callsign,
@@ -326,6 +335,12 @@ function syntheticFleet(populated) {
     ship(4, 'ASH', 'dark', 'NONE', { plan: null, dod: null, steps: null }),
     ship(5, 'PARKER', 'online', 'NONE'),
   ];
+  // In the unknown state two ships cannot be read: their count is NOT known, and one of
+  // them carries a last-known figure so the card's "(last known N)" arm is exercised too.
+  if (unknownState) {
+    ships[2] = { ...ships[2], open_questions_known: false, inbox_state: 'unknown', open_questions_last_known: 3 };
+    ships[4] = { ...ships[4], open_questions_known: false, inbox_state: 'unknown' };
+  }
   const now = Date.now();
   const questions = [
     {
@@ -379,7 +394,50 @@ function syntheticFleet(populated) {
     activity: [{ label: 'w1', seq: 1, text: 'cargo test green', ts: now - 60000 }],
     bus: [],
   };
-  return { fleet: { ships }, questions: { open_badge: 2, questions }, ship: shipDetail };
+  // The questions payload, mirroring server.rs questions_snapshot(). In the unknown state
+  // `open_badge` stays a LOWER BOUND (2 received) while two ships are unreadable, so
+  // `open_badge_known:false` / `unknown:true` are what make the badge honest.
+  const qPayload = unknownState
+    ? {
+        open_badge: 2, open_badge_received: 2, open_badge_known: false, unknown: true,
+        unreachable: 2, badge_state: 'unknown', ships_total: ships.length, ships_unreadable: 2,
+        unknown_ships: ['iid-ripley-2', 'iid-ash-4'], alerts: [], pending_answers: [], questions,
+      }
+    : {
+        open_badge: 2, open_badge_received: 2, open_badge_known: true, unknown: false,
+        unreachable: 0, badge_state: 'live', ships_total: ships.length, ships_unreadable: 0,
+        unknown_ships: [], alerts: [], pending_answers: [], questions,
+      };
+  return { fleet: { ships }, questions: qPayload, ship: shipDetail };
+}
+
+/** IN-PAGE: the console must render "cannot see" DIFFERENTLY from "none pending" — the
+ *  operator's incident. Asserted as BOTH HALVES across two states, which is what makes it
+ *  non-vacuous: a console that always printed a bare number fails the `unknown` half, and
+ *  one that always printed the `N+?` form fails the `populated` half. No degenerate
+ *  renderer satisfies both. Anchors: app.js:1609-1628 (badge) and :314-318 (card qbadge). */
+function inboxUnknownScript(ctx) {
+  const { state } = ctx;
+  const out = [];
+  const add = (id, pass, detail) => out.push({ id, pass: !!pass, detail: String(detail ?? '') });
+  const count = document.getElementById('inboxcount');
+  const pill = document.getElementById('inboxpill');
+  const txt = count ? (count.textContent || '').trim() : '';
+  const pillUnknown = !!pill && pill.classList.contains('unknown');
+  const cardsUnknown = document.querySelectorAll('#wall .ship .qbadge.unknown').length;
+  const cardsConfident = document.querySelectorAll('#wall .ship .qbadge:not(.unknown)').length;
+  if (state === 'unknown') {
+    add('inbox_unknown_badge_not_a_confident_number', /^\d+\+\?$/.test(txt), `#inboxcount="${txt}" (want the N+? form, never a bare count)`);
+    add('inbox_unknown_pill_marked', pillUnknown && !!pill && !pill.hidden, `pill .unknown=${pillUnknown} hidden=${pill ? pill.hidden : 'no pill'}`);
+    add('inbox_unknown_card_badge', cardsUnknown > 0, `${cardsUnknown} card(s) show "⚑ ?" for an unreadable inbox`);
+    add('inbox_unknown_title_explains', !!pill && /unknown|unreadable/i.test(pill.getAttribute('title') || ''), `pill title="${(pill && pill.getAttribute('title')) || ''}"`);
+  } else if (state === 'populated') {
+    // The other half: when every ship IS readable the console must commit to a number.
+    add('inbox_known_badge_is_a_number', /^\d+$/.test(txt), `#inboxcount="${txt}" (want a bare count when the total is known)`);
+    add('inbox_known_pill_not_marked', !pillUnknown, `pill .unknown=${pillUnknown} (must be false when every ship is readable)`);
+    add('inbox_known_no_unknown_cards', cardsUnknown === 0 && cardsConfident > 0, `${cardsUnknown} unknown card badge(s), ${cardsConfident} confident`);
+  }
+  return out;
 }
 
 /** Installed via Page.addScriptToEvaluateOnNewDocument BEFORE app.js runs: a fetch
@@ -1309,7 +1367,7 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
 
     // ---- CONSOLE: state × theme × width ----
     for (const state of STATES) {
-      const payloads = syntheticFleet(state === 'populated');
+      const payloads = syntheticFleet(state);
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
       const { sessionId: S } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
       await browser.send('Page.enable', {}, S);
@@ -1317,10 +1375,15 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
       await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScript.toString()})(${JSON.stringify(payloads)})` }, S);
       await metrics(S, 1680);
       await navigate(browser, S, `${BASE}/`);
-      const ready = state === 'populated' ? "document.querySelectorAll('#wall .ship').length===6 && document.querySelectorAll('#qlist .qcard').length===2" : "!!document.querySelector('#wall .wall-empty')";
+      const ready =
+        state === 'populated'
+          ? "document.querySelectorAll('#wall .ship').length===6 && document.querySelectorAll('#qlist .qcard').length===2"
+          : state === 'unknown'
+            ? "document.querySelectorAll('#wall .ship').length===6 && !!document.getElementById('inboxcount')"
+            : "!!document.querySelector('#wall .wall-empty')";
       await waitFor(browser, S, `!!window.__gateInstalled && (${ready})`, 15000, `${state}: first render`, "({installed:!!window.__gateInstalled,ships:document.querySelectorAll('#wall .ship').length,questions:document.querySelectorAll('#qlist .qcard').length,hero:!!document.querySelector('#wall .wall-empty')})");
       let drill = null;
-      if (state === 'populated') {
+      if (state !== 'empty') {
         // Select the first ship so the drill-in (crew rows, control bar, feeds) renders and
         // is scanned too. Non-fatal: a partial render still widens the scanned surface.
         await evalIn(browser, S, "(()=>{const b=document.querySelector('#wall .ship'); if(b) b.click(); return !!b})()");
@@ -1353,7 +1416,13 @@ async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
           if (state === 'populated' && SUPERSET_WIDTHS.includes(width)) {
             sup = await evalIn(browser, S, `(${supersetScript.toString()})(${JSON.stringify({ fixtures: bridge, width })})`);
           }
-          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme), ...(fid ? fidelityChecks(fid) : []), ...(sup ? supersetChecks(sup, bridgeUnwired) : [])], theme);
+          // The unknown-vs-known inbox badge: structural, so run it once per state at a
+          // single theme+width rather than in every cell.
+          let inboxUx = [];
+          if (theme === 'lcars' && width === 1680 && state !== 'empty') {
+            inboxUx = await evalIn(browser, S, `(${inboxUnknownScript.toString()})(${JSON.stringify({ state })})`);
+          }
+          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme), ...(fid ? fidelityChecks(fid) : []), ...(sup ? supersetChecks(sup, bridgeUnwired) : []), ...inboxUx], theme);
           await shot(S, `after-${width}-${state}-${theme}.png`);
           record({ width, theme, state, drill, checks, overflow: overflowBlock(o, width), fidelity: fid, superset: sup });
         }
