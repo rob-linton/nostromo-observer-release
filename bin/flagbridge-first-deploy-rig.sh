@@ -312,10 +312,9 @@ report_unit_fidelity() {
   c_info "    permission behaviour that depends on being uid 'flag', are untested here."
   c_info "  - After/Wants=network-online.target, WantedBy=multi-user.target : system-scope"
   c_info "    targets. Boot ordering and enable-on-boot are untested here."
-  c_info "  - The deploy gate's own unit-identity check (#384) reads SYSTEM scope, so it"
-  c_info "    cannot see a user unit. The rig hands it no unit name (the gate then correctly"
-  c_info "    skips), and checks is-active itself — but that gate CHECK runs for the first"
-  c_info "    time on the operator's box."
+  c_info "  (The gate's unit-identity check is NO LONGER on this list: since #392 the scope"
+  c_info "   travels with the unit, so the rig names its own user unit and the gate asserts"
+  c_info "   it directly.)"
   c_info "  - The live unit's WorkingDirectory=/home/reviewer and EnvironmentFile under"
   c_info "    /home/reviewer/.nostromo-flag-review are mirrored in shape but not in path or ownership."
   [ "$mismatches" -eq 0 ] && return 0
@@ -437,7 +436,8 @@ deploy_env() {
   FLAGBRIDGE_SHIP_BROKER="https://127.0.0.1:$SHIP_PORT" \
   FLAGBRIDGE_NICKNAME="RIGSHIP" \
   FLAGBRIDGE_ENDPOINT="${RIG_ENDPOINT_OVERRIDE:-}" \
-  FLAGBRIDGE_GATE_UNIT="" \
+  FLAGBRIDGE_GATE_UNIT="$UNIT" \
+  FLAGBRIDGE_SYSTEMCTL="systemctl --user" \
   "$@"
 }
 
@@ -540,13 +540,16 @@ rig_first_deploy() {
   # user-scope — so the rig hands it no unit name and the gate correctly declines to read a
   # same-named system unit that is NOT the subject. Assert that the skip happened FOR THAT
   # REASON, then cover the property the gate would have covered, directly.
-  [ "$(grep -c 'unit check NOT APPLICABLE' "$ROOT/deploy.log")" -ge 1 ] \
-    && c_ok "the gate declined to read a system unit that is not this run's subject" \
-    || c_bad "the gate's unit check did not take its not-applicable branch — it may have read the WRONG unit"
-  local act; act="$(systemctl --user is-active "$UNIT" 2>/dev/null)"
-  [ "$act" = "active" ] \
-    && c_ok "and the rig checks the unit itself instead: $UNIT is active (user scope)" \
-    || c_bad "the rig's own unit check says $UNIT is '$act'"
+  # Since #392 the gate can be told WHICH systemctl reaches the subject, so the rig now
+  # names its own user unit instead of passing an empty name to make the check stand down.
+  # That closes a limit this rig previously had to declare: the gate's unit-identity check
+  # is now exercised here rather than running for the first time on the operator's box.
+  [ "$(grep -c "unit '$UNIT' is active under 'systemctl --user'" "$ROOT/deploy.log")" -ge 1 ] \
+    && c_ok "the GATE identified and asserted the rig's own unit (user scope, via #392)" \
+    || c_bad "the gate did not assert the rig's unit — check FLAGBRIDGE_SYSTEMCTL plumbing"
+  [ "$(grep -c 'unit check NOT APPLICABLE' "$ROOT/deploy.log")" -eq 0 ] \
+    && c_ok "and it did NOT fall back to skipping the check" \
+    || c_bad "the gate skipped the unit check even though a unit and scope were named"
 
   local isha bsha mode n
   isha="$(sha256sum "$ROOT/install/nostromo-flagbridge" | awk '{print $1}')"
@@ -563,6 +566,36 @@ rig_first_deploy() {
   [ "$mode" = "600" ] && c_ok "peers.json is 0600" || c_bad "peers.json is mode $mode"
   n="$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))['peers']))" "$ROOT/home/peers.json")"
   [ "${n:-0}" -ge 1 ] && c_ok "peers.json records $n dock(s)" || c_bad "peers.json records no docks"
+
+  # OP-11 (#389): the store now refuses records with no instance_id on the way IN and on
+  # the way OUT. A first deploy is precisely when a record is created, so if that guard
+  # ever fired against a legitimate mid-dock state this is where it would show. Two checks,
+  # because a right-looking count would not prove the guard stayed quiet.
+  local bound_ids pruned console_lines
+  bound_ids="$(python3 -c "
+import json,sys
+peers = json.load(open(sys.argv[1]))['peers']
+print(sum(1 for p in peers if str(p.get('instance_id','')).strip()))
+" "$ROOT/home/peers.json" 2>/dev/null)"
+  [ "${bound_ids:-0}" = "${n:-0}" ] \
+    && c_ok "every persisted record carries a real instance_id — the ghost guard has nothing to prune" \
+    || c_bad "OP-11: $((n - bound_ids)) persisted record(s) have NO instance_id — a ghost reached the store"
+  # NON-VACUITY FIRST. "zero prunes" is only meaningful if the console's log is actually
+  # reaching this journal — otherwise the grep finds nothing because there is nothing to
+  # find, and the check passes by being blind. The binary's default filter is
+  # `flagbridge=info`, so a started console always logs this line.
+  local console_lines
+  console_lines="$(journalctl --user -u "$UNIT" --no-pager 2>/dev/null | grep -c 'docked-ship records loaded')"
+  if [ "${console_lines:-0}" -eq 0 ]; then
+    c_bad "NOTHING TO CHECK: the console's log is not in this unit's journal, so 'no ghost was pruned' would prove nothing"
+  else
+    pruned="$(journalctl --user -u "$UNIT" --no-pager 2>/dev/null | grep -c 'pruned ghost dock record')"
+    if [ "${pruned:-0}" -eq 0 ]; then
+      c_ok "the store never pruned a record during the deploy — the OP-11 guard did not fire on a legitimate dock (journal has $console_lines console start line(s), so this is a real zero)"
+    else
+      c_bad "OP-11: the store pruned ${pruned} record(s) DURING a normal first deploy — the guard is firing against a legitimate mid-dock state"
+    fi
+  fi
   [ -f "$ROOT/home/client-id" ] \
     && c_ok "the console's durable identity was written" || c_bad "no client-id file — restores would be refused (#366)"
 

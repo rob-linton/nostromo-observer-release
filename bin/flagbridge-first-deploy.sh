@@ -323,6 +323,7 @@ step_preflight() {
          FLAGBRIDGE_URL="$URL" FLAGBRIDGE_UNIT="$UNIT" FLAGBRIDGE_INSTALLED="$INSTALLED" \
          FLAGBRIDGE_BUILT="$BUILT" FLAGBRIDGE_HOME="$CONSOLE_HOME" FLAGBRIDGE_PEERS="$PEERS" \
          FLAGBRIDGE_SNAPSHOT_DIR="$SNAP_DIR" \
+         FLAGBRIDGE_SYSTEMCTL="${FLAGBRIDGE_SYSTEMCTL:-systemctl}" \
          bash "$DEPLOY_CHECK" preflight 2>&1)"
   rc=$?
   printf '%s\n' "$out" | sed 's/^/    │ /'
@@ -664,6 +665,7 @@ step_postflight() {
   out="$(FLAGBRIDGE_URL="$URL" FLAGBRIDGE_UNIT="$GATE_UNIT" FLAGBRIDGE_INSTALLED="$INSTALLED" \
          FLAGBRIDGE_BUILT="$BUILT" FLAGBRIDGE_HOME="$CONSOLE_HOME" FLAGBRIDGE_PEERS="$PEERS" \
          FLAGBRIDGE_SNAPSHOT_DIR="$SNAP_DIR" \
+         FLAGBRIDGE_SYSTEMCTL="${FLAGBRIDGE_SYSTEMCTL:-systemctl}" \
          bash "$DEPLOY_CHECK" postflight 2>&1)"
   rc=$?
   printf '%s\n' "$out" | sed 's/^/    │ /'
@@ -954,8 +956,10 @@ Environment (all optional; defaults target the live console):
   FLAGBRIDGE_AUTO_ROLLBACK ($AUTO_ROLLBACK) · FLAGBRIDGE_HEALTH_TIMEOUT ($HEALTH_TIMEOUT)
   FLAGBRIDGE_RESTART_CMD · FLAGBRIDGE_MAINPID_CMD · FLAGBRIDGE_RESET_FAILED_CMD · FLAGBRIDGE_SUDO
   FLAGBRIDGE_GATE_UNIT  the unit name given to the deploy gate as this run's subject
-                        (default: FLAGBRIDGE_UNIT). Set it EMPTY for a unit the gate cannot
-                        see in system scope, e.g. a systemd --user unit in a rehearsal.
+                        (default: FLAGBRIDGE_UNIT).
+  FLAGBRIDGE_SYSTEMCTL  which systemctl reaches that unit (default: systemctl). Set to
+                        'systemctl --user' for a --user unit — the scopes are disjoint, so
+                        naming a user unit without this reports it not-found (#392).
 EOF
 }
 
