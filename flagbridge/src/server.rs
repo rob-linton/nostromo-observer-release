@@ -194,6 +194,15 @@ fn random_hex(bytes: usize) -> String {
 // ---- per-ship state + the fleet manager -------------------------------------
 
 struct ShipState {
+    /// RFC 3339 of the FIRST successful dock of this ship (carried over from the
+    /// durable record, so it survives a console restart rather than resetting).
+    ///
+    /// This is the only clock a ship that never speaks has. `summary_age_ms` is null
+    /// for it — there is no summary to age — and `last_seen_ms` keeps ticking because
+    /// the LINK is fine, so without this a ship docked six hours ago that never
+    /// reported looked exactly like one docked thirty seconds ago. That is how a
+    /// silent ship stops being noticeable.
+    docked_at: Option<String>,
     endpoint: String,
     nickname: Option<String>,
     identity: Option<Identity>,
@@ -932,7 +941,20 @@ impl FleetManager {
         let instance_id = identity.instance_id.clone();
         let identity = Some(identity);
 
+        // The dock clock. A record restored from peers.json already carries the time of
+        // its FIRST dock, and `restore_peers` inserts it before replaying the dock — so
+        // reusing it here means a console restart does not reset the age and hide a ship
+        // that has been silent for hours. Only a genuinely new dock starts the clock.
+        let docked_at = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(&instance_id)
+            .and_then(|p| p.docked_at.clone())
+            .or_else(|| Some(now_rfc3339()));
+
         let ship = Arc::new(Mutex::new(ShipState {
+            docked_at,
             endpoint: req.endpoint.clone(),
             nickname: req.nickname,
             identity,
@@ -1488,6 +1510,19 @@ impl FleetManager {
             "xo": xo_str(xo),
             "identified": identified,
             "summary_age_ms": summary_age_ms,
+            // How long since this ship's dock bound. The companion to `summary_age_ms`,
+            // and the ONLY age an unidentified ship has: `summary_age_ms` is null for it
+            // (no summary to age) while `last_seen_ms` keeps advancing because the LINK is
+            // healthy. Without this the wall cannot tell "just docked" from "docked hours
+            // ago and never spoke" — the state the operator's silent ship was in.
+            // Null, never 0, when the dock time is unknown (OP-15's rule: an unknown is
+            // not a zero).
+            "dock_age_ms": s
+                .docked_at
+                .as_deref()
+                .and_then(rfc3339_to_ms)
+                .map(|d| now_ms().saturating_sub(d).max(0)),
+            "docked_at": s.docked_at,
             "plan": s.summary.as_ref().map(|sm| json!({
                 "name": sm.plan.name, "state": sm.plan.state,
                 "loaded": sm.plan.loaded, "summary": sm.plan.summary,
