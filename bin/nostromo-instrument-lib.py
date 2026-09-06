@@ -37,6 +37,22 @@ from datetime import datetime, timezone
 PASS, FAIL, VACUOUS = "pass", "fail", "vacuous"
 EXIT = {PASS: 0, FAIL: 1, VACUOUS: 2}
 
+# The two causes of vacuity are DIFFERENT failures and must read differently:
+#   INPUT_MISSING — the file/source is not where we looked. A WIRING bug: the
+#                   instrument was pointed at the wrong directory. Fix the wiring.
+#   INPUT_EMPTY   — the source is present and readable but held nothing. This is
+#                   the REAL signal: the subject stopped producing.
+# Collapsing them (as the first cut did) makes a mis-pointed instrument look
+# identical to one whose subject dried up — the exact ambiguity OP-16 exists to
+# eliminate. It cost five of ten instruments on the first live run.
+INPUT_MISSING, INPUT_EMPTY = "input_missing", "input_empty"
+
+_MISSING_HINTS = (
+    "missing", "not found", "no such", "absent", "unreadable", "unavailable",
+    "cannot read", "cannot see", "does not exist", "no orchestrator-", "no super-tick",
+    "fetch failed", "not a git repo", "unparseable",
+)
+
 
 def repo_root() -> pathlib.Path:
     """The repo the instruments live in (override with NOSTROMO_REPO_ROOT)."""
@@ -46,17 +62,53 @@ def repo_root() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parent.parent
 
 
-def reports_dir() -> pathlib.Path:
-    """Runtime orchestrator dir (override with NOSTROMO_REPORTS_DIR).
+# The orchestrator runtime files (pane-state.json, orchestrator-*.jsonl,
+# super-tick-*.jsonl, escalations.jsonl, …) only ever exist in the CONTROLLER's
+# clone — they are gitignored, so a worker clone never has them and never will.
+# Resolving them relative to whichever clone the instrument happened to run in
+# made five of ten instruments go vacuous purely because of the cwd, which is
+# indistinguishable from a subject that genuinely dried up. That ambiguity
+# defeats the whole point, so resolution is now explicit AND printed.
+CONTROLLER_REPORTS_DEFAULT = (
+    "/home/reviewer/src/nostromo-observer/reports/orchestrator"
+)
 
-    Defaults to <repo>/reports/orchestrator. On a fresh clone that directory is
-    empty (the runtime files are gitignored) — which is exactly why every
-    instrument must go VACUOUS there rather than silently green.
-    """
+_REPORTS_CACHE: tuple | None = None
+
+
+def _resolve_reports() -> tuple:
+    """-> (path, origin). Ladder: env → controller repo → local clone."""
+    global _REPORTS_CACHE
+    if _REPORTS_CACHE is not None:
+        return _REPORTS_CACHE
+
     env = os.environ.get("NOSTROMO_REPORTS_DIR")
     if env:
-        return pathlib.Path(env)
-    return repo_root() / "reports" / "orchestrator"
+        resolved = (pathlib.Path(env), "env NOSTROMO_REPORTS_DIR")
+    else:
+        ctl = pathlib.Path(
+            os.environ.get("NOSTROMO_CONTROLLER_REPORTS", CONTROLLER_REPORTS_DEFAULT)
+        )
+        if ctl.is_dir():
+            resolved = (ctl, "controller repo (default)")
+        else:
+            resolved = (
+                repo_root() / "reports" / "orchestrator",
+                "local clone fallback (controller repo not present)",
+            )
+    _REPORTS_CACHE = resolved
+    return resolved
+
+
+def reports_dir() -> pathlib.Path:
+    """Runtime orchestrator dir, resolved by the ladder in [_resolve_reports]."""
+    return _resolve_reports()[0]
+
+
+def reports_dir_origin() -> str:
+    """Which rung of the ladder supplied [reports_dir] — printed so the source of
+    an instrument's input is never ambiguous."""
+    return _resolve_reports()[1]
 
 
 def instruments_dir() -> pathlib.Path:
@@ -163,6 +215,28 @@ def age_minutes(value, ref: datetime | None = None) -> float | None:
     return (ref - ts).total_seconds() / 60.0
 
 
+def classify_vacuity(reason: str, inputs: list) -> tuple:
+    """-> (kind, missing_paths). Prefers hard evidence (a declared input path
+    that does not exist on disk) over the wording of the reason string."""
+    missing = []
+    for i in inputs or []:
+        s = str(i)
+        # Only filesystem-looking entries count as evidence; instruments also
+        # list logical sources ("gh pr list", "origin/main").
+        if s.startswith("/") or s.startswith("./"):
+            try:
+                if not os.path.exists(s):
+                    missing.append(s)
+            except Exception:
+                pass
+    if missing:
+        return INPUT_MISSING, missing
+    r = (reason or "").lower()
+    if any(h in r for h in _MISSING_HINTS):
+        return INPUT_MISSING, []
+    return INPUT_EMPTY, []
+
+
 def emit(
     *,
     ident: str,
@@ -180,12 +254,25 @@ def emit(
     never report a pass. Callers signal an unreadable input by passing
     checked=0 with a vacuous_reason.
     """
+    vacuous_kind = ""
+    missing_inputs: list = []
     if checked <= 0:
         status = VACUOUS
-        detail = (
-            f"VACUOUS — examined 0 items ({vacuous_reason or 'input empty or unreadable'}). "
-            "This instrument has stopped measuring; treat as a FAILURE."
-        )
+        vacuous_kind, missing_inputs = classify_vacuity(vacuous_reason, inputs)
+        if vacuous_kind == INPUT_MISSING:
+            where = ", ".join(missing_inputs) if missing_inputs else "the expected location"
+            detail = (
+                f"VACUOUS (WIRING) — input NOT FOUND at {where}. "
+                f"This is a wiring bug, not a signal: the instrument was pointed at the "
+                f"wrong place (reports dir resolved from {reports_dir_origin()}). "
+                f"{vacuous_reason}".strip()
+            )
+        else:
+            detail = (
+                f"VACUOUS (DRIED UP) — input is PRESENT but contained 0 items "
+                f"({vacuous_reason or 'nothing to examine'}). The subject genuinely "
+                f"produced nothing to measure; treat as a FAILURE."
+            )
         findings = list(findings)
     elif findings:
         status = FAIL
@@ -202,7 +289,11 @@ def emit(
         "finding_count": len(findings),
         "detail": detail,
         "inputs": [str(i) for i in inputs],
+        "reports_dir": str(reports_dir()),
+        "reports_dir_origin": reports_dir_origin(),
         "vacuous_reason": vacuous_reason if status == VACUOUS else "",
+        "vacuous_kind": vacuous_kind,
+        "missing_inputs": missing_inputs,
     }
     out = instruments_dir() / f"{slug}.json"
     tmp = out.with_suffix(".json.tmp")
@@ -212,7 +303,12 @@ def emit(
     os.replace(tmp, out)  # atomic
 
     marker = {PASS: "PASS", FAIL: "FAIL", VACUOUS: "VACUOUS"}[status]
-    print(f"[{ident} {slug}] {marker} checked={checked} findings={len(findings)} :: {detail}")
+    if status == VACUOUS:
+        marker += "(WIRING)" if vacuous_kind == INPUT_MISSING else "(DRIED-UP)"
+    print(
+        f"[{ident} {slug}] {marker} checked={checked} findings={len(findings)} "
+        f"reports={reports_dir()} <- {reports_dir_origin()} :: {detail}"
+    )
     for f in findings[:10]:
         print(f"    - {f if isinstance(f, str) else json.dumps(f, sort_keys=True)[:220]}")
     sys.exit(EXIT[status])

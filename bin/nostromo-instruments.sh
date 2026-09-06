@@ -22,8 +22,15 @@ fi
 #   bin/nostromo-instruments.sh --selftest   # PROVE each instrument goes RED
 #                                            # (exit 2) when its input is starved
 #
+# Reports-dir resolution (printed on every run so the source is never ambiguous):
+#   1. $NOSTROMO_REPORTS_DIR if set
+#   2. else the CONTROLLER repo's reports/orchestrator (the runtime files are
+#      gitignored, so they only ever exist there — a worker clone never has them)
+#   3. else the local clone's reports/orchestrator
+#
 # Env:
-#   NOSTROMO_REPORTS_DIR      runtime dir read by the instruments
+#   NOSTROMO_REPORTS_DIR      runtime dir read by the instruments (rung 1)
+#   NOSTROMO_CONTROLLER_REPORTS  override the rung-2 controller path
 #   NOSTROMO_INSTRUMENTS_DIR  where verdicts + rollup.json are written
 #   NOSTROMO_REPO_ROOT        repo for the git/gh-based instruments
 #   NOSTROMO_MASTER_PLAN      absolute path to MASTER_PLAN.md
@@ -139,9 +146,26 @@ fi
 mkdir -p "$OUTDIR"
 export NOSTROMO_INSTRUMENTS_DIR="$OUTDIR"
 
-pass=0; fail=0; vac=0; missing=0
+# Say OUT LOUD where the inputs came from. The runtime files only ever exist in
+# the CONTROLLER's clone, so an instrument run from a worker clone used to go
+# vacuous purely because of the cwd — indistinguishable from a subject that
+# genuinely dried up. Printing the resolved source removes that ambiguity.
+RESOLVED="$("$PY" - "$HERE" <<'PY' 2>/dev/null
+import importlib.util, pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "nostromo-instrument-lib.py"
+s = importlib.util.spec_from_file_location("nostromo_instrument_lib", p)
+m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+print("%s\t%s" % (m.reports_dir(), m.reports_dir_origin()))
+PY
+)"
+echo "reports dir : ${RESOLVED%%	*}"
+echo "resolved via: ${RESOLVED##*	}"
+echo "verdicts    : $OUTDIR"
+echo ""
+
+pass=0; fail=0; vac=0; missing=0; vac_wiring=0; vac_dried=0
 ROWS=""
-printf '%-4s %-24s %-8s %8s  %s\n' ID SLUG STATUS CHECKED DETAIL
+printf '%-4s %-24s %-13s %8s  %s\n' ID SLUG STATUS CHECKED DETAIL
 
 for e in "${REGISTRY[@]}"; do
   id="${e%%|*}"; slug="${e##*|}"; script="$(instrument_path "$slug")"
@@ -158,9 +182,9 @@ json.dump({"instrument":sys.argv[3],"id":sys.argv[2],
  "detail":"VACUOUS — instrument script is MISSING; it cannot be measuring anything.",
  "inputs":[],"vacuous_reason":"script missing"}, open(sys.argv[1],"w"), indent=1)
 PY
-    printf '%-4s %-24s %-8s %8s  %s\n' "$id" "$slug" MISSING 0 "script not found"
-    missing=$((missing+1)); vac=$((vac+1))
-    ROWS="$ROWS$id|$slug|vacuous|0|script missing"$'\n'
+    printf '%-4s %-24s %-13s %8s  %s\n' "$id" "$slug" "vac:WIRING" 0 "script not found"
+    missing=$((missing+1)); vac=$((vac+1)); vac_wiring=$((vac_wiring+1))
+    ROWS="$ROWS$id|$slug|vacuous|0|input_missing|script missing"$'\n'
     continue
   fi
 
@@ -169,9 +193,11 @@ PY
   status="$(json_field "$vfile" status)"
   checked="$(json_field "$vfile" checked)"
   detail="$(json_field "$vfile" detail)"
+  kind="$(json_field "$vfile" vacuous_kind)"
   # Trust the exit code over a stale/absent verdict file.
   if [ ! -f "$vfile" ] || [ -z "$status" ]; then
-    status="vacuous"; checked="0"; detail="no verdict written (exit $rc); see $slug.log"
+    status="vacuous"; checked="0"; kind="input_missing"
+    detail="no verdict written (exit $rc); see $slug.log"
   fi
   case "$rc" in
     0) : ;;
@@ -179,31 +205,46 @@ PY
     *) status="vacuous" ;;
   esac
 
+  shown="$status"
   case "$status" in
     pass)    pass=$((pass+1)) ;;
     fail)    fail=$((fail+1)) ;;
-    *)       vac=$((vac+1)) ;;
+    *)       vac=$((vac+1))
+             # WIRING   = pointed at the wrong place (fix the wiring).
+             # DRIED-UP = source present but empty (the real signal).
+             if [ "$kind" = "input_missing" ]; then
+               shown="vac:WIRING"; vac_wiring=$((vac_wiring+1))
+             else
+               shown="vac:DRIED-UP"; vac_dried=$((vac_dried+1))
+             fi ;;
   esac
-  printf '%-4s %-24s %-8s %8s  %s\n' "$id" "$slug" "$status" "${checked:-0}" "${detail:0:90}"
-  ROWS="$ROWS$id|$slug|$status|${checked:-0}|${detail}"$'\n'
+  printf '%-4s %-24s %-13s %8s  %s\n' "$id" "$slug" "$shown" "${checked:-0}" "${detail:0:88}"
+  ROWS="$ROWS$id|$slug|$status|${checked:-0}|${kind}|${detail}"$'\n'
 done
 
 # ---- roll-up -----------------------------------------------------------------
 export ROLLUP_ROWS="$ROWS"
-"$PY" - "$OUTDIR/rollup.json" "$pass" "$fail" "$vac" "$missing" <<'PY'
+export ROLLUP_REPORTS="${RESOLVED%%	*}"
+export ROLLUP_ORIGIN="${RESOLVED##*	}"
+"$PY" - "$OUTDIR/rollup.json" "$pass" "$fail" "$vac" "$missing" "$vac_wiring" "$vac_dried" <<'PY'
 import json,os,sys,datetime
 out,p,f,v,m = sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5])
+vw,vd = int(sys.argv[6]),int(sys.argv[7])
 rows=[]
 for line in os.environ.get("ROLLUP_ROWS","").splitlines():
     if not line.strip(): continue
-    parts=line.split("|",4)
-    if len(parts)<5: continue
-    i,slug,status,checked,detail=parts
+    parts=line.split("|",5)
+    if len(parts)<6: continue
+    i,slug,status,checked,kind,detail=parts
     try: checked=int(checked)
     except ValueError: checked=0
-    rows.append({"id":i,"instrument":slug,"status":status,"checked":checked,"detail":detail})
+    rows.append({"id":i,"instrument":slug,"status":status,"checked":checked,
+                 "vacuous_kind":kind,"detail":detail})
 doc={"ts":datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+     "reports_dir":os.environ.get("ROLLUP_REPORTS",""),
+     "reports_dir_origin":os.environ.get("ROLLUP_ORIGIN",""),
      "total":len(rows),"passing":p,"failing":f,"vacuous":v,"missing":m,
+     "vacuous_wiring":vw,"vacuous_dried_up":vd,
      "ok": (f==0 and v==0 and len(rows)>0),
      "instruments":rows}
 tmp=out+".tmp"
@@ -213,7 +254,11 @@ PY
 
 total=$((pass+fail+vac))
 echo "----"
-echo "ROLLUP: total=$total passing=$pass failing=$fail vacuous=$vac -> $OUTDIR/rollup.json"
+echo "ROLLUP: total=$total passing=$pass failing=$fail vacuous=$vac (wiring=$vac_wiring dried-up=$vac_dried) -> $OUTDIR/rollup.json"
+if [ "$vac_wiring" -gt 0 ]; then
+  echo "  NOTE: $vac_wiring vacuous(WIRING) — input not found where we looked. That is a"
+  echo "        WIRING bug (wrong reports dir), NOT evidence the subject dried up."
+fi
 if [ "$total" -eq 0 ]; then
   echo "RESULT: FAIL — no instruments ran at all (the runner itself is vacuous)."
   exit 1
