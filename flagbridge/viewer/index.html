@@ -612,8 +612,15 @@
     .clients-bar .client-box{background:var(--surface-raised);border:1px solid var(--warn);color:var(--text-primary);border-radius:3px;padding:2px 8px;white-space:nowrap}
     .clients-bar .client-box .cnt{color:var(--text-secondary);font-size:10px}
     .clients-bar .client-box.me{border-color:var(--ok)}
+    /* S11: a NAMED console (off the pane roster) is different evidence from a client the
+       ship reports as attached — kept visibly distinct rather than merged, since there is
+       no join key between the two. */
+    .clients-bar .client-box.named{border-style:dashed}
+    .clients-bar .client-box.unknown{border-color:var(--warn);border-style:dashed;color:var(--warn)}
     [data-theme="lcars"] .clients-bar .client-box{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display)}
     [data-theme="lcars"] .clients-bar .client-box.me{background:var(--ok)}
+    [data-theme="lcars"] .clients-bar .client-box.named{background:transparent;color:var(--accent-3);border:1px dashed var(--accent-3)}
+    [data-theme="lcars"] .clients-bar .client-box.unknown{background:transparent;color:var(--warn);border:1px dashed var(--warn)}
     /* S4: PAUSE buffers frames (the screen freezes so history can be read); the badge counts them */
     #pause.on{color:var(--warn);border-color:var(--warn)}
     #pause .pausebadge:not(:empty){margin-left:4px;background:var(--warn);color:var(--on-accent);border-radius:999px;padding:0 6px;font-size:10px}

@@ -13,6 +13,7 @@ import { activityModel, trafficModel } from './activity.mjs';
 import { ArmState } from './picker.mjs';
 import { SettingsModel, THEMES, ARM_WINDOW_MIN } from './settings.mjs';
 import { deviceMode } from './phone.mjs';
+import { groupClients, SOURCE } from './clients.mjs';
 
 const VISIBLE_ACTIVITY = 40;
 const VISIBLE_BUS = 25;
@@ -519,32 +520,42 @@ function renderFleet(data) {
   }
 }
 
-/** S11 CONNECTED CLIENTS — ported from the original bridge's `renderClients`
- *  (bridge/viewer/assets/app.js:346): group the list, count duplicates, mark which entry is
- *  YOU, and render one `.client-box` per group behind a label; an empty list clears the bar.
+/** S11 CONNECTED CLIENTS — the ship's OWN list of who is attached to it.
  *
- *  The bridge groups the viewers its own WS reports by IP. The console has no viewers API yet,
- *  so the honest equivalent is: THIS console (always, marked "you") plus every console the ship
- *  reports as actively holding one of its panes (`console_active_by` on the pane roster). The
- *  ship's full paired-consoles list needs a console-side API — flagged, never faked.
+ *  Parity with the original bridge's `renderClients` (bridge/viewer/assets/app.js:348):
+ *  group by IP, count duplicates as ×N, mark one group "(you)" by client id, and never
+ *  render a bar that claims nobody is there. Superset: the console additionally shows the
+ *  named consoles the pane roster attributes work to, and labels the bar as APPROXIMATE
+ *  when the ship has not reported a list rather than passing the fallback off as complete.
+ *
+ *  The grouping is in clients.mjs so it can be tested without a DOM.
  */
-function renderClients(list) {
+function renderClients(model) {
   const bar = document.getElementById('clients');
   if (!bar) return;
-  const groups = new Map(); // label -> {label, n, you}
-  const add = (label, you) => {
-    const g = groups.get(label) || { label, n: 0, you: false };
-    g.n += 1;
-    g.you = g.you || you;
-    groups.set(label, g);
-  };
-  add('this console', true); // the operator is always on their own bridge
-  for (const c of list || []) add(String(c), false);
-  let html = '<span class="lbl">Consoles</span>';
-  for (const g of groups.values()) {
+  const approx = model.source === SOURCE.APPROXIMATE;
+  // Say which of the two this is. An operator deciding whether anyone else is looking at
+  // a ship needs to know whether they are reading the ship's answer or the console's guess.
+  const lbl = approx ? 'Consoles · partial' : 'Consoles';
+  const lblTitle = approx
+    ? "the ship has not reported its client list — showing only what this console can see for itself"
+    : "reported by the ship: every client attached to its bridge";
+  let html = `<span class="lbl" title="${esc(lblTitle)}">${esc(lbl)}</span>`;
+  for (const g of model.boxes) {
     const cnt = g.n > 1 ? ` <span class="cnt">&times;${g.n}</span>` : '';
     const you = g.you ? ' <span class="cnt">(you)</span>' : '';
-    html += `<span class="client-box${g.you ? ' me' : ''}" title="${g.you ? 'this console' : 'active on a pane'}">${esc(g.label)}${cnt}${you}</span>`;
+    const title =
+      g.kind === 'self'
+        ? 'this console'
+        : g.kind === 'console'
+          ? 'a console the ship reports as active on one of its panes'
+          : 'attached to this ship\u2019s bridge';
+    html += `<span class="client-box${g.you ? ' me' : ''}${g.kind === 'console' ? ' named' : ''}" title="${esc(title)}">${esc(g.label)}${cnt}${you}</span>`;
+  }
+  // The ship listed its clients but never said which one is us. Marking a row "(you)" on a
+  // guess is worse than marking none — two consoles behind one NAT share an IP.
+  if (!model.youKnown) {
+    html += `<span class="client-box unknown" title="the ship did not report this console\u2019s own id, so none of these rows can be identified as you">? which is me</span>`;
   }
   if (bar.innerHTML !== html) bar.innerHTML = html;
 }
@@ -705,8 +716,16 @@ async function selectShip(id) {
     }
   }
   renderCascade(ship);
-  // S11 clients bar: who else is on this ship's bridge right now (see renderClients)
-  renderClients(panes.map((p) => p.console_active_by).filter((x) => x && String(x).trim()));
+  // S11 clients bar: who else is on this ship's bridge right now (see renderClients).
+  // `clients` + `console_client_id` are the ship's own report, added to /api/ships/:id when
+  // the console stopped dropping the `clients`/`whoami` frames it had always received.
+  renderClients(
+    groupClients({
+      clients: ship.clients,
+      myClientId: typeof ship.console_client_id === 'number' ? ship.console_client_id : undefined,
+      consoleLabels: panes.map((p) => p.console_active_by).filter((x) => x && String(x).trim()),
+    }),
+  );
   if (controlBuiltFor !== id) {
     armState = new ArmState();
     buildControlPanel(id, ship);

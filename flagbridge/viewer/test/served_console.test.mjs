@@ -576,12 +576,22 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   assert.ok(/if \(deviceMode\(window\.innerWidth\) === 'phone'\) setZoom\(/.test(region), 'S15: a phone starts in focused mode');
   // S4 PAUSE: frames buffer per tile while paused (a snap collapses the buffer), resume flushes in order
   assert.ok(/id="pause" type="button"/.test(region) && /function setPaused\(on\)/.test(region) && /t\.pending = \[\{ t: 'snap', b64, seq \}\]/.test(region) && /\(t\.pending = t\.pending \|\| \[\]\)\.push\(\{ t: 'out', b64, seq \}\)/.test(region) && /\(f\.t === 'snap' \? writeSnap : writeOut\)\(t, f\.b64, f\.seq\)/.test(region), 'S4: pause buffers snap/out per tile and resume flushes');
-  // S11 clients bar from data the wire carries (this console + every console_active_by); the
-  // ship's full paired-consoles list still needs a console API (flagged, not faked)
-  // the renderer carries the ORIGINAL BRIDGE's name (bridge/viewer/assets/app.js:346) so a
-  // bridge-identifier parity grep finds it, not just the capability oracle
-  assert.ok(/id="clients" aria-label="Consoles on this bridge"/.test(region) && /function renderClients\(list\)/.test(app) && /renderClients\(panes\.map\(\(p\) => p\.console_active_by\)/.test(app), 'S11: clients bar — this console + every console actively holding a pane, via renderClients');
-  assert.ok(/add\('this console', true\)/.test(app) && /g\.n > 1 \? ` <span class="cnt">&times;\$\{g\.n\}<\/span>`/.test(app) && /\(you\)/.test(app), 'S11: the bridge\'s grouping — duplicates counted, YOU marked');
+  // S11 clients bar. This used to be a documented PARTIAL: the bar showed this console plus
+  // whatever the pane roster named, because the console DROPPED the two frames that carry the
+  // truth — `clients` fell into a `_ => {}` in run_ship and `whoami` was discarded in the
+  // adapter. Both are frozen flag-wire v1, so consuming them was not a wire change. The
+  // renderer keeps the ORIGINAL BRIDGE's name (bridge/viewer/assets/app.js:348) so a
+  // bridge-identifier parity grep finds it, not just the capability oracle.
+  assert.ok(/id="clients" aria-label="Consoles on this bridge"/.test(region) && /function renderClients\(model\)/.test(app), 'S11: the clients bar and its renderer');
+  // it consumes the SHIP's report, not an approximation assembled on the console
+  assert.ok(/clients: ship\.clients,/.test(app) && /myClientId: typeof ship\.console_client_id === 'number' \? ship\.console_client_id : undefined,/.test(app), 'S11: the bar is fed from the ship\'s own client list + this console\'s id within it');
+  assert.ok(/import \{ groupClients, SOURCE \} from '\.\/clients\.mjs';/.test(app), 'S11: the grouping is a testable module, not inline in the renderer');
+  // the bridge's grouping semantics survive the port: ×N duplicates, (you), and an
+  // approximate bar that admits what it is instead of passing for the real list
+  assert.ok(/g\.n > 1 \? ` <span class="cnt">&times;\$\{g\.n\}<\/span>`/.test(app) && /\(you\)/.test(app), 'S11: duplicates counted, YOU marked');
+  assert.ok(/const lbl = approx \? 'Consoles · partial' : 'Consoles';/.test(app), 'S11: a fallback bar is labelled partial, never presented as the ship\'s answer');
+  assert.ok(/if \(!model\.youKnown\)/.test(app) && /which is me/.test(app), 'S11: when the ship never named this console, the bar says so rather than guessing a row');
+  assert.ok(/\n\s*\.clients-bar \.client-box\.named\{border-style:dashed\}/.test(html) && /\n\s*\.clients-bar \.client-box\.unknown\{border-color:var\(--warn\)/.test(html), 'S11: a named console and an unidentifiable row are visually distinct from a reported client');
   // S14 before any stream: a headless tile shows its own [init] line, replaced by the first snap
   assert.ok(/term\.write\(`\\x1b\[2m \[init\] pane=\$\{sum\.label \|\| sum\.id\} model=/.test(region) && /\$\{sum\.headless \? ' headless' : ''\}/.test(region), 'S14: EVERY tile carries a readable [init] header before its first snap (space-padded: rows glue together in textContent)');
   assert.ok(/return `\\x1b\[2m \[init\] session=/.test(region) && /out \+= `\\x1b\[38;5;79m ▸ /.test(region), 'S14: every projected line keeps a whitespace boundary around its marker');

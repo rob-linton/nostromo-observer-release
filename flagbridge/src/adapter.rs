@@ -78,6 +78,16 @@ pub enum HarnessEvent {
     },
     Bus(serde_json::Value),
     Clients(Vec<ClientInfo>),
+    /// This console's OWN identity on the ship's fan-out, from the `whoami` frame the
+    /// bridge sends first on every connection. Needed because the console is itself one
+    /// of the entries in [`HarnessEvent::Clients`] — without its own id it cannot tell
+    /// which row is itself, and S11 would either double-count it or mark the wrong row
+    /// "(you)". The original bridge viewer marks "you" the same way (`c.id === myClientId`).
+    /// `whoami` is in the frozen flag-wire v1 set, so consuming it is not a wire change.
+    Whoami {
+        id: u64,
+        ip: String,
+    },
     Health(Health),
     /// A Fleet-Inbox delta (flag-wire v1). Boxed — a `Question` dwarfs the
     /// byte-stream variants.

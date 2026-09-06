@@ -421,11 +421,12 @@ fn convert(
             }
         }
         Envelope::Clients { clients } => out.push(HarnessEvent::Clients(clients)),
-        // whoami/ping/pong/unknown carry no fleet-model event in v1.
-        Envelope::Whoami { .. }
-        | Envelope::Ping { .. }
-        | Envelope::Pong { .. }
-        | Envelope::Unknown => {}
+        // S11: the console needs its own fan-out id to tell which row of the `clients`
+        // list is itself. Previously dropped with ping/pong, which is why the console
+        // could only ever render an approximation of who was on the ship.
+        Envelope::Whoami { id, ip } => out.push(HarnessEvent::Whoami { id, ip }),
+        // ping/pong/unknown carry no fleet-model event in v1.
+        Envelope::Ping { .. } | Envelope::Pong { .. } | Envelope::Unknown => {}
     }
 }
 

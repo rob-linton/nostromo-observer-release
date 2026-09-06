@@ -45,7 +45,9 @@ use crate::flagxo::{FlagBridgeTools, FleetSource, HarnessView};
 use crate::fleet::{controller_pane, derive_xo_state, XoState};
 use crate::inbox::{FleetInbox, Question};
 use crate::inbox_store::{AnswerOutbox, AnswerStore, PendingAnswer, QuestionStore};
-use crate::model::{Health, Identity, PairingRecord, PaneSummary, Scope, Secret, Summary};
+use crate::model::{
+    ClientInfo, Health, Identity, PairingRecord, PaneSummary, Scope, Secret, Summary,
+};
 use crate::pin::{CertError, CertSource};
 use nostromo_slack::Slack;
 use rmcp::transport::streamable_http_server::{
@@ -198,6 +200,15 @@ struct ShipState {
     summary: Option<Summary>,
     roster: Vec<PaneSummary>,
     health: Health,
+    /// S11 CONNECTED CLIENTS: the ship's OWN list of everyone attached to its fan-out
+    /// (`{t:"clients"}`, frozen flag-wire v1). The bridge registers every WS connection —
+    /// browser viewers AND consoles — so this console is one of these rows. Folded from a
+    /// frame `run_ship` used to drop; console-only, no wire change.
+    clients: Vec<ClientInfo>,
+    /// This console's id within `clients`, from the ship's `whoami` frame. `None` until
+    /// the stream comes up (or on a legacy bridge that sends no `whoami`) — in which case
+    /// the viewer must NOT guess which row is itself.
+    my_client_id: Option<u64>,
     adapter: Arc<BridgeAdapter>,
     /// Consecutive failed health probes — a black-holed ship is DARK within three
     /// (§9.4.4). Incremented by `poll_ship_health`, read by `classify_harness`.
@@ -927,6 +938,8 @@ impl FleetManager {
             identity,
             summary: None,
             roster: vec![],
+            clients: vec![],
+            my_client_id: None,
             health: Health::Online {
                 rtt_ms: 0,
                 path: crate::model::LinkPath::Direct,
@@ -1578,6 +1591,12 @@ impl FleetManager {
         // until the ship streams them. Console-only telemetry — no wire change.
         card.insert("activity".into(), json!(s.activity.recent_activity(150)));
         card.insert("bus".into(), json!(s.activity.recent_bus(60)));
+        // S11 CONNECTED CLIENTS: the ship's real attached-client list plus this console's
+        // own id within it, so the bar can mark "(you)" by id exactly as the original
+        // bridge viewer does instead of appending a synthetic "this console" row that
+        // double-counts the connection the console is already holding.
+        card.insert("clients".into(), json!(s.clients));
+        card.insert("console_client_id".into(), json!(s.my_client_id));
         Some(Value::Object(card))
     }
 
@@ -2175,6 +2194,10 @@ async fn run_ship(
             Ev::Identity(id) => ship.lock().unwrap().identity = Some(*id),
             Ev::Summary(s) => ship.lock().unwrap().summary = s.map(|b| *b),
             Ev::Roster(r) => ship.lock().unwrap().roster = r,
+            // S11: the ship's own account of who is attached to it, and which of
+            // those rows is this console. Both were dropped by the catch-all below.
+            Ev::Clients(c) => ship.lock().unwrap().clients = c,
+            Ev::Whoami { id, .. } => ship.lock().unwrap().my_client_id = Some(id),
             Ev::Health(h) => {
                 let mut s = ship.lock().unwrap();
                 // A link-lost / unpaired stream event also ends the backfill window: the
@@ -2243,7 +2266,12 @@ async fn run_ship(
                 screens.push(&pane.pane_id, true, seq, &bytes);
             }
             Ev::Bus(ev) => ship.lock().unwrap().activity.push_bus(ev),
-            _ => {}
+            // NO catch-all. Every flag-wire event now has a home, and `clients`/`whoami`
+            // sat in the `_ => {}` that used to be here — silently, for as long as the
+            // console has existed, which is why S11 could only ever show an approximation
+            // of who was on a ship. An exhaustive match makes the next dropped event a
+            // COMPILE ERROR at the one place that has to decide what to do with it,
+            // instead of a feature that quietly renders less than the truth.
         }
     }
     // The subscription ended for good (a revoked credential — `subscribe` deliberately
