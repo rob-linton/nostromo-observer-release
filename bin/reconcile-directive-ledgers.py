@@ -68,7 +68,17 @@ SEVERITY = ["CHECK_BROKEN", "VIOLATED", "STALE", "UNKNOWN", "open", "MET"]
 # churn does not trip it, but a reader that silently returns nothing does.
 FLOOR_INTENT, FLOOR_ACK = 3, 10
 
-READS_ARTIFACT = re.compile(r"json\.load|open\(|glob\.glob|\bcat\b|test -s|-f ")
+# FRESHNESS APPLIES TO MEASUREMENTS, NOT TO FACTS. A check reading reports/ is reading an
+# OUTPUT someone produced at a moment in time, and it must be able to tell whether that
+# moment has passed. A check reading a spec, a doc or a git object is reading a FACT — those
+# do not go stale, and demanding a guard on them would manufacture CHECK_BROKENs and train
+# people to ignore the finding. Measured 2026-09-07: this regex flagged three sound checks —
+# two `git -C <abs> cat-file -e` object reads (matched on "cat" inside "cat-file"; verified
+# identical from /tmp and from cso-w3, so not filesystem reads at all) and one
+# `test -f $HOME/...` existence check. A detector that cries wolf on correct checks is a
+# detector nobody reads.
+READS_ARTIFACT = re.compile(r"reports/[\w./*-]+\.(?:json|jsonl|md|txt)")
+GIT_OBJECT_READ = re.compile(r"git\s+-C\s+\S+\s+cat-file")
 # A path that does not start at / is resolved against the CALLER's cwd, so the same check
 # returns a different verdict depending on who runs it from where. Measured 2026-09-07 on
 # console-recheck-vs-mockup-no-overrun: `open('reports/orchestrator/...')` exited 0 from the
@@ -171,7 +181,8 @@ def main() -> int:
         # Freshness: a check that reads an artifact and cannot tell whether it is frozen.
         for src, _st, r in cands:
             cmd = r.get("check_cmd") or ""
-            if cmd.strip() and READS_ARTIFACT.search(cmd) and not HAS_GUARD.search(cmd):
+            if (cmd.strip() and READS_ARTIFACT.search(cmd) and not HAS_GUARD.search(cmd)
+                    and not GIT_OBJECT_READ.search(cmd)):
                 unguarded.append({"id": rid, "ledger": src, "check_cmd": cmd[:160],
                                   "why": "reads an artifact with no freshness guard — it "
                                          "cannot tell a live measurement from a frozen one"})
