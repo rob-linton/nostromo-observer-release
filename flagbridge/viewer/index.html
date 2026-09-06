@@ -30,7 +30,25 @@
       --ok:#9f9; --warn:#fd8; --crit:#f99; --offline:#6a9a7f;
       --ok-soft:#0f2c1a; --warn-soft:#3a2f10; --crit-soft:#3a1414;
       --focus-ring:#2a3;
+      /* The DATA face, for every theme that does not override it. Defined here rather than only
+         under LCARS because the design uses IBM Plex Mono for figures in BOTH its themes, and
+         because `var(--font-data, ui-monospace, monospace)` is valid CSS — nothing errored, the
+         intended face was simply never selected anywhere. */
+      --font-data:'IBM Plex Mono',ui-monospace,monospace;
     }
+    /* CRT is the theme the design draws in Silkscreen; LCARS keeps Antonio (and already had it).
+       Mirrors the mockup's crt block. Scoped to crt so light and dark are untouched — a pixel
+       face is a strong choice the design does not ask for there. */
+    :root[data-theme="crt"] {
+      --font-display:'Silkscreen','IBM Plex Mono',monospace;
+      --font-body:'IBM Plex Mono',ui-monospace,monospace;
+    }
+    /* ...and CONSUMED, mirroring the LCARS rule below. Defining --font-display without a consumer
+       shipped a 16 KB asset that nothing could ever request: measured on the served build, the
+       crt headings resolved to the BODY stack and Silkscreen stayed `unloaded` with
+       `document.fonts.check` false. A face is not shipped until something asks for it. */
+    [data-theme="crt"] h2,[data-theme="crt"] .eyebrow,[data-theme="crt"] .htitle,[data-theme="crt"] .ship .call{font-family:var(--font-display)}
+    [data-theme="crt"] body{font-family:var(--font-body)}
     :root[data-theme="light"] {
       color-scheme: light;
       --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#f4f8f4;
@@ -54,7 +72,7 @@
 
     *{box-sizing:border-box}
     html,body{margin:0}
-    body{background:var(--ground);color:var(--text-primary);font-family:ui-monospace,'IBM Plex Mono',Menlo,monospace;font-size:14px;line-height:1.5;min-height:100vh;-webkit-font-smoothing:antialiased}
+    body{background:var(--ground);color:var(--text-primary);font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:14px;line-height:1.5;min-height:100vh;-webkit-font-smoothing:antialiased}
     h1,h2,h3{margin:0}
     .tnum{font-variant-numeric:tabular-nums}
     button{font-family:inherit;cursor:pointer}
@@ -345,6 +363,11 @@
       --elbow:44px; --sweep-h:56px; --rail-w:120px; --foot-h:40px;
       --font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif;
       --font-body:'Inter',system-ui,sans-serif;
+      /* The DATA face. It was referenced in seven rules and defined in none, so every
+         figure, id, age, meter label and traffic row silently rendered in the OS default
+         mono instead of the face the design draws. Named face FIRST — with ui-monospace
+         ahead of it the shipped woff2 could never be selected. */
+      --font-data:'IBM Plex Mono',ui-monospace,monospace;
     }
     /* §3.1 (R1): the sweep row is `auto` (content height), never the fixed 56px — a wrapped
        header pushes the workspace DOWN instead of painting over the FLEET WALL heading. */

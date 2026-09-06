@@ -320,11 +320,15 @@ const ITEMS = [
     id: 'data-face-not-shipped',
     surface: 'wall-sweep-rail-inbox',
     kind: 'fidelity',
-    state: 'open',
+    state: 'closed',
     note:
-      'measured while auditing the section bands: the console references `var(--font-data)` in SEVEN rules (my earlier note said five — w3\'s live check counted seven against the served CSS, and that count is the correct one) but NEVER DEFINES IT, and ships only Antonio + Inter, so every data surface (band meta, ship metrics, DoD labels, traffic log, bar-meter labels, roster ages, bus log) falls back to the OS default mono. The mockup defines --font-data as IBM Plex Mono and webfonts it. The fix is to self-host a mono beside the other two faces and define the variable — a deliberate asset addition, not a one-line patch, so it is recorded rather than slipped in. It spans BOTH surfaces (ship-card metrics and the drill cascade); it is counted against the wall surface, whose ship cards are its most visible instance, so it is counted once rather than twice. It is why that surface is no longer fidelity-converged — an over-claim rounds 1-5 missed, corrected rather than defended. BLOCKED, deliberately left open: closing it means SHIPPING the face, and IBM Plex Mono is not on this box, there is no woff2 of it anywhere, and no converter exists here (woff2_compress, fontTools and brotli are all absent), so one cannot be produced. Fetching a font is a network supply-chain action, and substituting a different mono that IS present (Noto Sans Mono, same OFL family as the shipped Antonio and Inter) would be choosing a face the design did not specify. NOTE FOR THE CHECK: `assert_data_face` passes on `defs > 0`, so ONE CSS line would turn it green without shipping anything — on this box and on macOS neither has Plex Mono, so the rendered face would not change. Declined for that reason; the tighter assertion is an @font-face whose family matches the head of --font-data.',
-    verify: () => /--font-data:/.test(html),
+      'the operator reported the deployed console reading as MUCH less legible than the mockup. Three mechanical causes, all confirmed from the files and all now fixed. (1) IBM Plex Mono was never shipped — the mockup loads four Google faces, assets/fonts held two; 400/600/700 latin are now self-hosted beside Antonio and Inter with their OFL and a SOURCES.md row carrying size + sha256 (500 is deliberately not shipped: the console asks the data face for 400, 600 from `.tlog b`, and 700 from the bare <b> figures). (2) THE STACK ORDER made it unwinnable anyway — `body` was `ui-monospace,\'IBM Plex Mono\',Menlo,monospace`, and ui-monospace always resolves, so Plex could not have been selected even once shipped; the named face now leads every stack. (3) --font-data was referenced SEVEN times and defined NONE — every use was `var(--font-data,ui-monospace,monospace)`, which is valid CSS with a fallback, so nothing ever errored and the design face was simply never selected. It is now defined in the base :root and under LCARS. Silkscreen, the CRT theme\'s display face, is shipped too and scoped to :root[data-theme="crt"] so light and dark are untouched.',
+    verify: () =>
+      /--font-data:'IBM Plex Mono'/.test(html) &&
+      /body\{[^}]*font-family:'IBM Plex Mono',ui-monospace/.test(html) &&
+      !/font-family:ui-monospace,'IBM Plex Mono'/.test(html),
   },
+
   {
     id: 'glyph-only-controls-have-no-font-cover',
     surface: 'drill-in-and-dock',

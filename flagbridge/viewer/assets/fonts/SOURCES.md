@@ -32,3 +32,41 @@ pointing at that family's single latin file, mirroring the css2 exactly.
 file starts with the woff2 magic bytes `wOF2` (`head -c4`). The served-surface test
 `test/served_login.test.mjs` asserts both properties for every file `fonts.css`
 references, so a truncated or substituted font fails the suite.
+
+## Added 2026-09-07 — the DATA face, and the CRT display face
+
+The operator reported the deployed console reading as **much less legible than the mockup**. Three
+mechanical causes, all confirmed from the files:
+
+1. **IBM Plex Mono was never shipped.** The mockup loads four Google faces; this directory held two.
+2. **The stack order made it unwinnable anyway.** `body` was
+   `font-family: ui-monospace,'IBM Plex Mono',Menlo,monospace` — `ui-monospace` is first and always
+   resolves, so Plex could not be selected even once shipped. The named face now leads every stack.
+3. **`--font-data` was undefined.** All seven uses were `var(--font-data, ui-monospace, monospace)` —
+   valid CSS with a fallback, so nothing ever errored and the design's data face was simply never
+   selected. It is now defined in the base `:root` and under LCARS.
+
+Fetched the same way as the two above (css2 with a modern-browser `User-Agent`, latin subset).
+**Unlike Antonio and Inter, IBM Plex Mono is NOT a variable font on Google Fonts** — each weight is
+its own file, so the three below are three distinct woff2. Weight 500 is deliberately not shipped:
+the console asks the data face for 400, 600 (`.tlog b`) and 700 (the bare `<b>` figures) only.
+
+| file | family / weight (latin) | source URL | bytes | sha256 |
+|---|---|---|---|---|
+| `ibm-plex-mono-400-latin.woff2` | IBM Plex Mono 400 | https://fonts.gstatic.com/s/ibmplexmono/v20/-F63fjptAgt5VM-kVkqdyU8n1i8q1w.woff2 | 14708 | `08949f728dc52d528e69b1667d15c89a5686a4ee9a296ff90983985f99c380f7` |
+| `ibm-plex-mono-600-latin.woff2` | IBM Plex Mono 600 | https://fonts.gstatic.com/s/ibmplexmono/v20/-F6qfjptAgt5VM-kVkqdyU8n3vAOwlBFgg.woff2 | 15620 | `0d1f0b8d0722224e32e9f28261bdc86c79115be73444ae5eceb73976a1bcdf83` |
+| `ibm-plex-mono-700-latin.woff2` | IBM Plex Mono 700 | https://fonts.gstatic.com/s/ibmplexmono/v20/-F6qfjptAgt5VM-kVkqdyU8n3pQPwlBFgg.woff2 | 14908 | `4f84d86cfd060f4ded334358ff8a4c81d4db2ed5addd568359d693f44a87765a` |
+| `silkscreen-400-latin.woff2` | Silkscreen 400 | https://fonts.gstatic.com/s/silkscreen/v6/m8JXjfVPf62XiF7kO-i9YLNlaw.woff2 | 8404 | `e6c72ea4702249202bcdd79d3343057e4e25ef1f04e3fcffd8602ab53b40b4cc` |
+| `silkscreen-700-latin.woff2` | Silkscreen 700 | https://fonts.gstatic.com/s/silkscreen/v6/m8JUjfVPf62XiF7kO-i9aAhAfmyi2A.woff2 | 7524 | `5741b7f01a127f40ed70281fa2f686e8fc2cfe241930a120e4d1a1cebe78f995` |
+
+**Silkscreen** is the **CRT** theme's display face in the mockup; LCARS uses Antonio and is
+unaffected. Shipped rather than substituted, so the crt theme is not quietly rendering a different
+design from the one drawn. It is scoped to `:root[data-theme="crt"]` — the light and dark themes are
+left alone, because a pixel face is a strong choice the design does not ask for there.
+
+**Licences.** Both are SIL Open Font License 1.1:
+
+- `OFL-IBMPlexMono.txt` — Copyright 2017 IBM Corp. with Reserved Font Name "Plex", fetched verbatim
+  from https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/OFL.txt
+- `OFL-Silkscreen.txt` — Copyright 2001 The Silkscreen Project Authors, fetched verbatim from
+  https://raw.githubusercontent.com/google/fonts/main/ofl/silkscreen/OFL.txt

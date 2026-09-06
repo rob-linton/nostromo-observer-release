@@ -989,3 +989,60 @@ test('every control icon is DRAWN; no U+26F6 or U+23F8 is typed anywhere', () =>
   assert.match(app, /const lab = b\.querySelector\('\.lbl'\)/, 'the label is addressed by class');
   assert.match(app, /icn\.className = 'icn ' \+ \(outputPaused \? 'icn-play' : 'icn-pause'\)/, 'and the icon swaps with the state');
 });
+
+// ============ ROUND 11: the fonts the design specifies are shipped AND selectable ============
+
+test('every font stack leads with the NAMED face, not a generic', () => {
+  // This is the half that made the other two invisible: `ui-monospace` was FIRST in the body
+  // stack and always resolves, so IBM Plex Mono could never have been selected even once it was
+  // shipped. A generic ahead of a named face is the defect, not the fallback after it.
+  assert.match(html, /body\{[^}]*font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace/, 'body leads with Plex Mono');
+  assert.ok(!/font-family:ui-monospace,'IBM Plex Mono'/.test(html), 'the old generic-first order is gone');
+  for (const m of html.matchAll(/--font-(display|body|data):([^;]+);/g)) {
+    assert.match(m[2].trim(), /^'[^']+'/, `--font-${m[1]} must lead with a quoted family, got: ${m[2].trim()}`);
+  }
+});
+
+test('--font-data is DEFINED, and every reference resolves to a shipped face', () => {
+  // It was referenced seven times and defined none. Every use is `var(--font-data,ui-monospace,
+  // monospace)` — valid CSS with a fallback, so nothing errored and the design's data face was
+  // silently never selected. That is a fidelity bug, not a rendering fault.
+  const defs = [...html.matchAll(/--font-data:\s*([^;]+);/g)].map((m) => m[1].trim());
+  assert.ok(defs.length >= 2, `--font-data must be defined (base :root + lcars), found ${defs.length}`);
+  for (const d of defs) assert.match(d, /^'IBM Plex Mono'/, 'and defined to the design face first');
+  const refs = (html.match(/var\(--font-data/g) || []).length;
+  assert.ok(refs >= 7, `the references are still there (${refs})`);
+});
+
+test('the faces the stacks name are actually self-hosted', () => {
+  const css = read('assets/fonts.css');
+  // A stack naming a face nobody ships is the same defect in a new place, so tie the two together.
+  for (const fam of ['Antonio', 'Inter', 'IBM Plex Mono', 'Silkscreen']) {
+    assert.ok(css.includes(`font-family: '${fam}'`), `${fam} has an @font-face`);
+  }
+  // IBM Plex Mono is NOT variable on Google Fonts: each weight is its own file. Assert the three
+  // shipped weights point at three DISTINCT files, or a copy-paste would silently serve one
+  // weight under three names.
+  const plex = [...css.matchAll(/font-family: 'IBM Plex Mono';[^}]*?font-weight: (\d+);[^}]*?url\('([^']+)'\)/gs)];
+  assert.equal(plex.length, 3, 'three Plex weights declared (500 deliberately not shipped)');
+  assert.deepEqual(plex.map((m) => m[1]).sort(), ['400', '600', '700'], 'the weights the console asks for');
+  assert.equal(new Set(plex.map((m) => m[2])).size, 3, 'three DISTINCT files — Plex Mono is not a variable font');
+
+  // Silkscreen is the CRT theme's face; LCARS keeps Antonio. Scoping it matters — a pixel face
+  // is a strong choice the design does not ask for in light or dark.
+  assert.match(html, /:root\[data-theme="crt"\] \{[^}]*--font-display:'Silkscreen'/, 'Silkscreen is scoped to crt');
+  assert.match(html, /:root\[data-theme="lcars"\]\{[^}]*--font-display:'Antonio'/s, 'LCARS keeps Antonio');
+});
+
+test('a declared face must also be CONSUMED, or it is 16 KB that nothing can request', () => {
+  // Caught live: --font-display was defined for crt and NOTHING under crt used var(--font-display),
+  // so the headings resolved to the body stack and Silkscreen stayed `unloaded` with
+  // document.fonts.check false. Shipping a font is declare + serve + REFERENCE; the first two
+  // alone look exactly like success.
+  assert.match(html, /\[data-theme="crt"\] h2,\[data-theme="crt"\] \.eyebrow,\[data-theme="crt"\] \.htitle[^{]*\{font-family:var\(--font-display\)\}/, 'crt consumes its display face');
+  assert.match(html, /\[data-theme="crt"\] body\{font-family:var\(--font-body\)\}/, 'and its body face');
+  // every --font-* variable that is DEFINED must be referenced somewhere, in any theme
+  for (const m of html.matchAll(/--font-(display|body|data):/g)) {
+    assert.ok(html.includes(`var(--font-${m[1]}`), `--font-${m[1]} is referenced, not just defined`);
+  }
+});
