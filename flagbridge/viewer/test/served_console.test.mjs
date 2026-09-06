@@ -213,12 +213,27 @@ test('mockup parity: quiet severity, plain FLAG BRIDGE tag, option labels in the
   assert.ok(!/\.qtext\{[^}]*text-transform:uppercase/.test(html) && !/\[data-theme="lcars"\] \.qtext\{[^}]*text-transform:uppercase/.test(html),
     'the question headline is never uppercased (readability decision, controller-agreed 2026-09-07)');
 
-  // (2) SEVERITY is quiet inline text — no box competing with the ship tag beside it.
+  // (2) SEVERITY is quiet inline text — no box competing with the ship tag beside it — and
+  // its colour comes from the BAND, not from the text. These two travel together: the band is
+  // what carries severity in the mockup, which is why `.qhead .sev` has no colour rule. A
+  // future edit that re-adds a colour here WITHOUT removing the band makes it redundant; one
+  // that removes the band without restoring a colour loses severity entirely. Hence one test.
   const sev = /\n\s*\.sev\{([^}]*)\}/.exec(html);
   assert.ok(sev, 'the .sev rule is identifiable');
   assert.ok(!/padding:/.test(sev[1]) && !/border-radius:/.test(sev[1]), 'severity carries no pill box');
-  assert.ok(!/\.sev\.high\{[^}]*(border:|background:)/.test(html), 'the high severity chip has no border or fill');
-  assert.ok(/\.sev\.high\{[^}]*color:var\(--crit\)/.test(html), 'high keeps the crit COLOUR (severity must stay legible)');
+  assert.ok(!/\.sev\.high\{/.test(html), 'severity text carries no colour of its own — the band carries it');
+  // the band, base + the LCARS colours the mockup specifies
+  assert.ok(/\n\s*\.qhdr\{[^}]*background:var\(--surface-raised\)/.test(html), 'the header is a band in every theme');
+  assert.ok(/\.qcard\.high \.qhdr\{background:var\(--crit-soft\)\}/.test(html), 'the high band is distinct from the routine band');
+  assert.ok(/\[data-theme="lcars"\] \.qhdr\{[^}]*background:var\(--accent-4\)/.test(html), 'LCARS routine band is the mockup purple');
+  assert.ok(/\[data-theme="lcars"\] \.qcard\.high \.qhdr\{[^}]*background:var\(--crit\)/.test(html), 'LCARS high band is the mockup crit');
+  assert.ok(/\[data-theme="lcars"\] \.qcard\.high \.qhdr \.ship-tag\{[^}]*color:var\(--crit\)/.test(html), 'the ship tag inverts on the high band so it stays legible');
+  // (2b) the ANSWER button is the mockup's pill: --ok fill, display face, uppercase
+  const ans = /\[data-theme="lcars"\] \.qopts button\{([^}]*)\}/.exec(html);
+  assert.ok(ans, 'the LCARS answer-button rule is identifiable');
+  for (const need of ['background:var\\(--ok\\)', 'font-family:var\\(--font-display\\)', 'text-transform:uppercase']) {
+    assert.ok(new RegExp(need).test(ans[1]), `the ANSWER button carries ${need}`);
+  }
 
   // (3) The FLAG BRIDGE tag is plain tracked text, not a bordered box.
   const tier = /\n\s*\.wordmark \.tier\{([^}]*)\}/.exec(html);

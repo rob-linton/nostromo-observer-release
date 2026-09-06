@@ -220,7 +220,13 @@
     .qcard{background:var(--surface);border:1px solid var(--edge);border-top:2px solid var(--edge-bright);border-radius:5px;overflow:hidden}
     .qcard.high{border-top-color:var(--crit)}
     .qcard + .qcard{margin-top:14px}
-    .qhdr{display:flex;align-items:center;gap:8px;padding:10px 14px 0;font-size:11px;color:var(--text-secondary);flex-wrap:wrap}
+    /* MOCKUP PARITY (round 4): the question header is a severity-coloured BAND (mockup
+       `.qhead` / `.qcard.high .qhead`). This and the `.sev` colour below are ONE change:
+       the band is what carries severity in the design, which is exactly why the mockup's
+       `.sev` has no colour of its own. Shipping either half alone is worse than neither —
+       a band plus red text is redundant, and colourless text with no band loses severity. */
+    .qhdr{display:flex;align-items:center;gap:8px;padding:9px 14px;font-size:11px;color:var(--text-secondary);flex-wrap:wrap;background:var(--surface-raised)}
+    .qcard.high .qhdr{background:var(--crit-soft)}
     .qhdr > *{min-width:0;overflow-wrap:anywhere}
     .qhdr .age{white-space:nowrap}
     .ship-tag{font-size:10px;letter-spacing:.05em;color:var(--text-primary);border:1px solid var(--edge);padding:1px 6px;border-radius:2px}
@@ -228,10 +234,10 @@
        with no box (`.qhead .sev`), not a bordered pill competing with the ship tag beside it.
        The crit colour on `high` is KEPT: the mockup drops it, but colour is the only thing that
        makes severity legible at a glance, and losing it would trade information for fidelity. */
+    /* Severity is carried by the BAND above, so the text itself inherits the band's colour
+       (mockup `.qhead .sev` has no colour rule). Do not re-add one without removing the band. */
     .sev{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase}
-    .sev.high{color:var(--crit)}
-    .sev.routine{color:var(--text-secondary)}
-    .qhdr .age{margin-left:auto;color:var(--text-ghost)}
+    .qhdr .age{margin-left:auto;opacity:.8}
     .qtext{padding:8px 14px 4px;font-size:14.5px;font-weight:600;color:var(--text-primary);line-height:1.4;overflow-wrap:anywhere}
     .qcontext{padding:2px 14px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6;max-width:64ch;overflow-wrap:anywhere}
     .qopts{display:flex;flex-direction:column;gap:7px;padding:0 14px 12px;min-width:0}
@@ -383,7 +389,15 @@
        reads carefully and sometimes acts on irreversibly. Controller agreed 2026-09-07 —
        do NOT "restore" uppercase on the question headline. */
     [data-theme="lcars"] .qoptlabel{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.02em;font-size:13px}
-    [data-theme="lcars"] #ctlsend,[data-theme="lcars"] .qopts button,[data-theme="lcars"] #dockbtn{background:var(--accent);color:var(--on-accent);border:none}
+    [data-theme="lcars"] #ctlsend,[data-theme="lcars"] #dockbtn{background:var(--accent);color:var(--on-accent);border:none}
+    /* the mockup's bands: purple for routine, crit for high, with the ship tag inverted on
+       the high band so it stays legible (`.qcard.high .qhead .shiptag{color:var(--crit)}`) */
+    [data-theme="lcars"] .qhdr{background:var(--accent-4);color:var(--text-primary)}
+    [data-theme="lcars"] .qcard.high .qhdr{background:var(--crit);color:var(--on-accent)}
+    [data-theme="lcars"] .qhdr .ship-tag{background:var(--on-accent);color:var(--text-primary);border:none}
+    [data-theme="lcars"] .qcard.high .qhdr .ship-tag{background:var(--on-accent);color:var(--crit)}
+    /* (3) ANSWER is the mockup's pill: --ok fill, display face, uppercase (`.qact .ans`) */
+    [data-theme="lcars"] .qopts button{background:var(--ok);color:var(--on-accent);border:none;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;padding:9px 22px;font-weight:400}
 
     /* ===== OP-6 P0 — responsive LCARS tiers + rail controls (ux-spec §3.3 / §3.4) ===== */
     /* rail pills render alike whether <a> (nav) or <button> (SETTINGS/LOG OUT) */
