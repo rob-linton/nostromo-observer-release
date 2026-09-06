@@ -188,6 +188,10 @@ struct ShipState {
     /// Per-pane live output buffer + fan-out for the drill-in SHIP terminal (S6.4). Fed
     /// from the same `snap`/`out` stream; a browser WS replays the tail then streams live.
     screens: Arc<crate::screen::PaneScreens>,
+    /// The ship's own background tasks (`run_ship` + `poll_ship_health`). Kept INSIDE
+    /// the state so the `ships` map entry is the single atomic registration: whoever
+    /// removes the entry (undock, same-id re-dock) holds exactly the tasks to abort.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// A no-op [`CertSource`] for the plaintext transport — never called while
@@ -203,6 +207,9 @@ impl CertSource for NoCert {
 /// The console's fleet: one adapter per docked ship, a shared question inbox, the
 /// audit log.
 pub struct FleetManager {
+    /// The live registrations. This map is the SINGLE atomic unit of registration: a
+    /// `ShipState` carries its own background tasks, so removing (or displacing) an
+    /// entry hands the remover exactly the tasks to abort (P1-server §9.4 item 4).
     ships: DashMap<String, Arc<Mutex<ShipState>>>,
     inbox: Arc<Mutex<FleetInbox>>,
     audit: AuditLog,
@@ -282,18 +289,65 @@ impl FleetManager {
             failed_polls: 0,
             activity: crate::activity::ActivityLog::default(),
             screens: Arc::new(crate::screen::PaneScreens::new()),
+            tasks: vec![],
         }));
-        self.ships.insert(instance_id.clone(), ship.clone());
         let _ = self.audit.append(&crate::audit::AuditRow::pairing(
             crate::audit::AuditKind::Pair,
             req.client_label,
         ));
 
+        // Spawn the ship's tasks BEFORE publishing it and keep the handles INSIDE the
+        // ShipState, so the `ships` map is the single atomic registration: whatever
+        // entry a concurrent `undock` (or a same-id re-dock) removes carries exactly
+        // the tasks keeping it alive — a stream can never outlive its registration.
         let inbox = self.inbox.clone();
-        tokio::spawn(run_ship(ship.clone(), inbox, adapter.clone()));
+        let t_run = tokio::spawn(run_ship(ship.clone(), inbox, adapter.clone()));
         // Health probe (§9.4.4: DARK within three failed polls).
-        tokio::spawn(poll_ship_health(ship, adapter, self.poll_interval));
+        let t_poll = tokio::spawn(poll_ship_health(ship.clone(), adapter, self.poll_interval));
+        ship.lock().unwrap().tasks = vec![t_run, t_poll];
+        if let Some(old) = self.ships.insert(instance_id.clone(), ship) {
+            // A re-dock of the same id replaces — and aborts — the previous pair.
+            abort_ship_tasks(&old);
+        }
         Ok(instance_id)
+    }
+
+    /// Undock a ship (P1-server, §9.4 item 4): drop its live registration so it
+    /// disappears from `fleet_snapshot`, stop its background tasks, and write an
+    /// `undock` audit row (who / ship id / label). Control-scope only — the same gate
+    /// as `/control` (a `view` console is refused). Idempotent: a second call is
+    /// `Unknown`. Nothing on disk (audit rows, evidence) is deleted — only the
+    /// in-memory registration.
+    pub fn undock(&self, id: &str, who: &str) -> Result<Option<String>, UndockError> {
+        // ONE atomic map op: the entry is removed only if it passes the scope gate, so
+        // the entry we checked is the entry we removed (no TOCTOU against a re-dock).
+        let removed = self.ships.remove_if(id, |_, ship| {
+            let s = ship.lock().unwrap();
+            matches!(s.adapter.scope(), Some(Scope::Control) | Some(Scope::Xo))
+        });
+        let Some((_, ship)) = removed else {
+            return Err(if self.ships.contains_key(id) {
+                UndockError::ViewScope
+            } else {
+                UndockError::Unknown
+            });
+        };
+        let label = ship_label(&ship.lock().unwrap());
+        // Stop the tasks that were keeping it alive — they are the ones recorded in the
+        // very entry we just removed.
+        abort_ship_tasks(&ship);
+        // Its Fleet-Inbox questions go with it: with the stream gone nothing could ever
+        // answer or resolve them (they would sit open for the daemon's lifetime).
+        let dropped = self.inbox.lock().unwrap().remove_ship(id);
+        if !dropped.is_empty() {
+            tracing::info!(ship = id, questions = ?dropped, "undock dropped the ship's inbox questions");
+        }
+        let _ = self.audit.append(&crate::audit::AuditRow::undock(
+            Some(who.to_string()),
+            id,
+            label.clone(),
+        ));
+        Ok(label)
     }
 
     /// Route an answer to the ship that owns the question (§9.6.1).
@@ -420,58 +474,13 @@ impl FleetManager {
             .map_err(|r| r.to_string())
     }
 
-    /// The FLEET snapshot the browser renders (one card per ship).
-    pub fn fleet_snapshot(&self) -> Value {
-        let inbox = self.inbox.lock().unwrap();
-        let ships: Vec<Value> = self
-            .ships
-            .iter()
-            .map(|e| {
-                let s = e.value().lock().unwrap();
-                let plan_state = s
-                    .summary
-                    .as_ref()
-                    .map(|sm| sm.plan.state.clone())
-                    .unwrap_or_default();
-                let controller = controller_pane(&s.roster);
-                let xo = derive_xo_state(controller, Some(&plan_state), None, false, None, CADENCE_SECS);
-                let open = inbox
-                    .active_sorted()
-                    .iter()
-                    .filter(|q| Some(q.instance_id.as_str()) == s.identity.as_ref().map(|i| i.instance_id.as_str()) && q.is_open())
-                    .count();
-                json!({
-                    "instance_id": s.identity.as_ref().map(|i| i.instance_id.clone()),
-                    "endpoint": s.endpoint,
-                    "nickname": s.nickname,
-                    "callsign": s.identity.as_ref().and_then(|i| i.callsign.clone()),
-                    "login_host": s.identity.as_ref().map(|i| format!("{}@{}", i.login, i.hostname)),
-                    "health": health_str(&s.health),
-                    "xo": xo_str(xo),
-                    "plan": s.summary.as_ref().map(|sm| json!({
-                        "name": sm.plan.name, "state": sm.plan.state,
-                        "loaded": sm.plan.loaded, "summary": sm.plan.summary,
-                    })),
-                    // OP-6 fleet-wall cards: surface the DoD/steps progress already parsed into
-                    // the plan's `extra` map, so a card shows the progress bar + N/M without a
-                    // per-ship drill-in fetch (no new endpoint).
-                    "dod": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("dod")).cloned(),
-                    "steps": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("steps")).cloned(),
-                    "crew": s.roster.len(),
-                    "open_questions": open,
-                })
-            })
-            .collect();
-        json!({ "ships": ships })
-    }
-
-    /// Per-ship detail for the drill-in (§9.7): the full crew roster (per-worker
-    /// label/role/topic/model/status) + the full Mission summary (for mission.mjs) + the
-    /// derived health/xo. Questions are filtered client-side from `/api/questions` by
-    /// `instance_id`. `None` if no such ship. (Console-half telemetry — no wire change.)
-    pub fn ship_detail(&self, id: &str) -> Option<Value> {
-        let ship = self.ships.get(id)?;
-        let s = ship.value().lock().unwrap();
+    /// The ONE documented ship shape (P1-server, spec §9.1 V10 / §9.4 item 3;
+    /// ARCHITECTURE.md "Console API contracts"). `fleet_snapshot` emits exactly this per
+    /// ship and `ship_detail` EXTENDS it with the drill-in extras, so a viewer can read
+    /// any card field from either route. Every key is always present (`null` where
+    /// documented, never absent). `open` is the ship's open Fleet-Inbox count, computed
+    /// by the caller under the inbox lock (lock order is always inbox → ship).
+    fn ship_card(s: &ShipState, open: usize) -> serde_json::Map<String, Value> {
         let plan_state = s
             .summary
             .as_ref()
@@ -486,27 +495,85 @@ impl FleetManager {
             None,
             CADENCE_SECS,
         );
-        Some(json!({
+        let (label, identified, summary_age_ms) = ship_shape_extras(s);
+        let card = json!({
             "instance_id": s.identity.as_ref().map(|i| i.instance_id.clone()),
-            "callsign": s.identity.as_ref().and_then(|i| i.callsign.clone()),
             "endpoint": s.endpoint,
             "nickname": s.nickname,
+            "callsign": s.identity.as_ref().and_then(|i| i.callsign.clone()),
+            "label": label,
             "login_host": s.identity.as_ref().map(|i| format!("{}@{}", i.login, i.hostname)),
+            // The enum strings: online|degraded|link-lost|unpaired and
+            // off|busy|idle|stalled|hung|parked|operator|plan-done.
             "health": health_str(&s.health),
             "xo": xo_str(xo),
-            // The scope the ship granted this console (`view`/`control`/`xo`) — drives the
-            // drill-in arm-to-type gate (S6 Stage 2b). `view` = read-only, no CONTROL panel.
-            "scope": scope_str(s.adapter.scope()),
-            // Full per-worker roster (id/label/role/ready/paused/user_active/topic/model/…).
-            "crew_panes": s.roster,
-            // Full Mission summary for mission.mjs (null until the ship reports one).
-            "summary": s.summary,
-            // S6 Stage 2a: the live per-worker activity tail + bus/traffic log, folded from
-            // the ship's `out`/`bus` frames (bounded rings; oldest→newest). Empty arrays
-            // until the ship streams them. Console-only telemetry — no wire change.
-            "activity": s.activity.recent_activity(150),
-            "bus": s.activity.recent_bus(60),
-        }))
+            "identified": identified,
+            "summary_age_ms": summary_age_ms,
+            "plan": s.summary.as_ref().map(|sm| json!({
+                "name": sm.plan.name, "state": sm.plan.state,
+                "loaded": sm.plan.loaded, "summary": sm.plan.summary,
+            })),
+            // OP-6 fleet-wall cards: surface the DoD/steps progress already parsed into
+            // the plan's `extra` map, so a card shows the progress bar + N/M without a
+            // per-ship drill-in fetch (no new endpoint).
+            "dod": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("dod")).cloned(),
+            "steps": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("steps")).cloned(),
+            "crew": s.roster.len(),
+            "open_questions": open,
+        });
+        match card {
+            Value::Object(m) => m,
+            _ => unreachable!("json! object literal"),
+        }
+    }
+
+    /// This ship's OPEN Fleet-Inbox questions (the card's `open_questions`).
+    fn open_questions_for(inbox: &FleetInbox, s: &ShipState) -> usize {
+        let iid = s.identity.as_ref().map(|i| i.instance_id.as_str());
+        inbox
+            .active_sorted()
+            .iter()
+            .filter(|q| Some(q.instance_id.as_str()) == iid && q.is_open())
+            .count()
+    }
+
+    /// The FLEET snapshot the browser renders (one card per ship).
+    pub fn fleet_snapshot(&self) -> Value {
+        let inbox = self.inbox.lock().unwrap();
+        let ships: Vec<Value> = self
+            .ships
+            .iter()
+            .map(|e| {
+                let s = e.value().lock().unwrap();
+                Value::Object(Self::ship_card(&s, Self::open_questions_for(&inbox, &s)))
+            })
+            .collect();
+        json!({ "ships": ships })
+    }
+
+    /// Per-ship detail for the drill-in (§9.7): the full card (`ship_card`) PLUS the
+    /// full crew roster (per-worker label/role/topic/model/status), the full Mission
+    /// summary (for mission.mjs), the granted scope and the activity/bus feeds.
+    /// Questions are filtered client-side from `/api/questions` by `instance_id`.
+    /// `None` if no such ship. (Console-half telemetry — no wire change.)
+    pub fn ship_detail(&self, id: &str) -> Option<Value> {
+        let inbox = self.inbox.lock().unwrap();
+        let ship = self.ships.get(id)?;
+        let s = ship.value().lock().unwrap();
+        let mut card = Self::ship_card(&s, Self::open_questions_for(&inbox, &s));
+        // The scope the ship granted this console (`view`/`control`/`xo`) — drives the
+        // drill-in arm-to-type gate (S6 Stage 2b). `view` = read-only, no CONTROL panel.
+        card.insert("scope".into(), json!(scope_str(s.adapter.scope())));
+        // Full per-worker roster (id/label/role/ready/paused/user_active/topic/model/…).
+        card.insert("crew_panes".into(), json!(s.roster));
+        // Full Mission summary for mission.mjs (null until the ship reports one).
+        card.insert("summary".into(), json!(s.summary));
+        // S6 Stage 2a: the live per-worker activity tail + bus/traffic log, folded from
+        // the ship's `out`/`bus` frames (bounded rings; oldest→newest). Empty arrays
+        // until the ship streams them. Console-only telemetry — no wire change.
+        card.insert("activity".into(), json!(s.activity.recent_activity(150)));
+        card.insert("bus".into(), json!(s.activity.recent_bus(60)));
+        Some(Value::Object(card))
     }
 
     /// The Fleet-Inbox snapshot (the QUESTIONS screen).
@@ -529,6 +596,14 @@ impl FleetManager {
     pub fn ship_count(&self) -> usize {
         self.ships.len()
     }
+}
+
+/// The card's `summary_age_ms` for a Mission summary stamped `generated_at`, as of
+/// `now`: `now − generated_at` clamped at 0 (a ship clock slightly ahead of ours must
+/// never read as a negative age), `None` when the stamp is empty/unparseable — so the
+/// viewer sees `null` ("never reported"), not a bogus 0.
+fn summary_age_ms_at(generated_at: &str, now: i64) -> Option<i64> {
+    rfc3339_to_ms(generated_at).map(|g| now.saturating_sub(g).max(0))
 }
 
 /// Parse a ship summary's rfc3339 `generated_at` into epoch-ms (drives LIVE/STALE/DARK).
@@ -617,6 +692,43 @@ async fn digest_task(manager: Arc<FleetManager>, mut poster: DigestPoster) {
 fn hhmm_utc() -> String {
     let d = time::OffsetDateTime::now_utc();
     format!("{:02}:{:02}", d.hour(), d.minute())
+}
+
+/// Why an undock was refused (P1-server). Mapped to HTTP by `api_undock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndockError {
+    /// No ship registered under that id (also the idempotent second-call result).
+    Unknown,
+    /// This console is paired for VIEW only — undock needs control scope.
+    ViewScope,
+}
+
+/// A ship's display label: callsign → nickname → `None`. Empty strings count as
+/// absent so an un-reported ship never gets an empty-string "label".
+fn ship_label(s: &ShipState) -> Option<String> {
+    s.identity
+        .as_ref()
+        .and_then(|i| i.callsign.clone())
+        .filter(|c| !c.is_empty())
+        .or_else(|| s.nickname.clone().filter(|n| !n.is_empty()))
+}
+
+/// The ONE documented ship-shape extras (P1-server, spec §9.1 V10 / §9.4 item 3):
+/// `(label, identified, summary_age_ms)`.
+/// - `identified`: the ship has a label AND at least one crew pane or an XO report
+///   (a Mission summary) — i.e. it has said who it is and shown some life; the viewer
+///   renders anything else as `UNIDENTIFIED · <id6>`.
+/// - `summary_age_ms`: `now - summary.generated_at`, clamped at 0; `None` when the
+///   ship has never reported a summary (or its stamp is unparseable).
+fn ship_shape_extras(s: &ShipState) -> (Option<String>, bool, Option<i64>) {
+    let label = ship_label(s);
+    let reported = !s.roster.is_empty() || s.summary.is_some();
+    let identified = label.is_some() && reported;
+    let summary_age_ms = s
+        .summary
+        .as_ref()
+        .and_then(|sm| summary_age_ms_at(&sm.generated_at, now_ms()));
+    (label, identified, summary_age_ms)
 }
 
 fn health_str(h: &Health) -> &'static str {
@@ -817,7 +929,7 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
     let gated = Router::new()
         .route("/", get(index))
         .route("/api/fleet", get(api_fleet))
-        .route("/api/ships/:id", get(api_ship))
+        .route("/api/ships/:id", get(api_ship).delete(api_undock))
         .route("/api/ships/:id/ws", get(api_ship_ws))
         .route("/api/ships/:id/scrollback", get(api_ship_scrollback))
         .route("/api/ships/:id/input", post(api_ship_input))
@@ -835,6 +947,10 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
         .route("/logout", post(logout))
         .route("/assets/*path", get(asset))
         .merge(gated)
+        // Outermost on purpose: it sees every `/api/*` response, including extractor
+        // rejections, 405s and the unmatched-path fallback (`Router::layer` wraps the
+        // fallback too; `route_layer` would not).
+        .layer(middleware::from_fn(jsonify_api_errors))
         .with_state(state)
 }
 
@@ -906,15 +1022,108 @@ async fn require_session(
     if state.auth.session_ok(req.headers()) {
         return next.run(req).await;
     }
-    // Browser navigations → login page; API → 401.
+    // API → JSON 401 (the viewer's `api()` contract, never HTML); browser navigations →
+    // the login page carrying `next=<original path+query>` so a successful login returns
+    // the operator to where they were, plus `reason=expired` when a session cookie WAS
+    // presented but no longer verifies — the tell that the login *expired* rather than
+    // never happened (spec §9.1 V10 / §9.4 item 10).
+    let had_cookie = cookie_value(req.headers()).is_some();
     if req.uri().path().starts_with("/api/") {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "unauthorized"})),
-        )
-            .into_response()
+        // The same `expired` tell as the page redirect, so a running SPA (which only
+        // ever makes API calls) can route itself to `/login?reason=expired&next=…`.
+        if had_cookie {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false, "status": 401, "error": "unauthorized", "reason": "expired"
+                })),
+            )
+                .into_response()
+        } else {
+            json_err(StatusCode::UNAUTHORIZED, "unauthorized")
+        }
     } else {
-        Redirect::to("/login").into_response()
+        let next_path = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        Redirect::to(&login_redirect(had_cookie, next_path)).into_response()
+    }
+}
+
+/// The `/login` URL a page navigation is bounced to: `reason=expired` only when a
+/// session cookie was presented (it failed `session_ok` → expired / invalid), and
+/// `next=<percent-encoded original path>` so login can return there.
+fn login_redirect(had_cookie: bool, next_path: &str) -> String {
+    let next = percent_encode_path(next_path);
+    if had_cookie {
+        format!("/login?reason=expired&next={next}")
+    } else {
+        format!("/login?next={next}")
+    }
+}
+
+/// Percent-encode a request path+query for use as a query VALUE: RFC 3986 unreserved
+/// bytes and `/` pass through; everything else (`?`, `&`, `=`, `#`, spaces, non-ASCII…)
+/// is `%XX`-encoded so the embedded `next` can't be confused with the login URL's own
+/// query parameters. (`percent-encoding` is only a transitive dep here — this is the
+/// whole of what we need from it.)
+fn percent_encode_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The §9.2 C3 guarantee enforced MECHANICALLY for every `/api/*` route: a non-2xx
+/// response that is not already JSON — an axum extractor rejection (missing/malformed
+/// JSON body, wrong content-type, a bad query), a 405, an unmatched `/api/…` path —
+/// is rewritten into the `{"ok":false,"status":N,"error":msg}` body, so the viewer's
+/// `api()` never sees text/plain or an empty error body. Handler-authored JSON errors
+/// pass through untouched; 2xx/3xx/101 (the terminal WS upgrade) are never touched.
+async fn jsonify_api_errors(req: axum::extract::Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if !is_api || !(status.is_client_error() || status.is_server_error()) {
+        return resp;
+    }
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if is_json {
+        return resp;
+    }
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    let msg = if text.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("error")
+            .to_ascii_lowercase()
+    } else {
+        text
+    };
+    json_err(status, &msg)
+}
+
+/// Abort a ship's background tasks (`run_ship` + `poll_ship_health`) — called with the
+/// ShipState the caller has just REMOVED from (or displaced in) the `ships` map, so the
+/// tasks aborted are exactly the ones that belonged to that registration.
+fn abort_ship_tasks(ship: &Arc<Mutex<ShipState>>) {
+    for h in ship.lock().unwrap().tasks.drain(..) {
+        h.abort();
     }
 }
 
@@ -940,26 +1149,71 @@ fn serve_asset(path: &str) -> Response {
     }
 }
 
-async fn login_page() -> Response {
+/// `GET /login[?next=…&reason=expired]`. The server is the single authority on `next`:
+/// a `next` that is not a same-origin relative path (`sanitize_next` refuses it) is
+/// stripped by bouncing to a clean `/login` (keeping `reason=expired`), so the login
+/// page's own `next` handling can only ever see a value the server already vetted —
+/// a crafted `/login?next=/%09/evil.com` never reaches the client regex.
+async fn login_page(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    if let Some(next) = q.get("next") {
+        if sanitize_next(Some(next)) != *next {
+            let clean = if q.get("reason").map(String::as_str) == Some("expired") {
+                "/login?reason=expired"
+            } else {
+                "/login"
+            };
+            return Redirect::to(clean).into_response();
+        }
+    }
     serve_asset("login.html")
 }
 
 #[derive(serde::Deserialize)]
 struct LoginBody {
     password: String,
+    /// Where to go after a successful login (the `next` the login page was opened
+    /// with). Sanitised server-side — only a same-origin relative path is honoured.
+    #[serde(default)]
+    next: Option<String>,
 }
 
 async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
     // Blunt brute force with a fixed delay on failure (mirrors the bridge gate).
     if !state.auth.check_password(&body.password) {
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false}))).into_response();
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let cookie = format!(
         "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
         state.auth.mint_cookie()
     );
-    ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
+    let next = sanitize_next(body.next.as_deref());
+    (
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({"ok": true, "next": next})),
+    )
+        .into_response()
+}
+
+/// Only a same-origin RELATIVE path is honoured as the post-login destination: it must
+/// start with a single `/` — not `//` or `/\` (protocol-relative → open redirect) —
+/// carry no scheme (`https://…`, `javascript:…` can't start with `/` anyway; `://` is
+/// refused as belt-and-braces), no backslash and no control characters. Anything else
+/// falls back to `/` (spec §9.4 item 10 — reject open redirects).
+fn sanitize_next(next: Option<&str>) -> String {
+    let Some(n) = next else {
+        return "/".into();
+    };
+    let ok = n.starts_with('/')
+        && !n.starts_with("//")
+        && !n.contains('\\')
+        && !n.contains("://")
+        && !n.chars().any(char::is_control);
+    if ok {
+        n.to_string()
+    } else {
+        "/".into()
+    }
 }
 
 async fn logout() -> Response {
@@ -971,14 +1225,49 @@ async fn api_fleet(State(state): State<AppState>) -> Json<Value> {
     Json(state.manager.fleet_snapshot())
 }
 
+/// The viewer's `api()` error contract (spec §9.2 C3): every non-2xx from an API route
+/// is a JSON body `{"ok":false,"status":<code>,"error":<msg>}` — never HTML, never
+/// empty — so the client can render the failure instead of parsing garbage.
+fn json_err(status: StatusCode, error: &str) -> Response {
+    (
+        status,
+        Json(json!({ "ok": false, "status": status.as_u16(), "error": error })),
+    )
+        .into_response()
+}
+
+/// Map a `FleetManager` error string to the JSON error contract: an unknown ship is
+/// an explicit **404 `unknown ship`** (spec §9.3 I3 — no more phantom ships), a
+/// view-scope refusal is **403**, anything else keeps the handler's `default` status
+/// with the manager's message.
+fn manager_err(e: String, default: StatusCode) -> Response {
+    if e == "ship not docked" {
+        json_err(StatusCode::NOT_FOUND, "unknown ship")
+    } else if e.starts_with("view-scope") {
+        json_err(StatusCode::FORBIDDEN, &e)
+    } else {
+        json_err(default, &e)
+    }
+}
+
 async fn api_ship(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.manager.ship_detail(&id) {
         Some(v) => Json(v).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "no such ship" })),
-        )
-            .into_response(),
+        None => json_err(StatusCode::NOT_FOUND, "unknown ship"),
+    }
+}
+
+/// `DELETE /api/ships/:id` — undock a ship (P1-server, spec §9.4 item 4). Control
+/// scope only (403 for a view console), 404 for an unknown id (idempotent second
+/// call), `{"ok":true}` on success; audited as an `undock` row.
+async fn api_undock(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.undock(&id, "flag-console") {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(UndockError::Unknown) => json_err(StatusCode::NOT_FOUND, "unknown ship"),
+        Err(UndockError::ViewScope) => json_err(
+            StatusCode::FORBIDDEN,
+            "view-scope: this console is paired for VIEW only",
+        ),
     }
 }
 
@@ -1000,22 +1289,17 @@ async fn api_answer(
 ) -> Response {
     match state.manager.answer(&id, &body.text, body.option_key).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": e})),
-        )
-            .into_response(),
+        // An unknown/expired question is 400; a question whose ship is gone is the 404
+        // `unknown ship` contract; a view-scope refusal is 403.
+        Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
     }
 }
 
 async fn api_dock(State(state): State<AppState>, Json(req): Json<DockRequest>) -> Response {
     match state.manager.dock(req).await {
         Ok(instance_id) => Json(json!({"ok": true, "instance_id": instance_id})).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"ok": false, "error": e})),
-        )
-            .into_response(),
+        // A dock failure is the ship (transport/pair) refusing us: 502 with the reason.
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, &e),
     }
 }
 
@@ -1051,13 +1335,10 @@ async fn api_ship_input(
         .await
     {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        // `xo-confirm-required` / `view-scope` are actionable client states, not server
-        // faults — surface the reason so the UI can re-prompt (confirm) or disable.
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": e})),
-        )
-            .into_response(),
+        // `xo-confirm-required` (400) / `view-scope` (403) are actionable client states,
+        // not server faults — surface the reason so the UI can re-prompt (confirm) or
+        // disable; an unknown ship is the 404 `unknown ship` contract.
+        Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
     }
 }
 
@@ -1074,19 +1355,11 @@ async fn api_ship_control(
     Json(body): Json<ShipControlBody>,
 ) -> Response {
     let Some(key) = parse_control_key(&body.key) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "unknown control key"})),
-        )
-            .into_response();
+        return json_err(StatusCode::BAD_REQUEST, "unknown control key");
     };
     match state.manager.send_control(&id, &body.pane_id, key).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": e})),
-        )
-            .into_response(),
+        Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
     }
 }
 
@@ -1122,7 +1395,7 @@ async fn api_ship_ws(
     Query(q): Query<PaneQuery>,
 ) -> Response {
     let Some(screens) = state.manager.ship_screens(&id) else {
-        return (StatusCode::NOT_FOUND, "no such ship").into_response();
+        return json_err(StatusCode::NOT_FOUND, "unknown ship");
     };
     let pane = q.pane;
     ws.on_upgrade(move |socket| ship_terminal_ws(socket, screens, pane))
@@ -1173,11 +1446,8 @@ async fn api_ship_scrollback(
 ) -> Response {
     match state.manager.scrollback(&id, &q.pane, q.lines).await {
         Ok(text) => Json(json!({ "ok": true, "text": text })).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        // An unknown ship is 404; a docked ship whose bridge failed the proxy is 502.
+        Err(e) => manager_err(e, StatusCode::BAD_GATEWAY),
     }
 }
 
@@ -1326,7 +1596,151 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::reject_in_process_flagxo;
+    use super::{
+        json_err, login_redirect, manager_err, percent_encode_path, reject_in_process_flagxo,
+        sanitize_next,
+    };
+    use axum::http::StatusCode;
+
+    // The card's summary age: clamped at 0 for a ship clock ahead of ours, `None` (→
+    // `null`, "never reported") for an unparseable stamp — never a bogus 0.
+    #[test]
+    fn summary_age_is_clamped_and_null_when_unparseable() {
+        use super::summary_age_ms_at;
+        let now = super::rfc3339_to_ms("2026-09-06T12:00:00+10:00").unwrap();
+        assert_eq!(
+            summary_age_ms_at("2026-09-06T11:59:00+10:00", now),
+            Some(60_000),
+            "a minute-old summary is 60 000 ms old"
+        );
+        assert_eq!(
+            summary_age_ms_at("2026-09-06T12:05:00+10:00", now),
+            Some(0),
+            "a future stamp (ship clock ahead) clamps to 0, never negative"
+        );
+        assert_eq!(summary_age_ms_at("", now), None, "empty → null");
+        assert_eq!(
+            summary_age_ms_at("yesterday-ish", now),
+            None,
+            "garbage → null"
+        );
+    }
+
+    async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("a JSON body")
+    }
+
+    // P1-server §9.2 C3: every API error is `{"ok":false,"status":N,"error":"…"}`.
+    #[tokio::test]
+    async fn json_err_carries_the_documented_contract() {
+        let resp = json_err(StatusCode::NOT_FOUND, "unknown ship");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json"),
+            "a JSON body, never HTML/empty"
+        );
+        let v = body_json(resp).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["status"], 404);
+        assert_eq!(v["error"], "unknown ship");
+    }
+
+    // The manager's string errors map onto the contract: unknown ship → 404 (never the
+    // handler's default), view-scope → 403, anything else keeps the default status.
+    #[tokio::test]
+    async fn manager_err_maps_unknown_ship_and_view_scope() {
+        let r = manager_err("ship not docked".into(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(r).await["error"], "unknown ship");
+
+        let r = manager_err(
+            "view-scope: this console is paired for VIEW only".into(),
+            StatusCode::BAD_GATEWAY,
+        );
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(body_json(r).await["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("view-scope"));
+
+        let r = manager_err("xo-confirm-required".into(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(r).await;
+        assert_eq!(v["status"], 400);
+        assert_eq!(v["error"], "xo-confirm-required");
+    }
+
+    // §9.4 item 10: only a same-origin relative path survives; every open-redirect
+    // shape collapses to `/`.
+    #[test]
+    fn sanitize_next_rejects_open_redirects() {
+        assert_eq!(sanitize_next(None), "/");
+        assert_eq!(sanitize_next(Some("")), "/");
+        assert_eq!(sanitize_next(Some("/")), "/");
+        assert_eq!(sanitize_next(Some("/fleet?x=1")), "/fleet?x=1");
+        assert_eq!(
+            sanitize_next(Some("/ships/iid-1#pane")),
+            "/ships/iid-1#pane"
+        );
+        let rejected = [
+            "//evil.com",
+            "//evil.com/x",
+            "/\\evil.com",
+            "/\\\\evil.com",
+            "https://evil.com",
+            "http://evil.com/",
+            "javascript:alert(1)",
+            "fleet",
+            "evil.com",
+            "/ok\nSet-Cookie: x=y",
+            "/ok\r\n",
+            "/a\tb",
+        ];
+        for bad in rejected {
+            assert_eq!(sanitize_next(Some(bad)), "/", "must reject {bad:?}");
+        }
+        assert_eq!(
+            rejected.len(),
+            12,
+            "non-vacuity: every shape above was checked"
+        );
+    }
+
+    // The `next` value is percent-encoded so it can't be confused with the login URL's
+    // own query; unreserved bytes + `/` stay readable.
+    #[test]
+    fn percent_encode_path_keeps_unreserved_and_slash() {
+        assert_eq!(percent_encode_path("/"), "/");
+        assert_eq!(percent_encode_path("/fleet"), "/fleet");
+        assert_eq!(
+            percent_encode_path("/fleet?x=1&y=2"),
+            "/fleet%3Fx%3D1%26y%3D2"
+        );
+        assert_eq!(percent_encode_path("/a b#c"), "/a%20b%23c");
+        assert_eq!(percent_encode_path("/é"), "/%C3%A9");
+        assert_eq!(percent_encode_path("/-._~AZaz09"), "/-._~AZaz09");
+    }
+
+    // §9.1 V10: `reason=expired` only when a session cookie was presented; `next`
+    // always carries the original path+query.
+    #[test]
+    fn login_redirect_marks_expired_only_with_a_cookie() {
+        assert_eq!(login_redirect(false, "/"), "/login?next=/");
+        assert_eq!(
+            login_redirect(true, "/fleet?x=1"),
+            "/login?reason=expired&next=/fleet%3Fx%3D1"
+        );
+        assert!(
+            !login_redirect(false, "/fleet").contains("expired"),
+            "no cookie → not 'expired', just not logged in"
+        );
+    }
 
     // Decision-6 hard gate fires: an operator who sets FLAGBRIDGE_FLAGXO gets a fatal
     // refusal (the console never spawns the AI in-process under its own login).

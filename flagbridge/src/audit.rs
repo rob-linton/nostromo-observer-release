@@ -41,6 +41,10 @@ pub enum AuditKind {
     Revoke,
     /// A control-window open/close request.
     ControlWindow,
+    /// A ship was undocked (its registration dropped) from the console — P1-server
+    /// §9.4 item 4. Records who, the ship id (`pane`) and its label (`ship_label`);
+    /// no on-disk evidence for the ship is removed, only the live registration.
+    Undock,
 }
 
 /// One console audit row. `payload_blake3` + `payload_len` stand in for the bytes,
@@ -66,6 +70,10 @@ pub struct AuditRow {
     /// Whether the broker confirmed it sent the separated Enter (§9.4.2 H7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitted: Option<bool>,
+    /// The ship's display label at the time of an `Undock` row (callsign → nickname →
+    /// endpoint), so the audit reads without a lookup once the ship is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_label: Option<String>,
 }
 
 impl AuditRow {
@@ -92,6 +100,7 @@ impl AuditRow {
             payload_blake3: Some(payload_blake3(payload)),
             payload_len: Some(payload.len()),
             submitted: Some(submitted),
+            ship_label: None,
         }
     }
 
@@ -111,6 +120,7 @@ impl AuditRow {
             payload_blake3: Some(payload_blake3(key.as_bytes())),
             payload_len: Some(key.len()),
             submitted: None,
+            ship_label: None,
         }
     }
 
@@ -125,6 +135,24 @@ impl AuditRow {
             payload_blake3: None,
             payload_len: None,
             submitted: None,
+            ship_label: None,
+        }
+    }
+
+    /// An undock row (P1-server): `who` did it (the console origin label), which ship
+    /// (`pane` carries the instance id) and the ship's display label at that moment.
+    /// No payload — nothing about the ship's credential is recorded.
+    pub fn undock(who: Option<String>, ship_id: impl Into<String>, label: Option<String>) -> Self {
+        AuditRow {
+            ts: Self::now_ts(),
+            kind: AuditKind::Undock,
+            pane: Some(ship_id.into()),
+            origin_client_id: None,
+            origin_label: who,
+            payload_blake3: None,
+            payload_len: None,
+            submitted: None,
+            ship_label: label,
         }
     }
 }

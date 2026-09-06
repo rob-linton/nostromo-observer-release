@@ -207,6 +207,22 @@ impl FleetInbox {
             .collect();
     }
 
+    /// Drop every question owned by `instance_id` — an UNDOCKED ship (P1-server): its
+    /// stream is gone, so no terminal event could ever clear them and nothing could
+    /// route an answer. Returns the ids dropped (for the log). Order unspecified.
+    pub fn remove_ship(&mut self, instance_id: &str) -> Vec<String> {
+        let ids: Vec<String> = self
+            .questions
+            .values()
+            .filter(|q| q.instance_id == instance_id)
+            .map(|q| q.id.clone())
+            .collect();
+        for id in &ids {
+            self.questions.remove(id);
+        }
+        ids
+    }
+
     /// The `? N` badge: questions still awaiting an answer.
     pub fn open_count(&self) -> usize {
         self.questions.values().filter(|q| q.is_open()).count()

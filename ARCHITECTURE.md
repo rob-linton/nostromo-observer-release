@@ -75,14 +75,102 @@ One Rust binary (`flagbridge/`, `[[bin]] name = "nostromo-flagbridge"`), bound t
 two audiences on the same port:
 
 - **The human viewer** (browser, cookie-session-gated). Router
-  (`flagbridge/src/server.rs::app`): public `/healthz`, `/login`, `/assets/*`;
-  session-gated `/`, `/api/fleet`, `/api/questions`, `/api/questions/:id/answer`,
-  `/api/dock`. The session password is `FLAGBRIDGE_PASS` (a one-time password is
-  logged at startup if unset — `flagbridge/startup.sh:23-25`).
+  (`flagbridge/src/server.rs::app`): public `/healthz`, `GET|POST /login`, `/logout`,
+  `/assets/*`; session-gated `/`, `GET /api/fleet`, `GET|DELETE /api/ships/:id`,
+  `GET /api/ships/:id/ws`, `GET /api/ships/:id/scrollback`, `POST /api/ships/:id/input`,
+  `POST /api/ships/:id/control`, `GET /api/questions`, `POST /api/questions/:id/answer`,
+  `POST /api/dock`. The session password is `FLAGBRIDGE_PASS` (a one-time password is
+  logged at startup if unset — `flagbridge/startup.sh:23-25`). The per-ship routes,
+  their error contract, the ship shape and the login routing are specified in
+  "Console API contracts" below.
 - **The Flag XO**, over a **loopback `/mcp`** endpoint guarded by a **constant-time
   bearer check** (`FLAGBRIDGE_MCP_TOKEN`; `flagbridge/src/server.rs::require_mcp_bearer`).
   This is NOT cookie-gated — the `flagxo` session presents the token from its
   `.mcp.json` instead.
+
+### Console API contracts (P1-server; console UX spec §9.1 V10, §9.2 C3, §9.4 items 3/4/10)
+
+**One ship shape.** `GET /api/fleet` returns `{"ships":[<ship>, …]}` and
+`GET /api/ships/:id` returns the same `<ship>` object plus the drill-in extras
+(`scope`, `crew_panes`, `summary`, `activity`, …). Every field below is **always
+present** on every ship — `null` where documented, never absent — so the viewer never
+feature-detects a key. Built by ONE server-side function, `FleetManager::ship_card`
+(`flagbridge/src/server.rs`), that both `fleet_snapshot` and `ship_detail` use — the
+drill-in is a strict superset of the card; the tests in
+`flagbridge/tests/p1_server.rs` assert the field list against the live shape of BOTH
+routes.
+
+```json
+{
+  "instance_id": "iid-RIPLEY-01",
+  "endpoint": "192.0.2.190:8921",
+  "nickname": "RIPLEY",
+  "callsign": "RIPLEY",
+  "label": "RIPLEY",
+  "login_host": "operator2@reviewnode",
+  "health": "online",
+  "xo": "idle",
+  "identified": true,
+  "summary_age_ms": 4210,
+  "plan": { "name": "NOSTROMO Flag Bridge", "state": "IN_FLIGHT", "loaded": true, "summary": "…" },
+  "dod":   [ { "id": "d1", "text": "…", "done": false } ],
+  "steps": [ { "id": "s1", "text": "…", "state": "IN_FLIGHT" } ],
+  "crew": 2,
+  "open_questions": 0
+}
+```
+
+| field | type | meaning |
+|---|---|---|
+| `instance_id` | string \| null | the ship's broker `instance_id` (the `:id` of every per-ship route) |
+| `endpoint` | string | the `host:port` the console dialled |
+| `nickname` | string \| null | the operator's local nickname (from the dock) |
+| `callsign` | string \| null | the ship's own callsign (from `/api/identity`) |
+| `label` | string \| null | the display name: `callsign`, else `nickname`, else `null` |
+| `login_host` | string \| null | `login@hostname` from the ship identity |
+| `health` | enum string | **`online` \| `degraded` \| `link-lost` \| `unpaired`** (`model.rs::Health` via `health_str`) |
+| `xo` | enum string | `off` \| `busy` \| `idle` \| `stalled` \| `hung` \| `parked` \| `operator` \| `plan-done` (`xo_str`; `plan-done` = idle at the prompt with the Mission `plan.state` `COMPLETE`, the DIRECTIVE #0 stop) |
+| `identified` | bool | `label` is set **and** the ship has reported (a crew roster or a Mission summary) — a docked-but-silent ship is `false` |
+| `summary_age_ms` | int \| null | `now − summary.generated_at`, clamped at 0; `null` when the ship has never reported a summary |
+| `plan` | object \| null | `{name,state,loaded,summary}` from the Mission summary; `null` until reported |
+| `dod`, `steps` | array \| null | the DoD / steps blocks parsed from the summary's plan (#322); `null` until reported |
+| `crew` | int | number of panes in the roster |
+| `open_questions` | int | open Fleet-Inbox questions for this ship |
+
+**Error contract (every `/api/*` route).** A non-2xx is **always** a JSON body
+`{"ok":false,"status":<code>,"error":"<msg>"}` — never HTML, never empty. Handlers
+author it with `server.rs::json_err`, and the `jsonify_api_errors` middleware enforces
+it **mechanically** for anything else on `/api/*` (an axum extractor rejection — bad or
+missing JSON body, wrong content-type, bad query — a 405, an unmatched `/api/…` path).
+An unknown / undocked `:id` is **`404 "unknown ship"`** on every per-ship route (`GET`,
+`DELETE`, `/ws` upgrade, `/scrollback`, `/input`, `/control`, and an answer to a
+question whose ship is gone); a view-scope refusal is `403 "view-scope: …"`;
+`xo-confirm-required` and an unknown/expired question stay `400`; a proxy fault on a
+docked ship and a failed `POST /api/dock` are `502`; no session is `401 "unauthorized"`
+(with `"reason":"expired"` when a session cookie was presented but no longer verifies).
+
+**`DELETE /api/ships/:id` — undock.** Control (or XO) scope only — the same gate as
+`/control` — `403` for a view console. Drops the ship's live registration (aborts its
+stream + health-poll tasks, removes it from `fleet_snapshot`, drops its open Fleet-Inbox
+questions — nothing could ever answer or resolve them once its stream is gone), appends an audit row
+`{"kind":"undock","origin_label":"<who>","pane":"<ship id>","ship_label":"<label>"}` to
+`<dir>/audit/audit-YYYY-MM-DD.jsonl`, returns `{"ok":true}`. A second call is the
+idempotent `404`. **No on-disk evidence is removed** — only the registration.
+
+**Login-expired routing (`require_session`).** Without a valid session: an `/api/*`
+request gets the JSON `401` (plus `"reason":"expired"` when a cookie was presented); a
+page request is redirected (303) to `/login?next=<percent-encoded original path+query>`,
+with **`&reason=expired`** only when a session cookie *was* presented but no longer
+verifies (the tell that the login expired rather than never happened).
+
+**`next` is server-vetted at both ends, so the login page can never be an open
+redirect.** `sanitize_next` honours only a same-origin relative path (must start with a
+single `/`; `//`, `/\`, any scheme, a backslash or a control character → `/`).
+(1) `GET /login?next=<x>` refuses an unvetted `x` by bouncing to a clean `/login`
+(keeping `reason=expired`), so the page's own `next` handling — and the browser's
+tab/newline-stripping URL parser behind it — only ever sees a value the server already
+accepted; (2) `POST /login {"password","next"?}` answers `{"ok":true,"next":"<sanitised>"}`
+for a client that posts `next` and follows the response (the login.html half).
 
 **TLS (`flagbridge/src/tls.rs`).** Two halves, both `ring`-backed (matching
 broker/bridge):
