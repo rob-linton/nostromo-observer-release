@@ -195,7 +195,19 @@ PYEOF
 # Only in --write mode: a read-only run must not mutate the ledgers it is inspecting.
 if [ "${1:-}" = "--write" ]; then
   _rec="$(dirname "$0")/reconcile-directive-ledgers.py"
-  [ -f "$_rec" ] && python3 "$_rec" --write-back >/dev/null 2>&1
-  _rc=$?
-  [ -f "$_rec" ] && [ "$_rc" -gt 1 ] && echo "WARNING: ledger reconciliation exited $_rc (vacuous) — the two ledgers are NOT bound this pass" >&2
+  if [ -f "$_rec" ]; then
+    python3 "$_rec" --write-back >/tmp/.ledger-reconcile.$$ 2>&1
+    _rc=$?
+    # PRINT AND STORE MUST AGREE. The per-row lines above are what the CHECK returned; the
+    # reconciler may then change what is STORED. A stamper that prints `ok` and stores
+    # something else is worse than either alone — a reader's answer depends on where they
+    # look. So every row the reconciliation moved is echoed here, in the same output, after
+    # the fact. Silence below means printed == stored for every row.
+    if grep -qE '^  (WROTE BACK|REFUSED)' /tmp/.ledger-reconcile.$$; then
+      echo "---- reconciliation changed the STORED verdict for these rows (printed above != stored) ----"
+      sed -n '/^  WROTE BACK/,$p' /tmp/.ledger-reconcile.$$
+    fi
+    rm -f /tmp/.ledger-reconcile.$$
+    [ "$_rc" -gt 1 ] && echo "WARNING: ledger reconciliation exited $_rc (vacuous) — the two ledgers are NOT bound this pass" >&2
+  fi
 fi

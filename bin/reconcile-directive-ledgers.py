@@ -147,9 +147,33 @@ def main() -> int:
 
     reconciled, disagreements, unguarded, cwd_dependent = [], [], [], []
     for rid, srcs in sorted(by_id.items()):
-        cands = [(src, r.get("status"), r) for src, r in srcs.items()]
-        cands.sort(key=lambda c: rank(c[1]))
+        # NON-PARTICIPATION: a row with no check_cmd HAS NO CLAIM TO WEIGH.
+        #
+        # Its UNKNOWN does not mean "measured, inconclusive" — it means NOBODY WROTE A CHECK.
+        # STRICT WINS is the right rule when both sides measured; it is the wrong rule when
+        # only one did, because ranking UNKNOWN above MET makes ABSENCE OF EVIDENCE OUTRANK
+        # EVIDENCE. Measured 2026-09-07: `ship-bridge-fullscreen-button` and
+        # `fleet-inbox-bulletproof` both had an intent row that RAN and exited 0 (MET) and an
+        # ack duplicate carrying no check_cmd at all. The checkless UNKNOWN won, and #439's
+        # write-back then overwrote the measured MET in place, every stamper pass.
+        #
+        # This file's own severity comment already called that case BENIGN because "the losing
+        # side claims nothing" — it identified that the WINNER claims nothing and let it win
+        # anyway. Naming a defect in a comment is not fixing it.
+        #
+        # So: only rows that actually measured compete. If none did, the directive is
+        # genuinely UNKNOWN — nobody measured it — and that is an honest verdict rather than
+        # a manufactured one.
+        all_cands = [(src, r.get("status"), r) for src, r in srcs.items()]
+        participants = [c for c in all_cands if (c[2].get("check_cmd") or "").strip()]
+        abstained = [{"ledger": c[0], "status": c[1]} for c in all_cands if c not in participants]
+        if participants:
+            cands = sorted(participants, key=lambda c: rank(c[1]))
+        else:
+            cands = sorted(all_cands, key=lambda c: rank(c[1]))
         win_src, win_status, win_row = cands[0]
+        if not participants:
+            win_status = "UNKNOWN"
         entry = {
             "id": rid, "status": win_status, "won_from": win_src,
             "present_in": sorted(srcs.keys()),
@@ -158,8 +182,21 @@ def main() -> int:
             "check_exit": win_row.get("check_exit"),
             "last_checked": win_row.get("last_checked"),
             "quote": win_row.get("quote"),
+            "measured": bool(participants),
+            # DEFENCE IN DEPTH, and it must not depend on the rule it is defending.
+            # The first version set this from `bool(participants)`, so when the
+            # non-participation rule was simulated as regressed the backstop silently went
+            # along with it and the measured verdict was destroyed anyway. A backstop keyed
+            # on the thing it is backing up is not a backstop. This asks only: did the row
+            # that WON actually run a check?
+            "winner_measured": bool((win_row.get("check_cmd") or "").strip()),
+            "abstained": abstained,
         }
-        if len(cands) > 1 and len({c[1] for c in cands}) > 1:
+        if abstained and participants:
+            entry["abstain_note"] = (
+                f"{len(abstained)} checkless row(s) took no part: a row with no check_cmd has "
+                f"no claim to weigh, so it can neither win nor drag the verdict down")
+        if len(cands) > 1 and len({c[1] for c in cands}) > 1 and participants:
             # SEVERITY. These are not equally bad. UNKNOWN claims nothing, so
             # "VIOLATED vs UNKNOWN" is untidy but honest — one ledger simply has no
             # observable. "VIOLATED vs MET" is the dangerous one: a ledger ACTIVELY
@@ -179,7 +216,7 @@ def main() -> int:
             disagreements.append(d)
             entry["disagreement"] = d
         # Freshness: a check that reads an artifact and cannot tell whether it is frozen.
-        for src, _st, r in cands:
+        for src, _st, r in all_cands:
             cmd = r.get("check_cmd") or ""
             if (cmd.strip() and READS_ARTIFACT.search(cmd) and not HAS_GUARD.search(cmd)
                     and not GIT_OBJECT_READ.search(cmd)):
@@ -217,7 +254,7 @@ def main() -> int:
     # disagreement is not the same as preventing one. --write-back stamps the losing row
     # with the resolved verdict, preserving what it used to say under `reconciled_from` so
     # nothing is destroyed and the override is auditable.
-    wrote_back = []
+    wrote_back, refused = [], []
     if args.write_back:
         resolved = {e["id"]: e for e in reconciled}
         for path, rows, label in ((INTENT, irows, "intent"), (ACK, arows, "ack")):
@@ -228,6 +265,23 @@ def main() -> int:
                 if not e or label not in e["present_in"]:
                     continue
                 if (r.get("status") or "") == e["status"]:
+                    continue
+                # REFUSE TO DESTROY A MEASURED VERDICT.
+                # `reconciled_from` preserved the overwritten value, which is how this defect
+                # was found at all — but a consumer reading the live status gets the wrong
+                # answer unless it goes archaeology-hunting. A status that came from a REAL
+                # EXIT CODE is a measurement; replacing it with one that did not is not a
+                # reconciliation, it is data loss. Refuse, and report it as a finding: if this
+                # ever fires, the resolution rule is wrong and that is worth knowing loudly.
+                had_exit = r.get("check_exit") is not None and (r.get("check_cmd") or "").strip()
+                winner_measured = bool(e.get("winner_measured"))
+                if had_exit and not winner_measured:
+                    refused.append({
+                        "ledger": label, "id": rid, "keeping": r.get("status"),
+                        "would_have_become": e["status"],
+                        "why": "this row has a real exit code and the winning verdict does not "
+                               "— refusing to overwrite a measurement with an absence",
+                    })
                     continue
                 r["reconciled_from"] = {
                     "was": r.get("status"), "was_check_result": r.get("check_result"),
@@ -248,6 +302,7 @@ def main() -> int:
                     doc["_reconciled_at"] = art["generated_at"]
                     json.dump(doc, open(path, "w"), indent=1)
     art["wrote_back"] = wrote_back
+    art["refused_overwrites"] = refused
     OUT.write_text(json.dumps(art, indent=2))
 
     if args.json:
@@ -275,11 +330,23 @@ def main() -> int:
             print(f"    [{c['ledger']}] {c['id']}")
         if not cwd_dependent:
             print("    none")
+        abst = [e for e in reconciled if e.get("abstained") and e.get("measured")]
+        print(f"\n  CHECKLESS ROWS THAT ABSTAINED ({len(abst)}) — no check_cmd, so no claim to weigh:")
+        for e in abst[:8]:
+            print(f"    {e['id']}: {[a['ledger'] for a in e['abstained']]} abstained; "
+                  f"resolved {e['status']} from {e['won_from']}")
+        if not abst:
+            print("    none")
         print(f"\n  NOT MET ({len(not_met)}): {', '.join(e['id'] for e in not_met) or 'none'}")
         if wrote_back:
             print(f"\n  WROTE BACK ({len(wrote_back)}) — the losing rows now carry the strict verdict:")
             for w in wrote_back:
                 print(f"    [{w['ledger']}] {w['id']}: {w['was']} -> {w['now']}")
+        if refused:
+            print(f"\n  REFUSED ({len(refused)}) — would have destroyed a measured verdict:")
+            for w in refused:
+                print(f"    [{w['ledger']}] {w['id']}: kept {w['keeping']}, refused "
+                      f"{w['would_have_become']} — {w['why']}")
         print(f"\nwrote {OUT}")
 
     return 1 if (disagreements or unguarded or cwd_dependent or not_met) else 0
