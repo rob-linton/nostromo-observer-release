@@ -3,24 +3,52 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
   throw new Error("This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.");
 }
 
-// bin/flagbridge-gate.mjs — the Flag Bridge console multi-width UX gate (ux-spec §8),
-// codified from the controller's manual Chrome-MCP pass so it can never regress silently.
+// bin/flagbridge-gate.mjs — the Flag Bridge console multi-width UX gate (ux-spec §8) plus
+// the OVERFLOW / CLIPPING detector — both codified from the controller's manual Chrome-MCP
+// passes so they can never regress silently.
 //
 // Drives the LIVE console (default https://127.0.0.1:8930) over raw Chrome DevTools
 // Protocol — no puppeteer, no downloads, no global installs: Node ≥22's built-in
 // WebSocket + a local Chrome (`google-chrome` / `chromium` / the puppeteer cache).
 //
-// For each width {1680,1180,900,625,390(mobile)} × theme {lcars,crt} × state {empty,
-// populated} it installs a deterministic fetch override (synthetic 6-ship / 2-question
-// fleet, field names copied from the served app.js shipCardHtml / questionCardHtml),
-// freezes the 2 s poll (stubbed setInterval), sets the theme, emulates the viewport,
-// and asserts the §8 checks. PNGs + a JSON verdict land in
-// reports/orchestrator/flagbridge-gate-<date>/. Exit is non-zero on any failed check
-// NOT tagged `expected_red` (C1: `#dockpreview` computes display:grid while `hidden`).
+// CONSOLE: for each width {1680,1180,900,625,390(mobile)} × theme {lcars,crt} × state
+// {empty,populated} it installs a deterministic fetch override (synthetic 6-ship /
+// 2-question fleet + a ship detail so the drill-in renders; field names copied from the
+// served app.js / server.rs), freezes the 2 s poll (stubbed setInterval), sets the theme,
+// emulates the viewport, asserts the §8 checks AND runs the overflow detector.
+// LOGIN: /login (no session) at the same widths × themes — the overflow detector plus the
+// page's own fit checks (wordmark never clipped, password input + Show/Hide toggle fit,
+// message region reserved).
+//
+// Overflow detector (per case, every visible element with a direct text node):
+//   clipped              text wider than its box under overflow-x hidden/clip (no ellipsis),
+//                        OR text reaching past the padding edge of the first CLIPPING block
+//                        ancestor (an inline span cut by its block parent, a spilling <p>
+//                        inside a card) — the ancestor case is what a bare scrollWidth
+//                        check misses
+//   ellipsized_no_title  same, but text-overflow: ellipsis and no title= (unrecoverable)
+//   overrun              the element's CONTENT extent (border box, or left+scrollWidth when
+//                        the text spills under overflow:visible) reaches >1.5px past any
+//                        visible-overflow block ancestor up to the first clipper, past an
+//                        auto/scroll ancestor (a nested scrollbar), or past the viewport
+//   overlap              two siblings in the sweep row / rail intersect by >1.5px
+//   rail_tight           a rail pill's text range is wider than the pill's inner width
+//   sweep_rows           at ≤700 the sweep (.cmdbar / .sweep) is ≤ 2 rows (≤110px)
+//   min_font             smallest computed font-size of visible text in main ≥12px at ≤700
+//   selftest             a known-clipped probe injected before each scan MUST be detected
+//                        (non-vacuity: a detector that never fires is not a detector)
+// Each is reported BOTH as a tagged `check` (drives the exit code) AND in an additive
+// `overflow{}` block per case in verdict.json (counts + the first 10 offenders with a short
+// DOM path, text and rect). PNGs + verdict.json land in
+// reports/orchestrator/flagbridge-gate-<date>/. Exit is non-zero on any failed check NOT
+// tagged expected_red — and a tag that passes everywhere is itself a hard failure (remove it).
 //
 // Secrets: FLAGBRIDGE_PASS is read via `sudo -n cat` into a variable and posted to
 // /login INSIDE the browser; neither the password nor the session cookie is ever
-// printed, logged, or written to the verdict.
+// printed, logged, or written to the verdict, and the variable is stripped from the
+// Chrome child's environment. Known exposure: the DevTools port is a loopback TCP port
+// with no auth for the life of the run, so another local uid on a shared box could attach
+// to the logged-in target during the run window (a pipe transport would close this).
 //
 // Usage:  bin/flagbridge-gate.sh            (or: node bin/flagbridge-gate.mjs)
 //   env FLAGBRIDGE_GATE_URL   (default https://127.0.0.1:8930)
@@ -46,13 +74,25 @@ const OUT = process.env.FLAGBRIDGE_GATE_OUT || join(REPO, 'reports', 'orchestrat
 const WIDTHS = [1680, 1180, 900, 625, 390];
 const THEMES = ['lcars', 'crt'];
 const STATES = ['empty', 'populated'];
-// Tracked-but-tagged checks: a check listed here FAILS today for a KNOWN, scheduled reason
-// and must not block the gate until that fix lands — at which point it is REMOVED from
-// this set so the check enforces from then on. Never tag a check to hide a new regression,
-// and never leave a passing check tagged (that would silently tolerate its regression).
+const MAX_OFFENDERS = 10;
+
+// Tracked-but-tagged checks. A tag names a check that FAILS today for a KNOWN, scheduled
+// reason and must not block the gate until that fix lands. Each entry is scoped to the
+// theme(s) where the failure was MEASURED, so the same check regressing elsewhere is not
+// masked; and a tag whose check passes in every applicable case is reported as a hard
+// `tag_vacuous` failure so tags cannot rot. Never tag a check to hide a new regression.
 // History: `dockpreview_hidden_display_none` (C1) and `inbox_in_first_viewport` (P1) were
-// tagged here until flagbridge #330 landed both fixes; the set is empty since.
-const EXPECTED_RED = new Set([]);
+// tagged until flagbridge #330 landed both fixes.
+const EXPECTED_RED = [
+  // Measured 2026-09-06: the sweep wraps to 3–4 rows (121–198px) at ≤700 under CRT ONLY —
+  // crt keeps the 22px row-gap and shows the chip labels/tier that the lcars ≤700 tier hides
+  // (lcars measures 56–96px and passes). Console fix pending (w4).
+  { id: 'ovf_sweep_rows', themes: ['crt'] },
+  // (`min_font_12` — the `.wall-empty .copy` 11px cascade — was tagged here until the
+  // console fix deployed on 2026-09-06; the vacuity guard flagged the stale tag and it was
+  // removed the same day. The check enforces again.)
+];
+const isExpectedRed = (id, theme) => EXPECTED_RED.some((t) => t.id === id && t.themes.includes(theme));
 
 // ---------------------------------------------------------------------------------------
 // 1. Chrome discovery — never download.
@@ -152,6 +192,12 @@ class Cdp {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** A transient console outage (w4/w2 may `systemctl restart nostromo-flagbridge` mid-run):
+ *  the run is retried once after 20 s instead of being called a failure. Only genuine
+ *  network failures qualify (word-bounded — a CDP column number or a port must never match). */
+class TransientError extends Error {}
+const TRANSIENT_RE = /\b(ECONNREFUSED|ECONNRESET|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_EMPTY_RESPONSE|net::ERR_\w+)\b|\bHTTP (502|503)\b/;
+
 async function freePort() {
   return new Promise((res, rej) => {
     const s = createServer();
@@ -181,10 +227,12 @@ async function launchChrome(bin, port, userDataDir, extra = []) {
     ...extra,
     'about:blank',
   ];
-  const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  // Never let a caller-provided password reach the child's /proc/<pid>/environ.
+  const env = { ...process.env };
+  delete env.FLAGBRIDGE_PASS;
+  const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], env });
   let stderr = '';
   child.stderr.on('data', (d) => (stderr += d.toString()));
-  // Wait for the DevTools endpoint.
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) break;
@@ -201,7 +249,7 @@ async function launchChrome(bin, port, userDataDir, extra = []) {
   } catch {
     /* ignore */
   }
-  throw new Error(`chrome did not expose DevTools on :${port}\n${stderr.slice(-800)}`);
+  throw new Error(`chrome did not expose DevTools on port ${port}\n${stderr.slice(-800)}`);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -212,9 +260,13 @@ async function launchChrome(bin, port, userDataDir, extra = []) {
  *  shipCardHtml reads instance_id/callsign/nickname/endpoint/login_host/health/xo/plan{name,
  *  state,loaded,summary}/dod{done,total}/steps{shipped,total}/crew/open_questions;
  *  questionCardHtml (via questions.mjs renderList) reads id/callsign/severity/question/
- *  context/options[{key,label,effect,recommended}]/asked_at/status. */
+ *  context/options[{key,label,effect,recommended}]/asked_at/status. One ship carries a
+ *  deliberately long mission title so the card's single-line `.mission` actually has
+ *  something to truncate — the detector's subject set must not be vacuous by construction.
+ *  The ship detail mirrors server.rs `ship_detail()` (identity/roster/summary/activity) so
+ *  the drill-in renders and its crew rows, control bar and feeds get scanned too. */
 function syntheticFleet(populated) {
-  if (!populated) return { fleet: { ships: [] }, questions: { open_badge: 0, questions: [] } };
+  if (!populated) return { fleet: { ships: [] }, questions: { open_badge: 0, questions: [] }, ship: null };
   const ship = (i, callsign, health, state, extra = {}) => ({
     instance_id: `iid-${callsign.toLowerCase()}-${i}`,
     callsign,
@@ -234,7 +286,9 @@ function syntheticFleet(populated) {
     ship(0, 'DALLAS', 'online', 'IN_FLIGHT'),
     ship(1, 'KANE', 'online', 'IN_FLIGHT'),
     ship(2, 'RIPLEY', 'degraded', 'IN_FLIGHT'),
-    ship(3, 'LAMBERT', 'online', 'COMPLETE'),
+    ship(3, 'LAMBERT', 'online', 'COMPLETE', {
+      plan: { name: 'NOSTROMO Flag Bridge — fleet console, Docking Code, Fleet Inbox, XO rename, Flag XO (a long mission title)', state: 'COMPLETE', loaded: true, summary: 'Long titles must ellipsize recoverably.' },
+    }),
     ship(4, 'ASH', 'dark', 'NONE', { plan: null, dod: null, steps: null }),
     ship(5, 'PARKER', 'online', 'NONE'),
   ];
@@ -270,12 +324,33 @@ function syntheticFleet(populated) {
       status: 'open',
     },
   ];
-  return { fleet: { ships }, questions: { open_badge: 2, questions } };
+  const pane = (id, label, role, topic) => ({
+    pane_id: id, id, label, role, ready: true, paused: false, user_active: false, connected: true,
+    last_bus_ack_id: 0, bus_queue_len: 0, idle_for_secs: 12, topic, visible: true, model: 'Opus 4.8', headless: role === 'worker',
+  });
+  const shipDetail = {
+    instance_id: 'iid-dallas-0', callsign: 'DALLAS', endpoint: '192.0.2.55:8920', nickname: 'DALLAS', login_host: 'operator0@reviewnode',
+    health: 'online', xo: 'busy', scope: 'control',
+    crew_panes: [
+      pane('p-ctl', 'ctl', 'controller', 'running /tick'),
+      pane('p-w1', 'w1', 'worker', 'S3.2b pairing routes — PR #239'),
+      pane('p-w2', 'w2', 'worker', 'bridge TLS + console-auth'),
+      pane('p-w3', 'w3', 'worker', 'term DOCKING panel + integration_test'),
+    ],
+    summary: {
+      schema: 'nostromo.harness-summary/1', generated_at: new Date(now - 4 * 60 * 1000).toISOString(), generator: 'tick', instance_id: 'iid-dallas-0',
+      plan: { loaded: true, dialect: 'v2', name: 'Program DALLAS', state: 'IN_FLIGHT', master_plan_sha: 'abc123def456', goal: 'One console over 8-10 harnesses.', dod: { total: 8, done: 3 }, steps: { total: 31, shipped: 12, in_progress: 3, not_started: 16 }, operator_gates: [], live_status_delta: 'Nothing blocking.', summary: 'The fleet is building the pairing stage.' },
+      workers: [], attention: { operator_items: [], open_questions: [], escalations_1h: 0, intent_violated: 0, directives_open: 0, usage: { five_hour_pct: 41, weekly_pct: 63, resets_at: '' } }, recent: { merged_this_block: ['#239 pairing routes'] },
+    },
+    activity: [{ label: 'w1', seq: 1, text: 'cargo test green', ts: now - 60000 }],
+    bus: [],
+  };
+  return { fleet: { ships }, questions: { open_badge: 2, questions }, ship: shipDetail };
 }
 
 /** Installed via Page.addScriptToEvaluateOnNewDocument BEFORE app.js runs: a fetch
- *  override for the two polled endpoints + a stubbed setInterval so the 2 s poll (and the
- *  arm refresher) never re-render mid-assertion. The boot-time direct poll() still runs. */
+ *  override for the polled endpoints (+ the ship detail) and a stubbed setInterval so the
+ *  2 s poll never re-renders mid-assertion. The boot-time direct poll() still runs. */
 function initScript(payloads) {
   const P = payloads;
   const realFetch = window.fetch.bind(window);
@@ -285,13 +360,14 @@ function initScript(payloads) {
       Promise.resolve(new Response(JSON.stringify(obj), { status: 200, headers: { 'content-type': 'application/json' } }));
     if (u.startsWith('/api/fleet')) return json(P.fleet);
     if (u.startsWith('/api/questions') && !/\/answer/.test(u)) return json(P.questions);
+    if (P.ship && /^\/api\/ships\/[^/?]+$/.test(u)) return json(P.ship);
     return realFetch(url, opts);
   };
   window.setInterval = () => 0; // freeze polls: deterministic DOM for the assertions
   window.__gateInstalled = true;
 }
 
-/** The §8 checks, evaluated in-page. Returns [{id, pass, detail}]. */
+/** The §8 layout checks (console only), evaluated in-page. Returns [{id, pass, detail}]. */
 function checksScript(ctx) {
   const { width, theme, state } = ctx;
   const out = [];
@@ -303,11 +379,9 @@ function checksScript(ctx) {
   const iw = window.innerWidth;
   const ih = window.innerHeight;
 
-  // 1. no horizontal scroll
   const sw = document.documentElement.scrollWidth;
   add('no_hscroll', sw === iw, `scrollWidth=${sw} innerWidth=${iw}`);
 
-  // 2. no header overlap at the FLEET WALL eyebrow centre
   const eyebrow = $('#fleetview .eyebrow');
   if (eyebrow) {
     const r = eyebrow.getBoundingClientRect();
@@ -316,7 +390,6 @@ function checksScript(ctx) {
     add('eyebrow_no_cmdbar_overlap', overlap.length === 0, overlap.length ? `${overlap.length} .cmdbar ancestor(s) at eyebrow centre` : 'clear');
   } else add('eyebrow_no_cmdbar_overlap', false, '#fleetview .eyebrow not found');
 
-  // 3. rail: vertical ≥901 (lcars), horizontal+sticky ≤900 with ≥44px pills; hidden under crt
   const rail = $('#lcars-rail');
   if (theme === 'lcars') {
     if (!visible(rail)) add('rail_present', false, '#lcars-rail not visible under lcars');
@@ -333,14 +406,12 @@ function checksScript(ctx) {
     }
   } else add('rail_hidden_under_crt', !visible(rail), visible(rail) ? 'rail visible under crt' : 'hidden');
 
-  // 3b. exactly one visible Settings + one visible Log out
   const settingsVis = ['#settingsbtn', '#railsettings'].map($).filter(visible).length;
   const logoutVis = ['#logout', '#raillogout'].map($).filter(visible).length;
   add('settings_once', settingsVis === 1, `${settingsVis} visible`);
   add('logout_once', logoutVis === 1, `${logoutVis} visible`);
 
   if (state === 'empty') {
-    // 4. empty state
     const hero = $('#wall .wall-empty');
     add('hero_visible', visible(hero), hero ? 'visible' : '.wall-empty missing');
     add('hero_dock_cmd', !!hero && hero.textContent.includes('bin/nostromo-dock.sh mint'), hero ? 'has dock cmd' : 'no hero');
@@ -351,14 +422,12 @@ function checksScript(ctx) {
     add('dockpreview_hidden_display_none', !!dp && dp.hasAttribute('hidden') && dpDisplay === 'none', `hidden=${dp && dp.hasAttribute('hidden')} display=${dpDisplay}`);
     add('no_ship_cards_at_zero', $$('#wall .ship').length === 0, `${$$('#wall .ship').length} .ship`);
   } else {
-    // 5. populated
     add('ships_rendered', $$('#wall .ship').length === 6, `${$$('#wall .ship').length} .ship`);
     add('questions_rendered', $$('#qlist .qcard').length === 2, `${$$('#qlist .qcard').length} .qcard`);
     if (width <= 1180) {
       // Two canonical single-column orders are valid at ≤1180 (ux-spec §3.2 + P1):
       // Wall→Inbox→Ship→Dock→Link, or Inbox→Wall→Ship→Dock→Link when the P1 rule
       // (`body.has-questions #questionsview{order:0}`, scoped to the narrow tier) applies.
-      // Assert the observed order is one of the two — never a different permutation.
       const topOf = (id) => (($(`#${id}`) || { getBoundingClientRect: () => ({ top: NaN }) }).getBoundingClientRect().top);
       const observed = ['fleetview', 'questionsview', 'drillview', 'dockview', 'rosterview']
         .map((id) => ({ id, top: topOf(id) }))
@@ -379,64 +448,285 @@ function checksScript(ctx) {
     }).length;
     add('cards_fit_column', cards.length > 0 && overflow === 0, `${cards.length} cards, ${overflow} overflow`);
   }
+  return out;
+}
 
-  // 6. min computed font-size ≥12px in main at ≤700
+/** The OVERFLOW / CLIPPING detector, evaluated in-page on the console AND the login page.
+ *  ctx: {width, page: 'console'|'login', maxOffenders}. Returns counts, the first
+ *  maxOffenders offenders per category (short DOM path + text + rect), the sweep height,
+ *  the minimum font-size inside the page's main region, and whether the self-test probe
+ *  was detected. */
+function overflowScript(ctx) {
+  const { width, page, maxOffenders } = ctx;
+  const iw = window.innerWidth;
+  const ih = window.innerHeight;
+  const TOL = 1.5;
+  const cs = (el) => getComputedStyle(el);
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+  const num = (v) => parseFloat(v) || 0;
+  const visible = (el) => !!el && el.getClientRects().length > 0 && cs(el).display !== 'none' && cs(el).visibility !== 'hidden';
+  const hasText = (el) => Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim());
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HTML', 'BODY', 'HEAD', 'TITLE', 'META', 'LINK', 'OPTION']);
+  const label = (el) => {
+    if (!el || el === document.body) return 'body';
+    const one = (e) => e.tagName.toLowerCase() + (e.id ? `#${e.id}` : '') + (e.classList && e.classList.length ? '.' + e.classList[0] : '');
+    const parts = [];
+    let e = el;
+    for (let i = 0; e && e !== document.body && i < 3; i++, e = e.parentElement) parts.unshift(one(e));
+    return parts.join(' > ');
+  };
+  const textOf = (el) => (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  const rectOf = (el) => {
+    const r = el.getBoundingClientRect();
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
+  };
+  const off = { clipped: [], ellipsized_no_title: [], overrun: [], overlap: [], rail_tight: [] };
+  const counts = { clipped: 0, ellipsized_no_title: 0, overrun: 0, overlap: 0, rail_tight: 0 };
+  const push = (cat, el, detail) => {
+    counts[cat]++;
+    if (off[cat].length < maxOffenders) off[cat].push({ path: label(el), text: textOf(el), rect: rectOf(el), detail });
+  };
+  // The nearest ancestor that establishes a horizontal box edge: skip display:contents and
+  // pure-inline ancestors (they have no meaningful edge of their own).
+  const blockAncestor = (el) => {
+    let a = el.parentElement;
+    while (a && a !== document.documentElement) {
+      const d = cs(a).display;
+      if (d === 'contents' || d === 'inline') {
+        a = a.parentElement;
+        continue;
+      }
+      return a;
+    }
+    return document.body;
+  };
+
+  // Self-test probe: a known-clipped box that the scan below MUST report (non-vacuity).
+  const probe = document.createElement('div');
+  probe.id = '__gateprobe';
+  probe.setAttribute('style', 'position:absolute;left:0;top:0;width:40px;overflow:hidden;white-space:nowrap;font-size:14px;line-height:1;color:transparent;pointer-events:none');
+  probe.textContent = 'GATE-PROBE-THIS-TEXT-IS-DELIBERATELY-WIDER-THAN-FORTY-PIXELS';
+  document.body.appendChild(probe);
+
+  const els = $$('body *').filter((el) => !SKIP.has(el.tagName) && visible(el) && hasText(el));
+  for (const el of els) {
+    const s = cs(el);
+    const r = el.getBoundingClientRect();
+    const clipsX = s.overflowX === 'hidden' || s.overflowX === 'clip';
+    const ellipsis = s.textOverflow === 'ellipsis';
+    // Chrome applies letter-spacing after the last glyph, so spaced text carries a permanent
+    // sub-pixel scrollWidth surplus: tolerate max(1px, one letter-spacing).
+    const tolSelf = Math.max(1, num(s.letterSpacing));
+    const hasBox = el.clientWidth > 0; // inline boxes report 0/0 — overflow does not apply to them
+    const over = hasBox && el.scrollWidth > el.clientWidth + tolSelf;
+    if (over && clipsX && !ellipsis) push('clipped', el, `scrollWidth=${el.scrollWidth} clientWidth=${el.clientWidth} overflow-x=${s.overflowX}`);
+    if (over && clipsX && ellipsis && !el.hasAttribute('title')) push('ellipsized_no_title', el, `scrollWidth=${el.scrollWidth} clientWidth=${el.clientWidth} (ellipsis, no title)`);
+
+    // Where the text actually reaches: the border box, or left+scrollWidth when the text
+    // spills out under overflow:visible (the border box does not grow with the spill).
+    const contentRight = over && !clipsX ? r.left + el.scrollWidth : r.right;
+    const fixed = s.position === 'fixed';
+    if (contentRight > iw + TOL || r.left < -TOL || (fixed && r.bottom > ih + TOL)) {
+      push('overrun', el, `viewport: left=${Math.round(r.left)} content-right=${Math.round(contentRight)}${fixed ? ` bottom=${Math.round(r.bottom)}` : ''} (innerWidth=${iw})`);
+      continue;
+    }
+    if (s.position === 'absolute' || fixed) continue; // positioned: no DOM-ancestor edge
+    // Walk the block ancestors up to and including the first CLIPPING container: content
+    // reaching past a visible-overflow ancestor is an overrun; past a hidden/clip ancestor
+    // it is clipped there (this is how an inline span cut by its block parent, or a <p>
+    // spilling inside an overflow:hidden card, surfaces); past an auto/scroll ancestor it
+    // is a nested scrollbar (an overrun the document-level no-hscroll cannot see).
+    let a = blockAncestor(el);
+    let hops = 0;
+    while (a && a !== document.documentElement && hops++ < 12) {
+      const as = cs(a);
+      const ar = a.getBoundingClientRect();
+      const aR = ar.right - num(as.borderRightWidth);
+      const aL = ar.left + num(as.borderLeftWidth);
+      const spills = contentRight > aR + TOL || r.left < aL - TOL;
+      if (as.overflowX === 'visible') {
+        if (spills) {
+          push('overrun', el, `past ${label(a)}: content-right=${Math.round(contentRight)} anc.right=${Math.round(aR)} el.left=${Math.round(r.left)} anc.left=${Math.round(aL)}`);
+          break;
+        }
+        a = blockAncestor(a);
+        continue;
+      }
+      if (spills) {
+        if (as.overflowX === 'hidden' || as.overflowX === 'clip') {
+          if (ellipsis && !el.hasAttribute('title') && hasBox) push('ellipsized_no_title', el, `cut at ${label(a)} (ellipsis, no title)`);
+          else push('clipped', el, `cut at ${label(a)}: content-right=${Math.round(contentRight)} anc.right=${Math.round(aR)} (overflow-x=${as.overflowX})`);
+        } else push('overrun', el, `nested-scroll past ${label(a)}: content-right=${Math.round(contentRight)} anc.right=${Math.round(aR)} (overflow-x=${as.overflowX})`);
+      }
+      break; // the first clipping container ends the walk either way
+    }
+  }
+
+  // Sibling overlap in the sweep row and the rail.
+  const groups = page === 'login' ? ['.sweep', '.rail', '.field'] : ['.cmdbar', '#fleetchips', '#lcars-rail'];
+  for (const sel of groups) {
+    const g = $(sel);
+    if (!visible(g)) continue;
+    const kids = Array.from(g.children).filter(visible);
+    for (let i = 0; i < kids.length; i++)
+      for (let j = i + 1; j < kids.length; j++) {
+        const a = kids[i].getBoundingClientRect();
+        const b = kids[j].getBoundingClientRect();
+        const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (ox > TOL && oy > TOL) push('overlap', kids[i], `overlaps ${label(kids[j])} by ${Math.round(ox)}×${Math.round(oy)}px in ${sel}`);
+      }
+  }
+
+  // Rail pills: the text must fit the pill's inner width.
+  const pillSel = page === 'login' ? '.rail .pill' : '#lcars-rail .lc-pill';
+  for (const p of $$(pillSel).filter(visible)) {
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    const tw = range.getBoundingClientRect().width;
+    const ps = cs(p);
+    const inner = p.clientWidth - num(ps.paddingLeft) - num(ps.paddingRight);
+    if (tw > inner + Math.max(TOL, num(ps.letterSpacing))) push('rail_tight', p, `text ${Math.round(tw)}px > inner ${Math.round(inner)}px`);
+  }
+
+  // Sweep height (≤700 must be ≤ 2 rows ≈ 110px) and the min font inside main (≤700).
+  const sweep = $(page === 'login' ? '.sweep' : '.cmdbar');
+  const sweep_h = visible(sweep) ? Math.round(sweep.getBoundingClientRect().height) : null;
+  let min_font_px = null;
+  let min_font_el = '';
   if (width <= 700) {
+    const root = $(page === 'login' ? 'main' : 'main.workspace') || document.body;
     let min = Infinity;
-    let minEl = '';
-    for (const el of $$('main.workspace *')) {
-      if (!visible(el)) continue;
-      const hasText = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim());
-      if (!hasText) continue;
-      const fs = parseFloat(cs(el).fontSize);
+    for (const el of Array.from(root.querySelectorAll('*'))) {
+      if (SKIP.has(el.tagName) || !visible(el) || !hasText(el)) continue;
+      const fs = num(cs(el).fontSize);
       if (fs < min) {
         min = fs;
-        minEl = `${el.tagName.toLowerCase()}${el.className ? '.' + String(el.className).split(' ')[0] : ''}`;
+        min_font_el = label(el);
       }
     }
-    add('min_font_12', min >= 12, `min=${min}px (${minEl})`);
+    min_font_px = Number.isFinite(min) ? min : null;
+  }
+
+  // Self-test: the probe must have been reported as clipped; then drop it from the results.
+  const probeHits = off.clipped.filter((x) => x.path.startsWith('div#__gateprobe'));
+  const selftest = probeHits.length > 0;
+  off.clipped = off.clipped.filter((x) => !x.path.startsWith('div#__gateprobe'));
+  counts.clipped -= probeHits.length;
+  probe.remove();
+
+  return { counts, offenders: off, scanned: els.length - 1, sweep_h, min_font_px, min_font_el, selftest };
+}
+
+/** Login-page fit checks (#333): wordmark never clipped, password input + Show/Hide toggle
+ *  fit their field and the viewport without overlapping, message region reserved. */
+function loginChecksScript() {
+  const out = [];
+  const add = (id, pass, detail) => out.push({ id, pass: !!pass, detail: String(detail ?? '') });
+  const $ = (s) => document.querySelector(s);
+  const cs = (el) => getComputedStyle(el);
+  const iw = window.innerWidth;
+  const TOL = 1.5;
+  const inside = (r, c) => r.left >= c.left - TOL && r.right <= c.right + TOL;
+
+  const wm = $('h1.wordmark') || $('.wordmark');
+  if (wm) {
+    const r = wm.getBoundingClientRect();
+    const card = wm.closest('.card') || document.body;
+    const c = card.getBoundingClientRect();
+    add('login_wordmark_ok', wm.scrollWidth <= wm.clientWidth + 1 && inside(r, c) && r.right <= iw + TOL, `scrollWidth=${wm.scrollWidth} clientWidth=${wm.clientWidth} right=${Math.round(r.right)} card.right=${Math.round(c.right)}`);
+  } else add('login_wordmark_ok', false, '.wordmark missing');
+
+  const field = $('.field');
+  const input = $('#p') || $('input[type="password"]');
+  const toggle = $('#togglepw') || $('.toggle');
+  if (field && input && toggle) {
+    const f = field.getBoundingClientRect();
+    const a = input.getBoundingClientRect();
+    const b = toggle.getBoundingClientRect();
+    const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    const overlap = ox > TOL && oy > TOL;
+    const fits = inside(a, f) && inside(b, f) && f.right <= iw + TOL && a.width > 40 && b.width > 0;
+    const toggleClipped = toggle.scrollWidth > toggle.clientWidth + 1;
+    add('login_field_fits', fits && !overlap && !toggleClipped, `input=[${Math.round(a.left)},${Math.round(a.right)}] toggle=[${Math.round(b.left)},${Math.round(b.right)}] field.right=${Math.round(f.right)} overlap=${overlap} toggleClipped=${toggleClipped}`);
+  } else add('login_field_fits', false, `field=${!!field} input=${!!input} toggle=${!!toggle}`);
+
+  const msg = $('#msg') || $('.msg');
+  if (msg) {
+    const h = msg.getBoundingClientRect().height;
+    const fs = parseFloat(cs(msg).fontSize) || 13;
+    const empty = !(msg.textContent || '').trim();
+    add('login_msg_reserved', h >= fs * 2, `height=${Math.round(h)} font=${fs}px empty=${empty}`);
+  } else add('login_msg_reserved', false, '#msg missing');
+  return out;
+}
+
+/** Turn an overflowScript result into checks (prefix = 'ovf' | 'login'). */
+function overflowChecks(o, width, page, theme) {
+  const out = [];
+  const add = (id, pass, detail) => out.push({ id, pass: !!pass, detail: String(detail ?? '') });
+  const p = page === 'login' ? 'login' : 'ovf';
+  add(`${p}_selftest`, o.selftest, o.selftest ? 'probe detected' : 'the known-clipped probe was NOT detected — the detector is not scanning');
+  add(`${p}_clipped`, o.counts.clipped === 0, `${o.counts.clipped} of ${o.scanned} scanned`);
+  add(`${p}_ellipsized_no_title`, o.counts.ellipsized_no_title === 0, `${o.counts.ellipsized_no_title}`);
+  add(`${p}_overrun`, o.counts.overrun === 0, `${o.counts.overrun}`);
+  add(`${p}_overlap`, o.counts.overlap === 0, `${o.counts.overlap}`);
+  if (theme === 'lcars') add(`${p}_rail_tight`, o.counts.rail_tight === 0, `${o.counts.rail_tight}`);
+  if (width <= 700) {
+    add(`${p}_sweep_rows`, o.sweep_h === null || o.sweep_h <= 110, `sweep height=${o.sweep_h}px (≤110)`);
+    add(page === 'login' ? 'login_min_font_12' : 'min_font_12', o.min_font_px !== null && o.min_font_px >= 12, `min=${o.min_font_px}px (${o.min_font_el})`);
   }
   return out;
+}
+
+function overflowBlock(o, width) {
+  return {
+    clipped: o.counts.clipped,
+    overrun: o.counts.overrun,
+    ellipsized_no_title: o.counts.ellipsized_no_title,
+    overlap: o.counts.overlap,
+    rail_tight: o.counts.rail_tight,
+    sweep_rows_ok: width > 700 ? null : o.sweep_h === null || o.sweep_h <= 110,
+    sweep_h: o.sweep_h,
+    min_font_ok: width > 700 ? null : o.min_font_px !== null && o.min_font_px >= 12,
+    min_font_px: o.min_font_px,
+    min_font_el: o.min_font_el || null,
+    selftest: o.selftest,
+    scanned: o.scanned,
+    offenders: o.offenders,
+  };
 }
 
 // ---------------------------------------------------------------------------------------
 // 5. The run.
 // ---------------------------------------------------------------------------------------
-async function main() {
-  const chrome = findChrome();
-  if (!chrome) {
-    console.error('flagbridge-gate: no Chrome/Chromium found (google-chrome, google-chrome-stable, chromium, ~/.cache/puppeteer). Not downloading one. Set FLAGBRIDGE_GATE_CHROME.');
-    process.exit(2);
-  }
-  const password = readPassword(); // never printed
-  mkdirSync(OUT, { recursive: true });
+async function runGate(chrome, password) {
   const port = await freePort();
   const udd = mkdtempSync(join(tmpdir(), 'flagbridge-gate-'));
-  let chromeProc;
-  let launched;
-  try {
-    launched = await launchChrome(chrome, port, udd);
-  } catch (e) {
-    // Some boxes need --no-sandbox for a non-root headless launch; retry once.
-    launched = await launchChrome(chrome, port, udd, ['--no-sandbox']);
-  }
-  chromeProc = launched.child;
-  console.log(`flagbridge-gate: chrome=${chrome} (${launched.version.Browser}) target=${BASE} out=${OUT}`);
-
-  const browser = await Cdp.connect(launched.version.webSocketDebuggerUrl);
-  const results = []; // {width, theme, state, checks:[...]}
-  let exitCode = 0;
-
-  const cleanup = () => {
-    try {
-      browser.close();
-    } catch {
-      /* ignore */
-    }
-    try {
-      chromeProc.kill('SIGTERM');
-    } catch {
-      /* ignore */
+  let launched = null;
+  let browser = null;
+  const results = [];
+  // Defined BEFORE launch so an early failure (connect refused, launch failed) never
+  // orphans Chrome or leaks the profile; awaits the child's exit before removing it.
+  const cleanup = async () => {
+    if (browser) browser.close();
+    if (launched && launched.child.exitCode === null) {
+      const exited = new Promise((r) => launched.child.once('exit', r));
+      try {
+        launched.child.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      await Promise.race([exited, sleep(2500)]);
+      if (launched.child.exitCode === null) {
+        try {
+          launched.child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+      }
     }
     try {
       rmSync(udd, { recursive: true, force: true });
@@ -444,12 +734,76 @@ async function main() {
       /* ignore */
     }
   };
-  process.on('SIGINT', () => {
-    cleanup();
-    process.exit(130);
-  });
+  const onInt = () => {
+    cleanup().finally(() => process.exit(130));
+  };
+  process.on('SIGINT', onInt);
 
   try {
+    try {
+      launched = await launchChrome(chrome, port, udd);
+    } catch {
+      launched = await launchChrome(chrome, port, udd, ['--no-sandbox']); // some boxes need it for non-root headless
+    }
+    browser = await Cdp.connect(launched.version.webSocketDebuggerUrl);
+  } catch (e) {
+    process.off('SIGINT', onInt);
+    await cleanup();
+    throw e;
+  }
+
+  const settle = (S) => evalIn(browser, S, 'new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(r,60))))', true);
+  const metrics = (S, width) =>
+    browser.send('Emulation.setDeviceMetricsOverride', { width, height: width === 390 ? 844 : 1050, deviceScaleFactor: 1, mobile: width === 390 }, S);
+  const shot = async (S, name) => {
+    const s = await browser.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false }, S);
+    writeFileSync(join(OUT, name), Buffer.from(s.data, 'base64'));
+  };
+  const record = (r) => {
+    const failedHard = r.checks.filter((c) => !c.pass && !c.expected_red);
+    results.push(r);
+    const tag = failedHard.length ? 'FAIL' : r.checks.some((c) => !c.pass) ? 'ok(expected_red)' : 'ok';
+    const ov = r.overflow;
+    console.log(
+      `  ${r.state.padEnd(9)} ${r.theme.padEnd(5)} ${String(r.width).padStart(4)}px  ${tag.padEnd(16)} ovf clipped=${ov.clipped} ellip=${ov.ellipsized_no_title} overrun=${ov.overrun} overlap=${ov.overlap} rail=${ov.rail_tight}` +
+        (ov.sweep_h !== null && r.width <= 700 ? ` sweep=${ov.sweep_h}px` : '') +
+        (ov.min_font_px !== null ? ` minfont=${ov.min_font_px}px` : '') +
+        (ov.selftest ? '' : ' SELFTEST-FAILED') +
+        (failedHard.length ? `  ← ${failedHard.map((c) => c.id).join(', ')}` : ''),
+    );
+  };
+  const tagChecks = (checks, theme) => {
+    for (const c of checks) c.expected_red = isExpectedRed(c.id, theme);
+    return checks;
+  };
+
+  try {
+    console.log(`flagbridge-gate: chrome=${chrome} (${launched.version.Browser}) target=${BASE} out=${OUT}`);
+
+    // ---- LOGIN PAGE (no session): overflow detector + the #333 fit checks ----
+    console.log('login page:');
+    {
+      const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId: S } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+      await browser.send('Page.enable', {}, S);
+      await browser.send('Runtime.enable', {}, S);
+      await metrics(S, 1680);
+      await navigate(browser, S, `${BASE}/login`);
+      await waitFor(browser, S, "!!document.querySelector('.wordmark') && !!document.querySelector('#p')", 15000, 'login: first render', "({wordmark:!!document.querySelector('.wordmark'),input:!!document.querySelector('#p')})");
+      for (const theme of THEMES) {
+        await evalIn(browser, S, `document.documentElement.dataset.theme=${JSON.stringify(theme)}; true`);
+        for (const width of WIDTHS) {
+          await metrics(S, width);
+          await settle(S);
+          const o = await evalIn(browser, S, `(${overflowScript.toString()})(${JSON.stringify({ width, page: 'login', maxOffenders: MAX_OFFENDERS })})`);
+          const checks = tagChecks([...(await evalIn(browser, S, `(${loginChecksScript.toString()})()`)), ...overflowChecks(o, width, 'login', theme)], theme);
+          await shot(S, `login-${width}-${theme}.png`);
+          record({ width, theme, state: 'login', checks, overflow: overflowBlock(o, width) });
+        }
+      }
+      await browser.send('Target.closeTarget', { targetId });
+    }
+
     // ---- login once (cookie lives in the browser context; never surfaced) ----
     {
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
@@ -457,6 +811,7 @@ async function main() {
       await browser.send('Page.enable', {}, sessionId);
       await browser.send('Runtime.enable', {}, sessionId);
       await navigate(browser, sessionId, `${BASE}/login`);
+      // Sent straight over CDP (never through evalIn) so no exception text can echo it.
       const r = await browser.send(
         'Runtime.evaluate',
         {
@@ -468,62 +823,107 @@ async function main() {
       );
       if (!r.result || r.result.value !== true) throw new Error('login refused (check FLAGBRIDGE_PASS / the console)');
       await browser.send('Target.closeTarget', { targetId });
-      console.log('flagbridge-gate: logged in');
+      console.log('console (logged in):');
     }
 
-    // ---- state × theme × width ----
+    // ---- CONSOLE: state × theme × width ----
     for (const state of STATES) {
       const payloads = syntheticFleet(state === 'populated');
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
-      const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
-      const S = sessionId;
+      const { sessionId: S } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
       await browser.send('Page.enable', {}, S);
       await browser.send('Runtime.enable', {}, S);
       await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScript.toString()})(${JSON.stringify(payloads)})` }, S);
-      // Start at the widest desktop metrics so the first render is a sane layout.
-      await browser.send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false }, S);
+      await metrics(S, 1680);
       await navigate(browser, S, `${BASE}/`);
-      // Wait for the boot poll() to render: hero at empty, 6 cards when populated.
       const ready = state === 'populated' ? "document.querySelectorAll('#wall .ship').length===6 && document.querySelectorAll('#qlist .qcard').length===2" : "!!document.querySelector('#wall .wall-empty')";
-      await waitFor(browser, S, `!!window.__gateInstalled && (${ready})`, 15000, `${state}: first render`);
+      await waitFor(browser, S, `!!window.__gateInstalled && (${ready})`, 15000, `${state}: first render`, "({installed:!!window.__gateInstalled,ships:document.querySelectorAll('#wall .ship').length,questions:document.querySelectorAll('#qlist .qcard').length,hero:!!document.querySelector('#wall .wall-empty')})");
+      let drill = null;
+      if (state === 'populated') {
+        // Select the first ship so the drill-in (crew rows, control bar, feeds) renders and
+        // is scanned too. Non-fatal: a partial render still widens the scanned surface.
+        await evalIn(browser, S, "(()=>{const b=document.querySelector('#wall .ship'); if(b) b.click(); return !!b})()");
+        try {
+          await waitFor(browser, S, "(document.getElementById('drilltitle')||{}).textContent.trim()!=='SHIP · NONE SELECTED'", 4000, 'drill-in render');
+          drill = 'rendered';
+        } catch {
+          drill = 'not-rendered';
+        }
+        await settle(S);
+        console.log(`  (drill-in: ${drill})`);
+      }
 
       for (const theme of THEMES) {
         await evalIn(browser, S, `document.documentElement.dataset.theme=${JSON.stringify(theme)}; true`);
         for (const width of WIDTHS) {
-          const mobile = width === 390;
-          await browser.send('Emulation.setDeviceMetricsOverride', { width, height: mobile ? 844 : 1050, deviceScaleFactor: 1, mobile }, S);
-          await evalIn(browser, S, 'new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(r,60))))', true);
-          const checks = await evalIn(browser, S, `(${checksScript.toString()})(${JSON.stringify({ width, theme, state })})`);
-          for (const c of checks) c.expected_red = EXPECTED_RED.has(c.id);
-          const failedHard = checks.filter((c) => !c.pass && !c.expected_red);
-          if (failedHard.length) exitCode = 1;
-          results.push({ width, theme, state, checks });
-          const shot = await browser.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false }, S);
-          const png = join(OUT, `after-${width}-${state}-${theme}.png`);
-          writeFileSync(png, Buffer.from(shot.data, 'base64'));
-          const tag = failedHard.length ? 'FAIL' : checks.some((c) => !c.pass) ? 'ok(expected_red)' : 'ok';
-          console.log(`  ${state.padEnd(9)} ${theme.padEnd(5)} ${String(width).padStart(4)}px  ${tag}${failedHard.length ? '  ← ' + failedHard.map((c) => c.id).join(', ') : ''}`);
+          await metrics(S, width);
+          await settle(S);
+          const layout = await evalIn(browser, S, `(${checksScript.toString()})(${JSON.stringify({ width, theme, state })})`);
+          const o = await evalIn(browser, S, `(${overflowScript.toString()})(${JSON.stringify({ width, page: 'console', maxOffenders: MAX_OFFENDERS })})`);
+          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme)], theme);
+          await shot(S, `after-${width}-${state}-${theme}.png`);
+          record({ width, theme, state, drill, checks, overflow: overflowBlock(o, width) });
         }
       }
       await browser.send('Target.closeTarget', { targetId });
     }
   } finally {
-    cleanup();
+    process.off('SIGINT', onInt);
+    await cleanup();
   }
+  return { results, chromeVersion: launched.version.Browser };
+}
 
-  // ---- verdict ----
+async function main() {
+  const chrome = findChrome();
+  if (!chrome) {
+    console.error('flagbridge-gate: no Chrome/Chromium found (google-chrome, google-chrome-stable, chromium, ~/.cache/puppeteer). Not downloading one. Set FLAGBRIDGE_GATE_CHROME.');
+    process.exit(2);
+  }
+  const password = readPassword(); // never printed
+  mkdirSync(OUT, { recursive: true });
+
+  let run;
+  try {
+    run = await runGate(chrome, password);
+  } catch (e) {
+    if (!(e instanceof TransientError) && !TRANSIENT_RE.test(String(e.message))) throw e;
+    // The console may be mid-restart (a crew deploy). Wait and try once more.
+    console.log(`flagbridge-gate: console unreachable (${String(e.message).split('\n')[0].slice(0, 120)}) — waiting 20 s and retrying once`);
+    await sleep(20000);
+    run = await runGate(chrome, password);
+  }
+  const { results, chromeVersion } = run;
+
+  // A tag whose check passed in every case it applied to is stale: that is a hard failure
+  // (the header's promise), so the set can never rot into silently tolerating a regression.
+  const vacuous = EXPECTED_RED.filter((t) => {
+    const applicable = results.filter((r) => t.themes.includes(r.theme) && r.checks.some((c) => c.id === t.id));
+    return applicable.length > 0 && applicable.every((r) => r.checks.find((c) => c.id === t.id).pass);
+  }).map((t) => t.id);
+
   const summary = summarize(results);
-  const verdict = { schema: 'flagbridge-gate/1', date: DATE, target: BASE, chrome: launched.version.Browser, out: OUT, exit_code: exitCode, summary, results };
+  summary.tag_vacuous = vacuous;
+  summary.hard_failures += vacuous.length;
+  const exitCode = summary.hard_failures ? 1 : 0;
+  const verdict = { schema: 'flagbridge-gate/2', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, summary, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
-  console.log(`\nflagbridge-gate: ${summary.pass}/${summary.total} checks pass · ${summary.expected_red_failing} expected_red failing · ${summary.hard_failures} HARD failures → exit ${exitCode}`);
+  console.log('\n' + renderOffenders(results));
+  for (const id of vacuous) console.log(`\nTAG VACUOUS: expected_red '${id}' passed in every applicable case — remove it from EXPECTED_RED (counted as a hard failure)`);
+  const ov = summary.overflow;
+  console.log(
+    `\nflagbridge-gate: ${summary.pass}/${summary.total} checks pass · ${summary.expected_red_failing} expected_red failing · ${summary.hard_failures} HARD failures → exit ${exitCode}` +
+      `\noverflow totals: clipped=${ov.clipped} ellipsized_no_title=${ov.ellipsized_no_title} overrun=${ov.overrun} overlap=${ov.overlap} rail_tight=${ov.rail_tight} sweep_rows_failing=${ov.sweep_rows_failing} min_font_failing=${ov.min_font_failing} selftest_failing=${ov.selftest_failing}`,
+  );
   console.log(`verdict: ${join(OUT, 'verdict.json')}`);
   process.exit(exitCode);
 }
 
 async function navigate(browser, S, url) {
   const loaded = new Promise((res) => browser.on(S, 'Page.loadEventFired', () => res()));
-  await browser.send('Page.navigate', { url }, S);
+  const r = await browser.send('Page.navigate', { url }, S);
+  if (r && r.errorText) throw new TransientError(`navigate ${url}: ${r.errorText}`);
   await Promise.race([loaded, sleep(15000)]);
 }
 
@@ -533,29 +933,53 @@ async function evalIn(browser, S, expression, awaitPromise = false) {
   return r.result ? r.result.value : undefined;
 }
 
-async function waitFor(browser, S, expression, timeoutMs, label) {
+/** Poll an in-page condition. A timeout is NOT assumed transient: it reports the observed
+ *  state (via `probeExpr`) so a real render regression fails loudly instead of being retried. */
+async function waitFor(browser, S, expression, timeoutMs, label, probeExpr) {
   const deadline = Date.now() + timeoutMs;
+  let lastNetErr = null;
   while (Date.now() < deadline) {
     try {
       if (await evalIn(browser, S, `!!(${expression})`)) return;
-    } catch {
-      /* page mid-navigation */
+      lastNetErr = null;
+    } catch (e) {
+      lastNetErr = e; // page mid-navigation / gone
     }
     await sleep(100);
   }
-  throw new Error(`timeout waiting for ${label}`);
+  if (lastNetErr) throw new TransientError(`${label}: page unreachable while waiting (${String(lastNetErr.message).slice(0, 80)})`);
+  let observed = '';
+  if (probeExpr) {
+    try {
+      observed = JSON.stringify(await evalIn(browser, S, probeExpr));
+    } catch {
+      /* ignore */
+    }
+  }
+  throw new Error(`timeout waiting for ${label}${observed ? ` — observed ${observed}` : ''}`);
 }
 
 function summarize(results) {
   let total = 0, pass = 0, red = 0, hard = 0;
-  for (const r of results)
+  const overflow = { clipped: 0, ellipsized_no_title: 0, overrun: 0, overlap: 0, rail_tight: 0, sweep_rows_failing: 0, min_font_failing: 0, selftest_failing: 0 };
+  for (const r of results) {
     for (const c of r.checks) {
       total++;
       if (c.pass) pass++;
       else if (c.expected_red) red++;
       else hard++;
     }
-  return { total, pass, expected_red_failing: red, hard_failures: hard };
+    const o = r.overflow;
+    overflow.clipped += o.clipped;
+    overflow.ellipsized_no_title += o.ellipsized_no_title;
+    overflow.overrun += o.overrun;
+    overflow.overlap += o.overlap;
+    overflow.rail_tight += o.rail_tight;
+    if (o.sweep_rows_ok === false) overflow.sweep_rows_failing++;
+    if (o.min_font_ok === false) overflow.min_font_failing++;
+    if (!o.selftest) overflow.selftest_failing++;
+  }
+  return { total, pass, expected_red_failing: red, hard_failures: hard, overflow };
 }
 
 function renderTable(results) {
@@ -573,7 +997,23 @@ function renderTable(results) {
   ]);
   const w = head.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
   const line = (row) => row.map((cell, i) => cell.padEnd(w[i])).join('  ');
-  return [line(head), line(w.map((n) => '-'.repeat(n))), ...rows.map(line), '', '* RED = failing but tagged expected_red (a known, scheduled fix) — does not fail the gate'].join('\n');
+  return [line(head), line(w.map((n) => '-'.repeat(n))), ...rows.map(line), '', '* RED = failing but tagged expected_red (a known, scheduled fix, scoped to the theme it was measured in) — does not fail the gate'].join('\n');
+}
+
+function renderOffenders(results) {
+  const lines = ['OFFENDERS (first 10 per case per category; path — "text" [x,y,w,h] detail):'];
+  let any = false;
+  for (const r of results) {
+    const o = r.overflow;
+    const cats = Object.entries(o.offenders).filter(([, v]) => v.length);
+    if (!cats.length) continue;
+    any = true;
+    lines.push(`  ${r.state} ${r.theme} ${r.width}px`);
+    for (const [cat, list] of cats)
+      for (const x of list) lines.push(`    ${cat.padEnd(19)} ${x.path} — "${x.text}" [${x.rect.join(',')}] ${x.detail}`);
+  }
+  if (!any) lines.push('  none');
+  return lines.join('\n');
 }
 
 main().catch((e) => {
