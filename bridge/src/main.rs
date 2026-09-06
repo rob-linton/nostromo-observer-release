@@ -452,11 +452,20 @@ async fn proxy_input(
         console_auth::Authorization::Allow(a) => {
             let fwd = json!({
                 "text": body.text,
-                // Pre-H7 broker: a glued CR. `submit` maps to press_enter until the
-                // broker's separated-Enter (H7) lands.
+                // H7 (S4.3) HAS landed in the broker: `submit` makes the BROKER send
+                // the Enter itself 300 ms later, re-checking the send guards at fire
+                // time, and audits it as `submitted` — so a dropped hop can never
+                // split the text/Enter pair, and the Enter can't land on a pane that
+                // became user-active in between. Forward it, and keep `press_enter`
+                // set as the legacy fallback: an H7 broker forces press_enter=false
+                // whenever submit is true (`routes.rs`), so this can never
+                // double-submit, while a pre-H7 broker ignores `submit` and still
+                // gets the glued CR.
+                "submit": body.submit,
                 "press_enter": body.press_enter || body.submit,
                 "allow_controller": a.allow_controller,
-                "origin": a.origin, // forward-compat; the broker records it once H7 lands
+                // The broker records this as the send's provenance (H7).
+                "origin": a.origin,
             });
             broker::proxy_post(&state, &format!("/panes/{id}/input"), fwd).await
         }
@@ -1208,7 +1217,19 @@ mod tests {
             body["allow_controller"], false,
             "crew send is not allow_controller"
         );
-        assert_eq!(body["press_enter"], true, "submit maps to press_enter");
+        // H7: `submit` must reach the broker so IT sends the separated,
+        // guard-re-checked Enter. `press_enter` stays true only as the pre-H7
+        // fallback — an H7 broker ignores it whenever `submit` is true, so the pair
+        // can never double-submit.
+        assert_eq!(
+            body["submit"], true,
+            "submit must be FORWARDED, not collapsed — otherwise every console write \
+             silently falls back to the legacy glued CR"
+        );
+        assert_eq!(
+            body["press_enter"], true,
+            "legacy fallback for a pre-H7 broker"
+        );
         assert_eq!(
             body["origin"]["label"], "laptop",
             "origin stamped server-side"

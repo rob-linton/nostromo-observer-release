@@ -2,9 +2,10 @@
 ///
 /// The DOCKING panel (XO window only) mints a **Docking Code** so a Flag Bridge
 /// console can dial into this ship over WireGuard. The panel is built against a
-/// [DockingApi] so it runs on a fake now (S3.6 tests) and on the real broker
-/// pairing later (S3.5, when w1's `broker/src/pairing.rs` routes + w2's
-/// `nostromo-wire` codec land — that is the "wire the real panel" step).
+/// [DockingApi], so it runs against a fake in the S3.6 widget tests and against
+/// the real broker in the app: S3.5 has landed — `broker/src/pairing.rs` serves
+/// the mint/renew/list/revoke routes and `nostromo-wire` encodes the nk1 code —
+/// and `BrokerDockingApi` (`docking_broker.dart`) is the wired implementation.
 ///
 /// The term NEVER encodes a Docking Code: the broker mints the nk1 string and
 /// the panel only displays it. So this model carries the broker's opaque `code`
