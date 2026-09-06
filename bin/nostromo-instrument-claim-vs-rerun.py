@@ -122,13 +122,113 @@ def _text(row) -> str:
     return RX_WS.sub(" ", " ".join(parts)).strip()
 
 
+# ---- quoted / negated suppression -------------------------------------------
+# A claim phrase does NOT count when the row is TALKING ABOUT the phrase rather
+# than asserting it. Real false positive, 2026-09-06: the watchdog logged
+#   "...this repo has NO CI (.github/workflows absent, merged PRs carry 0
+#    checks), so 'wait for CI green' is a vacuous instruction..."
+# — i.e. "ci green" inside single quotes, asserting the OPPOSITE of greenness.
+#
+# Deliberately CONSERVATIVE: over-suppressing a real claim is worse than the odd
+# false positive, so a phrase is suppressed only when (a) it sits inside a
+# quoted span, or (b) a negator precedes it IN THE SAME CLAUSE (clause bounded
+# by . ; , or newline, so "no blockers, tests green" is NOT suppressed), or
+# (c) it is immediately called vacuous/meaningless. Every suppression is logged
+# with its reason, and because `checked` counts only surviving claims, an
+# over-broad suppressor drives this instrument to VACUOUS (a loud FAILURE)
+# rather than to a quiet green.
+_NEG_BEFORE = (
+    "vacuous", "no ci", "not ", "never", "absent", "meaningless",
+    "cannot", "there is no", "isn't", "doesn't", "no longer", "without",
+)
+_NEG_AFTER = ("is a vacuous", "is vacuous", "is meaningless", "is a meaningless")
+_CLAUSE_BREAKS = ".;,\n"
+
+
+def _is_quoted(text: str, start: int, end: int) -> bool:
+    """True when [start,end) sits inside a \"…\" / '…' / `…` span."""
+    for q in ('"', "'", "`"):
+        line_start = text.rfind("\n", 0, start) + 1
+        if text.count(q, line_start, start) % 2 == 1 and text.find(q, end) != -1:
+            return True
+    return False
+
+
+def _clause_start(text: str, idx: int) -> int:
+    b = max((text.rfind(c, 0, idx) for c in _CLAUSE_BREAKS), default=-1)
+    return b + 1 if b >= 0 else 0
+
+
+def _suppression(text_lower: str, start: int, end: int):
+    """Reason this occurrence should not count as a claim, or None."""
+    if _is_quoted(text_lower, start, end):
+        return "quoted"
+    pre = text_lower[_clause_start(text_lower, start):start]
+    for n in _NEG_BEFORE:
+        if n in pre:
+            return "negated-before:" + n.strip()
+    for n in _NEG_AFTER:
+        if n in text_lower[end:end + 40]:
+            return "negated-after:" + n
+    return None
+
+
 def _matched_phrase(text_lower: str):
-    """Return the green-claim pattern that fired, or None."""
-    for phrase in CLAIM_PHRASES:
-        if phrase in text_lower:
-            return phrase
-    m = RX_RATIO.search(text_lower)
-    return m.group(0).strip() if m else None
+    """-> (phrase, None) for a real claim, (None, reason) when every occurrence
+    was suppressed, or (None, None) when no phrase appears at all."""
+    suppressed = None
+    candidates = [(p, p) for p in CLAIM_PHRASES]
+    for phrase, needle in candidates:
+        start = text_lower.find(needle)
+        while start != -1:
+            why = _suppression(text_lower, start, start + len(needle))
+            if why is None:
+                return phrase, None          # a genuine, unquoted assertion
+            suppressed = suppressed or (phrase, why)
+            start = text_lower.find(needle, start + 1)
+    for m in RX_RATIO.finditer(text_lower):
+        why = _suppression(text_lower, m.start(), m.end())
+        if why is None:
+            return m.group(0).strip(), None
+        suppressed = suppressed or (m.group(0).strip(), why)
+    if suppressed:
+        return None, f"{suppressed[0]} ({suppressed[1]})"
+    return None, None
+
+
+_POS_VERDICT = ("corroborat", "reproduced", "confirmed", "verified", "pass", "green")
+# NOTE: scanned ONLY over the stated-verdict fields, never over `measured`.
+# A real receipt's `measured` reads "total 519, pass 517, hard_failures 3" — the
+# substring "fail" there is DATA, not a verdict, and scanning it flipped a
+# CORROBORATED receipt to "negative" (observed 2026-09-06). Bare "red" is
+# likewise excluded: it is a substring of "measured"/"required".
+_NEG_VERDICT = ("not corroborat", "uncorroborat", "refut", "contradict", "fail",
+                "could not", "unable", "did not reproduce")
+
+
+def _receipt_quality(r: dict, code) -> str:
+    """'green' | 'negative' | 'unusable'.
+
+    CONSERVATIVE: a receipt is green only on an EXPLICIT positive outcome. A
+    missing exit_code is never assumed to mean success — it must be backed by a
+    stated verdict. A receipt with neither is 'unusable' and is reported, not
+    silently dropped.
+    """
+    if code == 0:
+        return "green"
+    if code is not None:
+        return "negative"
+    # Only the STATED VERDICT counts — never the measured metrics.
+    blob = " ".join(
+        str(r.get(k, "")) for k in ("verdict", "result", "outcome", "status")
+    ).lower()
+    if not blob.strip():
+        return "unusable"
+    if any(n in blob for n in _NEG_VERDICT):
+        return "negative"
+    if any(p in blob for p in _POS_VERDICT):
+        return "green"
+    return "unusable"
 
 
 def _norm_ref(value) -> str:
@@ -238,14 +338,24 @@ def main() -> None:
 
     # ---- INPUT A: parse the claims -------------------------------------
     claims = []
+    suppressed = []  # quoted/negated phrase hits — logged, never silently dropped
     for row in rows:
         if not isinstance(row, dict):
             continue
         text = _text(row)
         if not text:
             continue
-        phrase = _matched_phrase(text.lower())
+        phrase, suppressed_why = _matched_phrase(text.lower())
         if not phrase:
+            if suppressed_why:
+                suppressed.append(
+                    {
+                        "ts": row.get("ts") if isinstance(row.get("ts"), str) else "",
+                        "label": str(row.get("label") or row.get("pane") or "?"),
+                        "why": suppressed_why,
+                        "excerpt": text[:160],
+                    }
+                )
             continue
         ts_raw = row.get("ts")
         ts = _aware(lib.parse_ts(ts_raw))
@@ -292,19 +402,28 @@ def main() -> None:
                 "ref": _norm_ref(r.get("claim_ref")),
                 "exit_code": code,
                 "ts": _aware(lib.parse_ts(r.get("ts"))),
-                "by": r.get("by"),
+                "by": r.get("by") or r.get("rerun_by"),
                 "cmd": r.get("cmd"),
+                "quality": _receipt_quality(r, code),
+                "raw": r,
             }
         )
-    green = [r for r in receipts if r["exit_code"] == 0 and r["ref"]]
+    # A receipt counts as GREEN when it carries an explicit positive outcome —
+    # either exit_code 0 OR a stated verdict. Requiring exit_code alone rejected
+    # the fleet's REAL receipts (2026-09-06: the #343 re-run recorded
+    # independent/verdict/measured but no exit_code, so a receipt that existed
+    # could never link — "mechanism in place, not in the path").
+    green = [r for r in receipts if r["quality"] == "green" and r["ref"]]
 
     # ---- the check ------------------------------------------------------
     findings = []
+    linked_refs = set()
     for c in claims:
         ok = False
         for r in green:
             if not _ref_match(r["ref"], c["refs"]):
                 continue
+            linked_refs.add(r["ref"])
             if c["ts_dt"] is not None:
                 if r["ts"] is None or r["ts"] < c["ts_dt"]:
                     continue  # re-run predates the claim: proves nothing
@@ -323,23 +442,56 @@ def main() -> None:
             }
         )
 
+    # ORPHAN receipts: a re-run was recorded, is usable, but matches NO claim in
+    # the window. Never drop that silently — "a receipt that exists but does not
+    # match" is the same mechanism-not-in-the-path failure as having no receipt.
+    # It is reported, not counted as a violation: the usual cause is that the
+    # claim lived somewhere this instrument cannot see (a PR/commit message
+    # rather than the decision log), which is a coverage gap, not a broken promise.
+    orphans = [
+        {"claim_ref": r["ref"], "by": r["by"], "quality": r["quality"]}
+        for r in receipts
+        if r["ref"] and r["quality"] == "green" and r["ref"] not in linked_refs
+    ]
+    unusable = [
+        {"claim_ref": r["ref"], "by": r["by"],
+         "why": "no exit_code and no stated verdict"}
+        for r in receipts
+        if r["quality"] == "unusable"
+    ]
+
     checked = len(claims)
     if receipts_raw is None:
         why = f"no rerun receipt log at {rerun_path.name}"
     elif not green:
-        why = f"{len(receipts)} receipts, 0 usable (exit 0 + claim_ref)"
+        why = f"{len(receipts)} receipts, 0 usable"
     else:
-        why = f"{len(green)} exit-0 receipts"
+        why = f"{len(green)} usable receipt(s)"
+    extra = ""
+    if suppressed:
+        extra += f"; {len(suppressed)} quoted/negated hit(s) suppressed"
+    if orphans:
+        extra += f"; {len(orphans)} orphan receipt(s) match no claim"
+    if unusable:
+        extra += f"; {len(unusable)} unusable receipt(s)"
     detail = (
         f"{checked} green claims in {window_h}h of {claim_log.name}; "
-        f"{len(findings)} lack an independent re-run ({why})."
+        f"{len(findings)} lack an independent re-run ({why}){extra}."
     )
+    # Log the suppressions and the orphans on stdout so they are never invisible:
+    # the operator must be able to see what the suppressor swallowed and why.
+    for s in suppressed[:6]:
+        print(f"    suppressed [{s['why']}] {s['label']} {s['ts']} :: {s['excerpt'][:110]}")
+    for o in orphans[:6]:
+        print(f"    orphan receipt ref={o['claim_ref']} by={o['by']} — matches no claim in window")
+    for u in unusable[:6]:
+        print(f"    unusable receipt ref={u['claim_ref']} — {u['why']}")
     lib.emit(
         ident=IDENT,
         slug=SLUG,
         checked=checked,
         findings=findings,
-        detail=detail[:140],
+        detail=detail[:200],
         inputs=[claim_log, rerun_path],
     )
 
