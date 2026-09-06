@@ -279,6 +279,15 @@ function fmtAge(ms) {
   const h = Math.floor(min / 60);
   return `${h}h ${min % 60}m`;
 }
+// OP-15, applied to TIMESTAMPS. A ship the console cannot reach has no freshness to state, and
+// neither age field can be trusted to say so. Measured on a live ship at failed_polls=82,
+// reachable=false, transport_health="link-lost": the server still sent `summary_age_ms: 0` AND
+// re-stamped `last_seen_ms` to 4s ago — every FAILED poll bumps it. Rendered straight, both read
+// "updated just now" for a ship that has been gone for minutes, in green, beside a LINK LOST
+// badge. So the age claim is gated on the link, not on the number being present.
+// Explicit signals only: an ABSENT reachable/stale keeps its old meaning (see openQuestionsKnown).
+const linkDown = (s) => s.reachable === false || s.stale === true;
+const freshText = (s) => (linkDown(s) ? '—' : fmtAge(s.summaryAgeMs));
 // the SEGMENTED DoD meter (mockup): one segment per DoD item (capped at 12 segments, scaled)
 function meterHtml(done, total, label) {
   const segs = total ? Math.max(1, Math.min(12, total)) : 6;
@@ -321,7 +330,7 @@ function shipCardHtml(s) {
     `<span class="xo">XO ${esc(s.xo || '—')}</span>${qBadge}</div>` +
     `<div class="mission" title="${esc(missionPlain)}">${esc(missionPlain)}</div>` +
     meterHtml(dod ? dod.done : 0, dod ? dod.total : 0, dodLab) +
-    `<div class="metrics"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span><span>fresh <b class="tnum">${esc(fmtAge(s.summaryAgeMs))}</b></span></div>` +
+    `<div class="metrics"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span><span>fresh <b class="tnum">${esc(freshText(s))}</b></span></div>` +
     `<div class="foot">${linkBadge(s)}<span class="fmeta">${s.identified ? '' : '<span class="notrep">XO not reported yet · </span>'}${prov}</span></div>`
   );
 }
@@ -501,7 +510,7 @@ function renderFleet(data) {
   // the mockup's FLEET LINK rows: RDY · 6s / STALE · 41m / LINK LOST · 2h 10m / UNIDENTIFIED · 40 s
   const linkWord = (s) => (!s.identified ? 'UNIDENTIFIED' : s._hc.card === 'online' ? 'RDY' : s._hc.card === 'stale' ? 'STALE' : s._hc.kind === 'Unpaired' ? 'UNPAIRED' : 'LINK LOST');
   document.getElementById('rosterlist').innerHTML = ranked
-    .map((s) => `<li><span class="dot ${s._hc.dot}"></span><span class="rname">${esc(displayName(s))}</span><span class="rmeta">${esc(linkWord(s))} · ${esc(fmtAge(s.summaryAgeMs))}</span></li>`)
+    .map((s) => `<li><span class="dot ${s._hc.dot}"></span><span class="rname">${esc(displayName(s))}</span><span class="rmeta">${esc(linkWord(s))} · ${esc(freshText(s))}</span></li>`)
     .join('');
 
   if (!selectedShip || !ranked.some((s) => s.instance_id === selectedShip)) {
@@ -563,7 +572,7 @@ function renderCascade(ship) {
   const rows = lastRanked
     .map((s) => {
       const chip = s._hc.card === 'online' ? ['online', 'RDY'] : s._hc.card === 'stale' ? ['stale', 'STALE'] : ['dark', 'LOST'];
-      return `<div class="crow${s.instance_id === ship.instance_id ? ' me' : ''}"><span class="nm">${esc(displayName(s))}</span><span class="chip ${chip[0]}">${chip[1]}</span><span class="st tnum">${esc(fmtAge(s.summaryAgeMs))}</span></div>`;
+      return `<div class="crow${s.instance_id === ship.instance_id ? ' me' : ''}"><span class="nm">${esc(displayName(s))}</span><span class="chip ${chip[0]}">${chip[1]}</span><span class="st tnum">${esc(freshText(s))}</span></div>`;
     })
     .join('');
   const bus = Array.isArray(ship.bus) ? ship.bus : [];
@@ -643,7 +652,7 @@ async function selectShip(id) {
         // progressBar coerces a missing block to {done:0,total:0}, so ask the summary itself.
         `<span>DoD <b>${esc(hasDod ? fmtBar(m.dod) : '—')}</b></span><span>steps <b>${esc(hasSteps ? fmtBar(m.steps) : '—')}</b></span>` +
         // and the freshness stamp only earns the OK colour when there IS a freshness to state
-        (m.freshness
+        (m.freshness && !linkDown(ship)
           ? `<span style="color:var(--ok)">● fresh ${esc(m.freshness)}</span>`
           : `<span class="unavail">● freshness unknown</span>`)
       : `<span class="plan-pill none">No plan loaded</span><span>${esc(m.notice || '')}</span><span>${esc(ship.health || '')} · XO ${esc(ship.xo || '')}</span>`;

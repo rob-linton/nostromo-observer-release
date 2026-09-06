@@ -670,6 +670,17 @@ test('OP-15 follow-ups: the drill-in never asserts a state it cannot see', () =>
   // (c) freshness only earns the OK colour when there IS a freshness
   assert.ok(/<span class="unavail">● freshness unknown<\/span>/.test(app), 'a missing freshness stamp says unknown instead of a green fresh');
   assert.ok(/\.unavail\{/.test(html), 'and the unavailable state is styled');
+  // (d) TIMESTAMPS, found by the render and not by the grep: the server sends
+  //     summary_age_ms: 0 AND re-stamps last_seen_ms on every FAILED poll, so a ship at
+  //     failed_polls=82 / reachable=false rendered a green "fresh 0s" beside its LINK LOST
+  //     badge. Every age claim is now gated on the link, not on the number being present.
+  assert.ok(/const linkDown = \(s\) => s\.reachable === false \|\| s\.stale === true;/.test(app), 'the link is judged from the explicit reachable/stale signals');
+  assert.ok(/const freshText = \(s\) => \(linkDown\(s\) \? '—' : fmtAge\(s\.summaryAgeMs\)\);/.test(app), 'an unreachable ship states no age');
+  assert.ok(/m\.freshness && !linkDown\(ship\)/.test(app), 'and the drill only paints the green fresh stamp when the console can actually see the ship');
+  // non-vacuity: every age site must go through the gate, none straight to fmtAge
+  const ageSites = app.match(/esc\(freshText\(s\)\)/g) || [];
+  assert.ok(ageSites.length >= 3, `every rendered age goes through the link gate (found ${ageSites.length})`);
+  assert.ok(!/fresh <b class="tnum">\$\{esc\(fmtAge/.test(app), 'no card metric renders a raw age');
 });
 
 test('P1 (i) §3.4: rail current-section via IntersectionObserver (.sel + aria-current); scroll honours reduced motion', () => {
