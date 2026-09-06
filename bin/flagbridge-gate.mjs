@@ -69,7 +69,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { artifactProvenance, runInboxOracle, spawnTreeConsole } from './flagbridge-inbox-oracle.mjs';
+import { artifactProvenance, releaseEmbedParity, runInboxOracle, spawnTreeConsole } from './flagbridge-inbox-oracle.mjs';
 import { runDocOracle } from './flagbridge-doc-oracle.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1409,10 +1409,23 @@ async function main() {
   // serving different bytes makes all of them describe a different build. One loud check,
   // the same mechanism the inbox group uses for its binary.
   const targetProv = artifactProvenance({ kind: 'served', base: BASE, observed: servedAssets });
-  console.log(`\ntarget provenance: ${targetProv.detail}`);
+  // DISCLOSE THE TAUTOLOGY. A debug console serves viewer/ from disk (rust-embed is
+  // dynamic under cfg(debug_assertions)), so this comparison holds the tree against
+  // itself: it confirms the UX verdict is about this tree, but proves NOTHING about what
+  // a release build would embed. Measured 2026-09-07: with a new asset in the tree and
+  // absent from the release binary, this check passed green on the debug target.
+  const debugTarget = !EXTERNAL_URL && /\/target\/debug\//.test(String((treeConsole && treeConsole.bin) || ''));
+  const targetDetail = targetProv.detail + (debugTarget && !targetProv.stale ? ' — NOTE: a debug console serves viewer/ from disk, so this is tautological; embed parity is proven by release_embed_parity below' : '');
+  console.log(`\ntarget provenance: ${targetDetail}`);
+  // The codified catch: a viewer file in the tree but absent from the RELEASE binary.
+  const embed = await releaseEmbedParity(viewerAssetPaths());
+  console.log(`release embed parity: ${embed.detail}`);
   results.push({
     width: 0, theme: '-', state: 'target',
-    checks: [{ id: 'target_serves_current_tree', pass: !targetProv.stale, detail: targetProv.detail, expected_red: false }],
+    checks: [
+      { id: 'target_serves_current_tree', pass: !targetProv.stale, detail: targetDetail, expected_red: false },
+      { id: 'release_embed_parity', pass: !embed.stale, detail: embed.detail, expected_red: false },
+    ],
   });
 
   // ---- OP-15: the Fleet-Inbox oracle (its own private console + fake ship; the operator's
@@ -1458,7 +1471,7 @@ async function main() {
   summary.tag_vacuous = vacuous;
   summary.hard_failures += vacuous.length;
   const exitCode = summary.hard_failures ? 1 : 0;
-  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, target_kind: EXTERNAL_URL ? 'external' : 'tree-spawned', target_provenance: targetProv, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, docs, results };
+  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, target_kind: EXTERNAL_URL ? 'external' : 'tree-spawned', target_provenance: targetProv, release_embed_parity: embed, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, docs, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));

@@ -392,13 +392,14 @@ class FakeShip {
 // A private console process + an authenticated client for its browser API.
 // ---------------------------------------------------------------------------------------
 class PrivateConsole {
-  constructor(dir) {
+  constructor(dir, bin) {
     this.dir = dir;
+    this.bin = bin || CONSOLE_BIN;
   }
   async start() {
     this.port = await freePort();
     this.base = `http://127.0.0.1:${this.port}`;
-    this.proc = spawn(CONSOLE_BIN, [], {
+    this.proc = spawn(this.bin, [], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, FLAGBRIDGE_TLS: '0', FLAGBRIDGE_BIND: `127.0.0.1:${this.port}`, NOSTROMO_REVIEW_FLAGBRIDGE_DIR: this.dir, FLAGBRIDGE_PASS: PASS, FLAGBRIDGE_MCP_TOKEN: MCP_TOKEN, FLAGBRIDGE_POLL_MS: '800', FLAGBRIDGE_FLAGXO: '0' },
     });
@@ -479,15 +480,16 @@ const badge = (qres) => (qres.json ? qres.json.open_badge : undefined);
  *
  *  TLS is off (plain http on an ephemeral port), which also spares Chrome a self-signed
  *  cert exception, and the password is ours, so no sudo read of the production env file. */
-export async function spawnTreeConsole() {
-  if (!existsSync(CONSOLE_BIN)) {
-    throw new Error(`no console binary to spawn at ${CONSOLE_BIN} — build one first (cd ${REPO_ROOT}/flagbridge && cargo build --bin nostromo-flagbridge), or set FLAGBRIDGE_GATE_URL to drive an existing console`);
+export async function spawnTreeConsole(bin) {
+  const use = bin || CONSOLE_BIN;
+  if (!existsSync(use)) {
+    throw new Error(`no console binary to spawn at ${use} — build one first (cd ${REPO_ROOT}/flagbridge && cargo build --bin nostromo-flagbridge), or set FLAGBRIDGE_GATE_URL to drive an existing console`);
   }
   const dir = mkdtempSync(join(tmpdir(), 'gate-console-'));
-  const c = new PrivateConsole(dir);
+  const c = new PrivateConsole(dir, use);
   await c.start();
   return {
-    base: c.base, password: PASS, dir, bin: CONSOLE_BIN,
+    base: c.base, password: PASS, dir, bin: use,
     stop() {
       try {
         c.proc.kill();
@@ -501,6 +503,58 @@ export async function spawnTreeConsole() {
       }
     },
   };
+}
+
+/** CODIFIES A MANUAL CATCH: a viewer file present in the tree but ABSENT from the release
+ *  binary. Found by hand on 2026-09-07 — an ADDED viewer file did not trigger a rebuild, so
+ *  an incremental release build produced a binary that 404'd the asset while reporting a
+ *  fresh sha (fixed by flagbridge/build.rs). An un-codified manual catch is a guaranteed
+ *  re-regression, so it is a check now.
+ *
+ *  Why this is separate from `target_serves_current_tree`: the gate's default target is a
+ *  DEBUG console, and rust-embed serves from disk under cfg(debug_assertions), so comparing
+ *  its served bytes to the tree compares the tree with itself. Measured: with a new asset in
+ *  the tree and absent from the release binary, the debug-target run reported 535/535 GREEN
+ *  while the release-target run went RED. Only a RELEASE binary can prove embed parity, so
+ *  this check always exercises one, whatever the main target is.
+ *
+ *  `FLAGBRIDGE_GATE_SKIP_EMBED=1` opts out EXPLICITLY (recorded in the verdict). A silent
+ *  skip would be the vacuity this whole check exists to prevent. */
+export async function releaseEmbedParity(assetPaths) {
+  const relBin = join(REPO_ROOT, 'flagbridge/target/release/nostromo-flagbridge');
+  if (process.env.FLAGBRIDGE_GATE_SKIP_EMBED === '1') {
+    return { skipped: true, stale: false, checked: 0, detail: 'SKIPPED via FLAGBRIDGE_GATE_SKIP_EMBED=1 — this run does NOT prove what a deploy would embed' };
+  }
+  if (!existsSync(relBin)) {
+    return {
+      skipped: false, stale: true, checked: 0,
+      detail: `no release binary at ${relBin} — this run cannot prove what a deploy would embed (cd ${REPO_ROOT}/flagbridge && cargo build --release --bin nostromo-flagbridge, or set FLAGBRIDGE_GATE_SKIP_EMBED=1 to opt out explicitly)`,
+    };
+  }
+  let con = null;
+  try {
+    con = await spawnTreeConsole(relBin);
+    const observed = [];
+    for (const p of assetPaths) {
+      try {
+        const r = await fetch(`${con.base}${p}`); // static assets are served unauthenticated
+        if (!r.ok) {
+          observed.push({ path: p, error: `HTTP ${r.status}` });
+          continue;
+        }
+        const buf = Buffer.from(await r.arrayBuffer());
+        observed.push({ path: p, bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex') });
+      } catch (e) {
+        observed.push({ path: p, error: String((e && e.message) || e).slice(0, 80) });
+      }
+    }
+    const prov = artifactProvenance({ kind: 'served', base: `release binary ${relBin.replace(REPO_ROOT + '/', '')}`, observed });
+    return { skipped: false, stale: prov.stale, checked: prov.checked, mismatches: prov.mismatches, missing: prov.missing, detail: prov.detail };
+  } catch (e) {
+    return { skipped: false, stale: true, checked: 0, detail: `could not exercise the release binary: ${String((e && e.message) || e).slice(0, 160)}` };
+  } finally {
+    if (con) con.stop();
+  }
 }
 
 // ---------------------------------------------------------------------------------------
