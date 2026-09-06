@@ -85,6 +85,7 @@ SHIP_PORT=""
 CONSOLE_PORT=""
 SHIP_PIN_HEX=""
 DEAD_PORT=""
+BROKER_PORT=""
 
 cleanup() {
   if [ -n "$UNIT" ]; then
@@ -120,6 +121,7 @@ while True:
 write_ship() {
   cat > "$ROOT/ship.mjs" <<'NODE'
 import { createServer } from 'node:https';
+import { createServer as createHttpServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { writeFileSync, readFileSync } from 'node:fs';
@@ -147,12 +149,23 @@ function wsFrame(text) {
   return Buffer.concat([h, p]);
 }
 
+// A ship whose broker started BEFORE any NOSTROMO_CALLSIGN existed reports callsign:null
+// — `broker/src/identity.rs::callsign()` reads the env at process start, so a .env written
+// later is invisible to it. RIG_CALLSIGN='' reproduces that ship.
+const CALLSIGN = process.env.RIG_CALLSIGN === '' ? null : (process.env.RIG_CALLSIGN || 'RIGSHIP');
+// How old the Mission summary claims to be. The console's staleness rule is
+// `fleet::derive_health`: older than three /tick cadences (30 min) is not `online`.
+const SUMMARY_AGE_MS = Number(process.env.RIG_SUMMARY_AGE_MS || 0);
+
 const identity = () => ({
-  schema: 'nostromo.identity/1', instance_id: IID, login: 'rig', hostname: 'rig-host', callsign: 'RIGSHIP',
+  schema: 'nostromo.identity/1', instance_id: IID, login: 'rig', hostname: 'rig-host', callsign: CALLSIGN,
 });
 const roster = () => JSON.stringify({
   t: 'roster', broker: 'online', identity: identity(),
-  summary: { generated_at: new Date().toISOString(), plan: { loaded: true, name: 'Rig', state: 'IN_FLIGHT' } },
+  summary: {
+    generated_at: new Date(Date.now() - SUMMARY_AGE_MS).toISOString(),
+    plan: { loaded: true, name: 'Rig', state: 'IN_FLIGHT' },
+  },
   panes: [{ id: 'p-xo', label: 'xo', role: 'controller', ready: true, connected: true }],
 });
 
@@ -167,7 +180,7 @@ const srv = createServer(
     };
     if (url.pathname === '/healthz') return res.end('ok');
     if (url.pathname === '/api/identity') return json(200, identity());
-    if (url.pathname === '/api/summary') return json(200, { schema: 'nostromo.harness-summary/1', generated_at: new Date().toISOString(), instance_id: IID, plan: { loaded: true, name: 'Rig', state: 'IN_FLIGHT' }, workers: [], attention: {}, recent: {} });
+    if (url.pathname === '/api/summary') return json(200, { schema: 'nostromo.harness-summary/1', generated_at: new Date(Date.now() - SUMMARY_AGE_MS).toISOString(), instance_id: IID, plan: { loaded: true, name: 'Rig', state: 'IN_FLIGHT' }, workers: [], attention: {}, recent: {} });
     if (url.pathname === '/api/panes') return json(200, { panes: [] });
     if (url.pathname === '/api/pairing/clients/active') return json(200, { clients: [] });
     if (url.pathname === '/pair' && req.method === 'POST') {
@@ -201,6 +214,44 @@ srv.on('upgrade', (req, socket) => {
   socket.resume();
 });
 
+// The ship's BROKER, on a separate PLAINTEXT loopback listener — measured: the real broker
+// answers http on 127.0.0.1:891N and nothing on https, while the bridge is the TLS half.
+// Serving the mint over TLS here would have made the printed curl fail for a reason the
+// operator will never see. Only `/pairing/keys` is modelled (broker/src/routes.rs
+// `pairing_mint`): bearer is the MINT token, body {scope,label,minted_via}, and it answers
+// HTTP 200 even on failure with {ok:false}.
+const broker = createHttpServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const json = (code, obj) => {
+    const b = Buffer.from(JSON.stringify(obj));
+    res.writeHead(code, { 'content-type': 'application/json', 'content-length': b.length });
+    res.end(b);
+  };
+  if (url.pathname === '/healthz') return res.end('ok');
+  if (url.pathname === '/pairing/keys' && req.method === 'POST') {
+    const auth = String(req.headers.authorization || '');
+    const want = `Bearer ${readFileSync(process.env.RIG_MINT_TOKEN, 'utf8').trim()}`;
+    if (auth !== want) return json(401, { ok: false, error: 'unauthorized' });
+    let body = '';
+    req.on('data', (d) => (body += d));
+    return req.on('end', () => {
+      let p = {}; try { p = JSON.parse(body || '{}'); } catch { /* keep {} */ }
+      if (!p.scope) return json(200, { ok: false, error: 'scope required' });
+      const code = nk1.encodeDockingCode({
+        v6: false, addr4: [127, 0, 0, 1], port: Number(process.env.RIG_SHIP_PORT),
+        scopeHint: p.scope, pin: PIN, cred: Array.from(randomBytes(16)),
+      });
+      json(200, {
+        ok: true, code, kid: `k_${randomBytes(8).toString('hex')}`,
+        scope: p.scope, minted_via: p.minted_via === 'cli' ? 'cli' : 'term',
+        fingerprint_phrase: 'rig rig rig rig rig',
+      });
+    });
+  }
+  json(404, { ok: false, error: 'not found' });
+});
+broker.listen(Number(process.env.RIG_BROKER_PORT), '127.0.0.1');
+
 srv.listen(Number(process.env.RIG_SHIP_PORT), '127.0.0.1', () => {
   const mint = (pin) => nk1.encodeDockingCode({
     v6: false, addr4: [127, 0, 0, 1], port: Number(process.env.RIG_SHIP_PORT),
@@ -208,6 +259,7 @@ srv.listen(Number(process.env.RIG_SHIP_PORT), '127.0.0.1', () => {
   });
   writeFileSync(process.env.RIG_CODE_A, mint(PIN), { mode: 0o600 });
   writeFileSync(process.env.RIG_CODE_B, mint(PIN), { mode: 0o600 });
+  writeFileSync(process.env.RIG_CODE_C, mint(PIN), { mode: 0o600 });
   writeFileSync(process.env.RIG_CODE_BAD, mint(BAD_PIN), { mode: 0o600 });
   // A code whose EMBEDDED ENDPOINT points at a port nothing is listening on, but whose pin
   // is the ship's real one — the operator's "the ship advertises an address this console
@@ -339,7 +391,7 @@ dock_with_code() {
   # stdout only — the deploy script had a real bug here (a node stderr warning corrupted
   # its JSON verdict); the rig must not paper over the same class in its own helper.
   FB_URL="https://127.0.0.1:$CONSOLE_PORT" FB_PASS="$PASS_PHRASE" \
-  FB_NK1="$REPO/flagbridge/viewer/assets/nk1.mjs" FB_NICK="RIGSHIP" FB_ENDPOINT="" \
+  FB_NK1="$REPO/flagbridge/viewer/assets/nk1.mjs" FB_NICK="${RIG_NICKNAME_OVERRIDE-RIGSHIP}" FB_ENDPOINT="" \
   FB_TLS_STRICT="$strict" NODE_EXTRA_CA_CERTS="$extra_ca" NODE_NO_WARNINGS=1 \
     node "$ROOT/dock.mjs" < "$code_file" 2>/dev/null
 }
@@ -373,6 +425,8 @@ setup_rig() {
   CONSOLE_PORT="$(free_port)"
   # Allocated and then deliberately NOT listened on — the unreachable address.
   DEAD_PORT="$(free_port)"
+  # The ship's broker: plaintext loopback, as the real one is.
+  BROKER_PORT="$(free_port)"
 
   # Read by the unit's EnvironmentFile, as the live one does. TLS is deliberately ON: the
   # console serves its own generated identity over https.
@@ -399,6 +453,10 @@ ENVFILE
     return 1
   fi
 
+  # The rig's own mint token — never the real ~/.observer-term-review/mint.token.
+  printf 'rig-mint-token-%s\n' "$(basename "$ROOT")" > "$ROOT/mint.token"
+  chmod 600 "$ROOT/mint.token"
+
   write_ship
   write_unit
   write_dock_helper_for_rig
@@ -408,6 +466,9 @@ ENVFILE
   RIG_SHIP_KEY="$ROOT/ship.key" RIG_SHIP_CRT="$ROOT/ship.crt" \
   RIG_CODE_A="$ROOT/code-a.txt" RIG_CODE_B="$ROOT/code-b.txt" RIG_CODE_BAD="$ROOT/code-bad.txt" \
   RIG_CODE_UNREACHABLE="$ROOT/code-unreachable.txt" RIG_DEAD_PORT="$DEAD_PORT" \
+  RIG_CODE_C="$ROOT/code-c.txt" RIG_MINT_TOKEN="$ROOT/mint.token" \
+  RIG_BROKER_PORT="$BROKER_PORT" \
+  RIG_CALLSIGN="${RIG_CALLSIGN-RIGSHIP}" RIG_SUMMARY_AGE_MS="${RIG_SUMMARY_AGE_MS:-0}" \
     node "$ROOT/ship.mjs" > "$ROOT/ship.log" 2>&1 &
   SHIP_PID=$!
   for _ in $(seq 1 100); do grep -q ship-ready "$ROOT/ship.log" 2>/dev/null && break; sleep 0.1; done
@@ -433,12 +494,51 @@ deploy_env() {
   FLAGBRIDGE_MAINPID_CMD="systemctl --user show -p MainPID --value $UNIT" \
   FLAGBRIDGE_RESET_FAILED_CMD="systemctl --user reset-failed $UNIT" \
   FLAGBRIDGE_HEALTH_TIMEOUT=30 \
-  FLAGBRIDGE_SHIP_BROKER="https://127.0.0.1:$SHIP_PORT" \
-  FLAGBRIDGE_NICKNAME="RIGSHIP" \
+  FLAGBRIDGE_SHIP_BROKER="http://127.0.0.1:$BROKER_PORT" \
+  FLAGBRIDGE_SHIP_MINT_TOKEN="$ROOT/mint.token" \
+  FLAGBRIDGE_NICKNAME="${RIG_NICKNAME_OVERRIDE-RIGSHIP}" \
   FLAGBRIDGE_ENDPOINT="${RIG_ENDPOINT_OVERRIDE:-}" \
   FLAGBRIDGE_GATE_UNIT="$UNIT" \
   FLAGBRIDGE_SYSTEMCTL="systemctl --user" \
   "$@"
+}
+
+# One field off the first ship's card, or "" if unreadable. Python prints True/False for
+# booleans and None for null, which the callers match on.
+card_field() {
+  local jar="$ROOT/jarcf"; rm -f "$jar"
+  curl -sk -c "$jar" -X POST "https://127.0.0.1:$CONSOLE_PORT/login" \
+    -H 'content-type: application/json' -d "{\"password\":\"$PASS_PHRASE\"}" >/dev/null 2>&1
+  curl -sk -b "$jar" "https://127.0.0.1:$CONSOLE_PORT/api/fleet" 2>/dev/null \
+    | python3 -c "
+import json,sys
+try:
+    ships = json.load(sys.stdin).get('ships') or []
+except Exception:
+    ships = []
+print('' if not ships else ('' if ships[0].get(sys.argv[1]) is None else ships[0][sys.argv[1]]))
+" "$1" 2>/dev/null
+}
+
+# A real `redock` is only ever reached after a `deploy` that ran preflight, so the snapshot
+# exists. Seed one the same way, or postflight will (correctly) refuse to verify a dock it
+# has nothing to compare against — and the direction would be measuring that instead of what
+# it exists to test. Preflight's own exit is ignored; only its snapshot matters here.
+seed_preflight_snapshot() {
+  FLAGBRIDGE_ALLOW_MISSING_PEERS=1 \
+  FLAGBRIDGE_URL="https://127.0.0.1:$CONSOLE_PORT" FLAGBRIDGE_UNIT="$UNIT" \
+  FLAGBRIDGE_SYSTEMCTL="systemctl --user" \
+  FLAGBRIDGE_INSTALLED="$ROOT/install/nostromo-flagbridge" \
+  FLAGBRIDGE_BUILT="$ROOT/built/nostromo-flagbridge" \
+  FLAGBRIDGE_HOME="$ROOT/home" FLAGBRIDGE_PEERS="$ROOT/home/peers.json" \
+  FLAGBRIDGE_PASS="$PASS_PHRASE" FLAGBRIDGE_SNAPSHOT_DIR="$ROOT/snap" \
+    bash "$HERE/flagbridge-deploy-check.sh" preflight > "$ROOT/pre.log" 2>&1
+  if [ ! -f "$ROOT/snap/preflight.json" ]; then
+    c_bad "NOTHING TO CHECK: could not seed a preflight snapshot: $(tail -3 "$ROOT/pre.log")"
+    return 1
+  fi
+  c_ok "premise: a preflight snapshot exists, as it would after a real deploy"
+  return 0
 }
 
 fleet_count() {
@@ -873,23 +973,7 @@ rig_unreachable_endpoint() {
   start_console
   wait_console || { c_bad "console did not start"; return 1; }
 
-  # A real `redock` is only ever reached after a `deploy` that ran preflight, so the
-  # snapshot exists. Seed one the same way, or postflight will (correctly) refuse to verify
-  # a dock it has nothing to compare against — and G would be measuring that instead of the
-  # endpoint explanation it exists to test. Preflight exits non-zero here (the new binary is
-  # already installed, so "built differs from installed" fails); only its snapshot matters.
-  FLAGBRIDGE_ALLOW_MISSING_PEERS=1 \
-  FLAGBRIDGE_URL="https://127.0.0.1:$CONSOLE_PORT" FLAGBRIDGE_UNIT="$UNIT" \
-  FLAGBRIDGE_INSTALLED="$ROOT/install/nostromo-flagbridge" \
-  FLAGBRIDGE_BUILT="$ROOT/built/nostromo-flagbridge" \
-  FLAGBRIDGE_HOME="$ROOT/home" FLAGBRIDGE_PEERS="$ROOT/home/peers.json" \
-  FLAGBRIDGE_PASS="$PASS_PHRASE" FLAGBRIDGE_SNAPSHOT_DIR="$ROOT/snap" \
-    bash "$HERE/flagbridge-deploy-check.sh" preflight > "$ROOT/pre.log" 2>&1
-  if [ ! -f "$ROOT/snap/preflight.json" ]; then
-    c_bad "NOTHING TO CHECK: could not seed a preflight snapshot: $(tail -3 "$ROOT/pre.log")"
-    return 1
-  fi
-  c_ok "premise: a preflight snapshot exists, as it would after a real deploy"
+  seed_preflight_snapshot || return 1
 
   local st; st="$(deploy_env bash "$DEPLOY" state 2>&1 | head -1)"
   [ "$st" = "RESTARTED-NOT-REDOCKED" ] \
@@ -943,6 +1027,165 @@ rig_unreachable_endpoint() {
   return 0
 }
 
+# ---- direction H: what the deploy fixes about IDENTITY, and what it does not -----
+# The operator is about to be told what their wall will look like afterwards. That
+# expectation should come from a test, not from prose — it has already been asserted wrongly
+# twice. `identified = label.is_some() && (roster||summary)` and `label = callsign || nickname`
+# (server.rs), while a ship's callsign is read from NOSTROMO_CALLSIGN at BROKER START
+# (broker/src/identity.rs::callsign) — so a broker that started before its .env gained a
+# callsign reports callsign:null, and no console deploy can change that.
+rig_identity_after_deploy() {
+  hdr "H · IDENTITY — a ship with no callsign still reads UNIDENTIFIED after the deploy"
+  RIG_CALLSIGN='' setup_rig || return 1
+  start_console
+  wait_console || { c_bad "console did not start"; return 1; }
+
+  # Dock with NO nickname, exactly as the operator's ship is docked today.
+  RIG_NICKNAME_OVERRIDE='' dock_with_code "$ROOT/code-a.txt" >/dev/null 2>&1
+  sleep 2
+  local before_ident before_label
+  before_ident="$(card_field identified)"; before_label="$(card_field label)"
+  [ "$before_ident" = "False" ] \
+    && c_ok "premise (pre-deploy): the ship reads identified=false, label=${before_label:-null}" \
+    || { c_bad "NOTHING TO CHECK: the ship was already identified before the deploy (identified=$before_ident) — this is not the operator's case"; return 1; }
+
+  local rc
+  RIG_NICKNAME_OVERRIDE='' deploy_env bash "$DEPLOY" deploy < "$ROOT/code-b.txt" > "$ROOT/ident.log" 2>&1
+  rc=$?
+  [ $rc -eq 0 ] && c_ok "the deploy completed" || { c_bad "the deploy FAILED (exit $rc)"; sed 's/^/    │ /' "$ROOT/ident.log" | tail -12; return 1; }
+
+  # THE POINT. A real restart happened; the ship is still unlabelled.
+  local after_ident after_label
+  after_ident="$(card_field identified)"; after_label="$(card_field label)"
+  [ "$after_ident" = "False" ] \
+    && c_ok "AFTER the deploy it STILL reads identified=false — the restart does not fix this" \
+    || c_bad "expected identified=false after the deploy, got '$after_ident' (label='$after_label')"
+  [ -z "$after_label" ] || [ "$after_label" = "None" ] \
+    && c_ok "and its label is still empty — the wall will show UNIDENTIFIED" \
+    || c_bad "unexpected label after the deploy: '$after_label'"
+
+  # AND THE WORKAROUND, so the operator is told something they can act on: the console
+  # shows `callsign OR nickname`, so docking WITH a nickname labels it console-side even
+  # though the ship still reports callsign:null.
+  RIG_NICKNAME_OVERRIDE='RIPLEY' deploy_env bash "$DEPLOY" redock < "$ROOT/code-c.txt" > "$ROOT/nick.log" 2>&1
+  rc=$?
+  [ $rc -eq 0 ] || { c_bad "the nickname re-dock FAILED (exit $rc)"; sed 's/^/    │ /' "$ROOT/nick.log" | tail -12; return 1; }
+  sleep 2
+  local nick_ident nick_label
+  nick_ident="$(card_field identified)"; nick_label="$(card_field label)"
+  { [ "$nick_ident" = "True" ] && [ "$nick_label" = "RIPLEY" ]; } \
+    && c_ok "docking WITH a nickname labels it console-side: identified=true, label=RIPLEY" \
+    || c_bad "the nickname workaround did not take (identified=$nick_ident label=$nick_label)"
+
+  # …and be precise about what the nickname does NOT do. The Fleet Inbox is refused
+  # SHIP-side (broker/src/questions.rs: an empty callsign returns `callsign-required`), so
+  # no console-side label can make questions flow. Only restarting the ship's broker with
+  # NOSTROMO_CALLSIGN set does that.
+  local ship_callsign; ship_callsign="$(card_field callsign)"
+  { [ -z "$ship_callsign" ] || [ "$ship_callsign" = "None" ]; } \
+    && c_ok "the SHIP still reports callsign:null — the nickname is console-side only, so ask_operator stays refused" \
+    || c_bad "expected the ship's callsign to still be null, got '$ship_callsign'"
+  return 0
+}
+
+# ---- direction I: the staleness fix, proven ACROSS the restart -------------------
+rig_staleness_across_restart() {
+  hdr "I · STALENESS — a 254-minute-old summary: online BEFORE, degraded AFTER"
+  # 254 minutes is the operator's own number, not a round one chosen to pass.
+  RIG_SUMMARY_AGE_MS=$((254 * 60 * 1000)) setup_rig || return 1
+  start_console
+  wait_console || { c_bad "console did not start"; return 1; }
+  dock_with_code "$ROOT/code-a.txt" >/dev/null 2>&1
+  sleep 3
+
+  # BEFORE: the installed (pre-#365) binary latches `online` at dock and nothing contradicts
+  # it, so a ship silent for four hours still reads healthy. That IS the reported symptom.
+  local before_health before_age
+  before_health="$(card_field health)"; before_age="$(card_field summary_age_ms)"
+  [ "$before_health" = "online" ] \
+    && c_ok "premise (old binary): a ${before_age}ms-stale ship reads '$before_health' — the reported symptom, reproduced" \
+    || { c_bad "NOTHING TO CHECK: the old binary already reads '$before_health', so there is no transition to prove"; return 1; }
+  [ "${before_age:-0}" -gt $((240 * 60 * 1000)) ] \
+    && c_ok "and the summary really is over four hours old (${before_age}ms)" \
+    || c_bad "NOTHING TO CHECK: summary_age_ms is ${before_age:-unset} — the ship is not actually stale"
+
+  local rc
+  deploy_env bash "$DEPLOY" deploy < "$ROOT/code-b.txt" > "$ROOT/stale.log" 2>&1
+  rc=$?
+  [ $rc -eq 0 ] && c_ok "the deploy completed" || { c_bad "the deploy FAILED (exit $rc)"; sed 's/^/    │ /' "$ROOT/stale.log" | tail -12; return 1; }
+  sleep 3
+
+  # AFTER: derived from evidence, so silence can no longer be presented as health.
+  local after_health after_stale after_reason
+  after_health="$(card_field health)"; after_stale="$(card_field stale)"; after_reason="$(card_field link_reason)"
+  [ "$after_health" = "degraded" ] \
+    && c_ok "AFTER the deploy the SAME ship reads 'degraded' — the transition the deploy buys" \
+    || c_bad "expected 'degraded' after the deploy, got '$after_health'"
+  [ "$after_stale" = "True" ] && c_ok "and it is flagged stale" || c_bad "stale=$after_stale after the deploy"
+  case "$after_reason" in
+    *"has not reported"*) c_ok "with a plain-English reason: $(printf '%s' "$after_reason" | head -c 90)";;
+    *) c_bad "the reason does not explain the staleness: '$after_reason'";;
+  esac
+  return 0
+}
+
+# ---- direction J: the mint command the script PRINTS, executed verbatim ----------
+rig_printed_mint_runs() {
+  hdr "J · MINT — the curl this script prints is run verbatim against a broker-shaped route"
+  setup_rig || return 1
+  # `redock` only runs from a post-restart state, so put the console there (new binary
+  # installed and running, no store) — the point the operator reaches the mint step from.
+  cp "$ROOT/built/nostromo-flagbridge" "$ROOT/install/nostromo-flagbridge.new"
+  chmod 755 "$ROOT/install/nostromo-flagbridge.new"
+  mv -f "$ROOT/install/nostromo-flagbridge.new" "$ROOT/install/nostromo-flagbridge"
+  start_console
+  wait_console || { c_bad "console did not start"; return 1; }
+  local st; st="$(deploy_env bash "$DEPLOY" state 2>&1 | head -1)"
+  [ "$st" = "RESTARTED-NOT-REDOCKED" ] \
+    && c_ok "premise: the console is at the point the operator mints a code from ($st)" \
+    || { c_bad "NOTHING TO CHECK: expected RESTARTED-NOT-REDOCKED, got '$st'"; return 1; }
+  seed_preflight_snapshot || return 1
+
+  # Take the command out of the script's OWN output, so a typo in the printed instruction
+  # is caught rather than a hand-written equivalent passing in its place.
+  local block cmd
+  block="$(deploy_env bash "$DEPLOY" redock < /dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+  cmd="$(printf '%s' "$block" | awk '/curl -sS -X POST/{f=1} f{print} f&&/minted_via/{exit}' | sed 's/^ *//')"
+  if [ -z "$cmd" ]; then
+    c_bad "NOTHING TO CHECK: could not find the mint command in the script's output"
+    return 1
+  fi
+  c_ok "extracted the printed mint command from the script's own output"
+  printf '%s\n' "$cmd" | sed 's/^/        │ /'
+
+  local out
+  out="$(eval "$cmd" 2>&1)"
+  if [ "$(printf '%s' "$out" | grep -cF '"ok":true')" -eq 0 ]; then
+    c_bad "the printed command did NOT mint a code: $(printf '%s' "$out" | head -c 220)"
+    return 1
+  fi
+  c_ok "the printed command ran verbatim and minted a code"
+
+  local code
+  code="$(printf '%s' "$out" | python3 -c "import json,sys;print(json.load(sys.stdin).get('code',''))" 2>/dev/null)"
+  if [ -z "$code" ]; then
+    c_bad "NOTHING TO CHECK: the mint reply carried no 'code' field"
+    return 1
+  fi
+  case "$code" in nk1*) c_ok "the minted code has the nk1 shape";; *) c_bad "the code is not nk1-shaped: ${code:0:12}";; esac
+
+  # And it must be a code the console will actually take.
+  printf '%s' "$code" | deploy_env bash "$DEPLOY" redock > "$ROOT/mintdock.log" 2>&1
+  local rc=$?
+  [ $rc -eq 0 ] \
+    && c_ok "and the console docked with the code that command produced" \
+    || { c_bad "the console refused the minted code (exit $rc)"; sed 's/^/    │ /' "$ROOT/mintdock.log" | tail -10; return 1; }
+  c_info "LIMIT: this proves the printed command's SHAPE — route, token class, body, and"
+  c_info "that its output is a usable code. The rig's route is broker-SHAPED, not a broker;"
+  c_info "only the operator's own ship can prove it against the real one."
+  return 0
+}
+
 case "${1:-all}" in
   first-deploy) rig_first_deploy;;
   refuses)      rig_refuses;;
@@ -951,6 +1194,9 @@ case "${1:-all}" in
   wrong-pin)    rig_wrong_pin;;
   rate-limited) rig_rate_limited_rollback;;
   unreachable)  rig_unreachable_endpoint;;
+  identity)     rig_identity_after_deploy;;
+  staleness)    rig_staleness_across_restart;;
+  printed-mint) rig_printed_mint_runs;;
   all)
     rig_first_deploy; reset_between_directions
     rig_refuses;      reset_between_directions
@@ -958,8 +1204,11 @@ case "${1:-all}" in
     rig_rollback;     reset_between_directions
     rig_wrong_pin;    reset_between_directions
     rig_rate_limited_rollback; reset_between_directions
-    rig_unreachable_endpoint;;
-  *) echo "usage: $0 [all|first-deploy|refuses|interrupted|rollback|wrong-pin|rate-limited|unreachable]"; exit 2;;
+    rig_unreachable_endpoint;  reset_between_directions
+    rig_identity_after_deploy; reset_between_directions
+    rig_staleness_across_restart; reset_between_directions
+    rig_printed_mint_runs;;
+  *) echo "usage: $0 [all|first-deploy|refuses|interrupted|rollback|wrong-pin|rate-limited|unreachable|identity|staleness|printed-mint]"; exit 2;;
 esac
 
 printf '\n---- rig: %d passed, %d failed ----\n' "$PASS_COUNT" "$FAIL_COUNT"

@@ -73,6 +73,10 @@ SHIP_BROKER="${FLAGBRIDGE_SHIP_BROKER:-http://127.0.0.1:8911}"
 # NB: no apostrophe in this default — a single quote inside a ${var:-default} breaks
 # bash's parser and reports the error dozens of lines later, at the next unrelated token.
 SHIP_LOGIN="${FLAGBRIDGE_SHIP_LOGIN:-the ship operator}"
+# Where the ship keeps its MINT token. A knob only so a rehearsal can point the printed
+# command at its own token instead of the operator's; the default is the real path, and a
+# ship with a tagged NOSTROMO_REVIEW_OBSERVER_TERM_DIR would also need it.
+SHIP_MINT_TOKEN="${FLAGBRIDGE_SHIP_MINT_TOKEN:-~/.observer-term-review/mint.token}"
 
 # How to restart / interrogate the service. Defaults are systemd; the rig substitutes a
 # plain process so it exercises this script rather than a mock of it.
@@ -536,7 +540,7 @@ step_mint_instructions() {
   Run this as $SHIP_LOGIN, ON THE SHIP:
 
       curl -sS -X POST $SHIP_BROKER/pairing/keys \\
-        -H "Authorization: Bearer \$(cat ~/.observer-term-review/mint.token)" \\
+        -H "Authorization: Bearer \$(cat $SHIP_MINT_TOKEN)" \\
         -H 'content-type: application/json' \\
         -d '{"scope":"control","label":"flag-console","minted_via":"cli"}'
 
@@ -947,7 +951,10 @@ Environment (all optional; defaults target the live console):
   FLAGBRIDGE_URL ($URL) · FLAGBRIDGE_UNIT ($UNIT)
   FLAGBRIDGE_INSTALLED ($INSTALLED) · FLAGBRIDGE_BUILT ($BUILT)
   FLAGBRIDGE_HOME ($CONSOLE_HOME) · FLAGBRIDGE_PEERS ($PEERS)
-  FLAGBRIDGE_SHIP_BROKER ($SHIP_BROKER) · FLAGBRIDGE_NICKNAME
+  FLAGBRIDGE_SHIP_BROKER ($SHIP_BROKER) · FLAGBRIDGE_SHIP_MINT_TOKEN ($SHIP_MINT_TOKEN)
+  FLAGBRIDGE_NICKNAME   label this dock with a name. Worth setting: the console shows
+                        `callsign OR nickname`, so a ship whose broker predates its
+                        NOSTROMO_CALLSIGN (callsign:null) reads UNIDENTIFIED without one.
   FLAGBRIDGE_ENDPOINT   dial the ship at THIS host:port instead of the address baked into
                         the Docking Code. Needed when the console reaches the ship somewhere
                         other than the address the ship advertises for itself (a tunnel, a
