@@ -65,6 +65,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { runInboxOracle } from './flagbridge-inbox-oracle.mjs';
+import { runDocOracle } from './flagbridge-doc-oracle.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..');
@@ -1380,6 +1381,23 @@ async function main() {
   results.push({ width: 0, theme: '-', state: 'inbox', checks: inboxChecks });
   console.log(`  inbox: checked=${inbox.checked} failing=[${(inbox.failing || []).join(', ')}]`);
 
+  // ---- DOC-VS-CODE: docs asserting a shipped state, checked against the TREE (never
+  // against another doc — that is how ledger [S5.4] went green on a README overclaim).
+  console.log('\ndoc-vs-code oracle (claims verified against the tree, never another doc):');
+  const docs = runDocOracle();
+  for (const d of docs.results.filter((r) => r.state !== 'TRUE'))
+    console.log(`  ${d.state.padEnd(12)} ${d.doc}:${d.line}${d.missing.length ? `  missing[${d.missing.join(',')}]` : ''}\n      ${d.text.slice(0, 110)}`);
+  const docChecks = [
+    { id: 'docs_selftest', pass: docs.selftest.ok, detail: docs.selftest.ok ? 'the extractor tells TRUE/FALSE/PARTIAL/UNVERIFIABLE apart on known fixtures' : `EXTRACTOR BROKEN — ${docs.selftest.failures.join('; ')}` },
+    { id: 'docs_non_vacuous', pass: docs.checked > 0, detail: docs.checked > 0 ? `${docs.checked} claims extracted from ${docs.docs_scanned} docs` : 'checked=0 — the extractor matched NOTHING; it proves nothing' },
+    { id: 'docs_no_false_claims', pass: docs.counts.FALSE === 0, detail: `${docs.counts.FALSE} claim(s) name artifacts that do not exist` },
+    { id: 'docs_no_partial_claims', pass: docs.counts.PARTIAL === 0, detail: `${docs.counts.PARTIAL} claim(s) are PARTIALLY true (never rounded up to pass)` },
+    { id: 'docs_no_unverifiable_claims', pass: docs.counts.UNVERIFIABLE === 0, detail: `${docs.counts.UNVERIFIABLE} shipped-state claim(s) name nothing checkable` },
+  ];
+  for (const c of docChecks) c.expected_red = false;
+  results.push({ width: 0, theme: '-', state: 'docs', checks: docChecks });
+  console.log(`  docs: checked=${docs.checked} ${JSON.stringify(docs.counts)} failing=${docs.failing.length}`);
+
   // A tag whose check passed in every case it applied to is stale: that is a hard failure
   // (the header's promise), so the set can never rot into silently tolerating a regression.
   const vacuous = EXPECTED_RED.filter((t) => {
@@ -1391,7 +1409,7 @@ async function main() {
   summary.tag_vacuous = vacuous;
   summary.hard_failures += vacuous.length;
   const exitCode = summary.hard_failures ? 1 : 0;
-  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, results };
+  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, docs, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));
