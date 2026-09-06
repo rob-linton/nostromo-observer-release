@@ -71,7 +71,9 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 import importlib.util
 import os
 import pathlib
+import json
 import re
+import subprocess
 import sys
 
 IDENT = "I6"
@@ -130,10 +132,19 @@ def parse_poller_stdout(out: str) -> dict:
         "ghosts": [],
         "untrusted": [],
         "ok_ships": [],
+        "actions": [],
     }
     for raw in (out or "").splitlines():
         line = raw.strip()
-        if not line or line.startswith("ACTION:"):
+        if not line:
+            continue
+        if line.startswith("ACTION:"):
+            # The poller's OWN verdict, which this parser used to drop on the floor.
+            # It prints, verbatim: "ACTION: 1 ship record(s) untrustworthy … — a 0 here
+            # means CANNOT SEE, not 'none pending'". Skipping that line is how an
+            # upstream "I cannot tell" became a downstream confident pass — the same
+            # flattening the viewer had, one layer up, in the instrument.
+            r["actions"].append(line)
             continue
         if line.startswith("INBOX:"):
             r["header"] = True
@@ -193,6 +204,118 @@ def parse_poller_stdout(out: str) -> dict:
                 "open_questions_raw": oq.group(1) if oq else None,
             })
     return r
+
+
+# ---- the independent oracle -------------------------------------------------
+# WHY THIS EXISTS (2026-09-07). The Captain reported "still no questions in the
+# inbox". The ship's broker held DALLAS-q1 open; the console listed zero; and THIS
+# INSTRUMENT RETURNED PASS. Its rules can flag "an 'ok' ship reporting
+# open_questions>0 while the inbox lists none" — but that depends on the CONSOLE's
+# own payload admitting the ship has questions. When the console says the ship is
+# fine with zero, the instrument agreed. It never asked the ship.
+#
+# One source is not proof. The ship's /questions endpoint is right there.
+LOCAL_BROKER_TIMEOUT = 8
+
+
+def ship_side_truth() -> dict:
+    """Read THIS BOX's own broker directly — the second source.
+
+    Returns {reachable, instance_id, open, open_ids, why}. `reachable=False` is
+    UNKNOWN, never a pass: a ship we cannot read is precisely the state that must
+    not be reported as "nothing pending".
+    """
+    import urllib.error
+    import urllib.request
+
+    term_dir = pathlib.Path(
+        os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", str(pathlib.Path.home() / ".observer-term-review"))
+    )
+    tok = term_dir / "token"
+    if not tok.exists():
+        return {"reachable": False, "why": f"no broker token at {term_dir} — cannot ask the ship"}
+    bind = ""
+    try:
+        pids = subprocess.run(["pgrep", "-x", "nostromo-broker"], capture_output=True, text=True).stdout.split()
+    except OSError as e:
+        return {"reachable": False, "why": f"cannot enumerate brokers: {e}"}
+    for pid in pids:
+        try:
+            env = pathlib.Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue  # another login's broker — not ours to read
+        kv = dict(x.split("=", 1) for x in env.split("\0") if "=" in x)
+        d = kv.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") or str(pathlib.Path.home() / ".observer-term-review")
+        if pathlib.Path(d).resolve() == term_dir.resolve() and kv.get("BROKER_BIND"):
+            bind = kv["BROKER_BIND"]
+            break
+    if not bind:
+        return {"reachable": False, "why": f"no running broker serves {term_dir}"}
+
+    def get(path):
+        req = urllib.request.Request(
+            f"http://{bind}{path}", headers={"Authorization": f"Bearer {tok.read_text().strip()}"}
+        )
+        with urllib.request.urlopen(req, timeout=LOCAL_BROKER_TIMEOUT) as r:
+            return json.loads(r.read().decode())
+
+    try:
+        ident = get("/identity")
+        q = get("/questions?since=0")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {"reachable": False, "why": f"ship at {bind} unreadable: {e}"}
+    return {
+        "reachable": True,
+        "bind": bind,
+        "instance_id": ident.get("instance_id") or "",
+        "callsign": ident.get("callsign") or "",
+        "open": q.get("open"),
+        "open_ids": q.get("open_ids") or [],
+    }
+
+
+def cross_check(ship: dict, ok_ships: list) -> list:
+    """Compare the SHIP's own truth against what the console listed.
+
+    The poller abbreviates ids, so match by prefix in both directions.
+    """
+    out = []
+    if not ship.get("reachable"):
+        return out  # handled as UNKNOWN by the caller, not as a pass
+    iid = ship["instance_id"]
+    n_open = ship.get("open") or 0
+    listed = None
+    for s in ok_ships:
+        sid = str(s.get("ship") or "")
+        if sid and (iid.startswith(sid) or sid.startswith(iid)):
+            listed = s
+            break
+    if listed is None:
+        if n_open > 0:
+            out.append({
+                "kind": "ship_absent_from_console",
+                "ship": iid,
+                "callsign": ship.get("callsign"),
+                "open_on_ship": n_open,
+                "open_ids": ship.get("open_ids"),
+                "console_listed": [s.get("ship") for s in ok_ships],
+                "why": "this ship holds OPEN question(s) and the console's fleet does not "
+                       "contain it at all — the console's zero is arithmetically true for "
+                       "its own fleet and still means the operator cannot see these questions",
+            })
+        return out
+    console_n = listed.get("open_questions")
+    if console_n is None or console_n < n_open:
+        out.append({
+            "kind": "console_under_reports_ship",
+            "ship": iid,
+            "open_on_ship": n_open,
+            "open_ids": ship.get("open_ids"),
+            "console_says": listed.get("open_questions_raw"),
+            "why": "the ship's own /questions holds more open questions than the console "
+                   "lists for it — a question that exists is not reaching the operator",
+        })
+    return out
 
 
 def main() -> None:
@@ -290,6 +413,31 @@ def main() -> None:
             "summary_age": u["summary_age"],
             "why": "reads online over stale/unidentified data — not trustworthy",
         })
+
+    # ---- THE INDEPENDENT ORACLE. Ask the ship, not only the console. -------
+    ship = ship_side_truth()
+    if not ship.get("reachable"):
+        # A ship we cannot read is exactly the state that must not read as
+        # "nothing pending". UNKNOWN, never pass.
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=f"cannot reach this ship's own broker to corroborate the console "
+                   f"({ship.get('why')}) — UNKNOWN, not zero",
+            inputs=[str(poller)],
+        )
+        return
+    findings.extend(cross_check(ship, p["ok_ships"]))
+
+    # ---- the poller's OWN verdict, no longer discarded ----------------------
+    for a in p["actions"]:
+        if re.search(r"untrustworthy|CANNOT SEE|cannot see", a, re.I):
+            findings.append({
+                "kind": "poller_says_zero_is_untrustworthy",
+                "action": a,
+                "why": "the poller stated its own zero cannot be trusted; passing over "
+                       "that is how an upstream 'I cannot tell' becomes a confident zero",
+            })
 
     badge = p["badge_raw"]
     badge_n = None
