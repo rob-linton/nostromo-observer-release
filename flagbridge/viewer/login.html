@@ -78,14 +78,44 @@
     /* The LCARS elbow frame (sweep · rail · ribbon) exists only under [data-theme="lcars"];
        crt/light/dark get the centred welcome card alone. */
     .sweep, .rail, .ribbon { display: none; }
-    main { grid-row: 2; display: flex; align-items: center; justify-content: center; padding: 16px; min-width: 0; }
+    main { grid-row: 2; display: grid; place-items: center; padding: 16px; min-width: 0; }
 
-    /* ---------- the welcome card — a designed first screen, not a bare form ---------- */
+    /* ---------- the first-run composition: a WELCOME beside the sign-in card ----------
+       L1/L3: the two columns fill the canvas and are centred as one composed block, so the
+       card is never a lone rectangle adrift in empty space. L4: the welcome column is the
+       registration experience — what this console is, what happens after you sign in, and
+       how the first ship gets here. */
+    /* align-items:center — the card is sized by its CONTENT and centred against the welcome
+       text, so neither column carries an internal void (L3). Stretching the card to match the
+       welcome was tried and rejected: it put ~200px of empty panel around the form. */
+    .stage {
+      width: 100%; max-width: 1080px; margin: 0 auto; display: grid; gap: 28px; align-items: center;
+      grid-template-columns: minmax(0, 1.05fr) minmax(320px, 430px);
+    }
+    .welcome { display: flex; flex-direction: column; justify-content: center; gap: 14px; min-width: 0; }
+    /* the three steps of first run — the REAL flow the rail mirrors (L5) */
+    .flow { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+    .flow li { display: grid; grid-template-columns: 30px 1fr; gap: 12px; align-items: start; min-width: 0; }
+    .flow .n {
+      font-size: 12px; line-height: 26px; height: 26px; text-align: center; border-radius: 999px;
+      background: var(--surface-raised); color: var(--text-secondary); border: 1px solid var(--edge);
+    }
+    .flow .t { font-size: 13px; line-height: 1.45; color: var(--text-secondary); overflow-wrap: anywhere; }
+    .flow .t b { color: var(--text-primary); font-weight: 700; }
+    .flow li[data-state="now"] .n { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+    .flow li[data-state="now"] .t b { color: var(--text-primary); }
+    .hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-tertiary); overflow-wrap: anywhere; }
+    .hint code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
+
+    /* ---------- the sign-in card ---------- */
     .card {
-      width: min(440px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 14px;
+      width: min(440px, calc(100% - 32px)); display: flex; flex-direction: column; justify-content: center; gap: 14px;
       background: var(--surface); border: 1px solid var(--edge); border-radius: 6px; padding: 22px 24px 20px;
       min-width: 0;
     }
+    .card .cardhead { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+    .card h2 { margin: 0; font-size: 16px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-primary); }
+    .card .step-of { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--text-tertiary); }
     /* §6 readability baseline: 12px is the FLOOR for visible text, set on the BASE rule so it
        holds in every theme. A theme may restyle the face/colour/tracking, never shrink below it. */
     .eyebrow { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--text-secondary); }
@@ -129,14 +159,41 @@
     .sweep .tag { font-size: 13px; letter-spacing: .18em; opacity: .85; }
     .sweep .spacer { flex: 1; }
     .sweep .swpill { background: var(--on-accent); color: var(--frame); border-radius: var(--radius-pill); padding: 6px 14px; font-size: 12px; }
-    /* rail — the vertical leg of the elbow: cap · three decorative pills · grow · cap (aria-hidden) */
+    /* rail — the vertical leg of the elbow. It is a GRAPHIC ECHO of the .flow list (same three
+       steps, same states), so it is aria-hidden: the accessible copy lives once, in the flow
+       list. L5: the pills now carry real done / current / next state instead of implying a
+       flow that does not exist. L6: no undifferentiated mass — the block below the steps is
+       labelled with the live link state, and the filler carries the wordmark. */
     [data-theme="lcars"] .rail { display: flex; grid-area: rail; flex-direction: column; gap: 7px; min-width: 0; }
     .rail .cap { height: var(--elbow); background: var(--frame); border-radius: 8px 8px 0 var(--elbow); }
     .rail .cap.bot { border-radius: 0 var(--elbow) 8px 8px; }
+    .rail .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
     .rail .pill { min-height: 38px; padding: 10px 14px; border-radius: var(--radius-pill); background: var(--accent-3); color: var(--on-accent); font-family: var(--font-display); text-transform: uppercase; letter-spacing: .05em; font-size: 12px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-    .rail .pill .ix { opacity: .7; font-size: 10px; margin-left: auto; }
+    .rail .pill .ix { opacity: .75; font-size: 12px; margin-left: auto; }
     .rail .pill.p1 { background: var(--accent); } .rail .pill.p2 { background: var(--accent-2); } .rail .pill.p4 { background: var(--accent-4); color: var(--text-primary); }
-    .rail .grow { flex: 1; min-height: 24px; max-height: 40vh; background: var(--accent-4); border-radius: var(--radius-pill); }
+    /* done = filled but receded · current = full accent + a marker rule · next = the dim block */
+    .rail .pill[data-state="done"] { opacity: .65; }
+    .rail .pill[data-state="now"] { background: var(--accent-3); color: var(--on-accent); box-shadow: inset 3px 0 0 var(--frame); }
+    .rail .pill[data-state="next"] { background: var(--accent-4); color: var(--text-primary); }
+    /* a LABELLED status block, not a decorative lozenge */
+    .rail .block {
+      background: var(--accent-4); color: var(--text-primary); border-radius: var(--radius-pill);
+      padding: 10px 12px; font-family: var(--font-display); text-transform: uppercase; letter-spacing: .06em;
+      font-size: 12px; display: flex; flex-direction: column; gap: 2px; text-align: right;
+    }
+    .rail .block .k { opacity: .75; }
+    .rail .block .v { color: var(--accent-3); overflow-wrap: anywhere; }
+    /* the filler carries the wordmark vertically (the console's rail does the same) */
+    /* NO max-height here (the console's rail caps its filler at 40vh because it sits under a
+       scrolling wall). On the login the filler is what carries the rail DOWN to the bottom cap,
+       so capping it is exactly what left the frame hanging in mid-air: the leg must reach the
+       ribbon for the elbow to close. */
+    .rail .grow {
+      flex: 1; min-height: 40px; background: var(--accent-2); color: var(--on-accent);
+      border-radius: var(--radius-pill); font-family: var(--font-display); text-transform: uppercase;
+      letter-spacing: .35em; font-size: 12px; writing-mode: vertical-rl; transform: rotate(180deg);
+      display: flex; align-items: center; justify-content: center; padding: 14px 0; overflow: hidden;
+    }
     /* ribbon — bottom bar */
     [data-theme="lcars"] .ribbon {
       display: flex; grid-area: foot; align-items: center; flex-wrap: wrap; gap: 16px; min-height: var(--foot-h); padding: 0 24px;
@@ -156,8 +213,21 @@
     [data-theme="lcars"] .toggle[aria-pressed="true"] { background: var(--accent-3); color: var(--on-accent); }
     [data-theme="lcars"] .primary { border: none; border-radius: var(--radius-pill); font-family: var(--font-display); font-size: 16px; letter-spacing: .12em; }
     [data-theme="lcars"] .msg.note { color: var(--warn); }
+    /* the welcome column under LCARS: display face for the headings, pill step markers */
+    [data-theme="lcars"] .card h2 { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .12em; }
+    [data-theme="lcars"] .card .step-of { font-family: var(--font-display); letter-spacing: .14em; }
+    [data-theme="lcars"] .flow .n { font-family: var(--font-display); background: var(--accent-4); color: var(--text-primary); border: none; }
+    [data-theme="lcars"] .flow li[data-state="now"] .n { background: var(--accent-3); color: var(--on-accent); }
+    [data-theme="lcars"] .flow .t b { color: var(--text-primary); }
+    [data-theme="lcars"] .flowhead { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .2em; }
 
     /* ---------- tiers (CSS px; mirror the console's gates) ---------- */
+    /* ≤1180: the stage folds to ONE column — welcome above the card, both centred and capped
+       so neither stretches across a wide-but-not-desktop window. */
+    @media (max-width: 1180px) {
+      .stage { grid-template-columns: minmax(0, 1fr); max-width: 560px; gap: 20px; justify-items: stretch; }
+      .card { width: 100%; }
+    }
     /* ≤900: one column — sweep / main / ribbon; the decorative rail hides (a login needs no nav band) */
     @media (max-width: 900px) {
       :root[data-theme="lcars"] { --sweep-h: 48px; --foot-h: 34px; }
@@ -167,12 +237,18 @@
       /* padding only — never drop the ribbon below the 12px floor (the base sets the size) */
       [data-theme="lcars"] .ribbon { padding: 0 16px; }
     }
-    /* ≤700 (phone): tighter card, the sweep's tag + the ribbon's sub-line drop so nothing can overrun */
+    /* ≤700 (phone): tighter card, the sweep's tag + the ribbon's sub-line drop so nothing can
+       overrun. The welcome STAYS — it is the registration experience, not decoration — but the
+       longer prose gives way to the three steps, which are the part a first-time operator needs. */
     @media (max-width: 700px) {
       main { padding: 12px; }
+      .stage { gap: 16px; }
       .card { padding: 20px 18px 18px; gap: 12px; }
       [data-theme="lcars"] .card { padding: 20px 20px 18px; }
       .sweep .tag, .ribbon .sub { display: none; }
+      .welcome { gap: 12px; }
+      .purpose.long { display: none; }
+      .flow li { grid-template-columns: 26px 1fr; gap: 10px; }
     }
   </style>
   <script>
@@ -196,31 +272,65 @@
     <span class="glyph" aria-hidden="true">◈</span>
     <span class="tag">Fleet console</span>
     <span class="spacer"></span>
-    <span class="swpill">Sign in</span>
+    <span class="swpill">Access · 02</span>
   </header>
+  <!-- The rail is a GRAPHIC ECHO of the .flow list below (same three steps, same states), so it
+       is aria-hidden: the accessible copy is announced once, from the flow list. -->
   <nav class="rail" aria-hidden="true">
     <div class="cap"></div>
-    <div class="pill p1">Console <span class="ix">01</span></div>
-    <div class="pill p2">Access <span class="ix">02</span></div>
-    <div class="pill p4">Fleet <span class="ix">03</span></div>
-    <div class="grow"></div>
+    <ol class="steps">
+      <li class="pill p1" data-state="done">Console <span class="ix">01</span></li>
+      <li class="pill p2" data-state="now">Access <span class="ix">02</span></li>
+      <li class="pill p4" data-state="next">Fleet <span class="ix">03</span></li>
+    </ol>
+    <div class="block"><span class="k">Link</span><span class="v" id="linkstate">Local</span></div>
+    <div class="block"><span class="k">Console</span><span class="v" id="hoststate">&nbsp;</span></div>
+    <div class="grow">Nostromo</div>
     <div class="cap bot"></div>
   </nav>
 
   <main>
-    <form class="card" id="f" novalidate>
-      <span class="eyebrow">Flag Bridge</span>
-      <h1 class="wordmark">NOSTROMO</h1>
-      <p class="purpose">Fleet console — sign in with the Flag Bridge password.</p>
-      <label class="lbl" for="p">Console password</label>
-      <div class="field">
-        <input id="p" type="password" autocomplete="current-password" autofocus required aria-describedby="msg" />
-        <button class="toggle" id="togglepw" type="button" aria-pressed="false" aria-label="Show password" aria-controls="p">Show</button>
-      </div>
-      <button class="primary" id="enter" type="submit">Enter</button>
-      <!-- reserved two-line region: notice (expired) or error (wrong password) — never shifts the layout -->
-      <div class="msg" id="msg" role="status" aria-live="polite"></div>
-    </form>
+    <div class="stage">
+      <!-- WELCOME — the first-run experience: what this is, what happens next, how a ship gets here -->
+      <section class="welcome" aria-labelledby="wm">
+        <span class="eyebrow">Flag Bridge</span>
+        <h1 class="wordmark" id="wm">NOSTROMO</h1>
+        <p class="purpose long">One console for every NOSTROMO ship. Watch each ship's XO and its
+          crew, answer the questions they raise, and take the helm when you need to — over one
+          private link.</p>
+        <p class="purpose">Sign in with the Flag Bridge password to bring the fleet up.</p>
+        <h2 class="eyebrow flowhead" id="flowhead">What happens next</h2>
+        <ol class="flow" aria-labelledby="flowhead">
+          <li data-state="now"><span class="n" aria-hidden="true">1</span>
+            <span class="t"><b>Sign in.</b> You are here — the console password is the only thing
+              between you and the fleet.</span></li>
+          <li data-state="next"><span class="n" aria-hidden="true">2</span>
+            <span class="t"><b>Dock your first ship.</b> Mint a Docking Code on that ship, then
+              paste it into DOCK. Nothing is sent until you have checked its fingerprint.</span></li>
+          <li data-state="next"><span class="n" aria-hidden="true">3</span>
+            <span class="t"><b>Watch the fleet.</b> Every ship lands on one wall, ordered by what
+              needs you first.</span></li>
+        </ol>
+        <p class="hint">No ship docked yet? The wall walks you through it as soon as you are in —
+          the code comes from <code>bin/nostromo-dock.sh mint</code> on the ship, or its XO
+          window's DOCKING panel.</p>
+      </section>
+
+      <form class="card" id="f" novalidate aria-labelledby="cardtitle">
+        <div class="cardhead">
+          <h2 id="cardtitle">Sign in</h2>
+          <span class="step-of">Step 2 of 3</span>
+        </div>
+        <label class="lbl" for="p">Console password</label>
+        <div class="field">
+          <input id="p" type="password" autocomplete="current-password" autofocus required aria-describedby="msg" />
+          <button class="toggle" id="togglepw" type="button" aria-pressed="false" aria-label="Show password" aria-controls="p">Show</button>
+        </div>
+        <button class="primary" id="enter" type="submit">Enter</button>
+        <!-- reserved two-line region: notice (expired) or error (wrong password) — never shifts the layout -->
+        <div class="msg" id="msg" role="status" aria-live="polite"></div>
+      </form>
+    </div>
   </main>
 
   <footer class="ribbon">
@@ -231,6 +341,12 @@
     var params = new URLSearchParams(location.search);
     var msg = document.getElementById('msg');
     var pw = document.getElementById('p');
+    // The rail's LINK block states what it can actually observe — the transport this page was
+    // served over. Truthful by construction (no claim the page cannot check), and it replaces
+    // what used to be an unlabelled decorative block.
+    document.getElementById('linkstate').textContent = location.protocol === 'https:' ? 'TLS' : 'Local';
+    // WHICH console you are signing into — useful the moment a fleet has more than one.
+    document.getElementById('hoststate').textContent = location.host;
     function say(text, kind) { msg.textContent = text; msg.className = 'msg' + (kind ? ' ' + kind : ''); }
     // Session-expired notice — the CLIENT half of the 401 → /login?reason=expired&next=<path> redirect.
     if (params.get('reason') === 'expired') say('Session expired — sign in to continue', 'note');

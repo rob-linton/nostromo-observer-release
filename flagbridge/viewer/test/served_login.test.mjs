@@ -43,9 +43,11 @@ test('LCARS is the DEFAULT: <html data-theme="lcars"> + lcars fallback; the pers
 
 test('the welcome composition: FLAG BRIDGE eyebrow, NOSTROMO wordmark, purpose line, LCARS elbow frame', () => {
   assert.ok(/class="eyebrow">Flag Bridge</.test(login), 'FLAG BRIDGE eyebrow');
-  assert.ok(/<h1 class="wordmark">NOSTROMO<\/h1>/.test(login), 'NOSTROMO wordmark as the page heading');
+  assert.ok(/<h1 class="wordmark"[^>]*>NOSTROMO<\/h1>/.test(login), 'NOSTROMO wordmark as the page heading');
+  assert.ok(/<h1 class="wordmark" id="wm">/.test(login) && /aria-labelledby="wm"/.test(login),
+    'the welcome section is labelled by that heading');
   assert.ok(/\[data-theme="lcars"\] \.wordmark\s*\{[^}]*font-family:\s*var\(--font-display\)/.test(login), 'wordmark in the display face under LCARS');
-  assert.ok(/Fleet console — sign in with the Flag Bridge password\./.test(login), 'one line of purpose');
+  assert.ok(/Sign in with the Flag Bridge password to bring the fleet up\./.test(login), 'one line of purpose');
   // the elbow frame: sweep · rail · ribbon — present, LCARS-only
   for (const c of ['sweep', 'rail', 'ribbon']) {
     assert.ok(new RegExp(`class="${c}"`).test(login), `${c} element`);
@@ -54,6 +56,64 @@ test('the welcome composition: FLAG BRIDGE eyebrow, NOSTROMO wordmark, purpose l
   assert.ok(/\.sweep, \.rail, \.ribbon \{ display: none; \}/.test(login), 'frame hidden for crt/light/dark');
   assert.ok(/var\(--frame\)/.test(login) && /var\(--elbow\)/.test(login), 'frame uses the console tokens (--frame, --elbow)');
   assert.ok(/class="rail" aria-hidden="true"/.test(login), 'the decorative rail is hidden from assistive tech');
+});
+
+// ---- the REGISTRATION directive: "make the first registration screen more beautiful and a
+// better experience" (operator, 2026-09-06). The controller REJECTED the previous screen by
+// rendering it (registration-screens-signoff.json, ok:false, gaps L1-L6). These four tests are
+// the standing guard for each gap, so a later edit cannot quietly return to a lone card in an
+// empty canvas.
+
+test('L4 — there IS a first-run experience: what this is, what happens next, how a ship gets here', () => {
+  assert.ok(/<section class="welcome"/.test(login), 'a welcome section beside the form');
+  assert.ok(/One console for every NOSTROMO ship\./.test(login), 'says what the Flag Bridge IS');
+  assert.ok(/What happens next/.test(login), 'names what follows sign-in');
+  const flow = /<ol class="flow"[^>]*>([\s\S]*?)<\/ol>/.exec(login);
+  assert.ok(flow, 'the three-step first-run flow is an ordered list');
+  const steps = flow[1].match(/<li\b/g) || [];
+  assert.equal(steps.length, 3, `exactly three steps (got ${steps.length})`); // non-vacuity
+  for (const s of ['Sign in\\.', 'Dock your first ship\\.', 'Watch the fleet\\.']) {
+    assert.ok(new RegExp(`<b>${s}</b>`).test(login), `step named: ${s}`);
+  }
+  // the path to the FIRST ship must name the real command, the same one the console's hero uses
+  assert.ok(/<code>bin\/nostromo-dock\.sh mint<\/code>/.test(login), 'names the real minting command');
+  assert.ok(/DOCKING panel/.test(login), 'names the other place a code comes from');
+  assert.ok(/fingerprint/.test(login), 'sets the expectation that the code is verified before it is sent');
+  assert.ok(/aria-labelledby="flowhead"/.test(login), 'the flow list is labelled by its heading');
+});
+
+test('L1/L3 — the canvas is composed: a two-column stage, centred, that folds to one column', () => {
+  assert.ok(/<div class="stage">/.test(login), 'the welcome + card share one composed stage');
+  assert.ok(/\.stage\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1\.05fr\) minmax\(320px, 430px\)/.test(login),
+    'desktop: welcome column beside a bounded card column');
+  assert.ok(/\.stage\s*\{[^}]*max-width:\s*1080px/.test(login), 'the stage is capped so it stays a composition, not a stretch');
+  assert.ok(/main\s*\{[^}]*place-items:\s*center/.test(login), 'the stage is centred in the canvas');
+  assert.ok(/@media \(max-width: 1180px\)[^@]*\.stage\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/.test(login),
+    '≤1180 folds to a single column');
+  assert.ok(/@media \(max-width: 700px\)[^@]*\.purpose\.long \{ display: none; \}/.test(login),
+    'phone drops the long prose but keeps the steps');
+});
+
+test('L5 — the rail pills are a real progress indicator (done / current / next), mirroring the flow', () => {
+  const rail = /<nav class="rail"[\s\S]*?<\/nav>/.exec(login);
+  assert.ok(rail, 'the rail is present');
+  assert.ok(/<ol class="steps">/.test(rail[0]), 'the rail steps are an ordered list');
+  for (const st of ['done', 'now', 'next']) {
+    assert.ok(new RegExp(`data-state="${st}"`).test(rail[0]), `rail carries a ${st} step`);
+    assert.ok(new RegExp(`\\.rail \\.pill\\[data-state="${st}"\\]\\s*\\{`).test(login), `${st} is styled distinctly`);
+  }
+  // the SAME state vocabulary drives the accessible flow list, so the two can never disagree
+  assert.ok(/\.flow li\[data-state="now"\]/.test(login), 'the flow list uses the same state vocabulary');
+  assert.ok(/class="rail" aria-hidden="true"/.test(login), 'the rail stays a graphic echo (announced once, from the flow list)');
+});
+
+test('L6 — no undifferentiated LCARS mass: the rail blocks carry labels and live state', () => {
+  assert.ok(/<div class="block"><span class="k">Link<\/span><span class="v" id="linkstate">/.test(login),
+    'the block below the steps is labelled and carries a value');
+  assert.ok(/location\.protocol === 'https:' \? 'TLS' : 'Local'/.test(login),
+    'the link value is computed from what the page can actually observe');
+  assert.ok(/<div class="grow">Nostromo<\/div>/.test(login), 'the filler carries the wordmark instead of being empty mass');
+  assert.ok(/\.rail \.grow\s*\{[^}]*writing-mode:\s*vertical-rl/.test(login), 'the filler reads as a vertical brand block');
 });
 
 test('the password field: show/hide toggle with state, autofocus, a primary pill, 44px targets', () => {
@@ -117,11 +177,10 @@ test('§6 readability floor: every visible-text rule is ≥12px, in the BASE rul
     size: m[3].trim(),
   }));
   assert.ok(decls.length >= 10, `scanned ≥10 font-size rules (got ${decls.length})`); // non-vacuity
-  // The rail's index numerals are decorative ornament inside aria-hidden="true", and the rail is
-  // display:none at ≤900 — so they are never visible text at the widths the floor governs.
-  const DECORATIVE = ['.rail .pill .ix'];
+  // No exceptions any more: the rail's index numerals were the one documented sub-12px case
+  // (10px, excused as aria-hidden ornament) and the registration redesign raised them to 12px,
+  // so EVERY font-size declaration in this file is now held to the floor.
   const tooSmall = decls
-    .filter((d) => !DECORATIVE.includes(d.selector))
     .map((d) => ({ ...d, px: /^(\d+(?:\.\d+)?)px$/.exec(d.size)?.[1] }))
     .filter((d) => d.px !== undefined && Number(d.px) < 12);
   assert.deepEqual(tooSmall.map((d) => `${d.selector} → ${d.size}`), [], 'no visible-text rule below the 12px floor');
