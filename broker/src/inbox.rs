@@ -267,7 +267,7 @@ mod tests {
     fn store_with_open() -> (QuestionStore, String) {
         let mut s = QuestionStore::default();
         let id = s
-            .ask("iid", "DALLAS", "Merge #6931 before or after?", Severity::Routine, vec![], 1000)
+            .ask("iid", "DALLAS", "Merge #6931 before or after?", Severity::Routine, "", vec![], 1000)
             .unwrap();
         (s, id)
     }

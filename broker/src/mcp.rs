@@ -115,7 +115,13 @@ pub struct AskOperatorArgs {
     pub question: String,
     /// `"high"` or `"routine"`.
     pub severity: String,
-    /// Optional JSON array of `{key,label,effect}` choices, as a string.
+    /// Optional: a full plain-English CONTEXT paragraph shown ABOVE the question in the
+    /// console — the situation, why it's asked, and what each choice implies — so the
+    /// operator can decide without the terminal. Empty → the console omits it.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// Optional JSON array of `{key,label,effect,recommended?}` choices, as a string. Put the
+    /// PREFERRED option first and flag it `"recommended":true` — the console badges it.
     #[serde(default)]
     pub options_json: Option<String>,
 }
@@ -634,7 +640,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'; options_json is an optional JSON array of {key,label,effect}. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}."
+        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'. context is an optional full plain-English context paragraph shown ABOVE the question in the console (the situation, why it's asked, what each choice implies) so the operator can decide without the terminal. options_json is an optional JSON array of {key,label,effect,recommended?} choices — put the PREFERRED option first with \"recommended\":true and the console badges it, ending in an implicit 'Something else…' free-text fallback. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}."
     )]
     async fn ask_operator(
         &self,
@@ -657,7 +663,16 @@ impl TermBroker {
         let now = crate::time_util::now_millis();
         let result = {
             let mut store = self.state.questions.lock().await;
-            let r = store.ask(&instance_id, &callsign, &args.question, severity, options, now);
+            let context = args.context.as_deref().unwrap_or("");
+            let r = store.ask(
+                &instance_id,
+                &callsign,
+                &args.question,
+                severity,
+                context,
+                options,
+                now,
+            );
             if r.is_ok() {
                 let _ = store.save();
             }

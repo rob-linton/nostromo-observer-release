@@ -863,6 +863,20 @@ mod tests {
         assert_eq!(v["t"], "question");
         assert_eq!(v["event"], "opened");
         assert_eq!(v["question"]["id"], "DALLAS-q17");
+        // The rich-QUESTIONS UX fields (context + recommended options) must flow through the
+        // fanout to the console VERBATIM — the envelope embeds the broker Question unchanged.
+        let rich = json!({
+            "id": "RIPLEY-q3", "status": "open", "severity": "high",
+            "question": "Merge #6931 before or after the cert run?",
+            "context": "The cert run rotates the console TLS identity; #6931 changes the asset path.",
+            "options": [{"key": 1, "label": "After", "effect": "safest", "recommended": true}]
+        });
+        let rv: serde_json::Value = serde_json::from_str(&question_envelope(&rich)).unwrap();
+        assert!(
+            rv["question"]["context"].as_str().unwrap().len() > 20,
+            "context flows through the fanout to the console"
+        );
+        assert_eq!(rv["question"]["options"][0]["recommended"], true, "recommended flows through");
         // An answered delta reports event "answered".
         let a = json!({"id": "DALLAS-q17", "status": "answered"});
         let va: serde_json::Value = serde_json::from_str(&question_envelope(&a)).unwrap();

@@ -44,8 +44,13 @@ pub enum Status {
 pub struct QuestionOption {
     pub key: u8,
     pub label: String,
-    #[serde(default)]
+    /// One-line description of the option (what it does / its tradeoff). Accepts
+    /// `description` on the wire too — the console's field name for the same thing.
+    #[serde(default, alias = "description")]
     pub effect: String,
+    /// The preferred choice — the console orders it #1 and badges it "recommended".
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -74,6 +79,11 @@ pub struct Question {
     pub callsign: String,
     pub severity: Severity,
     pub question: String,
+    /// A full plain-English context paragraph shown ABOVE the question in the console — the
+    /// situation, why it's asked, and what each choice implies — so the operator can decide
+    /// without the terminal (S6 QUESTIONS UX). Empty → the console omits it (legacy questions).
+    #[serde(default)]
+    pub context: String,
     #[serde(default)]
     pub options: Vec<QuestionOption>,
     pub asked_at: i64,
@@ -183,12 +193,14 @@ impl QuestionStore {
     /// refuses `ask_operator`, §9.6.1). Dedups by normalised text while an
     /// open-or-answered-unacked record exists, so a parked XO re-asking each tick
     /// creates nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn ask(
         &mut self,
         instance_id: &str,
         callsign: &str,
         question: &str,
         severity: Severity,
+        context: &str,
         options: Vec<QuestionOption>,
         now: i64,
     ) -> Result<String, String> {
@@ -228,6 +240,7 @@ impl QuestionStore {
             callsign: callsign.to_string(),
             severity,
             question: text,
+            context: context.to_string(),
             options,
             asked_at: now,
             seq,
@@ -445,7 +458,7 @@ mod tests {
     use super::*;
 
     fn ask(store: &mut QuestionStore, text: &str, now: i64) -> Result<String, String> {
-        store.ask("iid", "DALLAS", text, Severity::Routine, vec![], now)
+        store.ask("iid", "DALLAS", text, Severity::Routine, "", vec![], now)
     }
 
     #[test]
@@ -463,10 +476,50 @@ mod tests {
     }
 
     #[test]
+    fn ask_stores_context_and_recommended_options_in_the_wire_json() {
+        // The PRODUCER half of the rich-QUESTIONS UX: a real ask() with a context paragraph +
+        // preferred-first options must SERIALIZE them into the `nostromo.question/1` JSON the
+        // bridge fanout embeds verbatim and the console renders — the exact end-to-end gap
+        // (#308 shipped only the renderer). Asserts the REAL serialized output, not a hand-
+        // crafted JSON.
+        let ctx = "The cert run rotates the console TLS identity (~2 min restart). #6931 \
+                   changes the served asset path — landing it mid-rotation risks a stale \
+                   asset cache.";
+        let options: Vec<QuestionOption> = serde_json::from_str(
+            r#"[{"key":1,"label":"After the cert run","description":"Safest — no churn.","recommended":true},
+                {"key":2,"label":"Before","effect":"Ships sooner, riskier."}]"#,
+        )
+        .expect("options_json parses (recommended + description alias)");
+        let mut s = QuestionStore::default();
+        let id = s
+            .ask("iid", "RIPLEY", "Merge #6931 before or after the cert run?", Severity::High, ctx, options, 1000)
+            .expect("ask");
+        let q = s.questions.iter().find(|q| q.id == id).unwrap();
+        // Serialize exactly as the fanout does (question_envelope embeds this Value verbatim).
+        let v = serde_json::to_value(q).unwrap();
+        assert_eq!(v["context"], ctx, "the context paragraph is in the wire JSON");
+        assert!(!v["context"].as_str().unwrap().is_empty());
+        assert_eq!(v["options"][0]["label"], "After the cert run");
+        assert_eq!(v["options"][0]["effect"], "Safest — no churn.", "description alias landed in effect");
+        assert_eq!(v["options"][0]["recommended"], true, "the preferred option is flagged");
+        assert_eq!(v["options"][1]["recommended"], false);
+    }
+
+    #[test]
+    fn a_question_asked_with_no_context_serializes_empty_context() {
+        // BACKWARD-COMPAT: a legacy ask() with no context → empty string (console omits it).
+        let mut s = QuestionStore::default();
+        let id = ask(&mut s, "Merge #6931 before or after?", 1000).unwrap();
+        let q = s.questions.iter().find(|q| q.id == id).unwrap();
+        let v = serde_json::to_value(q).unwrap();
+        assert_eq!(v["context"], "", "no context → empty, not absent");
+    }
+
+    #[test]
     fn callsign_required() {
         let mut s = QuestionStore::default();
         assert_eq!(
-            s.ask("iid", "  ", "anything", Severity::Routine, vec![], 1),
+            s.ask("iid", "  ", "anything", Severity::Routine, "", vec![], 1),
             Err("callsign-required".to_string())
         );
     }
