@@ -325,7 +325,40 @@ done < "$TRUTH"
 # =============================================================================
 # VERDICT
 # =============================================================================
+# ---- P4 ORPHANS ------------------------------------------------------------
+# A console holds exactly ONE identity per ship, so a ship listing several ACTIVE
+# pairings is holding stale rows — most often the pre-first-deploy console, whose
+# credential died with its process. Measured on the rig: after a first deploy the
+# ship listed 3 active pairings and only 1 was live.
+#
+# This matters because P3 proves the SHIP's dock is functional, NOT that every
+# listed client_id is live: one working console makes every row on that ship look
+# healthy. Saying "all 3 pairings survived" would be false. Reported, not fatal
+# by default (it is hygiene, not a broken dock) — FBDS_STRICT_ORPHANS=1 to fail.
+orphan_note=""
+while IFS= read -r sline; do
+  [ -z "$sline" ] && continue
+  cnt="$(grep -c "\"ship\": \"$sline\"" "$TRUTH" 2>/dev/null || echo 0)"
+  if [ "${cnt:-0}" -gt 1 ]; then
+    orphan_note="${orphan_note}  P4 ORPHANS — ship $sline lists $cnt ACTIVE pairings; a console holds ONE identity per ship, so $((cnt-1)) are probably stale (e.g. the pre-first-deploy console). P3 proves the ship's dock works, not that every client_id is live. Revoke the stale rows: DELETE <ship>/pairing/clients/<client_id>."$'\n'
+  fi
+done < <("$PY" -c '
+import json,sys
+seen=[]
+for l in open(sys.argv[1]):
+    l=l.strip()
+    if not l: continue
+    s=json.loads(l)["ship"]
+    if s not in seen: seen.append(s)
+print("\n".join(seen))' "$TRUTH")
+
 say ""
+if [ -n "$orphan_note" ]; then
+  printf '%s' "$orphan_note"
+  if [ "${FBDS_STRICT_ORPHANS:-0}" = "1" ]; then
+    failed=$((failed+1))
+  fi
+fi
 say "examined: $checked expected pairing(s) from $ships_reachable reachable ship(s)"
 if [ "$checked" -eq 0 ]; then
   fail "VACUOUS — 0 pairings examined in phase 2 despite $pairings ship-side. (G2)"
@@ -335,5 +368,7 @@ if [ "$identity_fail" -ne 0 ] || [ "$failed" -ne 0 ]; then
   say "DOCK-SURVIVED: FAIL — $failed of $checked pairing(s) failed$([ "$identity_fail" -ne 0 ] && echo ", plus an IDENTITY change")."
   exit 4
 fi
-say "DOCK-SURVIVED: PASS — all $checked ship-side pairing(s) are present AND functional (real data over the dock)."
+# Wording matters: P3 proves the SHIP's dock serves real data. It does NOT prove
+# every listed client_id is a live console (see P4), so this no longer claims it.
+say "DOCK-SURVIVED: PASS — every ship with a ship-side pairing serves real data over its dock ($checked pairing(s) across $ships_reachable ship(s) checked)."
 exit 0
