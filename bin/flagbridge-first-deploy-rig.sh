@@ -1150,7 +1150,11 @@ rig_printed_mint_runs() {
   # is caught rather than a hand-written equivalent passing in its place.
   local block cmd
   block="$(deploy_env bash "$DEPLOY" redock < /dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
-  cmd="$(printf '%s' "$block" | awk '/curl -sS -X POST/{f=1} f{print} f&&/minted_via/{exit}' | sed 's/^ *//')"
+  # Anchor on the curl itself and follow its line continuations, NOT on a specific flag.
+  # Anchoring on "-X POST" made a changed flag read as "command not found in the output"
+  # instead of as the printed command failing — caught, but for the wrong reason, and a
+  # legitimate reformat would have produced the same misleading result.
+  cmd="$(printf '%s\n' "$block" | awk '/^[[:space:]]*curl[[:space:]]/{f=1} f{sub(/^[[:space:]]+/,""); print; if ($0 !~ /\\$/) exit}')"
   if [ -z "$cmd" ]; then
     c_bad "NOTHING TO CHECK: could not find the mint command in the script's output"
     return 1
@@ -1180,9 +1184,54 @@ rig_printed_mint_runs() {
   [ $rc -eq 0 ] \
     && c_ok "and the console docked with the code that command produced" \
     || { c_bad "the console refused the minted code (exit $rc)"; sed 's/^/    │ /' "$ROOT/mintdock.log" | tail -10; return 1; }
-  c_info "LIMIT: this proves the printed command's SHAPE — route, token class, body, and"
-  c_info "that its output is a usable code. The rig's route is broker-SHAPED, not a broker;"
-  c_info "only the operator's own ship can prove it against the real one."
+  # ---- the printed NOTES are guidance the operator acts on; test them too ----------
+  # The command itself now runs. The three claims printed beside it did not, and an
+  # operator following a wrong note at 1am has no way to check it.
+
+  # (1) "it is the MINT token, not the broker bearer; the broker bearer is refused 401"
+  local url tok wrong_code
+  url="$(printf '%s' "$cmd" | grep -oE 'https?://[^ ]+/pairing/keys' | head -1)"
+  if [ -z "$url" ]; then
+    c_bad "NOTHING TO CHECK: could not recover the mint URL from the printed command"
+    return 1
+  fi
+  wrong_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url" \
+      -H "Authorization: invalid" \
+      -H 'content-type: application/json' \
+      -d '{"scope":"control","label":"flag-console","minted_via":"cli"}' 2>/dev/null)"
+  [ "$wrong_code" = "401" ] \
+    && c_ok "printed note holds: a bearer that is not the mint token is refused 401" \
+    || c_bad "printed note is WRONG: a non-mint bearer returned '$wrong_code', not 401"
+
+  # (2) "the broker answers HTTP 200 even when it FAILS, so check for ok:true"
+  local fail_body fail_code
+  fail_code="$(curl -sS -o "$ROOT/mintfail.json" -w '%{http_code}' -X POST "$url" \
+      -H "Authorization: Bearer $(cat "$ROOT/mint.token")" \
+      -H 'content-type: application/json' -d '{}' 2>/dev/null)"
+  fail_body="$(cat "$ROOT/mintfail.json" 2>/dev/null)"
+  if [ "$fail_code" = "200" ] && [ "$(printf '%s' "$fail_body" | grep -cF '"ok":false')" -ge 1 ]; then
+    c_ok "printed note holds: a FAILED mint still answers HTTP 200 with ok:false — so 'check for ok:true' is the right advice"
+  else
+    c_bad "printed note is WRONG: a failed mint returned HTTP '$fail_code' body '$(printf '%s' "$fail_body" | head -c 80)'"
+  fi
+
+  # (3) "the command above carries no secret" — it must reference the token FILE, never
+  #     inline a value. A printed command that embedded the token would leak it into
+  #     scrollback, shell history and any paste.
+  if [ "$(printf '%s' "$cmd" | grep -cE '\$\(cat [^)]*mint[^)]*\)')" -ge 1 ]; then
+    c_ok "printed note holds: the command reads the token from a file, never inlines it"
+  else
+    c_bad "printed note is WRONG: the command does not read the token from a file"
+  fi
+  tok="$(cat "$ROOT/mint.token")"
+  [ "$(printf '%s' "$cmd" | grep -cF "$tok")" -eq 0 ] \
+    && c_ok "and the token VALUE does not appear in the printed command" \
+    || c_bad "the printed command contains the token value — it would leak into scrollback"
+
+  c_info "LIMIT: this proves the printed command and its notes against a route MODELLED on"
+  c_info "broker/src/routes.rs::pairing_mint (mint-token bearer, {scope,label,minted_via},"
+  c_info "HTTP 200 with ok:false on failure). It is broker-SHAPED, not a broker — only the"
+  c_info "operator's own ship can prove it against the real one."
   return 0
 }
 
