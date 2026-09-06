@@ -81,7 +81,13 @@ IDENT, SLUG = "I15", "inbox-path-e2e"
 # minutes would litter the operator's inbox and eat a sixth of the ask rate cap each time.
 LIVE = "--live" in sys.argv
 PROBE = "--probe" in sys.argv  # additionally mint OUR OWN question and drive answer+ack
-REPO = pathlib.Path(__file__).resolve().parents[1]
+# Subject root via lib.repo_root() (honours NOSTROMO_REPO_ROOT), NOT __file__'s
+# parent. Pinning it to this file's own location meant no env could point the
+# instrument at a different tree, so its selftest arm could never be starved: on
+# any clone that had BUILT the broker it ran for real and exited 1, and the arm
+# that is supposed to prove 'this goes red when it stops measuring' proved nothing.
+# The default is unchanged — lib.repo_root() with no env resolves to this same dir.
+REPO = lib.repo_root()
 BROKER = REPO / "broker" / "target" / "debug" / "nostromo-broker"
 BOOT_TIMEOUT_S = 20.0
 # One inbox cycle is 20 s; the retry leg waits for it rather than reaching in and
