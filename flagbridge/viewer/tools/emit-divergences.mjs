@@ -24,7 +24,7 @@
 //   node flagbridge/viewer/tools/emit-divergences.mjs --round 5 --out <round-dir> [--commit <sha>]
 // Exit: 0 wrote the file · 1 an item's state disagrees with the tree · 2 bad usage / unreadable input.
 
-import { readFileSync, writeFileSync, existsSync, statSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, mkdirSync, copyFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,8 +41,15 @@ const arg = (name) => {
 };
 const round = Number(arg('--round'));
 const outDir = arg('--out');
+// I3 `ux-render-signoff` EXCLUDES any directory whose path contains "mockup" — correctly: a
+// picture of the DESIGN must never sign off a built-surface PR, which is exactly how UI PRs
+// nobody had rendered once inherited a green. But a parity round holds BOTH kinds side by side,
+// and the parity dir has to keep the `console-vs-mockup-*` name that check-mockup-parity-live.py
+// globs. So the LIVE renders are ALSO written to a sibling dir with no mockup token, where they
+// can sign off the tree they actually show. The mockup images stay excluded, as intended.
+const liveOut = arg('--live-out');
 if (!Number.isFinite(round) || round <= 0 || !outDir) {
-  process.stderr.write('usage: emit-divergences.mjs --round <n> --out <round-dir> [--commit <sha>]\n');
+  process.stderr.write('usage: emit-divergences.mjs --round <n> --out <round-dir> [--live-out <dir>] [--commit <sha>]\n');
   process.exit(2);
 }
 if (!existsSync(outDir) || !statSync(outDir).isDirectory()) {
@@ -259,6 +266,16 @@ const prov = {
   note: 'Provenance for the images beside this file. I3 ux-render-signoff reads a commit from a json here.',
 };
 writeFileSync(join(outDir, 'render.json'), JSON.stringify(prov, null, 1) + '\n');
+
+if (liveOut) {
+  mkdirSync(liveOut, { recursive: true });
+  const live = images.filter((f) => f.startsWith('live-'));
+  for (const f of live) copyFileSync(join(outDir, f), join(liveOut, f));
+  writeFileSync(join(liveOut, 'render.json'), JSON.stringify({ ...prov, images: live,
+    note: 'LIVE console renders only (no mockup pictures), so I3 ux-render-signoff can bind them to a commit. The matched pair, including the mockup side, is in the console-vs-mockup-* dir of the same round.',
+    pair_dir: outDir }, null, 1) + '\n');
+  process.stdout.write(`wrote ${liveOut}\n  ${live.length} LIVE image(s) + render.json (no mockup token in the path)\n`);
+}
 
 process.stdout.write(`wrote ${dest}\n  open=${payload.open} closed=${payload.closed} by_decision=${payload.by_decision} (commit ${commit})\n`);
 process.stdout.write(`wrote ${join(outDir, 'render.json')}\n  ${images.length} image(s) bound to ${prov.short}${prov.dirty ? ' [DIRTY TREE]' : ''}\n`);
