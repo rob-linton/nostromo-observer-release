@@ -38,6 +38,13 @@ UNIT_EXPLICIT=0; [ -n "${FLAGBRIDGE_UNIT:-}" ] && UNIT_EXPLICIT=1
 
 URL="${FLAGBRIDGE_URL:-https://127.0.0.1:8930}"
 UNIT="${FLAGBRIDGE_UNIT:-nostromo-flagbridge}"
+# The subject's SCOPE travels with the subject. A `systemctl --user` unit is
+# invisible to system-scope systemctl and vice versa (measured: the live unit is
+# LoadState=loaded in system scope and not-found in user scope), so a rehearsal on
+# a real --user rig unit could not be asserted at all — it had to pass an empty
+# unit name to stop the check reading the host's. Now it can name its own unit and
+# say which systemctl reaches it.
+read -r -a SYSTEMCTL <<< "${FLAGBRIDGE_SYSTEMCTL:-systemctl}"
 INSTALLED="${FLAGBRIDGE_INSTALLED:-/usr/local/bin/nostromo-flagbridge}"
 BUILT="${FLAGBRIDGE_BUILT:-$REPO/flagbridge/target/release/nostromo-flagbridge}"
 CONSOLE_HOME="${FLAGBRIDGE_HOME:-/home/reviewer/.nostromo-flag}"
@@ -278,7 +285,7 @@ postflight() {
     # host. Reading the live unit during a rig rehearsal mixes host data into the
     # verdict — the same "checked a different subject than the one under test" class
     # this gate exists to catch.
-    local have_sc=0; command -v systemctl >/dev/null 2>&1 && have_sc=1
+    local have_sc=0; command -v "${SYSTEMCTL[0]}" >/dev/null 2>&1 && have_sc=1
     case "$(unit_subject "$UNIT_EXPLICIT" "$URL_EXPLICIT" "$HOME_EXPLICIT" "$have_sc")" in
       nosystemd)
         c_info "no systemctl on this host — unit state not applicable"
@@ -288,16 +295,16 @@ postflight() {
         ;;
       explicit|default)
         local load act since
-        load="$(systemctl show "$UNIT" -p LoadState --value 2>/dev/null)"
+        load="$("${SYSTEMCTL[@]}" show "$UNIT" -p LoadState --value 2>/dev/null)"
         if [ "$load" != "loaded" ]; then
           # Non-vacuity: a named subject we cannot find is a FAILURE, not a whisper.
           # This previously printed "inactive" and passed.
-          c_bad "unit '$UNIT' is not loaded on this host (LoadState=${load:-unknown}) — the subject of this run cannot be identified"
+          c_bad "unit '$UNIT' is not loaded under '${SYSTEMCTL[*]}' (LoadState=${load:-unknown}) — the subject of this run cannot be identified. A --user unit is invisible to system scope and vice versa; set FLAGBRIDGE_SYSTEMCTL='systemctl --user' if that is where it lives"
         else
-          act="$(systemctl is-active "$UNIT" 2>/dev/null)"
-          since="$(systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null)"
+          act="$("${SYSTEMCTL[@]}" is-active "$UNIT" 2>/dev/null)"
+          since="$("${SYSTEMCTL[@]}" show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null)"
           if [ "$act" = "active" ]; then
-            c_ok "unit '$UNIT' is active (since $since)"
+            c_ok "unit '$UNIT' is active under '${SYSTEMCTL[*]}' (since $since)"
           else
             c_bad "unit '$UNIT' is $act — it answered /healthz but its unit is not active"
           fi
@@ -534,7 +541,7 @@ RECOVERY — the deploy did NOT verify. Do these in order.
 4. If the dock survived but the served viewer was stale, the binary did not
    actually replace the running one. Confirm with:
      sha256sum $INSTALLED $BUILT
-     systemctl show $UNIT -p ActiveEnterTimestamp --value
+     ${FLAGBRIDGE_SYSTEMCTL:-systemctl} show $UNIT -p ActiveEnterTimestamp --value
    A timestamp older than the install means the unit never restarted.
 
 5. Re-run this check before trying again:
@@ -621,6 +628,9 @@ usage: bash ${BASH_SOURCE[0]} {preflight|postflight|selftest}
   selftest    exercise the decision logic against fixtures; touches nothing live.
 
 env: FLAGBRIDGE_URL ($URL) · FLAGBRIDGE_UNIT ($UNIT)
+     FLAGBRIDGE_SYSTEMCTL (${SYSTEMCTL[*]}) — set to 'systemctl --user' for a
+       --user rig unit; the scopes are disjoint, so naming a user unit without
+       this reports it not-found
      FLAGBRIDGE_INSTALLED ($INSTALLED)
      FLAGBRIDGE_BUILT ($BUILT)
      FLAGBRIDGE_PEERS ($PEERS) · FLAGBRIDGE_PEERS_MODE ($PEERS_MODE)
