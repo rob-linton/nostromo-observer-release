@@ -694,14 +694,28 @@ step_postflight() {
 
 step_prove_durable() {
   hdr "PROVE — the next restart will not need any of this"
-  if [ ! -f "$PEERS" ]; then
-    c_bad "$PEERS still does not exist — the dock is live but would NOT survive another restart"
-    c_info "this is the whole point of the deploy; do not walk away from this state"
+  # The store lives under the console login's home, which is drwxr-x--- — so a deployer
+  # running as anyone else CANNOT TRAVERSE to it, and a bare `[ -f ]` returns false for
+  # "permission denied" exactly as it does for "absent". Reporting that as "the dock would
+  # not survive a restart" is a false red on the one check the operator most needs to
+  # trust. Ask through $SUDO, and when neither path can see the file, say I-cannot-tell
+  # rather than asserting absence.
+  local seen=no
+  if $SUDO test -f "$PEERS" 2>/dev/null || [ -f "$PEERS" ]; then seen=yes; fi
+  if [ "$seen" != yes ]; then
+    if $SUDO test -d "$CONSOLE_HOME" 2>/dev/null || [ -d "$CONSOLE_HOME" ]; then
+      c_bad "$PEERS does not exist — the dock is live but would NOT survive another restart"
+      c_info "this is the whole point of the deploy; do not walk away from this state"
+    else
+      c_bad "cannot determine whether $PEERS exists — $CONSOLE_HOME is not readable from this login"
+      c_info "this is NOT proof of absence: re-run this step as root or as the console login"
+      c_info "  sudo test -f $PEERS && echo present"
+    fi
     return 1
   fi
   local mode n
-  mode="$(stat -c '%a' "$PEERS" 2>/dev/null)"
-  req "$mode" "could not stat $PEERS" || return 1
+  mode="$($SUDO stat -c '%a' "$PEERS" 2>/dev/null || stat -c '%a' "$PEERS" 2>/dev/null)"
+  req "$mode" "could not stat $PEERS (readable by neither this login nor sudo)" || return 1
   if [ "$mode" != "600" ]; then
     c_bad "$PEERS is mode $mode, expected 600 — it holds a ship credential"
     return 1
