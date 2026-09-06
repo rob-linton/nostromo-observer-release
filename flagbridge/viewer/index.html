@@ -344,7 +344,14 @@
     [data-theme="lcars"] .cmdbar #themetoggle{color:var(--accent-3)}
     [data-theme="lcars"] .cmdbar a.logout{background:var(--on-accent);color:var(--accent-2);border-radius:var(--radius-pill);padding:6px 14px}
     [data-theme="lcars"] main.workspace{grid-area:main;max-width:none;margin:0;padding:0;overflow:auto}
-    [data-theme="lcars"] #lcars-rail{grid-area:rail;display:flex;flex-direction:column;gap:7px;min-width:0}
+    [data-theme="lcars"] #lcars-rail{grid-area:rail;display:flex;flex-direction:column;gap:7px;min-width:0;
+      /* >=901: the rail STICKS to the viewport. Before this it was a normal grid item spanning a
+         page-height row, so `.lc-grow` (flex:1, uncapped) grew to 1210px and pushed SETTINGS 88,
+         LOG OUT 99 and the brand to y=1542/1590/1638 on a 900px viewport — measured. Under LCARS
+         the cmdbar copies are display:none, so the DEFAULT theme had no reachable log-out at all
+         without scrolling ~700px past the fold, on a password-protected console. Sticking the rail
+         keeps every stop on screen and lets the filler take only the leftover viewport height. */
+      position:sticky;top:8px;align-self:start;height:calc(100dvh - 80px);overflow:hidden}
     [data-theme="lcars"] .lc-cap{height:var(--elbow);background:var(--frame);border-radius:8px 8px 0 var(--elbow)}
     [data-theme="lcars"] .lc-cap.bot{border-radius:0 var(--elbow) 8px 8px}
     [data-theme="lcars"] .lc-pill{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;text-align:right;text-decoration:none;padding:12px 14px;border-radius:var(--radius-pill);min-height:38px;display:flex;align-items:center;justify-content:flex-end;gap:8px;white-space:nowrap}
@@ -352,7 +359,7 @@
     [data-theme="lcars"] .lc-pill.p2{background:var(--accent-2)}
     [data-theme="lcars"] .lc-pill:hover{filter:brightness(1.12)}
     [data-theme="lcars"] .lc-grow{flex:1;background:var(--accent-4);border-radius:var(--radius-pill);min-height:24px}
-    [data-theme="lcars"] .lc-brand{writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.35em;font-size:13px;padding:16px 0;border-radius:var(--radius-pill)}
+    [data-theme="lcars"] .lc-brand{flex:0 1 auto;min-height:0;writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.35em;font-size:13px;padding:16px 0;border-radius:var(--radius-pill)}
     /* the ribbon wraps BETWEEN its labels, never mid-word */
     [data-theme="lcars"] #lcars-foot{grid-area:foot;background:var(--frame);color:var(--on-accent);min-height:var(--foot-h);border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;display:flex;align-items:center;gap:18px;padding:0 24px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:12px;flex-wrap:wrap;min-width:0}
     [data-theme="lcars"] #lcars-foot span{white-space:nowrap}
@@ -387,7 +394,7 @@
     @media (max-width:900px){
       :root[data-theme="lcars"]{--sweep-h:48px;--foot-h:34px}
       [data-theme="lcars"] body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto 1fr auto;grid-template-areas:"sweep" "rail" "main" "foot";gap:6px;padding:6px}
-      [data-theme="lcars"] #lcars-rail{flex-direction:row;flex-wrap:wrap;gap:6px;position:sticky;top:0;z-index:40;background:var(--ground);padding:2px 0}
+      [data-theme="lcars"] #lcars-rail{flex-direction:row;flex-wrap:wrap;gap:6px;position:sticky;top:0;z-index:40;background:var(--ground);padding:2px 0;height:auto;align-self:stretch;overflow:visible}
       [data-theme="lcars"] .lc-cap,[data-theme="lcars"] .lc-grow,[data-theme="lcars"] .lc-brand{display:none}
       [data-theme="lcars"] .lc-pill{flex:1 1 auto;width:auto;justify-content:center;min-height:44px;padding:8px 10px;font-size:12px;text-align:center}
       [data-theme="lcars"] .lc-pill .ix{display:none}

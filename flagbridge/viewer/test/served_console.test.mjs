@@ -167,6 +167,33 @@ test('§3.4: SETTINGS + LOG OUT live in the rail as pills 88/99; nav pills numbe
   assert.ok(/aria-label="Sections"/.test(html), 'rail is a labelled nav');
 });
 
+test('§3.4b: the rail STOPS are reachable — SETTINGS 88 / LOG OUT 99 are never pushed below the fold', () => {
+  // MEASURED DEFECT (2026-09-07, controller's mockup-vs-production diff): `.lc-grow` is
+  // `flex:1` inside a grid row as tall as the whole dashboard, so on a 1440x900 viewport it
+  // grew to 1210px and pushed #railsettings/#raillogout/.lc-brand to y=1542/1590/1638 —
+  // roughly 700px past the fold. Under LCARS the cmdbar copies are display:none, so the
+  // DEFAULT theme had NO reachable log-out anywhere on the first screen of a
+  // password-protected console. The rail is now viewport-sticky, which bounds the filler.
+  const railRule = /\[data-theme="lcars"\] #lcars-rail\{([^}]*)\}/.exec(html);
+  assert.ok(railRule, 'the LCARS rail rule is identifiable');
+  assert.ok(/position:sticky/.test(railRule[1]), 'the rail sticks to the viewport instead of spanning the document');
+  assert.ok(/height:calc\(100dvh[^)]*\)/.test(railRule[1]), 'its height is bounded by the VIEWPORT, so the filler cannot grow without limit');
+  assert.ok(/align-self:start/.test(railRule[1]), 'it does not stretch to the full grid row');
+  // the filler must remain the flexible element (it absorbs the leftover viewport height)
+  assert.ok(/\[data-theme="lcars"\] \.lc-grow\{flex:1/.test(html), 'the filler is what absorbs the slack');
+  // and the tail must still come AFTER the filler in the rail, as the mockup has it
+  const rail = html.slice(html.indexOf('<nav id="lcars-rail"'), html.indexOf('</nav>'));
+  const order = ['lc-grow', 'railsettings', 'raillogout', 'lc-brand'].map((k) => rail.indexOf(k));
+  assert.ok(order.every((i) => i >= 0), `filler, SETTINGS, LOG OUT and the brand are all in the rail (${order})`);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'order is filler → SETTINGS → LOG OUT → brand, as the mockup has it');
+  // the brand yields first if a short viewport cannot fit everything
+  assert.ok(/\[data-theme="lcars"\] \.lc-brand\{flex:0 1 auto;min-height:0/.test(html), 'the brand shrinks before a pill does');
+  // <=900 turns the rail into a horizontal band, where the viewport height rule must NOT apply
+  const band = /@media \(max-width:900px\)[\s\S]*?#lcars-rail\{([^}]*)\}/.exec(html);
+  assert.ok(band, 'the <=900 band rule is identifiable');
+  assert.ok(/height:auto/.test(band[1]) && /align-self:stretch/.test(band[1]), 'the band resets the sticky-column geometry');
+});
+
 test('§4: designed empty states — hero with the REAL docking command, single NO-SHIPS chip, drill/inbox/roster empties', () => {
   assert.ok(/function wallEmptyHtml/.test(app) && /class="wall-empty panel welcome"/.test(app), 'the zero-ships hero (the welcome) renders inside #wall');
   assert.ok(/No ships docked/.test(app) && /class="steps reg"/.test(app) && /id="emptydock"/.test(app), 'hero has eyebrow, steps, and the DOCK A SHIP button');
