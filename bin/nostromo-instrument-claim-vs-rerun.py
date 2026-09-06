@@ -268,12 +268,29 @@ def _receipt_quality(r: dict, code) -> str:
         return "green"
     if code is not None:
         return "negative"
-    # Only the STATED VERDICT counts — never the measured metrics.
+    # THE STATED VERDICT IS AUTHORITATIVE WHEN PRESENT. It used to be blended with
+    # `result`/`outcome`/`status` prose and substring-scanned, which read the most
+    # natural way to report a success -- "140 passed; 0 failed" -- as a REFUTATION,
+    # because _NEG_VERDICT contains "fail". Measured 2026-09-07: 4 of 7 receipts
+    # carrying verdict:"confirmed" were classified negative on the word "failed"
+    # inside "0 failed", so correct re-runs could never corroborate anything and
+    # this instrument stayed red no matter how many were written. A check that
+    # cannot recognise the evidence it asks for is the same defect class it exists
+    # to catch, pointed at itself.
+    stated = str(r.get("verdict", "")).strip().lower()
+    if stated:
+        if any(n in stated for n in _NEG_VERDICT):
+            return "negative"
+        if any(p in stated for p in _POS_VERDICT):
+            return "green"
+    # No explicit verdict: fall back to the prose, but neutralise ZERO-COUNT
+    # phrases first so "0 failed" / "no failures" cannot masquerade as a failure.
     blob = " ".join(
         str(r.get(k, "")) for k in ("verdict", "result", "outcome", "status")
     ).lower()
     if not blob.strip():
         return "unusable"
+    blob = re.sub(r"\b(0|no|zero)\s+(fail\w*|error\w*)", " ", blob)
     if any(n in blob for n in _NEG_VERDICT):
         return "negative"
     if any(p in blob for p in _POS_VERDICT):
