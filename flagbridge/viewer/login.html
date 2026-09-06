@@ -86,7 +86,9 @@
       background: var(--surface); border: 1px solid var(--edge); border-radius: 6px; padding: 22px 24px 20px;
       min-width: 0;
     }
-    .eyebrow { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--text-secondary); }
+    /* §6 readability baseline: 12px is the FLOOR for visible text, set on the BASE rule so it
+       holds in every theme. A theme may restyle the face/colour/tracking, never shrink below it. */
+    .eyebrow { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--text-secondary); }
     /* fluid wordmark: 28px on a 390 phone → 44px on a desktop; never nowrap, so it can never overrun */
     .wordmark { margin: 0; font-size: clamp(28px, 6vw, 44px); line-height: 1.05; letter-spacing: .06em; font-weight: 700; color: var(--text-primary); overflow-wrap: anywhere; }
     .purpose { margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
@@ -144,7 +146,8 @@
     .ribbon .spacer { flex: 1; }
     /* the card under LCARS: an elbow-radius panel with a gold left stripe, display-face type, pills */
     [data-theme="lcars"] .card { border: none; border-left: 8px solid var(--accent-3); border-radius: var(--radius-panel); padding: 24px 26px 22px; }
-    [data-theme="lcars"] .eyebrow { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .2em; font-size: 12px; }
+    /* face/colour/tracking only — the size comes from the base rule (one source of truth) */
+    [data-theme="lcars"] .eyebrow { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .2em; }
     [data-theme="lcars"] .wordmark { font-family: var(--font-display); text-transform: uppercase; letter-spacing: .08em; }
     [data-theme="lcars"] .lbl { font-family: var(--font-display); color: var(--accent-3); letter-spacing: .12em; }
     [data-theme="lcars"] .field input { border: none; border-radius: var(--radius-pill); background: var(--surface-raised); padding: 10px 18px; }
@@ -161,7 +164,8 @@
       [data-theme="lcars"] body { grid-template-columns: 1fr; grid-template-areas: "sweep" "main" "foot"; gap: 6px; padding: 6px; }
       [data-theme="lcars"] .rail { display: none; }
       [data-theme="lcars"] .sweep { border-radius: 24px 8px 8px 24px; padding: 6px 16px; }
-      [data-theme="lcars"] .ribbon { padding: 0 16px; font-size: 11px; }
+      /* padding only — never drop the ribbon below the 12px floor (the base sets the size) */
+      [data-theme="lcars"] .ribbon { padding: 0 16px; }
     }
     /* ≤700 (phone): tighter card, the sweep's tag + the ribbon's sub-line drop so nothing can overrun */
     @media (max-width: 700px) {

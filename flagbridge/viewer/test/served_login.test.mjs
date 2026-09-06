@@ -105,6 +105,31 @@ test('responsive 390→1680 with no overrun: fluid wordmark, wrapping text, flui
   assert.ok(!/grid-template-rows:[^;}]*var\(--sweep-h\)/.test(login), 'the sweep row is never a fixed track');
 });
 
+test('§6 readability floor: every visible-text rule is ≥12px, in the BASE rule (no theme drops below it)', () => {
+  // The gate (bin/flagbridge-gate.mjs `login_min_font_12`) measures the smallest computed
+  // font-size of visible text inside `main` at ≤700px. #338 caught `.eyebrow` at 11px: the BASE
+  // rule was the bug and only the LCARS override raised it, so crt failed while lcars passed.
+  // This scans EVERY font-size declaration so a sibling can't regress the same way — including
+  // the inverse pattern (a theme/media override shrinking a base that is fine).
+  const css = login.slice(login.indexOf('<style>'), login.indexOf('</style>'));
+  const decls = [...css.matchAll(/([^{}]+)\{([^}]*font-size:\s*([^;}]+)[^}]*)\}/g)].map((m) => ({
+    selector: m[1].trim().replace(/\s+/g, ' '),
+    size: m[3].trim(),
+  }));
+  assert.ok(decls.length >= 10, `scanned ≥10 font-size rules (got ${decls.length})`); // non-vacuity
+  // The rail's index numerals are decorative ornament inside aria-hidden="true", and the rail is
+  // display:none at ≤900 — so they are never visible text at the widths the floor governs.
+  const DECORATIVE = ['.rail .pill .ix'];
+  const tooSmall = decls
+    .filter((d) => !DECORATIVE.includes(d.selector))
+    .map((d) => ({ ...d, px: /^(\d+(?:\.\d+)?)px$/.exec(d.size)?.[1] }))
+    .filter((d) => d.px !== undefined && Number(d.px) < 12);
+  assert.deepEqual(tooSmall.map((d) => `${d.selector} → ${d.size}`), [], 'no visible-text rule below the 12px floor');
+  // The floor is set on the BASE rule (theme-independent), not patched per theme.
+  assert.ok(/\n\s*\.eyebrow \{[^}]*font-size:\s*12px/.test(login), '.eyebrow is 12px in the base rule');
+  assert.ok(!/\[data-theme="[a-z]+"\] \.eyebrow \{[^}]*font-size:/.test(login), 'no theme override re-specifies the eyebrow size');
+});
+
 test('login.html links the self-hosted fonts.css and makes no third-party font request', () => {
   assert.ok(/href="\/assets\/fonts\.css"/.test(login), 'links /assets/fonts.css');
   assert.ok(head.indexOf('/assets/fonts.css') < head.indexOf('<style>'), 'fonts link precedes the styles (fallback stack paints first, woff2 swaps in)');
