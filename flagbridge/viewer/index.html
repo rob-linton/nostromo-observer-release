@@ -217,7 +217,11 @@
     .feedempty{color:var(--text-ghost);padding:8px 11px;font-size:11px}
 
     /* ---------- FLEET INBOX ---------- */
-    .qcard{background:var(--surface);border:1px solid var(--edge);border-top:2px solid var(--edge-bright);border-radius:5px;overflow:hidden}
+    /* ROUND 5: the mockup's `.qcard` carries NO border — background + radius only. The 2px
+       accent top rule read as a second edge once the header became a filled band (round 4),
+       so it goes; the 1px hairline stays for the non-LCARS themes, which have no band colour
+       strong enough to delimit the card on their own. */
+    .qcard{background:var(--surface);border:1px solid var(--edge);border-radius:5px;overflow:hidden}
     .qcard.high{border-top-color:var(--crit)}
     .qcard + .qcard{margin-top:14px}
     /* MOCKUP PARITY (round 4): the question header is a severity-coloured BAND (mockup
@@ -245,7 +249,11 @@
     .qopt > span{min-width:0}
     .qopt:hover{border-color:var(--edge-bright)}
     .qopt input{margin:3px 0 0;accent-color:var(--accent);flex:none;width:auto}
-    .qopt:has(.rec){border-color:var(--ok);background:var(--ok-soft)}
+    /* ROUND 5: the mockup marks the recommended option with a 4px INSET BAR and leaves its
+       background identical to its siblings (`.opt.rec{background:var(--panel-2);
+       box-shadow:inset 4px 0 0 var(--ok)}`). The tinted fill + coloured border here gave it
+       far more weight than the design intends, which matters on a row the operator picks. */
+    .qopt:has(.rec){box-shadow:inset 4px 0 0 var(--ok)}
     .qoptlabel{font-size:12.5px;color:var(--text-primary);font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
     .qopt .rec{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--on-accent);background:var(--accent);padding:2px 6px;border-radius:2px;white-space:nowrap}
     .qopt .qeff{display:block;font-size:11.5px;color:var(--text-secondary);line-height:1.5;margin-top:2px;overflow-wrap:anywhere}
@@ -254,7 +262,10 @@
     /* the Answer / CONFIRM · <label> button wraps its text rather than running out of the card */
     .qopts button{align-self:flex-start;background:var(--accent);border:1px solid var(--edge-bright);color:var(--on-accent);font-weight:700;border-radius:3px;padding:8px 18px;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left}
     /* the mockup's answer ROW: the button and the ack hint side by side */
-    .qact{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+    /* ROUND 5: the element carries BOTH `qopts` and `qact`, and `.qopts` sets
+       flex-direction:column — which `.qact` never overrode, so the ANSWER button and its
+       "sends an ack" hint stacked. The mockup's `.qact` is a row (button, then hint). */
+    .qact{display:flex;flex-direction:row;align-items:center;gap:12px;flex-wrap:wrap}
     .qact .why{font-size:12px;color:var(--text-ghost);line-height:1.5;overflow-wrap:anywhere;min-width:0}
 
     /* ---------- DOCK ---------- */
@@ -379,6 +390,10 @@
     [data-theme="lcars"] #lcars-foot .sp{flex:1}
     [data-theme="lcars"] footer.credit{display:none}
     [data-theme="lcars"] .panel,[data-theme="lcars"] .qcard,[data-theme="lcars"] .ship{border-radius:var(--radius-panel)}
+    /* ROUND 5: under LCARS the mockup's `.qcard` has NO border at all — background + radius
+       only. The 1px hairline stays for crt/light/dark, whose bands are too soft to delimit
+       the card on their own. */
+    [data-theme="lcars"] .qcard{border:none}
     [data-theme="lcars"] h2,[data-theme="lcars"] .eyebrow,[data-theme="lcars"] .htitle,[data-theme="lcars"] .ship .call{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.08em;color:var(--accent-3)}
     [data-theme="lcars"] .ship .call{color:var(--text-primary)}
     [data-theme="lcars"] button,[data-theme="lcars"] .qopt{border-radius:var(--radius-pill)}
