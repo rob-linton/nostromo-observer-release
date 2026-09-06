@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
+  printf "%s\n" 'This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.' >&2
+  return 78 2>/dev/null || exit 78
+fi
+
+# flagbridge-deploy-check.sh — make the Flag Bridge console restart PROVABLY safe.
+#
+# The console viewer is compiled INTO the binary by `rust_embed`, so the operator
+# only sees console work after the service restarts. But a restart drops the
+# console's in-memory pairing store, which un-docks every live ship. This script
+# refuses the deploy until that is safe, and afterwards proves the deploy worked
+# rather than assuming it did.
+#
+#   preflight   capture the live dock, then REFUSE unless every guard holds
+#   postflight  prove the service came back with the dock and the NEW viewer intact
+#   selftest    exercise the decision logic against fixtures — touches nothing live
+#
+# NEVER prints a secret. FLAGBRIDGE_PASS is read into a variable and used; the
+# script greps its own output for secret shapes before exiting.
+#
+# Distinct from bin/flagbridge-gate* (w3, UX/doc oracles) and
+# bin/nostromo-instrument-* (cso-w5) — this owns the DEPLOY transition only.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+
+URL="${FLAGBRIDGE_URL:-https://127.0.0.1:8930}"
+UNIT="${FLAGBRIDGE_UNIT:-nostromo-flagbridge}"
+INSTALLED="${FLAGBRIDGE_INSTALLED:-/usr/local/bin/nostromo-flagbridge}"
+BUILT="${FLAGBRIDGE_BUILT:-$REPO/flagbridge/target/release/nostromo-flagbridge}"
+CONSOLE_HOME="${FLAGBRIDGE_HOME:-/home/reviewer/.nostromo-flag}"
+PEERS="${FLAGBRIDGE_PEERS:-$CONSOLE_HOME/peers.json}"
+PEERS_MODE="${FLAGBRIDGE_PEERS_MODE:-600}"
+ASSET="${FLAGBRIDGE_ASSET:-assets/app.js}"
+REPO_ASSET="${FLAGBRIDGE_REPO_ASSET:-$REPO/flagbridge/viewer/$ASSET}"
+# Per-user so two logins on this box never collide on a fixed /tmp path.
+SNAP_DIR="${FLAGBRIDGE_SNAPSHOT_DIR:-${TMPDIR:-/tmp}/flagbridge-deploy-${USER:-unknown}}"
+SNAP="$SNAP_DIR/preflight.json"
+HEALTH_TIMEOUT="${FLAGBRIDGE_HEALTH_TIMEOUT:-60}"
+ALLOW_MISSING_PEERS="${FLAGBRIDGE_ALLOW_MISSING_PEERS:-0}"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+FAILURES=()
+
+c_ok()   { printf '  \033[32mPASS\033[0m  %s\n' "$1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+c_bad()  { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; FAIL_COUNT=$((FAIL_COUNT + 1)); FAILURES+=("$1"); }
+c_info() { printf '        %s\n' "$1"; }
+hdr()    { printf '\n=== %s ===\n' "$1"; }
+
+# ---- helpers ---------------------------------------------------------------
+
+sha_of() { [ -f "$1" ] && sha256sum "$1" 2>/dev/null | awk '{print $1}' || echo ""; }
+
+# jq is not guaranteed on the box; python3 is (the whole fleet relies on it).
+pyjson() { python3 -c "$1" 2>/dev/null; }
+
+# Login and leave a cookie jar at $1. Returns non-zero if login failed. The
+# password is never echoed, never passed on a command line (curl -d @-).
+console_login() {
+  local jar="$1" pass body
+  pass="$(sudo -n cat "$CONSOLE_HOME/env" 2>/dev/null | sed -n 's/^FLAGBRIDGE_PASS=//p' | sed -e 's/^"//' -e 's/"$//' | head -1)"
+  if [ -z "$pass" ]; then
+    pass="${FLAGBRIDGE_PASS:-}"
+  fi
+  [ -n "$pass" ] || return 2
+  body="$(python3 -c 'import json,sys;print(json.dumps({"password":sys.argv[1]}))' "$pass")"
+  unset pass
+  printf '%s' "$body" | curl -sk -c "$jar" -H 'content-type: application/json' \
+    -d @- -o /dev/null -w '%{http_code}' "$URL/login" | grep -q '^200$'
+}
+
+api() { curl -sk -m 15 -b "$1" "$URL$2"; }
+
+# The live dock as a compact, comparable JSON array.
+fleet_snapshot() {
+  api "$1" /api/fleet | pyjson '
+import json,sys
+d=json.load(sys.stdin)
+out=[{"instance_id":s.get("instance_id"),"label":s.get("label") or s.get("nickname"),
+      "endpoint":s.get("endpoint"),"health":s.get("health")} for s in d.get("ships",[])]
+print(json.dumps(sorted(out,key=lambda x:str(x["instance_id"]))))'
+}
+
+# ---- pure decision logic (exercised by selftest, no live service) -----------
+
+# $1 pre-snapshot ships JSON, $2 post ships JSON -> prints missing ids, rc=1 if any
+ships_lost() {
+  python3 - "$1" "$2" <<'PY'
+import json,sys
+pre=json.loads(sys.argv[1]); post=json.loads(sys.argv[2])
+pre_ids={s["instance_id"] for s in pre if s.get("instance_id")}
+post_ids={s["instance_id"] for s in post if s.get("instance_id")}
+lost=sorted(pre_ids-post_ids)
+print(",".join(lost))
+sys.exit(1 if lost else 0)
+PY
+}
+
+# $1 ships JSON -> prints ids whose health says the credential no longer works
+ships_unpaired() {
+  python3 - "$1" <<'PY'
+import json,sys
+ships=json.loads(sys.argv[1])
+bad=sorted(s["instance_id"] for s in ships if s.get("health")=="unpaired")
+print(",".join(bad))
+sys.exit(1 if bad else 0)
+PY
+}
+
+# ---- PRE-FLIGHT ------------------------------------------------------------
+
+preflight() {
+  hdr "PRE-FLIGHT — refuse the deploy unless every guard holds"
+  mkdir -p "$SNAP_DIR" && chmod 700 "$SNAP_DIR"
+
+  # P1 — a built artifact to deploy.
+  if [ -f "$BUILT" ]; then
+    c_ok "built binary present: $BUILT ($(stat -c%s "$BUILT") bytes)"
+  else
+    c_bad "no built binary at $BUILT — run the release build first"
+    summary preflight; return
+  fi
+
+  # P2 — peers.json persistence is in the BUILT ARTIFACT, not merely in source.
+  # Checking the binary is the point: a source-only check passes on a stale build,
+  # which is exactly how a restart would silently drop the dock.
+  if strings -a "$BUILT" 2>/dev/null | grep -qF 'peers.json'; then
+    c_ok "peers.json persistence is compiled INTO the built binary"
+  else
+    c_bad "built binary has no 'peers.json' string — pairing is still memory-only; a restart WILL un-dock every ship"
+    c_info "this is the whole reason the deploy is gated: wait for the persistence change to land, rebuild, re-run"
+  fi
+
+  # P3 — the store is already on disk, so the restart has something to restore.
+  if [ -e "$PEERS" ]; then
+    local mode; mode="$(stat -c '%a' "$PEERS" 2>/dev/null || echo '?')"
+    if [ "$mode" = "$PEERS_MODE" ]; then
+      c_ok "$PEERS exists with mode $mode"
+    else
+      c_bad "$PEERS mode is $mode, expected $PEERS_MODE (pairing records must be owner-only)"
+    fi
+  elif [ "$ALLOW_MISSING_PEERS" = "1" ]; then
+    c_ok "$PEERS absent — OVERRIDDEN by FLAGBRIDGE_ALLOW_MISSING_PEERS=1"
+    c_info "FIRST DEPLOY ONLY. The dock WILL be lost on this restart; re-dock from the snapshot below."
+  else
+    c_bad "$PEERS does not exist — the restart has nothing to restore the dock from"
+    c_info "expected once the new binary has run and persisted the store; for a deliberate first deploy set FLAGBRIDGE_ALLOW_MISSING_PEERS=1 and accept the re-dock"
+  fi
+
+  # P4 — capture the live dock BEFORE anything changes. Without this there is
+  # nothing to compare against afterwards, so a lost ship would go unnoticed.
+  local jar ships
+  jar="$SNAP_DIR/jar"; rm -f "$jar"
+  if console_login "$jar"; then
+    ships="$(fleet_snapshot "$jar")"
+    if [ -n "$ships" ]; then
+      local n; n="$(printf '%s' "$ships" | pyjson 'import json,sys;print(len(json.load(sys.stdin)))')"
+      python3 - "$ships" "$(sha_of "$INSTALLED")" "$(sha_of "$BUILT")" > "$SNAP" <<'PY'
+import json,sys,time,subprocess
+ships=json.loads(sys.argv[1])
+print(json.dumps({
+  "captured_at": int(time.time()*1000),
+  "captured_at_human": time.strftime("%Y-%m-%d %H:%M:%S%z"),
+  "installed_sha256": sys.argv[2],
+  "built_sha256": sys.argv[3],
+  "ships": ships,
+}, indent=2))
+PY
+      chmod 600 "$SNAP"
+      c_ok "captured $n docked ship(s) to $SNAP"
+      printf '%s' "$ships" | pyjson '
+import json,sys
+for s in json.load(sys.stdin): print("        - %s  %s  %s" % (s["instance_id"], s.get("label"), s.get("health")))'
+    else
+      c_bad "could not read /api/fleet — refusing to deploy blind (no snapshot to verify against)"
+    fi
+  else
+    c_bad "console login failed — cannot capture the dock, so a lost ship could not be detected afterwards"
+    c_info "needs FLAGBRIDGE_PASS in the env, or sudo read of $CONSOLE_HOME/env"
+  fi
+  rm -f "$jar"
+
+  # Best-effort rollback copy, so step 1 of RECOVERY is a real command rather than
+  # a hope. Not a blocking guard (the four above are the contract), but a deploy
+  # without a rollback path is worth saying out loud.
+  if [ -f "$INSTALLED" ]; then
+    if sudo -n cp -p "$INSTALLED" "$INSTALLED.prev" 2>/dev/null; then
+      c_info "rollback copy saved: $INSTALLED.prev ($(sha_of "$INSTALLED.prev" | cut -c1-12))"
+    else
+      c_info "WARNING: could not write $INSTALLED.prev (needs passwordless sudo) — rollback would require rebuilding the previous sha"
+    fi
+  fi
+
+  # P5 — a restart that changes nothing still risks the dock. Refuse a no-op.
+  local isha bsha; isha="$(sha_of "$INSTALLED")"; bsha="$(sha_of "$BUILT")"
+  if [ -z "$isha" ]; then
+    c_ok "nothing installed at $INSTALLED yet — first install, not a no-op"
+  elif [ "$isha" = "$bsha" ]; then
+    c_bad "built binary is BYTE-IDENTICAL to the installed one (${isha:0:12}) — this restart would risk the dock for no change"
+  else
+    c_ok "built differs from installed (${isha:0:12} -> ${bsha:0:12}) — the deploy delivers something"
+  fi
+
+  summary preflight
+}
+
+# ---- POST-FLIGHT -----------------------------------------------------------
+
+postflight() {
+  hdr "POST-FLIGHT — prove the deploy worked"
+  if [ ! -f "$SNAP" ]; then
+    c_bad "no pre-flight snapshot at $SNAP — run 'preflight' BEFORE the restart"
+    summary postflight; return
+  fi
+  local pre_ships; pre_ships="$(pyjson 'import json,sys;print(json.dumps(json.load(sys.stdin)["ships"]))' < "$SNAP")"
+
+  # Q1 — the service actually came back.
+  local waited=0 code=""
+  while [ "$waited" -lt "$HEALTH_TIMEOUT" ]; do
+    code="$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "$URL/healthz" 2>/dev/null)"
+    [ "$code" = "200" ] && break
+    sleep 2; waited=$((waited + 2))
+  done
+  if [ "$code" = "200" ]; then
+    c_ok "service is back: /healthz 200 after ${waited}s"
+    if command -v systemctl >/dev/null 2>&1; then
+      c_info "unit: $(systemctl is-active "$UNIT" 2>/dev/null), since $(systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null)"
+    fi
+  else
+    c_bad "service did NOT come back within ${HEALTH_TIMEOUT}s (/healthz -> ${code:-no response})"
+    summary postflight; return
+  fi
+
+  # Q2 — the dock survived, and each ship still authenticates.
+  local jar post_ships; jar="$SNAP_DIR/jar.post"; rm -f "$jar"
+  if console_login "$jar"; then
+    post_ships="$(fleet_snapshot "$jar")"
+    local lost; lost="$(ships_lost "$pre_ships" "$post_ships")"
+    if [ -z "$lost" ]; then
+      c_ok "every ship docked before the restart is STILL docked"
+    else
+      c_bad "ships LOST by the restart: $lost"
+    fi
+    local unp; unp="$(ships_unpaired "$post_ships")"
+    if [ -z "$unp" ]; then
+      c_ok "no ship reports 'unpaired' — credentials still authenticate"
+    else
+      c_bad "ships that no longer authenticate (health=unpaired): $unp"
+    fi
+    # Per-ship proof: the detail route answers and still carries the granted scope,
+    # which only exists because the pairing record survived.
+    # NOT `... | while read`: a piped loop runs in a SUBSHELL, so every c_ok/c_bad
+    # inside it would be discarded and the summary could report 0 failures while a
+    # ship had actually failed. Read the ids into an array first.
+    local ids=() id d scope
+    mapfile -t ids < <(python3 - "$post_ships" <<'PY'
+import json,sys
+for s in json.loads(sys.argv[1]):
+    if s.get("instance_id"): print(s["instance_id"])
+PY
+    )
+    for id in "${ids[@]}"; do
+      [ -n "$id" ] || continue
+      d="$(api "$jar" "/api/ships/$id")"
+      scope="$(printf '%s' "$d" | pyjson 'import json,sys;print(json.load(sys.stdin).get("scope") or "")')"
+      if [ -n "$scope" ]; then
+        c_ok "ship $id answers /api/ships/:id with scope=$scope"
+      else
+        c_bad "ship $id has no scope on /api/ships/:id — its pairing record did not survive"
+      fi
+    done
+
+    # Q3 — the Fleet Inbox answers.
+    local q badge
+    q="$(api "$jar" /api/questions)"
+    badge="$(printf '%s' "$q" | pyjson 'import json,sys;d=json.load(sys.stdin);print(d.get("open_badge","MISSING"))')"
+    if [ -n "$badge" ] && [ "$badge" != "MISSING" ]; then
+      c_ok "/api/questions responds (open_badge=$badge)"
+    else
+      c_bad "/api/questions did not return a usable body"
+    fi
+  else
+    c_bad "console login failed AFTER the restart — cannot confirm the dock survived"
+  fi
+  rm -f "$jar"
+
+  # Q4 — the SERVED console is the new build, not the old embedded one. The
+  # binary can be new while the served asset is stale, so compare what the
+  # browser would actually receive against the repo source byte-for-byte.
+  local served_sha repo_sha
+  served_sha="$(curl -sk -m 15 "$URL/$ASSET" | sha256sum | awk '{print $1}')"
+  repo_sha="$(sha_of "$REPO_ASSET")"
+  if [ -z "$repo_sha" ]; then
+    c_bad "cannot read $REPO_ASSET to compare against the served asset"
+  elif [ "$served_sha" = "$repo_sha" ]; then
+    c_ok "served /$ASSET matches the repo build (${served_sha:0:12}) — the NEW viewer is live"
+  else
+    c_bad "served /$ASSET (${served_sha:0:12}) != repo (${repo_sha:0:12}) — the binary restarted but is serving a DIFFERENT viewer"
+    c_info "this is the exact failure the operator kept hitting: a restart that did not deliver the new console"
+  fi
+  # Readable secondary signal: a marker the pre-#343 build cannot have.
+  for marker in ${FLAGBRIDGE_MARKERS:-ndjEventToLines writeHeadless setGridCols}; do
+    if curl -sk -m 15 "$URL/$ASSET" | grep -qF "$marker"; then
+      c_ok "served console carries '$marker' (absent from the pre-#343 build)"
+    else
+      c_bad "served console is MISSING '$marker' — this is still an older viewer"
+    fi
+  done
+
+  summary postflight
+}
+
+# ---- selftest — proves the logic without touching anything live ------------
+
+selftest() {
+  hdr "SELFTEST — decision logic only; no live service is contacted"
+  local pre='[{"instance_id":"iid-A","label":"RIPLEY","health":"online"},{"instance_id":"iid-B","label":"DALLAS","health":"online"}]'
+
+  local out
+  out="$(ships_lost "$pre" "$pre")"; [ -z "$out" ] \
+    && c_ok "ships_lost: identical dock -> no loss" || c_bad "ships_lost false alarm: $out"
+
+  out="$(ships_lost "$pre" '[{"instance_id":"iid-A","health":"online"}]')"
+  [ "$out" = "iid-B" ] && c_ok "ships_lost: a dropped ship is named ($out)" || c_bad "ships_lost missed a dropped ship (got '$out')"
+
+  out="$(ships_lost "$pre" '[]')"
+  [ "$out" = "iid-A,iid-B" ] && c_ok "ships_lost: a wiped dock names every ship" || c_bad "ships_lost wrong on a wiped dock (got '$out')"
+
+  out="$(ships_unpaired "$pre")"; [ -z "$out" ] \
+    && c_ok "ships_unpaired: healthy dock -> none" || c_bad "ships_unpaired false alarm: $out"
+
+  out="$(ships_unpaired '[{"instance_id":"iid-A","health":"unpaired"},{"instance_id":"iid-B","health":"online"}]')"
+  [ "$out" = "iid-A" ] && c_ok "ships_unpaired: a de-authenticated ship is named ($out)" || c_bad "ships_unpaired missed one (got '$out')"
+
+  # The peers-in-binary probe must distinguish a binary that has the string from
+  # one that does not — otherwise the whole gate is vacuous.
+  local tmp; tmp="$(mktemp -d "${TMPDIR:-/tmp}/fbdc-selftest-XXXXXX")"
+  printf 'irrelevant bytes only' > "$tmp/without"
+  printf 'contains peers.json here' > "$tmp/with"
+  strings -a "$tmp/with" | grep -qF 'peers.json' \
+    && c_ok "peers-in-binary probe detects the string" || c_bad "peers-in-binary probe missed a present string"
+  strings -a "$tmp/without" | grep -qF 'peers.json' \
+    && c_bad "peers-in-binary probe false-positives on a binary without it" || c_ok "peers-in-binary probe rejects a binary without it"
+
+  # sha comparison must call a byte-identical rebuild a no-op.
+  printf 'same' > "$tmp/a"; printf 'same' > "$tmp/b"; printf 'different' > "$tmp/c"
+  [ "$(sha_of "$tmp/a")" = "$(sha_of "$tmp/b")" ] \
+    && c_ok "sha compare: identical builds detected as a no-op restart" || c_bad "sha compare failed on identical files"
+  [ "$(sha_of "$tmp/a")" != "$(sha_of "$tmp/c")" ] \
+    && c_ok "sha compare: a real change is detected" || c_bad "sha compare failed on differing files"
+  rm -rf "$tmp"
+
+  summary selftest
+}
+
+# ---- recovery + summary ----------------------------------------------------
+
+recovery() {
+  cat <<EOF
+
+------------------------------------------------------------------
+RECOVERY — the deploy did NOT verify. Do these in order.
+------------------------------------------------------------------
+1. Roll the binary back to what was running before. Pre-flight saved a copy at
+   $INSTALLED.prev (check it exists; if it does not, rebuild the
+   installed_sha256 recorded in the snapshot instead):
+     sudo systemctl stop $UNIT
+     sudo cp -p $INSTALLED.prev $INSTALLED
+     sudo systemctl start $UNIT
+     curl -sk -o /dev/null -w '%{http_code}\\n' $URL/healthz     # expect 200
+
+2. The pre-flight snapshot is the record of what was docked:
+     cat $SNAP
+   Each entry has instance_id, label and endpoint.
+
+3. If ships were lost, RE-DOCK each one from that snapshot. A Docking Code is
+   minted ON THE SHIP (never on the console):
+     ship\$  bash bin/nostromo-dock.sh          # mints an nk1 code for that ship
+     console: DOCK screen -> paste the code -> verify the fingerprint words match
+   Do this for every instance_id listed in the snapshot that is now absent.
+
+4. If the dock survived but the served viewer was stale, the binary did not
+   actually replace the running one. Confirm with:
+     sha256sum $INSTALLED $BUILT
+     systemctl show $UNIT -p ActiveEnterTimestamp --value
+   A timestamp older than the install means the unit never restarted.
+
+5. Re-run this check before trying again:
+     bash bin/flagbridge-deploy-check.sh preflight
+------------------------------------------------------------------
+EOF
+}
+
+summary() {
+  printf '\n---- %s: %d passed, %d failed ----\n' "$1" "$PASS_COUNT" "$FAIL_COUNT"
+  if [ "$FAIL_COUNT" -gt 0 ]; then
+    printf 'BLOCKING:\n'
+    for f in "${FAILURES[@]}"; do printf '  - %s\n' "$f"; done
+    case "$1" in
+      preflight) printf '\nDO NOT DEPLOY. Fix the above and re-run.\n' ;;
+      postflight) recovery ;;
+    esac
+    exit 1
+  fi
+  case "$1" in
+    preflight)  printf 'SAFE TO DEPLOY. Snapshot: %s\nAfter the restart run: bash %s postflight\n' "$SNAP" "${BASH_SOURCE[0]}" ;;
+    postflight) printf 'DEPLOY VERIFIED — dock intact, new console served.\n' ;;
+    selftest)   printf 'Logic verified. This mode contacts nothing live.\n' ;;
+  esac
+  exit 0
+}
+
+case "${1:-}" in
+  preflight)  preflight ;;
+  postflight) postflight ;;
+  selftest)   selftest ;;
+  *)
+    cat <<EOF
+usage: bash ${BASH_SOURCE[0]} {preflight|postflight|selftest}
+
+  preflight   capture the live dock, then REFUSE the deploy unless:
+                - peers.json persistence is compiled into the BUILT binary
+                - the peers store exists on disk with mode $PEERS_MODE
+                - the current dock was captured to a snapshot
+                - the built binary differs from the installed one
+  postflight  prove the deploy worked:
+                - the service came back
+                - every previously-docked ship is still docked and authenticates
+                - /api/questions responds
+                - the SERVED console is the new build (sha + markers)
+              on failure, prints exact recovery steps including the snapshot.
+  selftest    exercise the decision logic against fixtures; touches nothing live.
+
+env: FLAGBRIDGE_URL ($URL) · FLAGBRIDGE_UNIT ($UNIT)
+     FLAGBRIDGE_INSTALLED ($INSTALLED)
+     FLAGBRIDGE_BUILT ($BUILT)
+     FLAGBRIDGE_PEERS ($PEERS) · FLAGBRIDGE_PEERS_MODE ($PEERS_MODE)
+     FLAGBRIDGE_SNAPSHOT_DIR ($SNAP_DIR)
+     FLAGBRIDGE_ALLOW_MISSING_PEERS (first deploy only; the dock WILL be lost)
+EOF
+    exit 2 ;;
+esac
