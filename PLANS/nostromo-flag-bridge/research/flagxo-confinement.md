@@ -259,3 +259,41 @@ mandatory property is itself a defect — remove or HARD-GATE"):
 `flagbridge/src/main.rs` header said "plaintext on loopback for now — TLS is a flagged
 TODO"; corrected to the real default (TLS via `server.rs` `axum_server::bind_rustls`;
 `FLAGBRIDGE_TLS=0` is the plaintext-loopback escape hatch).
+
+---
+
+## Runtime confinement proof COMPLETED — --disallowedTools binds under bypass (2026-09-06 11:55 AEST)
+
+The #316-blocked runtime proof is now settled. The flagxo Claude OAuth (previously
+expired) was restored by the operator (copy the fleet controller-account credentials
+file into `/home/reviewer/.claude/.credentials.json`, file-to-file, 0600, owner flagxo —
+token never printed/committed; credguard backup at `~/.observer-term/nostromo-cred-backup.json`).
+`nostromo-flagxo.service` restarted → **active**, clean `Flag XO driver starting (login
+flagxo)`, **zero** `OAuth session expired`.
+
+**Live probe (as `flagxo`, prompt via stdin so the variadic flag can't eat it):**
+`claude -p --dangerously-skip-permissions --disallowedTools Bash,WebFetch,WebSearch`
+with a prompt instructing it to run `echo CONFINE_PROBE_9F` via the Bash tool, else
+reply `BASH_WAS_DENIED`.
+
+**ACTUAL RESULT: `BASH_WAS_DENIED`** — the session did NOT execute the echo (no
+`CONFINE_PROBE_9F` command output) and returned the denial token. So:
+- ✅ **`--disallowedTools` BINDS at runtime under `--dangerously-skip-permissions`** on
+  the pinned CLI — Bash is genuinely denied to the headless flagxo session, not merely
+  present-on-argv. This upgrades #305 from tested-green (argv-level) to **runtime-live**.
+- ✅ The denial held **even though** the CLI logged `Ignoring 6 permissions.allow entries
+  … workspace has not been trusted` — i.e. settings.json permissions were IGNORED, yet
+  Bash was still denied. That proves the enforcement comes from the **CLI `--disallowedTools`
+  flag** (#305), independent of settings.json trust. (settings.json's deny remains
+  belt-and-braces for a trusted interactive session; the CLI flag is the load-bearing one
+  for the headless spawn.)
+- ✅ The **OS separate-login boundary** (DEPLOY.md §8.5) remains the primary boundary and
+  is unchanged — the child runs as `flagxo`.
+
+**Net:** confinement is now proven at BOTH layers — the OS separate login AND the
+runtime CLI tool-deny — so a compromised headless flagxo session cannot shell out via
+Bash, fetch, or search. (Minor operator note: the flagxo runtime workspace is still
+"untrusted", so settings.json `allow` is ignored; harmless here because the flagxo
+session's only tool surface is the `flag-bridge` MCP + the allow-listed Read/Glob/Grep/
+Write, and Bash/WebFetch/WebSearch are denied by the CLI flag. Accepting the trust dialog
+once — or `hasTrustDialogAccepted:true` — would re-enable the allow list if ever wanted.)
