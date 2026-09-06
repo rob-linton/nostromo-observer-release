@@ -23,6 +23,14 @@ I7="$HERE/nostromo-instrument-claim-vs-rerun.py"
 
 WORK="$(mktemp -d)"; OUT="$(mktemp -d)"
 trap 'rm -rf "$WORK" "$OUT"' EXIT
+# HERMETIC BY DEFAULT. Without this the instrument pulls the LIVE merged-PR list
+# even when pointed at a fixture dir, so every arm below measured 13 real claims
+# while asserting 1 — and all four of them had been FAILING on main, unnoticed,
+# which meant guarantees A-D were unpinned while appearing covered. An empty PR
+# set is the correct fixture for the arms that supply their claims via the
+# decision log; the arms that need PR claims write their own file and override it.
+: > "$WORK/no-prs.json"; printf '[]' > "$WORK/no-prs.json"
+export NOSTROMO_I7_PR_JSON="$WORK/no-prs.json"
 NOW="$($PY -c 'import datetime;print(datetime.datetime.now().astimezone().isoformat(timespec="seconds"))')"
 LATER="$($PY -c 'import datetime;print((datetime.datetime.now().astimezone()+datetime.timedelta(minutes=5)).isoformat(timespec="seconds"))')"
 
@@ -77,5 +85,64 @@ check "D exit (refuted receipt -> FAIL)"               "$rc" "1"
 check "D findings == 1"                                "$(field finding_count)" "1"
 
 echo
+
+# ---- E: the shapes people ACTUALLY write must BIND ---------------------------
+# Every arm here FAILS IF A PLAUSIBLE RECEIPT IS REJECTED. Proving the canonical
+# key binds is nearly free and proves almost nothing: the defect was never that
+# the formatted key failed. These are real rows lifted from the live corpus,
+# where 25 of 27 receipts bound to nothing and every independent re-run the
+# controller did on 2026-09-07 counted for zero.
+"$PY" - "$WORK/prs.json" "$NOW" <<'PYEOF'
+import json, sys, datetime
+now = datetime.datetime.now().astimezone()
+def pr(n, body):
+    return {"number": n, "title": "t%d" % n, "body": body,
+            "mergedAt": now.isoformat(), # a REALISTIC oid: RX_SHA requires at least one hex LETTER, so an
+            # all-digit fake is not a sha and this arm would fail on the
+            # fixture rather than on the code.
+            "mergeCommit": {"oid": "abc%037d" % n},
+            "headRefName": "PR/x"}
+json.dump([pr(402, "19/19 pass"), pr(447, "13/13 green"), pr(453, "21 passed, 0 failed")],
+          open(sys.argv[1], "w"))
+PYEOF
+: > "$WORK/orchestrator-2026-09-06.jsonl"
+cat > "$WORK/instruments/reruns.jsonl" <<EOF
+{"ts":"$LATER","claim_ref":"402 (1faab7c) — I1 and I3 given a subject they can fail on","rerun_by":"controller","verdict":"CORROBORATED","exit_code":0}
+{"ts":"$LATER","claim":"PR #447 — the whole docking path rehearses green, 13/13: mint -> browser decode -> dock","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0}
+EOF
+rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
+orph=$(grep -c "orphan receipt" "$OUT/run.log" || true)
+check "E prose claim_ref ('402 (1faab7c) - ...') is NOT an orphan" "$orph" "0"
+
+# ---- E2: a claim_ref naming only a SHA must bind ----------------------------
+# Pins the claim_ref prose-harvest specifically. Without this arm, removing
+# claim_ref from the harvest broke nothing — the leading-number rule covered
+# every other case, so the capability was shipped unproven. A receipt whose
+# claim_ref carries a commit and no PR number is a real shape, and this is the
+# only arm that fails when the harvest is dropped.
+cat > "$WORK/instruments/reruns.jsonl" <<EOF
+{"ts":"$LATER","claim_ref":"sha abc0000000000000000000000000000000000447 — rebuilt at HEAD and re-ran","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0}
+EOF
+rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
+gone=$("$PY" -c "
+import json
+d=json.load(open('$OUT/claim-vs-rerun.json'))
+print('no' if any('447' in str(f.get('claim','')) for f in d.get('findings',[])) else 'yes')")
+check "E2 a claim_ref naming only a SHA binds" "$gone" "yes"
+
+# ---- F: TIGHTNESS — a citation in passing must NOT discharge another PR -----
+# The subject is #453; #447 is mentioned while explaining. If commentary fields
+# were harvested this would discharge #447, which nobody re-ran. Measured on the
+# live corpus, harvesting commentary would have produced four such false binds.
+cat > "$WORK/instruments/reruns.jsonl" <<EOF
+{"ts":"$LATER","claim_ref":"453","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"note":"supersedes the approach in #447","verdict_detail":"see #447 for context"}
+EOF
+rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
+still=$("$PY" -c "
+import json
+d=json.load(open('$OUT/claim-vs-rerun.json'))
+print('yes' if any('447' in str(f.get('claim','')) for f in d.get('findings',[])) else 'no')")
+check "F #447 still lacks a re-run (a passing citation binds nothing)" "$still" "yes"
+
 if [ "$fails" -eq 0 ]; then echo "I7 FIXTURES PASSED (4 directions)"; exit 0; fi
 echo "I7 FIXTURES FAILED: $fails"; exit 1

@@ -105,7 +105,7 @@ remedy_for() {
     I6)  echo "answer the pending fleet question(s); re-identify or prune the stale/ghost ship record" ;;
     I11) echo "no artifact? run python3 bin/aws-orphan-sweep.py (READ-ONLY). Artifact present but RED = running instances with no operator-approved permanent_allowlist; get that list signed off, do NOT self-approve it" ;;
     I12) echo "an instance tagged to a retired plan is still billing — hand the operator the id + \$/mo; TEARDOWN IS THEIR CALL" ;;
-    I7)  echo "re-run the claimed check yourself, then append a receipt row to instruments/reruns.jsonl" ;;
+    I7)  echo "re-run the claimed check yourself, then record it with the CANONICAL helper, never a hand-rolled row: bin/nostromo-rerun-receipt.sh. On 2026-09-07 25 of 27 receipts were hand-rolled and bound to NOTHING; the 2 written by the helper were the 2 that counted" ;;
     I8)  echo "write plan_progress_pct as a NUMBER 0-100 in the super-tick row, never prose" ;;
     I9)  echo "reactivate at most 2 panes per tick — stagger the rest to the next tick" ;;
     I14) echo "fix the row the finding NAMES: use tick.md's closed values for that field (category/action/tick_bias_applied), or restore the missing provenance (master_plan_sha every row; screen_hash non-empty whenever one was read). Put nuance in reasoning_summary, never in a new field value" ;;

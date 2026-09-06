@@ -132,6 +132,8 @@ RX_TOOL_CLEAN = re.compile(r"\b(shellcheck|clippy|cargo fmt|flutter analyze)\b[^
 RX_SHA = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 RX_PR = re.compile(r"(?:#|\bpr\s*#?\s*)(\d{1,6})\b", re.I)
 RX_WS = re.compile(r"\s+")
+# A bare number in the FIRST position of `claim_ref` (see _receipt_refs).
+RX_LEAD_NUM = re.compile(r"^#?(\d{1,6})\b")
 
 
 def _text(row) -> str:
@@ -346,11 +348,26 @@ def _receipt_refs(r: dict) -> list:
     exposes, so a receipt written the way people actually write them still counts.
     """
     refs = []
+    # `claim_ref` VERBATIM, but only when it is short enough to BE an identifier —
+    # a pane label ("w4"), a bare number, a sha. When a writer puts an informative
+    # sentence there, the whole sentence became one opaque ref that could never
+    # equal anything: measured 2026-09-07, `claim_ref: "402 (1faab7c) — I1 and I3
+    # given a subject they can fail on"` was reported as an orphan while the claim
+    # it answers was sitting in the window keyed `402`. Every independent re-run
+    # the controller did that day counted for nothing.
     val = _norm_ref(r.get("claim_ref"))
-    if val:
+    if val and len(val) <= 40:
         refs.append(val)
+    # SUBJECT fields only — what the receipt says it RE-RAN. Commentary fields
+    # (`verdict`, `note`, `method`, `result`, `limits`, `caveat`) are deliberately
+    # NOT harvested: a PR cited while explaining a result is context, not the
+    # subject. Measured on the live corpus, harvesting them would have produced
+    # FOUR false binds, including a receipt whose subject is #447 and whose prose
+    # mentions #453 — precisely the "a receipt about one PR must not discharge
+    # another" case. Tightness here is worth more than a few extra matches.
     prose = " ".join(
-        str(r.get(k, "")) for k in ("claim_source", "claim", "claimed", "target", "artifact")
+        str(r.get(k, ""))
+        for k in ("claim_ref", "claim_source", "claim", "claimed", "target", "artifact")
     )
     for tok in RX_SHA.findall(prose):
         low = tok.lower()
@@ -358,6 +375,17 @@ def _receipt_refs(r: dict) -> list:
             refs.append(low)
     for num in RX_PR.findall(prose):
         refs.append(_norm_ref(num))
+    # A LEADING bare number in `claim_ref` — and ONLY there. `RX_PR` needs a `#`
+    # or a literal "PR", so `claim_ref: "402 (1faab7c) — I1 and I3 given a subject
+    # they can fail on"` lost its 402 entirely and orphaned. That field exists to
+    # NAME the claim, so a number in its first position is unambiguous.
+    #
+    # Deliberately NOT applied to `claim` / `claim_source` prose: there a leading
+    # number is as likely to be a count ("19 tests passed") as a PR, and binding
+    # on it is how a matcher starts discharging claims nobody re-ran.
+    lead = RX_LEAD_NUM.match(str(r.get("claim_ref") or "").strip())
+    if lead:
+        refs.append(_norm_ref(lead.group(1)))
     out = []
     for x in refs:
         if x and x not in out:
@@ -378,6 +406,20 @@ def _pr_claims(now, window_h: float) -> tuple:
     Returns (claims, error). A `gh` failure is an ERROR, never an empty list:
     "no claims" and "could not ask" must never look the same.
     """
+    # HERMETICITY. `NOSTROMO_I7_PR_JSON` supplies the merged-PR set from a file
+    # instead of the network. Without it a fixture cannot isolate this instrument:
+    # pointing it at a fixture reports dir still pulled the LIVE GitHub, so the
+    # committed fixtures measured 13 claims where they asserted 1 and had been
+    # FAILING on main — the behavioural guarantees A-D were unpinned while looking
+    # like they were covered. An explicit empty array is a legitimate fixture
+    # ("no PRs"), which is why this is a path and not a boolean: a boolean would
+    # make "no claims" and "did not ask" identical again.
+    fixture = os.environ.get("NOSTROMO_I7_PR_JSON")
+    if fixture:
+        try:
+            return _pr_claims_from(json.loads(pathlib.Path(fixture).read_text()), now, window_h)
+        except Exception as e:  # noqa: BLE001
+            return [], f"NOSTROMO_I7_PR_JSON unreadable at {fixture}: {e}"
     try:
         out = subprocess.run(
             ["gh", "pr", "list", "--state", "merged", "--limit", "80",
@@ -393,6 +435,16 @@ def _pr_claims(now, window_h: float) -> tuple:
     except Exception as e:  # noqa: BLE001
         return [], f"gh output unparseable: {e}"
 
+    return _pr_claims_from(prs, now, window_h)
+
+
+def _pr_claims_from(prs, now, window_h: float) -> tuple:
+    """Build claims from an already-parsed merged-PR list.
+
+    Split out so the network path and the fixture path share ONE
+    implementation. A fixture that exercised a copy of this logic would
+    grade itself and drift the moment the real one changed.
+    """
     claims = []
     cutoff_min = window_h * 60.0
     for pr in prs:
@@ -638,12 +690,32 @@ def main() -> None:
     # It is reported, not counted as a violation: the usual cause is that the
     # claim lived somewhere this instrument cannot see (a PR/commit message
     # rather than the decision log), which is a coverage gap, not a broken promise.
-    orphans = [
-        {"claim_refs": r["refs"], "by": r["by"], "quality": r["quality"]}
-        for r in receipts
-        if r["refs"] and r["quality"] == "green"
-        and not any(rr in linked_refs for rr in r["refs"])
-    ]
+    # WHY a receipt is orphaned decides what to do about it, and the three reasons
+    # are not the same problem. Reporting them as one line read as "your re-runs
+    # count for nothing" when the dominant cause was that the PR being re-run
+    # never asserted a green this instrument can see. Measured 2026-09-07: 80 PRs
+    # merged in the window, only 15 bodies trip a green-claim pattern, and the
+    # PRs the receipts answer (#403 #409 #415 #425 #447 #453 #456) trip NONE.
+    # So most orphans are a CLAIM-SIDE coverage gap, not a malformed receipt.
+    claimed_prs = {c for c in linked_refs if c.isdigit()}
+    def _orphan_why(refs):
+        digits = [x for x in refs if x.isdigit()]
+        if digits and not (set(digits) & claimed_prs):
+            return ("no_claim_for_that_pr",
+                    "the PR(s) named made no green claim this instrument can see "
+                    "(a PR body that never asserts a verdict produces no claim to discharge)")
+        return ("no_matching_claim_in_window",
+                "the identifiers named match no claim inside the window")
+    orphans = []
+    for r in receipts:
+        if not (r["refs"] and r["quality"] == "green"):
+            continue
+        if any(rr in linked_refs for rr in r["refs"]):
+            continue
+        kind, why = _orphan_why(r["refs"])
+        orphans.append({"claim_refs": r["refs"], "by": r["by"], "quality": r["quality"],
+                        "kind": kind, "why": why,
+                        "write_with": "bin/nostromo-rerun-receipt.sh"})
     unusable = [
         {"claim_refs": r["refs"], "by": r["by"],
          "why": "no exit_code and no stated verdict"}
@@ -683,7 +755,8 @@ def main() -> None:
     for s in suppressed[:6]:
         print(f"    suppressed [{s['why']}] {s['label']} {s['ts']} :: {s['excerpt'][:110]}")
     for o in orphans[:6]:
-        print(f"    orphan receipt refs={o['claim_refs']} by={o['by']} — matches no claim in window")
+        print(f"    orphan receipt refs={o['claim_refs']} by={o['by']} "
+              f"[{o['kind']}] — {o['why']}")
     for u in unusable[:6]:
         print(f"    unusable receipt refs={u['claim_refs']} — {u['why']}")
     for sr in self_receipts[:6]:
