@@ -99,11 +99,23 @@ PY
 
 start_broker() {
   cleanup
+  # Remove the port file FIRST. Without this the wait loop below sees the PREVIOUS
+  # case's still-non-empty file, breaks immediately, and hands back a port whose
+  # server has just been killed — an intermittent "connection refused" that looks
+  # like the instrument failing when it is the harness racing itself.
+  rm -f "$ROOT/port"
   "$PY" "$ROOT/broker.py" "$ROOT/fix/panes.json" > "$ROOT/port" 2>/dev/null &
   SRV_PID=$!
-  for _ in $(seq 1 50); do [ -s "$ROOT/port" ] && break; sleep 0.1; done
-  PORT="$(cat "$ROOT/port")"
+  for _ in $(seq 1 100); do [ -s "$ROOT/port" ] && break; sleep 0.1; done
+  PORT="$(cat "$ROOT/port" 2>/dev/null)"
   [ -n "$PORT" ] || { echo "FAIL  stub broker never bound"; exit 1; }
+  # Prove it actually answers before any case depends on it, so a real instrument
+  # failure can never be confused with a harness that is not up yet.
+  for _ in $(seq 1 50); do
+    curl -fsS --max-time 1 "http://127.0.0.1:$PORT/panes" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  echo "FAIL  stub broker bound on $PORT but never answered"; exit 1
 }
 
 # run <script> -> prints "exit|detail", verdict JSON left at $ROOT/out/<slug>.json
@@ -125,14 +137,27 @@ blob()   { cat "$ROOT/out/idle-vs-open-work.json" 2>/dev/null; }
 NEW="$REPO/bin/nostromo-instrument-idle-vs-open-work.py"
 
 # ---- the PRE-FIX instrument, for a same-bytes before/after -------------------
-if git -C "$REPO" show origin/main:bin/nostromo-instrument-idle-vs-open-work.py \
+# PINNED to the commit before the fix, deliberately NOT origin/main: once the fix
+# merges, origin/main IS the fix and the comparison would flip from proof to noise
+# (it did, immediately after #421 landed). A pin keeps the evidence reproducible
+# for as long as the history exists. Override with NOSTROMO_I1_PREFIX_REF.
+PREFIX_REF="${NOSTROMO_I1_PREFIX_REF:-d2fadb9^}"
+OLD=""
+if git -C "$REPO" show "$PREFIX_REF:bin/nostromo-instrument-idle-vs-open-work.py" \
      > "$ROOT/old/nostromo-instrument-idle-vs-open-work.py" 2>/dev/null \
-   && git -C "$REPO" show origin/main:bin/nostromo-instrument-lib.py \
+   && git -C "$REPO" show "$PREFIX_REF:bin/nostromo-instrument-lib.py" \
      > "$ROOT/old/nostromo-instrument-lib.py" 2>/dev/null; then
-  OLD="$ROOT/old/nostromo-instrument-idle-vs-open-work.py"
+  # Teeth: confirm the pin really is the PRE-fix code. A pin that silently drifted
+  # onto a fixed copy would report "before/after did not flip" and read as a
+  # regression in the fix, when the only thing wrong is the ref.
+  if grep -qF 'IDLE_CATEGORIES = {"done", "idle_prompt"}' \
+       "$ROOT/old/nostromo-instrument-idle-vs-open-work.py"; then
+    OLD="$ROOT/old/nostromo-instrument-idle-vs-open-work.py"
+  else
+    echo "NOTE  $PREFIX_REF does not carry the pre-fix code — before/after skipped"
+  fi
 else
-  OLD=""
-  echo "NOTE  origin/main copy unavailable — skipping the before/after comparison"
+  echo "NOTE  $PREFIX_REF unavailable (shallow clone?) — before/after skipped"
 fi
 
 # ============================================================ CASE 1: junk stamp
