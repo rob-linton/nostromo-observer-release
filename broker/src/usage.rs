@@ -419,6 +419,30 @@ impl Vault {
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
+
+    /// `save()` with the failure REPORTED instead of swallowed.
+    ///
+    /// Every call site discarded the Result — five of them — so a persist failure
+    /// (read-only dir, full disk, wrong ownership) was completely invisible: the change took
+    /// effect in memory, the ACCOUNTS panel redrew as though it had stuck, and the next
+    /// restart quietly reverted it. That is the same shape as the auto-swap bug one row up in
+    /// the same panel, so this is a shared helper rather than a fix at the one site that
+    /// happened to get noticed.
+    ///
+    /// Returns whether it reached disk, so a caller able to tell the operator can.
+    pub fn save_or_warn(&self, what: &str) -> bool {
+        match self.save() {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    context = %what,
+                    error = %e,
+                    "usage vault NOT persisted — this change will revert at the next broker restart"
+                );
+                false
+            }
+        }
+    }
 }
 
 // ---- credentials-file parsing --------------------------------------------
@@ -725,7 +749,7 @@ async fn capture_active(
     if entry.display_name.is_none() {
         entry.display_name = ident.display_name.clone();
     }
-    let _ = vault.save();
+    vault.save_or_warn("poll cycle: active-account capture");
     Some(account_key)
 }
 
@@ -870,7 +894,7 @@ async fn poll_one(
                 if let Some(e) = vault.accounts.get_mut(account_key) {
                     e.last_ok_ms = now;
                 }
-                let _ = vault.save();
+                vault.save_or_warn("poll cycle: per-account usage refresh");
             }
             AccountUsage {
                 account_key: account_key.to_string(),
@@ -927,7 +951,7 @@ async fn persist_refresh(state: &AppState, account_key: &str, r: &RefreshRespons
             }
         }
     }
-    let _ = vault.save();
+    vault.save_or_warn("manual swap");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,6 +998,38 @@ async fn last_known_usage(state: &AppState, account_key: &str) -> Option<Account
 /// Push the current usage snapshot to EVERY connected pane (the term renders it
 /// only in the controller window). Modeled on `bus::broadcast_global_feed`:
 /// synchronous, non-blocking `try_send`, per-pane errors ignored.
+/// Set the auto-swap toggle **and** write it down, for every caller.
+///
+/// There are two ways an operator flips failover: `POST /usage/autoswap`, and tapping
+/// AUTO/MANUAL in the term's ACCOUNTS panel — which arrives as a `SetAutoSwap` WS frame.
+/// PR #435 taught the HTTP route to persist and left the WS handler setting the atomic
+/// alone, so the path with an actual button on it was still the unpersisted one: the
+/// operator taps AUTO, the panel lights up, and the next broker restart silently reverts
+/// it. That is the same bug #435 set out to remove, surviving in the half nobody tested.
+///
+/// Both callers now come through here, so a third one cannot reintroduce the split by
+/// forgetting a line. Returns `(persisted, error)` — a failed write is REPORTED, never
+/// swallowed, because "on until the next restart" and "on" are different promises. The
+/// toggle takes effect either way; a read-only config dir degrades to the old behaviour
+/// rather than refusing the operator outright.
+pub fn apply_autoswap(state: &AppState, enabled: bool) -> (bool, Option<String>) {
+    state.usage_autoswap.store(enabled, Ordering::Relaxed);
+    match UsageConfig::persist_autoswap(enabled) {
+        Ok(path) => {
+            tracing::info!(enabled, path = %path.display(), "usage autoswap persisted");
+            (true, None)
+        }
+        Err(e) => {
+            tracing::warn!(
+                enabled,
+                error = %e,
+                "usage autoswap set at runtime but NOT persisted — it will revert on restart"
+            );
+            (false, Some(e.to_string()))
+        }
+    }
+}
+
 pub fn broadcast_usage_feed(state: &AppState) {
     let accounts = (*state.usage.load_full()).clone();
     let autoswap = state.usage_autoswap.load(Ordering::Relaxed);
@@ -1198,7 +1254,7 @@ pub async fn perform_swap(state: &AppState, target_key: &str) -> anyhow::Result<
             e.expires_at_ms = outgoing.expires_at_ms;
             e.refresh_token_expires_at_ms = outgoing.refresh_token_expires_at_ms;
             e.subscription_type = outgoing.subscription_type.clone();
-            let _ = vault.save();
+            vault.save_or_warn("account swap");
         }
     }
 
@@ -1241,10 +1297,17 @@ fn mark_active_now(state: &AppState, active_key: &str) {
 pub async fn set_account_auto(state: &AppState, account_key: &str, enabled: bool) {
     {
         let mut vault = state.usage_vault.lock().await;
-        if let Some(e) = vault.accounts.get_mut(account_key) {
-            e.excluded_from_auto = !enabled;
+        match vault.accounts.get_mut(account_key) {
+            Some(e) => e.excluded_from_auto = !enabled,
+            // Without this, an unknown key would persist an unchanged vault, rebroadcast, and
+            // look exactly like success: the panel shows the new state and the next poll
+            // silently undoes it.
+            None => tracing::warn!(
+                account_key,
+                "set_account_auto: no such account in the vault — nothing was changed"
+            ),
         }
-        let _ = vault.save();
+        vault.save_or_warn("ACCOUNTS panel: per-account ENABLED/DISABLED toggle");
     }
     let mut v = (*state.usage.load_full()).clone();
     for a in v.iter_mut() {
@@ -1695,6 +1758,97 @@ mod tests {
     /// The persisted value must round-trip through the SAME deserializer
     /// `load()` uses — writing a key nothing reads back would be a toggle that
     /// still evaporates, just with more ceremony.
+    /// No vault persist may have its result discarded.
+    ///
+    /// All five `vault.save()` call sites were `let _ = vault.save();`, and `Vault::save`
+    /// logged nothing on any error path — so a failed write (read-only dir, full disk, wrong
+    /// ownership) was invisible at every one of them. The operator's change took effect in
+    /// memory, the panel redrew as though it had stuck, and the next restart reverted it with
+    /// no trace anywhere. That is the auto-swap bug's shape, one row down the same panel.
+    ///
+    /// NON-VACUITY: this counts the reporting calls rather than only asserting the absence of
+    /// the bad pattern. An absence-only assertion passes trivially if every call site is
+    /// deleted or the file is renamed — a guard that reports success precisely when it has
+    /// stopped working.
+    #[test]
+    fn no_vault_save_result_is_discarded() {
+        // Scan PRODUCTION code only. This file includes itself, and the assertion messages
+        // below necessarily quote the very pattern they forbid — so a naive whole-file scan
+        // matches its own prose and fails on a clean tree. (It did, first run.) A test module
+        // may also legitimately construct the pattern in a fixture.
+        const WHOLE: &str = include_str!("usage.rs");
+        let src = WHOLE
+            .split_once("\n#[cfg(test)]")
+            .map(|(prod, _)| prod)
+            .expect("usage.rs no longer has a #[cfg(test)] module — this guard cannot split \
+                     production code from tests and would scan its own assertion messages");
+        let src_owned = src.to_string();
+        let src: &str = &src_owned;
+
+        assert!(
+            src.contains("pub fn save_or_warn"),
+            "the reporting wrapper is gone; this guard has stopped measuring anything"
+        );
+        let reporting = src.matches("save_or_warn(\"").count();
+        assert!(
+            reporting >= 5,
+            "expected at least 5 reporting persist call sites, found {reporting}. Either a call \
+             site was removed or this guard's premise has dried up — check which before \
+             lowering the number."
+        );
+        assert!(
+            !src.contains("let _ = vault.save()"),
+            "a vault persist discards its Result. A failed write is then invisible: the change \
+             takes effect in memory, the panel redraws as if it stuck, and the next broker \
+             restart silently reverts it. Use save_or_warn(<what>) instead."
+        );
+    }
+
+    /// Every path that flips auto-swap must go through `apply_autoswap`, which persists.
+    ///
+    /// PR #435 taught the HTTP route to write the setting down and left the WebSocket handler
+    /// setting the atomic alone — so the ACCOUNTS panel, the path with an actual button on it,
+    /// still reverted on restart. A behavioural test would not catch the NEXT caller that
+    /// forgets, because the forgetting happens at the call site, so this guards the seam.
+    ///
+    /// NON-VACUITY: a source scan that matches nothing passes trivially, which is precisely
+    /// how a guard stops working without anyone noticing. So each file must still contain its
+    /// handler marker; if a handler is renamed or moved, this FAILS loudly rather than
+    /// quietly measuring an empty premise.
+    #[test]
+    fn every_autoswap_write_path_persists() {
+        const WS: &str = include_str!("ws.rs");
+        const ROUTES: &str = include_str!("routes.rs");
+
+        for (name, src, marker) in [
+            ("ws.rs", WS, "TermToServer::SetAutoSwap"),
+            ("routes.rs", ROUTES, "async fn usage_autoswap"),
+        ] {
+            assert!(
+                src.len() > 1000,
+                "{name}: source is {} bytes — this guard is scanning nothing",
+                src.len()
+            );
+            assert!(
+                src.contains(marker),
+                "{name}: handler marker {marker:?} is gone. Either the handler moved or it was \
+                 renamed; this guard has stopped measuring the thing it was written for. Point \
+                 it at the new marker rather than deleting it."
+            );
+            assert!(
+                !src.contains("usage_autoswap.store("),
+                "{name} writes state.usage_autoswap directly instead of calling \
+                 usage::apply_autoswap. That is the #435 gap reopening: the toggle takes effect \
+                 at runtime and is never written down, so the operator's choice silently \
+                 reverts at the next broker restart."
+            );
+            assert!(
+                src.contains("apply_autoswap"),
+                "{name} no longer routes through apply_autoswap"
+            );
+        }
+    }
+
     #[test]
     fn persist_autoswap_round_trips_and_preserves_operator_keys() {
         let dir = std::env::temp_dir().join(format!(

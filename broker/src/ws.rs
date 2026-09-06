@@ -331,8 +331,16 @@ async fn handle_term_message(
         TermToServer::SetAutoSwap { enabled } => {
             // Controller-only: a worker pane must never flip the failover mode.
             if pane.role == Role::Controller {
-                state.usage_autoswap.store(enabled, Ordering::Relaxed);
-                tracing::info!(pane_id=%pane.pane_id, "usage autoswap set to {enabled}");
+                // Persist, exactly as `POST /usage/autoswap` does. This is the path with a
+                // button on it — the ACCOUNTS panel's AUTO/MANUAL tap — so leaving it
+                // unpersisted meant the toggle the operator actually uses was the one that
+                // silently reverted on restart.
+                let (persisted, _err) = crate::usage::apply_autoswap(state, enabled);
+                tracing::info!(
+                    pane_id=%pane.pane_id,
+                    persisted,
+                    "usage autoswap set to {enabled}"
+                );
                 crate::usage::broadcast_usage_feed(state);
             } else {
                 tracing::warn!(pane_id=%pane.pane_id, "SetAutoSwap ignored: pane is not a controller");

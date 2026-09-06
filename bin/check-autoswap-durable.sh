@@ -4,7 +4,7 @@ if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
   return 78 2>/dev/null || exit 78
 fi
 
-# Prove `POST /usage/autoswap` survives a broker restart — in BOTH directions.
+# Prove auto-swap survives a broker restart — in BOTH directions, on BOTH paths.
 #
 # THE BUG (2026-09-07). `POST /usage/autoswap` set only the runtime AtomicBool.
 # `state.rs` seeds that atomic from `usage_config.autoswap_default`, which
@@ -115,11 +115,13 @@ expect_autoswap False "RED: no setting written -> restart leaves it OFF"
 
 # --------------------------------------------------- THE PROPERTY: ON survives
 R="$(set_autoswap true)"
-if printf '%s' "$R" | grep -q '"persisted":true'
+# `grep -q` exits the instant it matches, so under `pipefail` the producer can take SIGPIPE
+# and the pipeline reports 141 — on a MATCH. Count instead; the status is then grep's alone.
+if [ "$(printf '%s' "$R" | grep -c '"persisted":true')" -ge 1 ]
 then ok "POST reports persisted:true ($(printf '%s' "$R" | head -c 90))"
 else bad "POST did not report persisted:true: $R"; fi
 expect_autoswap True "runtime toggle took effect immediately"
-if grep -q '"autoswap": true' "$ROOT/term/usage-config.json" 2>/dev/null
+if [ "$(grep -c '"autoswap": true' "$ROOT/term/usage-config.json" 2>/dev/null)" -ge 1 ]
 then ok "durable file records it: $(tr -d '\n ' < "$ROOT/term/usage-config.json")"
 else bad "usage-config.json does not record autoswap:true"; fi
 
@@ -137,6 +139,62 @@ set_autoswap false >/dev/null
 stop_broker; start_broker || exit 1
 expect_autoswap False "RED: cleared -> restart leaves it OFF"
 
+# ------------------- the path with an actual BUTTON on it: the WS frame
+# Everything above drives `POST /usage/autoswap`. Nothing in term/ or bridge/ calls that
+# route: tapping AUTO/MANUAL in the ACCOUNTS panel sends a `set_auto_swap` WebSocket frame
+# (bus_sidebar.dart -> broker_client.dart -> ws.rs). So this file could go fully green while
+# the only toggle a human can reach was entirely non-durable — which is exactly what
+# happened, and why it shipped. Measure the subject, not its neighbour.
+stop_broker
+rm -f "$ROOT/term/usage-config.json"
+start_broker || exit 1
+WS_PANE="$(curl -sf --max-time 5 -X POST -H "Authorization: Bearer $(tok)" \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"autoswap-proof-xo","cwd":"/tmp","cols":80,"rows":24,"role":"controller"}' \
+  "$BASE/panes/register" \
+  | python3 -c "import json,sys
+try: print(json.load(sys.stdin)['pane_id'])
+except Exception: print('')")"
+if [ -z "$WS_PANE" ]; then
+  bad "could not register a controller pane — the WS half proved nothing"
+else
+  WS_SENT="$(python3 "$REPO/bin/lib/ws-send-frame.py" "$WS_PANE" true "$PORT" "$(tok)")"
+  if [ "$WS_SENT" != "SENT" ]; then
+    bad "the set_auto_swap frame was not delivered: $WS_SENT"
+  else
+    sleep 1
+    expect_autoswap True "ACCOUNTS-panel frame took effect at runtime"
+    if [ "$(grep -c '"autoswap": true' "$ROOT/term/usage-config.json" 2>/dev/null)" -ge 1 ]
+    then ok "ACCOUNTS-panel frame reached disk"
+    else bad "ACCOUNTS-panel frame set autoswap at runtime but wrote nothing — it reverts on restart"; fi
+    stop_broker; start_broker || exit 1
+    if [ "$(read_autoswap)" = "True" ]
+    then ok "*** panel toggle -> RESTART -> still ON (the property, on the path humans use) ***"
+    else bad "*** panel toggle -> RESTART -> came back $(read_autoswap): NOT DURABLE ***"; fi
+  fi
+fi
+
+# a WORKER pane must not be able to change fleet failover policy
+stop_broker
+rm -f "$ROOT/term/usage-config.json"
+start_broker || exit 1
+W_PANE="$(curl -sf --max-time 5 -X POST -H "Authorization: Bearer $(tok)" \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"autoswap-proof-crew","cwd":"/tmp","cols":80,"rows":24,"role":"worker"}' \
+  "$BASE/panes/register" \
+  | python3 -c "import json,sys
+try: print(json.load(sys.stdin)['pane_id'])
+except Exception: print('')")"
+if [ -z "$W_PANE" ]; then
+  bad "could not register a worker pane — the guard half proved nothing"
+else
+  python3 "$REPO/bin/lib/ws-send-frame.py" "$W_PANE" true "$PORT" "$(tok)" >/dev/null
+  sleep 1
+  if [ "$(read_autoswap)" = "False" ] && [ ! -f "$ROOT/term/usage-config.json" ]
+  then ok "RED: a worker's set_auto_swap is ignored — nothing set, nothing written"
+  else bad "a WORKER pane changed failover policy (runtime=$(read_autoswap))"; fi
+fi
+
 # --------------------------- explicit setting must beat an env/file DEFAULT
 # The precedence that stops a `.env` line silently overwriting a runtime choice.
 set_autoswap true >/dev/null
@@ -152,7 +210,7 @@ expect_autoswap True "env default applies when nothing explicit is set"
 
 # -------------------- the operator's own file must not be clobbered by any of it
 LIVE="$HOME/.observer-term-review/usage-config.json"
-if [ -f "$LIVE" ] && grep -q prefer_last_emails "$LIVE"; then
+if [ -f "$LIVE" ] && [ "$(grep -c prefer_last_emails "$LIVE")" -ge 1 ]; then
   ok "operator's live usage-config.json untouched (prefer_last_emails intact)"
 fi
 
