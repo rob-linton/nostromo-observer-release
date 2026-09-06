@@ -106,6 +106,13 @@ pub struct Inner {
     /// browser-connect initial send. `Null` until the first successful fetch.
     pub identity: ArcSwap<serde_json::Value>,
     pub summary: ArcSwap<serde_json::Value>,
+    /// OP-15: the last SUCCESSFUL `GET /questions` answer from the broker
+    /// (`open`/`open_ids`/`oldest_open_asked_at`/`served_at`) plus the bridge's own
+    /// `observed_at` stamp. Only ever replaced on a poll that actually returned, so
+    /// its age is the honest "how long since we could see the ship's inbox" — the
+    /// signal that stops a console rendering "0 pending" when it means "cannot see".
+    /// `Null` until the first successful poll.
+    pub inbox: ArcSwap<serde_json::Value>,
     /// Per-pane hubs: recent raw-byte ring + the upstream task handle.
     pub hubs: DashMap<String, Arc<fanout::PaneHub>>,
     /// Bridge → browsers fan-out (pre-serialized JSON envelopes).
@@ -216,6 +223,7 @@ async fn async_main() -> anyhow::Result<()> {
             roster: ArcSwap::from_pointee(Vec::new()),
             identity: ArcSwap::from_pointee(serde_json::Value::Null),
             summary: ArcSwap::from_pointee(serde_json::Value::Null),
+            inbox: ArcSwap::from_pointee(serde_json::Value::Null),
             hubs: DashMap::new(),
             fan_tx,
             broker_online: std::sync::atomic::AtomicBool::new(true),
@@ -1120,6 +1128,7 @@ mod tests {
                 roster: ArcSwap::from_pointee(Vec::new()),
                 identity: ArcSwap::from_pointee(serde_json::Value::Null),
                 summary: ArcSwap::from_pointee(serde_json::Value::Null),
+                inbox: ArcSwap::from_pointee(serde_json::Value::Null),
                 hubs: DashMap::new(),
                 fan_tx: broadcast::channel(16).0,
                 broker_online: AtomicBool::new(true),

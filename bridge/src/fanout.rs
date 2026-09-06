@@ -147,11 +147,52 @@ fn snap_envelope(id: &str, bytes: &[u8], seq: u64) -> String {
 fn out_envelope(id: &str, bytes: &[u8], seq: u64) -> String {
     json!({ "t": "out", "id": id, "seq": seq, "b64": b64(bytes) }).to_string()
 }
+/// How recent the last successful `GET /questions` must be for the roster's
+/// `inbox` block to count as `fresh` (the bridge polls every second, so 15 s is a
+/// dozen missed polls — comfortably a real outage, not a hiccup).
+pub const INBOX_FRESH_MS: i64 = 15_000;
+
+/// OP-15: the roster's `inbox` block. Built from the LAST SUCCESSFUL questions
+/// poll, and always stamped with how old that answer is.
+///
+/// The rule this encodes: a count is only reported alongside `fresh`, and when the
+/// bridge has never polled successfully there is no count at all (`open: null`).
+/// So a console can never render "0 pending" from data that actually means "I have
+/// not been able to see this ship" — the failure tonight. `fresh:false` with a
+/// non-null `open` means "this many WERE pending as of `stale_for_ms` ago".
+fn inbox_block(last: &serde_json::Value, now: i64) -> serde_json::Value {
+    let Some(obj) = last.as_object() else {
+        // Never polled successfully: unknown, explicitly. Not zero.
+        return json!({
+            "fresh": false,
+            "open": serde_json::Value::Null,
+            "open_ids": serde_json::Value::Null,
+            "observed_at": serde_json::Value::Null,
+            "stale_for_ms": serde_json::Value::Null,
+        });
+    };
+    let observed = obj.get("observed_at").and_then(serde_json::Value::as_i64);
+    let age = observed.map(|o| (now - o).max(0));
+    json!({
+        "fresh": age.is_some_and(|a| a <= INBOX_FRESH_MS),
+        "open": obj.get("open").cloned().unwrap_or(serde_json::Value::Null),
+        "open_ids": obj.get("open_ids").cloned().unwrap_or(serde_json::Value::Null),
+        "oldest_open_asked_at": obj
+            .get("oldest_open_asked_at")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        "broker_served_at": obj.get("served_at").cloned().unwrap_or(serde_json::Value::Null),
+        "observed_at": observed,
+        "stale_for_ms": age,
+    })
+}
+
 fn roster_envelope(
     panes: &[PaneSummary],
     broker_online: bool,
     identity: &serde_json::Value,
     summary: &serde_json::Value,
+    inbox: &serde_json::Value,
 ) -> String {
     // identity + summary embedded per S4.4 / H10 so the console gets the ship's
     // identity and Mission in the same frame as its panes. identity has its
@@ -163,6 +204,9 @@ fn roster_envelope(
         "broker": if broker_online { "online" } else { "offline" },
         "identity": identity,
         "summary": summary,
+        // OP-15: pending-question state + its freshness, on the frame the console
+        // already receives every second (additive; flag-wire v1 allows new fields).
+        "inbox": inbox_block(inbox, crate::now_millis()),
     })
     .to_string()
 }
@@ -377,7 +421,11 @@ pub async fn roster_loop(state: AppState) {
                     state.roster.store(Arc::new(stale.clone()));
                     let identity = state.identity.load();
                     let summary = state.summary.load();
-                    fan(&state, roster_envelope(&stale, false, &identity, &summary));
+                    let inbox = state.inbox.load();
+                    fan(
+                        &state,
+                        roster_envelope(&stale, false, &identity, &summary, &inbox),
+                    );
                     last_json = String::from("__offline__");
                 }
                 continue;
@@ -443,6 +491,15 @@ pub async fn roster_loop(state: AppState) {
             if let Some(seq) = resp.get("seq").and_then(serde_json::Value::as_u64) {
                 last_q_seq = seq;
             }
+            // OP-15: record the ABSOLUTE pending state with our own observation
+            // stamp. Only on a poll that actually returned — a failed poll must
+            // leave the previous snapshot to age, never overwrite it with a zero.
+            let mut snap = resp.clone();
+            if let Some(o) = snap.as_object_mut() {
+                o.remove("questions"); // the deltas are fanned separately
+                o.insert("observed_at".into(), json!(crate::now_millis()));
+            }
+            state.inbox.store(Arc::new(snap));
         }
 
         // Refresh the console peer cache (S4.2) from GET /pairing/clients/active
@@ -470,7 +527,8 @@ pub async fn roster_loop(state: AppState) {
         // re-broadcasts, not only a pane change.
         let identity = state.identity.load();
         let summary = state.summary.load();
-        let envelope = roster_envelope(&summaries, true, &identity, &summary);
+        let inbox = state.inbox.load();
+        let envelope = roster_envelope(&summaries, true, &identity, &summary, &inbox);
         if envelope != last_json {
             last_json = envelope.clone();
             fan(&state, envelope);
@@ -747,8 +805,9 @@ async fn send_initial(
         .load(std::sync::atomic::Ordering::Relaxed);
     let identity = state.identity.load();
     let summary = state.summary.load();
+    let inbox = state.inbox.load();
     tx.send(AxMessage::Text(roster_envelope(
-        &panes, online, &identity, &summary,
+        &panes, online, &identity, &summary, &inbox,
     )))
     .await
     .map_err(|_| ())?;
@@ -876,7 +935,10 @@ mod tests {
             rv["question"]["context"].as_str().unwrap().len() > 20,
             "context flows through the fanout to the console"
         );
-        assert_eq!(rv["question"]["options"][0]["recommended"], true, "recommended flows through");
+        assert_eq!(
+            rv["question"]["options"][0]["recommended"], true,
+            "recommended flows through"
+        );
         // An answered delta reports event "answered".
         let a = json!({"id": "DALLAS-q17", "status": "answered"});
         let va: serde_json::Value = serde_json::from_str(&question_envelope(&a)).unwrap();
@@ -963,6 +1025,100 @@ mod tests {
         assert!(pane_ids(&json!({"t":"sub","panes":[]})).is_empty());
     }
 
+    /// OP-15: the roster's `inbox` block must never let "I cannot see this ship"
+    /// be read as "nothing is pending". A pending question that the console cannot
+    /// see is the whole incident, so the three states must be distinguishable on
+    /// the wire: never-polled, fresh, and stale-with-a-last-known-count.
+    #[test]
+    fn roster_inbox_block_separates_unknown_from_zero() {
+        let now = 1_000_000i64;
+
+        // (a) the bridge has never had a successful questions poll → UNKNOWN.
+        // `open` must be null, NOT 0 — a console rendering this shows "?" not "0".
+        let never = inbox_block(&serde_json::Value::Null, now);
+        assert_eq!(never["fresh"], false);
+        assert!(
+            never["open"].is_null(),
+            "never-polled must not report a count: {never}"
+        );
+        assert!(never["stale_for_ms"].is_null());
+
+        // (b) a poll that just returned → FRESH, with the absolute pending state.
+        let polled = json!({
+            "open": 2,
+            "open_ids": ["DALLAS-q17", "DALLAS-q18"],
+            "oldest_open_asked_at": 900_000,
+            "served_at": now - 200,
+            "observed_at": now - 200,
+        });
+        let fresh = inbox_block(&polled, now);
+        assert_eq!(fresh["fresh"], true);
+        assert_eq!(fresh["open"], 2);
+        assert_eq!(fresh["open_ids"][0], "DALLAS-q17");
+        assert_eq!(fresh["oldest_open_asked_at"], 900_000);
+        assert_eq!(fresh["stale_for_ms"], 200);
+
+        // (c) the same snapshot after the broker went away → STALE, and the count
+        // is explicitly last-known, not current. This is the 36-minute case.
+        let gone = inbox_block(&polled, now + 36 * 60 * 1000);
+        assert_eq!(gone["fresh"], false, "an aged snapshot is not fresh");
+        assert_eq!(gone["open"], 2, "last-known count is still reported…");
+        assert_eq!(
+            gone["stale_for_ms"],
+            36 * 60 * 1000 + 200,
+            "…alongside exactly how stale it is"
+        );
+
+        // (d) a genuinely empty inbox, freshly polled, is a REAL zero — and is
+        // distinguishable from (a) by `fresh`, which is the property that matters.
+        let empty = inbox_block(
+            &json!({"open": 0, "open_ids": [], "served_at": now, "observed_at": now}),
+            now,
+        );
+        assert_eq!(empty["fresh"], true);
+        assert_eq!(empty["open"], 0);
+        assert_ne!(
+            empty["fresh"], never["fresh"],
+            "a real 0 and a cannot-see must never look the same"
+        );
+
+        // The boundary is the documented one.
+        let edge = inbox_block(&polled, now - 200 + INBOX_FRESH_MS);
+        assert_eq!(
+            edge["fresh"], true,
+            "exactly at the threshold is still fresh"
+        );
+        let over = inbox_block(&polled, now - 200 + INBOX_FRESH_MS + 1);
+        assert_eq!(over["fresh"], false, "one ms past it is not");
+    }
+
+    /// The block reaches the console on the frame it already consumes.
+    #[test]
+    fn roster_envelope_carries_the_inbox_block() {
+        let panes: Vec<PaneSummary> = vec![];
+        let nul = serde_json::Value::Null;
+        let polled = json!({
+            "open": 3, "open_ids": ["R-q1","R-q2","R-q3"],
+            "served_at": 10, "observed_at": crate::now_millis(),
+        });
+        let v: serde_json::Value =
+            serde_json::from_str(&roster_envelope(&panes, true, &nul, &nul, &polled)).unwrap();
+        assert_eq!(v["t"], "roster");
+        assert_eq!(
+            v["inbox"]["open"], 3,
+            "the roster carries the pending count"
+        );
+        assert_eq!(v["inbox"]["fresh"], true);
+        assert_eq!(v["inbox"]["open_ids"].as_array().map(Vec::len), Some(3));
+        // Even when the BROKER is offline the frame still carries an inbox block,
+        // so the console always has something to reason about rather than nothing.
+        let off: serde_json::Value =
+            serde_json::from_str(&roster_envelope(&panes, false, &nul, &nul, &nul)).unwrap();
+        assert_eq!(off["broker"], "offline");
+        assert_eq!(off["inbox"]["fresh"], false);
+        assert!(off["inbox"]["open"].is_null());
+    }
+
     #[test]
     fn roster_envelope_embeds_identity_and_summary() {
         // H10: the console gets identity + Mission in the same frame as its panes.
@@ -971,14 +1127,14 @@ mod tests {
             json!({"schema": "nostromo.identity/1", "login": "operator2", "hostname": "box"});
         let summary =
             json!({"schema": "nostromo.harness-summary/1", "plan": {"name": "Flag Bridge"}});
-        let s = roster_envelope(&panes, true, &identity, &summary);
+        let s = roster_envelope(&panes, true, &identity, &summary, &serde_json::Value::Null);
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["t"], "roster");
         assert_eq!(v["broker"], "online");
         assert_eq!(v["identity"]["login"], "operator2");
         assert_eq!(v["summary"]["plan"]["name"], "Flag Bridge");
         // Offline path still carries the last-known identity/summary.
-        let s2 = roster_envelope(&panes, false, &identity, &summary);
+        let s2 = roster_envelope(&panes, false, &identity, &summary, &serde_json::Value::Null);
         let v2: serde_json::Value = serde_json::from_str(&s2).unwrap();
         assert_eq!(v2["broker"], "offline");
         assert_eq!(v2["identity"]["login"], "operator2");

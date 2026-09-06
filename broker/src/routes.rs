@@ -206,6 +206,17 @@ struct QuestionsSinceQuery {
 /// `GET /questions?since=<seq>` (bearer+host) — the Fleet-Inbox delta feed the
 /// bridge polls each second to fan out `question{opened|answered|acked|…}` (H16/H17).
 /// Returns questions whose seq advanced past `since`, plus the store's current seq.
+///
+/// **OP-15.** `questions: []` is ambiguous on its own — it means "nothing changed
+/// since your cursor", which looks identical whether nothing is pending or three
+/// questions are. That conflation is what let a pending question read as "0" on the
+/// console. So EVERY response also carries the ABSOLUTE state, independent of the
+/// caller's cursor: `open` / `open_ids` (what is pending right now),
+/// `oldest_open_asked_at` (how long it has been waiting) and `served_at` (when the
+/// broker produced this answer). A consumer can then render "N pending" from any
+/// response, and — because `served_at` only advances on a reply it actually
+/// received — can tell a genuine 0 from "I could not reach the ship", which is the
+/// distinction the incident turned on.
 async fn questions_since(
     State(state): State<AppState>,
     Query(q): Query<QuestionsSinceQuery>,
@@ -216,7 +227,17 @@ async fn questions_since(
         .iter()
         .map(|q| serde_json::to_value(q).unwrap_or(Value::Null))
         .collect();
-    Json(json!({ "ok": true, "questions": items, "seq": store.seq }))
+    let open_ids = store.open_ids();
+    Json(json!({
+        "ok": true,
+        "questions": items,
+        "seq": store.seq,
+        // Absolute, cursor-independent truth (OP-15) — never omit these.
+        "open": open_ids.len(),
+        "open_ids": open_ids,
+        "oldest_open_asked_at": store.oldest_open_asked_at(),
+        "served_at": now_millis(),
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -694,6 +715,100 @@ mod pairing_route_tests {
     #[tokio::test]
     async fn router_builds_without_route_conflict() {
         let _ = build_router(crate::state::AppState::for_test());
+    }
+
+    /// OP-15: `GET /questions` must let a poller tell "nothing is pending" from
+    /// "I could not see you". The delta list alone cannot — a caught-up consumer
+    /// gets `questions: []` whether the store is empty or full — so every response
+    /// carries the ABSOLUTE `open` / `open_ids` / `oldest_open_asked_at` plus a
+    /// `served_at` stamp. Without those fields this test fails on the first
+    /// caught-up poll, which is exactly the state the console was in.
+    #[tokio::test]
+    async fn questions_response_carries_absolute_pending_state_and_freshness() {
+        let state = crate::state::AppState::for_test();
+        let get = |since: u64| {
+            let s = state.clone();
+            async move {
+                questions_since(State(s), Query(QuestionsSinceQuery { since })).await.0
+            }
+        };
+
+        // (a) genuinely empty store.
+        let empty = get(0).await;
+        assert_eq!(empty["open"], 0, "empty store reports 0 pending");
+        assert_eq!(empty["open_ids"].as_array().map(Vec::len), Some(0));
+        assert!(
+            empty["oldest_open_asked_at"].is_null(),
+            "nothing open → no oldest"
+        );
+        let t0 = empty["served_at"].as_i64().expect("served_at is a number");
+        assert!(t0 > 0, "served_at is a real wall-clock stamp");
+
+        // Two pending questions.
+        {
+            let mut store = state.questions.lock().await;
+            store
+                .ask(
+                    "iid", "TESTSHIP", "first pending question",
+                    crate::questions::Severity::High, "", vec![], 1_000,
+                )
+                .expect("ask 1");
+            store
+                .ask(
+                    "iid", "TESTSHIP", "second pending question",
+                    crate::questions::Severity::Routine, "", vec![], 2_000,
+                )
+                .expect("ask 2");
+        }
+
+        // (b) a consumer that is CAUGHT UP gets an empty delta — and must still be
+        // told two questions are pending. This is the incident, in one assertion.
+        let seq = get(0).await["seq"].as_u64().expect("seq");
+        let caught_up = get(seq).await;
+        assert_eq!(
+            caught_up["questions"].as_array().map(Vec::len),
+            Some(0),
+            "caught up → no deltas"
+        );
+        assert_eq!(
+            caught_up["open"], 2,
+            "an empty delta must NOT read as 'nothing pending'"
+        );
+        let ids: Vec<String> = caught_up["open_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["TESTSHIP-q1", "TESTSHIP-q2"], "which ones are pending");
+        assert_eq!(
+            caught_up["oldest_open_asked_at"], 1_000,
+            "age of the oldest pending question, so a consumer can escalate"
+        );
+        assert!(
+            caught_up["served_at"].as_i64().unwrap() >= t0,
+            "served_at advances only on a response the caller actually received"
+        );
+
+        // (c) answering one leaves one pending — the absolute count tracks status,
+        // not merely existence.
+        {
+            let mut store = state.questions.lock().await;
+            store
+                .answer("TESTSHIP-q1", "go ahead", None, "console:test", 3_000)
+                .expect("answer");
+        }
+        let after = get(seq).await;
+        assert_eq!(after["open"], 1, "answered question is no longer pending");
+        assert_eq!(
+            after["oldest_open_asked_at"], 2_000,
+            "oldest-open moves to the remaining question"
+        );
+        assert_eq!(
+            after["questions"].as_array().map(Vec::len),
+            Some(1),
+            "the answer is still delivered as a delta"
+        );
     }
 
     // H7 (S4.3): the double-C-c guard keys off this; it must catch every wire

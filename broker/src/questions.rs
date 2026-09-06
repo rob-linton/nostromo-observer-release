@@ -366,6 +366,17 @@ impl QuestionStore {
         self.questions.iter().filter(|q| q.seq > since).collect()
     }
 
+    /// `asked_at` of the OLDEST still-open question, or `None` when none are open
+    /// (OP-15). Lets a consumer age the backlog and escalate — "a pending question
+    /// can never be missed" needs an answer to "pending since when?".
+    pub fn oldest_open_asked_at(&self) -> Option<i64> {
+        self.questions
+            .iter()
+            .filter(|q| q.status == Status::Open)
+            .map(|q| q.asked_at)
+            .min()
+    }
+
     /// For the XO's `poll_answers` (§9.6.1): every answered-but-unacked record and
     /// every open id, regardless of any cursor, so a cleared/overflowed XO
     /// re-orients each tick.
