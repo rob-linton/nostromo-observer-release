@@ -45,6 +45,10 @@ ALLOW_MISSING_PEERS="${FLAGBRIDGE_ALLOW_MISSING_PEERS:-0}"
 PASS_COUNT=0
 FAIL_COUNT=0
 FAILURES=()
+# Set by pre-flight when the peers store was absent AND the operator accepted a
+# one-time dock loss; read back by post-flight from the snapshot.
+FIRST_DEPLOY=0
+REDOCK=()
 
 c_ok()   { printf '  \033[32mPASS\033[0m  %s\n' "$1"; PASS_COUNT=$((PASS_COUNT + 1)); }
 c_bad()  { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; FAIL_COUNT=$((FAIL_COUNT + 1)); FAILURES+=("$1"); }
@@ -154,6 +158,11 @@ preflight() {
   elif [ "$ALLOW_MISSING_PEERS" = "1" ]; then
     c_ok "$PEERS absent — OVERRIDDEN by FLAGBRIDGE_ALLOW_MISSING_PEERS=1"
     c_info "FIRST DEPLOY ONLY. The dock WILL be lost on this restart; re-dock from the snapshot below."
+    # Recorded in the snapshot so POST-flight can tell an ACCEPTED one-time dock
+    # loss from a genuine regression. Without this it reports "ships LOST" and
+    # tells the operator to ROLL BACK — the wrong action on the one deploy where
+    # losing the dock was agreed in advance.
+    FIRST_DEPLOY=1
   else
     c_bad "$PEERS does not exist — the restart has nothing to restore the dock from"
     c_info "expected once the new binary has run and persisted the store; for a deliberate first deploy set FLAGBRIDGE_ALLOW_MISSING_PEERS=1 and accept the re-dock"
@@ -167,14 +176,17 @@ preflight() {
     ships="$(fleet_snapshot "$jar")"
     if [ -n "$ships" ]; then
       local n; n="$(printf '%s' "$ships" | pyjson 'import json,sys;print(len(json.load(sys.stdin)))')"
-      python3 - "$ships" "$(sha_of "$INSTALLED")" "$(sha_of "$BUILT")" > "$SNAP" <<'PY'
-import json,sys,time,subprocess
+      python3 - "$ships" "$(sha_of "$INSTALLED")" "$(sha_of "$BUILT")" "$FIRST_DEPLOY" > "$SNAP" <<'PY'
+import json,sys,time
 ships=json.loads(sys.argv[1])
 print(json.dumps({
   "captured_at": int(time.time()*1000),
   "captured_at_human": time.strftime("%Y-%m-%d %H:%M:%S%z"),
   "installed_sha256": sys.argv[2],
   "built_sha256": sys.argv[3],
+  # True only when the peers store was ABSENT and the operator explicitly accepted
+  # a one-time dock loss. Post-flight uses it to direct a RE-DOCK, not a rollback.
+  "first_deploy_dock_loss_accepted": sys.argv[4] == "1",
   "ships": ships,
 }, indent=2))
 PY
@@ -225,6 +237,9 @@ postflight() {
     summary postflight; return
   fi
   local pre_ships; pre_ships="$(pyjson 'import json,sys;print(json.dumps(json.load(sys.stdin)["ships"]))' < "$SNAP")"
+  # Did pre-flight record that a one-time dock loss was accepted?
+  FIRST_DEPLOY="$(pyjson 'import json,sys;print(1 if json.load(sys.stdin).get("first_deploy_dock_loss_accepted") else 0)' < "$SNAP")"
+  [ "$FIRST_DEPLOY" = "1" ] && c_info "snapshot records FIRST DEPLOY: a one-time dock loss was accepted in advance"
 
   # Q1 — the service actually came back.
   local waited=0 code=""
@@ -250,6 +265,11 @@ postflight() {
     local lost; lost="$(ships_lost "$pre_ships" "$post_ships")"
     if [ -z "$lost" ]; then
       c_ok "every ship docked before the restart is STILL docked"
+    elif [ "$FIRST_DEPLOY" = "1" ]; then
+      # Agreed in advance: the old binary persisted nothing, so there was no store
+      # to restore. This is a RE-DOCK, not a rollback.
+      c_ok "EXPECTED one-time dock loss (first deploy): $lost — re-dock required, see below"
+      IFS=',' read -r -a REDOCK <<< "$lost"
     else
       c_bad "ships LOST by the restart: $lost"
     fi
@@ -259,7 +279,9 @@ postflight() {
     n_pre="$(printf '%s' "$pre_ships" | pyjson 'import json,sys;print(len(json.load(sys.stdin)))')"
     n_post="$(printf '%s' "$post_ships" | pyjson 'import json,sys;print(len(json.load(sys.stdin)))')"
     unp="$(ships_unpaired "$post_ships")"
-    if [ "${n_post:-0}" -eq 0 ] && [ "${n_pre:-0}" -gt 0 ]; then
+    if [ "${n_post:-0}" -eq 0 ] && [ "${n_pre:-0}" -gt 0 ] && [ "$FIRST_DEPLOY" = "1" ]; then
+      c_info "fleet empty as expected on the first deploy — nothing to authenticate until the re-dock"
+    elif [ "${n_post:-0}" -eq 0 ] && [ "${n_pre:-0}" -gt 0 ]; then
       c_bad "the fleet is EMPTY after the restart ($n_pre ship(s) before) — the authentication check examined nothing"
     elif [ -z "$unp" ]; then
       c_ok "no ship reports 'unpaired' — all $n_post credential(s) still authenticate"
@@ -291,7 +313,7 @@ PY
       fi
     done
     # Same trap: a loop over zero ships proves nothing and must not pass silently.
-    if [ "$n_scoped" -eq 0 ] && [ "${n_pre:-0}" -gt 0 ]; then
+    if [ "$n_scoped" -eq 0 ] && [ "${n_pre:-0}" -gt 0 ] && [ "$FIRST_DEPLOY" != "1" ]; then
       c_bad "per-ship pairing proof examined 0 ships though $n_pre were docked before the restart"
     fi
 
@@ -450,6 +472,36 @@ RECOVERY — the deploy did NOT verify. Do these in order.
 EOF
 }
 
+redock_block() {
+  cat <<EOF
+
+------------------------------------------------------------------
+RE-DOCK REQUIRED — ONCE, and never again after this
+------------------------------------------------------------------
+The console that was running before this deploy persisted NOTHING: it predates
+the peers.json store, so there was no dock to restore and no replay was even
+attempted. This is the accepted one-time cost recorded at pre-flight.
+
+From now on the dock survives restarts: this build writes both
+  $PEERS        (the docked ships)
+  $CONSOLE_HOME/client-id   (the console identity the ship binds to)
+
+Re-dock each ship below ONCE. Mint the code ON THE SHIP, never on the console:
+EOF
+  for s in "${REDOCK[@]}"; do
+    [ -n "$s" ] && printf '     %s\n' "$s"
+  done
+  cat <<EOF
+
+     ship\$   bash bin/nostromo-dock.sh
+     console: DOCK screen -> paste the code -> check the fingerprint words match
+
+Then confirm it stuck, and that it now survives a restart:
+     bash ${BASH_SOURCE[0]} preflight     # expect SAFE TO DEPLOY (peers.json now exists)
+------------------------------------------------------------------
+EOF
+}
+
 summary() {
   printf '\n---- %s: %d passed, %d failed ----\n' "$1" "$PASS_COUNT" "$FAIL_COUNT"
   if [ "$FAIL_COUNT" -gt 0 ]; then
@@ -463,7 +515,14 @@ summary() {
   fi
   case "$1" in
     preflight)  printf 'SAFE TO DEPLOY. Snapshot: %s\nAfter the restart run: bash %s postflight\n' "$SNAP" "${BASH_SOURCE[0]}" ;;
-    postflight) printf 'DEPLOY VERIFIED — dock intact, new console served.\n' ;;
+    postflight)
+      if [ "${#REDOCK[@]}" -gt 0 ]; then
+        printf 'DEPLOY VERIFIED — new console served. ONE re-dock outstanding.\n'
+        redock_block
+      else
+        printf 'DEPLOY VERIFIED — dock intact, new console served.\n'
+      fi
+      ;;
     selftest)   printf 'Logic verified. This mode contacts nothing live.\n' ;;
   esac
   exit 0
