@@ -462,6 +462,60 @@ async function answerCheck() {
  *  focus — and, when the page (or the lcars main pane) can scroll, the target lands at the top.
  *  Under crt the rail is hidden by design. Reduced motion is emulated by the runner so the
  *  scroll is instant. Returns findings [{kind:'rail', sel, text, detail}]. */
+// EVERY CAPABILITY MUST BE ON SCREEN, not merely in the DOM.
+//
+// Measured 2026-09-07 against bin/flagbridge-gate.mjs: it defines
+//   const vis = (el) => !!el && el.getClientRects().length > 0;   (line 853)
+// and calls it ZERO times. So all 14 superset matchers and all 8 fidelity matchers assert on
+// elements without ever asking whether they are visible. Proven with a one-line mutation —
+// `.clients-bar{display:none}` makes the connected-clients bar invisible to the operator, and
+// the gate still reports 705/705, superset 14/14 PRESENT, with S11 describing in detail the
+// boxes nobody can see. One CSS line defeats every structural check at once.
+//
+// This is the fourth shape, and the widest: not "the wrong content" but "content the operator
+// cannot see". It is cheap to close — the helper the gate needs already exists there, unused.
+//
+// NOTE — the question-card region (.qcard/.qopts/.qact) is deliberately NOT covered here.
+// cso-w1 is mid-round in exactly that CSS; asserting on it from this side would put two
+// workers in the same rules. It should be added once that work lands.
+function visibilityCheck(ctx) {
+  const out = [];
+  const bad = (sel, detail) => out.push({ kind: 'invisible', sel, text: '', detail });
+  // (capability, selector) — the elements the console's own parity claims rest on.
+  const CAPS = [
+    ['S1 cols', '.cols-ctl'],
+    ['S2 tiles', '#shiptiles'],
+    ['S4 pause', '#pause'],
+    ['S6 zoom', '#shipzoom'],
+    ['S7 fit width', '#fitw'],
+    ['S9 switcher', '#switcher'],
+    ['S11 clients bar', '.clients-bar#clients'],
+    ['S12 link LED', '#shipdot'],
+    ['S13 bus meter', '#drillcascade .barmeter'],
+    ['fleet wall', '#wall'],
+    ['ship card', '.ship'],
+    ['card link badge', '.ship .linkb'],
+    ['sweep pills', '.cmdbar .sw-pill'],
+    ['footer stardate', '.footer .stardate'],
+  ];
+  const seen = (el) => el && el.getClientRects().length > 0;
+  const sized = (el) => { const r = el.getBoundingClientRect(); return r.width >= 1 && r.height >= 1; };
+  let matched = 0;
+  for (const [cap, sel] of CAPS) {
+    const el = document.querySelector(sel);
+    if (!el) continue;            // absent is the SUPERSET check's business, not this one
+    matched += 1;
+    const cs = getComputedStyle(el);
+    if (!seen(el)) bad(sel, `${cap}: in the DOM but NOT RENDERED (display:${cs.display}) — a structural check would certify it`);
+    else if (!sized(el)) bad(sel, `${cap}: rendered at zero size (${Math.round(el.getBoundingClientRect().width)}x${Math.round(el.getBoundingClientRect().height)})`);
+    else if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) bad(sel, `${cap}: visibility:${cs.visibility} opacity:${cs.opacity} — occupies space, shows nothing`);
+  }
+  // Non-vacuity. This check can only speak about selectors that MATCHED; if the markup is
+  // renamed out from under it, it must say so rather than report a clean sweep of nothing.
+  if (matched < 8) bad('(fixture)', `only ${matched}/${CAPS.length} capability selectors matched — this run could not assess visibility (markup renamed?)`);
+  return out;
+}
+
 // THE SILENT-SHIP CLOCK — a DOM assertion, deliberately not a source grep.
 //
 // #395 established that a grep-level test cannot see a gutted renderer: a string inside dead
@@ -691,6 +745,9 @@ async function main() {
           for (const f of rail) all.push({ ...f, tier: `${theme}/${width}/${state}` });
           findings.push(...rail);
           // the silent-ship clock, asserted in the DOM (see silenceCheck)
+          const vis = await evalIn(browser, S, `(${visibilityCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
+          for (const f of vis) all.push({ ...f, tier: `${theme}/${width}/${state}` });
+          findings.push(...vis);
           const silence = await evalIn(browser, S, `(${silenceCheck.toString()})(${JSON.stringify({ width, theme, state })})`);
           for (const f of silence) all.push({ ...f, tier: `${theme}/${width}/${state}` });
           findings.push(...silence);
