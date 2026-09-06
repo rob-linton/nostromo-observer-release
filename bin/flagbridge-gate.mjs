@@ -747,7 +747,28 @@ function overflowScript(ctx) {
   counts.clipped -= probeHits.length;
   probe.remove();
 
-  return { counts, offenders: off, scanned: els.length - 1, sweep_h, min_font_px, min_font_el, selftest, regions };
+  // DOES THE PAGE ITSELF FIT THE WINDOW. Every other measurement in this file is
+  // about clipping WITHIN an element — a child overrunning its parent, text past a
+  // padding edge. None of them look at the page as a whole, so a layout that
+  // simply runs off the bottom of the viewport produced clipped=0 ellip=0
+  // overrun=0 overlap=0 and reported `ok`. That is what happened at 900px on
+  // 2026-09-07: the operator reported having to scroll, the frame was rendered by
+  // this gate (after-900-empty-lcars.png), and the VERIFY button sat on the
+  // bottom edge with the FLEET INBOX and FLEET LINK panels entirely below the
+  // fold — while this instrument called it clean at every width.
+  //
+  // DO NOT SIMPLIFY THIS TO documentElement ALONE. `documentElement.scrollHeight`
+  // and `body.scrollHeight` DISAGREE under some margin-collapsing and
+  // absolute-positioning arrangements, and whichever one you drop is the one that
+  // will be larger on the broken case — which makes the check pass on exactly the
+  // layout it exists to catch. The question is whether ANY of the page extends
+  // past the fold, so take the larger and record BOTH in the evidence.
+  const doc_sh = document.documentElement.scrollHeight;
+  const body_sh = document.body ? document.body.scrollHeight : 0;
+  const page_h = Math.max(doc_sh, body_sh);
+  const page_fit = { page_h, doc_sh, body_sh, ih, over: Math.max(0, page_h - ih) };
+
+  return { counts, offenders: off, scanned: els.length - 1, sweep_h, min_font_px, min_font_el, selftest, regions, page_fit };
 }
 
 /** Login-page fit checks (#333): wordmark never clipped, password input + Show/Hide toggle
@@ -1277,6 +1298,26 @@ function overflowChecks(o, width, page, theme, state) {
         ? required.map((r) => `${r}=${o.regions[r]}`).join(' ')
         : `NOT MEASURED: ${empty.join(', ')} — the scan covered no element in ${empty.length === 1 ? 'that region' : 'those regions'}, so a clean overflow verdict does not cover ${empty.length === 1 ? 'it' : 'them'} (${required.map((r) => `${r}=${o.regions[r]}`).join(' ')})`,
     );
+  }
+  // The measured numbers go in the detail, not just a verdict: "page_fits_viewport
+  // failed" cannot be argued with later, whereas "scrollHeight=1487 innerHeight=1050
+  // overflow=437px" can be checked by anyone against a render.
+  //
+  // The tolerance is 1px for sub-pixel rounding ONLY. It is deliberately not a
+  // "reasonable" allowance: an allowance large enough to be comfortable is large
+  // enough to hide a control sitting on the fold, which is the defect.
+  if (o.page_fit) {
+    const f = o.page_fit;
+    add(
+      `${p}_page_fits_viewport`,
+      f.over <= 1,
+      `scrollHeight=${Math.round(f.page_h)} innerHeight=${Math.round(f.ih)} overflow=${Math.round(f.over)}px`
+        + (f.over > 1 ? ' — the page runs past the fold; content below it is unreachable without scrolling' : ''),
+    );
+  } else {
+    // A missing measurement is a FAILURE, not a silent skip: "could not measure"
+    // and "fits" must never read the same.
+    add(`${p}_page_fits_viewport`, false, 'page_fit was not measured — the check did not run, which is not a pass');
   }
   add(`${p}_clipped`, o.counts.clipped === 0, `${o.counts.clipped} of ${o.scanned} scanned`);
   add(`${p}_ellipsized_no_title`, o.counts.ellipsized_no_title === 0, `${o.counts.ellipsized_no_title}`);
