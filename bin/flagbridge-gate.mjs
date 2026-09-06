@@ -91,6 +91,7 @@ const MAX_OFFENDERS = 10;
 // Non-vacuity: every group's matcher is first run against a PROBE built from the mockup's
 // own markup and must MATCH there. A matcher that cannot recognise the design it was
 // derived from is broken, and says so loudly instead of silently passing production.
+const SUPERSET_WIDTHS = [1680, 390];
 const MOCKUP = resolve(REPO, 'PLANS/nostromo-flag-bridge/design/flag-bridge-console-lcars-mockup.html');
 
 // Tracked-but-tagged checks. A tag names a check that FAILS today for a KNOWN, scheduled
@@ -680,6 +681,277 @@ function loginChecksScript() {
   return out;
 }
 
+/** SUPERSET PARITY (OP-13: "the flag bridge must be a SUPERSET of the original nostromo
+ *  bridge"). `bridge/viewer/` is the source of truth: this reads the OLD bridge's own markup
+ *  and its JS builders, and every capability below carries the anchor it was derived from.
+ *  Throws if an anchor moved — a capability that cannot be located must stop the run, never
+ *  silently pass. Also records whether each cited function is actually WIRED in the bridge
+ *  (call sites > 0): a defined-but-never-called function is not a capability to be a
+ *  superset of, and is reported `bridge_unwired` rather than demanded of the console. */
+function readBridgeFixtures() {
+  const idxPath = resolve(REPO, 'bridge/viewer/index.html');
+  const appPath = resolve(REPO, 'bridge/viewer/assets/app.js');
+  for (const p of [idxPath, appPath]) if (!existsSync(p)) throw new Error(`old bridge not found at ${p} — superset parity cannot be derived`);
+  const idx = readFileSync(idxPath, 'utf8');
+  const app = readFileSync(appPath, 'utf8');
+  const lineOf = (src, re) => {
+    const m = src.match(re);
+    if (!m) return null;
+    return src.slice(0, m.index).split('\n').length;
+  };
+  const cut = (name, startRe, endStr) => {
+    const m = idx.match(startRe);
+    if (!m) throw new Error(`bridge fixture '${name}': start anchor ${startRe} not found in index.html`);
+    const to = idx.indexOf(endStr, m.index);
+    if (to < 0) throw new Error(`bridge fixture '${name}': end anchor ${JSON.stringify(endStr)} not found`);
+    return idx.slice(m.index, to + endStr.length);
+  };
+  // Static markup straight out of the bridge.
+  const fx = {
+    topbar: cut('topbar', /<div class="topbar">/, '</div>\n\n'),
+    focusArea: cut('focusArea', /<section class="focus-area">/, '</section>'),
+    dockKeys: cut('dockKeys', /<div class="keys qk-row pty-only">/, '</div>'),
+    busMeter: cut('busMeter', /<div class="bus-meter">/, '</div>'),
+    clientsBar: cut('clientsBar', /<div class="clients-bar" id="clients">/, '</div>'),
+  };
+  // Runtime-built DOM, derived from the bridge's own builders (empty in the static file):
+  // ensurePane() builds .tile > .tile-head(.sdot .label .role .stat .zoom) + .tile-body >
+  // .term-wrap (xterm's term.open then inserts .xterm); it also pushes a .chip into
+  // #switcher. renderClients() fills .clients-bar with .lbl + .client-box entries.
+  const tile = (id) =>
+    `<div class="tile"><div class="tile-head"><span class="sdot"></span><span class="label">${id}</span>` +
+    `<span class="role"></span><span class="stat"></span><span class="zoom" title="zoom">⛶</span></div>` +
+    `<div class="tile-body"><div class="term-wrap"><div class="xterm"></div></div></div></div>`;
+  fx.grid = `<main class="grid" id="grid">${tile('ctl')}${tile('w1')}</main>`;
+  fx.switcher = `<nav class="switcher" id="switcher"><div class="chip"><span class="sdot"></span><span class="ctext">ctl</span></div><div class="chip"><span class="sdot"></span><span class="ctext">w1</span></div></nav>`;
+  fx.clients = `<div class="clients-bar" id="clients"><span class="lbl">VIEWERS</span><span class="client-box">192.0.2.105<span class="cnt">×2</span></span></div>`;
+  // ndjEventToLines()'s readable transcript shape (the S14 reference), plus the raw NDJSON
+  // it exists to prevent — the matcher must accept the former and reject the latter.
+  fx.headlessLines = '[init] session=abc123 model=Opus 4.8\n▸ rebased onto origin/main; re-running the gate.\n  ⚙ Bash\n  ↳ tool_result\n▸ 5/6 DoD green — the classifier floor holds.\n';
+  fx.headlessRaw = '{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]},"session_id":"abc"}\n{"type":"result","is_error":false}\n';
+
+  // Per-capability anchors + wiring status, carried into verdict.json.
+  const fn = (name) => {
+    const line = lineOf(app, new RegExp(`^(?:function |const )${name}\\b`, 'm'));
+    if (line === null) throw new Error(`bridge anchor '${name}' not found in app.js — superset capability cannot be derived`);
+    const refs = (app.match(new RegExp(`\\b${name}\\b`, 'g')) || []).length;
+    return { name, line, call_sites: refs - 1, wired: refs - 1 > 0 };
+  };
+  fx.anchors = {
+    S1: { markup: 'index.html .cols-ctl [data-cols]', fn: fn('setGridCols') },
+    S2: { markup: 'index.html main.grid#grid', fn: fn('ensurePane'), fn2: fn('layoutGrid') },
+    S3: { markup: 'index.html #tobottom', fn: fn('focusToLive') },
+    S4: { markup: 'index.html #pause', fn: fn('setPaused') },
+    S5: { markup: 'index.html #back/.focus-stage', fn: fn('focusPane'), fn2: fn('backToGrid') },
+    S6: { markup: 'index.html #zoomin/#zoomout', fn: fn('zoomFocus') },
+    S7: { markup: 'index.html #fitw', fn: fn('fitFocusWidth') },
+    // S8: anchor on the ENTRY POINT. `cyclePane` appears wired because `nextPane`/`prevPane`
+    // call it — but nothing calls THOSE, so the whole cluster is unreachable in the bridge.
+    S8: { markup: '(none — keyboard/JS only)', fn: fn('nextPane'), fn2: fn('prevPane'), fn3: fn('cyclePane') },
+    S9: { markup: 'index.html nav.switcher#switcher', fn: fn('ensurePane') },
+    S10: { markup: 'index.html .keys.qk-row.pty-only [data-char]', fn: null },
+    S11: { markup: 'index.html .clients-bar#clients', fn: fn('renderClients') },
+    S12: { markup: 'index.html .link-led#led/#ledtext', fn: null },
+    S13: { markup: 'index.html .bus-meter/#bus-fill', fn: fn('updateBusMeter') },
+    S14: { markup: '(runtime transcript)', fn: fn('ndjEventToLines'), fn2: fn('writeHeadless') },
+    S15: { markup: 'index.html viewport meta', fn: fn('isPhone') },
+  };
+  return fx;
+}
+
+/** SUPERSET-PARITY matchers (OP-13), evaluated in-page. Same discipline as the fidelity
+ *  group: every matcher runs FIRST against a probe built from the OLD BRIDGE's own markup
+ *  (must match) and then against the live console (the verdict). Matchers assert the
+ *  CAPABILITY, not the bridge's exact class names — the console may express it in its own
+ *  idiom — but each is anchored to the bridge fragment it was derived from. */
+function supersetScript(ctx) {
+  const { fixtures, width } = ctx;
+  const q = (root, sel) => Array.from(root.querySelectorAll(sel));
+  const txt = (el) => (el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '');
+  const vis = (el) => !!el && el.getClientRects().length > 0;
+  // Every control-ish element with its accessible-ish label, for idiom-tolerant matching.
+  const controls = (root) =>
+    q(root, 'button,select,a,[role="button"],[data-cols],[data-char],[data-key],input[type="radio"]').map((el) => ({
+      el,
+      t: (txt(el) + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.id || '') + ' ' + (el.className && el.className.baseVal === undefined ? el.className : '')).toLowerCase(),
+    }));
+  const anyCtl = (root, re) => controls(root).filter((c) => re.test(c.t));
+  const termCount = (root) => new Set([...q(root, '.xterm'), ...q(root, '.term-wrap'), ...q(root, '[id$="term"],[class*="terminal"]')].map((e) => e.closest('.tile,.term-wrap,[id$="term"]') || e)).size;
+
+  const M = {
+    // S1 — COLS 1|2|3|4 (bridge .cols-ctl [data-cols], setGridCols)
+    S1_cols: (root) => {
+      const byData = new Set(q(root, '[data-cols]').map((e) => e.dataset.cols));
+      const wanted = ['1', '2', '3', '4'];
+      if (wanted.every((n) => byData.has(n))) return { pass: true, detail: `[data-cols] offers ${[...byData].sort().join('|')}` };
+      const sel = q(root, 'select').find((s) => /col/i.test(s.id + ' ' + (s.getAttribute('aria-label') || '')) && wanted.every((n) => q(s, 'option').some((o) => o.value === n || txt(o) === n)));
+      return { pass: !!sel, detail: sel ? 'select offers 1|2|3|4' : `no 1|2|3|4 column control (found data-cols: ${[...byData].join('|') || 'none'})` };
+    },
+    // S2 — one LIVE terminal per crew pane, all at once (bridge ensurePane/layoutGrid)
+    S2_multi_pane_grid: (root) => {
+      const terms = termCount(root);
+      const panes = Math.max(q(root, '.tile').length, q(root, '.crew').length, q(root, '[data-pane]').length);
+      if (!panes) return { pass: false, detail: 'no panes found in this root' };
+      return { pass: terms >= panes && panes >= 2, detail: `${terms} live terminal(s) for ${panes} pane(s)` + (terms < panes ? ' — a single-terminal selector is NOT the grid' : '') };
+    },
+    // S3 — autoscroll / follow-live (bridge #tobottom, focusToLive)
+    S3_autoscroll: (root) => {
+      const c = anyCtl(root, /tobottom|follow|live|⤓|⏬|scroll.*bottom|bottom.*live/);
+      return { pass: c.length > 0, detail: c.length ? `follow-live control: "${txt(c[0].el) || c[0].el.id}"` : 'no follow-live / scroll-to-bottom control' };
+    },
+    // S4 — PAUSE output (bridge #pause, setPaused)
+    S4_pause: (root) => {
+      const c = anyCtl(root, /\bpause\b|❚❚|⏸/);
+      return { pass: c.length > 0, detail: c.length ? `pause control: "${txt(c[0].el) || c[0].el.id}"` : 'no pause-output control' };
+    },
+    // S5 — FOCUS one pane + back to grid (bridge focusPane/backToGrid, #back/.focus-stage)
+    S5_focus_back: (root) => {
+      const back = anyCtl(root, /\bback\b|‹ ?grid|< ?grid|to ?grid|grid ?view|all ?panes/);
+      const stage = q(root, '.focus-stage,.focus-area,[class*="focus"]').length > 0;
+      return { pass: back.length > 0 && stage, detail: `back-to-grid=${back.length > 0} focus-stage=${stage}` };
+    },
+    // S6 — ZOOM in/out (bridge #zoomin/#zoomout, zoomFocus)
+    S6_zoom: (root) => {
+      const zin = anyCtl(root, /zoomin|zoom in|a\+|⛶|zoom/);
+      const zout = anyCtl(root, /zoomout|zoom out|a−|a-/);
+      return { pass: zin.length > 0 && zout.length > 0, detail: `zoom-in=${zin.length} zoom-out=${zout.length}` };
+    },
+    // S7 — FIT WIDTH (bridge #fitw, fitFocusWidth)
+    S7_fit_width: (root) => {
+      const c = anyCtl(root, /fitw|fit ?w|fit width/);
+      return { pass: c.length > 0, detail: c.length ? `fit-width control: "${txt(c[0].el) || c[0].el.id}"` : 'no fit-width control' };
+    },
+    // S9 — pane SWITCHER strip (bridge nav.switcher chips; a pane <select> is the same
+    //      capability in another idiom and counts, a single non-selectable label does not)
+    S9_switcher: (root) => {
+      const chips = q(root, '.switcher .chip, nav.switcher > *').filter(vis).length || q(root, '.switcher .chip').length;
+      const sel = q(root, 'select').find((s) => /pane/i.test(s.id + ' ' + (s.getAttribute('aria-label') || '')) && q(s, 'option').length >= 2);
+      return { pass: chips >= 2 || !!sel, detail: chips >= 2 ? `switcher strip with ${chips} pane chips` : sel ? `pane <select> with ${q(sel, 'option').length} options` : 'no pane switcher' };
+    },
+    // S10 — quick-key row into the pty (bridge .keys.qk-row [data-char] 1-9 y n)
+    S10_quick_keys: (root) => {
+      const chars = new Set(q(root, '[data-char]').map((e) => e.dataset.char));
+      const want = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n'];
+      const missing = want.filter((c) => !chars.has(c));
+      if (!chars.size) {
+        const keyish = q(root, '[data-key],.ctlkey').map((e) => e.dataset.key || txt(e));
+        return { pass: false, detail: `no [data-char] quick-key row (other key controls: ${keyish.join(',') || 'none'})` };
+      }
+      return { pass: missing.length === 0, detail: missing.length ? `quick-keys missing: ${missing.join(',')}` : `quick-keys 1-9,y,n present` };
+    },
+    // S11 — connected CLIENTS/viewers bar (bridge .clients-bar, renderClients)
+    S11_clients_bar: (root) => {
+      const bar = root.querySelector('.clients-bar, [class*="client"], [id*="client"], [class*="viewer"], [id*="viewer"]');
+      const boxes = bar ? q(bar, '.client-box, [class*="client"], span').filter((s) => txt(s).length).length : 0;
+      return { pass: !!bar && boxes > 0, detail: bar ? `clients bar with ${boxes} entr(ies)` : 'no connected-clients/viewers bar' };
+    },
+    // S12 — link LED (bridge .link-led/#ledtext)
+    S12_link_led: (root) => {
+      const led = root.querySelector('.link-led, #led, [class*="link-led"]');
+      if (led) return { pass: true, detail: `link LED: "${txt(led)}"` };
+      const alt = q(root, '[class*="led"],[id*="led"],[class*="link"]').find((e) => /link|online|offline|live/i.test(txt(e)) && e.querySelector('.dot,[class*="dot"]'));
+      return { pass: !!alt, detail: alt ? `link indicator: "${txt(alt)}"` : 'no link LED / connection indicator with a status dot' };
+    },
+    // S13 — BUS throughput meter (bridge .bus-meter/#bus-fill, updateBusMeter)
+    S13_bus_meter: (root) => {
+      const m = root.querySelector('.bus-meter, .barmeter, [class*="bus-meter"]');
+      if (m) return { pass: true, detail: `bus meter: "${txt(m).slice(0, 40)}"` };
+      const alt = q(root, '[class*="bus"]').find((e) => e.querySelector('[class*="track"],[class*="fill"],[class*="bg"] i,[class*="seg"]'));
+      return { pass: !!alt, detail: alt ? `bus throughput meter (${alt.className})` : 'no BUS throughput meter (a text log is not a meter)' };
+    },
+    // S14 — headless events rendered as READABLE LINES, never raw NDJSON
+    //      (bridge ndjEventToLines/writeHeadless). Most of this fleet is headless.
+    S14_headless_readable: (root) => {
+      const wells = q(root, '.xterm, .term-wrap, pre, [id$="term"], [class*="transcript"]').filter((e) => txt(e).length > 20);
+      if (!wells.length) return { pass: false, detail: 'no rendered terminal/transcript text to judge' };
+      const raw = wells.filter((e) => /\{"type"\s*:\s*"(assistant|user|result|system)"/.test(txt(e)));
+      const readable = wells.filter((e) => /(^|\s)(▸|⚙|↳|\[init\])/.test(txt(e)));
+      return {
+        pass: raw.length === 0 && readable.length > 0,
+        detail: `${wells.length} text region(s): ${readable.length} readable-line, ${raw.length} raw-NDJSON` + (raw.length ? ' — headless events are NOT being projected' : readable.length ? '' : ' — no readable transcript markers'),
+      };
+    },
+    // S15 — phone / mobile layout (bridge isPhone + viewport meta). Narrow widths only.
+    S15_phone_layout: (root) => {
+      if (width > 430) return { pass: true, detail: `n/a at ${width}px (asserted at ≤430)`, skipped: true };
+      const meta = document.querySelector('meta[name="viewport"]');
+      const dev = document.body.dataset ? document.body.dataset.device : '';
+      const phoneish = /phone|mobile|narrow|compact/i.test(String(dev)) || root.querySelector('[data-device="phone"],[class*="phone"],[class*="mobile"]');
+      return { pass: !!meta && !!phoneish, detail: `viewport-meta=${!!meta} device-adaptation=${dev ? `body[data-device="${dev}"]` : !!phoneish}` };
+    },
+  };
+
+  // Probe roots: the OLD BRIDGE's own markup per capability. A matcher that cannot see the
+  // bridge is broken and must say so rather than judge the console.
+  const F = fixtures;
+  const probeHtml = {
+    S1_cols: F.topbar,
+    S2_multi_pane_grid: F.grid,
+    S3_autoscroll: F.focusArea,
+    S4_pause: F.topbar,
+    S5_focus_back: F.focusArea,
+    S6_zoom: F.focusArea,
+    S7_fit_width: F.focusArea,
+    S9_switcher: F.switcher,
+    S10_quick_keys: F.dockKeys,
+    S11_clients_bar: F.clients,
+    S12_link_led: F.topbar,
+    S13_bus_meter: F.busMeter,
+    S14_headless_readable: `<div class="term-wrap"><pre>${F.headlessLines}</pre></div>`,
+    S15_phone_layout: '<div data-device="phone"></div>',
+  };
+  const probe = document.createElement('div');
+  probe.id = '__supprobe';
+  probe.setAttribute('style', 'position:absolute;left:-99999px;top:0;width:1400px;height:1px;overflow:hidden;pointer-events:none');
+  document.body.appendChild(probe);
+
+  const out = {};
+  for (const [id, match] of Object.entries(M)) {
+    let probeRes = { pass: true, detail: 'no DOM probe (behavioural capability)' };
+    if (probeHtml[id]) {
+      probe.innerHTML = probeHtml[id];
+      try {
+        probeRes = match(probe);
+      } catch (e) {
+        probeRes = { pass: false, detail: `probe threw: ${e.message}` };
+      }
+    }
+    probe.innerHTML = ''; // never let the probe satisfy a live assertion
+    let liveRes;
+    try {
+      liveRes = match(document.body);
+    } catch (e) {
+      liveRes = { pass: false, detail: `live threw: ${e.message}` };
+    }
+    out[id] = { probe_ok: probeRes.pass, probe_detail: probeRes.detail, pass: liveRes.pass, detail: liveRes.detail, skipped: !!liveRes.skipped };
+  }
+  // S14 negative control: raw NDJSON must be REJECTED, else the matcher proves nothing.
+  probe.innerHTML = `<div class="term-wrap"><pre>${F.headlessRaw}</pre></div>`;
+  let neg = { pass: true };
+  try {
+    neg = M.S14_headless_readable(probe);
+  } catch {
+    /* treated as rejected */
+  }
+  out.S14_headless_readable.probe_ok = out.S14_headless_readable.probe_ok && neg.pass === false;
+  if (neg.pass) out.S14_headless_readable.probe_detail += ' — NEGATIVE CONTROL FAILED: raw NDJSON was accepted as readable';
+  probe.remove();
+  return out;
+}
+
+/** Turn a supersetScript result into checks (one per capability + its non-vacuity probe). */
+function supersetChecks(s, bridgeUnwired) {
+  const out = [];
+  for (const [id, r] of Object.entries(s)) {
+    if (!r.probe_ok) out.push({ id: `sup_${id}__probe`, pass: false, detail: `MATCHER BROKEN — did not match the old bridge fixture: ${r.probe_detail}` });
+    if (r.skipped) continue;
+    out.push({ id: `sup_${id}`, pass: r.pass, detail: r.detail });
+  }
+  // A capability the bridge defines but never wires is not a capability to be a superset of.
+  for (const id of bridgeUnwired) out.push({ id: `sup_${id}__bridge_unwired`, pass: true, detail: 'the OLD BRIDGE defines this but never calls it (dead code) — no parity requirement; not counted' });
+  return out;
+}
+
 /** Slice the mockup into the fragments each fidelity group is derived from. Throws if any
  *  anchor is missing — the mockup is the source of truth, so a fixture that cannot be cut
  *  means the design moved and the gate must be re-derived, never silently skipped. */
@@ -882,7 +1154,7 @@ function overflowBlock(o, width) {
 // ---------------------------------------------------------------------------------------
 // 5. The run.
 // ---------------------------------------------------------------------------------------
-async function runGate(chrome, password, fixtures) {
+async function runGate(chrome, password, fixtures, bridge, bridgeUnwired) {
   const port = await freePort();
   const udd = mkdtempSync(join(tmpdir(), 'flagbridge-gate-'));
   let launched = null;
@@ -1046,9 +1318,15 @@ async function runGate(chrome, password, fixtures) {
           if (theme === 'lcars' && state === 'populated') {
             fid = await evalIn(browser, S, `(${fidelityScript.toString()})(${JSON.stringify({ fixtures })})`);
           }
-          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme), ...(fid ? fidelityChecks(fid) : [])], theme);
+          // OP-13 superset parity: needs the populated fleet drilled into a ship; run on
+          // both themes at a desktop width (full affordances) + a phone width (S15).
+          let sup = null;
+          if (state === 'populated' && SUPERSET_WIDTHS.includes(width)) {
+            sup = await evalIn(browser, S, `(${supersetScript.toString()})(${JSON.stringify({ fixtures: bridge, width })})`);
+          }
+          const checks = tagChecks([...layout, ...overflowChecks(o, width, 'console', theme), ...(fid ? fidelityChecks(fid) : []), ...(sup ? supersetChecks(sup, bridgeUnwired) : [])], theme);
           await shot(S, `after-${width}-${state}-${theme}.png`);
-          record({ width, theme, state, drill, checks, overflow: overflowBlock(o, width), fidelity: fid });
+          record({ width, theme, state, drill, checks, overflow: overflowBlock(o, width), fidelity: fid, superset: sup });
         }
       }
       await browser.send('Target.closeTarget', { targetId });
@@ -1069,18 +1347,21 @@ async function main() {
   const password = readPassword(); // never printed
   // Derived from the mockup up-front: a missing/moved anchor must stop the run loudly.
   const fixtures = readMockupFixtures();
+  const bridge = readBridgeFixtures();
+  const bridgeUnwired = Object.entries(bridge.anchors).filter(([, a]) => a.fn && !a.fn.wired).map(([k]) => k);
+  console.log(`flagbridge-gate: OP-13 superset parity from bridge/viewer (${Object.keys(bridge.anchors).length} capabilities` + (bridgeUnwired.length ? `, ${bridgeUnwired.join('/')} UNWIRED in the bridge` : '') + ')');
   console.log(`flagbridge-gate: mockup fixtures cut from ${MOCKUP.replace(REPO + '/', '')} (${fixtures.p_targets.length} P-target annotations)`);
   mkdirSync(OUT, { recursive: true });
 
   let run;
   try {
-    run = await runGate(chrome, password, fixtures);
+    run = await runGate(chrome, password, fixtures, bridge, bridgeUnwired);
   } catch (e) {
     if (!(e instanceof TransientError) && !TRANSIENT_RE.test(String(e.message))) throw e;
     // The console may be mid-restart (a crew deploy). Wait and try once more.
     console.log(`flagbridge-gate: console unreachable (${String(e.message).split('\n')[0].slice(0, 120)}) — waiting 20 s and retrying once`);
     await sleep(20000);
-    run = await runGate(chrome, password, fixtures);
+    run = await runGate(chrome, password, fixtures, bridge, bridgeUnwired);
   }
   const { results, chromeVersion } = run;
 
@@ -1095,7 +1376,7 @@ async function main() {
   summary.tag_vacuous = vacuous;
   summary.hard_failures += vacuous.length;
   const exitCode = summary.hard_failures ? 1 : 0;
-  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, summary, results };
+  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));
@@ -1108,9 +1389,21 @@ async function main() {
       console.log(`  ${x.pass ? 'MATCHES ' : 'RED     '} ${id.padEnd(26)} ${x.detail}${x.probe_ok ? '' : '   [MATCHER BROKEN: ' + x.probe_detail + ']'}`);
     if (fid.matcher_broken.length) console.log(`  !! matcher(s) failed to recognise the mockup: ${fid.matcher_broken.join(', ')}`);
   }
+  const sup = summary.superset;
+  if (sup.checked) {
+    const one = results.find((r) => r.superset);
+    console.log(`\nOP-13 SUPERSET PARITY (vs bridge/viewer; populated + drilled, ${SUPERSET_WIDTHS.join('/')}px):`);
+    for (const [id, x] of Object.entries(one.superset)) {
+      const a = bridge.anchors[id.split('_')[0]] || {};
+      const anch = a.fn ? `${a.fn.name}():${a.fn.line}` : a.markup || '';
+      console.log(`  ${x.pass ? 'PRESENT ' : 'MISSING '} ${id.padEnd(24)} ${String(anch).padEnd(24)} ${x.detail}${x.probe_ok ? '' : '  [MATCHER BROKEN]'}`);
+    }
+    for (const id of bridgeUnwired) console.log(`  n/a      ${id.padEnd(24)} ${'dead code in bridge'.padEnd(24)} defined but never called — no parity requirement`);
+  }
   const ov = summary.overflow;
   console.log(
     `\nflagbridge-gate: ${summary.pass}/${summary.total} checks pass · ${summary.expected_red_failing} expected_red failing · ${summary.hard_failures} HARD failures → exit ${exitCode}` +
+      `\nsuperset: ${sup.checked ? `${sup.missing.length}/${sup.present.length + sup.missing.length} capabilities MISSING (${sup.missing.join(', ') || 'none'})` : 'not run'}` +
       `\nfidelity: ${fid.checked ? `${fid.failing.length} of ${new Set(Object.keys(results.find((r) => r.fidelity).fidelity)).size} groups RED (${fid.failing.join(', ') || 'none'})` : 'not run'}` +
       `\noverflow totals: clipped=${ov.clipped} ellipsized_no_title=${ov.ellipsized_no_title} overrun=${ov.overrun} overlap=${ov.overlap} rail_tight=${ov.rail_tight} sweep_rows_failing=${ov.sweep_rows_failing} min_font_failing=${ov.min_font_failing} selftest_failing=${ov.selftest_failing}`,
   );
@@ -1161,6 +1454,7 @@ function summarize(results) {
   let total = 0, pass = 0, red = 0, hard = 0;
   const overflow = { clipped: 0, ellipsized_no_title: 0, overrun: 0, overlap: 0, rail_tight: 0, sweep_rows_failing: 0, min_font_failing: 0, selftest_failing: 0 };
   const fidelity = { groups: 0, failing: new Set(), matcher_broken: new Set() };
+  const superset = { checked: 0, present: new Set(), missing: new Set(), matcher_broken: new Set() };
   for (const r of results) {
     for (const c of r.checks) {
       total++;
@@ -1177,6 +1471,14 @@ function summarize(results) {
     if (o.sweep_rows_ok === false) overflow.sweep_rows_failing++;
     if (o.min_font_ok === false) overflow.min_font_failing++;
     if (!o.selftest) overflow.selftest_failing++;
+    if (r.superset) {
+      for (const [id, x] of Object.entries(r.superset)) {
+        if (x.skipped) continue;
+        superset.checked++;
+        (x.pass ? superset.present : superset.missing).add(id);
+        if (!x.probe_ok) superset.matcher_broken.add(id);
+      }
+    }
     if (r.fidelity) {
       for (const [id, x] of Object.entries(r.fidelity)) {
         fidelity.groups++;
@@ -1185,7 +1487,7 @@ function summarize(results) {
       }
     }
   }
-  return { total, pass, expected_red_failing: red, hard_failures: hard, overflow, fidelity: { checked: fidelity.groups, failing: [...fidelity.failing].sort(), matcher_broken: [...fidelity.matcher_broken].sort() } };
+  return { total, pass, expected_red_failing: red, hard_failures: hard, overflow, fidelity: { checked: fidelity.groups, failing: [...fidelity.failing].sort(), matcher_broken: [...fidelity.matcher_broken].sort() }, superset: { checked: superset.checked, present: [...superset.present].sort(), missing: [...superset.missing].sort(), matcher_broken: [...superset.matcher_broken].sort() } };
 }
 
 function renderTable(results) {
