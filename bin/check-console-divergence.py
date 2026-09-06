@@ -164,10 +164,73 @@ def assert_glyph_cover(url):
                 "; ".join(uncovered) + " — client-side property: a macOS operator may render it fine")
 
 
+def assert_dock_meta(url):
+    """The dock preview must read `scope … endpoint … pin <words>`.
+
+    Served source puts them in the other order and never labels the phrase:
+      dockMeta.textContent = `endpoint ${...} \u00b7 scope ${...} \u00b7 ${...phrase}`
+    Both halves are literal and checkable, so this is an assertion rather than a relay.
+    """
+    js = fetch(url, "/assets/app.js")
+    if js is None:
+        return None, "served app.js unreachable — cannot measure"
+    m = re.search(r"dockMeta\.textContent\s*=\s*[`'\"]([^`'\"]+)", js)
+    if not m:
+        return None, "no dockMeta assignment in served app.js — cannot locate the subject"
+    tpl = m.group(1)
+    si, ei = tpl.find("scope"), tpl.find("endpoint")
+    order_ok = si != -1 and ei != -1 and si < ei
+    pin_ok = "pin" in tpl.lower()
+    return (order_ok and pin_ok), (
+        f"dock meta template {tpl[:70]!r}: scope-before-endpoint={order_ok}, pin-label={pin_ok}")
+
+
+def assert_dock_code_truncated(url):
+    """The pasted docking code must be shown TRUNCATED, not as a whole live credential."""
+    js = fetch(url, "/assets/app.js")
+    if js is None:
+        return None, "served app.js unreachable — cannot measure"
+    win = "".join(l for l in js.splitlines() if re.search(r"code|nk1", l, re.I))
+    truncated = bool(re.search(r"(slice|substring)\s*\(\s*0", win) and re.search(r"\u2026|\.\.\.", win))
+    return truncated, ("the pasted code is truncated before display" if truncated else
+                       "no truncation on the code path — the whole live credential is rendered")
+
+
+def assert_inbox_cap(url):
+    """The inbox must cap at 5 cards and add a '+N MORE' strip."""
+    js = fetch(url, "/assets/app.js")
+    if js is None:
+        return None, "served app.js unreachable — cannot measure"
+    more = bool(re.search(r"\+?\s*\$\{[^}]+\}\s*MORE|MORE</", js, re.I) or re.search(r"['\"]\s*MORE", js, re.I))
+    cap = bool(re.search(r"slice\(\s*0\s*,\s*5\s*\)", js))
+    return (more and cap), f"inbox cap-at-5={cap}, '+N MORE' strip={more}"
+
+
+def assert_traffic_uniform(url):
+    """TRAFFIC must render uniformly faint — no per-kind emphasis rule."""
+    css = fetch(url, "/index.html", want_console=True) or fetch(url, "/", want_console=True)
+    if css is None:
+        return None, ("served console unreachable, or it returned the LOGIN page — set "
+                      "FLAGBRIDGE_PASS. Refusing to judge CSS in the wrong document.")
+    emph = re.findall(r"\.tlog\s+b\s*\{([^}]*)\}", css)
+    loud = [r for r in emph if re.search(r"font-weight\s*:\s*[5-9]\d\d|bold|color\s*:", r)]
+    return (not loud), ("TRAFFIC renders uniformly — no per-kind emphasis" if not loud else
+                        f"`.tlog b` emphasises the kind: {loud[0].strip()[:60]}")
+
+
 INDEPENDENT = {
     "data-face-not-shipped": assert_data_face,
     "glyph-only-controls-have-no-font-cover": assert_glyph_cover,
+    "dock-meta-order-and-pin-label": assert_dock_meta,
+    "dock-code-shown-in-full": assert_dock_code_truncated,
+    "inbox-cap-plus-n-more": assert_inbox_cap,
+    "traffic-log-kind-emphasis": assert_traffic_uniform,
 }
+# dock-identity-fields-side-by-side stays REPORTED on purpose: whether NICKNAME and ENDPOINT
+# sit in one row is a RENDERED-LAYOUT property. `#dockpreview .verified` is display:flex, but
+# the nickname is emitted outside that block, so deciding it needs a laid-out DOM, not a
+# source read. An assertion that cannot fail for its own reason is not an assertion, and
+# saying so is more useful than a mechanical-looking check that greps for a class name.
 
 
 def main() -> int:
