@@ -30,7 +30,7 @@ test('index.html IS a unified dashboard: command bar + workspace grid + wall + i
 });
 
 test('the fleet wall renders rich ship cards from /api/fleet (name, status, mission, DoD bar, steps/crew)', () => {
-  assert.ok(/function shipCardInner/.test(app), 'app.js builds ship cards');
+  assert.ok(/function shipCardHtml/.test(app), 'app.js builds ship cards (name is an anchor for served_a11y.test.mjs too)');
   assert.ok(/className = `ship \$\{/.test(app), 'cards use the .ship class');
   assert.ok(/class="dodbar"/.test(app) && /class="plan-pill/.test(app), 'card has a DoD bar + plan pill');
   assert.ok(/class="mission"/.test(app) && /class="metrics"/.test(app), 'card shows mission + steps/crew metrics');

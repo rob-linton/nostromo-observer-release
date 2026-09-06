@@ -193,7 +193,7 @@ const GROUPS = [
   ['dark', 'DARK'],
 ];
 
-function shipCardInner(s) {
+function shipCardHtml(s) {
   const hc = s._hc;
   const dark = hc.card === 'dark';
   const pill = planPill(s.plan, dark);
@@ -338,7 +338,7 @@ function renderFleet(data) {
         wallEls.set(id, rec);
       }
       if (rec.hash !== hash) {
-        rec.el.innerHTML = shipCardInner(s);
+        rec.el.innerHTML = shipCardHtml(s);
         rec.hash = hash;
       }
       rec.el.className = `ship ${s._hc.card}${s.identified ? '' : ' unid'}${id === selectedShip ? ' sel' : ''}`;
