@@ -39,6 +39,17 @@ pub struct PersistedPeer {
     /// RFC 3339 of the first successful dock of this record (informational).
     #[serde(default)]
     pub docked_at: Option<String>,
+    /// The console `client_id` this dock's credential is BOUND TO on the ship.
+    ///
+    /// Load-bearing, not informational. The ship binds a Docking Code to the first
+    /// client_id that presents it and refuses every other one thereafter
+    /// (`broker/src/pairing.rs`: `Some(_) => Err(ConsumeError::BoundElsewhere)`). Replaying
+    /// a dock under a different id therefore does not re-dock the ship — it is rejected
+    /// outright. Recording the bound id makes the replay exact even if the console's own
+    /// identity changes. Absent on a record written before this field existed, in which
+    /// case the console's current id is used.
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -99,6 +110,7 @@ mod tests {
             nickname: Some("RIPLEY".into()),
             client_label: None,
             docked_at: Some("2026-09-06T21:30:00+10:00".into()),
+            client_id: Some("flag-console-abc123".into()),
         }
     }
 

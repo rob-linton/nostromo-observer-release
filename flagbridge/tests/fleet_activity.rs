@@ -89,6 +89,7 @@ async fn dock(mgr: &FleetManager, endpoint: String) -> String {
         pin: None,
         nickname: Some("RIPLEY".into()),
         client_label: None,
+        client_id: None,
     })
     .await
     .expect("dock")

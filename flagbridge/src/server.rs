@@ -124,8 +124,18 @@ impl FlagbridgeConfig {
                 p
             }
         };
-        let client_id = std::env::var("FLAGBRIDGE_CLIENT_ID")
-            .unwrap_or_else(|_| format!("flag-console-{}", random_hex(6)));
+        // The console's identity must OUTLIVE the process. The ship binds a Docking Code
+        // to the first client_id that presents it and refuses every other one after that
+        // (`broker/src/pairing.rs`: `Some(_) => Err(ConsumeError::BoundElsewhere)`). A
+        // freshly-generated id on every start therefore means the console can never
+        // re-present a credential it already holds — the durable dock store would restore
+        // perfectly and every re-dock would still be rejected. So: the env wins if set,
+        // else the id is read from `<dir>/client-id`, else generated once and written
+        // there (0600, atomic).
+        let client_id = match std::env::var("FLAGBRIDGE_CLIENT_ID") {
+            Ok(v) if !v.is_empty() => v,
+            _ => stable_client_id(&dir),
+        };
         let slack_ask = std::env::var("FLAGBRIDGE_FLEET_ASK")
             .ok()
             .filter(|s| !s.is_empty());
@@ -782,6 +792,11 @@ impl FleetManager {
                         },
                         nickname: p.nickname.clone(),
                         client_label: p.client_label.clone(),
+                        // Replay under the id the ship bound this credential to. Without
+                        // it the ship answers `cred-bound-elsewhere` and the restored dock
+                        // can never succeed — the store would survive the restart and the
+                        // dock still would not.
+                        client_id: p.client_id.clone(),
                     };
                     match mgr.dock(req).await {
                         Ok(id) => {
@@ -836,7 +851,13 @@ impl FleetManager {
         } else {
             format!("http://{}", req.endpoint)
         };
-        let mut cfg = BridgeConfig::new(&base, self.client_id.clone());
+        // The id this dock will present. A restore replays the id the ship already bound
+        // the credential to; anything else is refused as `cred-bound-elsewhere`.
+        let client_id = req
+            .client_id
+            .clone()
+            .unwrap_or_else(|| self.client_id.clone());
+        let mut cfg = BridgeConfig::new(&base, client_id.clone());
         // The pin is enforced by the TLS handshake (pinned config), not the CertSource.
         cfg.verify_pin = false;
         cfg.pin = pin.clone();
@@ -858,11 +879,12 @@ impl FleetManager {
             nickname: req.nickname.clone(),
             client_label: req.client_label.clone(),
             docked_at: Some(now_rfc3339()),
+            client_id: Some(client_id.clone()),
         };
         let rec = PairingRecord {
             endpoint: req.endpoint.clone(),
             pin,
-            client_id: self.client_id.clone(),
+            client_id: client_id.clone(),
             credential: Secret::new(req.cred_hex),
             colour: None,
             nickname: req.nickname.clone(),
@@ -1846,6 +1868,35 @@ fn summary_age_ms_at(generated_at: &str, now: i64) -> Option<i64> {
     rfc3339_to_ms(generated_at).map(|g| now.saturating_sub(g).max(0))
 }
 
+/// This console's durable identity: `<dir>/client-id`, generated once.
+///
+/// Not cosmetic. Every docked ship has bound this console's credential to this exact
+/// string, and will refuse a different one — so an identity that changes on restart
+/// silently un-docks the whole fleet on the next boot no matter how well the dock records
+/// themselves are persisted. A write failure is logged loudly and falls back to a
+/// per-process id, which still works for THIS run.
+fn stable_client_id(dir: &std::path::Path) -> String {
+    let path = dir.join("client-id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let fresh = format!("flag-console-{}", random_hex(6));
+    match crate::store::write_atomic_0600(&path, fresh.as_bytes()) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), client_id = %fresh, "generated this console's durable identity")
+        }
+        Err(e) => tracing::error!(
+            path = %path.display(),
+            error = %e,
+            "could not persist the console identity — docks made in THIS run will not be restorable after a restart"
+        ),
+    }
+    fresh
+}
+
 /// The current wall-clock time as RFC 3339 (the dock record's `docked_at`).
 fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
@@ -2223,6 +2274,11 @@ pub struct DockRequest {
     pub nickname: Option<String>,
     #[serde(default)]
     pub client_label: Option<String>,
+    /// Present a SPECIFIC console client_id rather than this console's current one.
+    /// Set only by `restore_peers`, replaying a dock under the id its credential is
+    /// already bound to on the ship. A browser never sends it.
+    #[serde(skip)]
+    pub client_id: Option<String>,
 }
 
 // ---- auth (password gate + signed cookie), mirroring bridge/src/auth.rs -------

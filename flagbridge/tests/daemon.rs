@@ -120,6 +120,7 @@ async fn daemon_docks_ingests_a_question_and_routes_an_answer() {
             pin: None,
             nickname: Some("DALLAS".into()),
             client_label: None,
+            client_id: None,
         })
         .await
         .expect("dock");

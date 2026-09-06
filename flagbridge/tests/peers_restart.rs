@@ -134,6 +134,7 @@ async fn a_dock_survives_a_restart_and_an_undock_does_not_come_back() {
             pin: None,
             nickname: Some("RIPLEY-NICK".into()),
             client_label: Some("console-w4".into()),
+            client_id: None,
         })
         .await
         .unwrap();
@@ -283,6 +284,7 @@ async fn a_dock_that_pairs_but_never_identifies_is_refused_and_leaves_no_ghost()
             pin: None,
             nickname: None,
             client_label: None,
+            client_id: None,
         })
         .await
         .expect_err("a ship that never identifies must not dock");
@@ -316,6 +318,7 @@ async fn a_transient_identity_401_right_after_pair_still_docks() {
             pin: None,
             nickname: Some("RIPLEY".into()),
             client_label: None,
+            client_id: None,
         })
         .await
         .expect("a transient 401 must not fail the dock");
@@ -353,6 +356,9 @@ async fn an_unreachable_ship_keeps_its_record_until_explicitly_undocked() {
             nickname: Some("GHOST".into()),
             client_label: None,
             docked_at: None,
+            // A record written before the client_id field existed: the console falls back
+            // to its own current id, which is the documented legacy behaviour.
+            client_id: None,
         },
     );
     store.save(&map).unwrap();

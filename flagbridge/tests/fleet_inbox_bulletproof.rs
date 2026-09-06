@@ -333,6 +333,7 @@ async fn dock(mgr: &FleetManager, endpoint: &str) -> Result<String, String> {
         pin: None,
         nickname: Some("RIPLEY".into()),
         client_label: Some("test".into()),
+        client_id: None,
     })
     .await
 }

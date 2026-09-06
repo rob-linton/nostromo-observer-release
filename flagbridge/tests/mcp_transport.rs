@@ -109,6 +109,7 @@ async fn mcp_over_the_wire_lists_harnesses_and_verb_refuses() {
             pin: None,
             nickname: Some("DALLAS".into()),
             client_label: None,
+            client_id: None,
         })
         .await
         .expect("dock");

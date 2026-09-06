@@ -175,6 +175,7 @@ async fn g8_flag_bridge_end_to_end_over_mcp() {
             pin: None,
             nickname: Some("DALLAS".into()),
             client_label: None,
+            client_id: None,
         })
         .await
         .expect("dock");
