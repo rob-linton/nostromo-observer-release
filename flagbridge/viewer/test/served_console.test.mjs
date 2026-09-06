@@ -194,6 +194,39 @@ test('§3.4b: the rail STOPS are reachable — SETTINGS 88 / LOG OUT 99 are neve
   assert.ok(/height:auto/.test(band[1]) && /align-self:stretch/.test(band[1]), 'the band resets the sticky-column geometry');
 });
 
+test('mockup parity: quiet severity, plain FLAG BRIDGE tag, option labels in the display face', () => {
+  // The controller diffed the served console against
+  // PLANS/nostromo-flag-bridge/design/flag-bridge-console-lcars-mockup.html at 1440 and found
+  // three divergences. These assertions hold the resolution so a later edit cannot drift back.
+
+  // (1) OPTION LABELS take the display face + uppercase, matching the mockup's `.opt .ol`.
+  assert.ok(/\[data-theme="lcars"\] \.qoptlabel\{[^}]*font-family:var\(--font-display\)/.test(html),
+    'option labels use the display face under LCARS');
+  assert.ok(/\[data-theme="lcars"\] \.qoptlabel\{[^}]*text-transform:uppercase/.test(html),
+    'option labels are uppercase under LCARS');
+  // ...and the per-option EFFECT line stays in the body face, as `.opt .od` does in the mockup.
+  assert.ok(!/\[data-theme="lcars"\] \.qopt \.qeff\{[^}]*text-transform:uppercase/.test(html),
+    'the option effect line is NOT uppercased');
+  // (1b) THE QUESTION BODY IS DELIBERATELY LEFT IN SENTENCE CASE. Uppercase removes the
+  // word-shape cues that carry long prose, and the question is what the operator acts on.
+  // If this assertion ever fails, the change is a REGRESSION, not a fidelity fix.
+  assert.ok(!/\.qtext\{[^}]*text-transform:uppercase/.test(html) && !/\[data-theme="lcars"\] \.qtext\{[^}]*text-transform:uppercase/.test(html),
+    'the question headline is never uppercased (readability decision, controller-agreed 2026-09-07)');
+
+  // (2) SEVERITY is quiet inline text — no box competing with the ship tag beside it.
+  const sev = /\n\s*\.sev\{([^}]*)\}/.exec(html);
+  assert.ok(sev, 'the .sev rule is identifiable');
+  assert.ok(!/padding:/.test(sev[1]) && !/border-radius:/.test(sev[1]), 'severity carries no pill box');
+  assert.ok(!/\.sev\.high\{[^}]*(border:|background:)/.test(html), 'the high severity chip has no border or fill');
+  assert.ok(/\.sev\.high\{[^}]*color:var\(--crit\)/.test(html), 'high keeps the crit COLOUR (severity must stay legible)');
+
+  // (3) The FLAG BRIDGE tag is plain tracked text, not a bordered box.
+  const tier = /\n\s*\.wordmark \.tier\{([^}]*)\}/.exec(html);
+  assert.ok(tier, 'the .wordmark .tier rule is identifiable');
+  assert.ok(!/border:/.test(tier[1]) && !/border-radius:/.test(tier[1]), 'the FLAG BRIDGE tag is not boxed');
+  assert.ok(/text-transform:uppercase/.test(tier[1]) && /letter-spacing:/.test(tier[1]), 'it stays tracked uppercase, as the mockup has it');
+});
+
 test('§4: designed empty states — hero with the REAL docking command, single NO-SHIPS chip, drill/inbox/roster empties', () => {
   assert.ok(/function wallEmptyHtml/.test(app) && /class="wall-empty panel welcome"/.test(app), 'the zero-ships hero (the welcome) renders inside #wall');
   assert.ok(/No ships docked/.test(app) && /class="steps reg"/.test(app) && /id="emptydock"/.test(app), 'hero has eyebrow, steps, and the DOCK A SHIP button');

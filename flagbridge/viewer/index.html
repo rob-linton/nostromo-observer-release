@@ -81,7 +81,10 @@
     .wordmark{display:flex;align-items:baseline;gap:10px;white-space:nowrap;min-width:0}
     .wordmark .glyph{color:var(--accent);font-size:20px}
     .wordmark .name{font-weight:700;font-size:17px;letter-spacing:.06em;color:var(--text-primary)}
-    .wordmark .tier{font-size:10px;letter-spacing:.18em;color:var(--text-secondary);border:1px solid var(--edge);padding:2px 7px;border-radius:2px;text-transform:uppercase}
+    /* MOCKUP PARITY: the design sets this as plain tracked text beside the wordmark
+       (`.sweep .tag` — display face, no border, no background). It was a bordered box here,
+       which read as a control rather than a label. */
+    .wordmark .tier{font-size:10px;letter-spacing:.18em;color:var(--text-secondary);text-transform:uppercase;opacity:.85}
     /* chips wrap BETWEEN chips (never inside one) onto a clean second row */
     .fleet-chips{display:flex;align-items:center;gap:16px;flex-wrap:wrap;min-width:0}
     .fleet-chips .chip{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-secondary);white-space:nowrap}
@@ -221,9 +224,13 @@
     .qhdr > *{min-width:0;overflow-wrap:anywhere}
     .qhdr .age{white-space:nowrap}
     .ship-tag{font-size:10px;letter-spacing:.05em;color:var(--text-primary);border:1px solid var(--edge);padding:1px 6px;border-radius:2px}
-    .sev{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:1px 7px;border-radius:2px}
-    .sev.high{color:var(--crit);border:1px solid var(--crit);background:var(--crit-soft)}
-    .sev.routine{color:var(--text-secondary);border:1px solid var(--edge)}
+    /* MOCKUP PARITY: the design's severity is QUIET — tracked uppercase text in the header row
+       with no box (`.qhead .sev`), not a bordered pill competing with the ship tag beside it.
+       The crit colour on `high` is KEPT: the mockup drops it, but colour is the only thing that
+       makes severity legible at a glance, and losing it would trade information for fidelity. */
+    .sev{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase}
+    .sev.high{color:var(--crit)}
+    .sev.routine{color:var(--text-secondary)}
     .qhdr .age{margin-left:auto;color:var(--text-ghost)}
     .qtext{padding:8px 14px 4px;font-size:14.5px;font-weight:600;color:var(--text-primary);line-height:1.4;overflow-wrap:anywhere}
     .qcontext{padding:2px 14px 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6;max-width:64ch;overflow-wrap:anywhere}
@@ -331,7 +338,7 @@
     [data-theme="lcars"] .cmdbar{grid-area:sweep;position:static;background:var(--frame);color:var(--on-accent);border:none;border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);min-height:var(--sweep-h);padding:8px 24px;row-gap:6px}
     [data-theme="lcars"] .cmdbar .wordmark .name,[data-theme="lcars"] .cmdbar .wordmark .glyph{color:var(--on-accent)}
     [data-theme="lcars"] .cmdbar .wordmark .name{font-family:var(--font-display);text-transform:uppercase}
-    [data-theme="lcars"] .cmdbar .wordmark .tier{color:var(--on-accent);border-color:var(--on-accent)}
+    [data-theme="lcars"] .cmdbar .wordmark .tier{color:var(--on-accent);font-family:var(--font-display)}
     [data-theme="lcars"] .cmdbar .chip,[data-theme="lcars"] .cmdbar .chip b{color:var(--on-accent)}
     /* mockup: the sweep chips are display-face uppercase (6 SHIPS · 3 ONLINE · …) */
     [data-theme="lcars"] .cmdbar .chip{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.04em;font-size:13px}
@@ -369,6 +376,13 @@
     [data-theme="lcars"] h2,[data-theme="lcars"] .eyebrow,[data-theme="lcars"] .htitle,[data-theme="lcars"] .ship .call{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.08em;color:var(--accent-3)}
     [data-theme="lcars"] .ship .call{color:var(--text-primary)}
     [data-theme="lcars"] button,[data-theme="lcars"] .qopt{border-radius:var(--radius-pill)}
+    /* MOCKUP PARITY (option labels ONLY). The design sets the option LABEL in the display
+       face, uppercase (`.opt .ol`) and leaves the per-option effect line in the body face
+       (`.opt .od`). The QUESTION BODY is deliberately NOT uppercased: uppercase removes the
+       word-shape cues that carry long prose, and the question is the sentence the operator
+       reads carefully and sometimes acts on irreversibly. Controller agreed 2026-09-07 —
+       do NOT "restore" uppercase on the question headline. */
+    [data-theme="lcars"] .qoptlabel{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.02em;font-size:13px}
     [data-theme="lcars"] #ctlsend,[data-theme="lcars"] .qopts button,[data-theme="lcars"] #dockbtn{background:var(--accent);color:var(--on-accent);border:none}
 
     /* ===== OP-6 P0 — responsive LCARS tiers + rail controls (ux-spec §3.3 / §3.4) ===== */
