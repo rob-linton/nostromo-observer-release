@@ -24,7 +24,7 @@
 //   node flagbridge/viewer/tools/emit-divergences.mjs --round 5 --out <round-dir> [--commit <sha>]
 // Exit: 0 wrote the file · 1 an item's state disagrees with the tree · 2 bad usage / unreadable input.
 
-import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -226,4 +226,39 @@ const payload = {
 
 const dest = join(outDir, 'divergences.json');
 writeFileSync(dest, JSON.stringify(payload, null, 1) + '\n');
+
+// ---- PROVENANCE sidecar (#405's shape) -----------------------------------------------------
+// I3 `ux-render-signoff` signs a render off only if it records WHICH COMMIT it shows. Images
+// alone prove nothing: a PNG on disk cannot say whether it is the merged tree or a worktree the
+// author never pushed. #405 made `overflow-audit.mjs` record it; this does the same for the
+// mockup-parity rounds, including #405's honest part — `dirty`. A render taken over uncommitted
+// edits shows HEAD PLUS something nobody else can reconstruct, so recording the sha alone would
+// let it be read as "this is what <sha> looks like", which is the wrong subject.
+const git = (...a) => {
+  try {
+    return execFileSync('git', ['-C', REPO, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return null;
+  }
+};
+const full = git('rev-parse', 'HEAD');
+const dirty = git('status', '--porcelain');
+const images = readdirSync(outDir).filter((f) => /\.(png|jpe?g|webp)$/i.test(f)).sort();
+const prov = {
+  tool: 'flagbridge/viewer/tools/emit-divergences.mjs',
+  generated_at: payload.generated_at,
+  commit: full,
+  short: full ? full.slice(0, 7) : null,
+  branch: git('rev-parse', '--abbrev-ref', 'HEAD'),
+  dirty: dirty == null ? null : dirty.length > 0,
+  dirty_note: dirty && dirty.length > 0
+    ? 'RENDERED OVER UNCOMMITTED EDITS — these images show HEAD plus changes not in any commit'
+    : null,
+  round,
+  images,
+  note: 'Provenance for the images beside this file. I3 ux-render-signoff reads a commit from a json here.',
+};
+writeFileSync(join(outDir, 'render.json'), JSON.stringify(prov, null, 1) + '\n');
+
 process.stdout.write(`wrote ${dest}\n  open=${payload.open} closed=${payload.closed} by_decision=${payload.by_decision} (commit ${commit})\n`);
+process.stdout.write(`wrote ${join(outDir, 'render.json')}\n  ${images.length} image(s) bound to ${prov.short}${prov.dirty ? ' [DIRTY TREE]' : ''}\n`);
