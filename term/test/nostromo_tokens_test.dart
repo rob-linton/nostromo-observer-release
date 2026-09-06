@@ -47,9 +47,39 @@ void main() {
     });
   });
 
-  group('PR-1 placeholders + resolution', () {
-    test('lcars / dark / light equal crt (nothing renders differently yet)', () {
-      expect(NostromoTokens.lcars, same(NostromoTokens.crt));
+  group('LCARS skin values (OP-4 PR-2 — approved palette)', () {
+    const l = NostromoTokens.lcars;
+    test('lcars is a distinct skin, not the crt placeholder', () {
+      expect(NostromoTokens.lcars, isNot(same(NostromoTokens.crt)));
+    });
+    test('the approved LCARS palette (spec foundations + status hues)', () {
+      expect(l.ground, const Color(0xFF000000)); // pure black, full-bleed
+      expect(l.accent1, const Color(0xFFFF9966)); // orange-peel (active/brand)
+      expect(l.accent2, const Color(0xFFCC99CC)); // lilac
+      expect(l.accent3, const Color(0xFFFFCC66)); // golden-tanoi
+      expect(l.ok, const Color(0xFF99CCFF)); // anakiwa — online (NO green)
+      expect(l.warn, const Color(0xFFFFCC66)); // gold — stale
+      expect(l.crit, const Color(0xFFCC6666)); // red-damask — alert
+      expect(l.offline, const Color(0xFF5A5A6E)); // grey-violet — dark
+      expect(l.text, const Color(0xFFF2E6D8)); // warm near-white
+      expect(l.onAccent, const Color(0xFF000000)); // black-on-pill (authentic)
+    });
+    test('LCARS structure/type: no scanlines, Antonio, role rails', () {
+      expect(l.fxScanlines, isFalse);
+      expect(l.fontDisplay, 'Antonio');
+      expect(l.railXo, const Color(0xFFFF9966)); // XO orange
+      expect(l.railCrew, const Color(0xFF3366CC)); // Crew mariner blue
+    });
+    test('LCARS terminal stays legible (warm fg, black bg, near-standard ANSI)',
+        () {
+      expect(l.terminal.background, const Color(0xFF000000));
+      expect(l.terminal.foreground, const Color(0xFFF6E7C8));
+      expect(l.terminal.red, const Color(0xFFCD3131)); // standard ANSI kept
+    });
+  });
+
+  group('skin resolution + live swap', () {
+    test('dark / light are still placeholders equal to crt', () {
       expect(NostromoTokens.dark, same(NostromoTokens.crt));
       expect(NostromoTokens.light, same(NostromoTokens.crt));
     });
@@ -66,10 +96,24 @@ void main() {
       expect(nostromoTokens, same(NostromoTokens.crt));
     });
 
-    test('setNostromoSkin swaps the active tokens', () {
+    test('setNostromoSkin swaps active tokens + fires the listenable', () {
+      setNostromoSkin(NostromoSkin.crt);
+      var fired = 0;
+      void listener() => fired++;
+      nostromoSkinListenable.addListener(listener);
       setNostromoSkin(NostromoSkin.lcars);
       expect(nostromoSkin, NostromoSkin.lcars);
+      expect(nostromoTokens, same(NostromoTokens.lcars));
+      expect(fired, greaterThanOrEqualTo(1));
+      nostromoSkinListenable.removeListener(listener);
       setNostromoSkin(NostromoSkin.crt); // restore for other tests
+    });
+
+    test('cycleNostromoSkin toggles crt <-> lcars', () {
+      setNostromoSkin(NostromoSkin.crt);
+      expect(cycleNostromoSkin(), NostromoSkin.lcars);
+      expect(nostromoSkin, NostromoSkin.lcars);
+      expect(cycleNostromoSkin(), NostromoSkin.crt);
       expect(nostromoSkin, NostromoSkin.crt);
     });
   });

@@ -31,6 +31,7 @@ import 'src/ui/transcript_view.dart';
 import 'src/ui/mono_font.dart';
 import 'src/ui/theme/nostromo_tokens.dart';
 import 'src/ui/theme/theme_settings.dart';
+import 'src/ui/theme/lcars_chrome.dart';
 
 const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
 
@@ -349,6 +350,17 @@ class FleetSlotsIntent extends Intent {
   const FleetSlotsIntent();
 }
 
+/// Cycle the visual skin crt ↔ lcars (⌘Y · Ctrl+Shift+Y) — OP-4 PR-2.
+class ThemeCycleIntent extends Intent {
+  const ThemeCycleIntent();
+}
+
+/// Toggle the skin and persist the choice. The app root's ValueListenableBuilder
+/// rebuilds MaterialApp with the new tokens, so the whole window re-themes.
+void cycleThemeSkin() {
+  ThemeSettings.save(cycleNostromoSkin());
+}
+
 // Terminal color theme — moved to the token seam (PR-1, OP-4). The CRT skin's
 // `terminal` is the exact same VS-Code-derived palette as before (foreground
 // bumped to pure white for readability), so the terminal renders byte-
@@ -391,17 +403,23 @@ class TermApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'term',
-      debugShowCheckedModeBanner: false,
-      // Carry the active skin's tokens on ThemeData so widgets can also read
-      // them via Theme.of(context).extension<NostromoTokens>() (PR-1, OP-4).
-      theme: ThemeData.dark(useMaterial3: true)
-          .copyWith(extensions: [nostromoTokens]),
-      // B3: a broker-commanded spawn seeds OBSERVER_TERM_SPAWN_* in this
-      // process's env; if present, boot straight into that pane, bypassing the
-      // launch screen. Otherwise the launch screen (which handles A4 autostart).
-      home: _seededSpawnHome() ?? const LaunchScreen(),
+    // Rebuild the whole app when the skin changes (⌘Y / Ctrl+Shift+Y), so a live
+    // theme swap re-themes the window without relaunch (OP-4 PR-2). The chrome
+    // reads the nostromoTokens global, so a top-level rebuild re-resolves it.
+    return ValueListenableBuilder<NostromoSkin>(
+      valueListenable: nostromoSkinListenable,
+      builder: (context, skin, _) => MaterialApp(
+        title: 'term',
+        debugShowCheckedModeBanner: false,
+        // Carry the active skin's tokens on ThemeData so widgets can also read
+        // them via Theme.of(context).extension<NostromoTokens>() (PR-1, OP-4).
+        theme: ThemeData.dark(useMaterial3: true)
+            .copyWith(extensions: [nostromoTokens]),
+        // B3: a broker-commanded spawn seeds OBSERVER_TERM_SPAWN_* in this
+        // process's env; if present, boot straight into that pane, bypassing the
+        // launch screen. Otherwise the launch screen (which handles A4 autostart).
+        home: _seededSpawnHome() ?? const LaunchScreen(),
+      ),
     );
   }
 }
@@ -526,6 +544,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
       shortcuts: {
         appShortcut(LogicalKeyboardKey.keyT): const SpawnAnotherIntent(),
         appShortcut(LogicalKeyboardKey.keyL): const LayoutIntent(),
+        appShortcut(LogicalKeyboardKey.keyY): const ThemeCycleIntent(),
         appShortcut(LogicalKeyboardKey.slash): const HelpIntent(),
       },
       child: Actions(
@@ -539,6 +558,12 @@ class _LaunchScreenState extends State<LaunchScreen> {
           LayoutIntent: CallbackAction<LayoutIntent>(
             onInvoke: (_) {
               _openLayoutPicker();
+              return null;
+            },
+          ),
+          ThemeCycleIntent: CallbackAction<ThemeCycleIntent>(
+            onInvoke: (_) {
+              cycleThemeSkin();
               return null;
             },
           ),
@@ -2189,6 +2214,111 @@ class _TerminalScreenState extends State<TerminalScreen> {
     super.dispose();
   }
 
+  // ---- LCARS skin (OP-4 PR-2) ----------------------------------------------
+  // Built only when nostromoSkin == lcars; the CRT tree below is untouched, so
+  // CRT renders byte-identically. The embedded terminal stays a real terminal.
+
+  /// The terminal (or headless transcript) widget — LCARS pane body.
+  Widget _paneTerminal() => _transcript != null
+      ? TranscriptView(model: _transcript!, label: widget.label)
+      : _wrapTerminalScroll(TerminalView(
+          _terminal,
+          autoResize: !(Platform.isLinux && _forceTallTerminal),
+          controller: _termCtrl,
+          scrollController: _scrollCtrl,
+          autofocus: true,
+          backgroundOpacity: 1.0,
+          padding: const EdgeInsets.all(4),
+          theme: nostromoTokens.terminal,
+          onKeyEvent: _handleTerminalKeyEvent,
+        ));
+
+  /// The NOSTROMO-LINK sidebar — LCARS pane body.
+  Widget _paneSidebar({required bool expanded}) => BusSidebar(
+        model: _busModel,
+        role: widget.role,
+        label: widget.label,
+        expanded: expanded,
+        onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
+        onSwapAccount: (k) => _broker?.swapAccount(k),
+        onSetAccountEnabled: (k, e) => _broker?.setAccountAutoEnabled(k, e),
+        onSetWorkerVisible: (id, v) => _broker?.setPaneVisible(id, v),
+        onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
+        onConfigureSlots: _openFleetSlots,
+        dockingApi: _dockingApi,
+      );
+
+  /// LCARS footer status: distinct hue family + text label (colour-blind safe).
+  (String, Color) _lcarsStatus() {
+    final t = nostromoTokens;
+    if (_held || _paused) return ('HELD', t.warn); // gold
+    final connected = _connState == BrokerConnectionState.connected ||
+        _connState == BrokerConnectionState.reconnected;
+    return connected ? ('ONLINE', t.ok) : ('LINK…', t.offline); // anakiwa / grey-violet
+  }
+
+  /// The rail hints — same set as the CRT _ShortcutBar, plus the skin toggle.
+  List<LcarsRailItem> _lcarsRailHints() => [
+        LcarsRailItem(appShortcutLabel('T'), 'new term'),
+        if (widget.role == Role.worker)
+          LcarsRailItem(appShortcutLabel('P'), 'pause'),
+        LcarsRailItem(
+            appShortcutLabel('B'),
+            switch (_sidebarMode) {
+              _SidebarMode.docked => 'bus full',
+              _SidebarMode.fullscreen => 'bus hide',
+              _SidebarMode.hidden => 'bus dock',
+            }),
+        LcarsRailItem(appShortcutLabel('S'), 'hold'),
+        if (widget.role == Role.controller)
+          LcarsRailItem(appShortcutLabel('K'), 'slots'),
+        LcarsRailItem(appShortcutLabel('L'), 'layouts'),
+        LcarsRailItem(appShortcutLabel('Y'), 'skin'),
+        LcarsRailItem(appShortcutLabel('C'), 'copy'),
+        LcarsRailItem(appShortcutLabel('/'), 'help'),
+        LcarsRailItem(appShortcutLabel('V'), 'paste'),
+      ];
+
+  /// The full-bleed LCARS pane (header sweep + rail + terminal well + footer).
+  Widget _buildLcarsPane() {
+    final content = Stack(
+      fit: StackFit.expand,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.all(2),
+                child: _paneTerminal(),
+              ),
+            ),
+            if (_sidebarMode != _SidebarMode.hidden)
+              SizedBox(
+                width: kSidebarDockedWidth,
+                child: _paneSidebar(expanded: false),
+              ),
+          ],
+        ),
+        if (_sidebarMode == _SidebarMode.fullscreen)
+          Positioned.fill(child: _paneSidebar(expanded: true)),
+      ],
+    );
+    final (statusLabel, statusColor) = _lcarsStatus();
+    return LcarsPaneScaffold(
+      isController: widget.role == Role.controller,
+      callsign: widget.label,
+      subtitle:
+          '${widget.role == Role.controller ? 'XO' : 'CREW'}  ${_connDot()}',
+      directive:
+          _sidebarMode == _SidebarMode.docked ? _activity : null,
+      statusLabel: statusLabel,
+      statusColor: statusColor,
+      held: _held || _paused,
+      hints: _lcarsRailHints(),
+      content: content,
+    );
+  }
+
   Color _borderColor() {
     // Display-only role hue from the token seam. Wire values controller/worker
     // stay FROZEN; crt carries the same hexes as before → byte-identical.
@@ -2279,12 +2409,19 @@ class _TerminalScreenState extends State<TerminalScreen> {
         appShortcut(LogicalKeyboardKey.keyB): const _ToggleSidebarIntent(),
         appShortcut(LogicalKeyboardKey.keyS): const _ToggleHoldIntent(),
         appShortcut(LogicalKeyboardKey.keyL): const LayoutIntent(),
+        appShortcut(LogicalKeyboardKey.keyY): const ThemeCycleIntent(),
         appShortcut(LogicalKeyboardKey.slash): const HelpIntent(),
         if (widget.role == Role.controller)
           appShortcut(LogicalKeyboardKey.keyK): const FleetSlotsIntent(),
       },
       child: Actions(
         actions: {
+          ThemeCycleIntent: CallbackAction<ThemeCycleIntent>(
+            onInvoke: (_) {
+              cycleThemeSkin();
+              return null;
+            },
+          ),
           _TogglePauseIntent: CallbackAction<_TogglePauseIntent>(
             onInvoke: (_) => _togglePauseLocal(),
           ),
@@ -2335,7 +2472,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
         child: Focus(
           autofocus: true,
           child: Scaffold(
-            body: Container(
+            // OP-4 PR-2: the LCARS skin renders a full-bleed Okudagram frame;
+            // every other skin (crt default, dark, light) keeps the existing
+            // chrome UNCHANGED — so CRT is byte-identical.
+            body: nostromoSkin == NostromoSkin.lcars
+                ? _buildLcarsPane()
+                : Container(
               decoration: BoxDecoration(
                 border:
                     Border.all(color: _borderColor(), width: 2),

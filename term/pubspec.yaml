@@ -70,6 +70,17 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  # LCARS display face (OP-4 PR-2). Antonio is the free OFL match for LCARS's
+  # Swiss 911 Ultra Compressed; BUNDLED (not a google_fonts runtime fetch) so an
+  # offline/air-gapped box can't silently fall back to a proportional sans — the
+  # mono_font.dart lesson applied to the display face (design critique). Variable
+  # font (wght 100–700); weights are selected via FontVariation in lcars_chrome.
+  # License: assets/fonts/Antonio-OFL.txt (SIL OFL 1.1).
+  fonts:
+    - family: Antonio
+      fonts:
+        - asset: assets/fonts/Antonio.ttf
+
   # To add assets to your application, add an assets section, like this:
   # assets:
   #   - images/a_dot_burr.jpeg

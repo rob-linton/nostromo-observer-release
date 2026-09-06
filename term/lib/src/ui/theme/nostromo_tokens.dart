@@ -252,11 +252,41 @@ class NostromoTokens extends ThemeExtension<NostromoTokens> {
     railCrew: Color(0xFF3a6ea5), // worker border (was _borderColor worker)
   );
 
-  // Placeholders — equal to crt so nothing renders differently in PR-1.
-  // TODO(OP-4): fill real values in their own PRs.
-  //   lcars → gated on operator sign-off (the LCARS skin PR).
-  //   dark / light → the neutral light/dark PR.
-  static const NostromoTokens lcars = crt;
+  // ── LCARS skin (OP-4 PR-2, operator-approved) ──────────────────────────────
+  // Authentic TNG-LCARS: pure-black ground, warm okudagram palette. Status uses
+  // distinct hue FAMILIES (LCARS has no green): ok/online = anakiwa blue,
+  // accent1/active = orange, warn/stale = gold, offline/dark = grey-violet,
+  // crit/alert = red-damask. Field names/values from the design-spec foundations
+  // (lcars-design-spec.json designs[0]); rails per the operator directive (XO
+  // orange, Crew mariner blue). Display font = Antonio (bundled, pubspec fonts:).
+  static const NostromoTokens lcars = NostromoTokens(
+    ground: Color(0xFF000000), // pure black void (authentic)
+    panel: Color(0xFF111015), // lifted block
+    panel2: Color(0xFF1C1B22), // nested surface / input well
+    frame: Color(0xFFFF9966), // orange-peel — elbow/sweep bars
+    accent1: Color(0xFFFF9966), // orange-peel — primary / active
+    accent2: Color(0xFFCC99CC), // lilac — secondary
+    accent3: Color(0xFFFFCC66), // golden-tanoi — tertiary / gold pills
+    ok: Color(0xFF99CCFF), // anakiwa — online (NO green in LCARS)
+    warn: Color(0xFFFFCC66), // gold — stale / caution
+    crit: Color(0xFFCC6666), // red-damask — alert
+    offline: Color(0xFF5A5A6E), // grey-violet — dark / inactive
+    text: Color(0xFFF2E6D8), // warm near-white
+    textDim: Color(0xFFC89B7B), // muted tanoi
+    textFaint: Color(0xFF7A6B5C), // faint umber
+    onAccent: Color(0xFF000000), // black label ON a filled pill (authentic)
+    radiusPill: 999,
+    radiusPanel: 14,
+    fontDisplay: 'Antonio',
+    fontBody: 'Antonio',
+    fontData: 'Menlo', // tabular/mono chrome stays mono
+    fxScanlines: false, // no CRT overlay under LCARS
+    terminal: _lcarsTerminalTheme,
+    railXo: Color(0xFFFF9966), // XO pane — orange/gold
+    railCrew: Color(0xFF3366CC), // Crew pane — mariner blue
+  );
+
+  // dark / light stay placeholders == crt (their own follow-up PR fills them).
   static const NostromoTokens dark = crt;
   static const NostromoTokens light = crt;
 }
@@ -290,6 +320,36 @@ const TerminalTheme _crtTerminalTheme = TerminalTheme(
   searchHitForeground: Color(0xFF000000),
 );
 
+/// The embedded xterm palette for the LCARS skin — warm near-white on black with
+/// an orange cursor, but the 16 ANSI colours stay NEAR-STANDARD so real tool
+/// output keeps its legibility (design critique: theme only the chrome, never
+/// re-skin the terminal content).
+const TerminalTheme _lcarsTerminalTheme = TerminalTheme(
+  cursor: Color(0xFFFF9933),
+  selection: Color(0x66FF9966),
+  foreground: Color(0xFFF6E7C8), // warm near-white default text
+  background: Color(0xFF000000),
+  black: Color(0xFF000000),
+  red: Color(0xFFCD3131),
+  green: Color(0xFF0DBC79),
+  yellow: Color(0xFFE5E510),
+  blue: Color(0xFF2472C8),
+  magenta: Color(0xFFBC3FBC),
+  cyan: Color(0xFF11A8CD),
+  white: Color(0xFFF6E7C8),
+  brightBlack: Color(0xFF999999),
+  brightRed: Color(0xFFF14C4C),
+  brightGreen: Color(0xFF23D18B),
+  brightYellow: Color(0xFFF5F543),
+  brightBlue: Color(0xFF3B8EEA),
+  brightMagenta: Color(0xFFD670D6),
+  brightCyan: Color(0xFF29B8DB),
+  brightWhite: Color(0xFFFFFFFF),
+  searchHitBackground: Color(0xFFFFCC66),
+  searchHitBackgroundCurrent: Color(0xFFFF9933),
+  searchHitForeground: Color(0xFF000000),
+);
+
 // ── Active-skin resolution ──────────────────────────────────────────────────
 // A process-global holding the active skin's tokens. Default `crt`. Set once at
 // startup from settings/env (see theme_settings.dart). File-local palette
@@ -307,8 +367,27 @@ NostromoTokens get nostromoTokens => _active;
 /// picker/settings can correctly show "lcars selected" though it renders as crt.
 NostromoSkin get nostromoSkin => _activeSkin;
 
-/// Set the active skin (startup + future live swap).
+/// Fires on every skin change so the app can rebuild MaterialApp with the new
+/// tokens (a live swap re-themes the whole window without relaunch). The chrome
+/// reads the [nostromoTokens] global, so a top-level rebuild re-resolves it.
+final ValueNotifier<NostromoSkin> nostromoSkinListenable =
+    ValueNotifier<NostromoSkin>(NostromoSkin.crt);
+
+/// Set the active skin (startup + live swap).
 void setNostromoSkin(NostromoSkin skin) {
   _activeSkin = skin;
   _active = NostromoTokens.of(skin);
+  if (nostromoSkinListenable.value != skin) {
+    nostromoSkinListenable.value = skin;
+  }
+}
+
+/// Toggle the two shipped skins (crt ↔ lcars). dark/light join the cycle when
+/// their own PR fills real values; today they render as crt and are reachable
+/// via the OBSERVER_TERM_THEME env / persisted setting.
+NostromoSkin cycleNostromoSkin() {
+  final next =
+      _activeSkin == NostromoSkin.lcars ? NostromoSkin.crt : NostromoSkin.lcars;
+  setNostromoSkin(next);
+  return next;
 }
