@@ -18,6 +18,16 @@ use std::path::{Path, PathBuf};
 
 use crate::store::{read_json, write_json_atomic_0600};
 
+/// A dock record is only a SHIP if its dock actually bound — i.e. it carries the
+/// `instance_id` the ship reported. A record without one is the OP-11 ghost: an
+/// incomplete dock that becomes a permanent phantom on the wall (`unpaired`, no
+/// id) and masks the real docks as "docked but DARK". `server.rs` refuses to
+/// register one; this is the store's own guard, applied both on load and on save
+/// so neither a legacy file nor a bad in-memory entry can reintroduce it.
+fn is_bound(p: &PersistedPeer) -> bool {
+    !p.instance_id.trim().is_empty()
+}
+
 /// One docked ship, exactly what `/api/dock` needs to re-dock it (a replayable request).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistedPeer {
@@ -79,9 +89,21 @@ impl PeerStore {
     /// Load the records. A missing file is an empty fleet; a malformed file is logged
     /// and treated as empty (boot must never fail on a bad store — the operator re-docks).
     pub fn load(&self) -> Vec<PersistedPeer> {
-        read_json::<PeersFile>(&self.path, "peers.json")
+        let all = read_json::<PeersFile>(&self.path, "peers.json")
             .map(|f| f.peers)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let total = all.len();
+        let kept: Vec<PersistedPeer> = all.into_iter().filter(is_bound).collect();
+        if kept.len() != total {
+            // OP-11: loud, because a pruned record means an older binary (or a
+            // corrupted file) had persisted a dock that never bound.
+            tracing::warn!(
+                path = %self.path.display(),
+                pruned = total - kept.len(),
+                "pruned ghost dock record(s) with no instance_id — a dock that never bound is not a ship"
+            );
+        }
+        kept
     }
 
     /// Atomically replace the file with `peers` (tmp + fsync + rename, mode 0600 — it
@@ -90,7 +112,9 @@ impl PeerStore {
     pub fn save(&self, peers: &BTreeMap<String, PersistedPeer>) -> io::Result<()> {
         let file = PeersFile {
             schema: SCHEMA,
-            peers: peers.values().cloned().collect(),
+            // OP-11: a ghost never reaches the file, so one bad in-memory entry
+            // cannot poison every later boot.
+            peers: peers.values().filter(|p| is_bound(p)).cloned().collect(),
         };
         write_json_atomic_0600(&self.path, &file)
     }
@@ -160,6 +184,57 @@ mod tests {
         let loaded = store.load();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].instance_id, "iid-b");
+    }
+
+    /// OP-11 — the GHOST RECORD. A dock that never bound must leave no trace.
+    ///
+    /// `server.rs` already refuses to REGISTER one (it requires a non-empty
+    /// `instance_id` from a successful identity read), but the store itself
+    /// validated nothing: a record written by an older binary — or a corrupted
+    /// file — was loaded verbatim, keyed under `""`, handed to `restore_peers`,
+    /// and re-dock-retried forever. On the wall it is a permanent phantom with no
+    /// instance_id that reads `unpaired`, and it MASKED every real dock as
+    /// "docked but DARK". The store is the last place that can still let one in,
+    /// so it refuses them on the way in AND on the way out.
+    #[test]
+    fn an_unbound_record_is_never_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PeerStore::new(dir.path());
+        // A legacy file: one genuine dock, one ghost whose dock never bound.
+        let file = format!(
+            r#"{{"schema":{SCHEMA},"peers":[
+                {{"instance_id":"","endpoint":"192.0.2.101:8921","cred_hex":"aa","pin":[]}},
+                {{"instance_id":"iid-real","endpoint":"10.0.0.12:8921","cred_hex":"bb","pin":[]}}
+            ]}}"#
+        );
+        fs::write(store.path(), file).unwrap();
+
+        let loaded = store.load();
+        assert_eq!(
+            loaded.len(),
+            1,
+            "the unbound record must be pruned on load, not re-dock-retried forever"
+        );
+        assert_eq!(loaded[0].instance_id, "iid-real");
+        assert!(
+            !loaded.iter().any(|p| p.instance_id.trim().is_empty()),
+            "no record without an instance_id may reach the fleet"
+        );
+    }
+
+    /// The same guard on the way OUT: nothing can persist a ghost either, so a
+    /// single bad in-memory entry cannot poison the file for every later boot.
+    #[test]
+    fn an_unbound_record_is_never_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PeerStore::new(dir.path());
+        let mut peers = BTreeMap::new();
+        peers.insert(String::new(), peer("", "192.0.2.101:8921"));
+        peers.insert("iid-real".to_string(), peer("iid-real", "10.0.0.12:8921"));
+        store.save(&peers).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.len(), 1, "a ghost must not be written to the store");
+        assert_eq!(loaded[0].instance_id, "iid-real");
     }
 
     #[test]
