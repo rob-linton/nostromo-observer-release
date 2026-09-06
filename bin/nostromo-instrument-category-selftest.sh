@@ -244,6 +244,10 @@ I14="$REPO/bin/nostromo-instrument-category-vocabulary.py"
 LOGDIR="$ROOT/vocab"; mkdir -p "$LOGDIR"
 NOW="$($PY -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).isoformat())')"
 
+# A fixture row must be a VALID row, or every arm built on it reports the fixture's
+# own defects. `master_plan_sha` is mandatory per tick.md, so it belongs here: when
+# the provenance assertion was added, the green control went red on its own fixture
+# rather than on anything under test.
 write_log() {  # $@ = category values, one row each
   : > "$LOGDIR/orchestrator-2026-09-07.jsonl"
   for c in "$@"; do
@@ -251,9 +255,28 @@ write_log() {  # $@ = category values, one row each
 import json,sys
 print(json.dumps({'ts':'$NOW','tick':'t1','pane_id':'p1','label':'w9',
                   'category':sys.argv[1],'action':'none',
+                  'master_plan_sha':'0123456789ab','screen_hash':'abcdef0123456789',
                   'reasoning_summary':'fixture'}))" "$c" >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
   done
 }
+
+# write_rows '<json patch>' ... — one row per patch, each merged over a VALID row.
+write_rows() {
+  : > "$LOGDIR/orchestrator-2026-09-07.jsonl"
+  for patch in "$@"; do
+    "$PY" -c "
+import json,sys
+row={'ts':'$NOW','tick':'t1','pane_id':'p1','label':'w9','category':'idle_prompt',
+     'action':'none','tick_bias_applied':'none','master_plan_sha':'0123456789ab',
+     'screen_hash':'abcdef0123456789','reasoning_summary':'fixture'}
+patch=json.loads(sys.argv[1])
+for k,v in patch.items():
+    if v is None: row.pop(k,None)      # None means ABSENT
+    else: row[k]=v
+print(json.dumps(row))" "$patch" >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
+  done
+}
+i14_has() { grep -qF "$1" "$ROOT/out/category-vocabulary.json" 2>/dev/null; }
 run_i14() {
   rm -f "$ROOT/out/category-vocabulary.json"
   env NOSTROMO_REPORTS_DIR="$LOGDIR" NOSTROMO_INSTRUMENTS_DIR="$ROOT/out" \
@@ -281,6 +304,97 @@ rc="$(run_i14)"
 if [ "$rc" = 1 ] && grep -qF 'busy_stuck' "$ROOT/out/category-vocabulary.json"; then
   ok "I14 mangled variant of a real category -> FAIL (not silently accepted)"
 else bad "I14 accepted a mangled category -> exit $rc: $(v_detail)"; fi
+
+# ---- the 2026-09-07 t347 tick: THREE violations, one field each -------------
+# Only `category` had a check. `action` had none, and `master_plan_sha` was
+# absent on every row of that tick. A row stamped with an invented action drops
+# out of any action-based analysis while still counting toward its denominators
+# — the same defect that made this instrument necessary, one field over.
+
+write_rows '{"action":"hold"}' '{"action":"none"}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "off_vocabulary_action"'; then
+  ok "I14 off-vocabulary ACTION -> FAIL, named: $(v_detail)"
+else bad "I14 missed the invented action -> exit $rc: $(v_detail)"; fi
+
+# GENERICITY: the vocabularies are read from the contract, not hardcoded. If
+# `action` had been special-cased, this second field would be just as unguarded
+# as `action` was — the gap re-created rather than closed.
+write_rows '{"tick_bias_applied":"invented-bias"}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "off_vocabulary_tick_bias_applied"'; then
+  ok "I14 off-vocabulary TICK_BIAS_APPLIED -> FAIL (vocabularies are generic)"
+else bad "I14 missed tick_bias_applied -> exit $rc: $(v_detail)"; fi
+
+# PROVENANCE: absent and empty are DIFFERENT defects and must report differently.
+write_rows '{"master_plan_sha":null}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "provenance_absent"'; then
+  ok "I14 master_plan_sha ABSENT -> FAIL (provenance_absent)"
+else bad "I14 missed an absent master_plan_sha -> exit $rc: $(v_detail)"; fi
+
+# The dangerous one: `""` satisfies any `field in row` test.
+write_rows '{"master_plan_sha":""}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "provenance_empty"'; then
+  ok "I14 master_plan_sha EMPTY -> FAIL (provenance_empty, distinct kind)"
+else bad "I14 missed an EMPTY master_plan_sha -> exit $rc: $(v_detail)"; fi
+
+# ...and prove the two are not collapsed into one verdict.
+write_rows '{"master_plan_sha":null}'
+run_i14 >/dev/null
+if i14_has '"kind": "provenance_empty"'; then
+  bad "absent row reported as EMPTY — the two defects are collapsed"
+else ok "absent is NOT reported as empty (the distinction is real)"; fi
+
+# screen_hash is CONDITIONAL — "present whenever a screen was read" — so absence
+# is legitimate and emptiness is not. A check that flagged both would fire on 90
+# legitimate rows in the live log and be switched off.
+write_rows '{"screen_hash":""}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"field": "screen_hash"'; then
+  ok "I14 EMPTY screen_hash -> FAIL"
+else bad "I14 missed an empty screen_hash -> exit $rc: $(v_detail)"; fi
+
+write_rows '{"screen_hash":null}'
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "MUST-NOT-FLAG: absent screen_hash is legitimate"
+else bad "I14 flagged an absent screen_hash -> exit $rc: $(v_detail)"; fi
+
+# A row that is valid in every field must PASS, or none of the above proves anything.
+write_rows '{}' '{"action":"send_input"}' '{"category":"done","action":"escalate"}'
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "fully valid rows -> PASS: $(v_detail)"
+else bad "I14 flagged a fully valid row -> exit $rc: $(v_detail)"; fi
+
+# GLUED FIELDS — the 2026-08-09 defect, both shapes. 0 across all 1858 live rows,
+# so this is preventive; the arm exists so it stays that way.
+write_rows '{"label":"4d7ba0a6-dc2c-4835-a81d-120493baafc3 w3"}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "glued_field"'; then
+  ok "I14 glued pane_id+label (uuid in label) -> FAIL"
+else bad "I14 missed a glued label -> exit $rc: $(v_detail)"; fi
+
+write_rows '{"pane_id":"01a07700-5e33-76f2-8109-9385d67c940f-w3"}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "glued_field"'; then
+  ok "I14 glued the other way (uuid+suffix in pane_id) -> FAIL"
+else bad "I14 missed a glued pane_id -> exit $rc: $(v_detail)"; fi
+
+# MUST-NOT-FLAG: pane_id='controller' is legitimate on 18 live rows. A rule that
+# demanded a uuid would fire on every one and be switched off.
+write_rows '{"pane_id":"controller","label":"controller"}'
+rc="$(run_i14)"
+if i14_has '"kind": "glued_field"'; then
+  bad "I14 flagged pane_id='controller' as glued — that rule would cry wolf"
+else ok "MUST-NOT-FLAG: pane_id='controller' is not a glued field"; fi
+
+# The CONTRACT itself unreadable is VACUOUS: with no contract every value is
+# trivially valid, which is a manufactured pass.
+write_rows '{"action":"hold"}'
+rc="$(TICK_SKILL_OVERRIDE="$ROOT/no-such-tick.md" run_i14)"
+if [ "$rc" = 2 ]; then ok "unreadable row contract -> VACUOUS (exit 2)"
+else bad "unreadable contract -> exit $rc (expected 2)"; fi
 
 # rows present but none categorised: unmeasurable, must be VACUOUS not green
 : > "$LOGDIR/orchestrator-2026-09-07.jsonl"

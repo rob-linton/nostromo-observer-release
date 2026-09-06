@@ -100,7 +100,7 @@ remedy_for() {
     I7)  echo "re-run the claimed check yourself, then append a receipt row to instruments/reruns.jsonl" ;;
     I8)  echo "write plan_progress_pct as a NUMBER 0-100 in the super-tick row, never prose" ;;
     I9)  echo "reactivate at most 2 panes per tick — stagger the rest to the next tick" ;;
-    I14) echo "use one of the eight categories tick.md Step 5 defines — put the nuance in reasoning_summary, never in a new category value" ;;
+    I14) echo "fix the row the finding NAMES: use tick.md's closed values for that field (category/action/tick_bias_applied), or restore the missing provenance (master_plan_sha every row; screen_hash non-empty whenever one was read). Put nuance in reasoning_summary, never in a new field value" ;;
     I10) echo "resolve the aged escalation, or write an explicit stand-down row in escalations.jsonl" ;;
     I13) echo "give the ship a NAME: re-dock it with a nickname (console-side, no deploy) — or set NOSTROMO_CALLSIGN in its .env and restart its broker" ;;
     I16) echo "OPEN the render AND the design with Read, compare region by region, and write reports/visual-signoff/pr-<N>.json in your OWN words — a count is not a look" ;;

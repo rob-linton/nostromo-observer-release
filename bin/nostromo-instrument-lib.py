@@ -110,6 +110,58 @@ def tick_categories() -> tuple:
     return cats, None
 
 
+ROW_CONTRACT_ANCHOR = '{"ts":"<rfc3339-local>"'
+_CONTRACT_VOCAB = re.compile(r'"(\w+)"\s*:\s*"<([a-z0-9_\-|]+)>"')
+_CONTRACT_FIELD = re.compile(r'"(\w+)"\s*:')
+
+
+def tick_row_contract() -> tuple:
+    """(vocabularies, field_names, error) from tick.md's decision-row schema block.
+
+    The block declares a closed vocabulary inline wherever one exists, as
+    pipe-separated alternatives — `"action":"<send_input|send_control|...>"`. This
+    reads EVERY such field rather than naming one, so a vocabulary added to the
+    schema is validated the day it is written and none can drift from the skill.
+    Today it yields two: `action` and `tick_bias_applied`.
+
+    Why generic: on 2026-09-07 a single bad tick wrote three distinct schema
+    violations and only `category` had a check. Hardcoding `action` here would
+    have fixed exactly that one field and left the next one equally unguarded —
+    the same "one field over" gap, re-created deliberately.
+
+    An unreadable contract is an ERROR, never an empty dict: with no vocabulary
+    every value is trivially valid, which is a manufactured pass.
+    """
+    path = tick_skill_path()
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        return {}, [], f"tick skill unreadable at {path}: {exc}"
+    if ROW_CONTRACT_ANCHOR not in text:
+        return {}, [], f"tick skill has no decision-row schema block ({path})"
+    blk = text[text.index(ROW_CONTRACT_ANCHOR):]
+    end = blk.find("```")
+    if end > 0:
+        blk = blk[:end]
+    vocabs = {
+        f: frozenset(v.split("|"))
+        for f, v in _CONTRACT_VOCAB.findall(blk)
+        if "|" in v
+    }
+    fields = list(dict.fromkeys(_CONTRACT_FIELD.findall(blk)))
+    # Teeth: a partial parse is the dangerous outcome — it yields a plausible but
+    # short contract, so real values become false findings and unparsed fields go
+    # unguarded while the check reports confidently. Two vocabularies and 17
+    # fields exist today.
+    if len(vocabs) < 2 or len(fields) < 10:
+        return {}, [], (
+            f"decision-row schema parsed to {len(vocabs)} vocabular(y/ies) and "
+            f"{len(fields)} field(s) in {path} — the block format has moved and "
+            "the contract is unmeasurable"
+        )
+    return vocabs, fields, None
+
+
 def repo_root() -> pathlib.Path:
     """The repo the instruments live in (override with NOSTROMO_REPO_ROOT)."""
     env = os.environ.get("NOSTROMO_REPO_ROOT")
