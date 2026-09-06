@@ -87,8 +87,24 @@ pub struct UsageConfig {
     pub swap_windows: Vec<String>,
     /// Minimum seconds between swaps (anti-thrash).
     pub swap_cooldown_secs: i64,
-    /// Initial value of the auto-swap toggle. Default false (manual).
+    /// DEFAULT for the auto-swap toggle, used only when `autoswap` is absent.
+    /// False (manual). Settable in the file or via `NOSTROMO_USAGE_AUTOSWAP`.
     pub autoswap_default: bool,
+    /// The EXPLICIT auto-swap setting, written by `POST /usage/autoswap`.
+    ///
+    /// This is the durable half of the toggle and the reason it survives a
+    /// restart. Until 2026-09-07 the POST set only the runtime `AtomicBool`,
+    /// which `state.rs` seeds from `autoswap_default` at startup — so every
+    /// broker restart silently reverted auto-swap to off, with no log line the
+    /// operator would see. The failover the operator had just asked for was
+    /// quietly gone, and the only tell was a panel that read `false` again.
+    ///
+    /// It is `Option<bool>` rather than a plain bool ON PURPOSE: it must be
+    /// possible to distinguish "the operator explicitly set this" from "nobody
+    /// ever touched it". `Some(_)` always beats `autoswap_default`, so an
+    /// explicit runtime choice can never be silently overwritten on a later read
+    /// by a default sitting in the file or the environment.
+    pub autoswap: Option<bool>,
     /// Failover: accounts whose email is in this list are chosen **last** as a
     /// swap target — the selector only picks one when no other eligible account
     /// is available (applies to BOTH the prime and the relieve priorities). Use
@@ -112,6 +128,7 @@ impl Default for UsageConfig {
             swap_windows: vec!["five_hour".into(), "seven_day".into()],
             swap_cooldown_secs: 900,
             autoswap_default: false,
+            autoswap: None,
             prefer_last_emails: Vec::new(),
         }
     }
@@ -144,7 +161,75 @@ impl UsageConfig {
                 cfg.usage_poll_interval_secs = n.max(10);
             }
         }
+        // Env sets the DEFAULT, never the explicit value: a `.env` line is how the
+        // operator says "start this way", while `POST /usage/autoswap` is how they
+        // say "be this way now". If env clobbered `autoswap`, enabling failover at
+        // runtime on a box whose .env said `0` would silently revert on the next
+        // restart — the exact bug this whole change exists to remove.
+        if let Ok(v) = std::env::var("NOSTROMO_USAGE_AUTOSWAP") {
+            cfg.autoswap_default = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
         cfg
+    }
+
+    /// The value the runtime toggle starts at: the explicit setting when one has
+    /// been written, otherwise the default.
+    pub fn effective_autoswap(&self) -> bool {
+        self.autoswap.unwrap_or(self.autoswap_default)
+    }
+
+    /// Persist the auto-swap setting to `usage-config.json`.
+    ///
+    /// A SURGICAL MERGE, not a serialize-and-overwrite. `UsageConfig` is
+    /// `Deserialize`-only and the real file is operator-authored: it carries
+    /// `_comment` keys and hand-tuned fields that no round-trip through this
+    /// struct would preserve. So the file is read as a raw `Value`, exactly one
+    /// key is set, and everything else is written back byte-for-byte — the same
+    /// discipline the hook installer uses on `settings.json`.
+    ///
+    /// Atomic (`.tmp` + rename) so a crash mid-write cannot leave a truncated
+    /// config that `load()` would silently treat as defaults — which would turn
+    /// auto-swap off without anyone noticing, again.
+    pub fn persist_autoswap(enabled: bool) -> anyhow::Result<PathBuf> {
+        let path = Self::path()?;
+        Self::persist_autoswap_at(&path, enabled)?;
+        Ok(path)
+    }
+
+    /// The path-taking half, so tests exercise the REAL merge/atomic-write code
+    /// against a temp dir instead of `~/.nostromo-review-term`. Mutating
+    /// `NOSTROMO_REVIEW_OBSERVER_TERM_DIR` from a test would be process-global and race every
+    /// other test in the binary — and a test that clobbered the operator's live
+    /// `usage-config.json` would destroy hand-tuned settings to prove a point.
+    pub fn persist_autoswap_at(path: &std::path::Path, enabled: bool) -> anyhow::Result<()> {
+        let mut doc: serde_json::Value = match std::fs::read_to_string(path) {
+            Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s)
+                .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", path.display()))?,
+            _ => serde_json::json!({}),
+        };
+        if !doc.is_object() {
+            anyhow::bail!("{} is not a JSON object", path.display());
+        }
+        doc["autoswap"] = serde_json::Value::Bool(enabled);
+
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(&doc)?;
+        std::fs::write(&tmp, body.as_bytes())?;
+        // Keep the operator's own permissions when the file already exists; a
+        // config they made group-readable should not silently change mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o600);
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     fn credential_path(&self) -> PathBuf {
@@ -1538,6 +1623,140 @@ mod tests {
         // Absent field defaults to empty (existing configs stay valid).
         let empty: UsageConfig = serde_json::from_str("{}").unwrap();
         assert!(empty.prefer_last_emails.is_empty());
+        // An untouched install must still start OFF.
+        assert!(!empty.effective_autoswap());
+    }
+
+    /// The SHIPPED example config must actually deserialize. An example that does
+    /// not parse is worse than none: an operator copies it to
+    /// `~/.nostromo-review-term/usage-config.json`, `load()` logs a warning they never
+    /// see and silently falls back to defaults — which for this field means
+    /// failover quietly off, the very failure being fixed here.
+    #[test]
+    fn shipped_example_config_parses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root")
+            .join("usage-config.example.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let cfg: UsageConfig = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("{} does not deserialize: {e}", path.display()));
+        // The example documents both keys; `autoswap: null` must mean "unset",
+        // not "false", or the explicit-beats-default rule would be undermined by
+        // the example itself.
+        assert_eq!(
+            cfg.autoswap, None,
+            "example's `autoswap: null` must be None"
+        );
+        assert!(!cfg.effective_autoswap());
+        // Non-vacuity: prove we parsed the real file and not an empty object.
+        assert!(
+            raw.contains("NOSTROMO_USAGE_AUTOSWAP"),
+            "example must document the env var"
+        );
+        assert_eq!(cfg.swap_cooldown_secs, 900);
+    }
+
+    /// The precedence rule that makes the toggle durable: an EXPLICIT setting
+    /// always beats the default, so a value written by `POST /usage/autoswap`
+    /// cannot be silently overwritten on a later read by a default sitting in the
+    /// file or the environment.
+    #[test]
+    fn effective_autoswap_prefers_explicit_over_default() {
+        let mut cfg = UsageConfig::default();
+
+        // Nobody ever set it -> the default decides. This is the pre-2026-09-07
+        // behaviour and it must be preserved for untouched installs.
+        assert!(!cfg.effective_autoswap(), "default false when unset");
+        cfg.autoswap_default = true;
+        assert!(cfg.effective_autoswap(), "default true when unset");
+
+        // Explicit ON over a default of OFF: the operator enabled failover at
+        // runtime. This is the case that was being lost at every restart.
+        cfg.autoswap_default = false;
+        cfg.autoswap = Some(true);
+        assert!(
+            cfg.effective_autoswap(),
+            "explicit true must beat default false"
+        );
+
+        // Explicit OFF over a default of ON: equally load-bearing. An operator who
+        // turns failover OFF at runtime must not have a `.env` default turn it back
+        // on at the next restart.
+        cfg.autoswap_default = true;
+        cfg.autoswap = Some(false);
+        assert!(
+            !cfg.effective_autoswap(),
+            "explicit false must beat default true"
+        );
+    }
+
+    /// The persisted value must round-trip through the SAME deserializer
+    /// `load()` uses — writing a key nothing reads back would be a toggle that
+    /// still evaporates, just with more ceremony.
+    #[test]
+    fn persist_autoswap_round_trips_and_preserves_operator_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostromo-usage-cfg-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage-config.json");
+
+        // An operator-authored file: comment keys and hand-tuned settings that a
+        // serialize-and-overwrite would destroy (UsageConfig is Deserialize-only,
+        // so a round-trip through the struct cannot reproduce them).
+        std::fs::write(
+            &path,
+            r#"{
+  "_comment": "hand written, must survive",
+  "_comment_prefer_last": "also must survive",
+  "prefer_last_emails": ["account07@example.com"],
+  "swap_threshold_pct": 77
+}"#,
+        )
+        .unwrap();
+
+        UsageConfig::persist_autoswap_at(&path, true).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(doc["autoswap"], serde_json::json!(true));
+        assert_eq!(doc["_comment"], "hand written, must survive");
+        assert_eq!(doc["_comment_prefer_last"], "also must survive");
+        assert_eq!(doc["prefer_last_emails"][0], "account07@example.com");
+        assert_eq!(doc["swap_threshold_pct"], serde_json::json!(77));
+
+        // Round-trip through the real deserializer, and confirm the effective
+        // value is what a restart would seed the AtomicBool with.
+        let cfg: UsageConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(cfg.autoswap, Some(true));
+        assert!(cfg.effective_autoswap(), "a restart would start ON");
+
+        // Toggling back off must also persist, and must not resurrect the default.
+        UsageConfig::persist_autoswap_at(&path, false).unwrap();
+        let cfg: UsageConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.autoswap, Some(false));
+        assert!(!cfg.effective_autoswap(), "a restart would start OFF");
+
+        // No config file at all: create one rather than failing, so a fresh box
+        // can enable failover without hand-authoring a config first.
+        let fresh = dir.join("fresh").join("usage-config.json");
+        UsageConfig::persist_autoswap_at(&fresh, true).unwrap();
+        let cfg: UsageConfig =
+            serde_json::from_str(&std::fs::read_to_string(&fresh).unwrap()).unwrap();
+        assert_eq!(cfg.autoswap, Some(true));
+
+        // No .tmp left behind by the atomic rename.
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "tmp must be renamed away"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

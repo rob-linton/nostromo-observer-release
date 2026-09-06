@@ -130,7 +130,9 @@ impl AppState {
 
         let usage_config = UsageConfig::load();
         let usage_vault = Vault::load();
-        let usage_autoswap = AtomicBool::new(usage_config.autoswap_default);
+        // effective_autoswap(), NOT autoswap_default: the explicit setting written
+        // by POST /usage/autoswap must win here, or the toggle reverts on restart.
+        let usage_autoswap = AtomicBool::new(usage_config.effective_autoswap());
         let usage_http = crate::usage::build_client();
         let slack = crate::slack::Slack::load(&dir);
         let slots = crate::slots::SlotStore::load();

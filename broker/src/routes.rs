@@ -1817,8 +1817,42 @@ async fn usage_autoswap(
     Json(body): Json<AutoswapBody>,
 ) -> Json<Value> {
     state.usage_autoswap.store(body.enabled, Ordering::Relaxed);
+    // Persist, so the setting survives a broker restart. Before 2026-09-07 this
+    // handler set the atomic only and every restart silently reverted auto-swap
+    // to off — the operator enabled failover, saw `true`, and lost it at the next
+    // bounce with no warning.
+    //
+    // A failed write is REPORTED, never swallowed: `persisted: false` plus the
+    // reason is the difference between "this will survive" and "this is on until
+    // the next restart". The toggle still takes effect either way, so a
+    // read-only config directory degrades to the old behaviour rather than
+    // refusing the operator's request outright.
+    let (persisted, persist_error) = match crate::usage::UsageConfig::persist_autoswap(body.enabled)
+    {
+        Ok(path) => {
+            tracing::info!(
+                enabled = body.enabled,
+                path = %path.display(),
+                "usage autoswap persisted"
+            );
+            (true, None)
+        }
+        Err(e) => {
+            tracing::warn!(
+                enabled = body.enabled,
+                error = %e,
+                "usage autoswap set at runtime but NOT persisted — it will revert on restart"
+            );
+            (false, Some(e.to_string()))
+        }
+    };
     crate::usage::broadcast_usage_feed(&state);
-    Json(json!({ "ok": true, "autoswap": body.enabled }))
+    Json(json!({
+        "ok": true,
+        "autoswap": body.enabled,
+        "persisted": persisted,
+        "persist_error": persist_error,
+    }))
 }
 
 // ----- helpers ------------------------------------------------------------
