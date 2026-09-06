@@ -592,6 +592,13 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   assert.ok(/const lbl = approx \? 'Consoles · partial' : 'Consoles';/.test(app), 'S11: a fallback bar is labelled partial, never presented as the ship\'s answer');
   assert.ok(/if \(!model\.youKnown\)/.test(app) && /which is me/.test(app), 'S11: when the ship never named this console, the bar says so rather than guessing a row');
   assert.ok(/\n\s*\.clients-bar \.client-box\.named\{border-style:dashed\}/.test(html) && /\n\s*\.clients-bar \.client-box\.unknown\{border-color:var\(--warn\)/.test(html), 'S11: a named console and an unidentifiable row are visually distinct from a reported client');
+  // …and the renderer must actually ITERATE the model. Measured 2026-09-07: replacing the
+  // loop head with `for (const g of [])` — a renderer that emits the label and zero client
+  // boxes — left every assertion above GREEN (the strings live inside the now-dead loop)
+  // AND left the gate's own sup_S11_clients_bar reporting PRESENT, because its box counter
+  // accepts any non-empty <span> and the label span is one. Pinning the loop head is what
+  // makes this suite able to fail on a gutted capability.
+  assert.ok(/for \(const g of model\.boxes\) \{/.test(app), 'S11: the renderer iterates the grouped model — not a dead loop with the right strings inside it');
   // S14 before any stream: a headless tile shows its own [init] line, replaced by the first snap
   assert.ok(/term\.write\(`\\x1b\[2m \[init\] pane=\$\{sum\.label \|\| sum\.id\} model=/.test(region) && /\$\{sum\.headless \? ' headless' : ''\}/.test(region), 'S14: EVERY tile carries a readable [init] header before its first snap (space-padded: rows glue together in textContent)');
   assert.ok(/return `\\x1b\[2m \[init\] session=/.test(region) && /out \+= `\\x1b\[38;5;79m ▸ /.test(region), 'S14: every projected line keeps a whitespace boundary around its marker');
