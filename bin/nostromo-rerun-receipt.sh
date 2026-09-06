@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
+  printf "%s\n" 'This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.' >&2
+  return 78 2>/dev/null || exit 78
+fi
+
+# nostromo-rerun-receipt — record that somebody INDEPENDENTLY re-ran a green claim.
+#
+# WHY THIS EXISTS. I7 `claim-vs-rerun` has been red all night: green claims get relayed
+# onward and the relay adds authority without adding evidence. CLAUDE.md: "a controller
+# endorsement is NOT a second observation". The fix cannot be "remember to write a receipt" —
+# that is the resolution that keeps failing. This makes a conforming receipt one command.
+#
+# WHAT INDEPENDENCE MEANS HERE, and what it does NOT.
+#
+#   self          `by` is the claimant. Proves NOTHING about the claim — only that the
+#                 claimant can repeat itself. This script REFUSES to record it as
+#                 corroborating; it writes the row marked `self` and exits 3.
+#   reproduced    a DIFFERENT actor ran the SAME command. Establishes the claim is
+#                 reproducible by a second party: it was not fabricated, mistyped, or true
+#                 only in the claimant's dirty working tree. Does NOT establish that the
+#                 command measures the right property.
+#   corroborated  a different actor AND a DIFFERENT ORACLE — a command that tests the same
+#                 property by another route (read the source at HEAD instead of the PR body;
+#                 probe a second instance; ask `gh pr checks` instead of re-running the
+#                 suite). Catches a wrong script, which `reproduced` cannot.
+#
+# THE LIMIT, STATED IN EVERY ROW THIS WRITES. No tier proves the claim is CORRECT. If the
+# underlying check cannot fail, re-running it — by anyone, by any route — reproduces the same
+# wrong green. Two such checks were found in this repo on 2026-09-07 (a superset check that
+# passed when pointed at itself; a matcher satisfied by a ship card). A receipt is evidence
+# that a second party measured the same thing, not that the thing measured is the right one.
+#
+# AND `by` IS SELF-DECLARED. Within one trusted fleet nothing here is cryptographic; a
+# determined claimant could write any name. What IS mechanically recorded is the working
+# tree, the git HEAD, the measured exit status and the output hash — enough that a reviewer
+# can see whether a re-run was genuinely independent rather than take the word for it.
+#
+# RUN THE COMMAND THE CLAIM ACTUALLY MADE. Learned on this tool's first real use: #392
+# claimed "shellcheck -S warning clean"; re-running bare `shellcheck` (default severity,
+# which includes info-level SC2317) exited 1, and the receipt read as "the claim does not
+# reproduce" when w2's claim was true as stated. A receipt that runs a STRICTER command than
+# the one claimed falsely impugns a correct claim — the mirror image of a self-receipt
+# falsely supporting a wrong one. Pass --claimed-cmd to record what was claimed; when it
+# differs from what was run the row is marked `oracle_mismatch` so the exit code is never
+# read as a verdict on the claim as stated.
+#
+# Usage:
+#   bin/nostromo-rerun-receipt.sh --claim-ref '#420' --by w3 --claimed-by w1 \
+#       [--oracle same|different] [--claimed-cmd '<the command the claim stated>'] \
+#       [--note '...'] -- <command> [args...]
+#
+# Exit: the RE-RUN's own exit code (so the caller sees what the check did), except
+#       2 = usage error, 3 = refused (self-receipt: by == claimed-by).
+set -uo pipefail
+
+ORCH="${NOSTROMO_REPORTS_DIR:-$HOME/src/nostromo-observer/reports/orchestrator}"
+LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
+CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --claim-ref)  CLAIM_REF="${2:-}"; shift 2 ;;
+    --by)         BY="${2:-}"; shift 2 ;;
+    --claimed-by) CLAIMED_BY="${2:-}"; shift 2 ;;
+    --oracle)     ORACLE="${2:-}"; shift 2 ;;
+    --note)       NOTE="${2:-}"; shift 2 ;;
+    --claimed-cmd) CLAIMED_CMD="${2:-}"; shift 2 ;;
+    --log)        LOG="${2:-}"; shift 2 ;;
+    --)           shift; break ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$CLAIM_REF" ] || { echo "--claim-ref is required (what claim this re-run is about)" >&2; exit 2; }
+[ -n "$BY" ]        || { echo "--by is required (who ran it)" >&2; exit 2; }
+[ $# -gt 0 ]        || { echo "no command given after --" >&2; exit 2; }
+case "$ORACLE" in same|different) ;; *) echo "--oracle must be same|different" >&2; exit 2 ;; esac
+
+norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
+
+# INDEPENDENCE IS DECIDED BEFORE THE RUN, so a self-re-run cannot be relabelled afterwards.
+INDEPENDENCE="reproduced"
+if [ -n "$CLAIMED_BY" ] && [ "$(norm "$BY")" = "$(norm "$CLAIMED_BY")" ]; then
+  INDEPENDENCE="self"
+elif [ "$ORACLE" = "different" ]; then
+  INDEPENDENCE="corroborated"
+fi
+
+CMD_STR="$*"
+CLONE="$(pwd)"
+HEAD_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+START_MS=$(date +%s%3N)
+OUT_FILE="$(mktemp)"
+
+# Measure the exit status DIRECTLY. Reading it through a pipe reports the LAST command's
+# status — that mistake reported a dirty rustfmt as clean in this repo on 2026-09-06.
+"$@" >"$OUT_FILE" 2>&1
+EXIT_CODE=$?
+
+END_MS=$(date +%s%3N)
+OUT_SHA="$(sha256sum <"$OUT_FILE" | cut -c1-16)"
+OUT_TAIL="$(tail -c 400 "$OUT_FILE")"
+rm -f "$OUT_FILE"
+
+case "$INDEPENDENCE" in
+  self)         PROVES="NOTHING — the claimant re-ran itself; recorded for the record and MUST NOT corroborate" ;;
+  reproduced)   PROVES="the claim is REPRODUCIBLE by a second party (not fabricated, mistyped, or true only in the claimant's tree). Does NOT prove the command measures the right property." ;;
+  corroborated) PROVES="the property holds under an INDEPENDENT oracle, so a wrong script would be caught. Still does NOT prove the property is the right one to measure." ;;
+esac
+
+mkdir -p "$(dirname "$LOG")"
+python3 - "$LOG" "$CLAIM_REF" "$CMD_STR" "$EXIT_CODE" "$BY" "$CLAIMED_BY" \
+             "$INDEPENDENCE" "$ORACLE" "$PROVES" "$NOTE" "$CLONE" "$HEAD_SHA" \
+             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$CLAIMED_CMD" <<'PY'
+import json, sys, datetime
+(log, ref, cmd, code, by, claimed_by, indep, oracle, proves, note,
+ clone, head, t0, t1, out_sha, out_tail, claimed_cmd) = sys.argv[1:18]
+mismatch = bool(claimed_cmd) and claimed_cmd.strip() != cmd.strip()
+row = {
+    "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "claim_ref": ref,
+    "cmd": cmd,
+    "exit_code": int(code),
+    "by": by,
+    "claimed_by": claimed_by or None,
+    "independence": indep,
+    "oracle": oracle,
+    "proves": proves,
+    "limits": "A receipt is evidence that a second party measured the same thing — NOT that "
+              "the thing measured is the right one. A check that cannot fail reproduces its "
+              "own wrong green under any re-run.",
+    "clone": clone,
+    "head_sha": head,
+    "duration_ms": int(t1) - int(t0),
+    "output_sha256": out_sha,
+    "output_tail": out_tail[-400:],
+    "claimed_cmd": claimed_cmd or None,
+    "oracle_mismatch": mismatch,
+    "note": note or None,
+    "written_by": "bin/nostromo-rerun-receipt.sh",
+}
+with open(log, "a") as fh:
+    fh.write(json.dumps(row) + "\n")
+mark = {"self": "REFUSED", "reproduced": "reproduced", "corroborated": "corroborated"}[indep]
+print(f"[receipt] {mark} claim={ref} by={by} exit={code} -> {log}")
+if mismatch:
+    print(f"[receipt] ORACLE MISMATCH: claimed {claimed_cmd!r} but ran {cmd!r}. This exit "
+          f"code is NOT a verdict on the claim as stated.", file=sys.stderr)
+if indep == "self":
+    print("[receipt] by == claimed-by. This does NOT corroborate anything and I7 will not "
+          "count it. Have someone who did not make the claim re-run it.", file=sys.stderr)
+PY
+
+[ "$INDEPENDENCE" = "self" ] && exit 3
+exit "$EXIT_CODE"

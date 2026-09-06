@@ -199,6 +199,29 @@ def _suppression(text_lower: str, start: int, end: int):
     return None
 
 
+def _claimant_from_branch(branch):
+    """`w3/superset-routes-check` -> `w3`; `PR/...` -> `controller`; else None."""
+    if not isinstance(branch, str) or "/" not in branch:
+        return None
+    head = branch.split("/", 1)[0].strip()
+    if not head:
+        return None
+    return "controller" if head.upper() == "PR" else head
+
+
+def _same_actor(a, b) -> bool:
+    """Is the re-runner the claimant? Compared on a normalised alphanumeric form so
+    `w3`, `W3`, `w3 (cso-w3)` and `cso-w3` all collapse together — a receipt must not
+    become independent by being written with different punctuation."""
+    if not a or not b:
+        return False
+    na = re.sub(r"[^a-z0-9]", "", str(a).lower())
+    nb = re.sub(r"[^a-z0-9]", "", str(b).lower())
+    if not na or not nb:
+        return False
+    return na == nb or na.endswith(nb) or nb.endswith(na)
+
+
 def _matched_phrase(text_lower: str):
     """-> (phrase, None) for a real claim, (None, reason) when every occurrence
     was suppressed, or (None, None) when no phrase appears at all."""
@@ -341,7 +364,7 @@ def _pr_claims(now, window_h: float) -> tuple:
     try:
         out = subprocess.run(
             ["gh", "pr", "list", "--state", "merged", "--limit", "80",
-             "--json", "number,title,body,mergedAt,mergeCommit"],
+             "--json", "number,title,body,mergedAt,mergeCommit,headRefName"],
             capture_output=True, text=True, timeout=60,
         )
     except Exception as e:  # noqa: BLE001 — any failure is reported, never swallowed
@@ -356,6 +379,10 @@ def _pr_claims(now, window_h: float) -> tuple:
     claims = []
     cutoff_min = window_h * 60.0
     for pr in prs:
+        # WHO MADE THIS CLAIM. Every PR in this fleet is authored by the same GitHub
+        # account (measured 2026-09-07: 12/12 = review-maintainer), so `author` cannot identify a
+        # claimant and an independence rule built on it would be vacuous. The BRANCH PREFIX
+        # does identify the worker — `w3/...` -> w3, `PR/...` -> the controller.
         num = pr.get("number")
         if not num:
             continue
@@ -377,6 +404,7 @@ def _pr_claims(now, window_h: float) -> tuple:
                 "ts": pr.get("mergedAt") or "",
                 "ts_dt": ts,
                 "label": f"PR #{num}",
+                "claimant": _claimant_from_branch(pr.get("headRefName")),
                 "phrase": phrase,
                 "text": text[:400],
                 "refs": refs,
@@ -486,6 +514,11 @@ def main() -> None:
                 "ts": ts_raw if isinstance(ts_raw, str) else "",
                 "ts_dt": ts,
                 "label": str(label),
+                # For a decision-log claim the claimant IS the row's pane label. Without
+                # this the independence rule silently could not fire on log-sourced claims —
+                # caught by the RED proof, which is why the proof is run before the green
+                # is trusted rather than after.
+                "claimant": str(label) if label and label != "?" else None,
                 "phrase": phrase,
                 "text": text,
                 "refs": _refs_for(row, text),
@@ -544,6 +577,7 @@ def main() -> None:
     # ---- the check ------------------------------------------------------
     findings = []
     linked_refs = set()
+    self_receipts = []
     for c in claims:
         ok = False
         for r in green:
@@ -554,6 +588,18 @@ def main() -> None:
             if c["ts_dt"] is not None:
                 if r["ts"] is None or r["ts"] < c["ts_dt"]:
                     continue  # re-run predates the claim: proves nothing
+            # INDEPENDENCE, ENFORCED. This rule was documented in this file's own header
+            # ("by — who ran it; must NOT be the pane that made the claim") and no code
+            # applied it, so the claimant could corroborate itself and read as green. That
+            # is the same shape as a check that passes when pointed at itself. A re-run by
+            # the claimant proves the claimant can repeat itself; it is not a second
+            # observation, which is the entire point of this instrument.
+            if _same_actor(r.get("by"), c.get("claimant")):
+                self_receipts.append({
+                    "claim": c["label"], "claimant": c.get("claimant"), "by": r.get("by"),
+                    "why": "re-run by the claimant — not a second observation",
+                })
+                continue
             ok = True
             break
         if ok:
@@ -609,6 +655,8 @@ def main() -> None:
         extra += f"; {len(orphans)} orphan receipt(s) match no claim"
     if unusable:
         extra += f"; {len(unusable)} unusable receipt(s)"
+    if self_receipts:
+        extra += f"; {len(self_receipts)} SELF-receipt(s) rejected (claimant re-ran itself)"
     detail = (
         f"{checked} green claims in {window_h}h of {claim_log.name}; "
         f"{len(findings)} lack an independent re-run ({why}){extra}."
@@ -621,6 +669,9 @@ def main() -> None:
         print(f"    orphan receipt refs={o['claim_refs']} by={o['by']} — matches no claim in window")
     for u in unusable[:6]:
         print(f"    unusable receipt refs={u['claim_refs']} — {u['why']}")
+    for sr in self_receipts[:6]:
+        print(f"    SELF-RECEIPT REJECTED {sr['claim']} claimant={sr['claimant']} "
+              f"by={sr['by']} — {sr['why']}")
     lib.emit(
         ident=IDENT,
         slug=SLUG,
