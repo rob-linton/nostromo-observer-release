@@ -208,6 +208,10 @@ struct ShipState {
     identity: Option<Identity>,
     summary: Option<Summary>,
     roster: Vec<PaneSummary>,
+    /// The ship's slot inventory (`GET /api/slots` on its bridge). Refreshed on the same
+    /// authenticated cadence as the summary; a failed or empty read never replaces what we
+    /// hold, so a transient 404 cannot blank a real count.
+    slots: Option<crate::adapter::SlotsView>,
     health: Health,
     /// S11 CONNECTED CLIENTS: the ship's OWN list of everyone attached to its fan-out
     /// (`{t:"clients"}`, frozen flag-wire v1). The bridge registers every WS connection —
@@ -960,6 +964,7 @@ impl FleetManager {
             identity,
             summary: None,
             roster: vec![],
+            slots: None,
             clients: vec![],
             my_client_id: None,
             health: Health::Online {
@@ -1533,6 +1538,9 @@ impl FleetManager {
             "dod": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("dod")).cloned(),
             "steps": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("steps")).cloned(),
             "crew": s.roster.len(),
+            // Slot inventory (`GET /api/slots` on the ship) — the capability the original
+            // bridge had and the flag bridge dropped. `null` until the first poll answers.
+            "slots": crate::fleet::slots_summary(s.slots.as_ref()),
             // What the SHIP says is pending, when its bridge is new enough to tell us —
             // and how far behind the console's own received set is (OP-15 #348).
             "ship_open_questions": s.ship_inbox.as_ref().and_then(|i| i.open),
@@ -2187,6 +2195,13 @@ async fn poll_ship_health(
                 tokio::time::timeout(Duration::from_secs(5), adapter.summary()).await
             {
                 ship.lock().unwrap().summary = Some(fresh);
+            }
+            // Slot inventory on the same cadence, same rule: only a successful read replaces
+            // what we hold. This is the fetch that existed and went nowhere.
+            if let Ok(Ok(Some(slots))) =
+                tokio::time::timeout(Duration::from_secs(5), adapter.slots()).await
+            {
+                ship.lock().unwrap().slots = Some(slots);
             }
         }
         let mut s = ship.lock().unwrap();

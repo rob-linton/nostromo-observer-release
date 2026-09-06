@@ -616,8 +616,33 @@ function renderCascade(ship) {
   for (let i = 0; i < 10; i++) segs += `<i${i < Math.min(10, perHour) ? ' class="on"' : ''}></i>`;
   const traffic = trafficModel(bus).rows.slice(-4).reverse();
   const tlog = traffic.length ? traffic.map((r) => `<b>${esc(r.kind)}</b>  ${esc(r.summary || (r.from ? `${r.from}${r.to ? '→' + r.to : ''}` : ''))}`).join('<br>') : '<span class="feedempty">no traffic yet</span>';
+  // CREW SLOTS — the ship's own slot inventory (`GET /api/slots` on its bridge). The original
+  // nostromo bridge served this and the flag bridge fetched it and dropped it, so an operator
+  // could see a harness's slot inventory on the old bridge and not here. An UNREPORTED
+  // inventory renders as "not reported", never as a confident 0 of 0: the console must not
+  // state capacity it has not been told.
+  const sl = ship.slots && typeof ship.slots === 'object' ? ship.slots : null;
+  let slotsHtml;
+  if (!sl) {
+    slotsHtml =
+      `<div class="casc-h">Crew slots</div>` +
+      `<div class="feedempty">not reported by this ship yet</div>`;
+  } else {
+    const total = Number(sl.total) || 0;
+    const filled = Number(sl.filled) || 0;
+    const free = Number(sl.free ?? Math.max(0, total - filled));
+    const hidden = Number(sl.hidden) || 0;
+    let ssegs = '';
+    for (let i = 0; i < Math.min(12, Math.max(total, filled)); i++) ssegs += `<i${i < filled ? ' class="on"' : ''}></i>`;
+    slotsHtml =
+      `<div class="casc-h">Crew slots · ${filled}/${total} filled</div>` +
+      `<div class="barmeter" role="img" aria-label="${filled} of ${total} crew slots filled${hidden ? `, ${hidden} hidden` : ''}">` +
+      `<div class="bg">${ssegs}</div><span class="lb tnum">${String(free).padStart(2, '0')} free</span></div>` +
+      (hidden ? `<div class="tlog"><b>hidden</b>  ${hidden} slot${hidden === 1 ? '' : 's'} not shown on this ship</div>` : '');
+  }
   const html =
     `<div class="casc-h">Roster · ${lastRanked.length} node${lastRanked.length === 1 ? '' : 's'}</div>${rows || '<div class="feedempty">no ships docked</div>'}` +
+    slotsHtml +
     `<div class="casc-h">Bus throughput</div><div class="barmeter" role="img" aria-label="${perHour} bus events in the last hour"><div class="bg">${segs}</div><span class="lb tnum">${String(perHour).padStart(2, '0')}/h</span></div>` +
     `<div class="casc-h">Traffic</div><div class="tlog">${tlog}</div>`;
   if (html !== cascadeHash) {

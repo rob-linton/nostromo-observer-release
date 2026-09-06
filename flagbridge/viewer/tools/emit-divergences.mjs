@@ -41,6 +41,10 @@ const arg = (name) => {
 };
 const round = Number(arg('--round'));
 const outDir = arg('--out');
+// `--provenance-only` writes just the render.json sidecar for a render dir that is not a
+// mockup-parity round (a capability render, say). I3 needs a commit beside the images; it does
+// not need a divergence register, and writing an empty one there would be a claim nobody made.
+const provenanceOnly = argv.includes('--provenance-only');
 // I3 `ux-render-signoff` EXCLUDES any directory whose path contains "mockup" — correctly: a
 // picture of the DESIGN must never sign off a built-surface PR, which is exactly how UI PRs
 // nobody had rendered once inherited a green. But a parity round holds BOTH kinds side by side,
@@ -48,7 +52,11 @@ const outDir = arg('--out');
 // globs. So the LIVE renders are ALSO written to a sibling dir with no mockup token, where they
 // can sign off the tree they actually show. The mockup images stay excluded, as intended.
 const liveOut = arg('--live-out');
-if (!Number.isFinite(round) || round <= 0 || !outDir) {
+if ((!Number.isFinite(round) || round <= 0) && !provenanceOnly) {
+  process.stderr.write('usage: --round <n> is required unless --provenance-only\n');
+  process.exit(2);
+}
+if (!outDir) {
   process.stderr.write('usage: emit-divergences.mjs --round <n> --out <round-dir> [--live-out <dir>] [--commit <sha>]\n');
   process.exit(2);
 }
@@ -263,7 +271,7 @@ const ITEMS = [
 
 // ---- enforce: every declared state must agree with the tree -------------------------------
 const problems = [];
-for (const it of ITEMS) {
+for (const it of provenanceOnly ? [] : ITEMS) {
   if (!['open', 'closed', 'by_decision', 'mockup_stale'].includes(it.state)) {
     problems.push(`${it.id}: unknown state "${it.state}"`);
     continue;
@@ -335,7 +343,7 @@ const payload = {
 };
 
 const dest = join(outDir, 'divergences.json');
-writeFileSync(dest, JSON.stringify(payload, null, 1) + '\n');
+if (!provenanceOnly) writeFileSync(dest, JSON.stringify(payload, null, 1) + '\n');
 
 // ---- PROVENANCE sidecar (#405's shape) -----------------------------------------------------
 // I3 `ux-render-signoff` signs a render off only if it records WHICH COMMIT it shows. Images
@@ -380,5 +388,5 @@ if (liveOut) {
   process.stdout.write(`wrote ${liveOut}\n  ${live.length} LIVE image(s) + render.json (no mockup token in the path)\n`);
 }
 
-process.stdout.write(`wrote ${dest}\n  open=${payload.open} closed=${payload.closed} by_decision=${payload.by_decision} (commit ${commit})\n`);
+if (!provenanceOnly) process.stdout.write(`wrote ${dest}\n  open=${payload.open} closed=${payload.closed} by_decision=${payload.by_decision} (commit ${commit})\n`);
 process.stdout.write(`wrote ${join(outDir, 'render.json')}\n  ${images.length} image(s) bound to ${prov.short}${prov.dirty ? ' [DIRTY TREE]' : ''}\n`);

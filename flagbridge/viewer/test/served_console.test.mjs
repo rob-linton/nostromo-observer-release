@@ -242,6 +242,25 @@ test('mockup parity: quiet severity, plain FLAG BRIDGE tag, option labels in the
   assert.ok(/text-transform:uppercase/.test(tier[1]) && /letter-spacing:/.test(tier[1]), 'it stays tracked uppercase, as the mockup has it');
 });
 
+test('SUPERSET: the ship\'s CREW SLOTS inventory reaches the operator, and an unknown is never a confident zero', () => {
+  // The original bridge serves GET /api/slots. The console fetched it into `SlotsView` and
+  // dropped it — nothing carried it to the model, the payload or the UI — so a capability the
+  // old bridge had was missing here. bin/flagbridge-superset-routes.mjs named it as the one
+  // measured gap. These assertions hold the whole carry, not just the regex it checks.
+  assert.ok(/Crew slots/.test(app), 'the drill cascade renders a Crew slots block');
+  assert.ok(/ship\.slots/.test(app), 'it reads the slots the ship payload now carries');
+  assert.ok(/filled\}\/\$\{total\} filled/.test(app), 'it states filled of total');
+  assert.ok(/String\(free\)\.padStart\(2, '0'\)\} free<\/span>/.test(app), 'and the free count');
+  // the honesty rule this whole surface is built on: unknown != zero
+  assert.ok(/not reported by this ship yet/.test(app), 'an unreported inventory says so');
+  const idx = app.indexOf('const sl = ship.slots');
+  assert.ok(idx > 0, 'the slots block is identifiable');
+  const block = app.slice(idx, idx + 1400);
+  assert.ok(/if \(!sl\)/.test(block), 'the absent case is handled FIRST, before any count is printed');
+  assert.ok(!/0\/0/.test(block), 'it never prints a 0/0 for a ship that has not reported');
+  assert.ok(/hidden/.test(block), 'hidden slots are surfaced when the ship reports them');
+});
+
 test('§4: designed empty states — hero with the REAL docking command, single NO-SHIPS chip, drill/inbox/roster empties', () => {
   assert.ok(/function wallEmptyHtml/.test(app) && /class="wall-empty panel welcome"/.test(app), 'the zero-ships hero (the welcome) renders inside #wall');
   assert.ok(/No ships docked/.test(app) && /class="steps reg"/.test(app) && /id="emptydock"/.test(app), 'hero has eyebrow, steps, and the DOCK A SHIP button');

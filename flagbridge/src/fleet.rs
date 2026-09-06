@@ -13,6 +13,7 @@
 
 use std::collections::HashSet;
 
+use crate::adapter::SlotsView;
 use crate::model::{Health, LinkPath, PaneSummary, UnpairReason};
 
 /// A turn frozen this long while `ready==false` is HUNG, not BUSY (§9.4.3, the
@@ -190,6 +191,26 @@ pub struct WorkerSignal {
     pub pane: String,
     /// `working | idle | error | stuck | permission | human_typing`.
     pub state: String,
+}
+
+/// Slot inventory for one ship, as the SHIP view renders it.
+///
+/// SUPERSET GAP (closed 2026-09-07). The original bridge serves `GET /api/slots`, and the
+/// console has been FETCHING it from every ship all along — `BridgeAdapter::slots()` parses it
+/// into `SlotsView` — and then dropped it: nothing carried it into the model, the payload or
+/// the UI, so an operator could read a harness's slot inventory on the old bridge and not on
+/// the flag bridge. "We retrieve it" is not "an operator can see it". This is the carry.
+///
+/// `free` is DERIVED here rather than trusted from the wire: a ship reporting filled > total
+/// (a stale count racing a spawn) must not render a negative, so it saturates at zero.
+pub fn slots_summary(v: Option<&SlotsView>) -> Option<serde_json::Value> {
+    let v = v?;
+    Some(serde_json::json!({
+        "total": v.total,
+        "filled": v.filled,
+        "free": v.total.saturating_sub(v.filled),
+        "hidden": v.hidden,
+    }))
 }
 
 /// Everything `attention_of` reads for one ship (the derived model, not the wire).
