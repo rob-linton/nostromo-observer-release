@@ -80,6 +80,14 @@ test('the FLEET INBOX renders rich question cards: context + preferred-first opt
   assert.ok(/option_key: key/.test(app), 'a chosen option submits its option_key');
   assert.ok(/placeholder="answer"/.test(app), 'a legacy no-options question keeps a free-text box');
   assert.ok(/\/api\/questions\//.test(app), 'answers POST to /api/questions/:id/answer');
+  // the mockup's answer ROW: the button plus the ack hint (this was styled in P2.1 but never
+  // emitted — dead CSS is how a design element goes missing without any test noticing)
+  // the mockup writes the hint with a 🛰 emoji; the console's font stack has no emoji face and
+  // it rendered as tofu in a headless capture, so the hint keeps the words and drops the glyph
+  assert.ok(/class="qopts qact"/.test(app) && /class="why">↩ sends an ack to the ship/.test(app), 'the Answer row carries the ack hint');
+  assert.ok(!/\u{1F6F0}/u.test(app), 'no emoji that the self-hosted font stack cannot render');
+  assert.ok((app.match(/class="qopts qact"/g) || []).length === 2, 'BOTH card shapes (options and legacy free-text) carry it');
+  assert.ok(/\.qact \.why\{/.test(html), 'and the hint is styled');
 });
 
 test('the MISSION header formats DoD/steps as N/M, never a raw {done,total} object', () => {

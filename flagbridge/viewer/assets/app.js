@@ -1422,9 +1422,9 @@ function cardInner(c) {
       `<div class="qopts">${opts}` +
       `<label class="opt qopt qelse"><input type="radio" name="opt-${esc(c.id)}" value="__free__"/><span class="qoptlabel">✎ Something else…</span></label></div>` +
       `<input class="qfree" data-id="${esc(c.id)}" placeholder="Tell the XO exactly what to do…" hidden />` +
-      `<div class="qerr"></div><div class="qopts"><button data-id="${esc(c.id)}" type="button">Answer</button></div>`;
+      `<div class="qerr"></div><div class="qopts qact"><button data-id="${esc(c.id)}" type="button">Answer</button><span class="why">↩ sends an ack to the ship’s XO</span></div>`;
   } else {
-    body = `<div class="qopts"><input class="qfree" data-id="${esc(c.id)}" placeholder="answer" /></div><div class="qerr"></div><div class="qopts"><button data-id="${esc(c.id)}" type="button">Answer</button></div>`;
+    body = `<div class="qopts"><input class="qfree" data-id="${esc(c.id)}" placeholder="answer" /></div><div class="qerr"></div><div class="qopts qact"><button data-id="${esc(c.id)}" type="button">Answer</button><span class="why">↩ sends an ack to the ship’s XO</span></div>`;
   }
   return `${hdr}${qtext}${ctx}${body}`;
 }
