@@ -64,6 +64,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { runInboxOracle } from './flagbridge-inbox-oracle.mjs';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..');
 const BASE = (process.env.FLAGBRIDGE_GATE_URL || 'https://127.0.0.1:8930').replace(/\/$/, '');
@@ -1365,6 +1367,19 @@ async function main() {
   }
   const { results, chromeVersion } = run;
 
+  // ---- OP-15: the Fleet-Inbox oracle (its own private console + fake ship; the operator's
+  // dock is never touched). Non-vacuity: `checked === 0` is a LOUD failure, never a skip.
+  console.log('\ninbox oracle (private console + fake ship raising questions over the wire):');
+  const inbox = await runInboxOracle();
+  for (const r of inbox.results || []) console.log(`  ${r.pass ? 'PASS' : 'FAIL'} ${r.id.padEnd(42)} ${r.detail}${r.premise === 'ok' ? '' : `   [${r.premise}]`}`);
+  const inboxChecks = [
+    { id: 'inbox_non_vacuous', pass: inbox.checked > 0, detail: inbox.checked > 0 ? `${inbox.checked} properties exercised end-to-end` : `checked=0 — the oracle proved NOTHING${inbox.error ? ': ' + inbox.error : ''}` },
+    ...(inbox.results || []).map((r) => ({ id: `inbox_${r.id}`, pass: r.pass, detail: r.detail })),
+  ];
+  for (const c of inboxChecks) c.expected_red = false;
+  results.push({ width: 0, theme: '-', state: 'inbox', checks: inboxChecks });
+  console.log(`  inbox: checked=${inbox.checked} failing=[${(inbox.failing || []).join(', ')}]`);
+
   // A tag whose check passed in every case it applied to is stale: that is a hard failure
   // (the header's promise), so the set can never rot into silently tolerating a regression.
   const vacuous = EXPECTED_RED.filter((t) => {
@@ -1376,7 +1391,7 @@ async function main() {
   summary.tag_vacuous = vacuous;
   summary.hard_failures += vacuous.length;
   const exitCode = summary.hard_failures ? 1 : 0;
-  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, results };
+  const verdict = { schema: 'flagbridge-gate/3', date: DATE, target: BASE, chrome: chromeVersion, out: OUT, exit_code: exitCode, expected_red: EXPECTED_RED, mockup: { path: MOCKUP.replace(REPO + '/', ''), p_targets: fixtures.p_targets }, superset: { source: 'bridge/viewer', anchors: bridge.anchors, bridge_unwired: bridgeUnwired }, summary, inbox, results };
   writeFileSync(join(OUT, 'verdict.json'), JSON.stringify(verdict, null, 2));
   console.log('\n' + renderTable(results));
   console.log('\n' + renderOffenders(results));
@@ -1463,6 +1478,7 @@ function summarize(results) {
       else hard++;
     }
     const o = r.overflow;
+    if (!o) continue;
     overflow.clipped += o.clipped;
     overflow.ellipsized_no_title += o.ellipsized_no_title;
     overflow.overrun += o.overrun;
@@ -1513,6 +1529,7 @@ function renderOffenders(results) {
   let any = false;
   for (const r of results) {
     const o = r.overflow;
+    if (!o) continue;
     const cats = Object.entries(o.offenders).filter(([, v]) => v.length);
     if (!cats.length) continue;
     any = true;
