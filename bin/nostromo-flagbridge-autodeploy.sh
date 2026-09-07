@@ -147,72 +147,95 @@ main_deploy() {
 
   log "DEPLOY START -> $target — $reason"
 
-  # Acquire the shared cargo lock (rule 2, second half) and THEN re-resolve origin/main.
-  # This closes a real TOCTOU: the target was captured before the lock, and a long queue
-  # behind another clone's build could leave it STALE — building it would install a binary
-  # already behind main and then fail confirm. Whatever origin/main is once we HOLD the
-  # lock is what we build, so the deploy is always the latest, never a sha that went stale
-  # while we waited. (Found live 2026-09-07: a run captured 7b187f4, queued behind manual
-  # builds, and origin/main moved three merges past it before the lock freed.)
-  exec 8>"$AD_CARGO_LOCK" || die "cannot open cargo lock $AD_CARGO_LOCK"
-  if ! flock -w "$AD_CARGO_LOCK_WAIT" 8; then
-    die "timed out (${AD_CARGO_LOCK_WAIT}s) waiting for the cargo lock — another build is holding it"
-  fi
-  git -C "$AD_WORKTREE" fetch origin main --quiet
-  local rfrc=$?
-  if [ "$rfrc" -ne 0 ]; then exec 8>&-; die "re-fetch under the lock exited $rfrc"; fi
-  local latest
-  latest="$(git -C "$AD_WORKTREE" rev-parse origin/main)"
-  if [ "$latest" != "$target" ]; then
-    log "origin/main advanced $target -> $latest while queued for the lock — building the LATEST"
-    target="$latest"
-  fi
+  # Build → install → confirm, IN A LOOP that re-checks origin/main and rebuilds if a
+  # flagbridge/ merge landed while we were building. Without this, a merge that arrives
+  # mid-build is served only on the NEXT 2-min poll, so the console can lag by a build's
+  # worth of merges. Two guarantees the operator asked for:
+  #   (1) the target is re-fetched + re-resolved IMMEDIATELY before the expensive build
+  #       (under the cargo lock), so we never build a ref that went stale while queued; and
+  #   (2) AFTER install, origin/main is re-checked — if it advanced under flagbridge/, we
+  #       LOOP and rebuild, so the served bytes ALWAYS contain the newest merge.
+  local MAX_LOOPS="${AD_MAX_LOOPS:-6}"
+  local served="" iter=0 crc newtip built i rfrc
+  while [ "$iter" -lt "$MAX_LOOPS" ]; do
+    iter=$((iter + 1))
 
-  # Sync the build source to the EXACT sha, under the lock. Rule 1: the source cannot lag
-  # the deploy, and it is re-pinned here (not before the wait) so a killed/queued run can
-  # never leave the worktree on a stale sha a later step would build.
-  git -C "$AD_WORKTREE" reset --hard "$target" --quiet || { exec 8>&-; die "reset --hard $target failed"; }
+    # (1) Acquire the cargo lock (rule 2) and re-resolve origin/main UNDER it — the target
+    # is whatever main is once we hold the lock, never a sha captured before the wait.
+    exec 8>"$AD_CARGO_LOCK" || die "cannot open cargo lock $AD_CARGO_LOCK"
+    if ! flock -w "$AD_CARGO_LOCK_WAIT" 8; then
+      die "timed out (${AD_CARGO_LOCK_WAIT}s) waiting for the cargo lock — another build is holding it"
+    fi
+    git -C "$AD_WORKTREE" fetch origin main --quiet; rfrc=$?
+    if [ "$rfrc" -ne 0 ]; then exec 8>&-; die "re-fetch under the lock exited $rfrc"; fi
+    target="$(git -C "$AD_WORKTREE" rev-parse origin/main)"
+    if [ -n "$served" ] && [ "$served" = "$target" ]; then exec 8>&-; break; fi
 
-  # BUILD. LTO off (faster + far less memory than fat-LTO release — the OOM budget matters
-  # on this shared box), niced, -j capped. The lock is held for the build only.
-  log "building $target (LTO off, -j$AD_JOBS; cargo lock held) …"
-  env CARGO_PROFILE_RELEASE_LTO=off nice -n 15 \
-    cargo build --release -j "$AD_JOBS" \
-      --manifest-path "$AD_WORKTREE/flagbridge/Cargo.toml" \
-      --bin nostromo-flagbridge >>"$AD_LOG" 2>&1
-  local brc=$?
-  exec 8>&-   # release the cargo lock — install/restart/confirm do not build
-  [ "$brc" -eq 0 ] || die "cargo build exited $brc — NOT installing; the live binary is untouched"
+    git -C "$AD_WORKTREE" reset --hard "$target" --quiet || { exec 8>&-; die "reset --hard $target failed"; }
+    log "building $target (LTO off, -j$AD_JOBS; cargo lock held; pass $iter/$MAX_LOOPS) …"
+    env CARGO_PROFILE_RELEASE_LTO=off nice -n 15       cargo build --release -j "$AD_JOBS"         --manifest-path "$AD_WORKTREE/flagbridge/Cargo.toml"         --bin nostromo-flagbridge >>"$AD_LOG" 2>&1
+    local brc=$?
+    exec 8>&-   # release the cargo lock — install/restart/confirm/re-fetch do not build
+    [ "$brc" -eq 0 ] || die "cargo build exited $brc — NOT installing; the live binary is untouched"
 
-  local built="$AD_WORKTREE/flagbridge/target/release/nostromo-flagbridge"
-  [ -x "$built" ] || die "build reported success but $built is missing"
+    built="$AD_WORKTREE/flagbridge/target/release/nostromo-flagbridge"
+    [ -x "$built" ] || die "build reported success but $built is missing"
 
-  # INSTALL (atomic rename) + RESTART. sudo -n: never blocks on a password prompt.
-  log "installing $built -> $AD_BIN"
-  sudo -n install -m 0755 "$built" "$AD_BIN" || die "install to $AD_BIN failed (sudo?)"
-  log "restarting $AD_UNIT"
-  sudo -n systemctl restart "$AD_UNIT" || die "systemctl restart $AD_UNIT failed"
+    log "installing $built -> $AD_BIN"
+    sudo -n install -m 0755 "$built" "$AD_BIN" || die "install to $AD_BIN failed (sudo?)"
+    log "restarting $AD_UNIT"
+    sudo -n systemctl restart "$AD_UNIT" || die "systemctl restart $AD_UNIT failed"
+    for i in $(seq 1 20); do systemctl is-active --quiet "$AD_UNIT" && break; sleep 0.5; done
+    systemctl is-active --quiet "$AD_UNIT" || die "$AD_UNIT did not return to active after restart"
 
-  # Wait for the unit to come back before confirming, or the gate reds on a transient.
-  local i
-  for i in $(seq 1 20); do
-    systemctl is-active --quiet "$AD_UNIT" && break
-    sleep 0.5
+    # CONFIRM: the gate asserts the newest origin/main flagbridge/viewer/ bytes are in the
+    # INSTALLED BINARY and the SERVED page over TLS.
+    log "confirming with check-deploy-current.sh …"
+    FLAGBRIDGE_REPO="$AD_WORKTREE" "$AD_CHECK" >>"$AD_LOG" 2>&1
+    crc=$?
+
+    # (2) Did origin/main advance under flagbridge/ during build+install+confirm?
+    git -C "$AD_WORKTREE" fetch origin main --quiet
+    newtip="$(git -C "$AD_WORKTREE" rev-parse origin/main)"
+    local fb_advanced=""
+    if [ "$newtip" != "$target" ]; then
+      fb_advanced="$(git -C "$AD_WORKTREE" diff --name-only "$target" "$newtip" -- flagbridge/ 2>/dev/null)"
+    fi
+
+    if [ "$crc" -eq 0 ]; then
+      served="$target"
+      log "CONFIRMED served $target (pass $iter)"
+      if [ "$newtip" = "$target" ]; then break; fi
+      if [ -n "$fb_advanced" ]; then
+        log "origin/main advanced $target -> $newtip under flagbridge/ during the deploy — looping to serve the newest"
+        continue
+      fi
+      log "origin/main advanced $target -> $newtip but NOT under flagbridge/ — $target is current"
+      served="$newtip"; break
+    else
+      # Confirm did not pass. If main moved past our sha under flagbridge/ mid-build, that
+      # explains it — loop and build the newest. Otherwise the served bytes genuinely lack
+      # what we built: a real failure, retried on the next poll.
+      if [ -n "$fb_advanced" ]; then
+        log "confirm did not pass for $target, but origin/main advanced to $newtip under flagbridge/ during the build — looping to build the newest"
+        continue
+      fi
+      die "check-deploy-current exit $crc for $target and origin/main did NOT advance — the served bytes do not contain $target (a real deploy failure); state NOT advanced, next poll retries"
+    fi
   done
-  systemctl is-active --quiet "$AD_UNIT" || die "$AD_UNIT did not return to active after restart"
 
-  # CONFIRM. The gate does its own fetch and derives its probe from origin/main's newest
-  # flagbridge/viewer/ commit; point it at the worktree so it reasons about the sha we built.
-  log "confirming with check-deploy-current.sh …"
-  FLAGBRIDGE_REPO="$AD_WORKTREE" "$AD_CHECK" >>"$AD_LOG" 2>&1
-  local crc=$?
-  case "$crc" in
-    0) log "CONFIRMED current at $target — deploy complete"
-       printf '%s\n' "$target" > "$AD_STATE" ;;   # only NOW is the state advanced
-    1) die "check-deploy-current FAILED (exit 1): served page is NOT the new bytes — state NOT advanced, will retry next poll" ;;
-    *) die "check-deploy-current CHECK_BROKEN (exit $crc): cannot confirm — state NOT advanced, will retry next poll" ;;
-  esac
-  log "DEPLOY DONE -> $target"
+  if [ -z "$served" ]; then
+    die "completed $MAX_LOOPS build passes with no confirmed serve — origin/main is churning faster than a build finishes; the next poll continues catching up"
+  fi
+  # If we exhausted the passes while still behind, record what we DID serve and let the
+  # 2-min poll finish the catch-up rather than looping unbounded.
+  git -C "$AD_WORKTREE" fetch origin main --quiet
+  newtip="$(git -C "$AD_WORKTREE" rev-parse origin/main)"
+  if [ "$newtip" != "$served" ] && [ -n "$(git -C "$AD_WORKTREE" diff --name-only "$served" "$newtip" -- flagbridge/ 2>/dev/null)" ]; then
+    log "WARNING: served $served but origin/main is already $newtip (flagbridge/) after $MAX_LOOPS passes — the next poll will catch up"
+  fi
+  printf '%s\n' "$served" > "$AD_STATE"   # state advances ONLY to a CONFIRMED serve
+  log "DEPLOY DONE -> $served (after $iter build pass(es))"
 }
 
 main_status() {
@@ -229,15 +252,19 @@ main_status() {
   echo "log            : $AD_LOG"
 }
 
-# Serialize (rule 2, first half): a non-blocking deploy lock. An overlapping timer firing
-# skips rather than stacking a second build behind the first.
-exec 9>"$AD_LOCK" || die "cannot open lock $AD_LOCK"
-if ! flock -n 9; then
-  log "another autodeploy run holds $AD_LOCK — skipping this poll"
-  exit 0
-fi
-
 case "$MODE" in
+  # Read-only modes never mutate state and must not be blocked by a live deploy — so they
+  # do NOT take the exclusive deploy lock.
   status) main_status ;;
-  *)      main_deploy ;;
+  dryrun) main_deploy ;;
+  *)
+    # Serialize (rule 2, first half): a non-blocking deploy lock. An overlapping timer
+    # firing SKIPS rather than stacking a second build behind the first.
+    exec 9>"$AD_LOCK" || die "cannot open lock $AD_LOCK"
+    if ! flock -n 9; then
+      log "another autodeploy run holds $AD_LOCK — skipping this poll"
+      exit 0
+    fi
+    main_deploy
+    ;;
 esac
