@@ -679,8 +679,10 @@ Per ship, in order **broker → bridge → skills** (never skills first):
 One Slack app per ship + one for the Flag XO + one for the console; drop the tokens in
 place; create the four fleet channels `#nostromo-fleet-{inform,ask,plan}` +
 `#nostromo-bus` and invite the bots; capture the operator's Slack user id into every
-ship's allowlist (`NOSTROMO_SLACK_OPERATORS` in `.env` →
-`~/.observer-term/slack-operators.json`). See `broker/SLACK.md` for scopes.
+ship's allowlist: set `NOSTROMO_SLACK_OPERATORS` in `.env` (comma-separated Slack user ids)
+— the broker uses it as the allowlist, each id granted `answer`+`plan`, when
+`~/.observer-term/slack-operators.json` is absent. Hand-author that JSON to override the env
+var (the authoritative source; use it for per-ship scopes). See `broker/SLACK.md` for scopes.
 
 ---
 

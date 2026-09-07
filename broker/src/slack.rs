@@ -44,13 +44,36 @@ enum OperatorsFile {
 /// Slack classification must never fail the tick.
 pub fn load_operators(dir: &Path) -> Vec<OperatorEntry> {
     match std::fs::read_to_string(dir.join("slack-operators.json")) {
+        // The JSON file is AUTHORITATIVE when present. A present-but-unparseable file stays
+        // empty (an operator authored it; a corrupt file is their error to see, not one the
+        // env should silently paper over).
         Ok(s) => match serde_json::from_str::<OperatorsFile>(&s) {
             Ok(OperatorsFile::Wrapped { operators }) => operators,
             Ok(OperatorsFile::Bare(v)) => v,
             Err(_) => Vec::new(),
         },
-        Err(_) => Vec::new(),
+        // File ABSENT -> honour the documented deploy path: `setup.sh` writes
+        // `NOSTROMO_SLACK_OPERATORS` into `.env` and claims it reaches the allowlist. Nothing
+        // wrote the JSON, so before this an operator who followed the docs got an EMPTY
+        // allowlist and every one of their own top-level `-ask` answers was dropped as
+        // is_operator=false (DoD-8 gap). Parse the env var as the fallback allowlist.
+        Err(_) => operators_from_env(std::env::var("NOSTROMO_SLACK_OPERATORS").ok().as_deref()),
     }
+}
+
+/// Parse the `NOSTROMO_SLACK_OPERATORS` env value (comma-separated Slack user ids) into the
+/// allowlist, each id granted the default `answer` + `plan` scopes. Pure over its input so it
+/// is tested without touching the process environment. `None`/empty -> no operators.
+pub fn operators_from_env(val: Option<&str>) -> Vec<OperatorEntry> {
+    val.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| OperatorEntry {
+            user: s.to_string(),
+            scopes: vec!["answer".to_string(), "plan".to_string()],
+        })
+        .collect()
 }
 
 /// Classify a Slack message's author for the FLAG-class / operator rules
@@ -331,6 +354,10 @@ impl Slack {
 mod tests {
     use super::*;
 
+    /// `NOSTROMO_SLACK_OPERATORS` is process-global; any test that reads or writes it must hold
+    /// this so cargo's parallel threads cannot see each other's env mutations.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn op(user: &str, scopes: &[&str]) -> OperatorEntry {
         OperatorEntry {
             user: user.to_string(),
@@ -390,12 +417,44 @@ mod tests {
     }
 
     #[test]
+    fn env_allowlist_makes_a_configured_author_operator_via_the_documented_path() {
+        // DoD-8: with NO slack-operators.json (the state the deploy docs actually leave), the
+        // documented `NOSTROMO_SLACK_OPERATORS` env var MUST populate the allowlist so an
+        // operator's own top-level `-ask` answer classifies is_operator=true. RED before the
+        // env fallback existed (env ignored -> empty allowlist -> is_operator=false).
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap(); // no JSON file written -> file-absent branch
+        std::env::set_var("NOSTROMO_SLACK_OPERATORS", " review-actor-2 ,U09ZZZZ , ");
+        let ops = load_operators(dir.path());
+        std::env::remove_var("NOSTROMO_SLACK_OPERATORS");
+
+        // trimmed + empty-segment-dropped, default answer+plan scopes
+        assert_eq!(ops, vec![op("review-actor-2", &["answer", "plan"]), op("U09ZZZZ", &["answer", "plan"])],
+            "env ids parse into the allowlist with default scopes");
+        // an author IN the env allowlist -> is_operator=true
+        let (k, is_op) = classify_author(&serde_json::json!({"user":"review-actor-2","text":"GO run 10"}), &ops);
+        assert_eq!(k, "user");
+        assert!(is_op, "an env-configured operator id classifies is_operator=true");
+        // an author NOT in it -> stays false
+        let (_, stranger) = classify_author(&serde_json::json!({"user":"U_STRANGER","text":"GO"}), &ops);
+        assert!(!stranger, "an author absent from the env allowlist stays is_operator=false");
+        // a JSON file, when present, still WINS over the env (JSON authoritative)
+        std::fs::write(dir.path().join("slack-operators.json"), r#"[{"user":"U_JSON"}]"#).unwrap();
+        std::env::set_var("NOSTROMO_SLACK_OPERATORS", "review-actor-2");
+        let ops2 = load_operators(dir.path());
+        std::env::remove_var("NOSTROMO_SLACK_OPERATORS");
+        assert_eq!(ops2, vec![op("U_JSON", &[])], "present JSON overrides the env fallback");
+    }
+
+    #[test]
     fn load_operators_accepts_both_shapes_and_missing() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("NOSTROMO_SLACK_OPERATORS"); // deterministic: no env fallback here
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("slack-operators.json");
 
-        // Missing file -> empty, never an error.
-        assert!(load_operators(dir.path()).is_empty(), "missing file -> empty");
+        // Missing file AND no env -> empty, never an error.
+        assert!(load_operators(dir.path()).is_empty(), "missing file + no env -> empty");
 
         // Wrapped object form.
         std::fs::write(

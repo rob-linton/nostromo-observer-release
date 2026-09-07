@@ -300,9 +300,12 @@ NOSTROMO_CALLSIGN=$CALLSIGN
 $VPN_ADDR_LINE
 
 # NOSTROMO_SLACK_OPERATORS — comma-separated Slack USER ids of the operator(s)
-# (e.g. review-actor-2), written into ~/.observer-term-review/slack-operators.json so the
-# broker can mechanically tell an operator reply from a bot (R-3.1). A bot is
-# NEVER the operator. Leave empty until you have the id(s).
+# (e.g. review-actor-2). The broker uses this as the operator allowlist when
+# ~/.observer-term-review/slack-operators.json is ABSENT (each id gets answer+plan
+# scope), so it can mechanically tell an operator reply from a bot (R-3.1) — a
+# bot is NEVER the operator. Hand-authoring that JSON file OVERRIDES this env var
+# (it is the authoritative source; use it for per-ship scopes). Leave empty until
+# you have the id(s).
 NOSTROMO_SLACK_OPERATORS=${NOSTROMO_SLACK_OPERATORS:-}
 
 # NOSTROMO_FLEET_CHANNELS — 0 = per-login channels nostromo-<login>-{inform,ask,
