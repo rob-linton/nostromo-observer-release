@@ -975,12 +975,15 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   assert.match(html, /main\.workspace\{[^}]*align-items:stretch/, 'the grid stretches its columns');
   assert.ok(!/main\.workspace\{[^}]*max-width:\d+px/.test(html), 'and is no longer width-capped');
 
-  // FLEET LINK grows; the inbox does not. Growing the inbox was built first and rejected from its
-  // own render: #questionsview is a bare card list with no background, so stretching it moved the
-  // void inside the inbox instead of filling the column.
-  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto;min-height:0/, 'fleet link is the grower');
+  // REVERSED by the operator 2026-09-07: "why is there all of this dead space in the fleet link?"
+  // Making FLEET LINK the grower closed a dead band BENEATH the column and opened one INSIDE the
+  // panel — 174px of it at 1440x900 with a one-node roster. The slack did not disappear, it moved,
+  // and the operator has chosen outside. NOTHING in the aside grows now. Asserted as the inverse
+  // rather than deleted, so the growth cannot creep back unnoticed.
+  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:0 1 auto;min-height:0/, 'fleet link sizes to its content');
   assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/, 'the inbox is never asked to grow');
-  assert.match(html, /#rosterview #rosterlist\{flex:1 1 auto;min-height:0;overflow:auto\}/, 'the roster takes the height and scrolls past it');
+  assert.match(html, /#rosterview #rosterlist\{flex:0 1 auto;min-height:0;overflow:auto\}/, 'the roster sizes to its rows and scrolls past them');
+  assert.ok(!/aside\.col > #rosterview\{flex:1 1/.test(html), 'and nothing in the aside is asked to grow');
 });
 
 test('a COLLAPSED block never stretches into a tall empty box', () => {

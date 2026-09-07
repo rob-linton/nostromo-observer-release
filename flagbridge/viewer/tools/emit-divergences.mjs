@@ -392,15 +392,15 @@ const ITEMS = [
     id: 'aside-fills-available-space',
     surface: 'wall-sweep-rail-inbox',
     kind: 'fidelity',
-    state: 'closed',
-    note: 'the right column stopped at its content height and left a dead band of ~424px (panels expanded) to ~999px (collapsed) beneath FLEET LINK — measured, and the XO saw it in the r8 renders. The aside now stretches and FLEET LINK grows into it. Growing the INBOX was built first and rejected from its own render: #questionsview is a bare card list with no background, so stretching it did not fill the column, it moved the same void inside the inbox. "Inbox takes priority" holds structurally — the inbox is never compressed, it takes its full content height first and FLEET LINK receives only the remainder. After: expanded 641/336/738, empty 79/336/1301, unknown 135/336/1245, all summing to the full 1752px column.',
+    state: 'by_decision',
+    note:
+      'REVERSED BY THE OPERATOR, 2026-09-07, and the reversal is the point of this entry. The column originally stopped at its content and left a dead band of ~424px (expanded) to ~999px (collapsed) BENEATH Fleet link; the fix made the aside stretch and FLEET LINK grow into it, which closed that. The operator then looked at the result and asked "why is there all of this dead space in the fleet link?" — because a short roster stretches the panel and the space is now black INSIDE it. Measured at 1440x900 with a one-node roster: 174px of it, the panel 278px around 104px of content. So the space did not go away, it moved from outside the panel to inside it, and the operator has decided outside is the better of the two. Nothing in the aside grows now; the column ends where its content ends. Not a fidelity gap to close in either direction — it is a choice between two placements of the same slack, and the operator has made it.',
     verify: () =>
       /main\.workspace > aside\.col\{align-self:stretch/.test(html) &&
-      /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto/.test(html) &&
+      /main\.workspace > aside\.col > #rosterview\{flex:0 1 auto/.test(html) &&
+      /#rosterview #rosterlist\{flex:0 1 auto/.test(html) &&
       /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/.test(html) &&
       /body\.link-collapsed main\.workspace > aside\.col > #rosterview\{flex:0 0 auto\}/.test(html) &&
-      // was `align-items:start` + a local align-self workaround; the fit-to-window directive
-      // replaced that with a stretched grid, which is a stronger form of the same property
       /main\.workspace\{[^}]*align-items:stretch/.test(html),
   },
   {

@@ -957,18 +957,22 @@
        that needs to stretch, so it asks for it itself. */
     @media (min-width:1181px){
       main.workspace > aside.col{align-self:stretch;min-height:0}
-      /* FLEET LINK is the grower, and it has to be the one that grows: it is a real .panel with a
-         background and a roster that genuinely reads better tall. Growing the INBOX instead was
-         built first and rejected from its own render — #questionsview is a bare card list with no
-         background, so stretching it did not fill the column, it just moved the same void inside
-         the inbox and left the black band exactly where it was, only now above DOCK instead of
-         below FLEET LINK. Filling means a panel reaching the bottom, not an invisible box doing.
-         "Inbox takes priority" holds structurally: the inbox is never compressed, it always takes
-         its full content height first and FLEET LINK only receives what is left, so a busy inbox
-         automatically leaves less to grow into. */
+      /* NOTHING GROWS. The rule here used to make FLEET LINK the grower, on the reasoning that
+         SOMETHING had to fill the column and a real panel with a background fills it better than a
+         bare card list does. That reasoning was sound about WHERE the void goes and wrong about
+         whether to have one: the operator looked at the result and asked "why is there all of this
+         dead space in the fleet link?" — because with a one-node roster the panel stretches to the
+         bottom of the column and the space inside it is black.
+         So the premise is reversed, not relocated. Each block takes its content height and the
+         column simply ends where its content ends; the space below is the page ground, which is
+         not a panel with a hole in it. Identical mechanism to the ship-card gap fixed in #490,
+         a different element.
+         "Inbox takes priority" still holds structurally — it is never compressed — and the
+         link-collapsed rule below is now the same shape as the expanded one rather than an
+         exception to it. */
       main.workspace > aside.col > #questionsview{flex:0 0 auto}
-      main.workspace > aside.col > #rosterview{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
-      #rosterview #rosterlist{flex:1 1 auto;min-height:0;overflow:auto}
+      main.workspace > aside.col > #rosterview{flex:0 1 auto;min-height:0;display:flex;flex-direction:column}
+      #rosterview #rosterlist{flex:0 1 auto;min-height:0;overflow:auto}
       /* A COLLAPSED block must NEVER stretch — the trap in stretching the column at all: a header
          strip told to grow becomes a tall empty box with a title in it. Collapsing FLEET LINK
          takes it out of the running and nothing else is asked to grow, so the column simply ends
