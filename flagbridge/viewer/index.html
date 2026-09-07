@@ -137,7 +137,17 @@
        A bare 1fr is minmax(auto,1fr) — its floor is the column's MIN-CONTENT, so one unbreakable
        thing (the 80-col xterm well, a URL in a question, a long login@host) grew the whole page to
        622–943px and pushed everything off the right edge at 625/390px. */
-    main.workspace{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(0,1fr);gap:18px;padding:20px;max-width:1760px;margin:0 auto;align-items:start}
+    /* FIT THE WINDOW (operator directive 2026-09-07: "resized to fit the current window so i can
+       see it all without scrolling"). Three properties were fighting that:
+         max-width:1760px  letterboxed a wide window instead of filling it
+         align-items:start the columns never stretched to the window height — and this was ALSO
+                           the clause that stopped the fleet-link panel growing
+         min-height:100dvh on the shell GROWS to at least the viewport and never LOCKS to it,
+                           which is exactly what pushes content past the fold
+       The shell is now height-locked and the REGIONS scroll internally, so the page itself does
+       not. `align-items:stretch` here supersedes the `aside.col{align-self:stretch}` workaround
+       #450 added — that rule stays harmless but is no longer what does the work. */
+    main.workspace{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(0,1fr);gap:18px;padding:20px;margin:0 auto;align-items:stretch;min-height:0}
     /* §3.2 (R5), theme-independent: at ≤1180px the two .col wrappers dissolve so the five blocks
        become direct grid children in priority order — Wall → Inbox → Ship → Dock → Fleet Link.
        The Fleet Inbox (highest attention) lands in the first viewport, not below the drill-in. */
@@ -202,7 +212,7 @@
     /* SHIP terminal */
     /* the xterm well is sized to its column (cols are re-fit in app.js) — never the page's min-width */
     #drillship,#shipterm{min-width:0;max-width:100%}
-    #shipterm{background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px;min-height:200px;padding:6px;overflow:hidden}
+    #shipterm{background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px;min-height:0;flex:1 1 auto;padding:6px;overflow:auto}
     .shipbar{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
     .shipbar select,.shipbar button{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:11px;border-radius:2px;padding:3px 8px}
     #shipdot{font-size:10.5px;color:var(--text-secondary)}
@@ -228,7 +238,7 @@
     .feed{background:var(--surface-raised);border:1px solid var(--edge);border-radius:4px;min-width:0}
     .feed .fh{padding:7px 11px;border-bottom:1px solid var(--edge);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary);display:flex;justify-content:space-between;gap:8px}
     .feed .fh > *{min-width:0}
-    .feed .fb{list-style:none;margin:0;padding:8px 11px;font-size:11px;color:var(--text-secondary);max-height:170px;overflow:auto}
+    .feed .fb{list-style:none;margin:0;padding:8px 11px;font-size:11px;color:var(--text-secondary);flex:1 1 auto;min-height:0;max-height:min(170px,26vh);overflow:auto}
     .actrow,.busrow{padding:2px 0;overflow-wrap:anywhere}
     .actrow .actpane{color:var(--text-primary)}
     .busrow b{color:var(--text-primary)}
@@ -325,7 +335,7 @@
     .roster li:last-child{border-bottom:none}
     .roster .rname{font-weight:600;color:var(--text-primary);overflow-wrap:anywhere}
     .roster .rmeta{margin-left:auto;color:var(--text-ghost);font-size:10.5px;overflow-wrap:anywhere;text-align:right}
-    .buslog{padding:8px 14px;font-size:10.5px;color:var(--text-ghost);max-height:110px;overflow:auto;border-top:1px solid var(--edge)}
+    .buslog{padding:8px 14px;font-size:10.5px;color:var(--text-ghost);flex:0 1 auto;min-height:0;max-height:min(110px,22vh);overflow:auto;border-top:1px solid var(--edge)}
     .buslog .busrow code{color:var(--text-secondary)}
 
     footer.credit{padding:14px 20px 30px;text-align:center;color:var(--text-ghost);font-size:11px}
@@ -374,7 +384,12 @@
     /* V6: 100dvh so a mobile toolbar never leaves a dead band; the page (not a nested pane) scrolls. */
     /* P2: the rail column grows to its widest pill (max-content) so a label can NEVER clip, whatever
        face renders it; the main column is minmax(0,1fr) so content can't widen the page. */
-    [data-theme="lcars"] body{display:grid;grid-template-columns:minmax(var(--rail-w),max-content) minmax(0,1fr);grid-template-rows:auto 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;min-height:100vh;min-height:100dvh;font-family:var(--font-body)}
+    [data-theme="lcars"] body{display:grid;grid-template-columns:minmax(var(--rail-w),max-content) minmax(0,1fr);grid-template-rows:auto 1fr auto;grid-template-areas:"sweep sweep" "rail main" "rail foot";gap:8px;padding:8px;height:100vh;height:100dvh;overflow:hidden;font-family:var(--font-body)}
+    /* the shell is LOCKED to the viewport (a bare height, not a min-height — min- grows to
+       AT LEAST the viewport and never caps, which is the scrolling the operator reported).
+       Every grid area must then be allowed to be smaller than its content, or the content
+       floors the track and the lock is defeated from inside. */
+    [data-theme="lcars"] body > *{min-height:0}
     [data-theme="lcars"] .cmdbar{grid-area:sweep;position:static;background:var(--frame);color:var(--on-accent);border:none;border-radius:calc(var(--sweep-h)/2) 8px 8px calc(var(--sweep-h)/2);min-height:var(--sweep-h);padding:8px 24px;row-gap:6px}
     [data-theme="lcars"] .cmdbar .wordmark .name,[data-theme="lcars"] .cmdbar .wordmark .glyph{color:var(--on-accent)}
     [data-theme="lcars"] .cmdbar .wordmark .name{font-family:var(--font-display);text-transform:uppercase}
@@ -390,7 +405,10 @@
     [data-theme="lcars"] .cmdbar .pill-btn.alt b{color:var(--accent-2)}
     [data-theme="lcars"] .cmdbar #themetoggle{color:var(--accent-3)}
     [data-theme="lcars"] .cmdbar a.logout{background:var(--on-accent);color:var(--accent-2);border-radius:var(--radius-pill);padding:6px 14px}
-    [data-theme="lcars"] main.workspace{grid-area:main;max-width:none;margin:0;padding:0;overflow:auto}
+    /* THE one scrolling region. The shell is height-locked, so if anything overflows it must
+       be here — a page-level scrollbar is the defect the operator reported. */
+    [data-theme="lcars"] main.workspace{grid-area:main;max-width:none;margin:0;padding:0;overflow:auto;min-height:0}
+    [data-theme="lcars"] main.workspace > *{min-height:0}
     [data-theme="lcars"] #lcars-rail{grid-area:rail;display:flex;flex-direction:column;gap:7px;min-width:0;
       /* >=901: the rail STICKS to the viewport. Before this it was a normal grid item spanning a
          page-height row, so `.lc-grow` (flex:1, uncapped) grew to 1210px and pushed SETTINGS 88,
@@ -471,8 +489,20 @@
       .qopt,.qopts button,#dockbtn,.modal-h .close,.pill-btn,#ctlarm,#ctlsend,.ctlkey,.primary{min-height:44px}
       /* V6: the PAGE scrolls on touch (momentum), not a nested 246px pane; the sticky rail band works. */
       [data-theme="lcars"] main.workspace{overflow:visible}
-      /* P0.1 (8) attention-first on narrow: with open questions the Inbox precedes the wall. */
+      /* P0.1 (8) attention-first on narrow: with open questions the Inbox precedes the wall.
+         This belongs to EVERY narrow viewport, not just the fine-pointer one — a phone is the
+         case it was written for. */
       body.has-questions #questionsview{order:0}
+    }
+    /* ...but a NARROW DESKTOP WINDOW is not a touch device. The rule above lets the PAGE
+       scroll below 900 so touch gets momentum rather than a nested pane, which is right for
+       a phone and wrong for someone who simply dragged their window narrow — and "fit the
+       current window" is exactly that person's complaint. `hover:hover` separates the two:
+       a fine pointer keeps the locked shell and the internally-scrolling workspace; a real
+       touch device keeps the momentum page-scroll it was given deliberately.
+       Measured before and after at 900x650: 152px past the fold -> 0. */
+    @media (max-width:900px) and (hover:hover) and (pointer:fine){
+      [data-theme="lcars"] main.workspace{overflow:auto;min-height:0}
     }
     @media (max-width:700px){
       [data-theme="lcars"] .cmdbar .chip .lbl{display:none}
@@ -656,7 +686,7 @@
     [data-theme="lcars"] .crew .cn{font-family:var(--font-display);text-transform:uppercase}
     [data-theme="lcars"] .crew .cm{border:none;border-left:1px solid var(--frame);border-radius:0;padding:0 0 0 8px;font-family:var(--font-data,ui-monospace,monospace)}
     /* per-tile scrollback surface (⇊ Scrollback fills the SELECTED tile's pre) */
-    .tile pre.scrollback{margin:0 8px 8px;max-height:180px;overflow:auto;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary)}
+    .tile pre.scrollback{margin:0 8px 8px;max-height:min(180px,28vh);overflow:auto;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary)}
     .tile pre.scrollback[hidden]{display:none}
     /* S11: who is on this bridge — this console + every console actively holding a pane */
     .clients-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)}
@@ -738,7 +768,7 @@
     .well .wtab{background:var(--accent);color:var(--on-accent);font-size:11px;letter-spacing:.05em;text-transform:uppercase;padding:4px 12px;border-radius:0 0 12px 0;display:inline-block;white-space:nowrap;font-weight:700;flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
     .well .wtab-row select,.well .wtab-row button{margin-left:0}
     .well .wtab-row .spacer{flex:1}
-    .well #shipterm{border:none;border-radius:0;min-height:200px}
+    .well #shipterm{border:none;border-radius:0;min-height:0}
     [data-theme="lcars"] .well{border-radius:var(--radius-well,4px 4px 18px 4px);border-color:var(--surface-raised)}
     [data-theme="lcars"] .well .wtab{background:var(--accent-3);font-family:var(--font-display);font-weight:400}
     .cascade{display:flex;flex-direction:column;gap:6px;min-width:0}
@@ -900,6 +930,19 @@
     .tile .zoom{display:inline-flex;align-items:center;justify-content:center}
     .tile .zoom .icn{vertical-align:0}
 
+    body.inbox-collapsed #questionsview .panel-b{display:none}
+    body.inbox-collapsed #questionsview .panel-h{border-bottom:none}
+    /* the count badge stays in the head while the body is folded, so a folded inbox still says
+       how many are waiting — folding must never make an unread question invisible */
+    body.inbox-collapsed #questionsview .panel-h .count{display:inline}
+    /* ANSWER ALL is a live bulk-submit; it must not sit above hidden cards whose radio :checked
+       state survives display:none untouched. Hidden in CSS, not via the `hidden` property, which
+       renderQuestions re-sets on every poll and would bring it straight back. */
+    body.inbox-collapsed #answerall{display:none}
+    /* Two selectors, one state. The body class is how the ONE mechanism drives all four
+       regions; `#shipcards.collapsed` is the same state read from the region itself, which
+       is what `aria-controls` already promises a reader. */
+    body.shipcards-collapsed #shipcards,#shipcards.collapsed{display:none}
     body.dock-collapsed #dockview .panel-b{display:none}
     body.dock-collapsed #dockview .panel-h{border-bottom:none}
     body.link-collapsed #rosterview #rosterlist,
@@ -1043,8 +1086,14 @@
       <div id="fleetview">
         <div class="section-head">
           <span class="eyebrow">Fleet Wall <span class="count" id="wallcount"></span></span>
+          <button class="hcollapse" type="button" id="shipcards-toggle" data-collapse="shipcards" aria-expanded="true" aria-controls="shipcards" title="Hide the ship cards" aria-label="Hide the ship cards"></button>
         </div>
-        <div class="fleet-wall" id="wall"></div>
+        <!-- the cards live in their own region so they can be hidden without taking the section
+             heading (and its count) with them — hiding the heading too would remove the only
+             affordance for getting them back -->
+        <div id="shipcards">
+          <div class="fleet-wall" id="wall"></div>
+        </div>
       </div>
 
       <!-- DRILL-IN: the selected ship's live detail — always rendered inline, never hides the wall -->
@@ -1078,12 +1127,23 @@
 
     <!-- ============ RIGHT: FLEET INBOX + DOCK + ROSTER ============ -->
     <aside class="col">
-      <div id="questionsview">
-        <!-- P2.1 (mockup fidelity): ANSWER ALL submits every open card's selected option in one go —
-             the same second-press CONFIRM rule as a single high / GO-bearing answer; hidden at 0. -->
-        <div class="section-head inbox-head"><span class="eyebrow">Fleet Inbox <span class="count" id="qbadge"></span></span><button class="answerall" id="answerall" type="button" hidden>Answer all ▸</button></div>
-        <div class="qalerts" id="qalerts" hidden></div>
-        <div id="qlist"></div>
+      <!-- FLEET INBOX. It sat between two panels that both carried the purple band and had none
+           itself — no .panel-h at all, so `[data-theme="lcars"] .panel-h{background:var(--accent-4)}`
+           had nothing to paint and there was no chevron either. The operator spotted the gap from
+           the render. Canonical shape now, the same as #dockview: .panel-h + .panel-b. ANSWER ALL
+           moves INTO the head, which is where the mockup's `.inbox-head` puts it. -->
+      <div class="panel" id="questionsview">
+        <div class="panel-h">
+          <span class="htitle">⚑ Fleet inbox</span><span class="hmeta"><span class="count" id="qbadge"></span></span>
+          <!-- P2.1: ANSWER ALL submits every open card's selected option in one go — the same
+               second-press CONFIRM rule as a single high / GO-bearing answer; hidden at 0. -->
+          <button class="answerall" id="answerall" type="button" hidden>Answer all ▸</button>
+          <button class="hcollapse" type="button" data-collapse="inbox" aria-expanded="true" aria-controls="questionsbody" title="Collapse this panel" aria-label="Collapse the Fleet inbox panel"></button>
+        </div>
+        <div class="panel-b" id="questionsbody">
+          <div class="qalerts" id="qalerts" hidden></div>
+          <div id="qlist"></div>
+        </div>
       </div>
 
       <!-- P2 registration: labelled fields with real helper text, VERIFY → DOCK as visible progress

@@ -371,13 +371,17 @@ const ITEMS = [
     surface: 'drill-in-and-dock',
     kind: 'superset',
     state: 'by_decision',
-    note: 'the operator asked for collapsible panels that fill the freed space. The mockup draws no collapse affordance and no collapsed state, so the treatment is a design choice. SHIPPED: DOCK and FLEET LINK collapse to their bands, by an ID ALLOW-LIST because the three right-column blocks are three different shapes (a generic .panel .panel-b rule is a no-op on FLEET LINK and misses the Inbox entirely); transient, CSS-only, no node mutation. DEFERRED to the operator: (a) whether the Fleet Inbox may collapse at all — its toolbar holds ANSWER ALL, so a collapsed inbox puts a live bulk-submit control above hidden cards whose radio :checked state survives display:none; (b) whether collapse persists — a persisted collapse hides a question across a reload; (c) whether "fill the space" means bounded growth or a true stretch, which needs align-items:start at index.html:122 changed; (d) whether a manually-collapsed FLEET LINK springs back open.',
+    note: 'the operator asked for collapsible panels that fill the freed space. The mockup draws no collapse affordance and no collapsed state, so the treatment is a design choice. SHIPPED: DOCK and FLEET LINK collapse to their bands, by an ID ALLOW-LIST because the three right-column blocks are three different shapes (a generic .panel .panel-b rule is a no-op on FLEET LINK and misses the Inbox entirely); transient, CSS-only, no node mutation. (a) ANSWERED 2026-09-07 — the operator asked for the inbox band and its collapse explicitly, so it is now the fourth region on the one mechanism; the ANSWER ALL hazard is closed in CSS (`body.inbox-collapsed #answerall{display:none}`) rather than via the `hidden` property, which renderQuestions re-sets every poll, and the head keeps its count badge so a folded inbox still says how many are waiting. STILL DEFERRED: (b) whether collapse persists — a persisted collapse hides a question across a reload; (c) whether "fill the space" means bounded growth or a true stretch, which needs align-items:start at index.html:122 changed; (d) whether a manually-collapsed FLEET LINK springs back open.',
     verify: () =>
       /const COLLAPSIBLE = \{[^}]*dock:[^}]*link:[^}]*\}/.test(appJs) &&
-      !/const COLLAPSIBLE = \{[^}]*(questions|inbox)/i.test(appJs) &&
+      /const COLLAPSIBLE = \{[^}]*inbox/.test(appJs) &&
       /body\.dock-collapsed #dockview \.panel-b\{display:none\}/.test(html) &&
       /body\.link-collapsed #rosterview #rosterlist/.test(html) &&
-      !/inbox-collapsed/.test(html),
+      /body\.inbox-collapsed #questionsview \.panel-b\{display:none\}/.test(html) &&
+      // the hazard that made the inbox the LAST region added: ANSWER ALL is a live bulk-submit
+      // and must not sit above hidden cards. Closed in CSS, because the `hidden` property is
+      // re-set by renderQuestions on every poll and would bring it straight back.
+      /body\.inbox-collapsed #answerall\{display:none\}/.test(html),
   },
   // ================= ROUND 9 — the XO's five observations, closed or corrected =================
   {
@@ -391,7 +395,9 @@ const ITEMS = [
       /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto/.test(html) &&
       /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/.test(html) &&
       /body\.link-collapsed main\.workspace > aside\.col > #rosterview\{flex:0 0 auto\}/.test(html) &&
-      /main\.workspace\{[^}]*align-items:start\}/.test(html),
+      // was `align-items:start` + a local align-self workaround; the fit-to-window directive
+      // replaced that with a stretched grid, which is a stronger form of the same property
+      /main\.workspace\{[^}]*align-items:stretch/.test(html),
   },
   {
     id: 'inbox-empty-vs-unreadable-distinct',

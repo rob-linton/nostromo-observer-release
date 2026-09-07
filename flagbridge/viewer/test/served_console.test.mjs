@@ -307,9 +307,22 @@ test('P0.1 (3) V4: dock inputs fill their column (width:100%, min-width:0, borde
   assert.ok(/#dockpreview label\{display:grid;gap:4px\}/.test(html), 'preview labels are stacked grids');
 });
 
-test('P0.1 (4) V6: LCARS body is min-height 100vh/100dvh and the ≤900 workspace is overflow:visible', () => {
-  assert.ok(/\[data-theme="lcars"\] body\{[^}]*min-height:100vh;min-height:100dvh/.test(html), '100vh with the 100dvh progressive override');
-  assert.ok(/\[data-theme="lcars"\] main\.workspace\{overflow:visible\}/.test(at900), 'no inner scroll trap on the one-column tier');
+test('P0.1 (4) V6 SUPERSEDED: the LCARS shell is LOCKED to the viewport, not merely at least it', () => {
+  // This test asserted `min-height:100vh;min-height:100dvh`, which was correct until the operator
+  // reported the defect it causes: min-height grows to AT LEAST the viewport and never caps, so
+  // the page runs past the fold and scrolls. Reproduced at 900px — the VERIFY button on the very
+  // bottom edge, the inbox and fleet link entirely below it. A bare `height` locks it and the
+  // regions scroll internally instead.
+  const body = /\[data-theme="lcars"\] body\{([^}]*)\}/.exec(html);
+  assert.ok(body, 'the LCARS body rule is identifiable');
+  // `height:100dvh` is a SUBSTRING of `min-height:100dvh`, so a naive test passes on the very
+  // thing it means to exclude. Anchor on the separator before it.
+  assert.match(body[1], /(^|;)height:100vh;height:100dvh/, 'a BARE height, locked to the viewport');
+  assert.ok(!/(^|;)min-height:100dvh/.test(body[1]), 'and specifically NOT min-height, which only grows');
+  assert.match(body[1], /overflow:hidden/, 'the shell itself does not scroll');
+  // a locked shell is defeated from inside unless its areas may be shorter than their content
+  assert.match(html, /\[data-theme="lcars"\] body > \*\{min-height:0\}/, 'grid areas may shrink below content');
+  assert.match(html, /\[data-theme="lcars"\] main\.workspace\{[^}]*overflow:auto[^}]*min-height:0\}/, 'the workspace is the region that scrolls');
 });
 
 test('P0.1 (5): ≤700px the ONLINE pill collapses to the dot only (text hidden); the ⚑ chip stays', () => {
@@ -877,9 +890,12 @@ test('collapse targets each block by ID, because the three blocks are NOT the sa
   assert.ok(roster, '#rosterview block findable');
   assert.ok(!/panel-b/.test(roster[0]), 'FLEET LINK has NO .panel-b — a generic rule would no-op here');
   assert.match(roster[0], /<ul id="rosterlist">[\s\S]*?class="buslog"/, 'its content is two direct children');
-  const inbox = /<div id="questionsview">[\s\S]*?\n      <\/div>/.exec(html);
-  assert.ok(inbox, '#questionsview block findable');
-  assert.ok(!/class="panel[ "]/.test(inbox[0]), 'the Inbox is not a .panel at all');
+  // The Inbox was NOT a .panel — a bare .section-head over two siblings — which is why a generic
+  // rule missed it entirely. The operator saw the consequence in a render: it sat between two
+  // panels that both carried the purple band and had none itself. It is canonical now, so the
+  // shapes that still differ are FLEET LINK's (asserted above) and this one's history.
+  assert.match(html, /<div class="panel" id="questionsview">\s*\n\s*<div class="panel-h">/, 'the Inbox now has the canonical band');
+  assert.match(html, /<div class="panel-b" id="questionsbody">/, 'and a real body to fold');
 
   // the rules name each block's REAL body region
   assert.match(html, /body\.dock-collapsed #dockview \.panel-b\{display:none\}/, 'dock hides its .panel-b');
@@ -902,8 +918,18 @@ test('collapsing never mutates the DOM, and the Inbox is deliberately not collap
   assert.ok(list, 'the allow-list is literal, not derived from a selector');
   assert.match(list[1], /dock:/, 'dock may collapse');
   assert.match(list[1], /link:/, 'fleet link may collapse');
-  assert.ok(!/questions|inbox/i.test(list[1]), 'the Inbox is NOT collapsible — that is the operator\'s call, and it carries a live bulk-submit control');
-  assert.ok(!/inbox-collapsed/.test(html), 'and no inbox collapse rule shipped ahead of that decision');
+  // ANSWERED. The Inbox was held out because collapsing it puts ANSWER ALL — a live bulk-submit
+  // — above hidden cards whose radio :checked state survives display:none untouched. The
+  // operator has since asked for the band and its collapse explicitly, so it is the fourth
+  // region on the SAME mechanism, and the hazard is closed rather than accepted.
+  assert.match(list[1], /inbox:/, 'the Inbox is now the fourth collapsible region');
+  assert.match(html, /body\.inbox-collapsed #answerall\{display:none\}/, 'ANSWER ALL is hidden while the body is folded');
+  // in CSS, NOT via the `hidden` property — renderQuestions re-sets that on every poll and
+  // would put the control straight back above the hidden cards
+  const aa = /if \(aa\) aa\.hidden = /.exec(app);
+  assert.ok(aa, 'renderQuestions still owns the hidden property, which is why CSS is the lever');
+  // and folding must never make an unread question invisible: the count stays in the head
+  assert.match(html, /body\.inbox-collapsed #questionsview \.panel-h \.count\{display:inline\}/, 'the count badge survives the fold');
 
   // transient by construction: a persisted collapse can hide a question across a reload
   assert.ok(!/localStorage|sessionStorage/.test(fn[0]), 'collapse state is not persisted');
@@ -921,8 +947,13 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // Measured before the change: the column stopped at its content and left ~424px (expanded) to
   // ~999px (collapsed) of dead black beneath FLEET LINK.
   assert.match(html, /main\.workspace > aside\.col\{align-self:stretch;min-height:0\}/, 'only the ASIDE asks to stretch');
-  // `align-items:start` on the grid STAYS — removing it would stretch the wall and the drill too
-  assert.match(html, /main\.workspace\{[^}]*align-items:start\}/, 'the grid default is untouched');
+  // SUPERSEDED by the fit-to-window directive. `align-items:start` was kept and worked around
+  // with a local `align-self` precisely so the wall and drill were not stretched — but that same
+  // property is what stopped the columns reaching the window height, which is the defect the
+  // operator reported. The grid now stretches and the shell is viewport-locked, so the columns
+  // fill rather than overflow; the `align-self` rule stays and is simply no longer load-bearing.
+  assert.match(html, /main\.workspace\{[^}]*align-items:stretch/, 'the grid stretches its columns');
+  assert.ok(!/main\.workspace\{[^}]*max-width:\d+px/.test(html), 'and is no longer width-capped');
 
   // FLEET LINK grows; the inbox does not. Growing the inbox was built first and rejected from its
   // own render: #questionsview is a bare card list with no background, so stretching it moved the

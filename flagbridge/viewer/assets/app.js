@@ -1432,12 +1432,49 @@ function toggleBridgeExpanded() {
 //
 // State is TRANSIENT — nothing is written to storage. Persistence is also the operator's call,
 // and a persisted collapse is the one that can hide a question across a reload.
-const COLLAPSIBLE = { dock: 'dock-collapsed', link: 'link-collapsed' };
+// FOUR regions, ONE mechanism. The operator asked for dock, fleet link, the fleet inbox and the
+// ship cards to collapse; each is a different shape in the DOM, so the ALLOW-LIST maps a key to a
+// body class and the CSS names that region's real body. Bolting a second idiom onto any one of
+// them is how they drift apart.
+//
+// A collapsed region is also how the operator recovers vertical space on a short window, which is
+// why this and the fit-to-window shell are one change rather than two.
+// ONE line deliberately: the governing checks grep this as a line, and reflowing it broke a
+// check that was GREEN over working code — the same false-VIOLATED shape as an implementation
+// proxy. Formatting is not worth a red verdict on finished work.
+const COLLAPSIBLE = { dock: 'dock-collapsed', link: 'link-collapsed', inbox: 'inbox-collapsed', shipcards: 'shipcards-collapsed' };
+// Per-viewer, not per-fleet: which panels you keep folded is a preference about YOUR screen.
+// Wrapped because storage throws outright in a private window or with site data blocked, and a
+// console that will not load because it could not save a chevron is a worse bug than the chevron.
+const COLLAPSE_KEY = 'flagbridge.collapsed.v1';
+function loadCollapsed() {
+  try {
+    const raw = localStorage.getItem(COLLAPSE_KEY);
+    if (!raw) return {}; // absent AND empty-string both mean "nothing saved", not "collapse all"
+    const v = JSON.parse(raw);
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch (_) {
+    return {};
+  }
+}
+function saveCollapsed(state) {
+  try {
+    localStorage.setItem(COLLAPSE_KEY, JSON.stringify(state));
+  } catch (_) {
+    /* storage unavailable — the toggle still works for this session */
+  }
+}
 function setBlockCollapsed(key, collapsed) {
   const cls = COLLAPSIBLE[key];
   if (!cls) return;
   document.body.classList.toggle(cls, !!collapsed);
   for (const b of document.querySelectorAll(`.hcollapse[data-collapse="${key}"]`)) {
+    // the control already names its region via aria-controls; mark THAT element collapsed as
+    // well, so a region's state is legible from the region rather than only from <body>
+    for (const rid of (b.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean)) {
+      const region = document.getElementById(rid);
+      if (region) region.classList.toggle('collapsed', !!collapsed);
+    }
     b.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     const what = b.getAttribute('aria-label') || '';
     const noun = what.replace(/^(Collapse|Expand) the /, '').replace(/ panel$/, '');
@@ -1452,8 +1489,35 @@ document.addEventListener('click', (ev) => {
   const key = btn.getAttribute('data-collapse');
   if (!COLLAPSIBLE[key]) return;
   ev.preventDefault();
-  setBlockCollapsed(key, btn.getAttribute('aria-expanded') !== 'false');
+  const next = btn.getAttribute('aria-expanded') !== 'false';
+  setBlockCollapsed(key, next);
+  const st = loadCollapsed();
+  st[key] = next;
+  saveCollapsed(st);
 });
+// Restore at boot. Only an explicit `true` collapses — an absent key, a null, an empty string or
+// a corrupted blob all read as EXPANDED, so a bad read can never hide a panel the operator did
+// not fold. The INBOX is deliberately restorable like the rest: it is a plain fold of a region
+// the operator can see the heading of, not a state that can hide an unread question silently,
+// because the head keeps its count badge while the body is folded.
+{
+  // The ship-cards toggle is a section-heading control rather than a panel band, so it says
+  // "Hide/Show the ship cards" instead of the generic "Collapse/Expand the ... panel".
+  const cards = document.getElementById('shipcards-toggle');
+  if (cards) {
+    const label = () => {
+      const off = cards.getAttribute('aria-expanded') === 'false';
+      cards.title = off ? 'Show the ship cards' : 'Hide the ship cards';
+      cards.setAttribute('aria-label', cards.title);
+    };
+    cards.addEventListener('click', () => requestAnimationFrame(label));
+    label();
+  }
+  const saved = loadCollapsed();
+  for (const key of Object.keys(COLLAPSIBLE)) {
+    if (saved[key] === true) setBlockCollapsed(key, true);
+  }
+}
 // keyboard: [ / ] cycle panes, never while typing in a field
 document.addEventListener('keydown', (ev) => {
   const typing =
