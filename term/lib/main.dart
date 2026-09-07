@@ -2214,33 +2214,46 @@ class _TerminalScreenState extends State<TerminalScreen> {
   // CRT renders byte-identically. The embedded terminal stays a real terminal.
 
   /// The terminal (or headless transcript) widget — LCARS pane body.
-  Widget _paneTerminal() => _transcript != null
-      ? TranscriptView(model: _transcript!, label: widget.label)
-      : _wrapTerminalScroll(TerminalView(
-          _terminal,
-          autoResize: !(Platform.isLinux && _forceTallTerminal),
-          controller: _termCtrl,
-          scrollController: _scrollCtrl,
-          autofocus: true,
-          backgroundOpacity: 1.0,
-          padding: const EdgeInsets.all(4),
-          theme: nostromoTokens.terminal,
-          onKeyEvent: _handleTerminalKeyEvent,
-        ));
+  // RepaintBoundary: give the terminal its OWN raster layer so the sidebar's
+  // 600ms cursor-blink and 1s clock setState (and any other sibling repaint) do
+  // not re-rasterise the terminal. Measured: without it a sibling setState
+  // repaints the terminal every tick; with it, zero. That periodic full-pane
+  // re-raster during a scroll is the "a bit janky" feel (scroll_repaint_
+  // isolation_test.dart). (OP-4-adjacent term scroll polish, 2026-09-07.)
+  Widget _paneTerminal() => RepaintBoundary(
+        child: _transcript != null
+            ? TranscriptView(model: _transcript!, label: widget.label)
+            : _wrapTerminalScroll(TerminalView(
+                _terminal,
+                autoResize: !(Platform.isLinux && _forceTallTerminal),
+                controller: _termCtrl,
+                scrollController: _scrollCtrl,
+                autofocus: true,
+                backgroundOpacity: 1.0,
+                padding: const EdgeInsets.all(4),
+                theme: nostromoTokens.terminal,
+                onKeyEvent: _handleTerminalKeyEvent,
+              )),
+      );
 
   /// The NOSTROMO-LINK sidebar — LCARS pane body.
-  Widget _paneSidebar({required bool expanded}) => BusSidebar(
-        model: _busModel,
-        role: widget.role,
-        label: widget.label,
-        expanded: expanded,
-        onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
-        onSwapAccount: (k) => _broker?.swapAccount(k),
-        onSetAccountEnabled: (k, e) => _broker?.setAccountAutoEnabled(k, e),
-        onSetWorkerVisible: (id, v) => _broker?.setPaneVisible(id, v),
-        onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
-        onConfigureSlots: _openFleetSlots,
-        dockingApi: _dockingApi,
+  // RepaintBoundary the sidebar too: its blurred phosphor is expensive to
+  // rasterise, so isolating it means a terminal-scroll repaint does not re-raster
+  // the sidebar, and its own periodic ticks stay off the terminal's layer.
+  Widget _paneSidebar({required bool expanded}) => RepaintBoundary(
+        child: BusSidebar(
+          model: _busModel,
+          role: widget.role,
+          label: widget.label,
+          expanded: expanded,
+          onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
+          onSwapAccount: (k) => _broker?.swapAccount(k),
+          onSetAccountEnabled: (k, e) => _broker?.setAccountAutoEnabled(k, e),
+          onSetWorkerVisible: (id, v) => _broker?.setPaneVisible(id, v),
+          onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
+          onConfigureSlots: _openFleetSlots,
+          dockingApi: _dockingApi,
+        ),
       );
 
   /// LCARS footer status: distinct hue family + text label (colour-blind safe).
@@ -2509,23 +2522,29 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                 // C3: a headless worker renders the hybrid
                                 // TranscriptView; everything else is the pty
                                 // TerminalView.
-                                child: _transcript != null
-                                    ? TranscriptView(
-                                        model: _transcript!, label: widget.label)
-                                    : _wrapTerminalScroll(TerminalView(
-                                        _terminal,
-                                        // Auto-size the pty to the rendered pane
-                                        // unless we're forcing it tall on Linux.
-                                        autoResize: !(Platform.isLinux &&
-                                            _forceTallTerminal),
-                                        controller: _termCtrl,
-                                        scrollController: _scrollCtrl,
-                                        autofocus: true,
-                                        backgroundOpacity: 1.0,
-                                        padding: const EdgeInsets.all(4),
-                                        theme: nostromoTokens.terminal,
-                                        onKeyEvent: _handleTerminalKeyEvent,
-                                      )),
+                                // RepaintBoundary: isolate the terminal's raster
+                                // layer from the sidebar's 600ms/1s setState so a
+                                // sidebar tick never re-rasterises the terminal
+                                // mid-scroll (see scroll_repaint_isolation_test).
+                                child: RepaintBoundary(
+                                  child: _transcript != null
+                                      ? TranscriptView(
+                                          model: _transcript!, label: widget.label)
+                                      : _wrapTerminalScroll(TerminalView(
+                                          _terminal,
+                                          // Auto-size the pty to the rendered pane
+                                          // unless we're forcing it tall on Linux.
+                                          autoResize: !(Platform.isLinux &&
+                                              _forceTallTerminal),
+                                          controller: _termCtrl,
+                                          scrollController: _scrollCtrl,
+                                          autofocus: true,
+                                          backgroundOpacity: 1.0,
+                                          padding: const EdgeInsets.all(4),
+                                          theme: nostromoTokens.terminal,
+                                          onKeyEvent: _handleTerminalKeyEvent,
+                                        )),
+                                ),
                               ),
                             ),
                             // Reserve the docked rail in docked AND fullscreen so
@@ -2534,20 +2553,24 @@ class _TerminalScreenState extends State<TerminalScreen> {
                             if (_sidebarMode != _SidebarMode.hidden)
                               SizedBox(
                                 width: kSidebarDockedWidth,
-                                child: BusSidebar(
-                                  model: _busModel,
-                                  role: widget.role,
-                                  label: widget.label,
-                                  onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
-                                  onSwapAccount: (k) => _broker?.swapAccount(k),
-                                  onSetAccountEnabled: (k, e) =>
-                                      _broker?.setAccountAutoEnabled(k, e),
-                                  onSetWorkerVisible: (id, v) =>
-                                      _broker?.setPaneVisible(id, v),
-                                  onSpawnSlot: (cwd) =>
-                                      _broker?.spawnWorker(cwd),
-                                  onConfigureSlots: _openFleetSlots,
-                                  dockingApi: _dockingApi,
+                                // RepaintBoundary: isolate the sidebar's periodic
+                                // repaints from the terminal (see _paneTerminal).
+                                child: RepaintBoundary(
+                                  child: BusSidebar(
+                                    model: _busModel,
+                                    role: widget.role,
+                                    label: widget.label,
+                                    onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
+                                    onSwapAccount: (k) => _broker?.swapAccount(k),
+                                    onSetAccountEnabled: (k, e) =>
+                                        _broker?.setAccountAutoEnabled(k, e),
+                                    onSetWorkerVisible: (id, v) =>
+                                        _broker?.setPaneVisible(id, v),
+                                    onSpawnSlot: (cwd) =>
+                                        _broker?.spawnWorker(cwd),
+                                    onConfigureSlots: _openFleetSlots,
+                                    dockingApi: _dockingApi,
+                                  ),
                                 ),
                               ),
                           ],
@@ -2555,20 +2578,22 @@ class _TerminalScreenState extends State<TerminalScreen> {
                         // fullscreen: expanded sidebar overlays the whole area.
                         if (_sidebarMode == _SidebarMode.fullscreen)
                           Positioned.fill(
-                            child: BusSidebar(
-                              model: _busModel,
-                              role: widget.role,
-                              label: widget.label,
-                              expanded: true,
-                              onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
-                              onSwapAccount: (k) => _broker?.swapAccount(k),
-                              onSetAccountEnabled: (k, e) =>
-                                  _broker?.setAccountAutoEnabled(k, e),
-                              onSetWorkerVisible: (id, v) =>
-                                  _broker?.setPaneVisible(id, v),
-                              onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
-                              onConfigureSlots: _openFleetSlots,
-                              dockingApi: _dockingApi,
+                            child: RepaintBoundary(
+                              child: BusSidebar(
+                                model: _busModel,
+                                role: widget.role,
+                                label: widget.label,
+                                expanded: true,
+                                onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
+                                onSwapAccount: (k) => _broker?.swapAccount(k),
+                                onSetAccountEnabled: (k, e) =>
+                                    _broker?.setAccountAutoEnabled(k, e),
+                                onSetWorkerVisible: (id, v) =>
+                                    _broker?.setPaneVisible(id, v),
+                                onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
+                                onConfigureSlots: _openFleetSlots,
+                                dockingApi: _dockingApi,
+                              ),
                             ),
                           ),
                       ],
