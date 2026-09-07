@@ -82,6 +82,20 @@ On this box that was DejaVu Sans — which does not itself contain `⎋ U+238B` 
 glyph fell through further still. Self-hosting them makes the result identical on every machine,
 which is the same reason every other face here is self-hosted.
 
+| file | glyphs | source | bytes | sha256 |
+| --- | --- | --- | --- | --- |
+| `nostromo-flag-icons.woff2` | the 12 UI symbols | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf` (Debian `fonts-dejavu-mono`), subsetted + renamed | 4436 | `0769fe0f8c4f0b058b52a1fff0c179980e14a2f97ed285d7aad6bf8de755bdf1` |
+
+Regenerate and verify:
+
+```
+sha256sum flagbridge/viewer/assets/fonts/nostromo-flag-icons.woff2
+```
+
+Unlike the five Google faces above, the source is a LOCAL system font, so the `source` column names
+the package path rather than a URL — there is no upstream fetch to re-run. The sha256 is of the
+SUBSET this repo ships, not of DejaVuSansMono.ttf.
+
 **Provenance.** Subsetted from **DejaVu Sans Mono** (`/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`,
 the only face on the build box covering all 12) to exactly those codepoints — 4436 bytes, cmap
 contains the 12 and nothing else. Rebuild with `fontTools.subset` over that codepoint list.

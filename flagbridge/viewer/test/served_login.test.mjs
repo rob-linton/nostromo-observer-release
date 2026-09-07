@@ -252,16 +252,38 @@ test('login.html links the self-hosted fonts.css and makes no third-party font r
   assert.ok(/--font-display:'Antonio','Oswald','Arial Narrow',system-ui,sans-serif/.test(login), 'display face carries its fallback stack');
 });
 
-test('fonts.css self-hosts Antonio 400/500/600/700 + Inter 400/500/600 with font-display:swap', () => {
+test('fonts.css self-hosts every Antonio 400-700 / Inter 400-600 weight the console asks for, with font-display:swap', () => {
   const faces = fontsCss.match(/@font-face\s*\{[^}]*\}/g) || [];
-  assert.ok(faces.length >= 7, `scanned ≥7 faces (got ${faces.length})`); // non-vacuity
+  assert.ok(faces.length >= 7, `scanned >=7 faces (got ${faces.length})`); // non-vacuity
+
+  // WHY THIS ASKS "IS THE WEIGHT COVERED" RATHER THAN "IS THERE A face AT font-weight:N".
+  // It used to require Antonio at STATIC 400/500/600/700 and Inter at 400/500/600 — the exact
+  // declaration shape #494 removed. Antonio and Inter are VARIABLE (fvar wght 100-700 and
+  // 100-900, read from the files), so one face per family carrying the axis RANGE is correct
+  // and N static faces from one file is the thing to avoid. Asserting the old shape would have
+  // required re-breaking it, so this asserts the PROPERTY the title claims — that weight is
+  // available, self-hosted, woff2, swap — which a range satisfies and a static face also
+  // satisfies. bin/check-font-no-synthetic-weights.sh owns the range-vs-static rule itself.
+  const coversWeight = (face, w) => {
+    const m = face.match(/font-weight:\s*(\d+)(?:\s+(\d+))?\s*;/);
+    if (!m) return false;
+    const lo = Number(m[1]);
+    const hi = m[2] === undefined ? lo : Number(m[2]);
+    return w >= lo && w <= hi;
+  };
+  // The icon face is a separate, deliberate static file scoped by unicode-range to 12 symbol
+  // codepoints; it must not be mistaken for the family's latin face.
+  const isIconFace = (face) => /nostromo-flag-icons\.woff2/.test(face);
+
   const want = [['Antonio', 400], ['Antonio', 500], ['Antonio', 600], ['Antonio', 700], ['Inter', 400], ['Inter', 500], ['Inter', 600]];
   for (const [fam, w] of want) {
-    const f = faces.find((x) => x.includes(`'${fam}'`) && new RegExp(`font-weight:\\s*${w}\\b`).test(x));
-    assert.ok(f, `${fam} ${w} face declared`);
-    assert.ok(/font-display:\s*swap/.test(f), `${fam} ${w} uses font-display:swap`);
-    assert.ok(/format\('woff2'\)/.test(f), `${fam} ${w} is woff2`);
-    assert.ok(/url\('\/assets\/fonts\/[^']+\.woff2'\)/.test(f), `${fam} ${w} is served from /assets/fonts/`);
+    const matches = faces.filter((x) => x.includes(`'${fam}'`) && coversWeight(x, w) && !isIconFace(x));
+    assert.ok(matches.length >= 1, `${fam} ${w} is covered by a self-hosted latin face`);
+    for (const f of matches) {
+      assert.ok(/font-display:\s*swap/.test(f), `${fam} ${w} uses font-display:swap`);
+      assert.ok(/format\('woff2'\)/.test(f), `${fam} ${w} is woff2`);
+      assert.ok(/url\('\/assets\/fonts\/[^']+\.woff2'\)/.test(f), `${fam} ${w} is served from /assets/fonts/`);
+    }
   }
   assert.ok(!/googleapis|gstatic/.test(fontsCss), 'fonts.css references no third-party host');
 });

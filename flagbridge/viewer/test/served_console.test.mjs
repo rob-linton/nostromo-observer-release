@@ -1116,8 +1116,16 @@ test('the faces the stacks name are actually self-hosted', () => {
   // IBM Plex Mono is NOT variable on Google Fonts: each weight is its own file. Assert the three
   // shipped weights point at three DISTINCT files, or a copy-paste would silently serve one
   // weight under three names.
-  const plex = [...css.matchAll(/font-family: 'IBM Plex Mono';[^}]*?font-weight: (\d+);[^}]*?url\('([^']+)'\)/gs)];
-  assert.equal(plex.length, 3, 'three Plex weights declared (500 deliberately not shipped)');
+  // The icon face (#501) is declared under EVERY family name — including Plex Mono — scoped by
+  // unicode-range to 12 symbol codepoints, and once per DECLARED weight because Chrome buckets a
+  // family's faces by weight before applying unicode-range. Those rules are a separate, deliberate
+  // category: they point at one shared STATIC file on purpose. Counting them here turned this
+  // assertion into 6 !== 3 and would have been "fixed" by deleting the icon coverage, so the match
+  // is scoped to the LATIN faces and the original intent — one distinct file per Plex weight — is
+  // asserted unchanged below.
+  const plex = [...css.matchAll(/font-family: 'IBM Plex Mono';[^}]*?font-weight: (\d+);[^}]*?url\('([^']+)'\)/gs)]
+    .filter((m) => !/nostromo-flag-icons\.woff2/.test(m[2]));
+  assert.equal(plex.length, 3, 'three Plex LATIN weights declared (500 deliberately not shipped)');
   assert.deepEqual(plex.map((m) => m[1]).sort(), ['400', '600', '700'], 'the weights the console asks for');
   assert.equal(new Set(plex.map((m) => m[2])).size, 3, 'three DISTINCT files — Plex Mono is not a variable font');
 
