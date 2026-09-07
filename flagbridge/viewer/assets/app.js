@@ -185,7 +185,7 @@ function markLinkFail(err) {
   renderLink();
 }
 
-// ============ P2.1 (1)+(5): fleet-online pill + footer, STARDATE ============
+// ============ P2.1 (1)+(5): fleet-online pill + footer ============
 // ● ONLINE reflects the FLEET (all docked ships online → ONLINE · n/N; some → DEGRADED; none →
 // OFFLINE; no ships → NO SHIPS) — distinct from #linkpill, this console's own link liveness.
 function renderFleetOnline(total, online) {
@@ -207,18 +207,6 @@ function renderFleetOnline(total, online) {
     foot.className = `online ${cls}`;
     foot.innerHTML = `<span class="dot ${cls}"></span> ${esc(txt)}`;
   }
-}
-// STARDATE: (year − 1947) × 1000 + the fraction of the year × 1000 — 2026-09-06 → 79681.7,
-// the mockup's "79xxx.x" shape, ticking as the clock moves.
-function stardate(d = new Date()) {
-  const start = new Date(d.getFullYear(), 0, 1);
-  const end = new Date(d.getFullYear() + 1, 0, 1);
-  const frac = (d - start) / (end - start);
-  return ((d.getFullYear() - 1947) * 1000 + frac * 1000).toFixed(1);
-}
-function renderStardate() {
-  const el = document.getElementById('stardate');
-  if (el) el.textContent = `STARDATE ${stardate()}`;
 }
 
 // ============ FLEET WALL — (V10) ranking-shape mapping + labelled attention groups ============
@@ -2535,11 +2523,9 @@ document.addEventListener('visibilitychange', () => {
 });
 setInterval(() => {
   renderLink();
-  renderStardate();
 }, 1000);
 
 applySettings();
-renderStardate();
 applyDevice();
 window.addEventListener('resize', applyDevice);
 initRail();

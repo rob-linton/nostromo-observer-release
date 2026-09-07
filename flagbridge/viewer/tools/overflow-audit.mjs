@@ -657,7 +657,7 @@ function visibilityCheck(ctx) {
     ['ship card', '.ship'],
     ['card link badge', '.ship .linkb'],
     ['sweep pills', '.cmdbar .sw-pill'],
-    ['footer stardate', '.footer .stardate'],
+    ['footer online', '#lcars-foot .online'],
   ];
   const seen = (el) => el && el.getClientRects().length > 0;
   const sized = (el) => { const r = el.getBoundingClientRect(); return r.width >= 1 && r.height >= 1; };

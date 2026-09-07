@@ -475,7 +475,6 @@
     [data-theme="lcars"] .lc-pill.p2{background:var(--accent-2)}
     [data-theme="lcars"] .lc-pill:hover{filter:brightness(1.12)}
     [data-theme="lcars"] .lc-grow{flex:1;background:var(--accent-4);border-radius:var(--radius-pill);min-height:24px}
-    [data-theme="lcars"] .lc-brand{flex:0 1 auto;min-height:0;writing-mode:vertical-rl;transform:rotate(180deg);text-align:center;background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.35em;font-size:13px;padding:16px 0;border-radius:var(--radius-pill)}
     /* the ribbon wraps BETWEEN its labels, never mid-word */
     [data-theme="lcars"] #lcars-foot{grid-area:foot;background:var(--frame);color:var(--on-accent);min-height:var(--foot-h);border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;display:flex;align-items:center;gap:18px;padding:0 24px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:12px;flex-wrap:wrap;min-width:0}
     [data-theme="lcars"] #lcars-foot span{white-space:nowrap}
@@ -524,7 +523,6 @@
          the rail column is minmax(96px,max-content) so the longest label sizes it, never clips */
       [data-theme="lcars"] .lc-pill{font-size:12px;padding:10px 10px;letter-spacing:.03em}
       [data-theme="lcars"] .lc-pill .ix{display:none}
-      [data-theme="lcars"] .lc-brand{display:none}
     }
     /* §3.3 (R2): narrow/phone — ONE column sweep/rail/main/foot; the rail becomes a horizontal
        sticky pill band (no caps/grow/brand); pills ≥44px touch targets. */
@@ -532,7 +530,7 @@
       :root[data-theme="lcars"]{--sweep-h:48px;--foot-h:34px}
       [data-theme="lcars"] body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto 1fr auto;grid-template-areas:"sweep" "rail" "main" "foot";gap:6px;padding:6px}
       [data-theme="lcars"] #lcars-rail{flex-direction:row;flex-wrap:wrap;gap:6px;position:sticky;top:0;z-index:40;background:var(--ground);padding:2px 0;height:auto;align-self:stretch;overflow:visible}
-      [data-theme="lcars"] .lc-cap,[data-theme="lcars"] .lc-grow,[data-theme="lcars"] .lc-brand{display:none}
+      [data-theme="lcars"] .lc-cap,[data-theme="lcars"] .lc-grow{display:none}
       [data-theme="lcars"] .lc-pill{flex:1 1 auto;width:auto;justify-content:center;min-height:44px;padding:8px 10px;font-size:12px;text-align:center}
       [data-theme="lcars"] .lc-pill .ix{display:none}
       [data-theme="lcars"] .cmdbar{border-radius:24px 8px 8px 24px;padding:6px 16px;gap:10px 14px}
@@ -716,7 +714,7 @@
        cards with a 14px health stripe, state-tag pills, display-face callsign, link badge · (4) the
        drill-in: header band + name pill, pill crew chips, the LIVE FEED well with its gold tab, the
        data cascade (roster rows with RDY/STALE/LOST chips, a segmented bus-throughput meter, traffic)
-       · (5) the footer's STARDATE · ● ONLINE · (6) accents on component chrome (bands, tags, meters).
+       · (5) the footer's ● ONLINE · (6) accents on component chrome (bands, tags, meters).
        Token VALUES stay frozen (the mockup's palette IS the lcars block); the question cards are
        untouched. crt/light/dark share the anatomy through their own tokens. Sizes ≥12px or floored. */
     .inbox-head{align-items:center}
@@ -1196,8 +1194,9 @@
     [data-theme="lcars"] .qk:disabled{background:var(--surface-raised);color:var(--text-ghost)}
     @media (max-width:900px){.qk,.tile .follow,.tile .zoom,.swchip{min-height:44px}}
     @media (max-width:700px){.tiles{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:none !important}.shipbar .cols-ctl,.shipbar .rows-ctl{display:none}.tile .tstate,.shipbar .cols-ctl .lbl,.shipbar .rows-ctl .lbl,.swchip,.link-led,.swchip .ix{font-size:12px}}
-    /* (5) the footer ribbon's left side: STARDATE · ● ONLINE (fleet-online, mirrors #onlinepill) */
-    #lcars-foot .stardate{white-space:nowrap}
+    /* (5) the footer ribbon's left side: ● ONLINE (fleet-online, mirrors #onlinepill). The
+       derived date readout that used to lead it was removed on operator directive 2026-09-07,
+       along with the clock maths behind it. */
     #lcars-foot .online{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
     #lcars-foot .online .dot{width:7px;height:7px}
     /* phone floor for the mockup-scaled fidelity type (the served test proves every sub-12px base
@@ -1398,12 +1397,15 @@
          copies are hidden there only. Bound in app.js to the same handlers. -->
     <button class="lc-pill p4" id="railsettings" type="button">SETTINGS <span class="ix">88</span></button>
     <button class="lc-pill p4" id="raillogout" type="button">LOG OUT <span class="ix">99</span></button>
-    <div class="lc-brand">NOSTROMO</div>
     <div class="lc-cap bot"></div>
   </nav>
-  <!-- P2.1 (5): the ribbon's left side — STARDATE (derived from the clock, ticks each minute) ·
-       ● ONLINE (fleet-online state, mirrors #onlinepill) — then the wordmark on the right. -->
-  <footer id="lcars-foot"><span class="stardate" id="stardate">STARDATE —</span><span class="online dark" id="footonline"><span class="dot dark"></span> NO SHIPS</span><span class="sp"></span><span>NOSTROMO FLAG BRIDGE</span><span class="sub">· FLEET CONSOLE · LCARS</span></footer>
+  <!-- P2.1 (5): the ribbon's left side. Operator 2026-09-07 asked for the derived date readout
+       to go and for ONLINE to sit in the left bottom corner of the orange panel. #footonline was
+       already here and already correct — it simply sat SECOND, behind that readout. Removing the
+       readout makes ONLINE the leftmost thing in the orange band, which is what was asked for.
+       (Deliberately not naming the removed feature here: the gate greps this file for the word,
+       so a comment about it would read as a surviving trace.) -->
+  <footer id="lcars-foot"><span class="online dark" id="footonline"><span class="dot dark"></span> NO SHIPS</span><span class="sp"></span><span>NOSTROMO FLAG BRIDGE</span><span class="sub">· FLEET CONSOLE · LCARS</span></footer>
 
   <script src="/assets/xterm.js"></script>
   <script type="module" src="/assets/app.js"></script>

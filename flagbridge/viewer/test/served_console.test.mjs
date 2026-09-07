@@ -144,7 +144,10 @@ test('§3.2: ≤1180px dissolves the two .col wrappers and orders Wall→Inbox�
 test('§3.3: ≤900px LCARS is one column sweep/rail/main/foot with a horizontal sticky rail band', () => {
   assert.ok(/grid-template-areas:"sweep" "rail" "main" "foot"/.test(html), 'one-column body areas');
   assert.ok(/#lcars-rail\{flex-direction:row;flex-wrap:wrap[^}]*position:sticky/.test(html), 'rail is a horizontal sticky band');
-  assert.ok(/\.lc-cap,\[data-theme="lcars"\] \.lc-grow,\[data-theme="lcars"\] \.lc-brand\{display:none\}/.test(html), 'caps/grow/brand hidden on narrow');
+  // the brand disc was removed entirely on operator directive 2026-09-07 ("remove this weird
+  // circle"), so the narrow tier hides caps + filler and there is no brand left to hide.
+  assert.ok(/\.lc-cap,\[data-theme="lcars"\] \.lc-grow\{display:none\}/.test(html), 'caps/grow hidden on narrow');
+  assert.ok(!/\.lc-brand/.test(html), 'and the brand disc leaves no rule behind');
   assert.ok(/\.lc-pill\{flex:1 1 auto[^}]*min-height:44px/.test(html), 'rail pills are ≥44px targets');
   assert.ok(/\(min-width:901px\) and \(max-width:1180px\)\{[\s\S]*?--rail-w:96px/.test(html), 'compact tier narrows the rail to 96px');
   assert.ok(/\.cmdbar \.chip \.lbl\{display:none\}/.test(html) && /class="lbl"/.test(app), 'chip word labels drop ≤700px via .lbl spans');
@@ -183,11 +186,14 @@ test('§3.4b: the rail STOPS are reachable — SETTINGS 88 / LOG OUT 99 are neve
   assert.ok(/\[data-theme="lcars"\] \.lc-grow\{flex:1/.test(html), 'the filler is what absorbs the slack');
   // and the tail must still come AFTER the filler in the rail, as the mockup has it
   const rail = html.slice(html.indexOf('<nav id="lcars-rail"'), html.indexOf('</nav>'));
-  const order = ['lc-grow', 'railsettings', 'raillogout', 'lc-brand'].map((k) => rail.indexOf(k));
-  assert.ok(order.every((i) => i >= 0), `filler, SETTINGS, LOG OUT and the brand are all in the rail (${order})`);
-  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'order is filler → SETTINGS → LOG OUT → brand, as the mockup has it');
-  // the brand yields first if a short viewport cannot fit everything
-  assert.ok(/\[data-theme="lcars"\] \.lc-brand\{flex:0 1 auto;min-height:0/.test(html), 'the brand shrinks before a pill does');
+  // The brand disc that used to close the rail was removed on operator directive 2026-09-07, so
+  // LOG OUT is now the tail. The property this test exists for is unchanged and is the reason the
+  // assertion is kept rather than dropped: the STOPS must still come after the filler, which is
+  // what stopped them being pushed past the fold.
+  const order = ['lc-grow', 'railsettings', 'raillogout'].map((k) => rail.indexOf(k));
+  assert.ok(order.every((i) => i >= 0), `filler, SETTINGS and LOG OUT are all in the rail (${order})`);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'order is filler → SETTINGS → LOG OUT');
+  assert.ok(!/lc-brand/.test(rail), 'and the brand disc is gone from the rail');
   // <=900 turns the rail into a horizontal band, where the viewport height rule must NOT apply
   const band = /@media \(max-width:900px\)[\s\S]*?#lcars-rail\{([^}]*)\}/.exec(html);
   assert.ok(band, 'the <=900 band rule is identifiable');
@@ -706,21 +712,18 @@ test('P2.1 mockup fidelity: sweep pills · segmented meter · card anatomy · dr
   assert.ok(/esc\(hasDod \? fmtBar\(m\.dod\) : '—'\)/.test(app) && /esc\(hasSteps \? fmtBar\(m\.steps\) : '—'\)/.test(app), 'an unreported dod/steps block reads — , never a fabricated 0/0');
   assert.ok(/const topicOf = \(p\) => \{[\s\S]*?workers\.find/.test(app), 'crew chips: topic from the pane or the summary workers, model badge when present');
   // (5) footer
-  assert.ok(/id="stardate"/.test(html) && /id="footonline"/.test(html) && /function stardate\(d = new Date\(\)\)/.test(app) && /\(d\.getFullYear\(\) - 1947\) \* 1000/.test(app), 'STARDATE · ● ONLINE on the ribbon');
+  // REVERSED by operator directive 2026-09-07: "put the online - 1/1 in the left bottom corner in
+  // the orange panel. also remove the stardate reference". The derived date readout and its clock
+  // maths are gone; ONLINE is what leads the ribbon. Asserted as the inverse rather than deleted,
+  // so neither the element nor the computation can return unnoticed.
+  assert.ok(/id="footonline"/.test(html), '● ONLINE is on the ribbon');
+  assert.ok(!/id="stardate"/.test(html), 'and the date readout is gone from the markup');
+  assert.ok(!/function stardate\(/.test(app) && !/renderStardate/.test(app), 'and its computation is gone from app.js, not just the span');
+  const footInner = /<footer id="lcars-foot"[^>]*>([\s\S]*?)<\/footer>/.exec(html);
+  assert.ok(footInner && /^<span class="online/.test(footInner[1].trim()), 'ONLINE is the FIRST child of the orange footer');
   // ANSWER ALL
   assert.ok(/id="answerall"/.test(html) && /CONFIRM · answer \$\{targets\.length\}/.test(app) && /if \(!label\) continue;/.test(app), 'ANSWER ALL with the second-press CONFIRM rule; empty free text never sent');
-  // the app's formula for 2026-09-06 00:00 local ≈ (2026−1947)·1000 + (248/365)·1000; the Date
-  // math spans a DST change (AEDT→AEST adds an hour), so allow ±0.2
-  const expected = (2026 - 1947) * 1000 + (248 / 365) * 1000;
-  assert.ok(Math.abs(Number(stardate2026()) - expected) <= 0.2, `the stardate formula gives the mockup's 79xxx.x shape for 2026-09-06 (${stardate2026()} ≈ ${expected.toFixed(1)})`);
-  assert.ok(/^796\d\d\.\d$/.test(stardate2026()), 'and it is a 79xxx.x value');
 });
-function stardate2026() {
-  const d = new Date(2026, 8, 6, 0, 0, 0);
-  const start = new Date(2026, 0, 1);
-  const end = new Date(2027, 0, 1);
-  return ((2026 - 1947) * 1000 + ((d - start) / (end - start)) * 1000).toFixed(1);
-}
 
 test('OP-15 in the viewer: an UNKNOWN question count is never rendered as a confident zero', () => {
   // The server sends `open_questions: null` when it CANNOT READ a ship's inbox, alongside
