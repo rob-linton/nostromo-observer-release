@@ -61,8 +61,11 @@ class _HelpDialog extends StatelessWidget {
                   color: _bg,
                   border: Border.all(color: _base, width: 1),
                   borderRadius: BorderRadius.circular(4),
-                  boxShadow: const [
-                    BoxShadow(color: Color(0x6600FF66), blurRadius: 24),
+                  // Read the accent (crt.accent1 == 0xFF00FF66, so byte-identical
+                  // under crt) so the dialog bloom is orange under LCARS instead of
+                  // a green glow around an otherwise-themed panel. (OP-4 glow holdout.)
+                  boxShadow: [
+                    BoxShadow(color: _bright.withAlpha(0x66), blurRadius: 24),
                   ],
                 ),
                 child: DefaultTextStyle(

@@ -1092,9 +1092,15 @@ class _BusSidebarState extends State<BusSidebar>
                   letterSpacing: 7,
                   height: 1.0,
                   color: _bright,
-                  shadows: const [
-                    Shadow(color: Color(0xE600FF66), blurRadius: 14),
-                    Shadow(color: Color(0x8000FF66), blurRadius: 30),
+                  // The wordmark glow followed the accent HUE via a hardcoded
+                  // phosphor-green literal, so under LCARS the letters themed to
+                  // orange (`_bright` = accent1) but kept a GREEN bloom. Read the
+                  // accent instead: crt.accent1 == 0xFF00FF66, so withAlpha here is
+                  // byte-identical to the old literals under crt, and the bloom
+                  // turns orange under LCARS with the letters. (OP-4 glow holdout.)
+                  shadows: [
+                    Shadow(color: _bright.withAlpha(0xE6), blurRadius: 14),
+                    Shadow(color: _bright.withAlpha(0x80), blurRadius: 30),
                   ],
                 ),
                 children: const [
