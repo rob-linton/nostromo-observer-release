@@ -3042,10 +3042,25 @@ function renderSimple(ranked) {
 // down and reconnected every 2 s.
 function renderSimpleGrid(host, ranked) {
   const xos = simpleMode === 'xos';
+  // ORDER-INDEPENDENT SIGNATURE — THE STORM ROOT CAUSE (proved from actual data, DIRECTIVE #2).
+  // The sig decides whether to REBUILD the whole view (tearing down + reconnecting every live tile);
+  // it must therefore change only when the SET of ships / panes changes, NOT when their ORDER does.
+  // The roster order is non-deterministic — the ship broker's `/api/panes` iterates a DashMap
+  // (`registry.list_with_role`, no sort, vs `active_controller` which DOES sort) — and it reorders
+  // on any pane reconnect or broker restart (a new hash seed). An order-DEPENDENT sig flapped on
+  // every such reorder, forcing a full teardown+remount; each remount replays the pane's `snap`, so
+  // every tile re-filled from scratch = the on-open "scroll storm" the operator reported. The
+  // appendSimple out-frame debounce (#543) cannot touch it — a remount is a fresh mount, not an out
+  // burst. Sorting the per-pane tokens (and the per-ship entries) makes a pure reorder a NO-OP; only
+  // a genuine add/remove/headless-flip rebuilds. Verified: the broker /panes order is stable per
+  // call, but the served sig is order-dependent and reconnect/restart reorders it. (A matching
+  // broker-side `list_with_role` sort is the source-side hardening; this console fix is effective
+  // immediately and independent of which broker version each ship runs.)
   const sig = `mode:${simpleMode}|` + ranked.map((s) => {
     const panes = (s.crew_tiles && s.crew_tiles.panes) || [];
-    return `${s.instance_id}:${panes.map((p) => `${p.id}~${p.headless ? 1 : 0}`).join(',')}`;
-  }).join('|');
+    const toks = panes.map((p) => `${p.id}~${p.headless ? 1 : 0}`).sort();
+    return `${s.instance_id}:${toks.join(',')}`;
+  }).sort().join('|');
   if (sig === simpleSig && host.querySelector('.sfleet')) { updateSimpleUsage(ranked); return; }
   simpleSig = sig;
 
