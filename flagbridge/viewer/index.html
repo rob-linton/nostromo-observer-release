@@ -764,7 +764,11 @@
     [data-theme="lcars"] .answerall{background:var(--accent-3);color:var(--on-accent);border:none;border-radius:var(--radius-pill);font-family:var(--font-display);font-size:12px}
     [data-theme="lcars"] .answerall.confirm{background:var(--warn)}
     /* (2) + (3) ship cards: stripe · callsign · state tag · XO · mission · segmented meter · metrics · link badge */
-    .fleet-wall{grid-template-columns:repeat(auto-fill,minmax(258px,1fr))}
+    /* 228, not 258. The mockup fits all six cards three-across at 1440; production laid out TWO
+       because the left column is ~742px and 258 needs 774 for three tracks plus the gaps. The
+       minimum only sets when a column is DROPPED — cards still stretch to fill, so at 1440 they
+       land at ~239px each rather than 365. Measured 3-across at 1680, 1440 and 900. */
+    .fleet-wall{grid-template-columns:repeat(auto-fill,minmax(228px,1fr))}
     .ship{border-left:none;padding:11px 13px 11px 27px;gap:8px;overflow:hidden}
     /* the mockup's 14px status STRIPE is a real element (a hue family, never colour-only: the
        state-tag carries the word) */
@@ -1087,7 +1091,11 @@
          cut 50px short — dead space traded for a clipped card. max-height:40% keeps the cap that
          stops a full wall crowding the drill out (past it the wall's own body scrolls), and the
          drill absorbs all the shrinking, which is right because its body scrolls anyway. */
-      main.workspace > section.col > #fleetview{flex:0 0 auto;max-height:40%}
+      /* The cap is applied to #shipcards by fitWallToWholeRows() instead of being a CSS
+         percentage here, because the rule that matters — end on a CARD BOUNDARY — depends on the
+         rendered row heights, which vary with card content and with the group labels between them.
+         A percentage cap lands wherever it lands, and where it landed was through the DoD row. */
+      main.workspace > section.col > #fleetview{flex:0 0 auto}
       main.workspace > section.col > #drillview{flex:1 1 auto}
       /* a COLLAPSED wall must not still claim half the column — it has no body left to show */
       body.shipcards-collapsed main.workspace > section.col > #fleetview{flex:0 0 auto}

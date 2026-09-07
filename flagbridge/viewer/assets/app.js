@@ -527,6 +527,7 @@ function renderFleet(data) {
     : `<span class="chip"><span class="dot dark"></span><b>NO SHIPS DOCKED</b></span>`;
   document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
   renderRail(ranked); // the rail IS the ship list, so it is drawn from the same ranked fleet
+  requestAnimationFrame(fitWallToWholeRows); // after the cards have laid out, never mid-card
   // P2.1 (1)+(5): the sweep's ● ONLINE pill and the footer's ● ONLINE mirror the FLEET-online state
   // (distinct from #linkpill, which is this console's own link liveness)
   renderFleetOnline(ranked.length, online);
@@ -2446,6 +2447,73 @@ const RAIL_ORDER = ['fleetview', 'questionsview', 'drillview', 'dockview'];
 // it. The structure is rebuilt only when the ship SET changes and the badges are refreshed every
 // poll: re-rendering the whole rail on a 2s cadence would throw away keyboard focus mid-tab and
 // restart the pill transitions twice a second for a number that usually has not moved.
+// ============ THE WALL ENDS ON A CARD BOUNDARY ============
+// The XO opened the deployed console against the mockup and found RIPLEY and LAMBERT sliced
+// horizontally through the DoD row. The page fits the viewport — cso-w5's gate measures 0px
+// document overflow at every LCARS width and is right — but it fits by giving the wall a fixed
+// slice, and a percentage cap lands wherever it lands. Where it landed was through a card.
+//
+// A half-drawn ship card is worse than a scrollbar: it reads as a rendering fault rather than as
+// more content. So the height is chosen from the RENDERED row boundaries, which is not something
+// CSS can express — rows vary with card content and with the NEEDS YOU / RUNNING / DARK labels
+// between them.
+//
+// The floor is one whole row. If the space cannot hold even that, the wall takes a row anyway and
+// the drill gives up the height (its body scrolls); showing one whole card beats showing two
+// severed ones, which is the invariant this exists to keep.
+// The DRILL's floor, not the wall's share. A percentage is arbitrary and lands wherever the
+// content happens to fall; what actually has to be protected is that the ship bridge below keeps
+// enough height for its band, its LIVE FEED bar and a row of tiles. The wall then takes whole rows
+// out of whatever is left, so a taller screen shows more ships and a short one still shows whole
+// ones. Measured at 1440x1050: the column is 922px, so the wall may take 486 — enough for the
+// NEEDS YOU and RUNNING groups (5 of 6 ships) — and the drill keeps 380.
+const DRILL_MIN_H = 380;
+const COL_GAP = 18;
+function fitWallToWholeRows() {
+  const host = document.getElementById('shipcards');
+  const wall = document.getElementById('wall');
+  const panel = document.getElementById('fleetview');
+  if (!host || !wall || !panel || host.classList.contains('collapsed')) return;
+  host.style.maxHeight = ''; // measure the UNCLAMPED layout, never last pass's answer
+  host.style.minHeight = '';
+  const cards = [...wall.querySelectorAll('.ship')];
+  if (!cards.length) return;
+  const cs = getComputedStyle(host);
+  const padB = parseFloat(cs.paddingBottom) || 0;
+  // Row bottoms in the host's own scroll space: rect-relative plus scrollTop, which is the same
+  // space clientHeight is measured in. box-sizing is border-box here, so a maxHeight of
+  // `rowBottom + paddingBottom` puts the fold exactly on the row's lower padding edge — verified
+  // in-page: setting 240 for a row ending at 240 gives 0px of card overflow.
+  const bottoms = [...new Set(cards.map((c) => Math.ceil(c.getBoundingClientRect().bottom - host.getBoundingClientRect().top + host.scrollTop)))].sort((a, b) => a - b);
+  const headH = panel.querySelector('.panel-h') ? panel.querySelector('.panel-h').offsetHeight : 0;
+  const col = panel.parentElement;
+  // The share only exists where there IS a flex column. Below 1181 `.col{display:contents}`
+  // dissolves it and clientHeight reads 0 — an earlier version RETURNED there, which is why the
+  // 900px case stayed cut by 160px while the wide ones were fixed. No column simply means no
+  // share to enforce, not "skip the invariant".
+  const share = col && col.clientHeight ? col.clientHeight - headH - DRILL_MIN_H - COL_GAP : Infinity;
+  // and what the layout itself offers, unclamped: if it is not constraining us, only the share is
+  const avail = Math.min(share, host.clientHeight || Infinity);
+  const fit = bottoms.filter((b) => b + padB <= avail).pop();
+  // PINNED, not capped. A max-height cannot create space: below 1181 the layout squeezed the wall
+  // to 55px — a third of one card — and a cap of 230 changed nothing, so DALLAS and KANE stayed
+  // sliced by 160px while the wide widths were already clean. Setting min and max to the same
+  // boundary makes the fold land ON a row edge whatever the layout wanted, which is the invariant:
+  // whole cards or none.
+  const px = `${(fit == null ? bottoms[0] : fit) + padB}px`;
+  host.style.maxHeight = px;
+  host.style.minHeight = px;
+}
+// A single rAF after render is too early: card heights settle as the meters and metrics lay out,
+// and a boundary computed from the intermediate layout missed by 2px — enough to slice a card.
+// Observing the wall re-runs it whenever the grid's own size changes. Clamping the HOST does not
+// change #wall's height, so this cannot feed itself.
+if ('ResizeObserver' in window) {
+  const wallEl = document.getElementById('wall');
+  if (wallEl) new ResizeObserver(() => fitWallToWholeRows()).observe(wallEl);
+}
+window.addEventListener('resize', () => requestAnimationFrame(fitWallToWholeRows));
+
 let railShipSig = '';
 // HOME is a NAVIGATION state, not a selection state, and it has to be tracked separately because
 // the console AUTO-PICKS a ship whenever none is chosen (app.js:621) so the drill always has
