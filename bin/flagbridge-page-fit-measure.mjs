@@ -71,12 +71,25 @@ const HEIGHT = 1050;
 // tile grid wrapping to a second row. A fixture that cannot produce the operator's layout
 // cannot evidence a verdict about it.
 const LIVE = argv.includes('--live');
+// --fixture forces the synthetic fleet override even on a LIVE target. The live console can
+// hold ONE ship while the design mockup draws six, and a one-ship wall evidences nothing about
+// banding, density or hierarchy. This renders the DEPLOYED code against a comparable fleet;
+// the data is synthetic and every artifact that uses it must say so.
+const FIXTURE = argv.includes('--fixture');
 // --drill opens a ship (the drill-in tile grid) before measuring. THIS IS THE OPERATOR'S STATE:
 // the screenshot that started this repair showed tiles for sampleproject4, sampleproject2 and
 // DOCS-BUILD below the fold, and those are one ship's CREW PANES rendered into #shiptiles.
 // The fleet wall alone fits; the tile grid is what runs the document past the viewport.
 const DRILL = argv.includes('--drill');
 const SHOT_DIR = argOf('--shot', '');
+// --click <selector> presses a control before measuring, so a STATE reached only by
+// interaction can be rendered and measured too. `#colhide` (the ▥ PANEL control) hides the
+// whole right column; that state had never been looked at, and a layout state nobody renders
+// is a layout state nobody has checked.
+const CLICK_SEL = argOf('--click', '');
+// --label tags the screenshot filenames, so several states can land in one directory without
+// one overwriting another.
+const LABEL = argOf('--label', '');
 
 /** Every scroll container that hides content, worst first. `document.documentElement` is
  *  included so the document-level case appears in the same list as the inner ones. */
@@ -300,13 +313,13 @@ async function main() {
   for (const width of WIDTHS) {
     try {
       await send('Emulation.setDeviceMetricsOverride', { width, height: HEIGHT, deviceScaleFactor: 1, mobile: false }, sessionId);
-      if (!LIVE) {
+      if (!LIVE || FIXTURE) {
         await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScriptSrc})(${JSON.stringify(payloads)})` }, sessionId);
       }
       await navigate(`${base}/`);
       // NON-VACUITY: the fleet is the content that overflows, so a wall that never rendered
       // makes any verdict meaningless. Wait for it, and fail loudly if it never arrives.
-      const need = LIVE ? 1 : wantShips;
+      const need = LIVE && !FIXTURE ? 1 : wantShips;
       let ships = 0;
       for (let i = 0; i < 60; i++) {
         ships = await evaluate("document.querySelectorAll('#wall .ship').length");
@@ -329,6 +342,15 @@ async function main() {
         }
         if (!tiles || !tiles.n) notMeasured(`at ${width}px the drill-in opened no tiles — #shiptiles is ${tiles ? 'empty' : 'absent'}, so this is not the layout the operator reported`);
         await sleep(1500); // tiles stream in; let the grid reach its final height
+      }
+      if (CLICK_SEL) {
+        // A control that is not there is NOT "nothing to click" — it means the state asked for
+        // was never entered, so any verdict below would describe a different page.
+        const clicked = await evaluate(
+          `(() => { const el = document.querySelector(${JSON.stringify(CLICK_SEL)}); if (!el) return 'absent'; el.click(); return 'clicked'; })()`,
+        );
+        if (clicked !== 'clicked') notMeasured(`at ${width}px the control \`${CLICK_SEL}\` is ${clicked} — the requested state was not entered`);
+        await sleep(900); // let the layout reflow after the toggle
       }
       await sleep(400); // let the layout settle after the last paint
       const pageFit = await evaluate(`(() => { const ih = window.innerHeight; ${pageFitBlock} return page_fit; })()`);
@@ -366,7 +388,8 @@ async function main() {
       const informational = scan.other;
       if (SHOT_DIR) {
         const { data } = await send('Page.captureScreenshot', { format: 'png' }, sessionId);
-        writeFileSync(join(SHOT_DIR, `page-fit-${width}-${DRILL ? 'drillin' : 'wall'}.png`), Buffer.from(data, 'base64'));
+        const tag = LABEL || (DRILL ? 'drillin' : 'wall');
+        writeFileSync(join(SHOT_DIR, `console-${width}-lcars-${tag}.png`), Buffer.from(data, 'base64'));
       }
       results.push({
         width, ships, tiles, page_fit: pageFit,

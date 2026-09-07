@@ -212,7 +212,7 @@ function wsReader(socket, onClose) {
 // The fake ship: the bridge surface the console's BridgeAdapter dials, plus the flag-wire
 // `question` push. Paths verified against flagbridge/src/bridge_adapter.rs.
 // ---------------------------------------------------------------------------------------
-class FakeShip {
+export class FakeShip {
   constructor(iid, callsign) {
     this.iid = iid;
     this.callsign = callsign;
@@ -358,11 +358,15 @@ class FakeShip {
   }
   /** Raise a question ON THE WIRE, exactly as a ship's XO would. Records it so every
    *  scenario can assert its own premise (the question really was raised). */
-  raiseQuestion(id, question, severity = 'routine') {
+  // `options` is a parameter because a question's options must be present on the FIRST
+  // announce: the console keeps what it first saw, so attaching them afterwards and
+  // re-announcing leaves `hasOptions` false and the card renders no radios. Defaults to []
+  // so every existing caller is unchanged.
+  raiseQuestion(id, question, severity = 'routine', options = []) {
     const q = {
       schema: 'nostromo.question/1', id, instance_id: this.iid, callsign: this.callsign,
       severity, question, context: 'raised by the inbox oracle over the wire',
-      options: [], asked_at: Date.now(), seq: this.raised.length + 1, status: 'open', flag_candidates: [],
+      options, asked_at: Date.now(), seq: this.raised.length + 1, status: 'open', flag_candidates: [],
     };
     this.raised.push(q);
     const delivered = this.push({ t: 'question', event: 'opened', question: q });
@@ -391,7 +395,7 @@ class FakeShip {
 // ---------------------------------------------------------------------------------------
 // A private console process + an authenticated client for its browser API.
 // ---------------------------------------------------------------------------------------
-class PrivateConsole {
+export class PrivateConsole {
   constructor(dir, bin) {
     this.dir = dir;
     this.bin = bin || CONSOLE_BIN;
