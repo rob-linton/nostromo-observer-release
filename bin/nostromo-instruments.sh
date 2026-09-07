@@ -97,6 +97,13 @@ REGISTRY=(
   # three processes and binds three ports per run, a different resource shape from
   # reading a file. Run it with --gated or --only I18.
   "I18|dock-path|gated"
+  # The OP-1 auto-deploy liveness gate. Added 2026-09-07: auto-deploy replaced the manual
+  # deploy-owner, and a SILENTLY dead timer (stopped/disabled/ExecStart script gone) puts
+  # the console straight back to stale with nobody watching — the deployer's log records no
+  # no-op poll and systemctl reports a stopped timer without complaint. Asserts three
+  # liveness signals (timer active+enabled, heartbeat recency, check-deploy-current green);
+  # network tier because it runs check-deploy-current (git fetch + TLS).
+  "I22|flagbridge-autodeploy-live|network"
 )
 
 # ---- ONE thing that would clear each instrument ------------------------------

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""I19 `flagbridge-autodeploy-live` — the OP-1 auto-deploy is ALIVE and serving current.
+"""I22 `flagbridge-autodeploy-live` — the OP-1 auto-deploy is ALIVE and serving current.
 
 WHAT IT DETECTS
   A silently-dead flagbridge auto-deploy. The timer (nostromo-flagbridge-autodeploy.timer)
@@ -47,7 +47,7 @@ _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
 lib = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(lib)
 
-IDENT = "I19"
+IDENT = "I22"
 SLUG = "flagbridge-autodeploy-live"
 
 UNIT = os.environ.get("AD_UNIT_LIVE", "nostromo-flagbridge-autodeploy.timer")
@@ -59,6 +59,12 @@ HEARTBEAT = pathlib.Path(
 RECENCY_MAX_S = int(os.environ.get("AD_LIVE_RECENCY_S", "900"))
 CHECK = pathlib.Path(__file__).resolve().with_name("check-deploy-current.sh")
 WORKTREE = pathlib.Path(os.environ.get("AD_WORKTREE", os.path.expanduser("~/.nostromo-flagbridge-deploy")))
+STATE = pathlib.Path(os.environ.get("AD_STATE", os.path.expanduser("~/.observer-term-review/flagbridge-autodeploy.state")))
+# A red gate is the NORMAL state for the ~2-3 min between a merge and the timer serving it.
+# Only treat it as a fault if the deployer has not SUCCESSFULLY deployed within this window
+# (the state file advances on every confirmed serve) — i.e. it is stuck, not just one merge
+# behind. Prevents cry-wolf during active merging while still catching a stuck deployer.
+DEPLOY_GRACE_S = int(os.environ.get("AD_LIVE_DEPLOY_GRACE_S", "600"))
 
 
 def _sysctl(*args) -> str:
@@ -111,14 +117,21 @@ def analyze() -> dict:
         if rc == 0:
             cdc_note = "green"
         else:
-            cdc_note = f"exit {rc}"
-            # A red gate is a finding only when the mechanism is otherwise ALIVE — if the
-            # timer is down (findings above), that is the root cause and this would be
-            # noise. When alive, a red gate means it is not keeping up: report it.
+            # How long since the deployer last SUCCESSFULLY served? (state mtime)
+            state_age = (time.time() - STATE.stat().st_mtime) if STATE.exists() else float("inf")
             mechanism_alive = active == "active" and HEARTBEAT.exists() and (time.time() - HEARTBEAT.stat().st_mtime) <= RECENCY_MAX_S
-            if mechanism_alive:
-                why = next((ln for ln in reversed(out.strip().splitlines()) if ln.startswith(("FAIL", "CHECK_BROKEN"))), "console not current")
-                findings.append({"check": "served-current", "detail": f"check-deploy-current {cdc_note}: {why[:120]}"})
+            if mechanism_alive and state_age <= DEPLOY_GRACE_S:
+                # Red, but a serve happened within the grace window — this is the normal
+                # catch-up after a fresh merge, not a stuck deployer. Not a finding.
+                cdc_note = f"exit {rc} (catching up; last serve {int(state_age)}s ago)"
+            else:
+                cdc_note = f"exit {rc}"
+                # Down timer OR no successful serve within grace: the deployer is not
+                # keeping up. Only add this finding when the timer itself is alive, so a
+                # dead-timer root cause (findings above) is not double-counted as noise.
+                if mechanism_alive:
+                    why = next((ln for ln in reversed(out.strip().splitlines()) if ln.startswith(("FAIL", "CHECK_BROKEN"))), "console not current")
+                    findings.append({"check": "served-current", "detail": f"stale {int(state_age)}s with no serve: {why[:100]}"})
     else:
         cdc_note = f"missing at {CHECK}"
         findings.append({"check": "served-current", "detail": f"check-deploy-current.sh not found at {CHECK}"})
