@@ -23,5 +23,22 @@ fi
 if ! grep -qE 'shipcards-toggle' "$A"; then
   echo "FAIL: app.js binds no handler to the toggle — control would be inert"; fail=1
 fi
+
+# ---- Operator restatement 2026-09-07: "add a collapsable toolbar to the fleet cards
+# section so i can hide them if i want to". The toggle clauses above are necessary but not
+# sufficient — the operator asked for a TOOLBAR: the same banded header the rest of the
+# console uses, carrying the control. A bare chevron floating over the cards satisfies
+# every clause above and is not what was asked.
+# ---- FLEET-WALL TOOLBAR ----
+tb_line=$(grep -nE 'id="shipcards-toggle"' "$V" | head -1 | cut -d: -f1)
+if [ -z "$tb_line" ]; then
+  echo "FAIL: no fleet-wall toolbar — there is no #shipcards-toggle to anchor one"; fail=1
+else
+  ctx=$(sed -n "$(( tb_line > 3 ? tb_line - 3 : 1 )),$(( tb_line + 1 ))p" "$V")
+  if ! printf '%s' "$ctx" | grep -qE 'class="[^"]*\b(panel-h|section-head|toolbar)\b'; then
+    echo "FAIL: the fleet-cards toggle sits in no toolbar (.panel-h/.section-head/.toolbar) — a collapsable TOOLBAR was asked for, not a bare control"; fail=1
+  fi
+fi
+
 if [ "$fail" = 0 ]; then echo "PASS: ship cards collapse via the panel idiom"; fi
 exit "$fail"
