@@ -42,7 +42,12 @@ struct Tail {
 
 pub struct PaneScreens {
     tails: Mutex<HashMap<String, Tail>>,
-    tx: broadcast::Sender<PaneChunk>,
+    /// One broadcast channel PER pane, created on first push/subscribe. NOT one shared
+    /// channel filtered by `pane_id`: at wall scale that made every socket process the
+    /// whole ship's byte stream and fire `Lagged` on AGGREGATE output, so one busy pane
+    /// spuriously resynced every other pane's tile. Per-pane isolates each tile — a
+    /// `Lagged(n)` reflects only that pane's backlog, and a subscriber never has to filter.
+    channels: Mutex<HashMap<String, broadcast::Sender<PaneChunk>>>,
 }
 
 impl Default for PaneScreens {
@@ -53,11 +58,22 @@ impl Default for PaneScreens {
 
 impl PaneScreens {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(FANOUT_CAP);
         PaneScreens {
             tails: Mutex::new(HashMap::new()),
-            tx,
+            channels: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The broadcast sender for ONE pane, created on first use. Per-pane delivery is the
+    /// wall-scale fix: a subscriber gets only this pane's bytes and a `Lagged` reflects
+    /// only this pane's backlog, so a busy pane can no longer lag every other tile.
+    fn sender_for(&self, pane_id: &str) -> broadcast::Sender<PaneChunk> {
+        self.channels
+            .lock()
+            .unwrap()
+            .entry(pane_id.to_string())
+            .or_insert_with(|| broadcast::channel(FANOUT_CAP).0)
+            .clone()
     }
 
     /// Record a pane's output chunk: a snapshot clears the pane's tail first; an
@@ -75,8 +91,9 @@ impl PaneScreens {
             }
             tail.last_seq = tail.last_seq.max(seq);
         }
-        // A send error only means no viewers are attached — the tail still updated.
-        let _ = self.tx.send(PaneChunk {
+        // Fan out on THIS pane's OWN channel. A send error only means no viewers are
+        // attached — the tail still updated.
+        let _ = self.sender_for(pane_id).send(PaneChunk {
             pane_id: pane_id.to_string(),
             is_snapshot,
             seq,
@@ -101,9 +118,11 @@ impl PaneScreens {
             .unwrap_or_default()
     }
 
-    /// Attach a live viewer — every subsequent [`Self::push`] is delivered here.
-    pub fn subscribe(&self) -> broadcast::Receiver<PaneChunk> {
-        self.tx.subscribe()
+    /// Attach a live viewer to ONE pane. The returned receiver gets ONLY that pane's
+    /// chunks, so the caller never filters and a `Lagged` reflects only this pane's
+    /// backlog — the wall-scale fix consumed by `ship_terminal_ws`.
+    pub fn subscribe(&self, pane_id: &str) -> broadcast::Receiver<PaneChunk> {
+        self.sender_for(pane_id).subscribe()
     }
 }
 
@@ -146,7 +165,7 @@ mod tests {
     #[tokio::test]
     async fn a_subscriber_receives_pushed_chunks() {
         let s = PaneScreens::new();
-        let mut rx = s.subscribe();
+        let mut rx = s.subscribe("p-w1");
         s.push("p-w1", false, 7, b"live bytes");
         let chunk = rx.recv().await.expect("chunk");
         assert_eq!(chunk.pane_id, "p-w1");
@@ -158,9 +177,29 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_chunk_is_flagged_for_the_viewer() {
         let s = PaneScreens::new();
-        let mut rx = s.subscribe();
+        let mut rx = s.subscribe("p-w1");
         s.push("p-w1", true, 1, b"SCREEN");
         let chunk = rx.recv().await.expect("chunk");
         assert!(chunk.is_snapshot, "viewer clears before writing a snapshot");
+    }
+    #[tokio::test]
+    async fn a_subscriber_receives_only_its_own_panes_bytes() {
+        // The wall-scale fix, behaviourally: with per-pane channels a viewer on p-w1 must
+        // NOT see p-xo's output at all (previously every socket saw every pane and filtered,
+        // so p-xo's traffic counted against p-w1's backlog and could Lag its tile).
+        let s = PaneScreens::new();
+        let mut rx_w1 = s.subscribe("p-w1");
+        let mut rx_xo = s.subscribe("p-xo");
+        s.push("p-xo", false, 1, b"XO output");
+        s.push("p-w1", false, 1, b"W1 output");
+        // p-w1's receiver gets W1 first and only — never XO.
+        let c = rx_w1.recv().await.expect("w1 chunk");
+        assert_eq!(c.pane_id, "p-w1");
+        assert_eq!(&*c.bytes, b"W1 output");
+        assert!(rx_w1.try_recv().is_err(), "p-w1 must not receive p-xo's bytes");
+        // p-xo's receiver got exactly its own one chunk.
+        let x = rx_xo.recv().await.expect("xo chunk");
+        assert_eq!(x.pane_id, "p-xo");
+        assert_eq!(&*x.bytes, b"XO output");
     }
 }
