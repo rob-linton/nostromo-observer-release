@@ -954,13 +954,13 @@ test('collapsing never mutates the DOM, and the Inbox is deliberately not collap
   // operator has since asked for the band and its collapse explicitly, so it is the fourth
   // region on the SAME mechanism, and the hazard is closed rather than accepted.
   assert.match(list[1], /inbox:/, 'the Inbox is now the fourth collapsible region');
-  assert.match(html, /body\.inbox-collapsed #answerall\{display:none\}/, 'ANSWER ALL is hidden while the body is folded');
+  assert.match(html, /body\.inbox-collapsed #answerall[^{]*\{display:none\}/, 'ANSWER ALL is hidden while the body is folded (collapsed or empty)');
   // in CSS, NOT via the `hidden` property — renderQuestions re-sets that on every poll and
   // would put the control straight back above the hidden cards
   const aa = /if \(aa\) aa\.hidden = /.exec(app);
   assert.ok(aa, 'renderQuestions still owns the hidden property, which is why CSS is the lever');
   // and folding must never make an unread question invisible: the count stays in the head
-  assert.match(html, /body\.inbox-collapsed #questionsview \.panel-h \.count\{display:inline\}/, 'the count badge survives the fold');
+  assert.match(html, /body\.inbox-collapsed #questionsview \.panel-h \.count[^{]*\{display:inline\}/, 'the count badge survives the fold');
 
   // transient by construction: a persisted collapse can hide a question across a reload
   assert.ok(!/localStorage|sessionStorage/.test(fn[0]), 'collapse state is not persisted');
@@ -977,7 +977,7 @@ test('collapsing never mutates the DOM, and the Inbox is deliberately not collap
 test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // Measured before the change: the column stopped at its content and left ~424px (expanded) to
   // ~999px (collapsed) of dead black beneath FLEET LINK.
-  assert.match(html, /main\.workspace > aside\.col\{align-self:stretch;min-height:0;overflow-y:auto\}/, 'the ASIDE stretches to the column and SCROLLS if the natural stack exceeds it');
+  assert.match(html, /main\.workspace > aside\.col\{align-self:stretch;min-height:0\}/, 'the ASIDE stretches to the column; overflow lives in the expanded panel content region, not here');
   // SUPERSEDED by the fit-to-window directive. `align-items:start` was kept and worked around
   // with a local `align-self` precisely so the wall and drill were not stretched — but that same
   // property is what stopped the columns reaching the window height, which is the defect the
@@ -1000,13 +1000,16 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // rows all 34px, still 0 and 0. Asserted as all three facts together, because any one of them
   // alone is satisfied by a state the operator has already rejected.
   // STATE 5 (operator 2026-09-07, reversing STATE 4): "when anything is collapsed dont let it
-  // expand to fill." The right column is TOP-PACKED — every panel flex:0 0 auto (natural height),
-  // stacked from the top, leftover space at the BOTTOM, aside scrolls on overflow. FLEET LINK no
-  // longer grows into the column; that grow was the void a collapsed/empty inbox left, and it made
-  // the dock/link bodies absorb the slack (measured: collapsing the inbox grew dock 181->336px,
-  // link 103->277px). Proven RED->GREEN by bin/check-right-column-top-pack.mjs (19/3 -> 22/0).
-  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:0 0 auto;min-height:0/, 'FLEET LINK is natural height, not a grower');
-  assert.match(html, /main\.workspace > aside\.col > #dockview\{flex:0 0 auto;min-height:0\}/, 'the dock is natural height too');
+  // STATE 6 (operator 2026-09-07, reconciling the two directives). #517's "nothing grows" was the
+  // far end of the swing and it left FLEET LINK small over a 469px void: "the text with the
+  // scrollbar should expand to fill the dead space." The model is between the extremes — a
+  // COLLAPSED/EMPTY panel is a fixed thin header, an EXPANDED panel with scrollable content GROWS
+  // to fill. FLEET LINK (roster + traffic) grows; the DOCK (a form, no scrollable content) stays
+  // natural. Proven RED->GREEN by bin/check-right-column-expand-fill.mjs (state 1: 469px void ->
+  // FLEET LINK 660px filling; a stretching COLLAPSED panel is caught too).
+  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto;min-height:0/, 'FLEET LINK GROWS to fill — roster + traffic scroll within');
+  assert.match(html, /main\.workspace > aside\.col > #dockview\{flex:0 0 auto;min-height:0\}/, 'the DOCK is a form, natural height, never a grower');
+  assert.match(html, /body\.has-questions:not\(\.inbox-collapsed\):not\(\.inbox-empty\) main\.workspace > aside\.col > #questionsview\{flex:1 1 auto\}/, 'the inbox GROWS only while it has cards and is neither collapsed nor empty');
   // "The inbox is never compressed" was satisfiable while the column could GROW. Once the shell is
   // viewport-locked on every theme it is not: held rigid at 734px the inbox left 107px for the dock
   // and the roster — less than their two heads — so they were CUT instead, 253px unreachable,
@@ -1014,11 +1017,11 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // the biggest, so it absorbs least of any shortfall) and yields by SCROLLING its own body rather
   // than by cutting its neighbours. Asserted with the body, because growth without the scroll is
   // the version that clips.
-  assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto;min-height:0\}/, 'the inbox is natural height — a collapsed or empty one does not grow into a void');
-  // the bodies keep overflow:auto (harmless now the panel is content-sized); the ASIDE is what
-  // scrolls when the natural stack exceeds the column, so no LCARS panel is compressed and clipped
-  assert.match(html, /#questionsview > #questionsbody,#dockview > #dockbody\{flex:1 1 auto;min-height:0;overflow:auto\}/, 'the panel bodies still declare their own overflow');
-  assert.match(html, /#rosterview #rosterlist\{flex:0 1 auto;min-height:0;overflow:auto;display:flex/, 'the roster list is natural height, not a grower');
+  assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto;min-height:0\}/, 'the inbox base is fixed — collapsed or empty it is a thin header, not a void');
+  // an EMPTY inbox folds its body like a collapsed one, so 0-open reads as just the header band
+  assert.match(html, /body\.inbox-empty #questionsview \.panel-b\{display:none\}/, 'a 0-open inbox folds to its header (operator: "0-open = just the header")');
+  assert.match(html, /#questionsview > #questionsbody,#dockview > #dockbody\{flex:1 1 auto;min-height:0;overflow:auto\}/, 'the growable panel bodies carry their own overflow (the scrollbar-ed content)');
+  assert.match(html, /#rosterview #rosterlist\{flex:1 1 auto;min-height:0;overflow:auto;display:flex/, 'the roster list takes FLEET LINK\'s grown height and scrolls within it');
   // CORRECTED 2026-09-07. This asserted `flex:1 0 auto` and PASSED while the operator was
   // photographing the void. It was not wrong about the source — :393 really did say that, and
   // measurement on a real console in real Chrome showed the BOX was already exact: one ship

@@ -1150,7 +1150,7 @@
        and change the height behaviour of the wall and the drill too; the aside is the only thing
        that needs to stretch, so it asks for it itself. */
     @media (min-width:1181px){
-      main.workspace > aside.col{align-self:stretch;min-height:0;overflow-y:auto}
+      main.workspace > aside.col{align-self:stretch;min-height:0}
       /* NOTHING GROWS. The rule here used to make FLEET LINK the grower, on the reasoning that
          SOMETHING had to fill the column and a real panel with a background fills it better than a
          bare card list does. That reasoning was sound about WHERE the void goes and wrong about
@@ -1195,10 +1195,26 @@
          into. shrink:0 means a panel is never compressed below its content (an LCARS .panel is
          overflow:hidden and would AMPUTATE, not scroll); when the stack exceeds the column the
          ASIDE scrolls instead (overflow-y:auto above). */
+      /* THE UNIFIED MODEL (operator directive 2026-09-07, reconciling two directives that read as
+         opposite). #517 swung to "nothing grows", which left FLEET LINK small over a 469px void —
+         "the text with the scrollbar should expand to fill the dead space." The truth is between
+         the extremes:
+           - a COLLAPSED panel, or the inbox at 0-open, is a FIXED thin header (flex:0 0 auto) and
+             never stretches — that is the "dont let collapsed panels expand to fill";
+           - an EXPANDED panel with SCROLLABLE content (FLEET LINK = roster + traffic; the inbox
+             when it holds question cards) GROWS to fill, flex:1 1 auto + min-height:0, its content
+             region overflow:auto, so its scrollbar-ed text expands into the dead space;
+           - the DOCK is a form with no scrollable content, so it stays natural height even open;
+           - multiple growable panels expanded SHARE the space. The dead space is ALWAYS taken by
+             whatever is expanded, never left as a void, and a collapsed header never stretches.
+         The inbox grows ONLY while it actually has cards to show and is neither collapsed nor
+         provably empty (`inbox-empty`, decided in ONE place in app.js). Empty or collapsed, it is
+         a thin header and FLEET LINK takes the freed height. */
       main.workspace > aside.col > #questionsview{flex:0 0 auto;min-height:0}
+      body.has-questions:not(.inbox-collapsed):not(.inbox-empty) main.workspace > aside.col > #questionsview{flex:1 1 auto}
       main.workspace > aside.col > #dockview{flex:0 0 auto;min-height:0}
-      main.workspace > aside.col > #rosterview{flex:0 0 auto;min-height:0;display:flex;flex-direction:column}
-      #rosterview #rosterlist{flex:0 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column}
+      main.workspace > aside.col > #rosterview{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+      #rosterview #rosterlist{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column}
       /* A COLLAPSED block must NEVER stretch — the trap in stretching the column at all: a header
          strip told to grow becomes a tall empty box with a title in it. Collapsing FLEET LINK
          takes it out of the running and nothing else is asked to grow, so the column simply ends
@@ -1297,15 +1313,19 @@
     .tile .zoom{display:inline-flex;align-items:center;justify-content:center}
     .tile .zoom .icn{vertical-align:0}
 
-    body.inbox-collapsed #questionsview .panel-b{display:none}
-    body.inbox-collapsed #questionsview .panel-h{border-bottom:none}
+    body.inbox-collapsed #questionsview .panel-b,
+    body.inbox-empty #questionsview .panel-b{display:none}
+    body.inbox-collapsed #questionsview .panel-h,
+    body.inbox-empty #questionsview .panel-h{border-bottom:none}
     /* the count badge stays in the head while the body is folded, so a folded inbox still says
        how many are waiting — folding must never make an unread question invisible */
-    body.inbox-collapsed #questionsview .panel-h .count{display:inline}
+    body.inbox-collapsed #questionsview .panel-h .count,
+    body.inbox-empty #questionsview .panel-h .count{display:inline}
     /* ANSWER ALL is a live bulk-submit; it must not sit above hidden cards whose radio :checked
        state survives display:none untouched. Hidden in CSS, not via the `hidden` property, which
        renderQuestions re-sets on every poll and would bring it straight back. */
-    body.inbox-collapsed #answerall{display:none}
+    body.inbox-collapsed #answerall,
+    body.inbox-empty #answerall{display:none}
     /* Two selectors, one state. The body class is how the ONE mechanism drives all four
        regions; `#shipcards.collapsed` is the same state read from the region itself, which
        is what `aria-controls` already promises a reader. */
