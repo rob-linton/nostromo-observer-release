@@ -1002,7 +1002,19 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto;min-height:0/, 'fleet link fills the column');
   assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/, 'the inbox is never asked to grow');
   assert.match(html, /#rosterview #rosterlist\{flex:1 1 auto;min-height:0;overflow:auto;display:flex/, 'the list fills the panel and lays its rows out');
-  assert.match(html, /\.roster li\{[^}]*flex:1 0 auto\}/, 'and the ROWS take the space — grow 1 so they share it, shrink 0 so a long roster scrolls instead of squashing');
+  // CORRECTED 2026-09-07. This asserted `flex:1 0 auto` and PASSED while the operator was
+  // photographing the void. It was not wrong about the source — :393 really did say that, and
+  // measurement on a real console in real Chrome showed the BOX was already exact: one ship
+  // 321.5px in a 321.5px pane, four ships 80.6/80.6/80.6/79.6. It was wrong about the SUBJECT.
+  // The visible row stayed 17.3px at every N, because `align-items:center` centred the content
+  // in a box that painted nothing. A grep cannot see that, and no edit to this line can either.
+  // What this line can honestly assert is the share arithmetic; `1 1 0` replaces `1 0 auto`
+  // because basis-0 makes the shares exactly equal (80.4x4) rather than content-biased, and
+  // min-height + the list's overflow keep a long roster scrolling rather than squashing.
+  // THE VISIBLE-SHARE PROPERTY IS NOT ASSERTED HERE. It is measured from real geometry by
+  // bin/check-fleet-link-rows-fill.mjs, which fails on the build this line passed on.
+  assert.match(html, /\.roster li\{[^}]*flex:1 1 0[^}]*\}/s, 'the ROWS take an equal share of the pane (basis 0 = exactly 1/N)');
+  assert.match(html, /\.roster li\{[^}]*min-height:\d+px[^}]*\}/s, 'and keep a floor so a long roster scrolls instead of squashing');
 });
 
 test('a COLLAPSED block never stretches into a tall empty box', () => {

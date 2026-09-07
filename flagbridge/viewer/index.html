@@ -381,18 +381,35 @@
 
     /* ---------- ROSTER / BUS ---------- */
     .roster ul{list-style:none;margin:0;padding:0}
-    /* `flex:1 0 auto` is the whole of the second operator report. #492 stopped FLEET LINK growing
-       because a short roster stretched the panel and left 174px of black inside it; that removed
-       the gap and introduced its mirror image — "the fleet link now has dead space underneath",
-       because a panel that cannot grow cannot fill the column either. Both are the same slack, and
-       neither placement is what was asked for. The answer is not to choose between them: the panel
-       grows again AND the ROWS take the space ("just autosize the ships in it to expand equally"),
-       so there is no leftover anywhere to put.
-       grow 1 so every row takes an equal share; shrink 0 so a long roster never squashes rows below
-       their content and the list scrolls instead. */
-    .roster li{display:flex;align-items:center;gap:9px;padding:6px 14px;border-bottom:1px solid var(--edge);font-size:11.5px;flex-wrap:wrap;flex:1 0 auto}
+    /* FOURTH STATE, and the first one that is about what the operator can SEE. #492 stopped
+       FLEET LINK growing because a short roster stretched the panel and left 174px of black
+       inside it; that removed the gap and introduced its mirror image — "the fleet link now has
+       dead space underneath". Growing the rows was then declared the answer, and by measurement
+       of the BOX it was: see the rule below. But the operator photographed the void again,
+       because the box was the only thing that ever filled. Correction to the record, not a new
+       placement of the same slack: the row must be visible as its share. */
+    /* Each ship's row IS its share of the pane, and must be VISIBLE as that share (operator
+       2026-09-07: "each ship should expand to fill the pane equally. so one ship should fill
+       the pane, 2 ships should split it in half etc").
+       Measured before changing anything, on a real console in real Chrome: the previous rule's
+       `flex:1 0 auto` was ALREADY exact — one ship's box was 321.5px in a 321.5px pane, four
+       ships were 80.6/80.6/80.6/79.6. The arithmetic was never the bug. `align-items:center`,
+       in this same rule for the row's own horizontal children, pinned the dot/name/meta to the
+       vertical middle of that tall box, and with no painted surface the VISIBLE row stayed
+       17.3px at every N. Box full, nothing visible in it — the black void above and below the
+       one docked ship that the operator photographed.
+       So: paint the box (border + lift) and start its content at the top. The block itself is
+       now the answer to "how much of the pane does this ship occupy". `1 1 0` over `1 0 auto`
+       makes the shares exactly equal rather than content-biased; `min-height` keeps a row
+       legible when there are more ships than the pane can divide, and #rosterlist scrolls. */
+    .roster li{display:flex;align-items:flex-start;align-content:flex-start;gap:9px;padding:8px 14px;
+      border:1px solid var(--offline);border-radius:var(--radius-panel,4px);background:var(--surface-raised);
+      font-size:11.5px;flex-wrap:wrap;flex:1 1 0;min-height:34px}
+    /* the empty-state line is not a ship and must not be given a ship's share */
+    .roster li.feedempty{flex:0 0 auto;background:none;border:none;min-height:0}
     .roster li > *{min-width:0}
-    .roster li:last-child{border-bottom:none}
+    /* (the old `:last-child{border-bottom:none}` is gone: every row is a closed box now, and
+       stripping one edge off the last one would make it the single row that is not) */
     .roster .rname{font-weight:600;color:var(--text-primary);overflow-wrap:anywhere}
     .roster .rmeta{margin-left:auto;color:var(--text-ghost);font-size:10.5px;overflow-wrap:anywhere;text-align:right}
     .buslog{padding:8px 14px;font-size:10.5px;color:var(--text-ghost);flex:0 1 auto;min-height:0;max-height:min(110px,22vh);overflow:auto;border-top:1px solid var(--edge)}
@@ -1183,7 +1200,13 @@
     @media (max-width:1180px){body.bridge-expanded #drillview .drill{grid-template-columns:minmax(0,1fr)}}
     @media (max-width:700px){body.bridge-expanded #drillview{inset:4px}
       body.bridge-expanded #drillview .tiles{--tile-stage-h:52vh;min-height:0}}
-    [data-theme="lcars"] .roster li{border-bottom-color:var(--surface-raised)}
+    /* was `border-bottom-color:var(--surface-raised)` — #1c1b22 on a #141019 ground is 8 RGB
+       steps, i.e. an edge you cannot see. The row is a box now, so it takes the edge colour on
+       all four sides. */
+    /* --edge (#241f2b) scores 28 against the #141019 panel ground on the check's euclidean
+       RGB scale, under its 40 floor — I shipped that, looked at the render, and could not
+       tell the bordered block from the void. --offline scores 122 and is legible. */
+    [data-theme="lcars"] .roster li{border-color:var(--offline)}
     [data-theme="lcars"] .roster .rmeta,[data-theme="lcars"] .buslog{font-family:var(--font-data,ui-monospace,monospace)}
     [data-theme="lcars"] .qempty{border-radius:var(--radius-panel);border-color:var(--surface-raised)}
     /* ===== RESTORED (operator 2026-09-06): the original bridge's MULTI-PANE GRID in the ship drill —

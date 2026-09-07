@@ -394,13 +394,15 @@ const ITEMS = [
     kind: 'fidelity',
     state: 'closed',
     note:
-      'THREE STATES, and the third is the only one with no dead space in it. (1) Nothing grew: the column ended at its content and left ~424-999px of dead black BENEATH Fleet link. (2) FLEET LINK grew: that band closed and an identical one opened INSIDE the panel, 174px at 1440x900 with a one-node roster. (3) #492 stopped it growing, which is (1) again — "the fleet link now has dead space underneath". All three are placements of the same slack and the operator rejected each. Closed now because the resolution is not a fourth placement: the panel grows AND the rows absorb the growth ("just autosize the ships in it to expand equally"), so there is no leftover to place. Measured: one-node roster 0px inside the list and 0px beneath the panel; six-node, rows all 34px, still 0 and 0; the list scrolls rather than squashing rows when it overfills; link-collapsed still pins flex:0 0 auto.',
+      'THREE STATES, and the third is the only one with no dead space in it. (1) Nothing grew: the column ended at its content and left ~424-999px of dead black BENEATH Fleet link. (2) FLEET LINK grew: that band closed and an identical one opened INSIDE the panel, 174px at 1440x900 with a one-node roster. (3) #492 stopped it growing, which is (1) again — "the fleet link now has dead space underneath". All three are placements of the same slack and the operator rejected each. Closed now because the resolution is not a fourth placement: the panel grows AND the rows absorb the growth ("just autosize the ships in it to expand equally"), so there is no leftover to place. STATE (4), and the correction matters more than the state. This was declared CLOSED on a measurement of the BOX -- “one-node roster 0px inside the list, six-node rows all 34px” -- and the operator then photographed the void again. Re-measured 2026-09-07 on a real console in real Chrome: the box was always right (1 ship 321.5px in a 321.5px pane; 4 ships 80.6/80.6/80.6/79.6) and the VISIBLE row was 17.3px at every N, because align-items:center centred the content inside a box that painted nothing. Closed now on the visible extent, not the bounding box: rows are basis-0 equal shares AND paint a bordered surface, so the block IS that ship share. Verified by real geometry in bin/check-fleet-link-rows-fill.mjs at N=1,2,4, which goes RED on the build this entry was previously closed against.',
     verify: () =>
       /main\.workspace > aside\.col\{align-self:stretch/.test(html) &&
       /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto/.test(html) &&
       /#rosterview #rosterlist\{flex:1 1 auto[^}]*display:flex/.test(html) &&
       // the load-bearing half: growth WITHOUT this is state (2), which was rejected
-      /\.roster li\{[^}]*flex:1 0 auto\}/.test(html) &&
+      /\.roster li\{[^}]*flex:1 1 0[^}]*\}/s.test(html) &&
+      // the row must also PAINT its share, or the box fills and nothing visible does
+      /\.roster li\{[^}]*background:[^};]+[^}]*\}/s.test(html) &&
       /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/.test(html) &&
       /body\.link-collapsed main\.workspace > aside\.col > #rosterview\{flex:0 0 auto\}/.test(html) &&
       /main\.workspace\{[^}]*align-items:stretch/.test(html),
