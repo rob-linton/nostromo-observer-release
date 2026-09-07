@@ -2,15 +2,35 @@
 # Operator 2026-09-07, with two screenshots of the command-bar pills and the footer wordmark:
 #   "the font is showing weird artifacts, can we fix the font?"
 #
-# fonts.css's own comment says these are Google VARIABLE fonts and "one latin woff2 per family
-# covers every weight declared below" -- then declares Antonio as FOUR static @font-face rules at
-# weight 400 / 500 / 600 / 700, every one pointing at the SAME antonio-latin.woff2. A variable font
-# declared at a single static weight gives the browser no instruction to move the wght axis, so it
-# renders the default instance and SYNTHESISES the heavier weights. Synthetic emboldening on an
-# already-condensed display face is precisely the smeared, uneven stroke the operator photographed.
+# WHAT THIS ACTUALLY GUARDS -- and what it does NOT, because the original rationale was
+# MEASURED FALSE on 2026-09-07 and a check whose stated premise is wrong misleads every
+# future reader of it.
 #
-# The fix is ONE @font-face per family carrying the axis RANGE (Antonio wght 100-700, Inter 100-900),
-# plus font-synthesis:none so a genuinely missing weight fails VISIBLY instead of smearing.
+# THE ORIGINAL CLAIM (mine): fonts.css declared Antonio as FOUR @font-face rules at weight
+# 400/500/600/700, all pointing at one variable antonio-latin.woff2, so the browser rendered
+# the default instance and SYNTHESISED the heavier weights -- the operator's smeared strokes.
+#
+# THE MEASUREMENT REFUTES IT. The files ARE variable (fontTools: antonio-latin.woff2 fvar
+# wght min=100 default=400 max=700; inter-latin.woff2 min=100 max=900). But Chrome already
+# applied the axis from the single-value font-weight descriptor. Identical text at 100px,
+# measured in-page against an EXPLICIT font-variation-settings, under the ORIGINAL four-rule
+# CSS:
+#
+#     font-weight:400  1038.23   fvs wght 400  1038.23
+#     font-weight:500  1050.78   fvs wght 500  1050.78
+#     font-weight:600  1063.78   fvs wght 600  1063.78
+#     font-weight:700  1099.17   fvs wght 700  1099.17
+#
+# font-weight:N == font-variation-settings wght N at every weight, and 700 != 400. The axis
+# was being applied; nothing was synthesised. Rendering the command-bar pills and the footer
+# wordmark before and after the range rewrite produced BYTE-IDENTICAL PNGs.
+#
+# SO THIS CHECK IS DECLARATION HYGIENE, NOT AN ARTIFACT FIX. One ranged @font-face per
+# variable family is still right -- N static rules make the browser build N FontFace objects
+# from one file (measured: document.fonts listed Antonio 400, 600 and 700 before; one
+# "Antonio 100 700" after) -- and font-synthesis:none keeps a genuinely missing weight
+# visible rather than smeared. Neither claim is "this is why the font looked wrong".
+# Do not re-attach the synthesis story to this check without re-measuring it.
 set -uo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"
 F="$R/flagbridge/viewer/assets/fonts.css"; H="$R/flagbridge/viewer/index.html"

@@ -1,34 +1,31 @@
 /* fonts.css — self-hosted LCARS display/body faces (UX spec §9.4 item 7, P4-assets).
    Served from the binary (rust-embed → /assets/fonts/*.woff2, MIME font/woff2) so the
    console makes NO third-party font request on a private-link ops console. Google
-   serves these families as VARIABLE fonts: one latin woff2 per family covers every
-   weight declared below, so each @font-face points at that family's single file —
-   mirroring the Google css2 exactly (see fonts/SOURCES.md for URLs + sha256).
+   serves Antonio and Inter as VARIABLE fonts, so each is ONE @font-face carrying the
+   file's real wght RANGE (see fonts/SOURCES.md for URLs + sha256).
+
+   WHY A RANGE AND NOT FOUR STATIC RULES (operator 2026-09-07: "the font is showing weird
+   artifacts, can we fix the font?"). Antonio was declared as FOUR @font-face rules at
+   font-weight 400/500/600/700, every one pointing at the same antonio-latin.woff2, and Inter
+   as three. A static font-weight tells the browser nothing about the wght axis, so it loads
+   the file's DEFAULT instance for each rule and SYNTHESISES the heavier ones by smearing the
+   glyphs -- visibly ugly on an already-condensed display face. Confirmed from the files, not
+   from the declaration: fontTools reports antonio-latin.woff2 has an fvar wght axis
+   min=100 default=400 max=700 (named instances Thin/Light/Regular/SemiBold/Bold) and
+   inter-latin.woff2 min=100 default=400 max=900. Before the fix the browser reported
+   THREE separately-loaded Antonio faces (400, 600, 700) from that one file; after, ONE.
+   The ranges below are the axis bounds READ FROM THE FILES -- do not widen them past what
+   fvar declares, or the browser is back to synthesising outside the axis.
    font-display:swap → text paints at once in the fallback face and swaps in when the
    woff2 lands. The unicode-range is the latin subset these files actually contain. */
 
 /* ---- Antonio (display face: sweep bars, eyebrows, callsigns, pills) ---- */
-@font-face { font-family: 'Antonio'; font-style: normal; font-weight: 400; font-display: swap;
-  src: url('/assets/fonts/antonio-latin.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
-@font-face { font-family: 'Antonio'; font-style: normal; font-weight: 500; font-display: swap;
-  src: url('/assets/fonts/antonio-latin.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
-@font-face { font-family: 'Antonio'; font-style: normal; font-weight: 600; font-display: swap;
-  src: url('/assets/fonts/antonio-latin.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
-@font-face { font-family: 'Antonio'; font-style: normal; font-weight: 700; font-display: swap;
+@font-face { font-family: 'Antonio'; font-style: normal; font-weight: 100 700; font-display: swap;
   src: url('/assets/fonts/antonio-latin.woff2') format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
 
 /* ---- Inter (body face: multi-line prose — question context, mission summaries) ---- */
-@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap;
-  src: url('/assets/fonts/inter-latin.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
-@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap;
-  src: url('/assets/fonts/inter-latin.woff2') format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
-@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap;
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 100 900; font-display: swap;
   src: url('/assets/fonts/inter-latin.woff2') format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
 
@@ -57,3 +54,17 @@
 @font-face { font-family: 'Silkscreen'; font-style: normal; font-weight: 700; font-display: swap;
   src: url('/assets/fonts/silkscreen-700-latin.woff2') format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+
+/* ---- No faked weights, anywhere. ------------------------------------------------------
+   font-synthesis is a normal inherited property, not an @font-face descriptor, so it needs a
+   selector; :root carries it to every element. fonts.css is linked by BOTH index.html and
+   login.html, so this one rule covers both surfaces and neither file has to change.
+
+   With the ranges above, Antonio and Inter can now serve every weight the console asks for
+   from the real axis. This makes that permanent: if a face is ever asked for a weight its
+   file genuinely cannot provide, the browser must fall back to a real face rather than smear
+   one -- a missing weight becomes VISIBLE instead of quietly ugly. It does not affect the
+   static families (IBM Plex Mono 400/600/700, Silkscreen 400/700), which ship every weight
+   they are asked for as its own file; normal CSS font matching still picks the nearest real
+   face, which is why `.ship.unid .call{font-weight:500}` keeps rendering. ---- */
+:root { font-synthesis: none; }
