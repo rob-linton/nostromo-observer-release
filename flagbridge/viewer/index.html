@@ -557,7 +557,25 @@
     /* ================= LCARS SKIN (OP-4 PR-2, adapted to the OP-6 dashboard) =================
        Full-bleed elbow frame: header→orange sweep, left rail, bottom ribbon, the .workspace as
        the main area. Scoped to [data-theme="lcars"] — crt/light/dark keep the normal flow. */
-    #lcars-rail,#lcars-foot{display:none}
+    /* the LCARS ribbon footer is LCARS-only; the NAV RAIL is NOT — it carries HOME / SIMPLE / the
+       ship switcher, the primary navigation, and must exist in every theme (operator 2026-09-07:
+       CRT/light/dark had no rail and so no way to navigate). Base themes dock it as a fixed left
+       panel below; LCARS keeps its elbow-frame grid. */
+    #lcars-foot{display:none}
+    /* ---- BASE (crt/light/dark) NAV RAIL: a fixed left panel, theme-agnostic layout, per-theme
+       palette. Not in SIMPLE (that view hides the rail on purpose and its banner carries HOME). --- */
+    :root:not([data-theme="lcars"]) body:not([data-view="simple"]){padding-left:160px}
+    :root:not([data-theme="lcars"]) body:not([data-view="simple"]) #lcars-rail{position:fixed;left:0;top:0;bottom:0;width:152px;display:flex;flex-direction:column;gap:6px;padding:8px;overflow:auto;z-index:60;background:var(--surface-raised);border-right:1px solid var(--edge)}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-cap{display:none}                 /* elbow caps: LCARS decoration */
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-grow{flex:1 1 auto;min-height:8px}
+    :root:not([data-theme="lcars"]) #lcars-rail #railships{display:flex;flex-direction:column;gap:6px}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-pill{display:flex;align-items:center;gap:8px;width:100%;justify-content:flex-start;text-align:left;background:var(--surface);border:1px solid var(--edge);color:var(--text-primary);border-radius:4px;padding:8px 10px;font-size:12px;letter-spacing:.04em;text-transform:uppercase;text-decoration:none;cursor:pointer;white-space:nowrap;min-height:34px;font-family:inherit}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-pill:hover{border-color:var(--edge-bright);color:var(--text-primary)}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-pill.sel{border-color:var(--edge-selected);box-shadow:inset 0 0 0 1px var(--edge-selected)}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-pill .rn{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-pill .ix{margin-left:auto;opacity:.55;font-size:11px}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-pill .railbadge{margin-left:auto;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--badge-red);color:#fff;font-size:11px;font-weight:700;line-height:1}
+    :root:not([data-theme="lcars"]) #lcars-rail .lc-pill .railbadge[hidden]{display:none}
     :root[data-theme="lcars"]{
       color-scheme:dark;
       --ground:#000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000;
@@ -1514,6 +1532,17 @@
       /* (a floor, never a shrink: .ship .call is 13px and stays out of this list) */
       .wall-empty .sd,.field .fh,.field .fh code,#dockmeta,.dockprog li,.field .fl,.field .fl .opt,.crew .cname,.crew .cn,.crew .cw,.crew .cm,.qopt .qeff,.clients-bar,.clients-bar .client-box,.clients-bar .client-box .cnt,#pause .pausebadge:not(:empty){font-size:12px}
       .primary{white-space:normal}
+    }
+    /* BASE (crt/light/dark) narrow-tier rail — placed AFTER the LCARS media blocks on purpose:
+       several tests locate "the first @media (max-width:900px)" as the LCARS band and slice the
+       compact tier up to it, so a base @media(max-width:900px) earlier in the file would shift
+       what they match. This rule is theme-scoped by :root:not([data-theme="lcars"]) regardless of
+       position, so ordering is free. */
+    @media (max-width:900px){
+      :root:not([data-theme="lcars"]) body:not([data-view="simple"]){padding-left:0}
+      :root:not([data-theme="lcars"]) body:not([data-view="simple"]) #lcars-rail{position:sticky;left:auto;top:0;bottom:auto;width:auto;flex-direction:row;flex-wrap:wrap;height:auto;border-right:none;border-bottom:1px solid var(--edge);z-index:40}
+      :root:not([data-theme="lcars"]) #lcars-rail .lc-grow{display:none}
+      :root:not([data-theme="lcars"]) #lcars-rail .lc-pill{width:auto}
     }
   </style>
 </head>
