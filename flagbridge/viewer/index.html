@@ -509,7 +509,22 @@
        the high band so it stays legible (`.qcard.high .qhead .shiptag{color:var(--crit)}`) */
     /* a question CARD is an item inside the Fleet Inbox section, not a section of its own —
        it falls back to the base .qhdr surface. `.qcard.high .qhdr` keeps its red: that is meaning. */
-    [data-theme="lcars"] .qhdr{color:var(--text-primary)}
+    /* The header must READ as a band. Measured from the 1440 renders, sampling pixels rather
+       than eyeballing: the mockup paints the routine band #664466 (= --accent-4, the section
+       token) and the HIGH band #cc6666; production matched #cc6666 exactly but drew routine at
+       #1c1b22 (--surface-raised) against a #141019 card body — 8 RGB steps, a fill you cannot
+       see. That is why every has-a-background test passed over it.
+       We do NOT take --accent-4 here: a question card is an item INSIDE the Fleet Inbox
+       section, and the operator directive above (line ~905) is "keep purple for section headers
+       and avoid the use of purple within sections" — the same move was made for `.feed .fh` /
+       `.shipbar` and reverted for exactly this reason. So the band is carried by SHAPE, on the
+       interior surface, identical to the treatment the operator accepted there. The mockup's
+       purple-for-routine is a real divergence and it is an OPERATOR CALL, raised not silently
+       closed. Side effect, disclosed: the question id renders uppercase (DALLAS-Q17), as it
+       does on every other band. */
+    [data-theme="lcars"] .qhdr{color:var(--text-primary);font-family:var(--font-display);
+      text-transform:uppercase;letter-spacing:.06em;
+      border-radius:var(--radius-panel,4px) var(--radius-panel,4px) 0 0}
     [data-theme="lcars"] .qcard.high .qhdr{background:var(--crit);color:var(--on-accent)}
     [data-theme="lcars"] .qhdr .ship-tag{background:var(--on-accent);color:var(--text-primary);border:none}
     [data-theme="lcars"] .qcard.high .qhdr .ship-tag{background:var(--on-accent);color:var(--crit)}
