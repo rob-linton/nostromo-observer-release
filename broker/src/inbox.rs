@@ -46,6 +46,32 @@ pub fn format_ask_post(callsign_id: &str, severity: Severity, question: &str, op
     s
 }
 
+/// §9.8 PART 2 — the console-death note appended to an operator ask post.
+///
+/// One fleet-tick is 30 s (PART 1's probe uses the same 90 s / 3-fleet-tick window). Returns
+/// `Some(" (Flag Bridge not seen for N min)")` — a leading space so it appends onto the ask —
+/// only when the console PATH has been silent for ≥3 fleet-ticks. A never-seen console
+/// (`last_seen_ms <= 0`, e.g. before the bridge's first announce after a broker start) returns
+/// `None`: the note means "the console DIED", not "no console has connected yet", and the
+/// bridge announces within one fleet-tick of coming up, so the 0-window is tiny. `N` is floor
+/// minutes of silence.
+pub const FLEET_TICK_MS: i64 = 30_000;
+pub const CONSOLE_STALE_MS: i64 = 3 * FLEET_TICK_MS; // 90 s — matches PART 1's probe window
+
+pub fn console_unseen_note(last_seen_ms: i64, now_ms: i64) -> Option<String> {
+    if last_seen_ms <= 0 {
+        return None; // never announced — not "died"
+    }
+    let elapsed = now_ms - last_seen_ms;
+    if elapsed < CONSOLE_STALE_MS {
+        return None; // fresh — the console path is alive
+    }
+    Some(format!(
+        " (Flag Bridge not seen for {} min)",
+        elapsed / 60_000
+    ))
+}
+
 /// The `🛰️` ack line posted once the XO acted.
 pub fn format_ack_post(id: &str, answer: &str) -> String {
     format!("🛰️ [{id}] done: {answer}")
@@ -117,6 +143,7 @@ pub async fn inbox_slack_cycle(
     channel: &str,
     callsign: &str,
     now: i64,
+    console_last_seen: i64,
 ) -> bool {
     if !slack.enabled() {
         return false;
@@ -137,8 +164,14 @@ pub async fn inbox_slack_cycle(
             )
         })
         .collect();
+    // §9.8 PART 2: if the console path has gone dark, warn the operator ON the ask post
+    // itself — the one place they are looking when a question needs an answer.
+    let console_note = console_unseen_note(console_last_seen, now);
     for (id, sev, question, opts) in pending_asks {
-        let msg = format_ask_post(&id, sev, &question, &opts);
+        let mut msg = format_ask_post(&id, sev, &question, &opts);
+        if let Some(note) = &console_note {
+            msg.push_str(note);
+        }
         if let Ok(v) = slack.post_message(channel, &msg).await {
             if let Some(ts) = v.get("ts").and_then(|t| t.as_str()) {
                 store.set_slack_ts(&id, ts);
@@ -291,7 +324,18 @@ pub async fn run_inbox_timer(state: AppState) {
         let channel = ask_channel(fleet, &crate::identity::login());
         let now = crate::time_util::now_millis();
         let mut store = state.questions.lock().await;
-        let changed = inbox_slack_cycle(&mut store, &state.slack, &channel, &callsign, now).await;
+        let console_last_seen = state
+            .console_last_seen_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let changed = inbox_slack_cycle(
+            &mut store,
+            &state.slack,
+            &channel,
+            &callsign,
+            now,
+            console_last_seen,
+        )
+        .await;
         if changed {
             if let Err(e) = store.save() {
                 tracing::warn!("questions.json save failed: {e}");
@@ -356,7 +400,7 @@ mod tests {
         let (mut store, id) = store_with_open();
 
         // Cycle 1: posts the ask.
-        assert!(inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 2000).await);
+        assert!(inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 2000, 2000).await);
         assert!(store.get(&id).unwrap().slack_ts.is_some(), "ask got a slack_ts");
         assert_eq!(fake.state().lock().unwrap().posted.len(), 1, "one ask posted");
 
@@ -365,7 +409,7 @@ mod tests {
             ch,
             vec![json!({"ts": "3000.0001", "user": "U_OP", "text": format!("{id}: after the cert run")})],
         );
-        assert!(inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await);
+        assert!(inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000, 3000).await);
         let q = store.get(&id).unwrap();
         assert_eq!(q.status, Status::Answered);
         assert_eq!(q.answer.as_ref().unwrap().by, "slack:U_OP");
@@ -382,7 +426,7 @@ mod tests {
             ch,
             vec![json!({"ts": "3000.1", "bot_id": "BFLAG", "user": "U_OP", "text": format!("{id}: 🚩 do it")})],
         );
-        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await;
+        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000, 3000).await;
         let q = store.get(&id).unwrap();
         assert_eq!(q.status, Status::Open, "a bot reply never answers");
         assert_eq!(q.flag_candidates.len(), 1, "recorded as a flag candidate");
@@ -399,7 +443,7 @@ mod tests {
             ch,
             vec![json!({"ts": "3000.2", "user": "U_STRANGER", "text": format!("{id}: sneaky")})],
         );
-        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await;
+        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000, 3000).await;
         assert_eq!(store.get(&id).unwrap().status, Status::Open, "non-operator ignored");
     }
 
@@ -413,7 +457,73 @@ mod tests {
             ch,
             vec![json!({"ts": "3000.3", "user": "USLACKBOT", "text": "🛰️ [DALLAS-q42 · high] a post we never minted"})],
         );
-        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000).await;
+        inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", 3000, 3000).await;
         assert!(store.duplicate_callsign_alert, "another ship using our callsign is flagged");
+    }
+
+    // ---- §9.8 PART 2: console-death note ------------------------------------------------
+
+    #[test]
+    fn console_unseen_note_fires_only_after_three_stale_fleet_ticks() {
+        let now = 1_000_000_i64;
+        // never announced -> no note (not "died", just not connected yet)
+        assert_eq!(console_unseen_note(0, now), None);
+        // just seen -> no note
+        assert_eq!(console_unseen_note(now, now), None);
+        // seen 2 fleet-ticks ago (60 s < 90 s window) -> still fresh, no note
+        assert_eq!(console_unseen_note(now - 2 * FLEET_TICK_MS, now), None);
+        // 1 ms short of the 3-tick threshold -> no note (boundary is exclusive-below)
+        assert_eq!(console_unseen_note(now - (CONSOLE_STALE_MS - 1), now), None);
+        // exactly 3 fleet-ticks -> the note fires
+        let at_threshold = console_unseen_note(now - CONSOLE_STALE_MS, now);
+        assert!(at_threshold
+            .as_deref()
+            .unwrap()
+            .contains("Flag Bridge not seen for"));
+        // 5 minutes dark -> "5 min", and the leading space lets it append onto an ask
+        assert_eq!(
+            console_unseen_note(now - 5 * 60_000, now).as_deref(),
+            Some(" (Flag Bridge not seen for 5 min)")
+        );
+    }
+
+    // The full RED-then-GREEN the requirement asks for: the note is ABSENT on the posted ask
+    // while the console is fresh, and PRESENT once it has been unseen for >= 3 fleet-ticks.
+    #[tokio::test]
+    async fn cycle_appends_console_death_note_only_when_stale() {
+        // GREEN/fresh arm: console last seen `now` -> the ask post carries NO note.
+        {
+            let fake = crate::fake_slack::spawn().await;
+            let ch = "C0CCC5CEFD";
+            let slack = Slack::for_test(fake.base(), Some("xoxb-test"), vec![]);
+            let (mut store, _id) = store_with_open();
+            let now = 10 * 60_000; // 10 min in ms
+            inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", now, now).await;
+            let posted = fake.state().lock().unwrap().posted.clone();
+            assert_eq!(posted.len(), 1, "one ask posted");
+            let text = posted[0].get("text").and_then(|t| t.as_str()).unwrap_or("");
+            assert!(text.starts_with("🛰️"), "it is the ask post");
+            assert!(
+                !text.contains("not seen"),
+                "FRESH console must NOT append the death note, got: {text}"
+            );
+        }
+        // RED/stale arm: console last seen 3 fleet-ticks ago -> the note is appended.
+        {
+            let fake = crate::fake_slack::spawn().await;
+            let ch = "C0CCC5CEFD";
+            let slack = Slack::for_test(fake.base(), Some("xoxb-test"), vec![]);
+            let (mut store, _id) = store_with_open();
+            let now = 10 * 60_000;
+            let stale_since = now - CONSOLE_STALE_MS; // exactly 3 fleet-ticks dark
+            inbox_slack_cycle(&mut store, &slack, ch, "DALLAS", now, stale_since).await;
+            let posted = fake.state().lock().unwrap().posted.clone();
+            assert_eq!(posted.len(), 1, "one ask posted");
+            let text = posted[0].get("text").and_then(|t| t.as_str()).unwrap_or("");
+            assert!(
+                text.contains("(Flag Bridge not seen for"),
+                "STALE console MUST append the death note, got: {text}"
+            );
+        }
     }
 }

@@ -323,6 +323,14 @@ async fn bridge_announce(
     state.console_announce.store(std::sync::Arc::new(json!({
         "advertised_addr": adv, "version": body.version, "tls": body.tls,
     })));
+    // §9.8 PART 2: stamp the console-path liveness. The bridge re-announces every ~30 s
+    // (bridge/src/fanout.rs `% 30`) — one fleet-tick — so this is the broker's periodic
+    // check-in from the console's path to this ship. bridge_token-gated (require_token above),
+    // so no local term/controller traffic can freshen it. The Fleet-Inbox loop reads it to
+    // warn the operator when the console path goes dark (see inbox::console_unseen_note).
+    state
+        .console_last_seen_ms
+        .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
     Ok(Json(json!({"ok": true})))
 }
 

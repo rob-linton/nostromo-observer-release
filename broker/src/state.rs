@@ -98,6 +98,13 @@ pub struct AppStateInner {
     pub usage_autoswap: AtomicBool,
     /// Epoch ms of the last credential swap (anti-thrash cooldown).
     pub usage_last_swap_ms: AtomicI64,
+    /// §9.8 console-death watchdog (PART 2, broker/consumer half). Epoch ms the ship's
+    /// bridge — the console's path to this ship — last checked in via `POST /bridge/announce`
+    /// (the bridge re-announces every ~30 s = one fleet-tick; bridge_token-gated, so local
+    /// term/controller traffic never freshens it). 0 = never announced. When this goes stale
+    /// (≥3 fleet-ticks), the Fleet-Inbox loop appends "(Flag Bridge not seen for N min)" to its
+    /// next operator ask post so a dark console surfaces to the operator instead of going silent.
+    pub console_last_seen_ms: AtomicI64,
     /// Shared HTTP client for the OAuth endpoints.
     pub usage_http: reqwest::Client,
 
@@ -215,6 +222,7 @@ impl AppState {
                 usage_vault: Mutex::new(usage_vault),
                 usage_autoswap,
                 usage_last_swap_ms,
+                console_last_seen_ms: AtomicI64::new(0),
                 usage_http,
                 slack,
                 slots: Mutex::new(slots),
@@ -251,6 +259,7 @@ impl AppState {
                 // Seeded from the same source as the real constructor (an empty vault, so
                 // 0) rather than a hardcoded 0, so the two cannot drift apart.
                 usage_last_swap_ms: AtomicI64::new(Vault::default().last_swap_ms),
+                console_last_seen_ms: AtomicI64::new(0),
                 usage_http: crate::usage::build_client(),
                 slack: crate::slack::Slack::disabled(),
                 slots: Mutex::new(crate::slots::SlotStore::default()),
@@ -351,6 +360,10 @@ mod state_field_census {
             "usage_http",       // an HTTP client
             "harness_summary",  // its source re-pushes it
             "console_announce", // its source re-pushes it
+            // §9.8 PART 2: the bridge re-announces every ~30 s (one fleet-tick), so a restart's
+            // 0 is re-stamped within one tick — and a 0 correctly yields no "not seen" note
+            // (see inbox::console_unseen_note: never-seen is not "died").
+            "console_last_seen_ms",
         ];
 
         let body = SRC
