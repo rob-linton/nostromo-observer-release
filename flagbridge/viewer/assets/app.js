@@ -3009,10 +3009,14 @@ document.addEventListener('keydown', (ev) => {
 // <pre> that appends the decoded, ANSI-stripped tail, which is what "text scrolling up" at a very
 // small size wants. Headless panes decode through the same ndjEventToLines() the drill-in uses.
 //
-// PER-ACCOUNT USAGE is a DATA-PATH gap owned by cso-w6: the console does not yet expose the
-// broker's per-account Max usage (`GET /usage`) to the frontend. The banner renders the bars from
-// `window.__fleetUsage` (an array of {account, five_hour_pct, weekly_pct}) when present and a
-// placeholder when not, so display ships now and lights up when cso-w6 wires the feed.
+// PER-ACCOUNT USAGE is shown PER-SHIP, not as a fleet aggregate, and is WIRED end-to-end:
+// each ship tile's banner draws its own 5h/weekly bars from `ship.usage` on `/api/fleet`
+// (server.rs `ShipState.usage` -> serialized on the fleet card; read by `shipUsage` /
+// `shipUsageHtml` below). There is deliberately NO fleet-aggregate usage banner — the top
+// banner carries no usage (index.html: "the ONE banner: NOSTROMO + return to HOME. No usage
+// here."), and the operator asked for per-ship usage, which ships. (An earlier note here
+// described a `window.__fleetUsage` fleet-aggregate feed + placeholder that was never built
+// and is not a requirement; removed so the source no longer claims an unwired placeholder.)
 const stripAnsi = (x) =>
   String(x)
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
@@ -3490,8 +3494,10 @@ async function buildZoomControl(el, z) {
 }
 // PER-SHIP usage, on the ship tile's own banner (operator: usage belongs to each ship, not the
 // top title bar). flagbridge's `/api/usage` -> UsageView is already per-ship; the fields consumed
-// here are `five_hour_pct` / `weekly_pct` on the ship object. Until cso-w6 surfaces them on the
-// ship card these read as a placeholder, so display ships now and fills in when the feed lands.
+// here are the ACTIVE account's `five_hour`/`seven_day` utilization on the ship object (with a
+// fallback to the legacy `five_hour_pct`/`weekly_pct`). This is WIRED; a ship that has not yet
+// reported usage renders the honest EMPTY bar ("5h —"), never a fabricated value — not a
+// placeholder awaiting a feed.
 function shipUsage(s) {
   const u = (s && s.usage) || s || {};
   const n = (x) => (typeof x === 'number' ? x : null);
