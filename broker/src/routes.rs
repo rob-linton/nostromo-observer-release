@@ -720,6 +720,43 @@ mod pairing_route_tests {
     /// every crew chip as a bare role word where the design shows what the pane is doing.
     /// A doc comment that describes a behaviour the code does not have is exactly the kind
     /// of claim only a test can hold honest.
+    /// The HTTP roster must carry the pane's `model`.
+    ///
+    /// The Flag Bridge crew chips rendered `DOCS-DEPLOY · Crew · ?` against a design
+    /// showing `CREW-1 · wiring the console UI · [Opus 4.8]`. The `?` was not a plumbing
+    /// failure — the bridge maps `model` and the console's `PaneSummary` carries it —
+    /// the broker simply never emitted one. `"model"` appeared in ZERO places across
+    /// every clone on the box.
+    #[tokio::test]
+    async fn the_http_roster_carries_a_pty_panes_model_from_its_own_status_line() {
+        let state = crate::state::AppState::for_test();
+        let pane = crate::registry::PaneState::new(
+            crate::registry::Role::Controller,
+            "ctrl".into(),
+            "/tmp".into(),
+            80,
+            24,
+            "tok".into(),
+        );
+        state.registry.insert(pane.clone());
+
+        // No screen yet: absent, not empty. A blank badge reads as "no model"; the
+        // viewer's "?" reads as "not reported", which is the true state.
+        assert!(
+            pane_summary_with_state(&pane).await["model"].is_null(),
+            "an unread screen must leave the model absent"
+        );
+
+        *pane.screen_text.lock().await =
+            "  ⏵⏵ bypass permissions on · Opus 4.8 · 42% context left\n".to_string();
+        assert_eq!(
+            pane_summary_with_state(&pane).await["model"],
+            "Opus 4.8",
+            "a pty pane's model comes from its OWN status line — the scanner the model \
+             relay already uses for the controller works for any pty pane"
+        );
+    }
+
     #[tokio::test]
     async fn the_http_roster_carries_the_pane_topic() {
         let state = crate::state::AppState::for_test();
@@ -1908,7 +1945,36 @@ async fn pane_summary_with_state(p: &Arc<PaneState>) -> Value {
     if p.headless.load(Ordering::Relaxed) {
         obj["headless_state"] = json!(crate::headless::headless_state_from_pane(p).await);
     }
+    if let Some(m) = pane_model(p).await {
+        obj["model"] = json!(m);
+    }
     obj
+}
+
+/// The model this pane is actually running, measured PER PANE.
+///
+/// The Flag Bridge console rendered a bare `?` in every crew chip. The field was not
+/// dropped in transit — the bridge maps `model` and the console's `PaneSummary` carries
+/// it — it was **never produced**: `"model"` was emitted nowhere in the broker and
+/// `PaneState` has no model field. This is the producer.
+///
+/// Each branch is a measurement of THAT pane, never an inference from another:
+///
+/// * **headless** — the `model` on its own most recent `system/init`. Authoritative: it
+///   is what the process reports about itself.
+/// * **pty** — its own status line, via the scanner the model relay already uses to read
+///   the controller. It works on any pty pane, not just the controller.
+///
+/// It would have been cheaper to give pty workers "whatever the controller has", since
+/// the relay's whole job is keeping them equal — but that is an assumption about a
+/// relay that can be mid-propagation or failed, and reporting a model a pane is not on
+/// is worse than reporting none. `None` stays `None`, and the chip keeps its honest `?`.
+async fn pane_model(p: &Arc<PaneState>) -> Option<String> {
+    if p.headless.load(Ordering::Relaxed) {
+        return crate::headless::headless_model_from_pane(p).await;
+    }
+    let screen = p.screen_text.lock().await;
+    crate::model_relay::extract_model_from_screen(&screen)
 }
 
 fn pane_summary_json(p: &Arc<PaneState>) -> Value {

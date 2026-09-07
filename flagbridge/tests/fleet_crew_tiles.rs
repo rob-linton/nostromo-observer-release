@@ -42,12 +42,16 @@ async fn ship_ws(up: WebSocketUpgrade) -> Response {
             "t": "roster",
             "broker": "online",
             "panes": [
+                // Models mirror what the broker now emits: a headless pane reports the
+                // ID form from its own `system/init`, a pty pane the DISPLAY form from
+                // its status line. Both travel verbatim; nothing maps between them.
                 { "id": "p-w1", "label": "sampleproject2", "role": "worker",
                   "ready": true, "connected": true, "headless": true,
-                  "headless_state": "working", "idle_for_secs": 0 },
+                  "headless_state": "working", "idle_for_secs": 0,
+                  "model": "claude-opus-5" },
                 { "id": "p-xo", "label": "ctrl", "role": "controller",
                   "ready": true, "connected": true, "headless": false,
-                  "idle_for_secs": 141 },
+                  "idle_for_secs": 141, "model": "Opus 4.8" },
                 { "id": "p-w2", "label": "sampleproject3", "role": "worker",
                   "ready": true, "connected": true, "headless": true,
                   "headless_state": "idle", "idle_for_secs": 2751 },
@@ -333,13 +337,15 @@ async fn the_summary_topic_reaches_the_crew_panes_joined_by_pane_id() {
     assert!(by_id("p-w4").get("topic").is_none() || by_id("p-w4")["topic"].is_null());
 }
 
-/// `model` is a separate finding: it is not lost, it is never produced. Nothing in the
-/// broker, the flag-wire or the Mission summary carries a per-pane model, so the chip's
-/// `?` is honest. This pins that so a future reader does not "fix" the join and wonder
-/// why the model stayed blank — and fails loudly if a producer ever appears, which is
-/// the moment the viewer's `?` should stop being correct.
+/// **The model survives the flag-wire to the fleet card.**
+///
+/// This is the second half of the crew chip. The plumbing was always intact — the ship
+/// bridge's `parse_summary` maps `model` and the console's `PaneSummary` carries it — so
+/// nothing here needed changing; what was missing was a PRODUCER in the broker, which
+/// emitted `"model"` in zero places. This test guards the pass-through, so a future
+/// projection that drops the field cannot silently return the chips to `?`.
 #[tokio::test]
-async fn no_pane_reports_a_model_today_which_is_why_the_chip_shows_a_question_mark() {
+async fn a_reported_model_reaches_the_crew_panes_in_both_forms() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = Arc::new(FleetManager::new(dir.path().into(), "c".into()));
     dock(&mgr, spawn_ship().await).await;
@@ -355,12 +361,22 @@ async fn no_pane_reports_a_model_today_which_is_why_the_chip_shows_a_question_ma
         .await
     );
     let s = ship0(&mgr.fleet_snapshot());
-    for p in s["crew_tiles"]["panes"].as_array().unwrap() {
-        assert!(
-            p.get("model").is_none() || p["model"].is_null(),
-            "a pane reported a model ({}) — if a producer has landed, the console can \
-             stop rendering '?' and this test should be replaced by one asserting it",
-            p["model"]
-        );
-    }
+    let panes = s["crew_tiles"]["panes"].as_array().unwrap().clone();
+    let by_id = |id: &str| panes.iter().find(|p| p["id"] == id).cloned().unwrap();
+
+    assert_eq!(
+        by_id("p-w1")["model"], "claude-opus-5",
+        "a headless pane's model (the id form, from its own system/init) must survive"
+    );
+    assert_eq!(
+        by_id("p-xo")["model"], "Opus 4.8",
+        "and a pty pane's (the display form, from its status line)"
+    );
+
+    // A pane that reports NO model keeps the field absent, so the viewer's deliberate
+    // "?" still means "not reported" rather than being masked by an empty string.
+    assert!(
+        by_id("p-w2").get("model").is_none() || by_id("p-w2")["model"].is_null(),
+        "an unreported model must stay absent, not become empty"
+    );
 }

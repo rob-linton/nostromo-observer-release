@@ -149,6 +149,37 @@ fn str_at(v: &Value, key: &str) -> String {
 ///
 /// The ring is bounded, but state depends only on the TAIL (the last Result and
 /// anything after it), which the ring always retains — so ring rollover is safe.
+/// The MODEL the headless session is actually running, from the most recent
+/// `system/init` event in its NDJSON.
+///
+/// This is the only place a pane's model exists as structured data. `PaneState` has no
+/// model field and the broker emitted `"model"` nowhere, so the Flag Bridge console's
+/// crew chips rendered a bare `?` for every pane — the field was never lost in transit,
+/// it was never produced.
+///
+/// The LAST init wins, not the first: a respawn (context overflow, or the stdout-closed
+/// path) emits a fresh `system/init`, and after one the earlier value describes a process
+/// that no longer exists. Returns `None` when nothing has been captured yet, so an
+/// unknown model stays honestly unknown rather than becoming a stale one.
+///
+/// The value is the model ID as the CLI reports it (`claude-opus-5`), which is the id
+/// form `model_relay::extract_model_from_screen` also accepts — not the display form
+/// ("Opus 4.8") a pty pane's status line yields. Both are emitted verbatim; nothing here
+/// invents a mapping between them.
+pub fn headless_model(ndjson_lines: &[&str]) -> Option<String> {
+    ndjson_lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|v| parse_event(&v))
+        .find_map(|e| match e {
+            HeadlessEvent::Init { model, .. } if !model.trim().is_empty() => Some(model),
+            _ => None,
+        })
+}
+
 pub fn headless_state(ndjson_lines: &[&str]) -> &'static str {
     let events: Vec<HeadlessEvent> = ndjson_lines
         .iter()
@@ -625,5 +656,56 @@ mod tests {
             }
             e => panic!("expected Assistant, got {e:?}"),
         }
+    }
+
+    // ---- the model a headless pane is actually running ---------------------------
+    //
+    // The Flag Bridge crew chips rendered a bare `?` on every pane. The field was never
+    // lost in transit — it was never produced. `system/init` is the only place a pane's
+    // model exists as structured data.
+
+    #[test]
+    fn headless_model_reads_the_init_event() {
+        let lines = vec![
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5","permissionMode":"default"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#,
+        ];
+        assert_eq!(headless_model(&lines), Some("claude-opus-5".to_string()));
+    }
+
+    #[test]
+    fn the_last_init_wins_because_a_respawn_replaces_the_process() {
+        // A respawn (context overflow, or stdout closing) emits a fresh init. After one,
+        // the earlier value describes a process that no longer exists — reporting it
+        // would be a confidently wrong model rather than an unknown one.
+        let lines = vec![
+            r#"{"type":"system","subtype":"init","model":"claude-sonnet-5"}"#,
+            r#"{"type":"result","is_error":false,"total_cost_usd":0.01}"#,
+            r#"{"type":"system","subtype":"init","model":"claude-opus-5"}"#,
+        ];
+        assert_eq!(headless_model(&lines), Some("claude-opus-5".to_string()));
+    }
+
+    #[test]
+    fn an_unknown_model_stays_none_rather_than_becoming_empty_or_stale() {
+        // None lets the chip keep its honest "?". Some("") would render a blank badge,
+        // which reads as "no model" rather than "not reported yet".
+        assert_eq!(headless_model(&[]), None);
+        assert_eq!(headless_model(&[r#"{"type":"assistant"}"#]), None);
+        // An init with a blank model must not count.
+        assert_eq!(headless_model(&[r#"{"type":"system","subtype":"init","model":"  "}"#]), None);
+        // Garbage lines are skipped, not panicked on — this is remote data.
+        assert_eq!(headless_model(&["not json", "", "{"]), None);
+    }
+
+    #[test]
+    fn a_blank_init_does_not_shadow_an_earlier_real_one() {
+        // Scanning bottom-up, a later init with no model must fall through to the last
+        // one that had a value rather than erasing it.
+        let lines = vec![
+            r#"{"type":"system","subtype":"init","model":"claude-opus-5"}"#,
+            r#"{"type":"system","subtype":"init","model":""}"#,
+        ];
+        assert_eq!(headless_model(&lines), Some("claude-opus-5".to_string()));
     }
 }
