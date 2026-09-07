@@ -903,6 +903,21 @@
          where its content ends. */
       body.link-collapsed main.workspace > aside.col > #rosterview{flex:0 0 auto}
       body.dock-collapsed main.workspace > aside.col > #dockview{flex:0 0 auto}
+      /* The LEFT column carries the same shrink hazard, and once the Fleet Wall became a real
+         .panel it carries the same CONSEQUENCE. `.col` is a flex column and its children default
+         to `flex:0 1 auto`, so they may be compressed below their content height; an LCARS .panel
+         also carries `overflow:hidden` (that is what clips the purple band to the panel's rounded
+         corners). A compressed panel therefore does not spill and let the workspace scroll — it
+         AMPUTATES, with no way to reach what was cut.
+         Measured at 1440x900 with the six-ship fixture: #fleetview was 695px tall around 779px of
+         cards, so the last 70px of the ASH card were simply gone; #drillview was losing 7px the
+         same way, and had been since before the wall was a panel. Both now take their content
+         height and `main.workspace{overflow:auto}` does the scrolling, which is exactly what the
+         wall did back when it was a bare div with visible overflow.
+         Only ≥1181 needs saying: below that `.col{display:contents}` dissolves the flex container
+         and its children become grid items, which cannot be flex-shrunk. */
+      main.workspace > section.col > #fleetview,
+      main.workspace > section.col > #drillview{flex:0 0 auto}
     }
     /* The one thing the STRICT four-part predicate buys that nothing else can: only when the
        console can VOUCH the inbox is empty does its notice shrink to the compact single row,
@@ -1083,15 +1098,27 @@
   <main class="workspace">
     <!-- ============ LEFT: FLEET WALL + DRILL-IN (both always visible) ============ -->
     <section class="col">
-      <div id="fleetview">
-        <div class="section-head">
-          <span class="eyebrow">Fleet Wall <span class="count" id="wallcount"></span></span>
-          <button class="hcollapse" type="button" id="shipcards-toggle" data-collapse="shipcards" aria-expanded="true" aria-controls="shipcards" title="Hide the ship cards" aria-label="Hide the ship cards"></button>
-        </div>
-        <!-- the cards live in their own region so they can be hidden without taking the section
-             heading (and its count) with them — hiding the heading too would remove the only
-             affordance for getting them back -->
-        <div id="shipcards">
+      <!-- The Fleet Wall was the ONE region that never took the panel idiom: a bare .section-head
+           has no background, so the LCARS `.panel-h{background:var(--accent-4)}` rule had nothing
+           to paint and this bar alone read as grey text on the ground while all three of its
+           neighbours read purple. The operator spotted it from the render: "make the fleet cards
+           collapsible match the other purple banners". It is now the canonical .panel + .panel-h
+           + .panel-b — the same shape as #dockview — so the console has ONE banner style rather
+           than a second one that only looks like a heading.
+           The title and the ship count moved INSIDE the band as .htitle + .hmeta, exactly where
+           #dockview and #questionsview put theirs ("You can integrate the FLEET WALL - 1 ship
+           text into it"), so no heading is left stranded above the purple row. #wallcount keeps
+           its id — app.js:454 writes "· N ships" into it — and moving it into .hmeta is also what
+           finally makes it match #qbadge, the identical count in the inbox band.
+           A side effect worth naming: `.panel-h .hcollapse` (the drawn chevron) was scoped to
+           panel heads, so out here the toggle rendered as an unstyled 26px stub. It now gets the
+           same chevron as every other panel without a new rule. -->
+      <div class="panel" id="fleetview">
+        <div class="panel-h"><span class="htitle">▦ Fleet Wall</span><span class="hmeta"><span class="count" id="wallcount"></span></span><button class="hcollapse" type="button" id="shipcards-toggle" data-collapse="shipcards" aria-expanded="true" aria-controls="shipcards" title="Hide the ship cards" aria-label="Hide the ship cards"></button></div>
+        <!-- the cards live in their own region so they can be hidden without taking the band
+             (and its count) with them — hiding the band too would remove the only affordance
+             for getting them back -->
+        <div class="panel-b" id="shipcards">
           <div class="fleet-wall" id="wall"></div>
         </div>
       </div>

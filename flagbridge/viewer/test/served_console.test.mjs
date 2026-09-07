@@ -854,7 +854,14 @@ test('the ship bridge expands to fill the window, and stays USABLE when it does'
 test('the drill band opens flush-left and carries no shouting badge', () => {
   // The health dot led the band and pushed the name pill in, breaking the mockup's flush-left
   // inset. It moved to the END of the band — same signal, beside the freshness stamp.
-  const header = /<div class="panel-h">[\s\S]*?<\/div>/.exec(html);
+  // Anchored to #drillview, NOT to "the first .panel-h in the document". It used to be the
+  // latter, which was true only for as long as the drill happened to own the first band on the
+  // page; the Fleet Wall becoming a real .panel put a band above it and this test began
+  // asserting about the WRONG ELEMENT — reporting a flush-left regression in a band that has no
+  // drill title in it at all. A test has to name its subject.
+  const drill = /<div class="panel" id="drillview">[\s\S]*?<\/section>/.exec(html);
+  assert.ok(drill, 'the #drillview block is findable');
+  const header = /<div class="panel-h">[\s\S]*?<\/div>/.exec(drill[0]);
   assert.ok(header, 'the drill header block is findable');
   assert.ok(
     header[0].indexOf('id="drilltitle"') < header[0].indexOf('id="drilldot"'),
