@@ -43,6 +43,9 @@ use serde_json::{json, Map, Value};
 
 /// How often the driver emits a beat.
 pub const BEAT_EVERY_MS: i64 = 60_000;
+/// Bounded recent-raw-event ring carried in each beat (the rolling window the console
+/// merges + dedups). Sized to comfortably cover a beat interval of Flag XO activity.
+pub const EVENT_RING_CAP: usize = 200;
 /// Missed beats before the console calls it STALE / DARK.
 ///
 /// Deliberately **not** the ship constants `STALE_SECS`/`DARK_SECS` (30 min / 2 h). Those
@@ -101,6 +104,17 @@ pub struct SessionObs {
     /// uses `unwrap_or(0.0)`, so an ABSENT field and a genuine zero both read `$0.00` —
     /// the present-but-empty class. This count keeps the two distinguishable.
     pub turns_with_cost_field: u64,
+
+    /// A bounded ring of recent RAW events, rendered PRIVACY-SAFE — event KIND plus
+    /// metadata only (tool NAMES, model, cost, rate-limit type), never assistant prose and
+    /// never tool arguments, the same stance as the rest of this module. Carried in the
+    /// beat so the console can retain and serve the Flag XO's live activity feed for its
+    /// wall tile. Each entry is `{seq, ts, kind, detail}`.
+    pub recent_events: std::collections::VecDeque<Value>,
+    /// Monotonic id stamped on each recorded event. `SessionObs` lives for the whole driver
+    /// process (a respawn replaces the session, not the obs), so this is monotonic across
+    /// respawns and lets the console dedup the overlapping windows successive beats carry.
+    pub event_seq: u64,
 }
 
 impl SessionObs {
@@ -112,6 +126,7 @@ impl SessionObs {
     /// discard. That property is the point: the previous code could gain a variant and
     /// drop it forever without a single warning.
     pub fn observe(&mut self, event: &HeadlessEvent, now_ms: i64) -> bool {
+        self.record_event_line(event, now_ms);
         match event {
             HeadlessEvent::Init {
                 session_id,
@@ -171,6 +186,64 @@ impl SessionObs {
                 }
                 false
             }
+        }
+    }
+
+    /// Append a PRIVACY-SAFE rendering of one event to the recent-events ring: KIND plus
+    /// metadata only — tool NAMES, model, cost, rate-limit type — NEVER assistant text and
+    /// NEVER tool arguments. Bounded; the oldest line drops past `EVENT_RING_CAP`.
+    fn record_event_line(&mut self, event: &HeadlessEvent, now_ms: i64) {
+        let (kind, detail): (&str, String) = match event {
+            HeadlessEvent::Init {
+                model,
+                permission_mode,
+                ..
+            } => ("init", format!("model={model} mode={permission_mode}")),
+            HeadlessEvent::Assistant { tool_uses, .. } => {
+                let mut names: Vec<&str> = Vec::new();
+                for t in tool_uses {
+                    let n = t.as_str();
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+                (
+                    "assistant",
+                    if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!("tools={}", names.join(","))
+                    },
+                )
+            }
+            HeadlessEvent::User { .. } => ("tool_result", String::new()),
+            HeadlessEvent::Delta { .. } => ("delta", String::new()),
+            HeadlessEvent::Result { raw, .. } => (
+                "result",
+                match raw.get("total_cost_usd").and_then(Value::as_f64) {
+                    Some(c) => format!("cost=${c:.4}"),
+                    None => String::new(),
+                },
+            ),
+            HeadlessEvent::RateLimit { raw } => (
+                "ratelimit",
+                raw.get("rate_limit_info")
+                    .and_then(|i| i.get("rateLimitType"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            HeadlessEvent::Other { kind, .. } => ("other", kind.clone()),
+        };
+        self.event_seq = self.event_seq.saturating_add(1);
+        self.recent_events.push_back(json!({
+            "seq": self.event_seq,
+            "ts": now_ms,
+            "kind": kind,
+            "detail": detail,
+        }));
+        while self.recent_events.len() > EVENT_RING_CAP {
+            self.recent_events.pop_front();
         }
     }
 }
@@ -384,6 +457,10 @@ pub fn build_beat(
         "last_tool_uses": obs.last_tool_uses,
         "tool_uses_last_turn": obs.tool_uses_last_turn,
         "tool_results": obs.tool_results,
+        // The recent RAW event stream (privacy-safe: KIND + metadata, never prose/args), a
+        // rolling window the console retains + dedups by `seq` and serves as the Flag XO's
+        // live activity feed for its wall tile.
+        "recent_events": obs.recent_events,
 
         "rate_limit": {
             "type": obs.rate_limit_type,
