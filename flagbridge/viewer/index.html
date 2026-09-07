@@ -332,12 +332,45 @@
     /* the live agent sub-tiles fill the ship tile */
     .sship-grid{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(var(--acols,1),1fr);grid-auto-rows:1fr;gap:1px;overflow:hidden}
     .sagt{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--surface-inset);border:1px solid rgba(176,176,176,.45);overflow:hidden}
+    /* MODE 1 (ALL): the XO (controller) sub-tile — a distinct cyan border, clearly not the grey crew border nor the yellow (--warn) ship border. */
+    .sagt.xo{border-color:#4fd0e0;box-shadow:inset 0 0 0 1px rgba(79,208,224,.35)}
+    .sagt.xo>.sagt-cap{color:#4fd0e0}
     .sagt-cap{flex:0 0 auto;display:flex;align-items:center;gap:4px;padding:1px 5px;font-size:9px;color:var(--text-secondary);border-bottom:1px solid var(--edge);white-space:nowrap;overflow:hidden}
     .sagt-cap .dot{width:5px;height:5px;flex:0 0 auto}
     .sagt-n{overflow:hidden;text-overflow:ellipsis}
     .sagt-term{flex:1 1 auto;min-height:0;margin:0;padding:2px 4px;font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:9px;line-height:1.25;color:var(--text-secondary);white-space:pre-wrap;overflow:hidden;word-break:break-word}
     .sagt-none{grid-column:1/-1;place-self:center;color:var(--text-ghost);font-size:10px}
     [data-theme="lcars"] .sship-n,[data-theme="lcars"] .sagt-cap{font-family:var(--font-display)}
+    /* OP-5.12 · the SIMPLE MODE TOGGLE — a prominent segmented ALL | XOs control in the banner. */
+    .stoggle{margin-left:auto;display:inline-flex;border:1px solid var(--edge-bright);border-radius:5px;overflow:hidden;flex:0 0 auto}
+    .stoggle .stog{background:var(--surface);border:none;color:var(--text-secondary);font:inherit;font-size:11px;font-weight:700;letter-spacing:.1em;padding:5px 14px;cursor:pointer}
+    .stoggle .stog + .stog{border-left:1px solid var(--edge)}
+    .stoggle .stog:hover{color:var(--text-primary)}
+    .stoggle .stog.on{background:#4fd0e0;color:#06121a}
+    [data-theme="lcars"] .stoggle{border:none;border-radius:var(--radius-pill);gap:2px;background:transparent}
+    [data-theme="lcars"] .stoggle .stog{font-family:var(--font-display);border-radius:var(--radius-pill);border-left:none;background:var(--surface-raised)}
+    [data-theme="lcars"] .stoggle .stog.on{background:var(--accent-3);color:var(--on-accent)}
+    /* ◂ BACK (from ZOOM) sits just after NOSTROMO; the zoomed term's label is pushed to the right. */
+    .sbanner .szback{margin-left:6px}
+    .szoom-title{margin-left:auto;font-size:11px;letter-spacing:.06em;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .szoom-title.xo{color:#4fd0e0;font-weight:700}
+    [data-theme="lcars"] .szoom-title{font-family:var(--font-display)}
+    /* MODE 2 (ZOOM) — one term filling the content area, SCROLLABLE, with an optional XO input row. */
+    .szoom{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:var(--surface-inset);border:1px solid var(--edge);margin:2px;overflow:hidden}
+    .szoom[data-xo]{border-color:#4fd0e0;box-shadow:inset 0 0 0 1px rgba(79,208,224,.30)}
+    .szoom-term{flex:1 1 auto;min-height:0;margin:0;padding:8px 12px;font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:12px;line-height:1.35;color:var(--text-secondary);white-space:pre-wrap;overflow:auto;word-break:break-word}
+    .szoom-ro{flex:0 0 auto;padding:7px 12px;font-size:11px;color:var(--text-tertiary);border-top:1px solid var(--edge);background:var(--surface-raised)}
+    .szoom-ctl{flex:0 0 auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 10px;border-top:1px solid var(--edge);background:var(--surface-raised)}
+    .szoom-ctl.viewonly{color:var(--text-tertiary);font-size:11px}
+    .szoom-ctl button{background:var(--surface);border:1px solid var(--edge);color:var(--text-secondary);font:inherit;font-size:11px;border-radius:4px;padding:4px 10px;cursor:pointer}
+    .szoom-ctl button:hover:not(:disabled){border-color:var(--edge-bright);color:var(--text-primary)}
+    .szoom-ctl button:disabled{opacity:.45;cursor:not-allowed}
+    .szoom-ctl #szarm.armed{background:#4fd0e0;color:#06121a;border-color:#4fd0e0;font-weight:700}
+    .szoom-ctl #sztext{flex:1 1 220px;min-width:120px;background:var(--surface);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:12px;border-radius:4px;padding:5px 9px}
+    .szoom-ctl .szkeys{display:inline-flex;gap:4px}
+    .szoom-ctl #sznote{font-size:11px;color:var(--text-tertiary)}
+    .szoom-ctl #sznote.err{color:#e05561}
+    [data-theme="lcars"] .szoom-ctl button,[data-theme="lcars"] .szoom-ctl #sztext{font-family:var(--font-display)}
     .panel-h{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge);background:var(--surface-raised);flex-wrap:wrap}
     .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700;min-width:0;overflow-wrap:anywhere}
     .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap;min-width:0}
