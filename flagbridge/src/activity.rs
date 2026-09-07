@@ -11,7 +11,7 @@
 //! the cheapest sufficient rendering). Bus events are structured JSON, retained verbatim
 //! (untrusted data — the browser formats them defensively).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -40,6 +40,11 @@ pub struct ActivityLog {
     lines: VecDeque<ActivityLine>,
     bus: VecDeque<Value>,
     next_n: u64,
+    /// Per-PTY-pane virtual screen for the cursor-aware derivation. Headless panes emit
+    /// clean newline text and never touch this; a PTY/controller pane's cursor-addressed
+    /// redraws are folded here so an in-place spinner repaint does not append a feed line
+    /// per frame. Keyed by the pane's display label (same key as `push_out`).
+    pty: HashMap<String, PtyScreen>,
 }
 
 impl ActivityLog {
@@ -69,6 +74,45 @@ impl ActivityLog {
                 seq,
                 n,
                 text: clean.to_string(),
+            });
+            while self.lines.len() > ACTIVITY_CAP {
+                self.lines.pop_front();
+            }
+        }
+    }
+
+    /// Fold one decoded `out` chunk for a PTY/controller pane (`headless == false`).
+    ///
+    /// A PTY pane's `out` is not newline-delimited content — it is a fullscreen-TUI byte
+    /// stream that redraws a fixed region in place (Claude Code's "working" spinner reprints
+    /// its status line + cycles a glyph many times a second via cursor-up + carriage-return),
+    /// and sets the window title with OSC `ESC ] 0 ; … BEL`. The plain `push_out` split
+    /// (`split(['\n','\r'])` + a CSI-only strip) turned every redraw frame into a NEW feed
+    /// line and leaked the OSC title text ("0;… Example documentation website") — captured
+    /// on the live controller (137 spinner reprints + 24 title-sets in one 25 s window →
+    /// 245 flood lines + 24 OSC leaks). This routes such panes through a small cursor-aware
+    /// virtual screen so: (a) OSC/DCS are fully consumed and dropped; (b) an in-place redraw
+    /// overwrites rather than appends — a line reaches the feed only when it SCROLLS off the
+    /// bounded screen, so a spinning-but-not-progressing controller adds nothing; (c) a
+    /// partial escape or UTF-8 sequence split across chunk boundaries is carried, not leaked.
+    pub fn push_out_pty(&mut self, pane: &str, seq: u64, bytes: &[u8]) {
+        let screen = self.pty.entry(pane.to_string()).or_default();
+        let emitted = screen.feed(bytes);
+        for clean in emitted {
+            // `emitted` lines are already trimmed, non-empty and screen-deduped; apply the
+            // ring's own consecutive-duplicate suppression + cap, identical to `push_out`.
+            if let Some(last) = self.lines.back() {
+                if last.pane == pane && last.text == clean {
+                    continue;
+                }
+            }
+            let n = self.next_n;
+            self.next_n += 1;
+            self.lines.push_back(ActivityLine {
+                pane: pane.to_string(),
+                seq,
+                n,
+                text: clean,
             });
             while self.lines.len() > ACTIVITY_CAP {
                 self.lines.pop_front();
@@ -108,6 +152,241 @@ impl ActivityLog {
     /// Total bus events retained.
     pub fn bus_len(&self) -> usize {
         self.bus.len()
+    }
+}
+
+/// Rows retained in a PTY pane's virtual screen before the top scrolls off (and is
+/// emitted to the feed). Generously larger than any spinner/input-box region, so an
+/// in-place redraw never overflows and thus never floods; real output that advances the
+/// cursor past this many rows scrolls the oldest line off and into the feed.
+const PTY_SCREEN_ROWS: usize = 48;
+
+/// A bounded, cursor-aware virtual screen that distils a PTY pane's cursor-addressed
+/// output into feed lines. Deliberately NOT a full terminal — just enough of a cursor
+/// model (relative moves, CR/LF, erase-line, OSC/DCS drop, partial-sequence carry) that an
+/// in-place redraw overwrites instead of appending, and a title-set never leaks as text.
+#[derive(Default)]
+struct PtyScreen {
+    /// A partial escape or UTF-8 sequence at the end of a chunk, prepended to the next.
+    carry: Vec<u8>,
+    /// The virtual screen; row 0 is the top. Bounded to `PTY_SCREEN_ROWS`.
+    rows: Vec<Vec<char>>,
+    cur_row: usize,
+    cur_col: usize,
+    /// The last line emitted to the feed, so an unchanged row that scrolls off twice does
+    /// not duplicate (the ring dedups too; this is the screen's own consecutive guard).
+    last_emitted: Option<String>,
+}
+
+/// First decimal parameter of a CSI param slice (e.g. `b"7"` from `ESC[7A`).
+fn csi_first_num(params: &[u8]) -> Option<usize> {
+    let mut n: Option<usize> = None;
+    for &b in params {
+        if b.is_ascii_digit() {
+            n = Some(n.unwrap_or(0) * 10 + (b - b'0') as usize);
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+/// The `;`-separated decimal parameters of a CSI param slice (for `ESC[r;cH`).
+fn csi_nums(params: &[u8]) -> Vec<usize> {
+    params
+        .split(|&b| b == b';')
+        .map(|p| {
+            p.iter()
+                .take_while(|b| b.is_ascii_digit())
+                .fold(0usize, |acc, &b| acc * 10 + (b - b'0') as usize)
+        })
+        .collect()
+}
+
+/// Byte-length of a UTF-8 sequence from its lead byte.
+fn utf8_len(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if lead >= 0xf0 {
+        4
+    } else if lead >= 0xe0 {
+        3
+    } else {
+        2
+    }
+}
+
+impl PtyScreen {
+    fn ensure_row(&mut self, r: usize) {
+        while self.rows.len() <= r {
+            self.rows.push(Vec::new());
+        }
+    }
+
+    /// Push `ch` at the cursor (overwrite in place, or extend the row with spaces to reach
+    /// the column), then advance the column — a real terminal's overwrite semantics.
+    fn put(&mut self, ch: char) {
+        let r = self.cur_row;
+        self.ensure_row(r);
+        let row = &mut self.rows[r];
+        if self.cur_col < row.len() {
+            row[self.cur_col] = ch;
+        } else {
+            while row.len() < self.cur_col {
+                row.push(' ');
+            }
+            row.push(ch);
+        }
+        self.cur_col += 1;
+    }
+
+    /// While the screen exceeds its bound, scroll the top row off and emit it (trimmed,
+    /// non-empty, consecutive-deduped).
+    fn scroll(&mut self, out: &mut Vec<String>) {
+        while self.rows.len() > PTY_SCREEN_ROWS {
+            let row = self.rows.remove(0);
+            self.cur_row = self.cur_row.saturating_sub(1);
+            let text: String = row.into_iter().collect();
+            let t = text.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if self.last_emitted.as_deref() != Some(t) {
+                self.last_emitted = Some(t.to_string());
+                out.push(t.to_string());
+            }
+        }
+    }
+
+    /// Fold one chunk of PTY bytes, returning the lines that scrolled off (feed order).
+    fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(bytes);
+        let n = buf.len();
+        let mut i = 0;
+        while i < n {
+            let b = buf[i];
+            if b == 0x1b {
+                if i + 1 >= n {
+                    self.carry = buf[i..].to_vec();
+                    return out;
+                }
+                match buf[i + 1] {
+                    b'[' => {
+                        // CSI: params then a final byte 0x40..=0x7e.
+                        let mut j = i + 2;
+                        while j < n && !(0x40..=0x7e).contains(&buf[j]) {
+                            j += 1;
+                        }
+                        if j >= n {
+                            self.carry = buf[i..].to_vec();
+                            return out;
+                        }
+                        let final_b = buf[j];
+                        let params = &buf[i + 2..j];
+                        let num = csi_first_num(params);
+                        match final_b {
+                            b'A' => self.cur_row = self.cur_row.saturating_sub(num.unwrap_or(1)),
+                            b'B' => {
+                                self.cur_row += num.unwrap_or(1);
+                                self.ensure_row(self.cur_row);
+                                self.scroll(&mut out);
+                            }
+                            b'C' => self.cur_col += num.unwrap_or(1),
+                            b'D' => self.cur_col = self.cur_col.saturating_sub(num.unwrap_or(1)),
+                            b'G' => self.cur_col = num.unwrap_or(1).saturating_sub(1),
+                            b'H' | b'f' => {
+                                let nums = csi_nums(params);
+                                self.cur_row = nums.first().copied().unwrap_or(1).saturating_sub(1);
+                                self.cur_col = nums.get(1).copied().unwrap_or(1).saturating_sub(1);
+                                self.ensure_row(self.cur_row);
+                                self.scroll(&mut out);
+                            }
+                            b'K' => {
+                                self.ensure_row(self.cur_row);
+                                let col = self.cur_col;
+                                let row = &mut self.rows[self.cur_row];
+                                match num.unwrap_or(0) {
+                                    0 => row.truncate(col),
+                                    1 => {
+                                        for c in row.iter_mut().take(col) {
+                                            *c = ' ';
+                                        }
+                                    }
+                                    _ => row.clear(),
+                                }
+                            }
+                            b'J' => {
+                                if num.unwrap_or(0) == 2 {
+                                    self.rows.clear();
+                                    self.cur_row = 0;
+                                    self.cur_col = 0;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    b']' | b'P' => {
+                        // OSC / DCS: consume through BEL (0x07) or ST (ESC \\). Dropped whole.
+                        let mut j = i + 2;
+                        while j < n
+                            && buf[j] != 0x07
+                            && !(buf[j] == 0x1b && j + 1 < n && buf[j + 1] == b'\\')
+                        {
+                            j += 1;
+                        }
+                        if j >= n {
+                            self.carry = buf[i..].to_vec();
+                            return out;
+                        }
+                        i = j + if buf[j] == 0x1b { 2 } else { 1 };
+                        continue;
+                    }
+                    _ => {
+                        // A 2-char escape (e.g. ESC =). Dropped.
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            match b {
+                0x0d => {
+                    self.cur_col = 0;
+                    i += 1;
+                }
+                0x0a => {
+                    self.cur_row += 1;
+                    self.ensure_row(self.cur_row);
+                    self.scroll(&mut out);
+                    self.cur_col = 0;
+                    i += 1;
+                }
+                0x09 => {
+                    self.put(' ');
+                    i += 1;
+                }
+                _ if b < 0x20 || b == 0x7f => {
+                    i += 1;
+                }
+                _ => {
+                    let len = utf8_len(b);
+                    if i + len > n {
+                        self.carry = buf[i..].to_vec();
+                        return out;
+                    }
+                    let ch = std::str::from_utf8(&buf[i..i + len])
+                        .ok()
+                        .and_then(|s| s.chars().next())
+                        .unwrap_or('\u{fffd}');
+                    self.put(ch);
+                    i += len;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -240,5 +519,115 @@ mod tests {
         assert_eq!(tail.len(), 3);
         assert_eq!(tail[0]["text"], "l7");
         assert_eq!(tail[2]["text"], "l9");
+    }
+    const CAP: &[u8] = include_bytes!("../tests/fixtures/controller_pty_capture.bin");
+
+    #[test]
+    fn pty_derivation_collapses_the_spinner_and_strips_osc_over_a_synthetic_redraw() {
+        // NON-VACUITY: the fixture really is a live controller spinner storm with OSC title-sets.
+        let raw = String::from_utf8_lossy(CAP);
+        assert!(
+            raw.matches("thinking with xhigh effort").count() > 50,
+            "fixture must be a synthetic spinner storm"
+        );
+        assert!(
+            CAP.windows(4).filter(|w| *w == b"\x1b]0;").count() > 5,
+            "fixture must carry OSC title-sets"
+        );
+        assert!(
+            raw.contains("Example documentation website"),
+            "fixture must contain the leaking title text"
+        );
+
+        // RED behaviour, proven on the real bytes: the plain derivation FLOODS + LEAKS OSC.
+        let mut old = ActivityLog::default();
+        old.push_out("ctl", 1, CAP);
+        let old_lines = old.recent_activity(100_000);
+        let old_osc = old_lines
+            .iter()
+            .filter(|l| l["text"].as_str().unwrap_or("").contains("Example"))
+            .count();
+        assert!(
+            old_lines.len() > 100,
+            "the old derivation floods (got {} lines)",
+            old_lines.len()
+        );
+        assert!(
+            old_osc > 0,
+            "the old derivation leaks OSC title text (got {old_osc})"
+        );
+
+        // GREEN: the cursor-aware PTY derivation neither floods nor leaks.
+        let mut new = ActivityLog::default();
+        new.push_out_pty("ctl", 1, CAP);
+        let new_lines = new.recent_activity(100_000);
+        let new_osc = new_lines
+            .iter()
+            .filter(|l| l["text"].as_str().unwrap_or("").contains("Example"))
+            .count();
+        let new_think = new_lines
+            .iter()
+            .filter(|l| {
+                l["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("thinking with xhigh effort")
+            })
+            .count();
+        assert_eq!(new_osc, 0, "pty derivation must not leak OSC title text");
+        assert!(
+            new_lines.len() < 20,
+            "pty derivation must not flood the feed (got {} lines)",
+            new_lines.len()
+        );
+        assert!(
+            new_think <= 1,
+            "the in-place spinner must not flood (got {new_think} thinking lines)"
+        );
+    }
+
+    #[test]
+    fn pty_derivation_emits_real_progress_overwrites_on_cr_and_carries_split_escapes() {
+        // Real net-advancing content scrolls off and IS emitted (not vacuously empty).
+        let mut log = ActivityLog::default();
+        let mut real = Vec::new();
+        for i in 0..60 {
+            real.extend_from_slice(format!("progress line {i}\n").as_bytes());
+        }
+        log.push_out_pty("ctl", 1, &real);
+        let lines = log.recent_activity(100_000);
+        assert!(
+            lines.len() >= 10,
+            "real content must emit (got {})",
+            lines.len()
+        );
+        assert_eq!(lines[0]["text"], "progress line 0");
+
+        // CR + erase-line (the real spinner idiom) overwrites to the FINAL content.
+        let mut log2 = ActivityLog::default();
+        let mut b = b"downloading 10%\r\x1b[Kdownloading 99%\r\x1b[Kdone\n".to_vec();
+        for _ in 0..60 {
+            b.extend_from_slice(b"x\n");
+        }
+        log2.push_out_pty("ctl", 1, &b);
+        assert_eq!(log2.recent_activity(100_000)[0]["text"], "done");
+
+        // A partial escape split ACROSS chunk boundaries must not leak its tail as text.
+        let mut log3 = ActivityLog::default();
+        log3.push_out_pty("ctl", 1, b"hello\x1b[3"); // chunk ends mid-CSI
+        log3.push_out_pty("ctl", 2, b"1mWORLD\n"); // the next chunk completes it
+        for _ in 0..60 {
+            log3.push_out_pty("ctl", 3, b"z\n");
+        }
+        let l3 = log3.recent_activity(100_000);
+        assert!(
+            l3.iter()
+                .all(|l| !l["text"].as_str().unwrap().contains("1m")),
+            "a split CSI must not leak '1m' as text"
+        );
+        assert!(
+            l3.iter().any(|l| l["text"] == "helloWORLD"),
+            "the split-escape line must reassemble to 'helloWORLD'"
+        );
     }
 }

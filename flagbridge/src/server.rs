@@ -2586,14 +2586,24 @@ async fn run_ship(
             } => {
                 let (label, screens) = {
                     let mut s = ship.lock().unwrap();
-                    let label = s
-                        .roster
-                        .iter()
-                        .find(|p| p.id == pane.pane_id)
-                        .map(|p| p.label.clone())
-                        .filter(|l| !l.is_empty())
-                        .unwrap_or_else(|| pane.pane_id.clone());
-                    s.activity.push_out(&label, seq, &bytes);
+                    // Resolve label + PTY-ness from the roster BEFORE touching activity (the
+                    // roster borrow must end before the &mut activity borrow).
+                    let (label, is_pty) = {
+                        let p = s.roster.iter().find(|p| p.id == pane.pane_id);
+                        (
+                            p.map(|p| p.label.clone())
+                                .filter(|l| !l.is_empty())
+                                .unwrap_or_else(|| pane.pane_id.clone()),
+                            // headless crew emit clean newline text; a PTY controller/XO emits
+                            // fullscreen-TUI redraws that need the cursor-aware derivation.
+                            p.map(|p| !p.headless).unwrap_or(false),
+                        )
+                    };
+                    if is_pty {
+                        s.activity.push_out_pty(&label, seq, &bytes);
+                    } else {
+                        s.activity.push_out(&label, seq, &bytes);
+                    }
                     (label, s.screens.clone())
                 };
                 let _ = label;
