@@ -36,9 +36,10 @@ I10="$REPO/bin/nostromo-instrument-escalation-aging.py"
 CLOSE="$REPO/bin/nostromo-escalation-close.py"
 LIVE=/home/reviewer/src/nostromo-observer/reports/orchestrator/escalations.jsonl
 
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
 c_ok()   { printf '  \033[32mPASS\033[0m  %s\n' "$1"; PASS=$((PASS + 1)); }
 c_bad()  { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; FAIL=$((FAIL + 1)); }
+c_skip() { printf '  \033[33mSKIP\033[0m  %s\n' "$1"; SKIP=$((SKIP + 1)); }
 c_info() { printf '        %s\n' "$1"; }
 hdr()    { printf '\n\033[1m=== %s ===\033[0m\n' "$1"; }
 
@@ -246,12 +247,79 @@ rc=$?
 D="$TMP/cliclosed"; mkdir -p "$D/instruments"; cp "$TMP/cli.jsonl" "$D/escalations.jsonl"
 run_i10 "I10 after the CLI closed it" "$D" 0 ""
 
+hdr "PROOF 9 — a NEWER-SHAPE row (id/finding) must be closable by the CLI"
+# The live log holds two row shapes. The legacy one is keyed by `reason`; the newer one by
+# `id`, with the prose in `finding`. The CLI read only `reason`, so every newer-shape row was
+# unclosable by the one tool that closes rows — it exited 1 and offered `''` as an open
+# "reason", because an id-shaped row's reason IS the empty string. Measured 2026-09-07 on
+# `this-ship-never-docked-to-console`. This arm fails RED against that CLI.
+D9="$(fixture newshape <<EOF
+{"ts": "$AGED", "id": "ship_never_docked", "severity": "critical", "finding": "the console has never paired with this ship", "evidence": "GET /pairing -> clients:[] codes:[]", "owner": "operator", "status": "open"}
+EOF
+)"
+cp "$D9/escalations.jsonl" "$TMP/newshape.jsonl"
+before9="$(sha256sum "$TMP/newshape.jsonl" | awk '{print $1}')"
+
+python3 "$CLOSE" --file "$TMP/newshape.jsonl" --match no_such_identifier_at_all --state resolved   --reason "this identifier is not in the fixture at all" > "$TMP/c9a.txt" 2>&1
+rc=$?
+[ "$rc" -eq 1 ] && c_ok "an identifier that matches nothing -> exit $rc"                 || c_bad "no-match gave exit $rc, expected 1"
+
+python3 "$CLOSE" --file "$TMP/newshape.jsonl" --match ship_never_docked --state stood_down   --reason "operator directed us to use the already-docked ship instead" --by proof > "$TMP/c9b.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+  c_ok "the CLI matched an id-shaped row and closed it -> exit $rc"
+else
+  c_bad "the CLI could not close an id-shaped row (exit $rc) — it is reading only \`reason\`"
+  sed 's/^/        │ /' "$TMP/c9b.txt" | head -5
+fi
+
+# The appended row must NAME the id it closes and carry a reason, or I10 will not honour it.
+if [ "$(grep -cF '"closes": "ship_never_docked"' "$TMP/newshape.jsonl")" -ge 1 ] \
+   && [ "$(grep -cF '"close_reason"' "$TMP/newshape.jsonl")" -ge 1 ]; then
+  c_ok "the closure row names the id in \`closes\` and carries \`close_reason\`"
+else
+  c_bad "the closure row does not name the id it closes — I10 cannot pair it"
+fi
+
+# Non-vacuity: the write must have actually changed bytes. An unmutated file reports
+# identically to a real pass, which is how a proof convinces itself it worked.
+after9="$(sha256sum "$TMP/newshape.jsonl" | awk '{print $1}')"
+[ "$before9" != "$after9" ] && c_ok "and the close actually wrote bytes" \
+                            || c_bad "the log is byte-identical — nothing was written"
+
+# END TO END, gated on a MECHANICAL CAPABILITY probe rather than an assumption. I10 can only
+# honour this closure if its `_key` treats `id` as the escalation KIND; otherwise an
+# id-shaped row keys as ("","") and the closure — which indexes under the id — pairs with
+# nothing. A first cut probed "does I10 REPORT an open id-shaped row", which passes on an
+# instrument that cannot key it (it reports the row as `(no label)`), so the gate opened on
+# a tree that could never grade green. The capability actually shows in the finding's
+# `label`: an instrument that keys by `id` names the row; a blind one prints `(no label)`.
+# Probe THAT, and the arm starts grading by itself the moment the reader is fixed.
+PROBE="$(fixture newshapeprobe <<EOF
+{"ts": "$AGED", "id": "ship_never_docked", "severity": "critical", "finding": "the console has never paired with this ship", "owner": "operator", "status": "open"}
+EOF
+)"
+NOSTROMO_REPORTS_DIR="$PROBE" NOSTROMO_INSTRUMENTS_DIR="$PROBE/instruments" \
+  python3 "$I10" > "$TMP/probe.txt" 2>&1
+probe_rc=$?
+if [ "$probe_rc" -eq 1 ] && [ "$(grep -cF '"label": "ship_never_docked"' "$TMP/probe.txt")" -ge 1 ]; then
+  D9C="$TMP/newshapeclosed"; mkdir -p "$D9C/instruments"; cp "$TMP/newshape.jsonl" "$D9C/escalations.jsonl"
+  run_i10 "I10 honours the CLI's close of an id-shaped row" "$D9C" 0 ""
+else
+  c_skip "I10 in this tree does not key rows by \`id\` — the end-to-end arm cannot be graded here"
+  c_info "it reported the open id-shaped row as \`(no label)\` (exit $probe_rc), so its \`_key\`"
+  c_info "still returns (\"\",\"\") for the newer shape and a closure naming the id pairs with"
+  c_info "nothing. THE CLI HALF ABOVE IS PROVEN; the reader half needs \`_key\` to accept \`id\`."
+  c_info "This arm grades itself automatically once that lands — it is gated, not disabled."
+fi
+
 hdr "LIVE LOG UNTOUCHED"
 now="$(sha256sum "$LIVE" 2>/dev/null | awk '{print $1}')"
 [ "$now" = "$LIVE_SHA" ] \
   && c_ok "the live escalations log is byte-identical (${LIVE_SHA:0:12})" \
   || c_bad "the live escalations log CHANGED during this run"
 
-printf '\n---- lifecycle proof: %d passed, %d failed ----\n' "$PASS" "$FAIL"
+printf '\n---- lifecycle proof: %d passed, %d failed, %d skipped ----\n' "$PASS" "$FAIL" "$SKIP"
+[ "$SKIP" -eq 0 ] || printf '     (a SKIP is an arm that could not be graded in this tree — read it, do not ignore it)\n'
 [ "$FAIL" -eq 0 ] || exit 1
 exit 0

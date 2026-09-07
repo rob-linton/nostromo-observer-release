@@ -22,6 +22,20 @@ TERMINAL STATES — derived from the conventions already in the log, not invente
 Writes the legacy `{label:"resolution", reason:"resolved:<target>"}` shape as well as the
 explicit fields, so older readers keep working.
 
+WHAT `--match` MATCHES, and why it is two fields and not one. Escalation rows come in two
+shapes: the legacy one keyed by `reason`, and a newer one keyed by `id` (with the prose in
+`finding`). This CLI only ever read `reason`, so EVERY newer-shape row was unclosable by the
+one tool that exists to close them — it exited 1 and listed `''` among the "open reasons",
+because an id-shaped row's reason IS the empty string. I10 compounded it: the `close_with`
+hint it prints in each finding is built from `reason`, so for exactly those rows the alarm
+handed the reader `--match ''`, a command guaranteed to fail. Measured 2026-09-07 against
+`this-ship-never-docked-to-console` (a critical, 3 h open): exit 1, nothing written.
+
+That is the fix-recorded-in-a-vocabulary-the-reader-does-not-accept class, one layer up from
+the `stand_down`/`resolves` miss it was written to prevent — and the same lesson: accept the
+identifiers writers actually use, and pin it with a test that FAILS when one is rejected
+(PROOF 9 in bin/nostromo-escalation-lifecycle-proof.sh).
+
 EXIT  0 wrote a closure · 1 nothing matched · 2 refused (bad usage, empty reason)
 
 Read-only on everything except the escalations log it appends to.
@@ -69,10 +83,27 @@ def is_closure(row):
     return reason.startswith("resolved:") or str(row.get("label") or "").lower() == "resolution"
 
 
+def identifiers(row):
+    """Every string by which a closure may name this escalation, in preference order.
+
+    `reason` is the legacy key; `id` is the newer one. Both are returned because both are
+    in the live log right now, and a closer that reads only one of them cannot close half
+    the rows it is pointed at. Empties are dropped so a shape that lacks one field never
+    contributes a matchable `''`.
+    """
+    out = []
+    for field in ("reason", "id"):
+        val = str(row.get(field) or "").strip()
+        if val and val not in out:
+            out.append(val)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--match", required=True,
-                    help="the `reason` of the escalation to close (exact, case-insensitive)")
+                    help="the `reason` OR the `id` of the escalation to close "
+                         "(exact, case-insensitive) — both row shapes are in the live log")
     ap.add_argument("--state", required=True, choices=STATES)
     ap.add_argument("--reason", required=True,
                     help="WHY it is being closed. Refused if empty — a stand-down with no "
@@ -97,11 +128,11 @@ def main():
     target = args.match.strip().lower()
     # Only OPEN, non-closure rows are candidates. Closing a closure is meaningless.
     matches = [(i, r) for i, r in rows
-               if str(r.get("reason") or "").strip().lower() == target and not is_closure(r)]
+               if target in [x.lower() for x in identifiers(r)] and not is_closure(r)]
     if not matches:
-        known = sorted({str(r.get("reason") or "") for _, r in rows if not is_closure(r)})
-        print(f"no OPEN escalation with reason {args.match!r} in {path}")
-        print("open reasons present:")
+        known = sorted({x for _, r in rows if not is_closure(r) for x in identifiers(r)})
+        print(f"no OPEN escalation with reason or id {args.match!r} in {path}")
+        print("open escalations present (match one of these):")
         for k in known[:25]:
             print(f"  - {k}")
         sys.exit(1)
