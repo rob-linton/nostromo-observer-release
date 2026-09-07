@@ -832,7 +832,18 @@
     .barmeter .bg i.on{background:var(--accent)}
     [data-theme="lcars"] .barmeter .bg i.on{background:var(--accent-2)}
     .barmeter .lb{font-size:10px;color:var(--text-secondary);white-space:nowrap;flex:none}
-    .tlog{font-size:10.5px;color:var(--text-ghost);padding:2px 4px;line-height:1.7;overflow-wrap:anywhere}
+    /* OPERATOR 2026-09-07: "the traffic widget is way too long and causing the ship bridge window
+       to scroll". TRAFFIC is append-only — every bus event adds a row and nothing ever removes one
+       — and this rule bounded nothing, so the widget's height was however many events the ship had
+       seen, and it dragged the whole drill down with it.
+       BOUNDED **AND** SCROLLING, which is the pair that matters: a max-height on its own would trade
+       a page that scrolls for a log whose older rows cannot be reached at all, which is worse — the
+       operator would have lost data instead of scrolling. overscroll-behavior:contain stops a scroll
+       that reaches the end of the log from chaining out to the page behind it.
+       Worth recording: check-bridge-fits-window EXCLUDES exactly this region as "append-only content
+       scrolls by design", so the document-fit gate passed green throughout. An exclusion is a place
+       a check has agreed not to look, and this defect moved into it. */
+    .tlog{font-size:10.5px;color:var(--text-ghost);padding:2px 4px;line-height:1.7;overflow-wrap:anywhere;max-height:20vh;overflow-y:auto;overscroll-behavior:contain}
     .tlog b{color:var(--text-secondary);font-weight:600}
     [data-theme="lcars"] .tlog,[data-theme="lcars"] .barmeter .lb,[data-theme="lcars"] .crow .st{font-family:var(--font-data,ui-monospace,monospace)}
     [data-theme="lcars"] .feed{border:none;background:var(--surface-raised)}
