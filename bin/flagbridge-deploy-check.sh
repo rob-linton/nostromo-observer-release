@@ -113,6 +113,28 @@ console_login() {
 
 api() { curl -sk -m 15 -b "$1" "$URL$2"; }
 
+# Print peers.json's octal mode, or return non-zero if it genuinely is not there.
+#
+# WHY THIS IS NOT A BARE `stat`. $CONSOLE_HOME lives under /home/flag, which is
+# 0750 flag:flag. A deploy run by any other login cannot traverse it, so stat()
+# fails with EACCES -- and `[ -e ]` reports that as "the file does not exist",
+# while `stat -c %a` yields '?' which then mismatches $PEERS_MODE. Both are
+# permission-blind FALSE NEGATIVES: on 2026-09-07 preflight refused a deploy
+# saying "peers.json does not exist" while the file was present, 0600, and held
+# the one docked ship -- so the guard reported the exact opposite of the truth,
+# and would have blocked EVERY worker-run deploy. console_login() above already
+# reaches for `sudo -n` on this same directory; this makes the store probe agree
+# with it.
+#
+# sudo is only a FALLBACK, never a substitute for the check: when the file is
+# genuinely absent, both stats fail and this still returns non-zero, so P3 keeps
+# its teeth. Verified RED against an absent path, not merely assumed.
+peers_mode() {
+  stat -c '%a' "$PEERS" 2>/dev/null && return 0
+  sudo -n stat -c '%a' "$PEERS" 2>/dev/null && return 0
+  return 1
+}
+
 # The live dock as a compact, comparable JSON array.
 fleet_snapshot() {
   api "$1" /api/fleet | pyjson '
@@ -179,8 +201,12 @@ preflight() {
   fi
 
   # P3 — the store is already on disk, so the restart has something to restore.
-  if [ -e "$PEERS" ]; then
-    local mode; mode="$(stat -c '%a' "$PEERS" 2>/dev/null || echo '?')"
+  # Both the existence test and the mode read go through peers_mode(), which falls back to
+  # `sudo -n` : a bare `[ -e ]` under an untraversable 0750 /home/reviewer reports EACCES as
+  # "absent", which is how this refused a deploy while the file was present, 0600 and holding
+  # the only docked ship.
+  local mode
+  if mode="$(peers_mode)"; then
     if [ "$mode" = "$PEERS_MODE" ]; then
       c_ok "$PEERS exists with mode $mode"
     else
