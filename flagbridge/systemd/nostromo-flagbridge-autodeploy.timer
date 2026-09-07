@@ -1,0 +1,14 @@
+[Unit]
+ConditionEnvironment=NOSTROMO_LIVE_OPT_IN=1
+Description=Poll origin/main every ~2 min and auto-deploy flagbridge (OP-1)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+# Catch up one missed run after downtime rather than waiting a full interval.
+Persistent=true
+Unit=nostromo-flagbridge-autodeploy.service
+
+[Install]
+WantedBy=timers.target
