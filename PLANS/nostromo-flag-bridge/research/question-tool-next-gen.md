@@ -20,7 +20,9 @@ already uses); the broker owns the question object, the console only renders; th
 > On `nostromo.question/1` (the constant is unchanged — **no `/2` was cut**; the rich fields
 > landed additively) the object now carries `context`, a per-option `recommended: bool`, and
 > `effect` with `#[serde(alias="description")]`; `ask_operator` gained `context?` + `options_json?`.
-> Also already shipped: a base scrollable cross-ship card inbox (`#qlist`), a bulk `ANSWER ALL`,
+> Also already shipped: the **author-kind answer-provenance gate** (`broker/src/inbox.rs`: a bot
+> reply becomes a flag-candidate, an allowlisted operator's first reply wins, a non-allowlisted
+> human is ignored — §7.5); a base scrollable cross-ship card inbox (`#qlist`), a bulk `ANSWER ALL`,
 > the OP-15 "cannot-see ≠ nothing-pending" digest guarantee (#348/#365), and a pre-mint HELD
 > re-attempt spool (#422). **Still future (this doc's real remaining scope):** `confidence{}` +
 > `consider_opposite`; inline previews; the tabular provenance-column inbox + keyboard triage;
@@ -129,6 +131,7 @@ primitives; reject its shape.
 | **Ephemeral, no persistent queue, no audit trail** | Answers vanish into context; no "who answered what, when", no re-open. Our persisted `answer{}` + history is the core differentiator. |
 | **No cross-session provenance; not callable from subagents** | No callsign / originating run; delegated work can't ask. Our broker-mediated inbox accepts from any layer. |
 | **No confidence, no why-recommended, no threading** | The four features we add. |
+| **No author identity or authorization** — any input in the session IS "the answer" | It cannot tell an authorized operator from a delegated agent, a bot, or a stray paste. Our broker classifies every reply by `author_kind`/`is_operator` and *quarantines* a bot's message as a flag-candidate rather than executing it (§7.5). |
 | **Bundle capped at 4 questions; answers keyed by question *text*** | We need arbitrarily many across ships, keyed by stable `id`/`option_key` (do **not** regress to text keys — collides on duplicate questions). |
 
 **Net:** keep the option-card micro-UX; replace the modal with a persistent,
@@ -447,6 +450,60 @@ This is the highest-leverage part of the redesign; the research is unusually una
 6. **Real escape hatches, not afterthoughts.** "Something else" (free-text) **and**
    [private quotation omitted] are first-class, `or`-divided, reachable in one key —
    so satisficers and uncertain captains aren't funnelled into option 1.
+
+---
+
+## §7.5 · Answer provenance — author-kind, and why AskUserQuestion has none (SHIPPED)
+
+The operator's directive names **provenance/author-kind** explicitly, and it is the single
+capability that most sharply separates our tool from AskUserQuestion. AskUserQuestion has **no
+notion of who answered**: whatever arrives in the session — a human keystroke, a delegated
+subagent, a pasted line, a prompt-suggestion the harness synthesised — *is* the answer. There is
+no author, no authorization, no way to refuse a wrong source. For a fleet where the answer can
+carry a paid/irreversible GO, that is the exact hazard this repo already caught on its own input
+path ("a screen-read / buffered line is **never** authorization" — CLAUDE.md). Our tool closes it
+on the ANSWER path, and it is **already shipped**, not future design.
+
+**Two properties, both broker-owned and unspoofable by the answering surface.**
+
+1. **`by` is stamped by the broker, never supplied by the client** (`broker/src/questions.rs:149`
+   — `Provenance stamped by the broker, never the client`). An answer records exactly one of
+   `console:<label>` · `slack:<user>` · `terminal` · `flag:<bot_id>`. A surface cannot claim to
+   be someone else; the broker writes who it actually was.
+
+2. **Every Slack reply is classified by `author_kind` + `is_operator` before it can become an
+   answer** (`broker/src/inbox.rs`, the 20 s Fleet-Inbox loop; the fields come from
+   `slack_poll`, `broker/src/mcp.rs`). For a reply that parses as an answer to an open question:
+
+   | reply author | `author_kind` / `is_operator` | disposition |
+   |---|---|---|
+   | an allowlisted operator | `user`, `is_operator=true` | **becomes the answer** (`by: slack:<user>`), **first reply wins** — the store refuses a second |
+   | any **bot** | `author_kind=bot` | **NEVER an answer** — recorded as a `flag_candidate` for the controller's FLAG rules, quarantined (R-3.1: *a bot is never the operator*) |
+   | a non-allowlisted human | `user`, `is_operator=false` | **ignored** |
+   | NOSTROMO's own `🛰️` post, or a duplicate-callsign ask we did not mint | — | **skipped** — never read as a reply |
+
+   `is_operator` is true **only** for a `user` message whose author is in the broker's operator
+   allowlist (`~/.observer-term/slack-operators.json`); it is impossible for a `bot` author
+   (`broker/src/mcp.rs` `slack_poll` contract). The allowlist + author-kind gate is the mechanical
+   form of "a single explicit operator GO is full authorization" — it proves the GO came from the
+   operator, not from an agent narrating one.
+
+**Why this is the AskUserQuestion-beating differentiator, stated plainly.** AskUserQuestion would
+execute a delegated agent's or a bot's "1" exactly as it executes the human's. Our tool cannot:
+a bot's message is structurally incapable of answering (it is filed as a flag-candidate the
+controller may act on, but never as the decision), and only an allowlisted human's first reply
+resolves the question. This is answer-provenance as a *security control*, not a display column —
+and it composes with §7's anti-bias core (which governs how the RECOMMENDATION is presented) and
+§8's never-block model (which governs what happens with NO answer). Together: provenance decides
+*whether an answer counts*, anti-bias decides *how the choice is framed*, never-block decides
+*what proceeds without one*.
+
+**v2 adds on top of the shipped gate** (none of these exist yet, all additive): surfacing the
+classified author in the decision `history[]` (`{actor, surface, author_kind}`) so the audit trail
+records not just *what* was decided but *who was proven to decide it*; a visible per-answer
+provenance chip on the answered card (`slack:reviewer` / `console:laptop` / `flag:BFLAG(candidate)`); and
+extending the same allowlist gate to the console/terminal answer surfaces, so a control-armed but
+non-operator console session is held to the same `is_operator` bar the Slack path already enforces.
 
 ---
 
