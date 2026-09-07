@@ -2586,14 +2586,21 @@ async fn run_ship(
             } => {
                 let (label, screens) = {
                     let mut s = ship.lock().unwrap();
-                    let label = s
-                        .roster
-                        .iter()
-                        .find(|p| p.id == pane.pane_id)
+                    // Resolve the pane's display label AND whether it is HEADLESS from the live
+                    // roster. A headless pane's `out` is NDJSON stream-json, not terminal bytes —
+                    // route it through the headless projector so the feed shows readable lines,
+                    // not the raw `{"type":"result",...}` blob (S14). PTY panes are unchanged.
+                    let rp = s.roster.iter().find(|p| p.id == pane.pane_id);
+                    let label = rp
                         .map(|p| p.label.clone())
                         .filter(|l| !l.is_empty())
                         .unwrap_or_else(|| pane.pane_id.clone());
-                    s.activity.push_out(&label, seq, &bytes);
+                    let headless = rp.map(|p| p.headless).unwrap_or(false);
+                    if headless {
+                        s.activity.push_headless_out(&label, seq, &bytes);
+                    } else {
+                        s.activity.push_out(&label, seq, &bytes);
+                    }
                     (label, s.screens.clone())
                 };
                 let _ = label;
