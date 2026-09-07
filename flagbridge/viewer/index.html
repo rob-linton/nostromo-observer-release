@@ -148,6 +148,15 @@
     .spacer{flex:1}
     .cmd-actions{display:flex;align-items:center;gap:10px}
     .pill-btn{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);padding:6px 11px;border-radius:3px;font-size:12px;display:flex;align-items:center;gap:7px}
+    /* THE PANEL TOGGLE MUST READ AS A CONTROL. Operator: "what happened to the show/hide right
+       hand side panel? did you forget?" — it shipped in #484 and works at every width (measured:
+       at 1440 the main column goes 786->1296px; at 900 the wall goes 472->366px top and 88->240px
+       tall). The defect was that it is a `pill-btn sw-pill` exactly like ONLINE and LIVE, which
+       are role=status READOUTS. Measured: byte-identical computed signature to one of them. If
+       the operator cannot tell which pill hides the panel, it does not matter that it works.
+       So: the accent edge marks it as actionable, and the PRESSED state is filled — aria-expanded
+       already carries that state in the DOM and now something on screen carries it too. */
+    #colhide{border-color:var(--accent);color:var(--text-primary);cursor:pointer}
     .pill-btn:hover{border-color:var(--edge-bright);color:var(--text-primary)}
     .link-dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
     a.logout{color:var(--text-secondary);text-decoration:none}
@@ -165,6 +174,12 @@
     body.col-hidden #rightcol{display:none}
     #colhide{gap:7px}
     #colhide[aria-expanded="false"]{border-color:var(--accent);color:var(--accent)}
+    /* Under LCARS every command-bar pill is `border:none` (see `.cmdbar .pill-btn` below), so a
+       rule that only sets border-COLOR paints nothing at all while the computed value dutifully
+       reports it. The toggle needs a drawn edge: outlined when the panel is shown, FILLED when it
+       is hidden. Outline -> fill is the toggle, and it is the one pill in the bar with an edge,
+       which is what separates it from the ONLINE / LIVE readouts sitting beside it. */
+    [data-theme="lcars"] .cmdbar #colhide{border:1px solid var(--accent-3);color:var(--accent-3)}
     [data-theme="lcars"] .cmdbar #colhide[aria-expanded="false"]{background:var(--accent-3);color:var(--on-accent)}
     #onlinepill.ok .link-dot{background:var(--ok);box-shadow:0 0 8px var(--ok)}
     #onlinepill.warn .link-dot{background:var(--warn);box-shadow:0 0 8px var(--warn)}
