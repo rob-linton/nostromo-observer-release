@@ -597,7 +597,9 @@ test('adversarial-review fixes (P2): dock progress + failure semantics, stale-re
   assert.ok(/dockfail: 'dock'/.test(app) && /case 'dockfail':/.test(app) && /setDockPhase\('dockfail', `Couldn't dock/.test(app), 'a DOCK-step failure is its own state (the code was fine)');
   const dockfail = app.slice(app.indexOf("case 'dockfail':"), app.indexOf("case 'error':"));
   assert.ok(!/aria-invalid/.test(dockfail) && /dockPreview\.hidden = false/.test(dockfail) && /dockBtn\.disabled = false/.test(dockfail), 'dockfail: no aria-invalid on the code, preview kept, ⚓ DOCK stays live');
-  assert.ok(/if \(dockPhase === 'dockfail'\) \{[\s\S]*?dock\.paste\(dockCode\.value\.trim\(\)\)[\s\S]*?dockPhase = 'verified';/.test(app) && !/if \(dockPhase === 'dockfail'\) \{[\s\S]{0,400}dockEndpoint\.value =/.test(app), 'retry from dockfail re-decodes silently WITHOUT overwriting an edited endpoint');
+  // (DIV3 2026-09-07) the retry re-decodes via codeInput() — the ONE reader of the real code
+  // (stashed-full-or-typed), since VERIFY truncates the on-screen code to nk1…xxxx.
+  assert.ok(/if \(dockPhase === 'dockfail'\) \{[\s\S]*?dock\.paste\(codeInput\(\)\)[\s\S]*?dockPhase = 'verified';/.test(app) && !/if \(dockPhase === 'dockfail'\) \{[\s\S]{0,400}dockEndpoint\.value =/.test(app), 'retry from dockfail re-decodes silently WITHOUT overwriting an edited endpoint');
   assert.ok(/if \(id !== selectedShip\) return;/.test(app), 'a stale /api/ships response for a former selection never renders or clears the drill');
   assert.ok(/let dockedTimer = null;/.test(app) && /clearTimeout\(dockedTimer\);/.test(app) && /dockedTimer = setTimeout\(/.test(app), 'the DOCKED ✓ countdown is cancellable');
   assert.ok(/dockCode\.readOnly = inFlight;\s*dockNick\.readOnly = inFlight;/.test(app), 'fields are read-only while a verify/dock is in flight');

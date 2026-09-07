@@ -110,6 +110,10 @@ const wallEls = new Map(); // instance_id -> {hash, el}
 let wallOrder = '';
 const cardEls = new Map(); // question id -> {hash, el}
 let cardOrder = '';
+// DIV4: the inbox shows the first N questions as full cards; the rest fold into a "+N MORE" strip.
+// Clicking a strip row expands THAT question (adds its id here) so it renders as a full card.
+const MAX_INBOX_CARDS = 5;
+const inboxExpanded = new Set(); // question ids the operator clicked to expand from the +N-more strip
 const drafts = new Map(); // question id -> {optionKey, text}
 const answered = new Map(); // question id -> {text, at} (local flip until the poll reflects it)
 const confirmArmed = new Map(); // question id -> timeout (CONFIRM second press window)
@@ -2213,7 +2217,16 @@ function renderQuestions(data) {
   const seen = new Set();
   const desired = [];
   let anyLive = false;
-  for (const c of r.cards) {
+  // DIV4: full cards = the first N, plus any overflow card the operator expanded; the rest fold
+  // into the "+N MORE" strip. Keyed-reconcile the full set only; the strip is rebuilt each render.
+  const fullSet = [];
+  const overflow = [];
+  r.cards.forEach((c, i) => {
+    if (i < MAX_INBOX_CARDS || inboxExpanded.has(String(c.id))) fullSet.push(c);
+    else overflow.push(c);
+  });
+  for (const id of [...inboxExpanded]) if (!r.cards.some((c) => String(c.id) === id)) inboxExpanded.delete(id);
+  for (const c of fullSet) {
     const id = String(c.id);
     seen.add(id);
     const hash = cardHash(c);
@@ -2253,11 +2266,39 @@ function renderQuestions(data) {
     answered.delete(id);
     drafts.delete(id);
   }
-  const order = desired.map((n) => n.dataset.id).join('|');
+  // DIV4: the "+N MORE" strip for the folded overflow, appended after the full cards.
+  if (overflow.length) desired.push(buildQmore(overflow));
+  const order = desired.map((n) => n.dataset.id || n.dataset.qmore || '').join('|');
   if ((order !== cardOrder && !anyLive) || !list.querySelector('.qcard')) {
     list.replaceChildren(...desired);
     cardOrder = order;
   }
+}
+// DIV4: the compact "+N MORE" strip — one clickable line per folded question (ship · sev · id ·
+// question · age). Rebuilt each render; its `data-qmore` signature makes the reconcile re-append it
+// when the overflow set changes. Clicking a row expands that question into a full card.
+function buildQmore(cards) {
+  const el = document.createElement('div');
+  el.className = 'qmore';
+  el.dataset.qmore = `${cards.length}:${cards.map((c) => c.id).join(',')}`;
+  const rows = cards.map((c) => {
+    const high = String(c.severity || '').toLowerCase() === 'high';
+    const sevLabel = c.severity ? c.severity[0].toUpperCase() + c.severity.slice(1) : 'Routine';
+    return `<button type="button" class="qm-row" data-qexpand="${esc(String(c.id))}" title="Expand this question">` +
+      `<span class="shiptag">${esc(c.callsign || '—')}</span>` +
+      `<span class="sev${high ? ' high' : ''}">${esc(sevLabel)}</span>` +
+      `<span class="qm-q">${esc(String(c.id))} · ${esc(c.question || '')}</span>` +
+      `<span class="age tnum">${esc(c.ageStr || '')}</span></button>`;
+  }).join('');
+  el.innerHTML = `<div class="qm-h">+${cards.length} more</div>${rows}`;
+  el.addEventListener('click', (ev) => {
+    const b = ev.target.closest && ev.target.closest('[data-qexpand]');
+    if (!b) return;
+    inboxExpanded.add(b.dataset.qexpand);
+    cardOrder = ''; // force the reconcile to rebuild so the expanded card renders as a full card
+    renderQuestions(lastQuestions);
+  });
+  return el;
 }
 
 // ============ SETTINGS modal ============
@@ -2360,10 +2401,27 @@ function setDockMsg(text, kind) {
   dockMsg.className = kind || '';
 }
 let dockedTimer = null;
+// DIV3: after VERIFY we never leave the FULL credential-bearing code on screen — the input shows a
+// truncated read-only nk1…xxxx and the real code is stashed in `dockCode.dataset.full`. `dock.decoded`
+// holds the decode the DOCK submit uses, so truncating the input is safe. `codeInput()` is the ONE
+// place that reads the real code (stashed-or-typed), so every consumer sees the full string.
+const truncCode = (c) => (c && c.length > 16 ? `${c.slice(0, 7)}…${c.slice(-4)}` : c || '');
+const codeInput = () => (dockCode.dataset.full || dockCode.value).trim();
+function restoreFullCode() {
+  if (dockCode.dataset.full) { dockCode.value = dockCode.dataset.full; delete dockCode.dataset.full; }
+  dockCode.classList.remove('codetrunc');
+  dockCode.removeAttribute('title');
+}
 function setDockPhase(phase, msg) {
   dockPhase = phase;
   clearTimeout(dockedTimer); // a previous DOCKED ✓ countdown never cuts a newer state short
-  const has = dockCode.value.trim() !== '';
+  // DIV3: only the verified/docking/dockfail states keep the truncated code; leaving to idle/error
+  // restores it editable, docked clears it (a fresh code for the next dock).
+  if (dockCode.dataset.full) {
+    if (phase === 'idle' || phase === 'error') restoreFullCode();
+    else if (phase === 'docked') { dockCode.value = ''; delete dockCode.dataset.full; dockCode.classList.remove('codetrunc'); dockCode.removeAttribute('title'); }
+  }
+  const has = codeInput() !== '';
   const inFlight = phase === 'verifying' || phase === 'docking';
   // the fields are read-only while a verify/dock is in flight, so a paste mid-flight can't be
   // erased by the success reset or blamed by a failure
@@ -2386,6 +2444,11 @@ function setDockPhase(phase, msg) {
       dockBtn.classList.add('go');
       dockPreview.hidden = false;
       setDockMsg(msg || 'Verified — check the endpoint, then press DOCK.', 'ok');
+      // DIV3: stash the full code + show it truncated (nk1…xxxx), read-only; click to re-edit.
+      if (!dockCode.dataset.full) dockCode.dataset.full = dockCode.value.trim();
+      dockCode.value = truncCode(dockCode.dataset.full);
+      dockCode.classList.add('codetrunc');
+      dockCode.title = 'Click to edit the docking code';
       break;
     }
     case 'docking':
@@ -2425,16 +2488,29 @@ function setDockPhase(phase, msg) {
       dockPreview.hidden = true;
       setDockMsg(has ? 'Press VERIFY to decode the code.' : '');
   }
+  // DIV3: a stashed (truncated) code is read-only whatever the phase set above.
+  if (dockCode.dataset.full) dockCode.readOnly = true;
   setDockProgress(phase, phase === 'error' || phase === 'dockfail');
 }
 dockCode.addEventListener('input', () => {
+  restoreFullCode(); // typing a new code drops any stashed/truncated one
   if (dockPhase !== 'idle') dock.reset();
   setDockPhase('idle');
+});
+// DIV3: clicking the truncated read-only code restores it editable so the operator can change it.
+dockCode.addEventListener('click', () => {
+  if (dockCode.dataset.full) {
+    restoreFullCode();
+    if (dockPhase !== 'idle') dock.reset();
+    setDockPhase('idle');
+    dockCode.focus();
+    dockCode.select();
+  }
 });
 document.getElementById('dockform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   if (dockPhase === 'idle' || dockPhase === 'error') {
-    if (!dockCode.value.trim()) {
+    if (!codeInput()) {
       setDockPhase('error', 'Paste a docking code first.');
       dockCode.focus();
       return;
@@ -2442,10 +2518,12 @@ document.getElementById('dockform').addEventListener('submit', async (ev) => {
     setDockPhase('verifying');
     // decoding is synchronous; yield a frame so the VERIFYING… state is actually painted
     await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 120)));
-    const r = dock.paste(dockCode.value.trim());
+    const r = dock.paste(codeInput());
     if (r.state === 'preview') {
       dockEndpoint.value = r.preview.endpoint;
-      dockMeta.textContent = `endpoint ${r.preview.endpoint} · scope ${r.preview.scopeHint} · ${r.preview.phrase}`;
+      // DIV1: scope · endpoint · pin, in that order, with the "pin" label the mockup shows (the pin
+      // fingerprint phrase was rendered bare — no label — and after the endpoint/scope).
+      dockMeta.innerHTML = `<span>scope <b>${esc(r.preview.scopeHint)}</b></span> · <span>endpoint <b>${esc(r.preview.endpoint)}</b></span> · <span>pin <b>${esc(r.preview.phrase)}</b></span>`;
       setDockPhase('verified');
     } else {
       dock.reset();
@@ -2457,7 +2535,7 @@ document.getElementById('dockform').addEventListener('submit', async (ev) => {
   if (dockPhase === 'dockfail') {
     // retry DOCK directly: re-decode silently to bring DockFlow back to `preview` WITHOUT
     // touching the endpoint field (an operator override survives the retry)
-    const r = dock.paste(dockCode.value.trim());
+    const r = dock.paste(codeInput());
     if (r.state !== 'preview') {
       setDockPhase('error', `Couldn't verify — ${r.error || 'that is not a docking code'}.`);
       return;
