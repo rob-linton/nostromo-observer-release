@@ -977,7 +977,7 @@ test('collapsing never mutates the DOM, and the Inbox is deliberately not collap
 test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // Measured before the change: the column stopped at its content and left ~424px (expanded) to
   // ~999px (collapsed) of dead black beneath FLEET LINK.
-  assert.match(html, /main\.workspace > aside\.col\{align-self:stretch;min-height:0\}/, 'only the ASIDE asks to stretch');
+  assert.match(html, /main\.workspace > aside\.col\{align-self:stretch;min-height:0;overflow-y:auto\}/, 'the ASIDE stretches to the column and SCROLLS if the natural stack exceeds it');
   // SUPERSEDED by the fit-to-window directive. `align-items:start` was kept and worked around
   // with a local `align-self` precisely so the wall and drill were not stretched — but that same
   // property is what stopped the columns reaching the window height, which is the defect the
@@ -999,7 +999,14 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // Measured at 1440x900: one-node roster — 0px inside the list, 0px beneath the panel; six-node —
   // rows all 34px, still 0 and 0. Asserted as all three facts together, because any one of them
   // alone is satisfied by a state the operator has already rejected.
-  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto;min-height:0/, 'fleet link fills the column');
+  // STATE 5 (operator 2026-09-07, reversing STATE 4): "when anything is collapsed dont let it
+  // expand to fill." The right column is TOP-PACKED — every panel flex:0 0 auto (natural height),
+  // stacked from the top, leftover space at the BOTTOM, aside scrolls on overflow. FLEET LINK no
+  // longer grows into the column; that grow was the void a collapsed/empty inbox left, and it made
+  // the dock/link bodies absorb the slack (measured: collapsing the inbox grew dock 181->336px,
+  // link 103->277px). Proven RED->GREEN by bin/check-right-column-top-pack.mjs (19/3 -> 22/0).
+  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:0 0 auto;min-height:0/, 'FLEET LINK is natural height, not a grower');
+  assert.match(html, /main\.workspace > aside\.col > #dockview\{flex:0 0 auto;min-height:0\}/, 'the dock is natural height too');
   // "The inbox is never compressed" was satisfiable while the column could GROW. Once the shell is
   // viewport-locked on every theme it is not: held rigid at 734px the inbox left 107px for the dock
   // and the roster — less than their two heads — so they were CUT instead, 253px unreachable,
@@ -1007,9 +1014,11 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // the biggest, so it absorbs least of any shortfall) and yields by SCROLLING its own body rather
   // than by cutting its neighbours. Asserted with the body, because growth without the scroll is
   // the version that clips.
-  assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:1 1 auto;min-height:0\}/, 'the inbox yields rather than cutting its neighbours');
-  assert.match(html, /#questionsview > #questionsbody,#dockview > #dockbody\{flex:1 1 auto;min-height:0;overflow:auto\}/, 'and yields by scrolling its own body');
-  assert.match(html, /#rosterview #rosterlist\{flex:1 1 auto;min-height:0;overflow:auto;display:flex/, 'the list fills the panel and lays its rows out');
+  assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto;min-height:0\}/, 'the inbox is natural height — a collapsed or empty one does not grow into a void');
+  // the bodies keep overflow:auto (harmless now the panel is content-sized); the ASIDE is what
+  // scrolls when the natural stack exceeds the column, so no LCARS panel is compressed and clipped
+  assert.match(html, /#questionsview > #questionsbody,#dockview > #dockbody\{flex:1 1 auto;min-height:0;overflow:auto\}/, 'the panel bodies still declare their own overflow');
+  assert.match(html, /#rosterview #rosterlist\{flex:0 1 auto;min-height:0;overflow:auto;display:flex/, 'the roster list is natural height, not a grower');
   // CORRECTED 2026-09-07. This asserted `flex:1 0 auto` and PASSED while the operator was
   // photographing the void. It was not wrong about the source — :393 really did say that, and
   // measurement on a real console in real Chrome showed the BOX was already exact: one ship

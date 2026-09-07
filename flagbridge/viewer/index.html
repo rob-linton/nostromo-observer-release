@@ -1131,7 +1131,7 @@
        and change the height behaviour of the wall and the drill too; the aside is the only thing
        that needs to stretch, so it asks for it itself. */
     @media (min-width:1181px){
-      main.workspace > aside.col{align-self:stretch;min-height:0}
+      main.workspace > aside.col{align-self:stretch;min-height:0;overflow-y:auto}
       /* NOTHING GROWS. The rule here used to make FLEET LINK the grower, on the reasoning that
          SOMETHING had to fill the column and a real panel with a background fills it better than a
          bare card list does. That reasoning was sound about WHERE the void goes and wrong about
@@ -1163,13 +1163,30 @@
          roster, i.e. less than their two heads, so they were cut instead. "Priority" now means it
          takes the LARGEST share (its basis is much the biggest, so it absorbs least of any
          shortfall) and gives way by SCROLLING rather than by cutting its neighbours. */
-      main.workspace > aside.col > #questionsview{flex:1 1 auto;min-height:0}
-      main.workspace > aside.col > #rosterview{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
-      #rosterview #rosterlist{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column}
+      /* TOP-PACK (operator directive 2026-09-07: "when anything is collapsed dont let it expand
+         to fill"). Every right-column panel sits at its NATURAL height — collapsed = its header,
+         expanded = its content — stacked from the top; whatever is left over is a gap at the
+         BOTTOM of the column, which is the expected look. NOTHING stretches.
+         This replaces `flex:1 1 auto` on the inbox and the fleet-link. That grow was the void the
+         operator photographed: a collapsed inbox kept filling the free space (body display:none,
+         but the flex item still grew), header at the top of a tall empty box. And it made the
+         dock/link BODIES (flex:1 1 auto, :354/:1168) absorb the slack too — measured collapsing
+         the inbox grew dock 181->336px and link 103->277px. `flex:0 0 auto` on the panels removes
+         the free space entirely, so neither the panels nor their bodies have anything to grow
+         into. shrink:0 means a panel is never compressed below its content (an LCARS .panel is
+         overflow:hidden and would AMPUTATE, not scroll); when the stack exceeds the column the
+         ASIDE scrolls instead (overflow-y:auto above). */
+      main.workspace > aside.col > #questionsview{flex:0 0 auto;min-height:0}
+      main.workspace > aside.col > #dockview{flex:0 0 auto;min-height:0}
+      main.workspace > aside.col > #rosterview{flex:0 0 auto;min-height:0;display:flex;flex-direction:column}
+      #rosterview #rosterlist{flex:0 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column}
       /* A COLLAPSED block must NEVER stretch — the trap in stretching the column at all: a header
          strip told to grow becomes a tall empty box with a title in it. Collapsing FLEET LINK
          takes it out of the running and nothing else is asked to grow, so the column simply ends
          where its content ends. */
+      /* Subsumed by the top-pack rules above (every panel is already flex:0 0 auto); kept as a
+         belt-and-braces pin so a future change that re-introduces grow on a specific panel still
+         cannot stretch a COLLAPSED one. */
       body.link-collapsed main.workspace > aside.col > #rosterview{flex:0 0 auto}
       body.dock-collapsed main.workspace > aside.col > #dockview{flex:0 0 auto}
       /* The LEFT column carries the same shrink hazard, and once the Fleet Wall became a real
