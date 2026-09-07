@@ -17,8 +17,10 @@ for f in "$H" "$J"; do [ -r "$f" ] || { echo "CHECK_BROKEN: cannot read $f"; exi
 fail() { echo "FAIL: $1"; exit 1; }
 
 # 1. A ROWS control, beside the existing COLS one.
-grep -qE 'data-rows=|\brows-ctl\b|id="rows' "$H" \
-  || fail "no ROWS control in the tile toolbar — COLS exists (data-cols=), its row twin does not"
+# The COLS buttons are BUILT IN app.js (dataset.cols), not written into the static HTML — so a
+# check that looked only at index.html would stay red forever even after a correct fix. Search both.
+grep -qE 'data-rows=|dataset\.rows|\brows-ctl\b|id="rows' "$H" "$J" \
+  || fail "no ROWS control anywhere — COLS exists (dataset.cols in app.js), its row twin does not"
 
 # 2. It must be WIRED, not decorative.
 grep -qE 'data-rows|setRows|\brows\b[^\n]{0,40}(classList|dataset|style)' "$J" \
