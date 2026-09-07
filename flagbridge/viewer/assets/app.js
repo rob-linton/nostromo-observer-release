@@ -2554,25 +2554,61 @@ function setView(view) {
   const simple = document.getElementById('simpleview');
   if (simple) simple.hidden = v !== 'simple';
   if (v === 'simple') renderSimple(lastRanked || []);
-  else unmountSimpleStreams(); // leaving SIMPLE tears down its live sockets — nothing streams off-screen
+  else {
+    unmountSimpleStreams(); // leaving SIMPLE tears down its live sockets — nothing streams off-screen
+    unmountZoomStream();
+    simpleZoom = null; // re-entering SIMPLE starts on the grid (the chosen ALL/XOs mode is kept)
+  }
   if (lastRanked) renderRail(lastRanked);
   // the wall's whole-card boundary is measured from a rendered layout, so it has to be recomputed
   // when the layout changes underneath it
   if (v === 'home') requestAnimationFrame(fitWallToWholeRows);
 }
-// SIMPLE has no rail, so its ONE non-content control — the banner's ◂ HOME — and Esc are the way
-// back. Delegated because the banner is (re)rendered with the view.
+// SIMPLE has no rail, so its non-content controls — the banner's ◂ HOME, ◂ BACK, the ALL/XOs toggle
+// and click-a-term-to-zoom — plus Esc are the only navigation. All delegated because the banner and
+// grid are (re)rendered with the view.
 document.addEventListener('click', (ev) => {
-  const b = ev.target && ev.target.closest ? ev.target.closest('#simplehome') : null;
-  if (!b) return;
-  ev.preventDefault();
-  setView('home');
+  const t = ev.target;
+  if (!t || !t.closest) return;
+  // ◂ HOME — leave SIMPLE entirely.
+  if (t.closest('#simplehome')) { ev.preventDefault(); setView('home'); return; }
+  // ◂ BACK — leave ZOOM back to the grid it came from.
+  if (t.closest('#simplezback')) { ev.preventDefault(); leaveSimpleZoom(); return; }
+  // ALL <-> XOs mode toggle.
+  const modeBtn = t.closest('#simpleview [data-smode]');
+  if (modeBtn) {
+    ev.preventDefault();
+    const m = modeBtn.dataset.smode;
+    if (['all', 'xos'].includes(m) && m !== simpleMode) {
+      simpleMode = m;
+      simpleSig = ''; // force a rebuild in the new mode
+      renderSimple(lastRanked || []);
+    }
+    return;
+  }
+  // Click a term to ZOOM it (only from a grid mode; the zoomed view has its own controls).
+  if (!simpleZoom) {
+    const tile = t.closest('#simpleview .sagt[data-pane]');
+    if (tile) {
+      ev.preventDefault();
+      const nameEl = tile.querySelector('.sagt-n');
+      enterSimpleZoom(
+        tile.dataset.ship,
+        tile.dataset.pane,
+        tile.dataset.headless === '1',
+        tile.dataset.xo === '1',
+        nameEl ? nameEl.textContent.replace(/^XO · /, '') : tile.dataset.pane,
+      );
+    }
+  }
 });
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && document.body.dataset.view === 'simple') {
-    ev.preventDefault();
-    setView('home');
-  }
+  if (ev.key !== 'Escape' || document.body.dataset.view !== 'simple') return;
+  // Never hijack Esc while the operator is typing into the ZOOM input (they may want to send it).
+  if (ev.target && /^(input|textarea)$/i.test(ev.target.tagName)) return;
+  ev.preventDefault();
+  if (simpleZoom) leaveSimpleZoom(); // ZOOM → back to the grid first
+  else setView('home');
 });
 /** ALL SHIPS AND ALL AGENTS, in one panel. The agents are the half a ship list omits, and they are
  *  already on the card: `crew_tiles.panes` has shipped since #477. Rendered flat — one row per
@@ -2600,8 +2636,84 @@ const stripAnsi = (x) =>
     .replace(/\x1b[\]P][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
 const SIMPLE_TAIL = 60; // lines kept per sub-tile — the visible scrollback of the glance
+
+// OP-5.13: COLOUR-code the SIMPLE/XOs tile text like Claude Code. The per-pane ws carries the RAW
+// pty bytes WITH ANSI (nothing strips them server-side — screen.rs/bridge_adapter/adapter — which
+// is why the SHIP drill-in xterm already renders colour); the SIMPLE `<pre>` used to stripAnsi it
+// to monochrome. `ansiRenderTail` renders the last `n` lines of the raw buffer as HTML, applying
+// SGR foreground colour + bold and DROPPING every non-SGR escape (cursor moves, erases, OSC, the
+// `ESC[>4;2m` modifyOtherKeys handshake) and stray control bytes — so a `<pre>` shows colour
+// without an xterm per sub-tile (the operator's constraint: a whole fleet of xterms is too heavy).
+// Standard xterm 16-colour palette (indices 0-7 normal, 8-15 bright); 256 + truecolor supported.
+const ANSI16 = [
+  '#1a1a1a', '#e05561', '#8cc265', '#d5b06b', '#5a86e0', '#c162de', '#4bb5c1', '#a6accd',
+  '#5c6370', '#ff7b86', '#a9e08a', '#f2cb84', '#7aa2f7', '#d99ae8', '#77d3de', '#e6e9f0',
+];
+function ansi256(k) {
+  if (k < 16) return ANSI16[k];
+  if (k < 232) { k -= 16; const r = Math.floor(k / 36), g = Math.floor((k % 36) / 6), b = k % 6; const c = (v) => (v ? 55 + v * 40 : 0); return `rgb(${c(r)},${c(g)},${c(b)})`; }
+  const v = 8 + (k - 232) * 10; return `rgb(${v},${v},${v})`;
+}
+const escHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+// Kept as a named export point so a check can assert colour spans are produced from ANSI input.
+function ansiRenderTail(raw, n) {
+  let fg = null, bold = false;
+  const lines = [[]]; // each line = array of { t, fg, bold } runs
+  const pushText = (txt) => {
+    const parts = txt.split('\n');
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) lines.push([]);
+      const seg = parts[i].replace(/[\x00-\x08\x0b-\x1f]/g, ''); // drop stray control bytes (incl \r), keep \t
+      if (seg) lines[lines.length - 1].push({ t: seg, fg, bold });
+    }
+  };
+  const applySgr = (params) => {
+    const codes = params === '' ? [0] : params.split(';').map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < codes.length; i++) {
+      const c = codes[i];
+      if (c === 0) { fg = null; bold = false; }
+      else if (c === 1) bold = true;
+      else if (c === 22) bold = false;
+      else if (c >= 30 && c <= 37) fg = ANSI16[c - 30];
+      else if (c === 39) fg = null;
+      else if (c >= 90 && c <= 97) fg = ANSI16[8 + (c - 90)];
+      else if (c === 38) {
+        const mode = codes[i + 1];
+        if (mode === 5) { fg = ansi256(codes[i + 2] || 0); i += 2; }
+        else if (mode === 2) { fg = `rgb(${codes[i + 2] || 0},${codes[i + 3] || 0},${codes[i + 4] || 0})`; i += 4; }
+      }
+      // background (40-49 / 100-107) is intentionally ignored for the glance tiles
+    }
+  };
+  // SGR (…m) is applied; any other CSI / OSC / DCS escape is consumed and dropped.
+  const re = /\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[\]P^_][^\x07\x1b]*(?:\x07|\x1b\\)?/g;
+  let last = 0, m;
+  while ((m = re.exec(raw))) {
+    if (m.index > last) pushText(raw.slice(last, m.index));
+    last = re.lastIndex;
+    if (m[1] !== undefined) applySgr(m[1]);
+  }
+  if (last < raw.length) pushText(raw.slice(last));
+  return lines.slice(-n).map((line) => line.map((run) => {
+    const style = [];
+    if (run.fg) style.push('color:' + run.fg);
+    if (run.bold) style.push('font-weight:700');
+    const txt = escHtml(run.t);
+    return style.length ? `<span style="${style.join(';')}">${txt}</span>` : txt;
+  }).join('')).join('\n');
+}
 let simpleSockets = [];
 let simpleSig = '';
+// OP-5.12: THREE SIMPLE modes on one view (operator 2026-09-07). The banner toggles the two GRID
+// modes ALL<->XOs; clicking any term enters the third mode, ZOOM; a BACK control returns to the
+// grid it came from. `simpleMode` is the grid mode; `simpleZoom` is the zoomed term (or null);
+// `simplePrevMode` is the grid to restore from ZOOM. State lives on module vars (not the DOM) so
+// the 2 s poll's re-render preserves the operator's chosen mode and never tears a live term down.
+let simpleMode = 'all'; // 'all' (every term) | 'xos' (one XO per ship)
+let simpleZoom = null; // { ship, pane, headless, isXo, label } while a term fills the view, else null
+let simplePrevMode = 'all'; // the grid mode a ZOOM returns to
+let zoomStream = null; // the single dedicated ws + buffer for the zoomed term
+const zoomArm = new ArmState(); // a LOCAL arm state for ZOOM's interactive XO input — never the drill-in's
 function unmountSimpleStreams() {
   for (const st of simpleSockets) {
     st.closed = true;
@@ -2632,7 +2744,8 @@ function flushSimple(st) {
   st.rt = null;
   st.pendSince = 0;
   if (!st.pre) return;
-  st.pre.textContent = st.buf.split('\n').slice(-SIMPLE_TAIL).join('\n');
+  // OP-5.13: render the tail in COLOUR (ANSI SGR -> HTML spans) instead of monochrome text.
+  st.pre.innerHTML = ansiRenderTail(st.buf, SIMPLE_TAIL);
   st.pre.scrollTop = st.pre.scrollHeight; // newest at the bottom
 }
 // A live delta. THE STORM FIX (proved with bin/flagbridge-simple-storm.mjs): the historical
@@ -2647,7 +2760,7 @@ function flushSimple(st) {
 // single `snap` (tail once); this handles the `out` stream, which was the real cause.
 function appendSimple(st, text) {
   if (!text) return;
-  st.buf = (st.buf + stripAnsi(text)).slice(-8000);
+  st.buf = (st.buf + text).slice(-8000); // keep RAW bytes incl. ANSI; ansiRenderTail colours at flush
   const now = Date.now();
   if (!st.pendSince) st.pendSince = now;
   const wait = Math.max(0, Math.min(SIMPLE_SETTLE_MS, SIMPLE_MAX_MS - (now - st.pendSince)));
@@ -2670,7 +2783,7 @@ function openSimpleSocket(st) {
       // snap is shown as its TAIL, once, NOT animated through — the tile starts at the latest lines
       // and the backfill is dropped. (If cso-w6's stream ever sent the backlog as a burst of `out`
       // frames instead, this would need the tail-cap on their side; today the pty ring is one snap.)
-      st.buf = stripAnsi(decodeSimple(st, bytes)).slice(-8000);
+      st.buf = decodeSimple(st, bytes).slice(-8000); // keep RAW (with ANSI) for colour rendering
       clearTimeout(st.rt);
       flushSimple(st);
     } else if (m.t === 'out') {
@@ -2697,6 +2810,183 @@ function mountSimpleStreams() {
     openSimpleSocket(st);
   }
 }
+
+// ============ MODE 2 · ZOOM — one term filling the SIMPLE content area ============
+// Operator 2026-09-07: clicking a term ZOOMS it to fill the view; an XO term is INTERACTIVE (send
+// commands via the console's arm-control path), a crew term is read-only but SCROLLABLE. The zoom
+// is ONE dedicated <pre> (not a fleet of them), so it can be a genuine scroll-back window: the same
+// per-pane `/api/ships/:id/ws?pane=` stream, coloured through the SAME ansiRenderTail as the tiles,
+// but scrollable (overflow:auto) with a deep buffer and auto-pin-to-live that yields the moment the
+// operator scrolls up. Interactivity reuses the proven `/input` + `/control` endpoints + a LOCAL
+// ArmState, so a zoom-arm never leaks into the drill-in control panel.
+const ZOOM_TAIL = 4000; // lines the scrollable zoom keeps — a real read-back window, not a glance
+const ZOOM_BUF_CAP = 200000; // chars retained (bounded so an innerHTML re-render stays cheap)
+function unmountZoomStream() {
+  if (!zoomStream) return;
+  zoomStream.closed = true;
+  clearTimeout(zoomStream.retry);
+  clearTimeout(zoomStream.rt);
+  try { if (zoomStream.ws) zoomStream.ws.close(); } catch (_) { /* already gone */ }
+  zoomStream = null;
+}
+function flushZoom(st) {
+  st.rt = null;
+  st.pendSince = 0;
+  if (!st.pre) return;
+  // Auto-pin to the newest output ONLY while the operator is already at the bottom — scrolling up
+  // to read history must not be yanked back down (that is the whole point of a SCROLLABLE zoom).
+  const atBottom = st.pre.scrollTop + st.pre.clientHeight >= st.pre.scrollHeight - 4;
+  st.pre.innerHTML = ansiRenderTail(st.buf, ZOOM_TAIL);
+  if (st.follow && atBottom) st.pre.scrollTop = st.pre.scrollHeight;
+}
+function appendZoom(st, text) {
+  if (!text) return;
+  st.buf = (st.buf + text).slice(-ZOOM_BUF_CAP); // keep RAW (with ANSI) for colour rendering
+  const now = Date.now();
+  if (!st.pendSince) st.pendSince = now;
+  const wait = Math.max(0, Math.min(SIMPLE_SETTLE_MS, SIMPLE_MAX_MS - (now - st.pendSince)));
+  clearTimeout(st.rt);
+  st.rt = setTimeout(() => flushZoom(st), wait);
+}
+function openZoomSocket(st) {
+  if (st.closed) return;
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${proto}://${location.host}/api/ships/${encodeURIComponent(st.ship)}/ws?pane=${encodeURIComponent(st.pane)}`;
+  const ws = new WebSocket(url);
+  st.ws = ws;
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (_) { return; }
+    const bytes = b64ToBytes(m.b64);
+    if (m.t === 'snap') {
+      st.buf = decodeSimple(st, bytes).slice(-ZOOM_BUF_CAP);
+      clearTimeout(st.rt);
+      flushZoom(st);
+    } else if (m.t === 'out') {
+      appendZoom(st, decodeSimple(st, bytes));
+    }
+  };
+  ws.onclose = () => {
+    if (st.closed || st.ws !== ws) return;
+    st.backoff = Math.min(15000, (st.backoff || 800) * 2);
+    st.retry = setTimeout(() => openZoomSocket(st), st.backoff);
+  };
+  ws.onerror = () => { /* onclose handles the retry */ };
+}
+// Enter ZOOM on one term. Remembers the grid it came from (BACK returns there) and tears down the
+// grid's many sockets first (only the zoomed term streams while zoomed).
+function enterSimpleZoom(ship, pane, headless, isXo, label) {
+  if (!ship || !pane) return;
+  simplePrevMode = ['all', 'xos'].includes(simpleMode) ? simpleMode : 'all';
+  simpleZoom = { ship, pane, headless: !!headless, isXo: !!isXo, label: label || pane };
+  unmountSimpleStreams();
+  renderSimple(lastRanked || []);
+}
+// Leave ZOOM back to the grid it came from.
+function leaveSimpleZoom() {
+  unmountZoomStream();
+  zoomArm.dropOnSwitch();
+  simpleZoom = null;
+  simpleMode = ['all', 'xos'].includes(simplePrevMode) ? simplePrevMode : 'all';
+  simpleSig = ''; // force a grid rebuild (the DOM currently holds the zoom, not the grid)
+  renderSimple(lastRanked || []);
+}
+// The interactive XO input row — the SAME contract as the drill-in control panel (`/input` +
+// `/control`, arm gate, XO second-arm confirm), scoped to this one XO pane. Scope is confirmed
+// against `/api/ships/:id`; a VIEW-only credential renders the lock note instead of the row.
+async function buildZoomControl(el, z) {
+  if (!el) return;
+  el.className = 'szoom-ctl';
+  el.innerHTML = '<span class="szoom-note">checking control scope…</span>';
+  const ship = await api(`/api/ships/${encodeURIComponent(z.ship)}`);
+  if (!simpleZoom || simpleZoom.ship !== z.ship || simpleZoom.pane !== z.pane) return; // zoom moved while awaiting
+  if (failed(ship)) {
+    el.className = 'szoom-ctl viewonly';
+    el.innerHTML = `🔒 control unavailable: ${esc((ship && ship.error) || failText(ship))}`;
+    return;
+  }
+  const scope = ship.scope || 'view';
+  if (scope === 'view') {
+    el.className = 'szoom-ctl viewonly';
+    el.innerHTML = '🔒 VIEW — this console is paired for VIEW only (no control on this ship).';
+    return;
+  }
+  el.className = 'szoom-ctl';
+  el.innerHTML =
+    `<button id="szarm" type="button">⌁ Arm control</button>` +
+    `<input id="sztext" placeholder="type to send to the XO — armed sends a real keystroke…" autocomplete="off" aria-label="text to send to the XO" />` +
+    `<button id="szsend" type="button" disabled>SEND ⏎</button>` +
+    `<span class="szkeys">` +
+    `<button class="szkey" data-key="enter" type="button" disabled>⏎</button>` +
+    `<button class="szkey" data-key="esc" type="button" disabled>esc</button>` +
+    `<button class="szkey" data-key="C-c" type="button" disabled>C-c</button></span>` +
+    `<span id="sznote"></span>`;
+  const textInp = el.querySelector('#sztext');
+  const armBtn = el.querySelector('#szarm');
+  const sendBtn = el.querySelector('#szsend');
+  const note = el.querySelector('#sznote');
+  const keyBtns = [...el.querySelectorAll('.szkey')];
+  const setNote = (msg, isErr) => { note.textContent = msg || ''; note.className = isErr ? 'err' : ''; };
+  const armMs = () => Math.max(1, Number(settings.console.armWindowMin) || 5) * 60000;
+  const refreshArm = () => {
+    const now = Date.now();
+    const armed = zoomArm.isArmed(now);
+    armBtn.textContent = armed ? zoomArm.label(now) : '⌁ Arm control';
+    armBtn.className = armed ? 'armed' : '';
+    sendBtn.disabled = !armed;
+    for (const b of keyBtns) b.disabled = !armed;
+  };
+  const arm = () => {
+    zoomArm.arm(Date.now());
+    zoomArm.expiresAt = Date.now() + armMs();
+    setNote(`armed — CONTROL for ${Math.round(armMs() / 60000)} min`);
+    refreshArm();
+  };
+  if (window.__szTimer) clearInterval(window.__szTimer);
+  window.__szTimer = setInterval(refreshArm, 500);
+  armBtn.addEventListener('click', arm);
+  async function send(text, pressEnter) {
+    if (!zoomArm.isArmed(Date.now())) { setNote('arm first (⌁ Arm control)', true); return; }
+    // The zoom target is always the XO (controller) — always confirm, honouring the second-arm gate.
+    let confirm = true;
+    if (settings.console.xoConfirm && zoomArm.state !== 'xo') {
+      zoomArm.armXo(Date.now());
+      if (!window.confirm(`Type into the XO of ${esc(z.label)}?\n\n"${text}"`)) {
+        zoomArm.dropOnSwitch();
+        refreshArm();
+        setNote('XO send cancelled', true);
+        return;
+      }
+      zoomArm.confirmXo(Date.now());
+    }
+    sendBtn.disabled = true;
+    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/input`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pane_id: z.pane, text, press_enter: pressEnter, confirm }),
+    });
+    if (!failed(res)) { setNote(`sent to XO`); textInp.value = ''; }
+    else setNote(`refused: ${(res && res.error) || failText(res)}`, true);
+    refreshArm();
+  }
+  sendBtn.addEventListener('click', () => textInp.value && send(textInp.value, true));
+  textInp.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && ev.altKey) { ev.preventDefault(); arm(); }
+    else if (ev.key === 'Enter') { ev.preventDefault(); if (textInp.value) send(textInp.value, true); }
+  });
+  for (const b of keyBtns) {
+    b.addEventListener('click', async () => {
+      if (!zoomArm.isArmed(Date.now())) { setNote('arm first (⌁ Arm control)', true); return; }
+      const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/control`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pane_id: z.pane, key: b.dataset.key }),
+      });
+      setNote(!failed(res) ? `sent ${b.dataset.key}` : `refused: ${(res && res.error) || failText(res)}`, failed(res));
+    });
+  }
+  refreshArm();
+}
 // PER-SHIP usage, on the ship tile's own banner (operator: usage belongs to each ship, not the
 // top title bar). flagbridge's `/api/usage` -> UsageView is already per-ship; the fields consumed
 // here are `five_hour_pct` / `weekly_pct` on the ship object. Until cso-w6 surfaces them on the
@@ -2721,12 +3011,38 @@ function updateSimpleUsage(ranked) {
     if (cap) cap.innerHTML = shipUsageHtml(s);
   }
 }
-// The whole SIMPLE view. Rebuilt only when the ship/pane SET changes (a signature) so the 2s poll
-// does not tear down and reconnect every live sub-tile; the usage bar updates every poll cheaply.
+// The banner's MODE TOGGLE — ALL <-> XOs (operator: "toggle 1<->3 in the title bar"). Shown in both
+// grid modes; ZOOM replaces it with ◂ BACK. Made deliberately prominent — this is the control the
+// operator was looking for and could not see.
+function simpleModeToggle() {
+  const btn = (m, lab, help) =>
+    `<button type="button" class="stog${simpleMode === m ? ' on' : ''}" data-smode="${m}" aria-pressed="${simpleMode === m ? 'true' : 'false'}" title="${help}">${lab}</button>`;
+  return `<div class="stoggle" role="group" aria-label="SIMPLE view mode">${btn('all', 'ALL', 'Every term of every ship')}${btn('xos', 'XOs', 'One tile per ship — just its XO')}</div>`;
+}
+// One agent sub-tile (shared by MODE 1 ALL and MODE 3 XOs). The XO (controller) gets a DISTINCT cyan
+// border so it stands out from the grey crew border and the yellow ship border. Clicking any
+// sub-tile enters MODE 2 (ZOOM).
+function simpleAgentTile(s, p, xoId) {
+  const stt = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
+  const isXo = p.role === 'controller' || (xoId && p.id === xoId);
+  return `<div class="sagt${isXo ? ' xo' : ''}" data-simple-agent data-ship="${esc(s.instance_id)}" data-pane="${esc(p.id)}" data-headless="${p.headless ? 1 : 0}"${isXo ? ' data-xo="1"' : ''} title="click to zoom${isXo ? ' — the XO is interactive' : ' (read-only)'}">` +
+    `<div class="sagt-cap"><span class="dot ${stt}"></span><span class="sagt-n" title="${esc(paneName(p))}">${isXo ? 'XO · ' : ''}${esc(paneName(p))}</span></div>` +
+    `<pre class="sagt-term" aria-label="${esc(paneName(p))} live output"></pre></div>`;
+}
+// SIMPLE view = a mode DISPATCHER. ZOOM is guarded so the 2 s poll never tears its live term down;
+// the two GRID modes share a signature guard so a same-set poll only refreshes the cheap usage bars.
 function renderSimple(ranked) {
   const host = document.getElementById('simpleview');
   if (!host) return;
-  const sig = ranked.map((s) => {
+  if (simpleZoom) { renderSimpleZoom(host); return; }
+  renderSimpleGrid(host, ranked);
+}
+// MODE 1 (ALL) + MODE 3 (XOs) — the tiled grid. Rebuilt only when the mode OR the ship/pane SET
+// changes (a signature); otherwise the poll just refreshes usage bars, so live tiles are not torn
+// down and reconnected every 2 s.
+function renderSimpleGrid(host, ranked) {
+  const xos = simpleMode === 'xos';
+  const sig = `mode:${simpleMode}|` + ranked.map((s) => {
     const panes = (s.crew_tiles && s.crew_tiles.panes) || [];
     return `${s.instance_id}:${panes.map((p) => `${p.id}~${p.headless ? 1 : 0}`).join(',')}`;
   }).join('|');
@@ -2737,16 +3053,19 @@ function renderSimple(ranked) {
   const ships = ranked.length
     ? ranked.map((s) => {
         const panes = (s.crew_tiles && Array.isArray(s.crew_tiles.panes)) ? s.crew_tiles.panes : [];
-        const ordered = [...panes.filter((p) => p.role === 'controller'), ...panes.filter((p) => p.role !== 'controller')];
+        const xoId = (s.crew_tiles && s.crew_tiles.xo_pane_id) || null;
+        // MODE 3 (XOs): one tile per ship, ONLY its XO pane. MODE 1 (ALL): every term, XO first.
+        let ordered;
+        if (xos) {
+          const xo = panes.find((p) => p.id === xoId) || panes.find((p) => p.role === 'controller') || null;
+          ordered = xo ? [xo] : [];
+        } else {
+          ordered = [...panes.filter((p) => p.role === 'controller'), ...panes.filter((p) => p.role !== 'controller')];
+        }
         const acols = Math.max(1, Math.ceil(Math.sqrt(ordered.length || 1)));
         const subs = ordered.length
-          ? ordered.map((p) => {
-              const stt = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
-              return `<div class="sagt" data-simple-agent data-ship="${esc(s.instance_id)}" data-pane="${esc(p.id)}" data-headless="${p.headless ? 1 : 0}">` +
-                `<div class="sagt-cap"><span class="dot ${stt}"></span><span class="sagt-n" title="${esc(paneName(p))}">${esc(paneName(p))}</span></div>` +
-                `<pre class="sagt-term" aria-label="${esc(paneName(p))} live output"></pre></div>`;
-            }).join('')
-          : '<div class="sagt-none">no agents</div>';
+          ? ordered.map((p) => simpleAgentTile(s, p, xoId)).join('')
+          : `<div class="sagt-none">${xos ? 'no XO connected' : 'no agents'}</div>`;
         return `<div class="sship" data-simple-ship="${esc(s.instance_id)}">` +
           `<div class="sship-cap"><span class="sship-n" title="${esc(shipLabel(s))}">${esc(shipLabel(s))}</span>` +
           `<span class="suse-wrap">${shipUsageHtml(s)}</span></div>` +
@@ -2758,9 +3077,38 @@ function renderSimple(ranked) {
     `<div class="sbanner">` +
       `<button class="sback" type="button" id="simplehome" title="Back to HOME (Esc)" aria-label="Back to HOME">◂ HOME</button>` +
       `<span class="sbrand">NOSTROMO</span>` +
+      simpleModeToggle() +
     `</div>` +
     `<div class="sfleet" style="--scols:${cols}">${ships}</div>`;
   mountSimpleStreams();
+}
+// MODE 2 (ZOOM) — one term filling the content area, built ONCE per (ship,pane) so a data poll never
+// disturbs the live stream. The banner carries ◂ BACK (to the grid) beside ◂ HOME; an XO term gets
+// the interactive input row, a crew term the read-only note. Both are SCROLLABLE.
+function renderSimpleZoom(host) {
+  const z = simpleZoom;
+  const cur = host.querySelector('.szoom');
+  if (cur && cur.dataset.ship === z.ship && cur.dataset.pane === z.pane) return; // already mounted for this term
+  unmountZoomStream();
+  host.innerHTML =
+    `<div class="sbanner">` +
+      `<button class="sback" type="button" id="simplehome" title="Back to HOME (Esc twice)" aria-label="Back to HOME">◂ HOME</button>` +
+      `<span class="sbrand">NOSTROMO</span>` +
+      `<button class="sback szback" type="button" id="simplezback" title="Back to the grid (Esc)" aria-label="Back to the grid">◂ BACK</button>` +
+      `<span class="szoom-title${z.isXo ? ' xo' : ''}">${z.isXo ? 'XO · ' : 'CREW · '}${esc(z.label)}${z.isXo ? ' · interactive' : ' · read-only'}</span>` +
+    `</div>` +
+    `<div class="szoom" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${z.isXo ? ' data-xo="1"' : ''}>` +
+      `<pre class="szoom-term" tabindex="0" aria-label="${esc(z.label)} live output — scrollable"></pre>` +
+      (z.isXo ? `<div class="szoom-ctl" id="szoomctl"></div>` : `<div class="szoom-ro">🔒 read-only crew term — scroll to read back. Only the XO is interactive.</div>`) +
+    `</div>`;
+  const pre = host.querySelector('.szoom-term');
+  const st = { ship: z.ship, pane: z.pane, headless: z.headless, pre, buf: '', closed: false, backoff: 800, follow: true };
+  pre.addEventListener('scroll', () => {
+    st.follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+  });
+  zoomStream = st;
+  openZoomSocket(st);
+  if (z.isXo) buildZoomControl(host.querySelector('#szoomctl'), z);
 }
 function renderRail(ranked) {
   const host = document.getElementById('railships');
