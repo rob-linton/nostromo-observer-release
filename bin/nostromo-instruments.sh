@@ -81,6 +81,14 @@ REGISTRY=(
   "I15|inbox-path-e2e|local"
   "I16|visual-signoff|network"
   "I17|mockup-text-coverage|local"
+  # The CONTROLLER's own recurring defects, made mechanical. Added 2026-09-07 after the operator
+  # asked "how are you making sure they dont happen again?" and the measurement said: prose does
+  # not prevent recurrence. `pkill -x, never -f` is in CLAUDE.md FOUR TIMES and a subagent used -f
+  # anyway, killing all six workers; "measure $? DIRECTLY, never through a pipe" is in there too and
+  # was repeated four times in one day. The defects that got a CHECK stopped recurring; the ones
+  # that stayed prose did not. This one runs every tick without the orchestrator remembering.
+  "I19|controller-self-defects|local"
+  "I20|ux-issues-prioritised|local"
   # I18 is GATED, not per-tick, and the reason is not wall-clock (it measures 2.6 s).
   # The tick host has no flagbridge build, so as a tick instrument it would report
   # VACUOUS every tick — and a vacuous instrument is a FAILURE here, so the roll-up
@@ -99,6 +107,7 @@ remedy_for() {
     I2)  echo "open a PR for the listed branch(es); merge the green PR that is sitting" ;;
     I3)  echo "render the merged UI PR and save the shot under reports/orchestrator/chrome-verify-<date>/" ;;
     I18) echo "read the named leg: dock_path_broken means the DOCKING sequence regressed (mint|decode|dock|fleet|question|answer) — run bin/nostromo-dock-rehearsal.py to see it step by step. ship_cannot_mint is the DALLAS-q5 signal, NOT a regression: set a reachable BRIDGE_BIND or NOSTROMO_VPN_ADDR. VACUOUS means the RIG did not boot (usually a missing binary) — it proves nothing either way" ;;
+    I19) echo "fix the line the finding NAMES: an exit status read through a pipe (\$? after | head/tail/grep is the LAST command's status), a bare pkill -f (use -x; -f matches the caller and killed all six workers on 2026-09-07), or an operator directive spoken but never captured into operator-intent-ledger.json — run bin/check-directives-captured.py to see which" ;;
     I15) echo "a leg of the question path is broken — read reports/orchestrator/inbox-path-e2e/verdict.json: it names the leg (mint|inbox|visible|answer|ack|held|retried) and prints the evidence matched. VACUOUS means the broker binary is missing: cd broker && cargo build --bin nostromo-broker" ;;
     I4)  echo "give the overlapping file ONE owner — reassign the other lane" ;;
     I5)  echo "pull the stale clone: git -C <repo> pull --rebase (commit or stash first if dirty)" ;;
