@@ -1858,7 +1858,20 @@ impl FleetManager {
             "plan": s.summary.as_ref().map(|sm| json!({
                 "name": sm.plan.name, "state": sm.plan.state,
                 "loaded": sm.plan.loaded, "summary": sm.plan.summary,
+                // The ship-plan-header EXPANDER (§ ship-plan-header) reads the fuller picture
+                // WITHOUT a per-ship drill-in fetch — same additive pattern as `dod`/`steps`
+                // below. `goal`/`live_status_delta` live in the plan block's preserved `extra`
+                // map (model.rs PlanSummary.extra); absent on a ship that does not report them,
+                // so the expander simply omits that line.
+                "goal": sm.plan.extra.get("goal"),
+                "live_status_delta": sm.plan.extra.get("live_status_delta"),
             })),
+            // Per-worker topics + attention rows for the ship-plan-header expander. Top-level in
+            // the harness-summary doc (Summary.extra), like `/api/ships/:id`'s `summary.workers`
+            // — surfaced on the fleet object so the HOME wall + SIMPLE header expand from ONE
+            // poll (no new endpoint). Null when the ship never reported them.
+            "workers": s.summary.as_ref().and_then(|sm| sm.extra.get("workers")).cloned(),
+            "attention": s.summary.as_ref().and_then(|sm| sm.extra.get("attention")).cloned(),
             // OP-6 fleet-wall cards: surface the DoD/steps progress already parsed into
             // the plan's `extra` map, so a card shows the progress bar + N/M without a
             // per-ship drill-in fetch (no new endpoint).

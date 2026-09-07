@@ -272,6 +272,28 @@
     .dodbar i{display:block;height:100%;background:linear-gradient(90deg,var(--edge-bright),var(--accent))}
     .ship .metrics{display:flex;gap:14px;font-size:11px;color:var(--text-secondary);flex-wrap:wrap}
     .ship .metrics b{color:var(--text-primary);font-weight:600}
+    /* ship-plan-header — the per-ship PLAN band (HOME cards + SIMPLE boxes). A bordered header
+       showing plan.summary, with an expander to goal/live-status/crew/operator items. */
+    .shipplan{border:1px solid var(--edge);border-radius:3px;background:var(--surface-raised);padding:4px 7px;font-size:11px;color:var(--text-secondary);min-width:0}
+    .shipplan-head{display:flex;align-items:flex-start;gap:6px;min-width:0}
+    .shipplan-x{flex:0 0 auto;background:none;border:none;color:var(--text-tertiary);cursor:pointer;font:inherit;line-height:1.3;padding:0 2px}
+    .shipplan-x:hover{color:var(--text-primary)}
+    .shipplan-sum{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;line-height:1.4}
+    .shipplan-sum.muted{font-style:italic;color:var(--text-ghost)}
+    .shipplan-full{margin-top:5px;padding-top:5px;border-top:1px dashed var(--edge);display:none}
+    .shipplan.open .shipplan-full{display:block}
+    .shipplan-row{display:flex;gap:6px;margin:2px 0;overflow-wrap:anywhere}
+    .shipplan-row.muted{color:var(--text-ghost);font-style:italic}
+    .shipplan-row .k{flex:0 0 auto;color:var(--text-tertiary);font-size:9.5px;letter-spacing:.06em;min-width:44px}
+    .shipplan-row .v{min-width:0}
+    .shipplan-crew,.shipplan-ops{margin:0;padding-left:14px;min-width:0}
+    .shipplan-crew li,.shipplan-ops li{margin:1px 0}
+    .shipplan-crew .step{color:var(--text-tertiary);font-size:9.5px}
+    /* SIMPLE: the band sits under the cap inside the already-bordered (#525) yellow ship box */
+    .sship-planwrap{flex:0 0 auto;padding:4px 7px;border-bottom:1px solid var(--edge);min-width:0}
+    .sship-planwrap .shipplan{background:transparent;border:none;padding:0}
+    [data-theme="lcars"] .shipplan-x{color:var(--accent-2)}
+    [data-theme="lcars"] .shipplan-row .k{font-family:var(--font-display)}
     .ship .foot{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--text-ghost);flex-wrap:wrap}
     .ship .foot .fmeta{min-width:0;overflow-wrap:anywhere}
     .ship .notrep{color:var(--warn)}

@@ -9,6 +9,7 @@ import { rankFleet } from './ranking.mjs';
 import { renderList, needsConfirm, confirmText } from './questions.mjs';
 import { DockFlow } from './dock.mjs';
 import { missionModel, progressBar } from './mission.mjs';
+import { shipPlanBandHtml, toggleShipPlan } from './ship-plan-header.mjs';
 import { activityModel, trafficModel } from './activity.mjs';
 import { ArmState } from './picker.mjs';
 import { SettingsModel, THEMES, ARM_WINDOW_MIN } from './settings.mjs';
@@ -414,6 +415,7 @@ function shipCardHtml(s) {
     `<span class="xo">XO ${esc(s.xo || '—')}</span>${qBadge}` +
     `<button class="tilemode" type="button" data-tilemode aria-pressed="${tileMode === 'crew' ? 'true' : 'false'}" title="${tileMode === 'crew' ? 'Show the XO only' : "Tile this ship's terms"}" aria-label="${tileMode === 'crew' ? 'Show the XO only' : "Tile this ship's terms"}">▤</button></div>` +
     `<div class="mission" title="${esc(missionPlain)}">${esc(missionPlain)}</div>` +
+    shipPlanBandHtml(s, { variant: 'home' }) +
     meterHtml(dod ? dod.done : 0, dod ? dod.total : 0, dodLab) +
     `<div class="metrics"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span><span>fresh <b class="tnum">${esc(freshText(s))}</b></span></div>` +
     (tileMode === 'crew' ? crewTilesHtml(s) : '') +
@@ -439,6 +441,9 @@ function shipCardHash(s) {
     tileMode === 'crew' && s.crew_tiles && Array.isArray(s.crew_tiles.panes)
       ? s.crew_tiles.panes.map((p) => [p.id, p.label, p.role, p.ready, p.paused, p.connected, p.topic, p.model, p.headless].join('~')).join('|')
       : null,
+    // ship-plan-header: repaint the card when the expander's data changes (plan.summary is in
+    // s.plan already; workers/attention are separate fleet-object fields).
+    JSON.stringify([s.workers || null, s.attention || null]),
     silenceKey(s)]);
 }
 
@@ -1856,6 +1861,19 @@ document.addEventListener('click', (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   setTileMode(tileMode === 'crew' ? 'xo' : 'crew');
+});
+
+// ship-plan-header EXPANDER — delegated (the wall rebuilds a card's innerHTML each poll, and the
+// SIMPLE band is refreshed each poll, so a per-button listener would be thrown away). Works for
+// BOTH views: the band carries data-shipplan-x + data-ship in either. stopPropagation so it does
+// not also select the ship / open the drill. Toggles the live band without a re-render (instant),
+// and EXPANDED preserves the state through the next poll's rebuild.
+document.addEventListener('click', (ev) => {
+  const x = ev.target && ev.target.closest ? ev.target.closest('[data-shipplan-x]') : null;
+  if (!x) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  toggleShipPlan(x.dataset.ship, x.closest('[data-shipplan]'));
 });
 document.body.classList.toggle('tiles-crew', tileMode === 'crew'); // restore the saved mode at boot
 
@@ -3386,8 +3404,13 @@ function shipUsageHtml(s) {
 }
 function updateSimpleUsage(ranked) {
   for (const s of ranked || []) {
-    const cap = document.querySelector(`#simpleview .sship[data-simple-ship="${(window.CSS && CSS.escape) ? CSS.escape(s.instance_id) : s.instance_id}"] .suse-wrap`);
+    const sel = (window.CSS && CSS.escape) ? CSS.escape(s.instance_id) : s.instance_id;
+    const cap = document.querySelector(`#simpleview .sship[data-simple-ship="${sel}"] .suse-wrap`);
     if (cap) cap.innerHTML = shipUsageHtml(s);
+    // ship-plan-header: refresh the band text each poll; shipPlanBandHtml reads EXPANDED so an
+    // open expander stays open across the refresh.
+    const pw = document.querySelector(`#simpleview .sship[data-simple-ship="${sel}"] .sship-planwrap`);
+    if (pw) pw.innerHTML = shipPlanBandHtml(s, { variant: 'simple' });
   }
 }
 // The banner's MODE TOGGLE — ALL <-> XOs (operator: "toggle 1<->3 in the title bar"). Shown in both
@@ -3469,6 +3492,7 @@ function renderSimpleGrid(host, ranked) {
         return `<div class="sship" data-simple-ship="${esc(s.instance_id)}">` +
           `<div class="sship-cap"><span class="sship-n" title="${esc(shipLabel(s))}">${esc(shipLabel(s))}</span>` +
           `<span class="suse-wrap">${shipUsageHtml(s)}</span></div>` +
+          `<div class="sship-planwrap">${shipPlanBandHtml(s, { variant: 'simple' })}</div>` +
           `<div class="sship-grid" style="--acols:${acols}">${subs}</div></div>`;
       }).join('')
     : '<div class="sfleet-empty">No ships docked.</div>';
