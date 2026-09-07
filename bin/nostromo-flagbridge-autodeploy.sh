@@ -50,7 +50,7 @@ fi
 #   AD_BIN        install destination                     (default /usr/local/bin/nostromo-flagbridge)
 #   AD_UNIT       systemd unit to restart                 (default nostromo-flagbridge.service)
 #   AD_JOBS       cargo -j                                (default 4)
-#   AD_CHECK      the confirm gate                        (default <script dir>/check-deploy-current.sh)
+#   AD_CHECK      the confirm gate           (default the worktree's bin/check-deploy-current.sh)
 
 set -uo pipefail
 
@@ -65,7 +65,7 @@ AD_CARGO_LOCK="${AD_CARGO_LOCK:-/tmp/nostromo-cargo.lock}"
 AD_BIN="${AD_BIN:-/usr/local/bin/nostromo-flagbridge}"
 AD_UNIT="${AD_UNIT:-nostromo-flagbridge.service}"
 AD_JOBS="${AD_JOBS:-4}"
-AD_CHECK="${AD_CHECK:-$HERE/check-deploy-current.sh}"
+AD_CHECK="${AD_CHECK:-$AD_WORKTREE/bin/check-deploy-current.sh}"
 AD_CARGO_LOCK_WAIT="${AD_CARGO_LOCK_WAIT:-3600}"   # seconds to wait for the shared cargo lock
 
 MODE="deploy"
@@ -147,18 +147,41 @@ main_deploy() {
 
   log "DEPLOY START -> $target — $reason"
 
-  # Sync the build source to the EXACT sha. This is rule 1: the source cannot lag the deploy.
-  git -C "$AD_WORKTREE" reset --hard "$target" --quiet || die "reset --hard $target failed"
+  # Acquire the shared cargo lock (rule 2, second half) and THEN re-resolve origin/main.
+  # This closes a real TOCTOU: the target was captured before the lock, and a long queue
+  # behind another clone's build could leave it STALE — building it would install a binary
+  # already behind main and then fail confirm. Whatever origin/main is once we HOLD the
+  # lock is what we build, so the deploy is always the latest, never a sha that went stale
+  # while we waited. (Found live 2026-09-07: a run captured 7b187f4, queued behind manual
+  # builds, and origin/main moved three merges past it before the lock freed.)
+  exec 8>"$AD_CARGO_LOCK" || die "cannot open cargo lock $AD_CARGO_LOCK"
+  if ! flock -w "$AD_CARGO_LOCK_WAIT" 8; then
+    die "timed out (${AD_CARGO_LOCK_WAIT}s) waiting for the cargo lock — another build is holding it"
+  fi
+  git -C "$AD_WORKTREE" fetch origin main --quiet
+  local rfrc=$?
+  if [ "$rfrc" -ne 0 ]; then exec 8>&-; die "re-fetch under the lock exited $rfrc"; fi
+  local latest
+  latest="$(git -C "$AD_WORKTREE" rev-parse origin/main)"
+  if [ "$latest" != "$target" ]; then
+    log "origin/main advanced $target -> $latest while queued for the lock — building the LATEST"
+    target="$latest"
+  fi
 
-  # BUILD. Under the shared cargo lock (rule 2), niced, -j capped, LTO off (faster + far less
-  # memory than the default fat-LTO release — the OOM budget matters on this shared box).
-  log "building (LTO off, -j$AD_JOBS, under $AD_CARGO_LOCK) …"
-  flock -w "$AD_CARGO_LOCK_WAIT" "$AD_CARGO_LOCK" \
-    env CARGO_PROFILE_RELEASE_LTO=off nice -n 15 \
+  # Sync the build source to the EXACT sha, under the lock. Rule 1: the source cannot lag
+  # the deploy, and it is re-pinned here (not before the wait) so a killed/queued run can
+  # never leave the worktree on a stale sha a later step would build.
+  git -C "$AD_WORKTREE" reset --hard "$target" --quiet || { exec 8>&-; die "reset --hard $target failed"; }
+
+  # BUILD. LTO off (faster + far less memory than fat-LTO release — the OOM budget matters
+  # on this shared box), niced, -j capped. The lock is held for the build only.
+  log "building $target (LTO off, -j$AD_JOBS; cargo lock held) …"
+  env CARGO_PROFILE_RELEASE_LTO=off nice -n 15 \
     cargo build --release -j "$AD_JOBS" \
       --manifest-path "$AD_WORKTREE/flagbridge/Cargo.toml" \
       --bin nostromo-flagbridge >>"$AD_LOG" 2>&1
   local brc=$?
+  exec 8>&-   # release the cargo lock — install/restart/confirm do not build
   [ "$brc" -eq 0 ] || die "cargo build exited $brc — NOT installing; the live binary is untouched"
 
   local built="$AD_WORKTREE/flagbridge/target/release/nostromo-flagbridge"
