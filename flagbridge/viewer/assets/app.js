@@ -15,6 +15,7 @@ import { SettingsModel, THEMES, ARM_WINDOW_MIN } from './settings.mjs';
 import { deviceMode } from './phone.mjs';
 import { groupClients, SOURCE } from './clients.mjs';
 import { silenceOf } from './silence.mjs';
+import { undockOffer, undockConfirmMessage } from './undock.mjs';
 
 const VISIBLE_ACTIVITY = 40;
 const VISIBLE_BUS = 25;
@@ -909,35 +910,45 @@ function buildControlPanel(id, ship) {
     el.textContent = '🔒 VIEW — this console is paired for VIEW only (no control on this ship).';
     return;
   }
+  // control (or xo) scope. SEND needs a target pane, but UNDOCK does not — a ship that has not
+  // yet reported its crew panes can still be undocked. So the SEND/target/keys UI is gated on
+  // panes while the arm button + the framed UNDOCK control are always present for control scope.
   const panes = ship.crew_panes || [];
-  if (!panes.length) {
-    el.className = 'ctlpanel viewonly';
-    el.textContent = '⌁ Control appears once this ship\'s XO reports its crew panes.';
-    return;
-  }
+  const hasPanes = panes.length > 0;
   const opts = panes.map((p) => `<option value="${esc(p.id)}">${esc(p.label || p.id)} (${esc(roleDisplay(p.role))})</option>`).join('');
   el.className = 'ctlpanel';
   el.innerHTML =
     `<button id="ctlarm" type="button">⌁ Arm control</button>` +
-    `<select id="ctltarget" aria-label="target pane">${opts}</select>` +
-    `<input id="ctltext" placeholder="type to send — armed sends a real keystroke…" autocomplete="off" aria-label="text to send" />` +
-    `<button id="ctlsend" type="button" disabled>SEND ⏎</button>` +
-    `<span class="ctlkeys">` +
-    `<button class="ctlkey" data-key="enter" type="button" disabled>⏎</button>` +
-    `<button class="ctlkey" data-key="esc" type="button" disabled>esc</button>` +
-    `<button class="ctlkey" data-key="C-c" type="button" disabled>C-c</button></span>` +
-    // S10 QUICK KEYS (from the old bridge): one raw char into the pty, NO Enter — a real keypress
-    // for pickers / y-n prompts, not a pasted line. Same arm gate as SEND.
-    `<span class="qk-row" aria-label="quick keys">` +
-    ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n'].map((ch) => `<button class="qk" data-char="${ch}" type="button" disabled title="send ${ch} (no Enter)">${ch}</button>`).join('') +
-    `<button class="qk" data-char=" " type="button" disabled title="send a space (no Enter)">␣</button>` +
-    `<button class="qk" data-char="\t" type="button" disabled title="send Tab (no Enter)">⇥</button></span>` +
+    // UNDOCK — a framed, HIGH-CONSEQUENCE control (DELETE /api/ships/:id -> api_undock), set right
+    // beside ARM so it is on the control bar's always-visible first row (the SEND/quick-key rows
+    // wrap below it) and reads as the deliberate, destructive sibling of the arm interlock. Gated
+    // on the SAME arm as SEND (a click cannot forget a dock unarmed), then a confirm that names the
+    // ship + the two irreversible effects. view-scope never reaches here (the early return above),
+    // matching the server's control-scope-only refusal.
+    `<span class="ctlundock" role="group" aria-label="Undock this ship">` +
+    `<button id="ctlundock" type="button" disabled title="Forget this dock and drop the ship's inbox questions">⏏ UNDOCK</button></span>` +
+    (hasPanes
+      ? `<select id="ctltarget" aria-label="target pane">${opts}</select>` +
+        `<input id="ctltext" placeholder="type to send — armed sends a real keystroke…" autocomplete="off" aria-label="text to send" />` +
+        `<button id="ctlsend" type="button" disabled>SEND ⏎</button>` +
+        `<span class="ctlkeys">` +
+        `<button class="ctlkey" data-key="enter" type="button" disabled>⏎</button>` +
+        `<button class="ctlkey" data-key="esc" type="button" disabled>esc</button>` +
+        `<button class="ctlkey" data-key="C-c" type="button" disabled>C-c</button></span>` +
+        // S10 QUICK KEYS (from the old bridge): one raw char into the pty, NO Enter — a real
+        // keypress for pickers / y-n prompts, not a pasted line. Same arm gate as SEND.
+        `<span class="qk-row" aria-label="quick keys">` +
+        ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n'].map((ch) => `<button class="qk" data-char="${ch}" type="button" disabled title="send ${ch} (no Enter)">${ch}</button>`).join('') +
+        `<button class="qk" data-char=" " type="button" disabled title="send a space (no Enter)">␣</button>` +
+        `<button class="qk" data-char="\t" type="button" disabled title="send Tab (no Enter)">⇥</button></span>`
+      : `<span class="ctlnopanes">⌁ Send appears once this ship's XO reports its crew panes — undock is available now.</span>`) +
     `<span id="ctlnote"></span>`;
 
   const targetSel = el.querySelector('#ctltarget');
   const textInp = el.querySelector('#ctltext');
   const armBtn = el.querySelector('#ctlarm');
   const sendBtn = el.querySelector('#ctlsend');
+  const undockBtn = el.querySelector('#ctlundock');
   const note = el.querySelector('#ctlnote');
   const keyBtns = [...el.querySelectorAll('.ctlkey')];
   const qkBtns = [...el.querySelectorAll('.qk')];
@@ -952,9 +963,10 @@ function buildControlPanel(id, ship) {
     const armed = armState.isArmed(now);
     armBtn.textContent = armed ? armState.label(now) : '⌁ Arm control';
     armBtn.className = armed ? 'armed' : '';
-    sendBtn.disabled = !armed;
+    if (sendBtn) sendBtn.disabled = !armed;
     for (const b of keyBtns) b.disabled = !armed;
     for (const b of qkBtns) b.disabled = !armed;
+    undockBtn.disabled = !armed;
   };
   const arm = () => {
     armState.arm(Date.now());
@@ -967,7 +979,41 @@ function buildControlPanel(id, ship) {
   window.__ctlTimer = setInterval(refreshArm, 500);
 
   armBtn.addEventListener('click', arm);
-  targetSel.addEventListener('change', () => {
+
+  // UNDOCK — high-consequence. Armed → confirm (names the ship + effects) → DELETE. On 200 the
+  // tile is removed and the drill cleared via the SAME aftermath the poll's 404 path uses
+  // (#327), so the operator sees it gone at once rather than on the next 2 s poll; the server has
+  // persisted the removal to peers.json so it stays gone across a restart. A 403 (view-scope) or
+  // any error is shown inline, the arm is preserved, and the tile is untouched.
+  undockBtn.addEventListener('click', async () => {
+    if (!armState.isArmed(Date.now())) {
+      setNote('arm first (⌁ Arm control)', true);
+      return;
+    }
+    const name = displayName(ship, panes.length);
+    if (!window.confirm(undockConfirmMessage(name))) {
+      setNote('undock cancelled');
+      return;
+    }
+    undockBtn.disabled = true;
+    const res = await api(`/api/ships/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (failed(res)) {
+      setNote(`undock refused: ${(res && res.error) || failText(res)}`, true);
+      refreshArm();
+      return;
+    }
+    // Gone. Drop this ship's tile + clear the drill (reuse the #327 undock aftermath).
+    const rec = wallEls.get(id);
+    if (rec && rec.el) rec.el.remove();
+    wallEls.delete(id);
+    if (window.__ctlTimer) clearInterval(window.__ctlTimer);
+    armState.dropOnSwitch();
+    selectedShip = null;
+    controlBuiltFor = null;
+    renderDrillEmpty(wallEls.size ? 'Ship undocked — select another on the Fleet Wall.' : 'No ship docked — dock one to see its XO, crew, live terminal and feeds here.');
+  });
+
+  if (targetSel) targetSel.addEventListener('change', () => {
     const r = armState.dropOnSwitch();
     if (r.armDropped) setNote('target changed — arm dropped, re-arm to send');
     refreshArm();
@@ -1008,16 +1054,18 @@ function buildControlPanel(id, ship) {
     } else setNote(`refused: ${(res && res.error) || failText(res)}`, true);
     refreshArm();
   }
-  sendBtn.addEventListener('click', () => textInp.value && send(textInp.value, true));
-  textInp.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' && ev.altKey) {
-      ev.preventDefault();
-      arm();
-    } else if (ev.key === 'Enter') {
-      ev.preventDefault();
-      if (textInp.value) send(textInp.value, true);
-    }
-  });
+  if (sendBtn && textInp) {
+    sendBtn.addEventListener('click', () => textInp.value && send(textInp.value, true));
+    textInp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && ev.altKey) {
+        ev.preventDefault();
+        arm();
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+        if (textInp.value) send(textInp.value, true);
+      }
+    });
+  }
   for (const b of keyBtns) {
     b.addEventListener('click', async () => {
       if (!armState.isArmed(Date.now())) {

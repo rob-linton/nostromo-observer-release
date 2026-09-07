@@ -115,6 +115,25 @@ test('the CONTROL arm-to-type panel is scope-gated and wired', () => {
   assert.ok(/controlBuiltFor/.test(app), 'the panel persists across the poll refresh');
 });
 
+test('the UNDOCK control is present, arm-gated, high-consequence-confirmed, and wired to DELETE', () => {
+  // pure decision logic is imported + a framed control is rendered
+  assert.ok(/from '\.\/undock\.mjs'/.test(app), 'undock.mjs imported');
+  assert.ok(/undockConfirmMessage/.test(app), 'the high-consequence confirm copy is used');
+  assert.ok(/id="ctlundock"/.test(app), 'an UNDOCK button is rendered in the control bar');
+  assert.ok(/class="ctlundock"/.test(app) && /\.ctlundock\{/.test(html), 'it is a FRAMED control, styled (LCARS)');
+  // it is DISABLED until armed, and refreshArm drives it alongside SEND
+  assert.ok(/id="ctlundock"[^>]*disabled/.test(app), 'the button ships disabled (arm gate)');
+  assert.ok(/undockBtn\.disabled = !armed/.test(app), 'arm state enables/disables it like SEND');
+  // clicking: arm-check → confirm → DELETE /api/ships/:id
+  assert.ok(/if \(!armState\.isArmed\(Date\.now\(\)\)\)[\s\S]*?undockBtn/.test(app) || /undockBtn\.addEventListener\('click', async[\s\S]*?armState\.isArmed/.test(app), 'the click checks the arm first');
+  assert.ok(/window\.confirm\(undockConfirmMessage\(/.test(app), 'a high-consequence window.confirm gates the DELETE');
+  assert.ok(/api\(`\/api\/ships\/\$\{encodeURIComponent\(id\)\}`, \{\s*method: 'DELETE'/.test(app), 'it calls DELETE /api/ships/:id (control scope; server 403s view-scope)');
+  // on success it removes the tile + clears the drill (reuses the #327 aftermath copy)
+  assert.ok(/wallEls\.delete\(id\)/.test(app) && /renderDrillEmpty\(/.test(app), 'on 200 it drops the tile + clears the drill');
+  // undock does NOT require a target pane (unlike SEND) — available even with no crew panes
+  assert.ok(/undock is available now/.test(app), 'undock is offered even before crew panes report');
+});
+
 test('the ACTIVITY + TRAFFIC feeds render newest-first, capped, from /api/ships', () => {
   assert.ok(/from '\.\/activity\.mjs'/.test(app), 'activity.mjs imported');
   assert.ok(/activityModel\(ship\.activity/.test(app) && /trafficModel\(ship\.bus/.test(app), 'feeds keyed to ship.activity/ship.bus');
