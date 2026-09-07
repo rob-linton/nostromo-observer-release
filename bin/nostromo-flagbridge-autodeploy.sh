@@ -137,7 +137,7 @@ main_deploy() {
       [ "$MODE" = "deploy" ] && printf '%s\n' "$target" > "$AD_STATE"
       return 0
     fi
-    reason="flagbridge/ changed in $last..$target ($(printf '%s' "$touched" | wc -l) file(s))"
+    reason="flagbridge/ changed in $last..$target ($(printf '%s\n' "$touched" | grep -c .) file(s))"
   fi
 
   if [ "$MODE" = "dryrun" ]; then
