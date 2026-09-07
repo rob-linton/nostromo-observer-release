@@ -38,5 +38,30 @@ done
 grep -qE '\.fleet-wall\{[^}]*display:\s*grid' "$V" \
   || { echo "FAIL: VACUOUS — .fleet-wall is no longer a grid; the layout must survive the fix"; fail=1; }
 
+
+# ---- Operator 2026-09-07, second sighting, SAME mechanism: "why is there all of this dead space in
+# the fleet link?" index.html:968-969 gives BOTH the roster panel and its list `flex:1 1 auto`, so a
+# one-node roster stretches to fill the right column and leaves a large black gap above the bus log.
+# Same defect as #shipcards, different element — so it belongs in this check, not a third one.
+# ---- ROSTER ----
+# Test each rule SEPARATELY. A concatenating grep matched `flex` from an unrelated #rosterview rule
+# and produced a red for the wrong reason, which is worse than a false green because a failure is
+# normally trusted.
+for sel in rosterview rosterlist; do
+  hit=$(python3 - "$V" "$sel" <<'PY2'
+import re,sys
+css=open(sys.argv[1]).read(); sel=sys.argv[2]
+for blk in re.findall(r'[^{}\n]*#'+sel+r'[^{}]*\{[^}]*\}', css):
+    if 'link-collapsed' in blk: continue
+    if re.search(r'flex:\s*1\s+[01]\s|flex-grow:\s*[1-9]', blk):
+        print(' '.join(blk.split())[:130]); break
+PY2
+)
+  if [ -n "$hit" ]; then
+    echo "FAIL: #${sel} flex-GROWS, so a short roster leaves dead space in FLEET LINK: ${hit}"
+    fail=1
+  fi
+done
+
 [ "$fail" = 0 ] && echo "PASS: the fleet wall sizes to its cards — nothing reserves space below them"
 exit $fail
