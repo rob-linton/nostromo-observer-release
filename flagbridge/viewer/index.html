@@ -426,6 +426,15 @@
     #shipterm{background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px;min-height:0;flex:1 1 auto;padding:6px;overflow:auto}
     .shipbar{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
     .shipbar select,.shipbar button{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:11px;border-radius:2px;padding:3px 8px}
+    /* FIX B — the Live-feed toolbar read as janky. MEASURED (not guessed) three mismatches across
+       the row: heights 22.5/24.5/25px (cols·rows / buttons / select), radii 999/2px (buttons pill
+       vs the select's square), borders 0/1px (cols·rows borderless vs the rest bordered). Normalise
+       every control to ONE height + centred content; in LCARS give them one pill shape + one (no-)
+       border + a coherent hover, so the whole row reads as one control cluster. */
+    .shipbar select,.shipbar button{min-height:26px;box-sizing:border-box}
+    .shipbar button{display:inline-flex;align-items:center;justify-content:center;gap:5px}
+    [data-theme="lcars"] .shipbar button,[data-theme="lcars"] .shipbar select{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display)}
+    [data-theme="lcars"] .shipbar button:hover:not(.on):not(:disabled){background:var(--accent-2);color:var(--on-accent)}
     #shipdot{font-size:10.5px;color:var(--text-secondary)}
 
     /* control bar */
@@ -1515,12 +1524,20 @@
        is the point: the expanded bridge has to be usable, not just larger. */
     body.bridge-expanded #drillview{position:fixed;inset:8px;z-index:60;margin:0;max-width:none;
       display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 60px rgba(0,0,0,.6)}
-    body.bridge-expanded #drillview .panel-b{flex:1 1 auto;min-height:0;overflow:auto}
+    /* FIX A — a single expanded term left ~58vh dead below it: `.tiles` was locked to a fixed
+       `--tile-stage-h` (measured 336px = 32vh; 62vh here) and `applyTileGrid` only divides a
+       height that exists, so one pane could never grow past that cap. In the EXPANDED bridge the
+       height IS constrained (position:fixed inset), so flex the chain panel-b -> #drillship ->
+       .drill -> .tiles and let the stage FILL. The grid case is preserved: applyTileGrid still
+       reads the (now larger) clientHeight and divides it into equal rows, so a 2x2 tiles evenly. */
+    body.bridge-expanded #drillview .panel-b{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column}
+    body.bridge-expanded #drillview #drillship{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+    body.bridge-expanded #drillview .drill{flex:1 1 auto;min-height:0;grid-auto-rows:minmax(0,1fr)}
     /* the band must still read as a band when the region fills the window */
     body.bridge-expanded #drillview .panel-h{flex:0 0 auto;position:sticky;top:0;z-index:2}
     /* at full width the cascade keeps its column and the tiles take the rest */
     /* maximised: the same bounded stage, just a taller one — the panel is fixed to the window */
-    body.bridge-expanded #drillview .tiles{--tile-stage-h:62vh;min-height:0}
+    body.bridge-expanded #drillview .tiles{height:auto;min-height:0;align-self:stretch}
     body.bridge-expanded #drillview .tile .term{min-height:220px}
     /* the console behind it keeps its scroll position but must not scroll under the panel */
     body.bridge-expanded{overflow:hidden}
