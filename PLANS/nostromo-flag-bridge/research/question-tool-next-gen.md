@@ -1,15 +1,34 @@
 # Fleet Inbox question tool — next-gen design (research)
 
-**Status:** RESEARCH / DESIGN — no code. This is the iteration *beyond* the v1 that
-w4 is building right now (v1 = a plain-English context paragraph + a preferred-first
-multiple choice + a "something else" free-text). Build on v1; do not duplicate it.
+**Status:** RESEARCH / DESIGN — no code. This is the iteration *beyond* the v1 that **shipped** — the console half in **#308**
+(rich QUESTIONS UX: context paragraph + preferred-first multiple choice + "something else"
+free-text) and the broker-producer half in **#317** (`context` + per-option `recommended`),
+both landed *after* this doc (#306). Build on v1; do not duplicate it.
 **Author lane:** w3 (research assignment). **Date:** 2026-09-06.
 **Grounded against `main`:** `flagbridge/src/inbox.rs`, `flagbridge/viewer/assets/questions.mjs`,
-`broker/src/questions.rs`, MASTER_PLAN §9.6.1 (Fleet Inbox) + §9.7 (QUESTIONS screen).
+`broker/src/questions.rs` (all tracked). Cross-referenced to the **operator-local, gitignored**
+MASTER_PLAN §9.6.1 (Fleet Inbox) / §9.7 (QUESTIONS screen) — *not on `main`*; the code-level
+facts attributed to §9.6.1 (≤20 open/ship, ≤6 asks/10 min, secret-shape redaction, keystroke
+oracle) are all present in `broker/src/questions.rs`.
 **Constraints honoured:** wire values `controller`/`worker` frozen; schema evolves
 **additively** (serde-defaulted, forward/backward compatible — the pattern `inbox.rs`
 already uses); the broker owns the question object, the console only renders; the fleet
 **never blocks** on an unanswered question. No secrets.
+
+> **SHIPPED SINCE THIS DOC (#306), reconciled against `main` 2026-09-07 — a live working doc.**
+> v1 is **shipped, not in flight**: console rich QUESTIONS UX (#308) + broker producer (#317).
+> On `nostromo.question/1` (the constant is unchanged — **no `/2` was cut**; the rich fields
+> landed additively) the object now carries `context`, a per-option `recommended: bool`, and
+> `effect` with `#[serde(alias="description")]`; `ask_operator` gained `context?` + `options_json?`.
+> Also already shipped: a base scrollable cross-ship card inbox (`#qlist`), a bulk `ANSWER ALL`,
+> the OP-15 "cannot-see ≠ nothing-pending" digest guarantee (#348/#365), and a pre-mint HELD
+> re-attempt spool (#422). **Still future (this doc's real remaining scope):** `confidence{}` +
+> `consider_opposite`; inline previews; the tabular provenance-column inbox + keyboard triage;
+> a staged outbox/undo/grouping batch UI (a `QuestionsScreen`/`prepareSend` model exists in
+> `questions.mjs` but is unwired); decision history/audit; threading; and the escalation ladder
+> + reachable `expired`/`UNHANDLED` (the `Status::Expired` variant is declared but never set,
+> and `prune()`+`RETENTION_MS` exist but have no runtime caller). Phase markers below are
+> updated to this boundary.
 
 ---
 
@@ -45,31 +64,37 @@ verified in `broker/src/questions.rs` + mirrored in `flagbridge/src/inbox.rs`):
 
 ```
 { id "<CALLSIGN>-q<n>", instance_id, callsign, severity: high|routine,
-  question (plain English ≤4 KB), options: [{key 1-9, label, effect}],
-  asked_at, seq, status: open|answered|acked|withdrawn|expired,
+  question (plain English ≤4 KB), context (plain English, text-only),   // context: SHIPPED #317
+  options: [{key 1-9, label, effect|description, recommended?}],        // recommended bool: SHIPPED #317
+  asked_at, seq, status: open|answered|acked|withdrawn|expired,         // NB: `expired` declared but never set yet
   answer: {text ≤2 KB, option_key?, by: console:<label>|slack:<user>|terminal|flag:<bot>, at},
-  ack_at, slack_ts, flag_candidates: [{bot_id, text, ts}] }
+  ack_at, slack_ts, ack_slack_ts, flag_candidates: [{bot_id, text, ts}] }
 ```
 
-**v1 in flight (w4) — the baseline this doc extends, NOT re-does:**
+**v1 — SHIPPED (#308 console + #317 broker) — the baseline this doc extends, NOT re-does:**
 - a plain-English **context paragraph** (beyond the one-liner `question`),
 - a **preferred-first** multiple choice,
 - a **"something else"** free-text escape.
 
 `questions.mjs` already gives us: severity-then-age sort, per-card render model, the
-`? N` open badge + per-ship counts, `needsConfirm` on `high`/`GO`, and the live
+`⚑ N` open badge + per-ship counts, `needsConfirm` on `high`/`GO`, and the live
 `POST /api/questions/:id/answer` write path (control scope; the bridge stamps `by`).
 §9.6.1 already gives us the load-bearing **fleet mechanics**: broker-owned object,
 1-second fan-out, three answering surfaces (console / Slack / terminal) with
 **first-answer-to-the-broker-wins**, the keystroke oracle, the wake nudge, and the
 pinned Slack digest.
 
-**The gap (what v1 still lacks — this doc's scope):** rich per-option
-descriptions + previews; a machine-readable *why-recommended* + *confidence*; a
-scrollable **cross-ship** inbox with provenance columns and batch answering; a
-decision **history/audit** view; follow-up **threading**; **keyboard-fast** triage;
-and an explicit **never-block + safe-default** model. And, cutting across all of it,
-**bias resistance** so the fast path doesn't become a wrong-answer funnel.
+**The gap (what v1 still lacks — this doc's scope).** Per-option **descriptions** already
+ship (`effect`/`description` alias), a base **scrollable cross-ship card inbox** already ships
+(`#qlist`, severity-then-age), and a bulk **ANSWER ALL** primitive already ships (#308) — so
+the remaining gap is: **inline previews**; a machine-readable *why-recommended* + *confidence*;
+the **tabular provenance-column** inbox layout + grouped-fan-out rows + **keyboard-fast** triage
+(no inbox keymap exists yet); a **staged outbox / undo / grouping** batch UI (a
+`QuestionsScreen`/`prepareSend` model already exists in `questions.mjs` but is **unwired** into
+the DOM); a decision **history/audit** view; follow-up **threading**; and an explicit
+**never-block + safe-default** escalation model (the OP-15 "cannot-see vs nothing-pending" half
+already ships, #348/#365). Cutting across all of it, **bias resistance** so the fast path
+doesn't become a wrong-answer funnel.
 
 ---
 
@@ -190,16 +215,19 @@ persuade regardless of correctness (a plausible "why" is not a right "what").
 
 ---
 
-## §5 · Schema evolution — `nostromo.question/2` (additive, backward-compatible)
+## §5 · Additive fields on `nostromo.question/1` (no version bump)
 
-All fields **optional with serde defaults** so an old broker's `/1` JSON still parses
-and an old console ignores unknown fields (the `inbox.rs` forward-compat pattern). Wire
-values `controller`/`worker` untouched; this is a *question* schema, orthogonal to the
+All fields **optional with serde defaults** so an old broker's JSON still parses and an old
+console ignores unknown fields (the `inbox.rs` forward-compat pattern). **Per this doc's own
+additive rule the wire constant stays `nostromo.question/1`** — the rich fields already added
+(`context`, the `effect`/`description` alias, per-option `recommended`) shipped on `/1` in #317
+with serde defaults, so no `/2` is introduced or needed; the fields below extend the same `/1`.
+Wire values `controller`/`worker` untouched; this is a *question* schema, orthogonal to the
 role wire.
 
 ```jsonc
 {
-  "schema": "nostromo.question/2",
+  "schema": "nostromo.question/1",                // additive on /1 — no version bump
   "id": "DALLAS-q17", "instance_id": "…", "callsign": "DALLAS",
   "severity": "high|routine",                 // + a derived urgency for sort/colour
   "question": "one-line headline (the scannable ask)",
@@ -210,6 +238,7 @@ role wire.
     { "key": 1, "label": "before the cert run",
       "description": "merge #6931 first so the cert run picks up the new label regex",
       "effect": "one re-run avoided",          // kept for back-compat / 160-char digest
+      "recommended": true,                     // SHIPPED (#317): per-option BOOL, not a position
       "preview": { "kind": "diff|table|command|file-tree|markdown|html",
                    "title": "…", "body": "…" } // optional, per-option, persisted
     }
@@ -217,7 +246,6 @@ role wire.
   "multi_select": false,                        // genuine multi-pick single questions
 
   // ── the decision layer AskUserQuestion has none of ──
-  "recommended": 1,                             // option_key, NOT a position
   "confidence": { "band": "confident|likely|best-guess|unsure",  // plain words, not %
                   "evidence": ["3 panes idle >15m", "git HEAD unchanged"],
                   "reversible": true, "blast_radius": "low|medium|high",
@@ -246,10 +274,19 @@ role wire.
 }
 ```
 
-Caps stay from §9.6.1 (≤20 open/ship, ≤9 options, ≤6 asks/10 min, secret-shape redaction,
-30-day prune to archive). `preview.body`/`context` are text, rendered never as raw HTML
+Caps stay from §9.6.1 (≤20 open/ship, ≤9 options, ≤6 asks/10 min, secret-shape redaction; a
+30-day `RETENTION_MS` + `prune()` **exist but are not yet wired into any cycle, and no archive
+is written** — the questions `prune()` has no runtime caller on `main`). `preview.body`/`context` are text, rendered never as raw HTML
 except a **hard-sanitised** html preview kind (strip more than AskUserQuestion's
 script/style/DOCTYPE minimum) — and even then only on the console, never in Slack.
+
+**Preview rendering contract (per `kind`)** — the one under-specified DoD topic, pinned here so
+Phase 7 has a build target: `diff` → red/green line-prefix in a mono box; `table` → box-drawn
+ASCII grid; `command` → fenced mono block; `file-tree` → indented glyph tree; `markdown` → a
+limited inline subset (headings / lists / fenced code, **no raw HTML**); `html` → a hard
+allowlist of `<b> <i> <code> <pre> <ul> <ol> <li> <br>` with **no attributes**, everything else
+stripped, **console-only** (never relayed to Slack). `diff`/`table`/`markdown` are the cheap,
+injection-safe kinds and may land earlier than the `html` kind.
 
 ---
 
@@ -433,6 +470,15 @@ research resolves the tension sharply, and it matters because it's easy to get w
   with a "was-snoozed" badge; `HELD` items (likely to self-resolve — e.g. the ship
   answers itself) stay **visible but dimmed** with a guaranteed breakthrough timer
   (PagerDuty Auto-Pause), promoting to the live queue if unresolved.
+- **The "cannot-see vs nothing-pending" half already ships (OP-15).** `flagbridge/src/digest.rs`
+  states freshness FIRST and refuses to say "No questions pending" while a ship is unread
+  (#348/#365/#376/#379/#382). Only the escalation-level ladder + a loud terminal `UNHANDLED`
+  status remain future.
+- **A pre-mint HELD + re-attempt spool already ships (#422).** A question that cannot be
+  *minted* (e.g. `callsign-required` at broker start) is spooled in `PendingAsk` and retried
+  on the inbox cycle (`drain_pending`), not dropped — the never-lose-**at-mint** half. This is
+  **distinct** from Phase 5's `held` *status* below (a dimmed *live* question with a breakthrough
+  timer), which is still future; do not read one as the other.
 - **Idempotent, stale-guarded, first-to-broker-wins** is already the §9.6.1 rule; keep
   it — a second surface sees "already answered at 14:12", the trail records the winner.
 - **Concurrency = the `defer` model (§2).** Every `ask_operator` is a deferred, queued
@@ -447,26 +493,37 @@ Ownership per MASTER_PLAN §4: **broker schema/tools = w1**, **console UI + dige
 Everything additive; the `flag-wire question` envelope is versioned, not broken. Each phase
 is independently shippable and gate-checkable from the box (a real question round-trips).
 
-- **Phase 0 — v1 (w4, IN FLIGHT — do NOT duplicate).** context paragraph +
-  preferred-first MC + "something else". This doc starts *after* it lands.
+- **Phase 0 — v1 — SHIPPED (#308 console + #317 broker producer).** context paragraph +
+  preferred-first MC + "something else" all render live; this doc starts *after* it.
+  (#496 only added a served-surface assertion gate, not a rendered feature.)
 
-- **Phase 1 — richer option + decision fields (`nostromo.question/2`).**
-  - *broker* (`broker/src/questions.rs`): add serde-defaulted `context` (if not already),
-    `options[].description`, `recommended` (option_key), `confidence{band,evidence,
-    reversible,blast_radius,est_cost}`, `consider_opposite`; `ask_operator(question,
-    severity, options?, context?, recommended?, confidence?)` gains the new optional args.
+- **Phase 1 — richer option + decision fields (additive on `nostromo.question/1`).**
+  - *broker* (`broker/src/questions.rs`): **SHIPPED (#317):** serde-defaulted `context`,
+    `options[].effect` with `#[serde(alias="description")]`, and a per-option
+    `recommended: bool`; `ask_operator(question, severity, context?, options_json?)` — the
+    recommendation rides per-option INSIDE `options_json`
+    (`{key,label,effect|description,recommended?}`), NOT as a top-level arg. **REMAINING:**
+    `confidence{band,evidence,reversible,blast_radius,est_cost}` and `consider_opposite`
+    (neither exists on `main` yet), added additively on `/1` — either extending `options_json`
+    or a new optional `confidence` arg (no `/2` bump).
   - *console* (`flagbridge/src/inbox.rs` + `viewer/assets/questions.mjs`): render the
     label/description split, the confidence chip, WHY + consider-the-opposite; **prominence
     tracks confidence**; never pre-select (§7). *Gate:* a `/2` question renders on the card;
     a `/1` question still renders (back-compat).
 
-- **Phase 2 — the scrollable multi-ship inbox + keyboard triage (§6.1, §6.5).**
+- **Phase 2 — tabular provenance-column layout + keyboard triage (§6.1, §6.5).**
+  *(The base scrollable cross-ship CARD inbox already ships in `#qlist`; this phase adds the
+  column layout, grouped ×N rows, and the §6.5 keymap — no inbox keydown handlers exist today.)*
   Console-only; consumes the existing 1 Hz `question{…}` fan-out. Provenance columns,
   severity/age sort + colour, grouped-fan-out rows, the full keymap, `?`/palette,
   the footer status line. *Gate:* 8–10 ships' questions triaged in one keyboard pass;
   `node --test` over the render/sort/keymap model (the `questions.mjs` pattern).
 
 - **Phase 3 — stage→send batching + deterministic grouping (§6.4).**
+  *(A bulk `ANSWER ALL` already ships (#308); a stage→send `QuestionsScreen`/`prepareSend`
+  model already lives in `questions.mjs` but is **unwired** into `app.js`/`index.html`
+  (exercised only by `node --test`). Phase 3 = wire + extend that model into an outbox/undo/
+  grouping UI, not net-new batching.)*
   Console outbox + `S` send-all + `u`/`U` undo; `group_id` deterministic same-decision
   grouping (same decision-class + same repo/ship, **not** ML); batch-answer a group in one
   action; HIGH/irreversible items confirm individually inside a batch. Broker: idempotent
@@ -475,8 +532,9 @@ is independently shippable and gate-checkable from the box (a real question roun
 
 - **Phase 4 — decision history / audit + provenance record (P7).**
   - *broker*: extend the JSONL decision rows into a per-question `history[]`
-    {event, actor, surface, reason, model_ver, plan_ver, at}; never delete (30-day prune to
-    archive already exists); expose `GET /questions/:id/history`.
+    {event, actor, surface, reason, model_ver, plan_ver, at}; never delete; **wire the existing
+    `RETENTION_MS`+`prune()` into a broker cycle and write `questions-archive-YYYY-MM.jsonl`**
+    (present as method + comment only today, no caller); expose `GET /questions/:id/history`.
   - *console*: the WHY↗ history view + an answered-history (`is:done`) filter +
     contestability ("reopened because…"). *Gate:* every answer produces an append-only row;
     the history view reconstructs "answered by X at T, reason".
@@ -507,6 +565,15 @@ is independently shippable and gate-checkable from the box (a real question roun
   - *console*: render diff/table/command/file-tree/markdown previews inline, hard-sanitised
     html; the threaded child + parent linkage. *Gate:* a diff preview renders in-card; an
     answer spawns a threaded clarifying question that closes on answer.
+
+**Open sequencing decision (for the operator, not silently reordered).** §7 is called "the
+highest-leverage part" and encodes the operator's #1 named pain ("option 1 usually right, not
+always"), yet its sharpest affordances (consider-the-opposite on HIGH, no pre-select,
+prominence-tracks-confidence) sit in **Phase 6**, after the plumbing. Option: pull those RENDER
+affordances forward into **Phase 1** alongside the `confidence` field, leaving only the
+outcome-*calibration* audit in Phase 6 — so the anti-bias fix ships with the first rich card
+rather than last. Flagged rather than reordered because it trades earlier user-visible value
+against a larger Phase 1.
 
 **Coordination note:** Phases 1/4/5/6 touch the **broker** (w1, seam owner of the
 question object + `ask_operator`); Phases 2/3/7-console are **w4**; Phase-7 wire is **w2**.
@@ -585,4 +652,8 @@ only touches the term's own DOCKING/console chrome if the inbox is embedded ther
 
 *Research method: six parallel domain sweeps (WebSearch + WebFetch), each returning
 source-grounded patterns mapped onto the Fleet Inbox, synthesised against the live
-`main` schema/UI and MASTER_PLAN §9.6.1/§9.7. No code changed.*
+`main` schema/UI (tracked files above) and cross-referenced to the operator-local, gitignored
+MASTER_PLAN §9.6.1/§9.7. No code changed.*
+
+*Reconciled against `main` on 2026-09-07 (§"Shipped since #306" banner at the top): v1 landed
+(#308/#317); every code claim re-derived from `origin/main` and cited by PR.*
