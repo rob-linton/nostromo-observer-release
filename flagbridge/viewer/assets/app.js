@@ -61,6 +61,13 @@ const failText = (res) => (res && res.status ? `HTTP ${res.status}` : (res && re
 const shipLabel = (s) => s.callsign || s.nickname || s.endpoint || s.instance_id || '—';
 const roleDisplay = (r) => (r === 'controller' ? 'XO' : r === 'worker' ? 'Crew' : r || '');
 const id6 = (s) => String(s || '').slice(-6);
+// A pane's VISIBLE name. Operator 2026-09-07: "there are long light blue guid looking agent titles,
+// use their nicknames, they actually have them" — the tile's green/red STATE line was interpolating
+// the raw pane id while the header directly above it already showed the nickname, so one tile
+// carried both. The fallback is the SHORT id, not the bare one: a pane that has not registered a
+// label still must not put a guid on screen, which is the thing being complained about. One helper
+// rather than four call sites, so the identity cannot drift between the header and the state line.
+const paneName = (sum) => (sum && sum.label) || id6(sum && sum.id);
 
 // (§9.4 item 3) identified = has a label AND crew panes have reported (w2's `identified` wins
 // when present). An unreported ship renders as UNIDENTIFIED · <id6>, never as a bare "—".
@@ -830,8 +837,8 @@ async function selectShip(id) {
   if (linkDownNow !== shipLinkDown) {
     shipLinkDown = linkDownNow;
     for (const t of tiles.values()) {
-      if (t.state === 'live' && shipLinkDown) setTileState(t, 'lost', `○ LAST KNOWN · ${t.sum.id}`);
-      else if (t.state === 'lost' && !shipLinkDown && t.ws && t.ws.readyState === 1) setTileState(t, 'live', `● LIVE · ${t.sum.id}`);
+      if (t.state === 'live' && shipLinkDown) setTileState(t, 'lost', `○ LAST KNOWN · ${paneName(t.sum)}`);
+      else if (t.state === 'lost' && !shipLinkDown && t.ws && t.ws.readyState === 1) setTileState(t, 'live', `● LIVE · ${paneName(t.sum)}`);
     }
   }
   renderCascade(ship);
@@ -1319,8 +1326,8 @@ function connectTile(id, t) {
     // The socket that just opened is browser -> console. Whether the CONSOLE can still see
     // the SHIP is a different fact, and it is the one the operator reads this badge for: a
     // dark ship's tile would otherwise show a frozen last-known screen tagged green LIVE.
-    if (shipLinkDown) setTileState(t, 'lost', `○ LAST KNOWN · ${t.sum.id}`);
-    else setTileState(t, 'live', `● LIVE · ${t.sum.id}`);
+    if (shipLinkDown) setTileState(t, 'lost', `○ LAST KNOWN · ${paneName(t.sum)}`);
+    else setTileState(t, 'live', `● LIVE · ${paneName(t.sum)}`);
   };
   ws.onmessage = (ev) => {
     let m;
@@ -1465,7 +1472,7 @@ function renderSwitcher() {
   sw.innerHTML = paneOrder()
     .map((pid) => {
       const t = tiles.get(pid);
-      const label = t.sum.label || pid;
+      const label = paneName(t.sum);
       // the controller pane carries an XO tag unless its label already says so
       const tag = t.sum.role === 'controller' && !/^xo$/i.test(label) ? '<span class="ix">XO</span>' : '';
       // data-sw (not data-pane): the tiles are the panes; a chip is a pointer to one
@@ -1807,9 +1814,9 @@ function buildShipView(id, ship) {
     tile.className = 'well tile';
     tile.dataset.pane = sum.id;
     tile.innerHTML =
-      `<div class="wtab-row"><span class="wtab" title="LIVE FEED · ${esc(sum.label || sum.id)}">◤ LIVE FEED · ${esc(sum.label || sum.id)}</span><span class="tstate connecting">● connecting…</span>` +
+      `<div class="wtab-row"><span class="wtab" title="LIVE FEED · ${esc(paneName(sum))}">◤ LIVE FEED · ${esc(paneName(sum))}</span><span class="tstate connecting">● connecting…</span>` +
       `<span class="spacer"></span><button class="follow on" type="button" title="Following live output (click to pause)" aria-label="Follow live output">⤓</button>` +
-      `<button class="zoom" type="button" title="Zoom to this pane" aria-label="Zoom to ${esc(sum.label || sum.id)}"><span class="icn icn-frame"></span></button></div>` +
+      `<button class="zoom" type="button" title="Zoom to this pane" aria-label="Zoom to ${esc(paneName(sum))}"><span class="icn icn-frame"></span></button></div>` +
       `<div class="term" data-scroll="term"></div>` +
       `<pre class="scrollback" hidden></pre>`;
     const termEl = tile.querySelector('.term');

@@ -703,7 +703,7 @@ test('P2.1 mockup fidelity: sweep pills · segmented meter · card anatomy · dr
   assert.ok(/\[data-theme="lcars"\] \.ship \.call\{font-size:16px/.test(html) && /\[data-theme="lcars"\] \.ship\{background:var\(--surface\);border:none;border-radius:var\(--radius-panel\)\}/.test(html), 'LCARS card: display-face callsign, elbow radius, no flat border');
   // (4) drill: bands, name pill, LIVE FEED well, cascade
   assert.ok(/\[data-theme="lcars"\] \.panel-h\{background:var\(--accent-4\)/.test(html) && /\[data-theme="lcars"\] #drillview \.htitle\{background:var\(--accent\)/.test(html) && /<span class="hlabel">Drill-in<\/span>/.test(html), 'accent-4 header bands + the name pill');
-  assert.ok(/class="wtab" title="LIVE FEED · \$\{esc\(sum\.label \|\| sum\.id\)\}">◤ LIVE FEED · /.test(app) && /\[data-theme="lcars"\] \.well \.wtab\{background:var\(--accent-3\)/.test(html) && /\.well \.wtab\{[^}]*text-overflow:ellipsis/.test(html), 'the LIVE FEED gold tab on every terminal tile (ellipsis WITH the full label as title)');
+  assert.ok(/class="wtab" title="LIVE FEED · \$\{esc\(paneName\(sum\)\)\}">◤ LIVE FEED · /.test(app) && /\[data-theme="lcars"\] \.well \.wtab\{background:var\(--accent-3\)/.test(html) && /\.well \.wtab\{[^}]*text-overflow:ellipsis/.test(html), 'the LIVE FEED gold tab on every terminal tile (ellipsis WITH the full label as title)');
   assert.ok(/Roster · \$\{lastRanked\.length\} node/.test(app) && /class="chip \$\{chip\[0\]\}"/.test(app) && /\['online', 'RDY'\]/.test(app) && /\['stale', 'STALE'\]/.test(app) && /\['dark', 'LOST'\]/.test(app), 'ROSTER · N NODES with RDY / STALE / LOST pills + ages');
   assert.ok(/class="tlog"/.test(app) && /\.tlog b\{color:var\(--text-secondary\)/.test(html), 'labelled TRAFFIC list');
   // the metric row still carries sha · DoD · steps · ● fresh, but the OK colour is now EARNED:
@@ -778,7 +778,10 @@ test('OP-15 follow-ups: the drill-in never asserts a state it cannot see', () =>
   // (a) a tile's "● LIVE" proves only that the BROWSER's socket opened. A ship whose own link is
   // down would otherwise show a frozen last-known screen tagged green LIVE.
   assert.ok(/let shipLinkDown = false;/.test(app), 'the console<->ship link is tracked separately from the browser socket');
-  assert.ok(/if \(shipLinkDown\) setTileState\(t, 'lost', `○ LAST KNOWN · \$\{t\.sum\.id\}`\);/.test(app), 'a tile on a dark ship opens as LAST KNOWN, not LIVE');
+  // the identifier is now paneName(sum) — operator 2026-09-07, "use their nicknames" — but the
+  // property this guards is the STATE, not the string: a dark ship's tile must open LAST KNOWN.
+  assert.ok(/if \(shipLinkDown\) setTileState\(t, 'lost', `○ LAST KNOWN · \$\{paneName\(t\.sum\)\}`\);/.test(app), 'a tile on a dark ship opens as LAST KNOWN, not LIVE');
+  assert.ok(!/`[○●][^`]*\$\{t\.sum\.id\}`/.test(app), 'and no tile state line prints a raw pane id');
   assert.ok(/const linkDownNow = hc\.card === 'dark' \|\| hc\.kind === 'LinkLost' \|\| hc\.kind === 'Unpaired';/.test(app), 'the link state is re-read from the ship every poll');
   assert.ok(/if \(t\.state === 'live' && shipLinkDown\) setTileState\(t, 'lost'/.test(app) && /else if \(t\.state === 'lost' && !shipLinkDown && t\.ws && t\.ws\.readyState === 1\)/.test(app), 'existing tiles are re-badged both ways as the link drops and returns');
   // (b) an unreported plan block is not "0 of 0 done"
