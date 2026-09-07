@@ -89,6 +89,7 @@ REGISTRY=(
   # that stayed prose did not. This one runs every tick without the orchestrator remembering.
   "I19|controller-self-defects|local"
   "I20|ux-issues-prioritised|local"
+  "I21|deploy-current|local"
   # I18 is GATED, not per-tick, and the reason is not wall-clock (it measures 2.6 s).
   # The tick host has no flagbridge build, so as a tick instrument it would report
   # VACUOUS every tick — and a vacuous instrument is a FAILURE here, so the roll-up
