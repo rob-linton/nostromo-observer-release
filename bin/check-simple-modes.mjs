@@ -92,6 +92,22 @@ async function freePort() {
 // A realistic ANSI-COLOURED Claude-Code-style transcript — this is what the renders SHOW, so OP-5.13
 // (colour, not monochrome) is visible in the same screenshots that evidence OP-5.12. SGR foreground
 // colours + bold, exactly what ansiRenderTail renders; a mix so the palette is exercised.
+// A headless (crew) pane's stream is NDJSON events; the console projects them through
+// ndjEventToLines() (which emits ANSI colour) into the cheap coloured <pre>. Feed valid events so
+// the crew tiles render exactly as production does.
+function ndjsonLines(n, tag) {
+  const evs = [
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: `${tag}sess`, model: 'Sonnet 5' }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: `committed 4 files (${tag})` }, { type: 'tool_use', name: 'Bash' }] } }),
+    JSON.stringify({ type: 'user' }),
+    JSON.stringify({ type: 'result', is_error: false, total_cost_usd: 0.0021, result: 'green' }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read' }] } }),
+  ];
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(evs[i % evs.length]);
+  return out;
+}
+const isCtl = (pane) => /(?:^|[-_])ctl$/.test(pane); // the controller/XO pane id in the fixture ends -ctl
 const E = '\x1b';
 function colouredLines(n, tag) {
   const palette = [
@@ -129,14 +145,18 @@ class FakePaneWs {
     socket.on('error', () => (rec.dead = true));
     socket.on('close', () => (rec.dead = true));
     const send = (obj) => { if (rec.dead) return; try { socket.write(wsFrame(JSON.stringify(obj))); } catch { rec.dead = true; } };
-    // A snap tail (the historical buffer) then a few live out frames — the real ship_terminal_ws shape.
-    const lines = colouredLines(this.BACKLOG, pane);
+    // A snap tail (the historical buffer) then a few live out frames — the real ship_terminal_ws
+    // shape. The controller (XO) is a PTY -> raw ANSI (renders through xterm); a crew pane is
+    // headless -> NDJSON events (render through the coloured <pre>).
+    const ctl = isCtl(pane);
+    const lines = ctl ? colouredLines(this.BACKLOG, pane) : ndjsonLines(this.BACKLOG, pane);
     let seq = 1;
     send({ t: 'snap', id: pane, seq: seq++, b64: b64(lines.join('\n') + '\n') });
     let i = 0;
     const step = () => {
       if (rec.dead || i >= 24) return;
-      send({ t: 'out', id: pane, seq: seq++, b64: b64(colouredLines(2, `${pane}+${i}`).join('\n') + '\n') });
+      const more = ctl ? colouredLines(2, `${pane}+${i}`) : ndjsonLines(2, `${pane}+${i}`);
+      send({ t: 'out', id: pane, seq: seq++, b64: b64(more.join('\n') + '\n') });
       i += 1;
       rec.timers.push(setTimeout(step, 120));
     };
@@ -190,11 +210,8 @@ async function main() {
     syntheticFleet = eval('(' + extractFn(readFileSync(GATE, 'utf8'), 'syntheticFleet').replace(/^function syntheticFleet/, 'function') + ')');
   } catch (e) { notMeasured(`could not lift syntheticFleet from the gate: ${e.message}`); }
   const payloads = syntheticFleet('populated');
-  // Force raw-text panes so the coloured stream decodes without the NDJSON projection (the modes +
-  // colour rendering are identical for headless/raw; this keeps the fixture about the view).
-  for (const s of payloads.fleet.ships) {
-    if (s.crew_tiles && Array.isArray(s.crew_tiles.panes)) for (const p of s.crew_tiles.panes) p.headless = false;
-  }
+  // Keep the fixture's headless flags AS-IS: the controller (XO) is headless:false (PTY -> xterm),
+  // crew are headless:true (-> <pre>). This is the discriminator the fix keys on.
   const wantShips = (payloads.fleet.ships || []).length;
   const wantSubs = payloads.fleet.ships.reduce((a, s) => a + ((s.crew_tiles && s.crew_tiles.panes) || []).length, 0);
   if (wantShips < 2) notMeasured(`the fixture yielded ${wantShips} ships — need ≥2 to tell ALL from XOs`);
@@ -273,27 +290,34 @@ async function main() {
   if (ships < wantShips) notMeasured(`the wall rendered ${ships}/${wantShips} ships — an empty console cannot evidence the modes`);
   const entered = await evaluate(`(() => { const b = document.getElementById('railsimple'); if (!b) return false; b.click(); return true; })()`);
   if (!entered) notMeasured('no #railsimple entry to enter the SIMPLE view');
-  await sleep(900);
+  await sleep(1500); // let the xterm emulators mount + paint the snap
 
   const fails = [];
   const F = (c, m) => { if (!c) fails.push(m); return c; };
+  // xterm renders palette colours as `.xterm-fg-N` classes and 256/truecolor as inline `color:`
+  // styles — count both so "the emulator rendered ANSI colour" is measured for either.
+  const XTC = `span[style*="color"], [class*="xterm-fg"]`;
 
-  // ---- MODE 1 · ALL ---------------------------------------------------------------------------
+  // ---- MODE 1 · ALL — XO tiles render through xterm; crew tiles keep the cheap <pre> -----------
   const all = await evaluate(`(() => {
     const toggle = [...document.querySelectorAll('#simpleview .sbanner [data-smode]')].map((b) => ({ m: b.dataset.smode, on: b.classList.contains('on') }));
     const subs = [...document.querySelectorAll('#simpleview .sagt[data-pane]')];
     const xo = subs.filter((a) => a.dataset.xo === '1');
+    const crew = subs.filter((a) => a.dataset.xo !== '1');
     return {
       mode: document.body.dataset.view,
       toggle,
       ships: document.querySelectorAll('#simpleview .sship').length,
       subs: subs.length,
       xoTiles: xo.length,
-      xoHasBorder: xo.every((a) => { const c = getComputedStyle(a).borderTopColor; return c && c !== 'rgba(0, 0, 0, 0)'; }),
+      xoXterm: xo.filter((a) => a.querySelector('.xterm')).length,
+      xoColour: xo.reduce((n, a) => n + a.querySelectorAll('.xterm ${XTC}').length, 0),
+      crewTiles: crew.length,
+      crewPre: crew.filter((a) => a.querySelector('pre.sagt-term') && !a.querySelector('.xterm')).length,
+      crewColour: document.querySelectorAll('#simpleview .sagt:not(.xo) pre.sagt-term span[style*="color"]').length,
       xoDistinct: xo.length ? getComputedStyle(xo[0]).borderTopColor : null,
-      crewBorder: (() => { const c = subs.find((a) => a.dataset.xo !== '1'); return c ? getComputedStyle(c).borderTopColor : null; })(),
+      crewBorder: crew.length ? getComputedStyle(crew[0]).borderTopColor : null,
       bound: subs.filter((a) => a.getAttribute('data-ws-open') === '1' && a.dataset.ship && a.dataset.pane).length,
-      colourSpans: document.querySelectorAll('#simpleview .sagt-term span[style*="color"]').length,
     };
   })()`);
   F(all.mode === 'simple', `ALL: entering SIMPLE left body[data-view]=${JSON.stringify(all.mode)}`);
@@ -302,15 +326,18 @@ async function main() {
   F(all.ships >= wantShips, `ALL: ${all.ships}/${wantShips} ship tiles`);
   F(all.subs >= wantSubs, `ALL: ${all.subs}/${wantSubs} agent sub-tiles — ALL shows every term`);
   F(all.xoTiles >= wantShips, `ALL: ${all.xoTiles} XO tiles — expected ≥ one per ship (${wantShips})`);
-  F(all.xoHasBorder && all.xoDistinct !== all.crewBorder, `ALL: the XO tile border (${all.xoDistinct}) is not distinct from the crew border (${all.crewBorder})`);
+  F(all.xoXterm === all.xoTiles, `ALL: only ${all.xoXterm}/${all.xoTiles} XO (PTY) tiles render through xterm — a PTY pane must use the emulator (overwrites the spinner in place), not a cursor-blind <pre>`);
+  F(all.xoColour > 0, 'ALL: the XO xterm rendered no ANSI colour');
+  F(all.crewPre >= all.crewTiles && all.crewTiles > 0, `ALL: ${all.crewPre}/${all.crewTiles} crew tiles use the cheap <pre> — headless crew must keep <pre>, not an emulator`);
+  F(all.crewColour > 0, 'ALL: the crew <pre> rendered no colour (OP-5.13)');
+  F(all.xoDistinct !== all.crewBorder, `ALL: the XO tile border (${all.xoDistinct}) is not distinct from the crew border (${all.crewBorder})`);
   F(all.bound >= wantSubs, `ALL: ${all.bound}/${wantSubs} sub-tiles bound to a live ws stream`);
-  F(all.colourSpans > 0, `ALL: 0 colour spans in the tiles — OP-5.13 colour is not rendering (ANSI stripped to monochrome)`);
   await shoot('simple-all');
 
-  // ---- MODE 3 · XOs ---------------------------------------------------------------------------
+  // ---- MODE 3 · XOs — one XO (xterm) tile per ship ---------------------------------------------
   const xosBtn = await evaluate(`(() => { const b = document.querySelector('#simpleview [data-smode="xos"]'); if (!b) return false; b.click(); return true; })()`);
   F(xosBtn, 'XOs: no [data-smode="xos"] toggle button to click');
-  await sleep(700);
+  await sleep(1000);
   const xos = await evaluate(`(() => {
     const subs = [...document.querySelectorAll('#simpleview .sagt[data-pane]')];
     return {
@@ -318,40 +345,43 @@ async function main() {
       ships: document.querySelectorAll('#simpleview .sship').length,
       subs: subs.length,
       allXo: subs.length > 0 && subs.every((a) => a.dataset.xo === '1'),
+      xterm: subs.filter((a) => a.querySelector('.xterm')).length,
       bound: subs.filter((a) => a.getAttribute('data-ws-open') === '1').length,
-      colourSpans: document.querySelectorAll('#simpleview .sagt-term span[style*="color"]').length,
     };
   })()`);
   F(xos.onSeg, 'XOs: the XOs segment did not become active after clicking it');
   F(xos.subs === xos.ships, `XOs: ${xos.subs} sub-tiles for ${xos.ships} ships — XOs must show exactly one (the XO) per ship`);
   F(xos.subs < wantSubs, `XOs: ${xos.subs} sub-tiles is not fewer than ALL's ${wantSubs} — XOs did not filter to the XO`);
   F(xos.allXo, 'XOs: a sub-tile that is not an XO is showing — XOs must show ONLY the XO of each ship');
+  F(xos.xterm === xos.subs, `XOs: ${xos.xterm}/${xos.subs} XO tiles render through xterm`);
   F(xos.bound >= xos.subs, `XOs: ${xos.bound}/${xos.subs} XO tiles bound to a live stream`);
   await shoot('simple-xos');
 
-  // ---- MODE 2 · ZOOM on a CREW term (read-only, scrollable) ------------------------------------
-  // back to ALL first, then click a NON-XO tile.
+  // ---- MODE 2 · ZOOM on a CREW term (headless -> read-only, scrollable <pre>) ------------------
   await evaluate(`(() => { const b = document.querySelector('#simpleview [data-smode="all"]'); if (b) b.click(); })()`);
-  await sleep(600);
+  await sleep(700);
   const crewClicked = await evaluate(`(() => { const c = [...document.querySelectorAll('#simpleview .sagt[data-pane]')].find((a) => a.dataset.xo !== '1'); if (!c) return null; c.click(); return c.dataset.pane; })()`);
   F(!!crewClicked, 'ZOOM-crew: found no crew tile to click');
-  await sleep(900);
+  await sleep(1000);
   const zc = await evaluate(`(() => {
     const z = document.querySelector('#simpleview .szoom');
-    const term = document.querySelector('#simpleview .szoom-term');
+    const term = document.querySelector('#simpleview pre.szoom-term');
     return {
       hasZoom: !!z,
       isXo: z ? z.hasAttribute('data-xo') : null,
+      isPre: !!term,
+      hasXterm: !!document.querySelector('#simpleview .szoom .xterm'),
       readonlyNote: !!document.querySelector('#simpleview .szoom-ro'),
       hasCtl: !!document.querySelector('#simpleview .szoom-ctl'),
       hasBack: !!document.getElementById('simplezback'),
       overflowY: term ? getComputedStyle(term).overflowY : null,
       scrollable: term ? term.scrollHeight > term.clientHeight + 4 : false,
-      colourSpans: document.querySelectorAll('#simpleview .szoom-term span[style*="color"]').length,
+      colourSpans: document.querySelectorAll('#simpleview pre.szoom-term span[style*="color"]').length,
     };
   })()`);
   F(zc.hasZoom, 'ZOOM-crew: clicking a crew term did not enter ZOOM (.szoom absent)');
   F(zc.isXo === false, 'ZOOM-crew: a crew term rendered the XO (data-xo) treatment');
+  F(zc.isPre && !zc.hasXterm, 'ZOOM-crew: a headless crew term must render as a <pre>, not an xterm');
   F(zc.readonlyNote && !zc.hasCtl, 'ZOOM-crew: a crew term must be read-only (the lock note, NOT the interactive input row)');
   F(zc.hasBack, 'ZOOM-crew: no ◂ BACK control to return to the grid');
   F(/(auto|scroll)/.test(zc.overflowY || ''), `ZOOM-crew: the term is not scrollable (overflow-y=${zc.overflowY})`);
@@ -359,47 +389,49 @@ async function main() {
   F(zc.colourSpans > 0, 'ZOOM-crew: 0 colour spans — the zoomed term is monochrome');
   await shoot('simple-zoom-crew');
 
-  // ---- MODE 2 · ZOOM on the XO term (interactive) ---------------------------------------------
+  // ---- MODE 2 · ZOOM on the XO term (PTY -> xterm, interactive) --------------------------------
   await evaluate(`(() => { const b = document.getElementById('simplezback'); if (b) b.click(); })()`);
-  await sleep(600);
+  await sleep(700);
   const gridBack = await evaluate("!!document.querySelector('#simpleview .sfleet') && !document.querySelector('#simpleview .szoom')");
   F(gridBack, 'BACK: ◂ BACK did not return ZOOM to the grid');
   const xoClicked = await evaluate(`(() => { const c = [...document.querySelectorAll('#simpleview .sagt[data-pane]')].find((a) => a.dataset.xo === '1'); if (!c) return null; c.click(); return c.dataset.pane; })()`);
   F(!!xoClicked, 'ZOOM-xo: found no XO tile to click');
-  await sleep(1000); // buildZoomControl awaits /api/ships/:id for scope before rendering the row
+  await sleep(1400); // buildZoomControl awaits /api/ships/:id for scope; xterm mounts + paints
   const zx = await evaluate(`(() => {
     const z = document.querySelector('#simpleview .szoom');
     return {
       hasZoom: !!z,
       isXo: z ? z.hasAttribute('data-xo') : null,
+      hasXterm: !!document.querySelector('#simpleview .szoom .xterm'),
       hasCtl: !!document.querySelector('#simpleview .szoom-ctl'),
       hasInput: !!document.getElementById('sztext'),
       hasArm: !!document.getElementById('szarm'),
       hasKeys: document.querySelectorAll('#simpleview .szoom-ctl .szkey').length,
       readonlyNote: !!document.querySelector('#simpleview .szoom-ro'),
-      colourSpans: document.querySelectorAll('#simpleview .szoom-term span[style*="color"]').length,
+      xtermColour: document.querySelectorAll('#simpleview .szoom .xterm ${XTC}').length,
     };
   })()`);
   F(zx.hasZoom && zx.isXo === true, 'ZOOM-xo: clicking the XO did not enter the XO-distinct ZOOM (.szoom[data-xo])');
+  F(zx.hasXterm, 'ZOOM-xo: the XO term did not render through xterm (a PTY must use the emulator)');
   F(zx.hasCtl && zx.hasInput && zx.hasArm, 'ZOOM-xo: the XO term is not interactive (missing the arm/input row) under control scope');
   F(zx.hasKeys >= 1, 'ZOOM-xo: the interactive row has no control keys (⏎/esc/C-c)');
   F(!zx.readonlyNote, 'ZOOM-xo: the XO term is showing the read-only note instead of the input row');
-  F(zx.colourSpans > 0, 'ZOOM-xo: 0 colour spans — the zoomed XO term is monochrome');
+  F(zx.xtermColour > 0, 'ZOOM-xo: 0 colour in the zoomed XO xterm');
   await shoot('simple-zoom-xo');
 
   cleanup();
 
-  console.log(`ALL: ${all.subs} sub-tiles, ${all.xoTiles} XO tiles (border ${all.xoDistinct} vs crew ${all.crewBorder}), ${all.bound} bound, ${all.colourSpans} colour spans`);
-  console.log(`XOs: ${xos.subs} sub-tiles for ${xos.ships} ships (all XO=${xos.allXo})`);
-  console.log(`ZOOM-crew: readonly=${zc.readonlyNote} scrollable=${zc.scrollable} overflowY=${zc.overflowY} spans=${zc.colourSpans}`);
-  console.log(`ZOOM-xo: interactive input=${zx.hasInput} arm=${zx.hasArm} keys=${zx.hasKeys} spans=${zx.colourSpans}`);
+  console.log(`ALL: ${all.subs} sub-tiles — ${all.xoXterm}/${all.xoTiles} XO tiles are xterm (colour ${all.xoColour}), ${all.crewPre}/${all.crewTiles} crew are <pre> (colour ${all.crewColour}); border XO ${all.xoDistinct} vs crew ${all.crewBorder}; ${all.bound} bound`);
+  console.log(`XOs: ${xos.subs} XO tiles for ${xos.ships} ships (all XO=${xos.allXo}, xterm ${xos.xterm})`);
+  console.log(`ZOOM-crew: <pre>=${zc.isPre} xterm=${zc.hasXterm} readonly=${zc.readonlyNote} scrollable=${zc.scrollable} spans=${zc.colourSpans}`);
+  console.log(`ZOOM-xo: xterm=${zx.hasXterm} interactive input=${zx.hasInput} arm=${zx.hasArm} keys=${zx.hasKeys} colour=${zx.xtermColour}`);
   if (SHOT_DIR) console.log(`screenshots -> ${SHOT_DIR}/simple-{all,xos,zoom-crew,zoom-xo}.png`);
   if (fails.length) {
     console.log(`\nSIMPLE MODES NOT AS ASKED: ${fails.length} finding(s)`);
     for (const f of fails) console.log(`  ✗ ${f}`);
     process.exit(1);
   }
-  console.log(`\nSIMPLE MODES: ALL + XOs + ZOOM(read-only crew / interactive XO) + the ALL|XOs toggle + ◂ BACK all present, bound and colour-rendered.`);
+  console.log(`\nSIMPLE MODES: ALL + XOs + ZOOM + the ALL|XOs toggle + ◂ BACK all present; PTY (XO) tiles render through xterm, headless crew through the coloured <pre>, both bound and colour-rendered.`);
   process.exit(0);
 }
 

@@ -133,11 +133,15 @@ async function freePort() {
   });
 }
 
-/** Build a realistic large scrollback: `n` lines of terminal-ish output. */
+/** Build a realistic large scrollback as NDJSON events — the shape a HEADLESS (crew) pane streams.
+ *  The crew tiles are the ones that still use the cheap <pre> + appendSimple/flushSimple debounce
+ *  (PTY/controller panes now render through xterm and are covered by check-simple-xo-overwrites);
+ *  so the out-frame debounce this gate protects is exercised on a headless pane, decoded through
+ *  ndjEventToLines exactly as production does. */
 function scrollbackLines(n, tag) {
   const out = [];
   for (let i = 0; i < n; i++) {
-    out.push(`[${tag}] ${String(i).padStart(4, '0')}  tick output: reconciling row ${i} — plan step ${i % 31}/31, dod ${i % 8}/8, sha ${(i * 2654435761 >>> 0).toString(16).slice(0, 8)}`);
+    out.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: `[${tag}] ${String(i).padStart(4, '0')} reconciling row ${i} — plan step ${i % 31}/31, dod ${i % 8}/8` }] } }));
   }
   return out;
 }
@@ -273,7 +277,10 @@ function pageInit(payloads, fakePort, mode) {
   // is entered, rather than from a document-start observer — the innerHTML rebuild in renderSimple
   // does not reliably surface the nested <pre>s to an ancestor observer at document scope.
   window.__installStormCounters = () => {
-    const pres = document.querySelectorAll('#simpleview .sagt[data-pane] .sagt-term');
+    // ONLY the <pre> (headless crew) tiles use the appendSimple/flushSimple debounce this gate
+    // measures. PTY tiles render through xterm (its own repaint cadence, covered by the overwrite
+    // gate), so counting their DOM mutations here would be measuring the wrong thing.
+    const pres = document.querySelectorAll('#simpleview .sagt[data-pane] pre.sagt-term');
     let n = 0;
     pres.forEach((pre) => {
       if (pre.__stormObs) return;
@@ -350,13 +357,10 @@ async function main() {
     fail(`could not lift syntheticFleet from the gate: ${e.message}`);
   }
   const payloads = syntheticFleet('populated');
-  // Force every pane to raw-text (headless:false): the storm mechanism (the render throttle) is
-  // identical for headless/raw, and raw text decodes without depending on the NDJSON projection —
-  // so the measurement is about the throttle, not the decoder.
-  for (const s of payloads.fleet.ships) {
-    if (s.crew_tiles && Array.isArray(s.crew_tiles.panes)) for (const p of s.crew_tiles.panes) p.headless = false;
-  }
-  const paneCount = payloads.fleet.ships.reduce((a, s) => a + ((s.crew_tiles && s.crew_tiles.panes) || []).length, 0);
+  // Keep the fixture's headless flags: the <pre> out-frame debounce this gate measures now lives ONLY
+  // on the HEADLESS crew tiles (PTY/controller panes render through xterm — the overwrite gate covers
+  // them). Feed those crew tiles the NDJSON backlog above; the measurement is on their <pre>s only.
+  const paneCount = payloads.fleet.ships.reduce((a, s) => a + ((s.crew_tiles && s.crew_tiles.panes) || []).filter((p) => p.headless === true).length, 0);
 
   const fake = await new FakePaneWs().start();
 
