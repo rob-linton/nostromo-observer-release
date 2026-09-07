@@ -30,7 +30,11 @@ if printf '%s' "$rv" | grep -qE 'flex:\s*0\s'; then
 fi
 
 # And the ROWS must share the space, not one child stretching — that is what reintroduces the old gap.
-grep -qE '\.roster (ul|li)[^{]*\{[^}]*flex' "$V" \
+# A GROW FACTOR on the row, not the word "flex": `.roster li` already carries
+# `display:flex` for its own internal layout, so `[^}]*flex` was satisfied with nothing
+# distributing anything. Proven by mutation — stripping the row's flex-grow left both this
+# and its sibling gate GREEN over the exact arrangement that produced the 174px gap.
+grep -qE '\.roster (ul|li)[^{]*\{[^}]*(flex:\s*[1-9]|flex-grow:\s*[1-9])' "$V" \
   || grep -qE '#rosterlist[^{]*\{[^}]*(display:\s*flex|grid-auto-rows|justify-content:\s*space)' "$V" \
   || { echo "FAIL: nothing distributes the space AMONG the roster rows — stretching one child just moves the gap"; fail=1; }
 

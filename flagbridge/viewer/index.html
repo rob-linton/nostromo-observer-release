@@ -381,7 +381,16 @@
 
     /* ---------- ROSTER / BUS ---------- */
     .roster ul{list-style:none;margin:0;padding:0}
-    .roster li{display:flex;align-items:center;gap:9px;padding:6px 14px;border-bottom:1px solid var(--edge);font-size:11.5px;flex-wrap:wrap}
+    /* `flex:1 0 auto` is the whole of the second operator report. #492 stopped FLEET LINK growing
+       because a short roster stretched the panel and left 174px of black inside it; that removed
+       the gap and introduced its mirror image — "the fleet link now has dead space underneath",
+       because a panel that cannot grow cannot fill the column either. Both are the same slack, and
+       neither placement is what was asked for. The answer is not to choose between them: the panel
+       grows again AND the ROWS take the space ("just autosize the ships in it to expand equally"),
+       so there is no leftover anywhere to put.
+       grow 1 so every row takes an equal share; shrink 0 so a long roster never squashes rows below
+       their content and the list scrolls instead. */
+    .roster li{display:flex;align-items:center;gap:9px;padding:6px 14px;border-bottom:1px solid var(--edge);font-size:11.5px;flex-wrap:wrap;flex:1 0 auto}
     .roster li > *{min-width:0}
     .roster li:last-child{border-bottom:none}
     .roster .rname{font-weight:600;color:var(--text-primary);overflow-wrap:anywhere}
@@ -985,8 +994,8 @@
          link-collapsed rule below is now the same shape as the expanded one rather than an
          exception to it. */
       main.workspace > aside.col > #questionsview{flex:0 0 auto}
-      main.workspace > aside.col > #rosterview{flex:0 1 auto;min-height:0;display:flex;flex-direction:column}
-      #rosterview #rosterlist{flex:0 1 auto;min-height:0;overflow:auto}
+      main.workspace > aside.col > #rosterview{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+      #rosterview #rosterlist{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column}
       /* A COLLAPSED block must NEVER stretch — the trap in stretching the column at all: a header
          strip told to grow becomes a tall empty box with a title in it. Collapsing FLEET LINK
          takes it out of the running and nothing else is asked to grow, so the column simply ends

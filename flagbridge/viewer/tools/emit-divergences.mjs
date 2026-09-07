@@ -392,13 +392,15 @@ const ITEMS = [
     id: 'aside-fills-available-space',
     surface: 'wall-sweep-rail-inbox',
     kind: 'fidelity',
-    state: 'by_decision',
+    state: 'closed',
     note:
-      'REVERSED BY THE OPERATOR, 2026-09-07, and the reversal is the point of this entry. The column originally stopped at its content and left a dead band of ~424px (expanded) to ~999px (collapsed) BENEATH Fleet link; the fix made the aside stretch and FLEET LINK grow into it, which closed that. The operator then looked at the result and asked "why is there all of this dead space in the fleet link?" — because a short roster stretches the panel and the space is now black INSIDE it. Measured at 1440x900 with a one-node roster: 174px of it, the panel 278px around 104px of content. So the space did not go away, it moved from outside the panel to inside it, and the operator has decided outside is the better of the two. Nothing in the aside grows now; the column ends where its content ends. Not a fidelity gap to close in either direction — it is a choice between two placements of the same slack, and the operator has made it.',
+      'THREE STATES, and the third is the only one with no dead space in it. (1) Nothing grew: the column ended at its content and left ~424-999px of dead black BENEATH Fleet link. (2) FLEET LINK grew: that band closed and an identical one opened INSIDE the panel, 174px at 1440x900 with a one-node roster. (3) #492 stopped it growing, which is (1) again — "the fleet link now has dead space underneath". All three are placements of the same slack and the operator rejected each. Closed now because the resolution is not a fourth placement: the panel grows AND the rows absorb the growth ("just autosize the ships in it to expand equally"), so there is no leftover to place. Measured: one-node roster 0px inside the list and 0px beneath the panel; six-node, rows all 34px, still 0 and 0; the list scrolls rather than squashing rows when it overfills; link-collapsed still pins flex:0 0 auto.',
     verify: () =>
       /main\.workspace > aside\.col\{align-self:stretch/.test(html) &&
-      /main\.workspace > aside\.col > #rosterview\{flex:0 1 auto/.test(html) &&
-      /#rosterview #rosterlist\{flex:0 1 auto/.test(html) &&
+      /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto/.test(html) &&
+      /#rosterview #rosterlist\{flex:1 1 auto[^}]*display:flex/.test(html) &&
+      // the load-bearing half: growth WITHOUT this is state (2), which was rejected
+      /\.roster li\{[^}]*flex:1 0 auto\}/.test(html) &&
       /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/.test(html) &&
       /body\.link-collapsed main\.workspace > aside\.col > #rosterview\{flex:0 0 auto\}/.test(html) &&
       /main\.workspace\{[^}]*align-items:stretch/.test(html),

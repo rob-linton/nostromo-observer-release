@@ -981,15 +981,23 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   assert.match(html, /main\.workspace\{[^}]*align-items:stretch/, 'the grid stretches its columns');
   assert.ok(!/main\.workspace\{[^}]*max-width:\d+px/.test(html), 'and is no longer width-capped');
 
-  // REVERSED by the operator 2026-09-07: "why is there all of this dead space in the fleet link?"
-  // Making FLEET LINK the grower closed a dead band BENEATH the column and opened one INSIDE the
-  // panel — 174px of it at 1440x900 with a one-node roster. The slack did not disappear, it moved,
-  // and the operator has chosen outside. NOTHING in the aside grows now. Asserted as the inverse
-  // rather than deleted, so the growth cannot creep back unnoticed.
-  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:0 1 auto;min-height:0/, 'fleet link sizes to its content');
+  // THIRD STATE OF THIS RULE, and the arc is the useful part.
+  //   1. Nothing grew: the column ended at its content and left ~424-999px of dead black BENEATH
+  //      Fleet link.
+  //   2. FLEET LINK grew (#474-era): that band closed and an identical one opened INSIDE the panel
+  //      — 174px at 1440x900 with a one-node roster.
+  //   3. #492 stopped it growing again, which is state 1 in new clothes: "the fleet link now has
+  //      dead space underneath".
+  // States 1-3 were three placements of the SAME slack, and the operator rejected each in turn.
+  // The resolution is not a fourth placement: the panel grows AND the ROWS absorb the growth
+  // ("just autosize the ships in it to expand equally"), so there is no leftover anywhere to put.
+  // Measured at 1440x900: one-node roster — 0px inside the list, 0px beneath the panel; six-node —
+  // rows all 34px, still 0 and 0. Asserted as all three facts together, because any one of them
+  // alone is satisfied by a state the operator has already rejected.
+  assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto;min-height:0/, 'fleet link fills the column');
   assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/, 'the inbox is never asked to grow');
-  assert.match(html, /#rosterview #rosterlist\{flex:0 1 auto;min-height:0;overflow:auto\}/, 'the roster sizes to its rows and scrolls past them');
-  assert.ok(!/aside\.col > #rosterview\{flex:1 1/.test(html), 'and nothing in the aside is asked to grow');
+  assert.match(html, /#rosterview #rosterlist\{flex:1 1 auto;min-height:0;overflow:auto;display:flex/, 'the list fills the panel and lays its rows out');
+  assert.match(html, /\.roster li\{[^}]*flex:1 0 auto\}/, 'and the ROWS take the space — grow 1 so they share it, shrink 0 so a long roster scrolls instead of squashing');
 });
 
 test('a COLLAPSED block never stretches into a tall empty box', () => {

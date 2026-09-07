@@ -39,14 +39,30 @@ grep -qE '\.fleet-wall\{[^}]*display:\s*grid' "$V" \
   || { echo "FAIL: VACUOUS — .fleet-wall is no longer a grid; the layout must survive the fix"; fail=1; }
 
 
-# ---- Operator 2026-09-07, second sighting, SAME mechanism: "why is there all of this dead space in
-# the fleet link?" index.html:968-969 gives BOTH the roster panel and its list `flex:1 1 auto`, so a
-# one-node roster stretches to fill the right column and leaves a large black gap above the bus log.
-# Same defect as #shipcards, different element — so it belongs in this check, not a third one.
 # ---- ROSTER ----
-# Test each rule SEPARATELY. A concatenating grep matched `flex` from an unrelated #rosterview rule
-# and produced a red for the wrong reason, which is worse than a false green because a failure is
-# normally trusted.
+# SUPERSEDED, and left in place rather than deleted because the reasoning is the point.
+#
+# This clause was added on the operator's "why is there all of this dead space in the fleet link?"
+# and forbade #rosterview/#rosterlist from growing at all, because a growing panel with
+# natural-height rows left 174px of black inside it. #492 did exactly that — and the operator
+# looked again: "the fleet link now has dead space underneath, just autosize the ships in it to
+# expand equally". A panel that cannot grow cannot fill its column either, so forbidding growth
+# only moved the same slack from inside the panel to beneath it.
+#
+# Growth was never the defect. UNDISTRIBUTED growth was. So the clause now fails a container that
+# grows while nothing shares the space among the ROWS, and passes growth that the rows absorb —
+# which is the only arrangement with no leftover anywhere to put. Written this way rather than
+# dropped, so a future "fix" cannot quietly restore either half of the oscillation; and it must
+# agree with check-fleet-link-fills-column.sh, which requires the growth this used to forbid. Two
+# gates that cannot both be green is how a correct fix gets reverted.
+rows_share=0
+# A GROW FACTOR on the row, not the word "flex": `.roster li` already carries
+# `display:flex` for its own internal layout, so `[^}]*flex` was satisfied with nothing
+# distributing anything. Proven by mutation — stripping the row's flex-grow left both this
+# and its sibling gate GREEN over the exact arrangement that produced the 174px gap.
+grep -qE '\.roster (ul|li)[^{]*\{[^}]*(flex:\s*[1-9]|flex-grow:\s*[1-9])' "$V" && rows_share=1
+grep -qE '#rosterlist[^{]*\{[^}]*(display:\s*flex|grid-auto-rows|justify-content:\s*space)' "$V" && rows_share=1
+
 for sel in rosterview rosterlist; do
   hit=$(python3 - "$V" "$sel" <<'PY2'
 import re,sys
@@ -57,8 +73,8 @@ for blk in re.findall(r'[^{}\n]*#'+sel+r'[^{}]*\{[^}]*\}', css):
         print(' '.join(blk.split())[:130]); break
 PY2
 )
-  if [ -n "$hit" ]; then
-    echo "FAIL: #${sel} flex-GROWS, so a short roster leaves dead space in FLEET LINK: ${hit}"
+  if [ -n "$hit" ] && [ "$rows_share" = 0 ]; then
+    echo "FAIL: #${sel} grows but nothing distributes the space among the roster rows, so a short roster leaves dead space INSIDE fleet link: ${hit}"
     fail=1
   fi
 done
