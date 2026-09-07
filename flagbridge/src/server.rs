@@ -71,6 +71,19 @@ const ANSWER_SWEEP_INTERVAL: Duration = Duration::from_secs(3);
 /// How often anything the console cannot vouch for is written to the log (OP-15 B6).
 const INBOX_WATCH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often the console stamps its liveness heartbeat file and pings the systemd
+/// watchdog (§9.8 console-death watchdog, PART 1). Must stay comfortably under the unit's
+/// `WatchdogSec=30`: systemd restarts the service if a `WATCHDOG=1` does not arrive within
+/// that window, so 10 s leaves room for a missed ping before the deadline. It is also the
+/// max staleness of `console-heartbeat` while the console is healthy, which the external
+/// probe `bin/check-flag-console-alive.sh` reads.
+const CONSOLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// Basename of the liveness heartbeat file written under `NOSTROMO_REVIEW_FLAGBRIDGE_DIR`. Holds the
+/// console's own `now_ms()` as decimal milliseconds, rewritten every
+/// `CONSOLE_HEARTBEAT_INTERVAL`. Its ABSENCE (never written / went stale) is what turns a
+/// silent console death into an alarm — the whole point of §9.8.
+const CONSOLE_HEARTBEAT_FILE: &str = "console-heartbeat";
+
 #[derive(rust_embed::RustEmbed)]
 #[folder = "viewer/"]
 struct Assets;
@@ -2361,6 +2374,73 @@ async fn digest_task(
     }
 }
 
+/// §9.8 console-death watchdog, PART 1 — the console's own liveness signal.
+///
+/// The plan's fleet heartbeat (a Slack post every fleet-tick, `digest.rs::heartbeat`) only
+/// runs when Slack is configured, and its absence is caught only by an operator noticing a
+/// missing message — nothing turns a silent console death into an alarm. This task is the
+/// mechanical half, and it is deliberately INDEPENDENT of Slack, the fleet, and the digest:
+/// it proves the console's tokio runtime is still scheduling work at all.
+///
+/// Every `CONSOLE_HEARTBEAT_INTERVAL` it does two things:
+///   1. Stamps `<dir>/console-heartbeat` with the current `now_ms()` (atomic tmp+rename),
+///      which the external probe `bin/check-flag-console-alive.sh` reads — a dead runtime
+///      stops advancing it, so the file goes stale and the probe alarms.
+///   2. Pings systemd `sd_notify(WATCHDOG=1)` so a `WatchdogSec=30` unit restarts the
+///      service if the runtime hangs, deadlocks, or is OOM-near and stops scheduling.
+///
+/// Both signals fail the SAFE way — a hung/dead runtime cannot forge a fresh timestamp or
+/// a ping, so the failure is a stale file + a missed ping, never a false "alive".
+async fn console_liveness_task(dir: PathBuf) {
+    let hb = dir.join(CONSOLE_HEARTBEAT_FILE);
+    let tmp = dir.join(format!(".{CONSOLE_HEARTBEAT_FILE}.tmp"));
+    let mut ticker = tokio::time::interval(CONSOLE_HEARTBEAT_INTERVAL);
+    loop {
+        ticker.tick().await;
+        // Atomic replace so a probe never reads a half-written timestamp.
+        match std::fs::write(&tmp, now_ms().to_string()) {
+            Ok(()) => {
+                if let Err(e) = std::fs::rename(&tmp, &hb) {
+                    tracing::warn!(error = %e, path = %hb.display(), "console heartbeat: rename failed");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %tmp.display(), "console heartbeat: write failed");
+            }
+        }
+        sd_notify_watchdog();
+    }
+}
+
+/// Best-effort `sd_notify(WATCHDOG=1)` over the raw `$NOTIFY_SOCKET` datagram — no
+/// `sd-notify`/`libsystemd` crate (would add a dep + Cargo.lock churn for one 11-byte
+/// send). systemd sets `NOTIFY_SOCKET` only when the unit asks for notifications
+/// (`WatchdogSec=` / `NotifyAccess=`), so outside systemd this is a silent no-op.
+fn sd_notify_watchdog() {
+    let path = match std::env::var("NOTIFY_SOCKET") {
+        Ok(p) if !p.is_empty() => p,
+        _ => return,
+    };
+    let sock = match std::os::unix::net::UnixDatagram::unbound() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    const MSG: &[u8] = b"WATCHDOG=1";
+    // systemd passes either a filesystem path (system services, e.g. /run/systemd/notify)
+    // or, prefixed with '@', an abstract-namespace socket (some user sessions).
+    if let Some(name) = path.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) {
+                let _ = sock.send_to_addr(MSG, &addr);
+            }
+        }
+    } else {
+        let _ = sock.send_to(MSG, &path);
+    }
+}
+
 fn hhmm_utc() -> String {
     let d = time::OffsetDateTime::now_utc();
     format!("{:02}:{:02}", d.hour(), d.minute())
@@ -3452,6 +3532,11 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
 
     // OP-15 B1/B6 — the answer sweeper and the alarm.
     manager.start_background();
+
+    // §9.8 console-death watchdog (PART 1) — the console's Slack-independent liveness
+    // signal: a heartbeat file the external probe reads + a systemd WATCHDOG=1 ping. Spawn
+    // it after the dir is created (above) so the first write always lands.
+    tokio::spawn(console_liveness_task(cfg.dir.clone()));
 
     // Digest poster (S5.6) — runs only when Slack is configured (token + channels).
     let slack = Slack::load(&cfg.dir);
