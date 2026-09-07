@@ -108,8 +108,10 @@ async function main() {
       // dead band: gap between the bottom of the LAST visible drill content and the panel bottom
       const panelB = document.querySelector('#drillview .panel-b'); const pr = panelB?panelB.getBoundingClientRect():null;
       const feeds = document.getElementById('drillfeeds'); const fr = feeds?feeds.getBoundingClientRect():null;
+      const ctl = document.getElementById('drillcontrol'); const cr = ctl?ctl.getBoundingClientRect():null;
       return {label:${JSON.stringify(label)}, stageH:Math.round(gr.height), stageTop:Math.round(gr.y), stageBottom:Math.round(gr.bottom),
         tileHeights:tiles, viewportH:window.innerHeight,
+        sendBarTop: cr?Math.round(cr.y):null, stageToSendBarGap: cr?Math.round(cr.y - gr.bottom):null,
         panelBBottom: pr?Math.round(pr.bottom):null, feedsBottom: fr?Math.round(fr.bottom):null,
         deadBandBelowContent: (pr&&fr)?Math.round(pr.bottom - fr.bottom):null,
         overflow: Math.max(0, fit.scrollH - fit.innerH)};

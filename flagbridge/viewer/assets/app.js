@@ -912,6 +912,11 @@ function renderCascade(ship) {
   if (html !== cascadeHash) {
     el.innerHTML = html;
     cascadeHash = html;
+    // FIX A v2: the stage matches the cascade's height (applyTileGrid), so when the cascade
+    // changes size (roster/ACCOUNTS grew or shrank) re-lay the grid — after layout settles so the
+    // new cascade height is read. `applyTileGrid` is hoisted; the tiles may not exist yet on the
+    // very first paint, and it no-ops safely then.
+    requestAnimationFrame(() => applyTileGrid());
   }
 }
 
@@ -1651,6 +1656,21 @@ function applyTileGrid() {
   // pixel height on purpose: `minmax(0,1fr)` explicit rows plus `1fr` auto rows would give the
   // overflow rows no free space left to claim, collapsing tile 5 of a 2x2 choice to zero height.
   // A px value applies equally to the rows that fit and the rows you scroll to.
+  // FIX A v2 — in the NORMAL drill-in the stage left a dead band whenever the CASCADE column
+  // (roster + ACCOUNTS) is taller than the fixed --tile-stage-h: the term sat short of the send
+  // bar (measured 112px in the operator's single-term screenshot). Match the stage to the taller
+  // sibling so the term reaches the send bar. Done in JS, not the CSS grid row, because a CSS
+  // auto-row that grows to the tiles' content feeds back into the per-tile px heights we set below
+  // and blows the stage to 16Mpx; matching a STABLE, cascade-driven height keeps the 2x2 even. The
+  // bridge-expanded mode fills via its own flex chain (#572), so its inline height is left alone.
+  if (!document.body.classList.contains('bridge-expanded')) {
+    const cascade = grid.closest('.drill') ? grid.closest('.drill').querySelector('.cascade') : null;
+    const floorPx = Math.round(0.32 * (window.innerHeight || 0)); // the --tile-stage-h,32vh default
+    const cascadeH = cascade ? Math.ceil(cascade.getBoundingClientRect().height) : 0;
+    grid.style.height = `${Math.max(floorPx, cascadeH)}px`;
+  } else {
+    grid.style.height = '';
+  }
   const stageH = grid.clientHeight;
   const rowH = stageH > 0 ? Math.max(120, Math.floor((stageH - (rows - 1) * TILE_GAP) / rows)) : 0;
   grid.style.gridTemplateRows = rowH ? `repeat(${rows}, ${rowH}px)` : `repeat(${rows}, minmax(0, 1fr))`;
