@@ -1148,7 +1148,7 @@ test('the faces the stacks name are actually self-hosted', () => {
   // shipped weights point at three DISTINCT files, or a copy-paste would silently serve one
   // weight under three names.
   // The icon face (#501) is declared under EVERY family name — including Plex Mono — scoped by
-  // unicode-range to 12 symbol codepoints, and once per DECLARED weight because Chrome buckets a
+  // unicode-range to the console's 32 symbol codepoints, and once per DECLARED weight because Chrome buckets a
   // family's faces by weight before applying unicode-range. Those rules are a separate, deliberate
   // category: they point at one shared STATIC file on purpose. Counting them here turned this
   // assertion into 6 !== 3 and would have been "fixed" by deleting the icon coverage, so the match

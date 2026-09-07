@@ -71,7 +71,7 @@ left alone, because a pixel face is a strong choice the design does not ask for 
 - `OFL-Silkscreen.txt` — Copyright 2001 The Silkscreen Project Authors, fetched verbatim from
   https://raw.githubusercontent.com/google/fonts/main/ofl/silkscreen/OFL.txt
 
-## `nostromo-flag-icons.woff2` — the UI's 12 symbol glyphs
+## `nostromo-flag-icons.woff2` — the UI's 32 symbol glyphs
 
 **Why it exists.** The console renders 12 glyphs above U+2000 — `⎋ ▚ ▥ ▦ ▸ ◈ ◱ ⚑ ⚓ ⚙ ✓ ✕` — and
 **not one of the four latin faces contains any of them**. Measured from the files, not assumed:
@@ -99,6 +99,17 @@ SUBSET this repo ships, not of DejaVuSansMono.ttf.
 **Provenance.** Subsetted from **DejaVu Sans Mono** (`/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`,
 the only face on the build box covering all 12) to exactly those codepoints — 4436 bytes, cmap
 contains the 12 and nothing else. Rebuild with `fontTools.subset` over that codepoint list.
+
+**Extended 2026-09-07 to the FULL rendered symbol set (S-font, "fonts still janky").** The 12
+was an undercount: an enumeration of every non-ASCII codepoint the served page renders found
+**21 more** symbols above the latin range that no @font-face covered (`← → ↩ ↳ ⇊ ⇥ ≤ ≥ ⌁ ⏎ ␣
+▤ ▶ ◀ ◂ ○ ● ◤ ✎ ⤓ 🔒`), so the browser substituted a system face mid-string. The icon font now
+covers all **32 BMP symbols** the UI renders. DejaVuSansMono has 31; the 32nd, `U+2913 ⤓`, is
+taken from DejaVuSerif and MERGED in. `U+1F512 🔒` is deliberately excluded — it is a colour
+EMOJI with no local text font, rendered by the OS emoji font by design. Reproducible build:
+`python3 bin/build-flag-icons.py <out.woff2>` (fonttools + brotli). The declared `unicode-range`
+on every icon `@font-face` in `fonts.css` lists exactly these 32 codepoints.
+
 
 **Renamed on purpose.** The internal family is `NOSTROMO Flag Icons`, not DejaVu: the Bitstream Vera
 licence requires that a modified font not ship under the original names. Licence shipped verbatim as

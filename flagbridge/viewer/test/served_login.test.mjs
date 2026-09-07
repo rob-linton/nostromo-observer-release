@@ -271,7 +271,7 @@ test('fonts.css self-hosts every Antonio 400-700 / Inter 400-600 weight the cons
     const hi = m[2] === undefined ? lo : Number(m[2]);
     return w >= lo && w <= hi;
   };
-  // The icon face is a separate, deliberate static file scoped by unicode-range to 12 symbol
+  // The icon face is a separate, deliberate static file scoped by unicode-range to the console's 32 symbol
   // codepoints; it must not be mistaken for the family's latin face.
   const isIconFace = (face) => /nostromo-flag-icons\.woff2/.test(face);
 
