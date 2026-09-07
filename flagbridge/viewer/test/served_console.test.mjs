@@ -163,11 +163,16 @@ test('§3.4: SETTINGS + LOG OUT live in the rail as pills 88/99; nav pills numbe
   assert.ok(/railsettings'\)\.addEventListener\('click', openSettings\)/.test(app), 'rail SETTINGS bound to openSettings');
   assert.ok(/raillogout'\)\.addEventListener\('click', doLogout\)/.test(app), 'rail LOG OUT bound to the logout handler');
   assert.ok(/\.cmdbar #settingsbtn,\[data-theme="lcars"\] \.cmdbar #logout\{display:none\}/.test(html), 'cmdbar copies hidden under LCARS only');
+  // REVERSED by operator directive 2026-09-07: "you can remove these UX items from the left
+  // sidepanel, they dont really do anything, and replace them with each ship that is docked". The
+  // four numbered anchors scrolled a page that already fits the window. Asserted as the inverse so
+  // they cannot creep back, and paired with the property that replaced them: the rail's entries
+  // come from DATA, which is the half a hand-written ship list would silently fail.
   const rail = html.slice(html.indexOf('<nav id="lcars-rail"'), html.indexOf('</nav>'));
-  const order = ['FLEET <span class="ix">01', 'INBOX <span class="ix">02', 'SHIP <span class="ix">03', 'DOCK <span class="ix">04'].map((s) => rail.indexOf(s));
-  assert.ok(order.every((i) => i >= 0), 'all four numbered nav pills present');
-  assert.ok(order[0] < order[1] && order[1] < order[2] && order[2] < order[3], 'ordered FLEET/INBOX/SHIP/DOCK');
-  assert.ok(/aria-label="Sections"/.test(html), 'rail is a labelled nav');
+  assert.ok(!/href="#(fleetview|questionsview|drillview|dockview)"/.test(rail), 'the four dead section anchors are gone from the rail');
+  assert.ok(/<div id="railships">/.test(rail), 'and the rail hosts the ship switcher instead');
+  assert.ok(/function renderRail\(ranked\)/.test(app) && /renderRail\(ranked\)/.test(app), 'which is built from the ranked fleet, not hand-written');
+  assert.ok(/aria-label="Ships"/.test(html), 'rail is a labelled nav');
 });
 
 test('§3.4b: the rail STOPS are reachable — SETTINGS 88 / LOG OUT 99 are never pushed below the fold', () => {

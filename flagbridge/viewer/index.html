@@ -521,6 +521,22 @@
     [data-theme="lcars"] .lc-pill{border:none;cursor:pointer;width:100%}
     [data-theme="lcars"] .lc-pill .ix{opacity:.7;font-size:11px;margin-left:auto}
     [data-theme="lcars"] .lc-pill.p4{background:var(--accent-4);color:var(--text-primary)}
+    /* the ship switcher: #railships is a column of the same pills, so it inherits the rail's look */
+    [data-theme="lcars"] #railships{display:flex;flex-direction:column;gap:7px;min-width:0}
+    [data-theme="lcars"] .lc-pill.railship{background:var(--accent-2);color:var(--on-accent)}
+    [data-theme="lcars"] .lc-pill#railhome{background:var(--accent)}
+    /* the SELECTED ship reads as selected — the rail is navigation now, so it has to say where you are */
+    [data-theme="lcars"] .lc-pill.sel{box-shadow:inset 0 0 0 2px var(--on-accent)}
+    /* a long callsign truncates rather than widening the rail or wrapping to two lines */
+    [data-theme="lcars"] .lc-pill .rn{min-width:0;overflow:hidden;text-overflow:ellipsis}
+    /* The unread badge, per RAIL entry. Deliberately the SAME idiom as #inboxcount — a stadium whose
+       min-width equals its height, so one digit is an exact circle and two grow sideways — because a
+       second badge style would be a second thing to keep in sync. The count is THIS SHIP's, never the
+       fleet total: a rail entry showing the fleet's number against one ship would be worse than no
+       badge, since the whole point is telling ships apart. `.ix` is dropped on a ship pill, so the
+       badge sits where the section index used to. */
+    [data-theme="lcars"] .lc-pill .railbadge{margin-left:auto;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--badge-red);color:#fff;font-size:11px;font-weight:700;line-height:1}
+    [data-theme="lcars"] .lc-pill .railbadge[hidden]{display:none}
     [data-theme="lcars"] .lc-pill.sel{outline:2px solid var(--edge-selected);outline-offset:2px}
     /* §3.4 principle 5: SETTINGS + LOG OUT live in the rail under LCARS — hide the cmdbar copies
        there ONLY (crt/light/dark have no rail and keep them in the cmdbar). */
@@ -1444,14 +1460,19 @@
     </div>
   </div>
 
-  <!-- LCARS elbow-frame scaffold — display:none for crt/light/dark; the body-grid turns these
-       on only under [data-theme="lcars"]. Rail links jump to the on-page sections. -->
-  <nav id="lcars-rail" aria-label="Sections">
+  <!-- LCARS elbow-frame scaffold — display:none for crt/light/dark; the body-grid turns these on
+       only under [data-theme="lcars"].
+       THE RAIL IS THE SHIP SWITCHER. Operator 2026-09-07: "you can remove these UX items from the
+       left sidepanel, they dont really do anything, and replace them with each ship that is docked
+       (with the Home at the top showing all ships in the overview panel)."
+       They were right that the four pills did nothing: FLEET / INBOX / SHIP / DOCK were anchors to
+       four sections of a page that already fits the window, so each one scrolled a few hundred
+       pixels at most. #railships is filled by renderRail() from the SAME ranked fleet the wall
+       draws, so a ship docking or leaving moves the rail with it — a hand-written list would look
+       identical on the day it was written and be wrong on the next one. -->
+  <nav id="lcars-rail" aria-label="Ships">
     <div class="lc-cap"></div>
-    <a class="lc-pill p1" href="#fleetview">FLEET <span class="ix">01</span></a>
-    <a class="lc-pill p2" href="#questionsview">INBOX <span class="ix">02</span></a>
-    <a class="lc-pill p1" href="#drillview">SHIP <span class="ix">03</span></a>
-    <a class="lc-pill p2" href="#dockview">DOCK <span class="ix">04</span></a>
+    <div id="railships"></div>
     <div class="lc-grow"></div>
     <!-- §3.4: SETTINGS + LOG OUT live in the rail under LCARS (mockup pills 88/99); the cmdbar
          copies are hidden there only. Bound in app.js to the same handlers. -->

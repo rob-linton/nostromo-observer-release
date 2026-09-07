@@ -116,7 +116,9 @@ red('(1) a visually-hidden <h1> names the console, and every block has one <h2>'
 // ===== (2) landmarks + live region ==============================================================
 
 test('(2a) the LCARS rail is a labelled <nav> (GREEN today — regression guard)', () => {
-  assert.ok(/<nav[^>]*aria-label="Sections"/.test(html), '<nav aria-label="Sections">');
+  // the rail stopped being a list of sections and became the ship switcher (operator 2026-09-07),
+  // so its label names ships now. The property under test is that the nav IS labelled, not the word.
+  assert.ok(/<nav[^>]*id="lcars-rail"[^>]*aria-label="[^"]+"/.test(html), 'the rail nav carries an aria-label');
 });
 
 red('(2b) <main> is labelled by a heading and the inbox <aside> is labelled', () => {

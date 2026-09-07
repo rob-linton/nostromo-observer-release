@@ -526,6 +526,7 @@ function renderFleet(data) {
         : '')
     : `<span class="chip"><span class="dot dark"></span><b>NO SHIPS DOCKED</b></span>`;
   document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
+  renderRail(ranked); // the rail IS the ship list, so it is drawn from the same ranked fleet
   // P2.1 (1)+(5): the sweep's ● ONLINE pill and the footer's ● ONLINE mirror the FLEET-online state
   // (distinct from #linkpill, which is this console's own link liveness)
   renderFleetOnline(ranked.length, online);
@@ -582,7 +583,7 @@ function renderFleet(data) {
         el.className = 'ship';
         el.dataset.ship = id;
         el.type = 'button';
-        el.addEventListener('click', () => selectShip(id));
+        el.addEventListener('click', () => { railView = id; selectShip(id); });
         rec = { hash: '', el };
         wallEls.set(id, rec);
       }
@@ -2435,6 +2436,77 @@ setDockPhase('idle');
 // when nothing can scroll), still smooth-scrolls when the page is tall, and mirrors the hash.
 // `.sel` also syncs to location.hash on load and on hashchange (a refresh at #dockview shows DOCK).
 const RAIL_ORDER = ['fleetview', 'questionsview', 'drillview', 'dockview'];
+
+// ============ THE RAIL IS THE SHIP SWITCHER ============
+// Operator 2026-09-07: "replace them with each ship that is docked (with the Home at the top showing
+// all ships in the overview panel). at least this gives a good quick way to see a ships bridge. You
+// could also all a red circle with the number of unread questions against the side bar items."
+//
+// Built from the SAME ranked fleet the wall draws, so a ship docking or leaving moves the rail with
+// it. The structure is rebuilt only when the ship SET changes and the badges are refreshed every
+// poll: re-rendering the whole rail on a 2s cadence would throw away keyboard focus mid-tab and
+// restart the pill transitions twice a second for a number that usually has not moved.
+let railShipSig = '';
+// HOME is a NAVIGATION state, not a selection state, and it has to be tracked separately because
+// the console AUTO-PICKS a ship whenever none is chosen (app.js:621) so the drill always has
+// something to show. A first attempt had HOME clear `selectedShip`; the very next poll picked a
+// ship again and the rail highlight jumped off HOME on its own. `railView` is 'home' or a ship id:
+// while it is a ship it simply FOLLOWS whatever is drilled, so clicking a wall card moves the rail
+// too, and only an explicit HOME click parks it.
+let railView = 'home';
+function renderRail(ranked) {
+  const host = document.getElementById('railships');
+  if (!host) return;
+  if (railView !== 'home') railView = selectedShip; // follow the drill unless parked on HOME
+  const sig = ranked.map((s) => `${s.instance_id}~${shipLabel(s)}`).join('|');
+  if (sig !== railShipSig) {
+    railShipSig = sig;
+    host.innerHTML =
+      `<button class="lc-pill" id="railhome" type="button" aria-label="Home — every ship in the overview">HOME <span class="ix">00</span></button>` +
+      ranked
+        .map(
+          (s) =>
+            `<button class="lc-pill railship" type="button" data-ship="${esc(s.instance_id)}" ` +
+            `aria-label="Open ${esc(shipLabel(s))}'s bridge"><span class="rn" title="${esc(shipLabel(s))}">${esc(shipLabel(s))}</span>` +
+            `<b class="railbadge" hidden>0</b></button>`,
+        )
+        .join('');
+  }
+  for (const b of host.querySelectorAll('.railship')) {
+    const s = ranked.find((x) => x.instance_id === b.dataset.ship);
+    const railBadgeEl = b.querySelector('.railbadge');
+    // THIS ship's open questions, never the fleet total. `null` means the console cannot READ this
+    // ship's inbox, which is not zero — it shows ? rather than a confident number, the same
+    // distinction the wall card and the sweep pill already keep.
+    const open = s && typeof s.openQuestions === 'number' ? s.openQuestions : null;
+    const unknown = !!s && inboxUnknown(s);
+    railBadgeEl.textContent = open == null || unknown ? '?' : open;
+    railBadgeEl.hidden = !unknown && !(open > 0);
+    railBadgeEl.title = unknown || open == null ? 'open question count unknown' : `${open} open question(s)`;
+    b.classList.toggle('sel', b.dataset.ship === railView);
+  }
+  const home = document.getElementById('railhome');
+  if (home) home.classList.toggle('sel', railView === 'home');
+}
+// Delegated: #railships is replaced whenever the fleet changes, so a bound listener would not survive.
+document.addEventListener('click', (ev) => {
+  const t = ev.target && ev.target.closest ? ev.target.closest('#railhome, #lcars-rail .railship') : null;
+  if (!t) return;
+  ev.preventDefault();
+  if (t.id === 'railhome') {
+    // HOME shows the OVERVIEW — "the Home at the top showing all ships in the overview panel". The
+    // drill keeps whatever ship it had; clearing it would only be undone by the next auto-pick.
+    railView = 'home';
+    if (railGo) railGo('#fleetview', true);
+    if (lastRanked) renderRail(lastRanked);
+    return;
+  }
+  // a ship entry SELECTS that ship's bridge — the point of the change, not another scroll
+  railView = t.dataset.ship;
+  selectShip(t.dataset.ship);
+  if (railGo) railGo('#drillview', true);
+  if (lastRanked) renderRail(lastRanked); // move the highlight NOW, not on the next poll
+});
 const REVEAL_MS = 1200;
 let railPickUntil = 0;
 let railGo = null; // set by initRail; the sweep's ⚑ INBOX pill reuses it
@@ -2485,6 +2557,9 @@ function initRail() {
   };
   syncHash(false);
   window.addEventListener('hashchange', () => syncHash(true));
+  // With the section anchors gone the spy has nothing to light — railGo still works (the sweep's
+  // INBOX pill uses it), so the rest of initRail stays.
+  if (!pills.length) return;
   if (!('IntersectionObserver' in window)) return;
   // scroll-spy for the tall case: the FIRST in-view section in reading order is current
   const inView = new Set();
