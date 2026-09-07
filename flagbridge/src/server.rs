@@ -2586,23 +2586,23 @@ async fn run_ship(
             } => {
                 let (label, screens) = {
                     let mut s = ship.lock().unwrap();
-                    // Resolve label + PTY-ness from the roster BEFORE touching activity (the
-                    // roster borrow must end before the &mut activity borrow).
-                    let (label, is_pty) = {
-                        let p = s.roster.iter().find(|p| p.id == pane.pane_id);
-                        (
-                            p.map(|p| p.label.clone())
-                                .filter(|l| !l.is_empty())
-                                .unwrap_or_else(|| pane.pane_id.clone()),
-                            // headless crew emit clean newline text; a PTY controller/XO emits
-                            // fullscreen-TUI redraws that need the cursor-aware derivation.
-                            p.map(|p| !p.headless).unwrap_or(false),
-                        )
-                    };
-                    if is_pty {
-                        s.activity.push_out_pty(&label, seq, &bytes);
+                    // Resolve the pane's display label AND whether it is HEADLESS from the live
+                    // roster. A headless pane's `out` is NDJSON stream-json, not terminal bytes —
+                    // route it through the headless projector so the feed shows readable lines,
+                    // not the raw `{"type":"result",...}` blob (S14). PTY panes are unchanged.
+                    let rp = s.roster.iter().find(|p| p.id == pane.pane_id);
+                    let label = rp
+                        .map(|p| p.label.clone())
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| pane.pane_id.clone());
+                    let headless = rp.map(|p| p.headless).unwrap_or(false);
+                    if headless {
+                        s.activity.push_headless_out(&label, seq, &bytes);
                     } else {
-                        s.activity.push_out(&label, seq, &bytes);
+                        // A PTY controller/XO emits fullscreen-TUI redraws (spinner + OSC title
+                        // animation); the cursor-aware derivation collapses them instead of
+                        // flooding the feed a line per frame and leaking the title text.
+                        s.activity.push_out_pty(&label, seq, &bytes);
                     }
                     (label, s.screens.clone())
                 };

@@ -40,10 +40,14 @@ pub struct ActivityLog {
     lines: VecDeque<ActivityLine>,
     bus: VecDeque<Value>,
     next_n: u64,
-    /// Per-PTY-pane virtual screen for the cursor-aware derivation. Headless panes emit
-    /// clean newline text and never touch this; a PTY/controller pane's cursor-addressed
-    /// redraws are folded here so an in-place spinner repaint does not append a feed line
-    /// per frame. Keyed by the pane's display label (same key as `push_out`).
+    /// Per-pane carry buffer for a HEADLESS pane's NDJSON `out`: an event can straddle two
+    /// `out` chunks, so bytes are accumulated here and only COMPLETE lines are parsed (mirrors
+    /// the bridge's per-pane streaming decoder). Keyed by the pane's display label.
+    ndj: HashMap<String, String>,
+    /// Per-PTY-pane virtual screen for the cursor-aware derivation (the controller/XO's
+    /// fullscreen-TUI redraws). Headless panes use `ndj` above; a PTY pane's cursor-
+    /// addressed redraws are folded here so an in-place spinner repaint does not append a
+    /// feed line per frame. Keyed by the pane's display label.
     pty: HashMap<String, PtyScreen>,
 }
 
@@ -81,42 +85,85 @@ impl ActivityLog {
         }
     }
 
+    /// Fold one decoded `out` chunk for a HEADLESS (stream-json) pane. Its `out` is NDJSON
+    /// events, not terminal bytes — so `push_out`'s line-split-and-strip would store the raw
+    /// `{"type":"result",...}` blob as an activity line (S14, the operator's bug). This parses
+    /// each COMPLETE event and stores the readable projection instead (ndjEventToLines /
+    /// render_transcript semantics): a `result` -> a compact "turn done · $cost · Ntok" line,
+    /// assistant text -> its text, tool_use -> a one-line label, init -> a short banner. Events
+    /// with no readable form (partials, rate-limit, unknown) are skipped, never dumped raw.
+    pub fn push_headless_out(&mut self, pane: &str, seq: u64, bytes: &[u8]) {
+        let chunk = String::from_utf8_lossy(bytes);
+        let mut ready: Vec<String> = Vec::new();
+        {
+            let buf = self.ndj.entry(pane.to_string()).or_default();
+            buf.push_str(&chunk);
+            while let Some(idx) = buf.find('\n') {
+                let line = buf[..idx].trim().to_string();
+                buf.replace_range(..=idx, "");
+                if !line.is_empty() {
+                    ready.push(line);
+                }
+            }
+            // Guard the carry buffer against an event so large (or a stream with no newline) that
+            // it would grow without bound; a real event line is well under this.
+            if buf.len() > 64 * 1024 {
+                buf.clear();
+            }
+        }
+        for line in ready {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue; // not valid JSON (a partial frame we could not reassemble) — skip
+            };
+            for text in headless_event_to_lines(&nostromo_headless::parse_event(&v)) {
+                self.push_clean(pane, seq, &text);
+            }
+        }
+    }
+
     /// Fold one decoded `out` chunk for a PTY/controller pane (`headless == false`).
     ///
     /// A PTY pane's `out` is not newline-delimited content — it is a fullscreen-TUI byte
     /// stream that redraws a fixed region in place (Claude Code's "working" spinner reprints
     /// its status line + cycles a glyph many times a second via cursor-up + carriage-return),
-    /// and sets the window title with OSC `ESC ] 0 ; … BEL`. The plain `push_out` split
+    /// and sets the window title with OSC `ESC ] 0 ; ... BEL`. The plain `push_out` split
     /// (`split(['\n','\r'])` + a CSI-only strip) turned every redraw frame into a NEW feed
-    /// line and leaked the OSC title text ("0;… Example documentation website") — captured
-    /// on the live controller (137 spinner reprints + 24 title-sets in one 25 s window →
+    /// line and leaked the OSC title text ("0;... Example documentation website") — captured
+    /// on the live controller (137 spinner reprints + 24 title-sets in one 25 s window ->
     /// 245 flood lines + 24 OSC leaks). This routes such panes through a small cursor-aware
     /// virtual screen so: (a) OSC/DCS are fully consumed and dropped; (b) an in-place redraw
     /// overwrites rather than appends — a line reaches the feed only when it SCROLLS off the
     /// bounded screen, so a spinning-but-not-progressing controller adds nothing; (c) a
     /// partial escape or UTF-8 sequence split across chunk boundaries is carried, not leaked.
     pub fn push_out_pty(&mut self, pane: &str, seq: u64, bytes: &[u8]) {
-        let screen = self.pty.entry(pane.to_string()).or_default();
-        let emitted = screen.feed(bytes);
+        let emitted = self.pty.entry(pane.to_string()).or_default().feed(bytes);
         for clean in emitted {
-            // `emitted` lines are already trimmed, non-empty and screen-deduped; apply the
-            // ring's own consecutive-duplicate suppression + cap, identical to `push_out`.
-            if let Some(last) = self.lines.back() {
-                if last.pane == pane && last.text == clean {
-                    continue;
-                }
+            self.push_clean(pane, seq, &clean);
+        }
+    }
+
+    /// Store one already-clean line with the same dedup + ring discipline `push_out` uses. A
+    /// separate helper (not a `push_out` edit) so the PTY path stays owned by its own function.
+    fn push_clean(&mut self, pane: &str, seq: u64, text: &str) {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(last) = self.lines.back() {
+            if last.pane == pane && last.text == clean {
+                return;
             }
-            let n = self.next_n;
-            self.next_n += 1;
-            self.lines.push_back(ActivityLine {
-                pane: pane.to_string(),
-                seq,
-                n,
-                text: clean,
-            });
-            while self.lines.len() > ACTIVITY_CAP {
-                self.lines.pop_front();
-            }
+        }
+        let n = self.next_n;
+        self.next_n += 1;
+        self.lines.push_back(ActivityLine {
+            pane: pane.to_string(),
+            seq,
+            n,
+            text: clean.to_string(),
+        });
+        while self.lines.len() > ACTIVITY_CAP {
+            self.lines.pop_front();
         }
     }
 
@@ -152,6 +199,75 @@ impl ActivityLog {
     /// Total bus events retained.
     pub fn bus_len(&self) -> usize {
         self.bus.len()
+    }
+}
+
+/// Strip ANSI/CSI escape sequences and remaining non-printable control chars, leaving a
+/// clean single line. A conservative allocation-light pass — not a terminal emulator.
+/// Project one parsed headless event to zero or more readable activity lines. Mirrors the
+/// bridge's `ndjEventToLines` / the headless crate's `render_transcript`, minus ANSI colour
+/// (the activity tail is plain text). The `result` line is the operator's requested compact
+/// shape: `turn done · $cost · Ntok` (or `turn FAILED …`), NOT the raw event object.
+fn headless_event_to_lines(ev: &nostromo_headless::HeadlessEvent) -> Vec<String> {
+    use nostromo_headless::HeadlessEvent as E;
+    match ev {
+        E::Init {
+            session_id, model, ..
+        } => {
+            let sid: String = session_id.chars().take(12).collect();
+            let model = if model.is_empty() {
+                "?"
+            } else {
+                model.as_str()
+            };
+            vec![format!("[init] session={sid} model={model}")]
+        }
+        E::Assistant {
+            text, tool_uses, ..
+        } => {
+            let mut out = Vec::new();
+            let t = text.trim();
+            if !t.is_empty() {
+                out.push(format!("\u{25b8} {t}"));
+            }
+            for tn in tool_uses {
+                out.push(format!("\u{2699} {tn}"));
+            }
+            out
+        }
+        E::User { .. } => vec!["\u{21b3} tool_result".to_string()],
+        E::Result {
+            is_error,
+            cost_usd,
+            raw,
+            ..
+        } => {
+            // Tokens the turn touched, summed from the result event's `usage` (each field
+            // optional; a turn that reports none reads as "0 tok" rather than lying).
+            let toks = raw
+                .get("usage")
+                .map(|u| {
+                    [
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                    ]
+                    .iter()
+                    .filter_map(|k| u.get(*k).and_then(Value::as_u64))
+                    .sum::<u64>()
+                })
+                .unwrap_or(0);
+            let head = if *is_error {
+                "turn FAILED"
+            } else {
+                "turn done"
+            };
+            vec![format!("{head} \u{b7} ${cost_usd:.4} \u{b7} {toks} tok")]
+        }
+        // Partial deltas, rate-limit/usage events and unknown types are transcript noise — the
+        // bridge skips them too. Never dumped raw.
+        E::Delta { .. } | E::RateLimit { .. } | E::Other { .. } => Vec::new(),
     }
 }
 
@@ -390,8 +506,6 @@ impl PtyScreen {
     }
 }
 
-/// Strip ANSI/CSI escape sequences and remaining non-printable control chars, leaving a
-/// clean single line. A conservative allocation-light pass — not a terminal emulator.
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -510,6 +624,126 @@ mod tests {
     }
 
     #[test]
+    fn s14_a_real_headless_result_event_becomes_a_compact_line_not_raw_json() {
+        // A REAL captured Claude Code stream-json `result` event, as the operator saw it in
+        // Image #54: `type` is NOT the first key, and it carries duration/usage/modelUsage.
+        let result_event = concat!(
+            r#"{"duration_api_ms":8123,"stop_reason":"end_turn","type":"result","subtype":"success","#,
+            r#""is_error":false,"num_turns":4,"session_id":"abc123def456ghi","total_cost_usd":0.0187,"#,
+            r#""result":"FLAGXO OK","usage":{"input_tokens":1200,"output_tokens":340,"cache_read_input_tokens":8800},"#,
+            r#""modelUsage":{"claude-opus-4":{"inputTokens":1200}}}"#,
+            "\n",
+        );
+
+        // RED — the PTY path (`push_out`) stores the event VERBATIM as an activity line: the raw
+        // JSON blob the operator photographed. This documents the bug this change fixes.
+        let mut pty = ActivityLog::default();
+        pty.push_out("crew-1", 1, result_event.as_bytes());
+        let raw_rows = pty.recent_activity(10);
+        assert_eq!(
+            raw_rows.len(),
+            1,
+            "the PTY path keeps the whole event as one line"
+        );
+        let raw_text = raw_rows[0]["text"].as_str().unwrap();
+        assert!(
+            raw_text.contains(r#""type":"result""#) && raw_text.contains("total_cost_usd"),
+            "RED: through push_out the feed shows the RAW JSON blob: {raw_text}"
+        );
+
+        // GREEN — the HEADLESS path projects it to the operator's compact line.
+        let mut hl = ActivityLog::default();
+        hl.push_headless_out("crew-1", 1, result_event.as_bytes());
+        let rows = hl.recent_activity(10);
+        assert_eq!(rows.len(), 1, "one readable line, not the raw object");
+        let text = rows[0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains('{') && !text.contains("total_cost_usd"),
+            "GREEN: no raw JSON survives to the feed: {text}"
+        );
+        assert!(
+            text.starts_with("turn done"),
+            "compact 'turn done' head: {text}"
+        );
+        assert!(text.contains("$0.0187"), "carries the cost: {text}");
+        // 1200 + 340 + 8800 = 10340 tokens summed from usage
+        assert!(text.contains("10340 tok"), "sums usage tokens: {text}");
+    }
+
+    #[test]
+    fn s14_assistant_tool_and_init_events_project_to_readable_lines() {
+        let mut log = ActivityLog::default();
+        let stream = concat!(
+            r#"{"type":"system","subtype":"init","session_id":"sess987654321zzz","model":"claude-opus-4"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Rebasing onto main"},{"type":"tool_use","name":"Bash"}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"delta":{"text":"partial"}}}"#,
+            "\n",
+        );
+        log.push_headless_out("crew-2", 7, stream.as_bytes());
+        let rows: Vec<String> = log
+            .recent_activity(20)
+            .into_iter()
+            .map(|r| r["text"].as_str().unwrap().to_string())
+            .collect();
+        // init banner, assistant text, tool label, tool_result — the stream_event is skipped, and
+        // no line is raw JSON.
+        assert!(
+            rows.iter()
+                .any(|t| t.starts_with("[init] session=sess98765432 ")
+                    && t.contains("model=claude-opus-4")),
+            "init banner: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|t| t.contains("Rebasing onto main")),
+            "assistant text: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|t| t.contains("Bash")),
+            "tool label: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|t| t.contains("tool_result")),
+            "tool_result: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|t| !t.contains(r#""type":"#)),
+            "no raw JSON in any line: {rows:?}"
+        );
+        assert_eq!(
+            rows.len(),
+            4,
+            "the stream_event partial is skipped, not dumped: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn s14_a_headless_event_split_across_two_chunks_is_reassembled() {
+        // The `result` event arrives in TWO `out` chunks (straddles the boundary). The carry
+        // buffer must reassemble it into one readable line, not drop it or emit two raw halves.
+        let mut log = ActivityLog::default();
+        let a = r#"{"type":"result","is_error":false,"total_cost_usd":0.5,"usage":{"inpu"#;
+        let b = concat!(r#"t_tokens":10,"output_tokens":5}}"#, "\n");
+        log.push_headless_out("crew-3", 1, a.as_bytes());
+        assert_eq!(
+            log.activity_len(),
+            0,
+            "no line until the event line is complete"
+        );
+        log.push_headless_out("crew-3", 2, b.as_bytes());
+        let rows = log.recent_activity(10);
+        assert_eq!(rows.len(), 1, "one line once reassembled: {rows:?}");
+        let text = rows[0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("turn done") && text.contains("$0.5000") && text.contains("15 tok"),
+            "reassembled compact line: {text}"
+        );
+    }
+
+    #[test]
     fn recent_activity_limit_returns_the_tail() {
         let mut log = ActivityLog::default();
         for i in 0..10 {
@@ -552,10 +786,7 @@ mod tests {
             "the old derivation floods (got {} lines)",
             old_lines.len()
         );
-        assert!(
-            old_osc > 0,
-            "the old derivation leaks OSC title text (got {old_osc})"
-        );
+        assert!(old_osc > 0, "the old derivation leaks OSC title text (got {old_osc})");
 
         // GREEN: the cursor-aware PTY derivation neither floods nor leaks.
         let mut new = ActivityLog::default();
@@ -567,12 +798,7 @@ mod tests {
             .count();
         let new_think = new_lines
             .iter()
-            .filter(|l| {
-                l["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("thinking with xhigh effort")
-            })
+            .filter(|l| l["text"].as_str().unwrap_or("").contains("thinking with xhigh effort"))
             .count();
         assert_eq!(new_osc, 0, "pty derivation must not leak OSC title text");
         assert!(
@@ -596,11 +822,7 @@ mod tests {
         }
         log.push_out_pty("ctl", 1, &real);
         let lines = log.recent_activity(100_000);
-        assert!(
-            lines.len() >= 10,
-            "real content must emit (got {})",
-            lines.len()
-        );
+        assert!(lines.len() >= 10, "real content must emit (got {})", lines.len());
         assert_eq!(lines[0]["text"], "progress line 0");
 
         // CR + erase-line (the real spinner idiom) overwrites to the FINAL content.
@@ -621,8 +843,7 @@ mod tests {
         }
         let l3 = log3.recent_activity(100_000);
         assert!(
-            l3.iter()
-                .all(|l| !l["text"].as_str().unwrap().contains("1m")),
+            l3.iter().all(|l| !l["text"].as_str().unwrap().contains("1m")),
             "a split CSI must not leak '1m' as text"
         );
         assert!(
