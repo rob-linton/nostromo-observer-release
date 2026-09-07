@@ -28,6 +28,12 @@
       --text-primary:#cfe; --text-secondary:#8fb; --text-tertiary:#6a9a7f; --text-ghost:#4a6a54;
       --accent:#2a3; --on-accent:#0b0f0b;
       --ok:#9f9; --warn:#fd8; --crit:#f99; --offline:#6a9a7f;
+      /* The unread badge ground. Its OWN token, not --crit: --crit is a FOREGROUND colour in
+         every theme (#f99 / #e77 / #CC6666 / #a33) and white on the three lightest of those
+         fails WCAG AA outright, so reusing it would have produced a badge nobody with low
+         vision could read. One red across all four themes on purpose — an unread count is a
+         signal the eye learns, not a per-theme decoration. White on it measures 5.5:1. */
+      --badge-red:#c62828;
       --ok-soft:#0f2c1a; --warn-soft:#3a2f10; --crit-soft:#3a1414;
       --focus-ring:#2a3;
       /* The DATA face, for every theme that does not override it. Defined here rather than only
@@ -112,6 +118,22 @@
        behind is a SOLID badge with a number; one we cannot is HOLLOW with a '?' — different
        fill, different border, different glyph, so the two differ at a glance in every theme. */
     .qbadge.unknown{background:transparent;color:var(--warn);border:1px dashed var(--warn);padding:0 5px}
+    /* OPERATOR 2026-09-07: "Show the number of unread messages in the inbox a a red circle with
+       the number in white inside". It was a bare <b class="tnum"> — the right number, carrying no
+       signal at all: transparent ground, border-radius 0, the pill's own pink text.
+       A STADIUM whose min-width equals its height, not border-radius:50%. At one digit — the
+       overwhelmingly common case — min-width and height are both 18px so it renders an exact
+       CIRCLE; at two or three digits the padding lets it grow sideways instead of clipping the
+       number or squashing it into an ellipse. 50% on a box that must sometimes hold "12" gives an
+       oval, which is a worse answer to "a red circle" than a stadium that is circular whenever it
+       can be. */
+    #inboxcount{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--badge-red);color:#fff;font-size:11px;font-weight:700;line-height:1}
+    /* UNKNOWN must not be a red badge with amber digits. `#inboxpill.unknown .tnum` below sets the
+       number amber when the console cannot read every ship's inbox, and at (1,2,0) it outranks a
+       bare #inboxcount — so the badge would have rendered amber-on-red, the worst contrast on the
+       bar. Unknown gets its own amber ground with dark digits: still a badge, visibly NOT the
+       confident red, and legible. */
+    #inboxpill.unknown #inboxcount{background:var(--warn);color:#141018}
     #inboxpill.unknown{border-color:var(--warn);color:var(--warn)}
     #inboxpill.unknown .tnum{color:var(--warn)}
     .spacer{flex:1}
@@ -1124,7 +1146,9 @@
     /* phone floor for the mockup-scaled fidelity type (the served test proves every sub-12px base
        rule after the first ≤700 block is re-floored here) */
     @media (max-width:700px){
-      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy{font-size:12px}
+      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount{font-size:12px}
+      /* the badge grows with its digits at the phone floor, so the circle stays a circle */
+      #inboxcount{min-width:20px;height:20px}
     }
     /* P2 phone tier for the welcome hero (after everything else in the cascade; all ≥12px) */
     @media (max-width:700px){
