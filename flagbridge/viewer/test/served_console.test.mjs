@@ -718,6 +718,38 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   assert.ok(/\['1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n'\]/.test(app), 'S10: quick keys 1-9, y, n');
 });
 
+// §9.8-adjacent (operator 2026-09-07): the remote ACCOUNTS/USAGE panel, per ship — the console
+// analogue of the term's NOSTROMO-LINK panel. PR1 is DISPLAY ONLY: the bars/marker/mode/badges
+// render from the ship's already-polled /api/usage; the ACTIVATE / AUTO<->MANUAL / ENABLED
+// controls are PR2. These pins are the regression guard for the data path + the render wiring.
+test('ACCOUNTS/USAGE panel (PR1 display): per-account 5h+7d bars, reset countdowns, active marker, AUTO/MANUAL + ENABLED, wired into the drill cascade', () => {
+  // the panel builder exists and reads the ship's usage (accounts + autoswap), and it is actually
+  // wired into renderCascade beside the bus meter (not a dead function)
+  assert.ok(/function accountsCascadeHtml\(usage\)/.test(app), 'the ACCOUNTS panel builder exists');
+  assert.ok(/accountsCascadeHtml\(ship\.usage\)/.test(app), 'renderCascade renders the ACCOUNTS panel from ship.usage');
+  const fn = app.slice(app.indexOf('function accountsCascadeHtml(usage)'), app.indexOf('function renderCascade(ship)'));
+  assert.ok(fn.length > 200, 'non-vacuity: the builder body was found');
+  // per-account fields the bridge serves (derived numbers only): the panel must consume them
+  assert.ok(/Array\.isArray\(u\.accounts\)/.test(fn) && /u\.autoswap === true/.test(fn), 'reads the per-account array + the autoswap mode');
+  assert.ok(/a\.is_active/.test(fn) && /a\.auto_enabled/.test(fn) && /a\.label/.test(fn), 'reads is_active (marker), auto_enabled (ENABLED), label');
+  // AUTO (armed) vs MANUAL (safe) mode indicator + ENABLED/DISABLED auto-eligibility
+  assert.ok(/\? 'AUTO' : 'MANUAL'/.test(fn) && /acct-mode/.test(fn), 'the AUTO/MANUAL mode indicator');
+  assert.ok(/\? 'ENABLED' : 'DISABLED'/.test(fn) && /acct-badge/.test(fn), 'the ENABLED/DISABLED auto-eligibility badge');
+  // both usage windows, each a CSS-drawn bar (NOT text block glyphs — font-coverage) + % + reset
+  assert.ok(/usageBarRow\('5h', a && a\.five_hour\)/.test(fn) && /usageBarRow\('7d', a && a\.seven_day\)/.test(fn), 'both 5h and 7d windows render');
+  assert.ok(/function usageBarRow\(tag, w\)/.test(app) && /class="acct-track"/.test(app) && /width:\$\{v\}%/.test(app), 'the bar is a CSS track+fill, width = utilization%');
+  assert.ok(/function usageCountdown\(ms\)/.test(app) && /a\.five_hour[\s\S]{0,60}resets_at_ms|w && w\.resets_at_ms/.test(app), 'a live reset countdown from resets_at_ms');
+  // the active-account marker uses a COVERED glyph (● / ·), never the term's uncovered ◉
+  assert.ok(/on \? '●' : '·'/.test(fn), 'active marker is the covered ● / · pair');
+  // PR1 is DISPLAY ONLY — no ACTIVATE control button yet (that is PR2)
+  assert.ok(!/ACTIVATE/.test(fn), 'PR1 renders no ACTIVATE control (display-only; controls are PR2)');
+  // the tier thresholds match the term panel: >=90 crit, >=70 warn, else ok
+  assert.ok(/util >= 90 \? 'crit' : util >= 70 \? 'warn' : 'ok'/.test(app), 'bar colour tiers: >=90 crit, >=70 warn, else ok');
+  // the per-tile wall bar now derives from the ACTIVE account too (the legacy top-level
+  // five_hour_pct is never emitted by the bridge, so the old per-tile bar was permanently empty)
+  assert.ok(/let active = null;[\s\S]{0,120}a\.is_active/.test(app) && /active\.five_hour/.test(app), 'shipUsage derives the per-tile bar from the active account');
+});
+
 test('P2.1 mockup fidelity: sweep pills · segmented meter · card anatomy · drill cascade · footer STARDATE/ONLINE · ANSWER ALL', () => {
   // (1) sweep pills
   assert.ok(/id="themetoggle"/.test(html) && /id="themename"/.test(html) && /function cycleTheme\(\)/.test(app) && /getElementById\('themetoggle'\)\.addEventListener\('click', cycleTheme\)/.test(app), '◱ THEME cycles + shows the current name');

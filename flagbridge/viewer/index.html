@@ -1157,6 +1157,39 @@
     .barmeter .bg i.on{background:var(--accent)}
     [data-theme="lcars"] .barmeter .bg i.on{background:var(--accent-2)}
     .barmeter .lb{font-size:10px;color:var(--text-secondary);white-space:nowrap;flex:none}
+    /* ACCOUNTS / USAGE panel (per ship) — operator 2026-09-07: the remote analogue of the term's
+       NOSTROMO-LINK ACCOUNTS panel. Themed via the shared colour tokens so it reads under
+       LCARS/CRT/light/dark; the usage bars are CSS-drawn track+fill (not text glyphs, which the
+       font-coverage gate forbids). Display-only (PR1) — no control buttons yet; those
+       (ACTIVATE / AUTO<->MANUAL / ENABLED) are PR2 and gate behind CONTROL scope + ARM-CONTROL. */
+    .casc-h.acct-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .acct-mode{font-size:9px;font-weight:700;letter-spacing:.06em;padding:1px 7px;border:1px solid;border-radius:999px;white-space:nowrap;flex:none}
+    .acct-mode.auto{color:var(--warn);border-color:var(--warn)}
+    .acct-mode.manual{color:var(--ok);border-color:var(--ok)}
+    .acct-advise{font-size:10.5px;color:var(--crit);padding:1px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .acct-row{padding:3px 4px 4px;border-top:1px dotted var(--edge);min-width:0}
+    .acct-row:first-of-type{border-top:none}
+    .acct-row.active{background:var(--surface-raised);border-radius:4px}
+    .acct-id{display:flex;align-items:center;gap:6px;min-width:0}
+    .acct-mark{color:var(--text-ghost);flex:none;font-size:11px}
+    .acct-mark.on{color:var(--text-primary)}
+    .acct-label{flex:1;min-width:0;font-size:11px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .acct-row.active .acct-label{color:var(--text-primary)}
+    .acct-chip{font-size:9px;letter-spacing:.04em;white-space:nowrap;flex:none}
+    .acct-chip.crit{color:var(--crit)} .acct-chip.warn{color:var(--warn)}
+    .acct-badge{font-size:8.5px;font-weight:700;letter-spacing:.05em;padding:1px 6px;border:1px solid;border-radius:999px;white-space:nowrap;flex:none}
+    .acct-badge.en{color:var(--ok);border-color:var(--ok)}
+    .acct-badge.dis{color:var(--text-ghost);border-color:var(--text-ghost)}
+    .acct-bar{display:flex;align-items:center;gap:6px;font-family:var(--font-data,ui-monospace,monospace);font-size:10.5px;padding:1px 0 1px 14px;min-width:0}
+    .acct-tag{color:var(--text-tertiary);flex:none;width:16px}
+    .acct-track{flex:1;height:7px;min-width:0;background:var(--surface);border-radius:2px;overflow:hidden}
+    .acct-track i{display:block;height:100%;border-radius:2px}
+    .acct-bar.t-ok .acct-track i{background:var(--ok)}
+    .acct-bar.t-warn .acct-track i{background:var(--warn)}
+    .acct-bar.t-crit .acct-track i{background:var(--crit)}
+    .acct-pct{color:var(--text-secondary);flex:none}
+    .acct-reset{color:var(--text-tertiary);flex:none;white-space:nowrap}
+    [data-theme="lcars"] .casc-h.acct-head{font-family:var(--font-display);color:var(--accent-3)}
     /* OPERATOR 2026-09-07: "the traffic widget is way too long and causing the ship bridge window
        to scroll". TRAFFIC is append-only — every bus event adds a row and nothing ever removes one
        — and this rule bounded nothing, so the widget's height was however many events the ship had
@@ -1620,7 +1653,7 @@
     /* phone floor for the mockup-scaled fidelity type (the served test proves every sub-12px base
        rule after the first ≤700 block is re-floored here) */
     @media (max-width:700px){
-      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount,.ship .tilemode{font-size:12px}
+      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount,.ship .tilemode,.acct-mode,.acct-advise,.acct-mark,.acct-label,.acct-chip,.acct-badge,.acct-bar{font-size:12px}
       /* SIMPLE view sub-tile text has its own 9px floor for the glance; do not 12px-floor it */
       /* the badge grows with its digits at the phone floor, so the circle stays a circle */
       #inboxcount{min-width:20px;height:20px}

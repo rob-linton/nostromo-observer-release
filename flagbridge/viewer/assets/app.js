@@ -690,6 +690,101 @@ function busTs(ev) {
   }
   return null;
 }
+// ============ ACCOUNTS / USAGE (per ship) ============
+// Operator 2026-09-07: bring the WHOLE local NOSTROMO-LINK ACCOUNTS/USAGE panel to the remote
+// console, per ship. The ship's bridge `/api/usage` -> UsageView already carries
+// {autoswap, accounts:[...]} — derived numbers only (H10 strips the account uuid + email); the
+// panel renders each account's 5h+7d bars + % + reset countdowns + the active marker + the
+// AUTO/MANUAL mode + ENABLED/DISABLED auto-eligibility. This is the DISPLAY half (PR1): read-only.
+// The ACTIVATE / AUTO<->MANUAL / ENABLED controls are PR2 — they proxy to the ship's broker
+// POST /usage/{swap,autoswap} and gate behind the console CONTROL scope + ARM-CONTROL.
+function usageTier(util) { return util >= 90 ? 'crit' : util >= 70 ? 'warn' : 'ok'; }
+// "time until reset" from an epoch-ms instant, matching the term panel's _countdown: d/h/m
+// granularity, 'now' at/after the boundary. Re-rendered every 2 s poll, so it counts down live.
+function usageCountdown(ms) {
+  if (typeof ms !== 'number') return '';
+  const rem = ms - Date.now();
+  if (rem <= 0) return 'now';
+  const mins = Math.floor(rem / 60000);
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const mm = mins % 60;
+  if (d > 0) return `${d}d${h}h`;
+  if (h > 0) return `${h}h${mm}m`;
+  return `${mm}m`;
+}
+function usageBarRow(tag, w) {
+  const util = Math.max(0, Math.min(100, Number(w && w.utilization) || 0));
+  const v = Math.round(util);
+  const pct = String(v).padStart(3, ' ');
+  const reset = usageCountdown(w && w.resets_at_ms);
+  // A CSS-drawn track+fill (the console's own bar idiom — .utrack / .barmeter), NOT the term's
+  // filled/empty text cells: those block codepoints fall outside every @font-face unicode-range
+  // and would force a janky mid-string system-font substitution (the font_coverage gate).
+  return `<div class="acct-bar t-${usageTier(util)}"><span class="acct-tag">${tag}</span>` +
+    `<span class="acct-track" role="img" aria-label="${tag} ${v}% used"><i style="width:${v}%"></i></span>` +
+    `<span class="acct-pct tnum">${esc(pct)}%</span>` +
+    `<span class="acct-reset tnum">${esc(reset)}</span></div>`;
+}
+// An object map, NOT a switch — a switch's per-state labels here would sit BEFORE the docking
+// state machine in app.js and hijack the served-console dock test's string-search slice boundary
+// (it locates the dock error state by a raw substring scan). `fresh`/unknown shows no chip.
+const USAGE_STATE_CHIPS = {
+  needs_login: `<span class="acct-chip crit" title="the refresh token is dead — this account needs a re-login">LOGIN?</span>`,
+  stale: `<span class="acct-chip warn" title="last fetch failed — showing last-known">~stale</span>`,
+  error: `<span class="acct-chip crit" title="the last usage fetch errored — showing last-known">!err</span>`,
+};
+function usageStateChip(state) {
+  return USAGE_STATE_CHIPS[state] || '';
+}
+function accountsCascadeHtml(usage) {
+  const u = usage && typeof usage === 'object' ? usage : {};
+  const accounts = Array.isArray(u.accounts) ? u.accounts : [];
+  const autoswap = u.autoswap === true;
+  // AUTO (amber, armed — will swap on its own) vs MANUAL (calm, safe default) — same colour
+  // sense as the term panel. Display-only in PR1 (the toggle is PR2).
+  const modeCls = autoswap ? 'auto' : 'manual';
+  const modeLab = autoswap ? 'AUTO' : 'MANUAL';
+  const head =
+    `<div class="casc-h acct-head">Accounts` +
+    `<span class="acct-mode ${modeCls}" title="${autoswap ? 'AUTO — this ship swaps accounts on its own when one caps' : 'MANUAL — no automatic account swap'}">${modeLab}</span></div>`;
+  if (!accounts.length) {
+    return head + `<div class="feedempty">not reported by this ship yet</div>`;
+  }
+  let active = null;
+  for (const a of accounts) if (a && a.is_active) active = a;
+  const activeUtil = active
+    ? Math.max(Number(active.five_hour && active.five_hour.utilization) || 0,
+               Number(active.seven_day && active.seven_day.utilization) || 0)
+    : 0;
+  const advise = active && activeUtil >= 90 && !autoswap
+    ? `<div class="acct-advise">! active ${Math.round(activeUtil)}% — near cap</div>`
+    : '';
+  const rows = accounts
+    .map((a) => {
+      const on = !!(a && a.is_active);
+      // ● (active) / · (inactive) — both inside the shipped icon font's unicode-range, unlike the
+      // term's ◉ (U+25C9, uncovered). ● is the console's own live/active dot vocabulary.
+      const marker = on ? '●' : '·';
+      const label = (a && a.label) || '(account)';
+      const enabled = !!(a && a.auto_enabled);
+      const enCls = enabled ? 'en' : 'dis';
+      const enLab = enabled ? 'ENABLED' : 'DISABLED';
+      return (
+        `<div class="acct-row${on ? ' active' : ''}">` +
+        `<div class="acct-id"><span class="acct-mark${on ? ' on' : ''}">${marker}</span>` +
+        `<span class="acct-label" title="${esc(label)}">${esc(label)}</span>` +
+        usageStateChip(a && a.state) +
+        `<span class="acct-badge ${enCls}" title="${enabled ? 'eligible for auto-swap' : 'excluded from auto-swap target selection'}">${enLab}</span>` +
+        `</div>` +
+        usageBarRow('5h', a && a.five_hour) +
+        usageBarRow('7d', a && a.seven_day) +
+        `</div>`
+      );
+    })
+    .join('');
+  return head + advise + rows;
+}
 function renderCascade(ship) {
   const el = document.getElementById('drillcascade');
   if (!el) return;
@@ -735,6 +830,7 @@ function renderCascade(ship) {
     `<div class="casc-h">Roster · ${lastRanked.length} node${lastRanked.length === 1 ? '' : 's'}</div>${rows || '<div class="feedempty">no ships docked</div>'}` +
     slotsHtml +
     `<div class="casc-h">Bus throughput</div><div class="barmeter" role="img" aria-label="${perHour} bus events in the last hour"><div class="bg">${segs}</div><span class="lb tnum">${String(perHour).padStart(2, '0')}/h</span></div>` +
+    accountsCascadeHtml(ship.usage) +
     `<div class="casc-h">Traffic</div><div class="tlog">${tlog}</div>`;
   if (html !== cascadeHash) {
     el.innerHTML = html;
@@ -3191,6 +3287,17 @@ async function buildZoomControl(el, z) {
 function shipUsage(s) {
   const u = (s && s.usage) || s || {};
   const n = (x) => (typeof x === 'number' ? x : null);
+  // Prefer the ACTIVE account's derived windows. The bridge's /api/usage serves per-account
+  // data and NEVER emits the legacy top-level five_hour_pct/weekly_pct, so without this the
+  // per-tile bar was permanently empty; the ACCOUNTS panel data now lights it up too. Fall
+  // back to the legacy fields if a ship ever supplies them.
+  const accts = Array.isArray(u.accounts) ? u.accounts : [];
+  let active = null;
+  for (const a of accts) if (a && a.is_active) active = a;
+  if (active) {
+    const w = (x) => (x && typeof x.utilization === 'number' ? Math.round(x.utilization) : null);
+    return { five: w(active.five_hour), week: w(active.seven_day) };
+  }
   return { five: n(u.five_hour_pct), week: n(u.weekly_pct) };
 }
 function shipUsageHtml(s) {

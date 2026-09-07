@@ -215,7 +215,53 @@ pub struct ClientInfo {
     pub since_ms: i64,
 }
 
+/// One Max-usage window (5h or 7d) as the ship's bridge serves it: a percent
+/// utilization (0..100) and, when known, the epoch-ms instant it resets. Mirrors
+/// the broker's `UsageWindow` after the bridge's derive-only projection.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountWindowView {
+    #[serde(default)]
+    pub utilization: f64,
+    #[serde(default)]
+    pub resets_at_ms: Option<i64>,
+}
+
+/// One account's derived usage row, exactly as the ship's bridge `/api/usage`
+/// serves it (H10: the bridge strips `account_key` + `email` before this reaches
+/// the console, so neither is present here). This is the per-account row the
+/// ACCOUNTS panel renders — the remote analogue of the term's NOSTROMO-LINK panel.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountUsageView {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub five_hour: AccountWindowView,
+    #[serde(default)]
+    pub seven_day: AccountWindowView,
+    #[serde(default)]
+    pub subscription_type: Option<String>,
+    /// The account currently in the ship's live credentials file (the active marker).
+    #[serde(default)]
+    pub is_active: bool,
+    /// Auto-swap eligibility (positive sense): false = excluded from auto target
+    /// selection (a manual ACTIVATE still works). Rendered as ENABLED/DISABLED.
+    #[serde(default)]
+    pub auto_enabled: bool,
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+    /// `fresh` / `stale` / `error` / `needs_login` (snake_case from the broker's
+    /// `UsageState`). Kept as a string — the console only branches on it for a chip.
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
 /// Derived numbers only — the console never holds a ship's usage-vault tokens (§9.8).
+///
+/// The first three fields are the legacy per-tile summary (kept for the wall tile's
+/// 5h/wk bar; the bridge does not emit them, so they stay `None` and the frontend
+/// derives the per-tile bar from the active account instead). `autoswap` + `accounts`
+/// are the full per-account panel data the bridge's `derive_usage` already serves —
+/// previously discarded here, now captured so the ACCOUNTS panel can render it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageView {
     #[serde(default)]
@@ -224,6 +270,14 @@ pub struct UsageView {
     pub weekly_pct: Option<i64>,
     #[serde(default)]
     pub resets_at: Option<String>,
+    /// Fleet-wide auto-swap mode for this ship (AUTO vs MANUAL). `None` until the
+    /// bridge has answered once.
+    #[serde(default)]
+    pub autoswap: Option<bool>,
+    /// Per-account usage rows (active first is not guaranteed — the frontend marks
+    /// the active one). Empty until the ship's broker has answered `/usage`.
+    #[serde(default)]
+    pub accounts: Vec<AccountUsageView>,
 }
 
 /// Link health of a ship (§9.4.3). Not reported by the ship — derived on the
@@ -252,4 +306,86 @@ pub enum UnpairReason {
     Revoked,
     Expired,
     PinMismatch,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The load-bearing PR1 data path: the console's `UsageView` must capture the FULL per-account
+    /// array the ship's bridge `derive_usage` serves (previously discarded — only the never-emitted
+    /// top-level pct fields were read, so the ACCOUNTS panel had no data). This fixture is exactly
+    /// the shape `bridge/src/main.rs::derive_usage` emits: `{autoswap, accounts:[…]}`, derived
+    /// numbers only (no `account_key` / `email`).
+    #[test]
+    fn usage_view_captures_the_bridge_per_account_shape() {
+        let bridge_json = serde_json::json!({
+            "autoswap": true,
+            "accounts": [
+                {
+                    "label": "primary",
+                    "five_hour": { "utilization": 42.0, "resets_at_ms": 1_700_000_000_000_i64 },
+                    "seven_day": { "utilization": 71.5, "resets_at_ms": 1_700_500_000_000_i64 },
+                    "subscription_type": "max_20x",
+                    "is_active": true,
+                    "auto_enabled": true,
+                    "updated_at_ms": 1_699_999_000_000_i64,
+                    "state": "fresh"
+                },
+                {
+                    "label": "backup",
+                    "five_hour": { "utilization": 0.0, "resets_at_ms": null },
+                    "seven_day": { "utilization": 0.0, "resets_at_ms": null },
+                    "subscription_type": "max_5x",
+                    "is_active": false,
+                    "auto_enabled": false,
+                    "updated_at_ms": 1_699_998_000_000_i64,
+                    "state": "needs_login"
+                }
+            ]
+        });
+
+        let uv: UsageView =
+            serde_json::from_value(bridge_json).expect("deserialize bridge /api/usage");
+        assert_eq!(uv.autoswap, Some(true));
+        assert_eq!(uv.accounts.len(), 2);
+
+        let a = &uv.accounts[0];
+        assert_eq!(a.label.as_deref(), Some("primary"));
+        assert_eq!(a.five_hour.utilization, 42.0);
+        assert_eq!(a.five_hour.resets_at_ms, Some(1_700_000_000_000));
+        assert_eq!(a.seven_day.utilization, 71.5);
+        assert!(a.is_active);
+        assert!(a.auto_enabled);
+        assert_eq!(a.state.as_deref(), Some("fresh"));
+
+        let b = &uv.accounts[1];
+        assert!(!b.is_active);
+        assert!(!b.auto_enabled);
+        assert_eq!(b.state.as_deref(), Some("needs_login"));
+        assert_eq!(b.five_hour.resets_at_ms, None);
+
+        // and it re-serializes those fields onward to the console frontend (the drill reads
+        // `ship.usage.accounts` / `.autoswap`).
+        let back = serde_json::to_value(&uv).unwrap();
+        assert_eq!(back["autoswap"], serde_json::json!(true));
+        assert_eq!(back["accounts"][0]["is_active"], serde_json::json!(true));
+        assert_eq!(
+            back["accounts"][1]["state"],
+            serde_json::json!("needs_login")
+        );
+    }
+
+    /// The legacy per-tile summary stays absent (the bridge never emits it) — proving the panel
+    /// data is additive and the old fields default cleanly rather than erroring.
+    #[test]
+    fn usage_view_tolerates_the_bridge_omitting_the_legacy_pct_fields() {
+        let uv: UsageView =
+            serde_json::from_value(serde_json::json!({ "autoswap": false, "accounts": [] }))
+                .unwrap();
+        assert_eq!(uv.five_hour_pct, None);
+        assert_eq!(uv.weekly_pct, None);
+        assert_eq!(uv.autoswap, Some(false));
+        assert!(uv.accounts.is_empty());
+    }
 }
