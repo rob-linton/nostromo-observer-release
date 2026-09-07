@@ -629,6 +629,13 @@
     :root:not([data-theme="lcars"]) #lcars-rail .lc-pill .ix{margin-left:auto;opacity:.55;font-size:11px}
     :root:not([data-theme="lcars"]) #lcars-rail .lc-pill .railbadge{margin-left:auto;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--badge-red);color:#fff;font-size:11px;font-weight:700;line-height:1}
     :root:not([data-theme="lcars"]) #lcars-rail .lc-pill .railbadge[hidden]{display:none}
+    /* Under a non-LCARS theme the rail is a fixed SHIP-NAV sidebar (HOME/SIMPLE/ships) AND the
+       command bar shows SETTINGS + LOG OUT top-right — so the rail's own SETTINGS/LOG OUT pills
+       would DUPLICATE them (rendered twice). The cmdbar is the top-bar nav here, so the rail keeps
+       ship nav only. Under LCARS the opposite holds: the rail carries SETTINGS/LOG OUT and the
+       cmdbar hides them (line ~767), so this rule is scoped to non-LCARS and never touches LCARS. */
+    :root:not([data-theme="lcars"]) #lcars-rail #railsettings,
+    :root:not([data-theme="lcars"]) #lcars-rail #raillogout{display:none}
     :root[data-theme="lcars"]{
       color-scheme:dark;
       --ground:#000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000;
@@ -804,6 +811,12 @@
     @media (max-width:900px) and (hover:hover) and (pointer:fine){
       [data-theme="lcars"] main.workspace{overflow:auto;min-height:0}
     }
+    /* At the narrow tier the NON-LCARS command bar (crt/light/dark — it keeps ⚙ Settings + ⎋ Log
+       out in the bar, so its .cmd-actions group is wider than LCARS's) needs its side padding
+       trimmed so the action pills fit the row without a 2px hairline hscroll in the widest
+       (unknown-inbox) state. LCARS is untouched — its cmdbar uses the more-specific
+       [data-theme="lcars"] padding rule, and its actions live in the rail. */
+    @media (max-width:900px){ .cmdbar{padding-left:12px;padding-right:12px} }
     @media (max-width:700px){
       [data-theme="lcars"] .cmdbar .chip .lbl{display:none}
       /* every theme: the wordmark drops its tier and Settings collapses to its glyph, so crt/light/
@@ -837,6 +850,12 @@
       .cmdbar #onlinepill{gap:0}
       .cmdbar .chip .lbl{display:none}
       .cmdbar .fleet-chips{gap:10px}
+      /* Under a non-LCARS theme the cmdbar ALSO carries ⚙ Settings + ⎋ Log out (LCARS hides them —
+         the rail has them), so its row 1 is fuller and the fleet chips wrap to a THIRD row (measured
+         127px > the 110px two-row limit at crt/light/dark @390). The chips are a redundant fleet
+         breakdown — the ● ONLINE · N/M pill already carries the count — so drop them at phone under
+         non-LCARS, keeping the deliberate two-row band. LCARS keeps its chips (it already fits). */
+      :root:not([data-theme="lcars"]) .cmdbar .fleet-chips{display:none}
     }
     /* §6: reduced motion — no hover lift (smooth scroll is gated in JS too) */
     @media (prefers-reduced-motion:reduce){.ship,.ship:hover{transition:none;transform:none}}

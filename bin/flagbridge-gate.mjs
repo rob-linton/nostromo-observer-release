@@ -503,13 +503,18 @@ function checksScript(ctx) {
   const sw = document.documentElement.scrollWidth;
   add('no_hscroll', sw === iw, `scrollWidth=${sw} innerWidth=${iw}`);
 
-  const eyebrow = $('#fleetview .eyebrow');
-  if (eyebrow) {
-    const r = eyebrow.getBoundingClientRect();
+  // The Fleet Wall heading is the `.panel-h` band (OP-5.5 — the operator made it match the other
+  // purple panel banners; the mockup's bare `.eyebrow` was removed by design, #473/#474). The check
+  // still guards the real invariant: the heading must not be painted over by the command bar. It
+  // reads `#fleetview .panel-h` (the current heading), falling back to a legacy `.eyebrow` if a tree
+  // ever restores one.
+  const wallHead = $('#fleetview .panel-h') || $('#fleetview .eyebrow');
+  if (wallHead) {
+    const r = wallHead.getBoundingClientRect();
     const hit = document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     const overlap = hit.filter((el) => el.closest && el.closest('.cmdbar'));
-    add('eyebrow_no_cmdbar_overlap', overlap.length === 0, overlap.length ? `${overlap.length} .cmdbar ancestor(s) at eyebrow centre` : 'clear');
-  } else add('eyebrow_no_cmdbar_overlap', false, '#fleetview .eyebrow not found');
+    add('eyebrow_no_cmdbar_overlap', overlap.length === 0, overlap.length ? `${overlap.length} .cmdbar ancestor(s) at wall-heading centre` : 'clear');
+  } else add('eyebrow_no_cmdbar_overlap', false, '#fleetview heading (.panel-h/.eyebrow) not found');
 
   const rail = $('#lcars-rail');
   if (theme === 'lcars') {
@@ -525,7 +530,16 @@ function checksScript(ctx) {
         add('rail_pills_44', pills.length > 0 && short === 0, `${pills.length} pills, ${short} under 44px`);
       }
     }
-  } else add('rail_hidden_under_crt', !visible(rail), visible(rail) ? 'rail visible under crt' : 'hidden');
+  } else {
+    // Under a non-LCARS theme the rail is a fixed SHIP-NAV sidebar (HOME/SIMPLE/ships) by design
+    // (index.html: `:root:not([data-theme="lcars"]) #lcars-rail{position:fixed…}`) — the mockup's
+    // CRT skin keeps the rail too. So "hidden" was the wrong invariant; the real one is that the
+    // rail must NOT DUPLICATE the command bar's SETTINGS/LOG OUT (which it did — each rendered
+    // twice). `settings_once`/`logout_once` below assert the count; this asserts the rail itself
+    // carries neither nav-duplicate pill under non-LCARS.
+    const dupRailNav = ['#railsettings', '#raillogout'].map($).filter(visible).length;
+    add('rail_no_dup_nav_under_crt', dupRailNav === 0, dupRailNav ? `${dupRailNav} duplicate nav pill(s) still in the rail under non-lcars` : 'rail carries ship nav only');
+  }
 
   const settingsVis = ['#settingsbtn', '#railsettings'].map($).filter(visible).length;
   const logoutVis = ['#logout', '#raillogout'].map($).filter(visible).length;
