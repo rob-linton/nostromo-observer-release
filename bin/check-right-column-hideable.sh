@@ -28,7 +28,7 @@ TOGGLE_RE='\b(col|column|side|rail)-(hidden|collapsed|hide)\b'
 grep -qE "$TOGGLE_RE" "$J" || fail "no whole-column hide/show state in app.js (looked for $TOGGLE_RE)"
 
 # 3. The state must actually be APPLIED to the column element, not merely declared.
-grep -qE "(aside|\.col|column)[^\n]{0,120}classList|classList[^\n]{0,120}$TOGGLE_RE" "$J" \
+grep -qE "(aside|\.col|column).{0,120}classList|classList.{0,120}$TOGGLE_RE" "$J" \
   || fail "the column-hidden state is declared but never applied to the column element"
 
 # 4. A user-reachable control, and it must not be the per-panel one.

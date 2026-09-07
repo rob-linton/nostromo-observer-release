@@ -37,7 +37,7 @@ grep -qE '(textContent|innerText)[[:space:]]*=[^;]*(unread|count)|(unread|count)
   || fail "the badge number is never written from data — a hardcoded literal passes forever"
 
 # 5. NON-VACUITY: the badge must sit with the INBOX, not float anywhere in the page.
-grep -qiE 'inbox[^\n]{0,400}'"$BADGE_RE"'|'"$BADGE_RE"'[^\n]{0,400}inbox' "$H" \
+grep -qiE 'inbox.{0,400}'"$BADGE_RE"'|'"$BADGE_RE"'.{0,400}inbox' "$H" \
   || fail "VACUOUS: the badge is not anchored to the inbox region"
 
 echo "PASS: the inbox carries a red circular badge whose white number is written from the unread count"

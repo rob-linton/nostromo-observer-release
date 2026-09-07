@@ -185,6 +185,8 @@
     @media (max-width:1180px){
       main.workspace{grid-template-columns:minmax(0,1fr)}
       main.workspace .col{display:contents}
+      /* stacked: no second track exists, so the splitter has nothing to drag */
+      .colsplit{display:none}
       #fleetview{order:1} #questionsview{order:2} #drillview{order:3} #dockview{order:4} #rosterview{order:5}
       /* first run: with no ships the DOCK panel follows the welcome hero (ties resolve in DOM order) */
       body.no-ships #dockview{order:1}
@@ -1006,6 +1008,19 @@
       /* with the column gone the workspace is ONE column — otherwise the 1fr track stays and the
          left column keeps its old width beside an empty gutter, which is not "hidden", it is
          "invisible but still taking up the room". */
+      /* The right track is a variable the splitter writes. 38% is the 1.62fr:1fr the base rule
+         already used, so an operator who never drags sees no change. body.col-hidden below still
+         wins at (0,1,2) over this (0,1,1), so hiding the column still collapses to one track. */
+      main.workspace{grid-template-columns:minmax(0,1fr) var(--col-w,38%)}
+      #rightcol{position:relative}
+      .colsplit{position:absolute;left:-15px;top:0;width:12px;height:100%;cursor:col-resize;z-index:6;
+        background:transparent;border:none;border-radius:3px}
+      .colsplit::before{content:"";position:absolute;left:5px;top:50%;transform:translateY(-50%);
+        width:2px;height:38px;border-radius:2px;background:var(--edge);transition:background .12s}
+      .colsplit:hover::before,.colsplit.dragging::before{background:var(--accent)}
+      .colsplit:focus-visible{outline:2px solid var(--edge-selected);outline-offset:1px}
+      [data-theme="lcars"] .colsplit::before{background:var(--accent-4)}
+      [data-theme="lcars"] .colsplit:hover::before,[data-theme="lcars"] .colsplit.dragging::before{background:var(--accent)}
       body.col-hidden main.workspace{grid-template-columns:minmax(0,1fr)}
       /* The PANEL has to stop growing too, or the dead space just moves inside it: a 40% BASIS
          with grow:1 pinned #fleetview to 302px whether it held one card or six. `0 0 auto` sizes
@@ -1291,6 +1306,14 @@
 
     <!-- ============ RIGHT: FLEET INBOX + DOCK + ROSTER ============ -->
     <aside class="col" id="rightcol">
+      <!-- OPERATOR 2026-09-07: "i think the right hand side panel needs to be resizable". The
+           workspace is a GRID, so this drags the TRACK (--col-w) — a CSS `resize:` on a grid child
+           would resize the child inside a track that never moves. The handle is absolutely
+           positioned on the aside's own left edge so it follows the column for free rather than
+           needing its position recomputed. role=separator with arrow-key support, because a
+           drag-only control is unusable without a pointer. -->
+      <div class="colsplit" id="colresize" role="separator" aria-orientation="vertical" tabindex="0"
+           aria-label="Resize the right panel" title="Drag to resize · ← → to nudge · double-click to reset"></div>
       <!-- FLEET INBOX. It sat between two panels that both carried the purple band and had none
            itself — no .panel-h at all, so `[data-theme="lcars"] .panel-h{background:var(--accent-4)}`
            had nothing to paint and there was no chevron either. The operator spotted the gap from

@@ -1466,6 +1466,83 @@ function toggleBridgeExpanded() {
   if (btn) btn.addEventListener('click', toggleBridgeExpanded);
 }
 
+// ============ RIGHT-COLUMN SPLITTER ============
+// Operator: "i think the right hand side panel needs to be resizable". The workspace is a GRID,
+// so the thing that has to move is the TRACK. A CSS `resize:` on the aside would resize the aside
+// inside a track that stays exactly where it was, which looks like a bug rather than a resize.
+// The drag therefore writes a custom property the track is defined in terms of.
+const COL_W_KEY = 'flagbridge.colw.v1';
+const COL_W = { min: 18, max: 60, default: 38 }; // 38% is the 1.62fr:1fr the layout already used
+function applyColW(pct) {
+  const v = Math.max(COL_W.min, Math.min(COL_W.max, Number(pct) || COL_W.default));
+  document.documentElement.style.setProperty('--col-w', `${v}%`);
+  const h = document.getElementById('colresize');
+  if (h) h.setAttribute('aria-valuenow', String(Math.round(v)));
+  return v;
+}
+function saveColW(pct) {
+  try {
+    localStorage.setItem(COL_W_KEY, String(pct)); // the column width is a per-viewer preference
+  } catch (_) {
+    /* private window or storage blocked — the drag still works for this session */
+  }
+}
+function loadColW() {
+  try {
+    const raw = localStorage.getItem(COL_W_KEY);
+    const v = Number(raw);
+    // absent, empty and unparseable all mean "never set", NOT "zero width"
+    return raw != null && raw !== '' && Number.isFinite(v) ? v : COL_W.default;
+  } catch (_) {
+    return COL_W.default;
+  }
+}
+{
+  const handle = document.getElementById('colresize');
+  const ws = document.querySelector('main.workspace');
+  if (handle && ws) {
+    let current = applyColW(loadColW());
+    handle.setAttribute('aria-valuemin', String(COL_W.min));
+    handle.setAttribute('aria-valuemax', String(COL_W.max));
+    // The pointer sits ON the boundary, so the right column is whatever lies to its right. Measured
+    // against the workspace rather than the window so the rail and padding cannot skew it.
+    const widthFromPointer = (clientX) => {
+      const r = ws.getBoundingClientRect();
+      return r.width ? ((r.right - clientX) / r.width) * 100 : COL_W.default;
+    };
+    const nudge = (delta) => {
+      current = applyColW(current + delta);
+      saveColW(current);
+    };
+    handle.addEventListener('pointerdown', (ev) => { // begin the splitter drag on #colresize
+      // capture, so the drag survives the pointer leaving the 12px strip
+      ev.preventDefault();
+      try { handle.setPointerCapture(ev.pointerId); } catch (_) { /* not all pointers support it */ }
+      handle.classList.add('dragging');
+      const move = (e) => { current = applyColW(widthFromPointer(e.clientX)); };
+      const end = () => {
+        handle.classList.remove('dragging');
+        handle.removeEventListener('pointermove', move);
+        handle.removeEventListener('pointerup', end);
+        handle.removeEventListener('pointercancel', end);
+        saveColW(current); // once, at the end — not on every move
+      };
+      handle.addEventListener('pointermove', move);
+      handle.addEventListener('pointerup', end);
+      handle.addEventListener('pointercancel', end);
+    });
+    // A drag-only control is unusable without a pointer. ← widens the panel, → narrows it, because
+    // the handle is on the panel's LEFT edge and that is the direction the edge actually travels.
+    handle.addEventListener('keydown', (ev) => {
+      const step = ev.shiftKey ? 5 : 1;
+      if (ev.key === 'ArrowLeft') { nudge(step); ev.preventDefault(); }
+      else if (ev.key === 'ArrowRight') { nudge(-step); ev.preventDefault(); }
+      else if (ev.key === 'Home' || ev.key === 'Enter') { current = applyColW(COL_W.default); saveColW(current); ev.preventDefault(); }
+    });
+    handle.addEventListener('dblclick', () => { current = applyColW(COL_W.default); saveColW(current); });
+  }
+}
+
 // ============ COLLAPSIBLE RIGHT-COLUMN BLOCKS ============
 // An explicit ALLOW-LIST of the blocks that may collapse, and the body class each one drives.
 // The Fleet Inbox is NOT here: whether it may collapse at all is the operator's call, and it is

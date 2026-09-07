@@ -14,15 +14,19 @@ grep -qE 'id="colresize"|\bcol-resize\b|\bsplitter\b|data-resize' "$H" "$J" \
   || fail "no resize handle for the right column (looked for id=colresize / .col-resize / splitter / data-resize)"
 
 # 2. It is WIRED to a drag, not just painted.
-grep -qE '(pointerdown|mousedown)[^\n]{0,120}(resize|splitter)|(resize|splitter)[^\n]{0,120}(pointerdown|mousedown)' "$J" \
+grep -qE '(pointerdown|mousedown).{0,120}(resize|splitter)|(resize|splitter).{0,120}(pointerdown|mousedown)' "$J" \
   || fail "the resize handle has no drag handler in app.js — a decorative grip"
 
 # 3. The drag must change the GRID TRACK. A `resize:` property on a grid child cannot move a track.
-grep -qE 'gridTemplateColumns|--col-w|setProperty\([^)]*col' "$J" \
+# COLUMN-specific. `gridTemplateColumns` on its own is satisfied by the TILE grid's own
+# `grid.style.gridTemplateColumns` (app.js, from #481), which has nothing to do with the right
+# column — an unrelated feature kept this clause green with the resize gutted. Ask for the property
+# the workspace track is actually defined in terms of.
+grep -qE '\-\-col-w|setProperty\(.{0,24}col-w' "$J" \
   || fail "the drag never rewrites the column track (gridTemplateColumns / a --col-w custom property) — resizing a grid child does not move the grid"
 
 # 4. The width PERSISTS — an operator who resizes every reload has not been given a setting.
-grep -qE '(localStorage)[^\n]{0,80}(col|panel|width)' "$J" \
+grep -qE '(localStorage).{0,80}(col|panel|width)' "$J" \
   || fail "the chosen width is not persisted; it resets on every reload"
 
 # 5. NON-VACUITY: the two-column workspace grid must still exist.

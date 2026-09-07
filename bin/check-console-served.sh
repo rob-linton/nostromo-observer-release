@@ -261,7 +261,7 @@ for spec in "${ITEMS[@]}"; do
       # is normally believed. Any interpreter/module/command miss is BROKEN.
       if printf '%s' "$sout" | GREP -qE "Cannot find module|No such file or directory|command not found|ModuleNotFoundError|internal/modules/cjs/loader"; then
         sv=BROKEN
-        sdetail="the copy could not RUN under the served tree (missing helper/interpreter), so nothing was measured: $(printf '%s' "$sout" | GREP -oE "Cannot find module[^\n]*|[^ ]*: command not found|No such file or directory[^\n]*" | head -1 | cut -c1-120)"
+        sdetail="the copy could not RUN under the served tree (missing helper/interpreter), so nothing was measured: $(printf '%s' "$sout" | GREP -oE "Cannot find module.*|[^ ]*: command not found|No such file or directory.*" | head -1 | cut -c1-120)"
       fi
       sdetail=$(printf '%s' "$sout" | GREP -E '^(FAIL|PASS|CHECK_BROKEN)' | head -2 | tr '\n' ' ' | cut -c1-220)
       [ -n "$sdetail" ] || sdetail=$(printf '%s' "$sout" | head -1 | cut -c1-220)

@@ -23,7 +23,7 @@ grep -qE 'data-rows=|dataset\.rows|\brows-ctl\b|id="rows' "$H" "$J" \
   || fail "no ROWS control anywhere — COLS exists (dataset.cols in app.js), its row twin does not"
 
 # 2. It must be WIRED, not decorative.
-grep -qE 'data-rows|setRows|\brows\b[^\n]{0,40}(classList|dataset|style)' "$J" \
+grep -qE 'data-rows|setRows|\brows\b.{0,40}(classList|dataset|style)' "$J" \
   || fail "the ROWS control has no handler in app.js — inert"
 
 # 3. The chosen row count must reach the GRID. grid-template-rows (or an explicit per-tile height
