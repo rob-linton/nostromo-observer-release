@@ -1686,7 +1686,7 @@ impl FleetManager {
             (s.adapter.clone(), role)
         };
         // Typing into the XO (controller) pane needs the second-arm confirm.
-        if role.as_deref() == Some("controller") && !confirm {
+        if role.as_deref().is_some_and(crate::role::is_controller) && !confirm {
             return Err("xo-confirm-required".into());
         }
         let pane = PaneRef::new(id, pane_id);

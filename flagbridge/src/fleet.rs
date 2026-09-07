@@ -44,7 +44,7 @@ pub enum XoState {
 /// Find the controller (XO) pane in a roster. The wire role value is frozen
 /// `controller` (§3 decision 3); the console maps it to the display word XO.
 pub fn controller_pane(roster: &[PaneSummary]) -> Option<&PaneSummary> {
-    roster.iter().find(|p| p.role == "controller")
+    roster.iter().find(|p| crate::role::is_controller(&p.role))
 }
 
 /// What a fleet TILE needs to render a ship's crew — the pane list plus which of
