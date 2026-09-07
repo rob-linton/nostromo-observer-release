@@ -13,15 +13,19 @@ WHY A DEAD DEPLOYER IS INVISIBLE WITHOUT THIS
   The deployer's own log only records real deploys and skips, never a no-op poll, and
   `systemctl` cheerfully reports a *stopped* timer without complaint. A stopped timer looks
   identical to a healthy idle one from any single artifact. So liveness is asserted from
-  THREE independent signals, and the failure of any one is a finding:
+  FOUR independent signals, and the failure of any one is a finding:
 
     (1) the timer unit is installed, ENABLED and ACTIVE (stopping it fails here at once);
     (2) it FIRED recently — the script touches a heartbeat file on every invocation
-        (even a skipped one), so a stale heartbeat means the timer stopped firing; and
-    (3) check-deploy-current is GREEN — the served console actually contains origin/main's
-        newest flagbridge/viewer bytes.
+        (even a skipped one), so a stale heartbeat means the timer stopped firing;
+    (3) check-deploy-current is GREEN — the served CONSOLE actually contains origin/main's
+        newest flagbridge/viewer bytes; and
+    (4) the DRIVER (nostromo-flagxo) is up AND current — the service is active and the
+        auto-deploy has served origin/main's newest flagxo-source (state-file drift with the
+        same grace window as (3)). A stale driver leaves /api/flagxo/events dark at count:0
+        with no other tell, since the console that reads it can be perfectly current.
 
-  `checked` is always 3 (the three signals are always examined), so this can never pass
+  `checked` is always 4 (the four signals are always examined), so this can never pass
   vacuously — a missing input is a FINDING, not a silent 0.
 
 NON-FLAP NOTE
@@ -66,6 +70,28 @@ STATE = pathlib.Path(os.environ.get("AD_STATE", os.path.expanduser("~/.observer-
 # behind. Prevents cry-wolf during active merging while still catching a stuck deployer.
 DEPLOY_GRACE_S = int(os.environ.get("AD_LIVE_DEPLOY_GRACE_S", "600"))
 
+# ---- Flag XO DRIVER currency (signal 4, added 2026-09-07) --------------------------
+# The auto-deploy also keeps the nostromo-flagxo DRIVER current (the headless session that
+# emits the beat + the raw event stream the console re-exposes at /api/flagxo/events). A stale
+# driver leaves that endpoint dark at count:0 with no other tell — the console that reads it can
+# be perfectly current. So the driver gets its own liveness signal, mirroring the console's
+# state-file-drift-with-grace logic exactly.
+FX_UNIT = os.environ.get("AD_UNIT_FLAGXO", "nostromo-flagxo.service")
+FX_STATE = pathlib.Path(
+    os.environ.get("AD_STATE_FLAGXO", os.path.expanduser("~/.observer-term-review/flagbridge-autodeploy.flagxo.state"))
+)
+# The driver's trigger paths. KEEP IN SYNC with FLAGXO_TRIGGER in
+# bin/nostromo-flagbridge-autodeploy.sh — this list decides "did flagxo-source change since the
+# driver was last served?", which must match what the deployer rebuilds on.
+FX_TRIGGER = [
+    "nostromo-headless/",
+    "flagbridge/src/flagxo/",
+    "flagbridge/flagxo-home/",
+    "flagbridge/src/model.rs",
+    "flagbridge/Cargo.toml",
+    "flagbridge/Cargo.lock",
+]
+
 
 def _sysctl(*args) -> str:
     try:
@@ -74,6 +100,17 @@ def _sysctl(*args) -> str:
         ).stdout.strip()
     except Exception:
         return ""
+
+
+def _git(*args, timeout=20) -> tuple:
+    """Run git -C WORKTREE; return (returncode, stdout.strip()). rc=-1 on failure to spawn."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(WORKTREE), *args], capture_output=True, text=True, timeout=timeout
+        )
+        return r.returncode, r.stdout.strip()
+    except Exception:
+        return -1, ""
 
 
 def analyze() -> dict:
@@ -136,10 +173,48 @@ def analyze() -> dict:
         cdc_note = f"missing at {CHECK}"
         findings.append({"check": "served-current", "detail": f"check-deploy-current.sh not found at {CHECK}"})
 
+    # (4) DRIVER currency — the nostromo-flagxo driver is up and serving origin/main's newest
+    # flagxo-source. Two ways it fails: the driver service is down (no beats → dark endpoint),
+    # or the auto-deploy has not rebuilt+served the newest flagxo-source commit. The second uses
+    # the SAME state-file-drift-with-grace logic as signal (3): only a fault if the driver has
+    # not been served within the grace window (its state file advances on every confirmed serve),
+    # so the normal ~2-3 min catch-up after a flagxo merge is not cry-wolf.
+    fx_active = _sysctl("is-active", FX_UNIT)
+    fx_served = FX_STATE.read_text().strip() if FX_STATE.exists() else ""
+    fx_note = "ok"
+    if fx_active != "active":
+        fx_note = f"driver {fx_active or 'unknown'}"
+        findings.append({"check": "driver-up", "detail": f"{FX_UNIT} is {fx_active or 'unknown'} (not active) — the driver is down; the beat and /api/flagxo/events go dark"})
+    elif not fx_served:
+        fx_note = "no state"
+        findings.append({"check": "driver-current", "detail": f"no flagxo state at {FX_STATE} — the auto-deploy has never confirmed a driver serve; currency unknown"})
+    else:
+        # Is origin/main ahead of the served flagxo sha under the flagxo trigger paths?
+        _git("fetch", "origin", "main", "--quiet", timeout=25)  # best-effort; cached ref if it fails
+        rc_tip, tip = _git("rev-parse", "origin/main")
+        if rc_tip != 0 or not tip:
+            fx_note = "origin/main unresolved"
+        elif tip == fx_served:
+            fx_note = f"served {fx_served[:12]} (current)"
+        else:
+            rc_d, dirty = _git("diff", "--name-only", fx_served, tip, "--", *FX_TRIGGER)
+            if rc_d != 0:
+                fx_note = "diff failed"
+            elif not dirty.strip():
+                fx_note = f"served {fx_served[:12]} (origin ahead, no flagxo change)"
+            else:
+                fx_state_age = (time.time() - FX_STATE.stat().st_mtime) if FX_STATE.exists() else float("inf")
+                n = len([ln for ln in dirty.splitlines() if ln.strip()])
+                if fx_state_age <= DEPLOY_GRACE_S:
+                    fx_note = f"catching up ({n} flagxo file(s); last serve {int(fx_state_age)}s ago)"
+                else:
+                    fx_note = f"BEHIND {n} flagxo file(s) for {int(fx_state_age)}s"
+                    findings.append({"check": "driver-current", "detail": f"flagxo-source changed in {fx_served[:12]}..{tip[:12]} ({n} file(s)) but the driver was last served {int(fx_state_age)}s ago (> {DEPLOY_GRACE_S}s) — the running driver is stale"})
+
     return {
-        "checked": 3,  # the three liveness signals are always examined
+        "checked": 4,  # the four liveness signals are always examined
         "findings": findings,
-        "state": {"active": active, "enabled": enabled, "load": load, "cdc": cdc_note},
+        "state": {"active": active, "enabled": enabled, "load": load, "cdc": cdc_note, "flagxo": fx_note},
     }
 
 
@@ -160,9 +235,9 @@ def main() -> None:
     st = result["state"]
     if findings:
         names = ", ".join(f["check"] for f in findings)
-        detail = f"OP-1 auto-deploy UNHEALTHY: {len(findings)}/{checked} signals bad ({names}) — timer {st['active']}/{st['enabled']}, gate {st['cdc']}"
+        detail = f"OP-1 auto-deploy UNHEALTHY: {len(findings)}/{checked} signals bad ({names}) — timer {st['active']}/{st['enabled']}, console {st['cdc']}, driver {st['flagxo']}"
     else:
-        detail = f"OP-1 auto-deploy live: timer active+enabled, heartbeat fresh, check-deploy-current {st['cdc']}"
+        detail = f"OP-1 auto-deploy live: timer active+enabled, heartbeat fresh, console {st['cdc']}, driver {st['flagxo']}"
 
     lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
              detail=detail[:140], inputs=[HEARTBEAT])
