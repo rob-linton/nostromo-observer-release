@@ -2624,17 +2624,35 @@ function decodeSimple(st, bytes) {
   }
   return out;
 }
+// A SIMPLE sub-tile is a GLANCE, not a scrollable terminal — the operator cannot scroll it, so the
+// only thing that matters is that it shows the NEWEST lines. So a render always JUMPS to the tail.
+const SIMPLE_SETTLE_MS = 160; // render this long AFTER out frames pause (low-rate live output scrolls naturally)
+const SIMPLE_MAX_MS = 800; // but never wait longer than this during a sustained burst — jump to the tail
 function flushSimple(st) {
   st.rt = null;
+  st.pendSince = 0;
   if (!st.pre) return;
   st.pre.textContent = st.buf.split('\n').slice(-SIMPLE_TAIL).join('\n');
   st.pre.scrollTop = st.pre.scrollHeight; // newest at the bottom
 }
-// A live delta: append and render, throttled so a burst does not re-render per frame.
+// A live delta. THE STORM FIX (proved with bin/flagbridge-simple-storm.mjs): the historical
+// backlog reaches a tile as `out` frames delivered OVER TIME — a reconnect backfill replayed as
+// out (bridge_adapter send_initial), or a genuinely active pane; server.rs streams it as live
+// `out` after the one on-connect `snap`. The old LEADING-edge 120 ms throttle re-rendered the tail
+// on EVERY such frame, so the tile visibly scrolled through hundreds of historical lines on open —
+// the "buffer storm". A `<pre>` that only ever shows the tail should not animate that: use a
+// TRAILING debounce (render once output pauses) with a MAX-WAIT cap (so a never-pausing stream
+// still refreshes a couple of times a second). A burst — backfill OR live — thus collapses to a
+// few jump-to-tail renders on the newest lines instead of an animated scroll. #525 handled the
+// single `snap` (tail once); this handles the `out` stream, which was the real cause.
 function appendSimple(st, text) {
   if (!text) return;
   st.buf = (st.buf + stripAnsi(text)).slice(-8000);
-  if (!st.rt) st.rt = setTimeout(() => flushSimple(st), 120);
+  const now = Date.now();
+  if (!st.pendSince) st.pendSince = now;
+  const wait = Math.max(0, Math.min(SIMPLE_SETTLE_MS, SIMPLE_MAX_MS - (now - st.pendSince)));
+  clearTimeout(st.rt);
+  st.rt = setTimeout(() => flushSimple(st), wait);
 }
 function openSimpleSocket(st) {
   if (st.closed) return;
