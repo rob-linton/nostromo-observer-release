@@ -169,3 +169,63 @@ async fn a_docked_but_non_reporting_ship_shows_empty_until_it_streams() {
     assert_eq!(d["crew_panes"].as_array().unwrap().len(), 0);
     assert!(d["summary"].is_null());
 }
+
+/// The XO's PANE ID belongs on the FLEET card, not only on the per-ship detail.
+///
+/// `/api/fleet`'s `xo` is a derived XoState (fleet.rs:55), not an id. A wall of N tiles
+/// that needs to open the XO pane of every ship therefore had to poll the fleet and then
+/// make N MORE round trips to /api/ships/:id just to learn which pane to open — N+1 where
+/// one would do. This is the field that lets N sockets open from ONE poll.
+#[tokio::test]
+async fn the_fleet_card_carries_the_xo_pane_id_so_a_wall_needs_one_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(FleetManager::new(dir.path().into(), "c".into()));
+    dock(&mgr, spawn_ship(true).await).await;
+    let m = mgr.clone();
+    assert!(
+        wait_until(
+            || m.ship_detail(IID)
+                .and_then(|d| d["crew_panes"].as_array().map(|a| a.len()))
+                .unwrap_or(0)
+                == 2,
+            5,
+        )
+        .await,
+        "roster folded in"
+    );
+    let fleet = mgr.fleet_snapshot();
+    let ship = &fleet["ships"][0];
+    assert_eq!(
+        ship["xo_pane_id"], "p-xo",
+        "the fleet card must name the XO pane, so the grid does not need a second round trip"
+    );
+    // and it is the CONTROLLER pane, not merely the first one
+    let panes = mgr.ship_detail(IID).unwrap();
+    let xo = panes["crew_panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "p-xo")
+        .unwrap()
+        .clone();
+    assert_eq!(xo["role"], "controller", "the id named is the controller pane's");
+    // `xo` stays the derived STATE — the two are different facts and both are needed.
+    assert!(ship["xo"].is_string(), "the derived XO state is still there");
+}
+
+/// A ship that has not reported a roster has no XO pane, and the card must say NULL
+/// rather than guess. An id invented for a ship that never spoke is worse than absent:
+/// the grid would open a socket to a pane that does not exist.
+#[tokio::test]
+async fn a_silent_ship_reports_a_null_xo_pane_id_rather_than_a_guess() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(FleetManager::new(dir.path().into(), "c".into()));
+    dock(&mgr, spawn_ship(false).await).await;
+    let fleet = mgr.fleet_snapshot();
+    let ship = &fleet["ships"][0];
+    assert!(
+        ship["xo_pane_id"].is_null(),
+        "no roster means no XO pane id, got {:?}",
+        ship["xo_pane_id"]
+    );
+}

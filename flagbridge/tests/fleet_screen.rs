@@ -190,3 +190,104 @@ fn decode(frame: &Value) -> String {
         .unwrap_or_default();
     String::from_utf8_lossy(&bytes).to_string()
 }
+
+// ---- lag must RESYNC, never be swallowed --------------------------------------
+//
+// `ship_terminal_ws` used to answer a broadcast overflow with
+//     Err(RecvError::Lagged(_)) => {}   // a slow viewer skipped some — keep going
+// Terminal output is a byte stream where every escape sequence matters, so skipping
+// chunks leaves the client's screen PERMANENTLY diverged from the ship's. Not visibly
+// broken — quietly wrong. On a single drill-in a human notices; on a wall of N tiles
+// nobody is staring at any one, so a diverged tile can misreport a ship indefinitely.
+
+#[tokio::test]
+async fn a_lagging_viewer_is_RESYNCED_and_told_rather_than_silently_diverged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(FleetManager::new(dir.path().into(), "c".into()));
+    dock(&mgr, spawn_ship().await).await;
+    let screens = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(s) = mgr.ship_screens(IID) {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "ship never registered screens");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let auth = Arc::new(Auth::new("sekret".into()));
+    let router = app(mgr.clone(), auth);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router.into_make_service()).await;
+    });
+    let http = reqwest::Client::new();
+    let cookie = http
+        .post(format!("http://{base}/login"))
+        .json(&json!({ "password": "sekret" }))
+        .send()
+        .await
+        .unwrap()
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{base}/api/ships/{IID}/ws?pane=p-lag")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    let (mut ws, _r) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
+
+    // Do NOT read. Flood far past the fan-out capacity so the handler's own send
+    // backs up, it stops draining the broadcast, and the channel overflows — which is
+    // exactly what a slow or busy tile does on a wall.
+    for seq in 1..=6000u64 {
+        screens.push("p-lag", false, seq, format!("line-{seq}\r\n").as_bytes());
+    }
+
+    // Now drain. Somewhere in the stream there must be a snapshot that ADMITS the gap.
+    let mut saw_resync = false;
+    let mut dropped_reported = 0u64;
+    let mut resync_seq = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let Some(v) = next_json(&mut ws).await else { break };
+        if v["t"] == "snap" && v["resync"] == json!(true) {
+            saw_resync = true;
+            dropped_reported = v["dropped"].as_u64().unwrap_or(0);
+            resync_seq = v["seq"].as_u64().unwrap_or(0);
+            break;
+        }
+    }
+    assert!(
+        saw_resync,
+        "the viewer lagged and was never told: no resync snapshot arrived, so its screen \
+         is diverged from the ship's and nothing on either side knows"
+    );
+    assert!(dropped_reported > 0, "a resync must say HOW MUCH was lost, got {dropped_reported}");
+    // The resync is stamped with the seq its bytes already account for; a `0` here would
+    // make every still-queued chunk look new and re-paint bytes the tail already has.
+    assert!(
+        resync_seq > 0,
+        "the resync snapshot must carry the seq its tail accounts for, got {resync_seq}"
+    );
+}
+
+#[test]
+fn the_tail_reports_the_seq_its_bytes_account_for() {
+    let s = flagbridge::screen::PaneScreens::new();
+    assert_eq!(s.tail_at("p"), (Vec::new(), 0), "an unknown pane accounts for nothing");
+    s.push("p", false, 7, b"abc");
+    s.push("p", false, 9, b"de");
+    let (bytes, seq) = s.tail_at("p");
+    assert_eq!(bytes, b"abcde".to_vec());
+    assert_eq!(seq, 9, "the tail knows how far it has been filled");
+    // a snapshot clears the bytes but must not rewind the seq
+    s.push("p", true, 12, b"XY");
+    assert_eq!(s.tail_at("p"), (b"XY".to_vec(), 12));
+}

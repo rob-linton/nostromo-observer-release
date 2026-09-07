@@ -48,8 +48,11 @@ Flag XO tier) on **reviewnode**. Every command matches the shipped scripts/units
 - At least one running NOSTROMO ship harness (broker + bridge + term) whose bridge is
   reachable on a **non-loopback** `BRIDGE_BIND` — the console dials the bridge, never
   the broker (`ARCHITECTURE.md` → "The three placements").
-- The existing Claude failover **pool** (the Flag XO uses one pool account by hand,
-  MASTER_PLAN §13 rows 12/19 — **no new Max seat**).
+- The existing Claude failover **pool** (the Flag XO is credentialled once against one
+  pool account, MASTER_PLAN §13 rows 12/19 — **no new Max seat**). Automatic failover is
+  per-login and never reaches this tier, so the credential is established by hand: §8b
+  Path A mints a `claude setup-token` as the operator (no shell into `flagxo` needed),
+  Path B is an interactive login as `flagxo`.
 
 ## 1. Build the console binary
 
@@ -290,21 +293,139 @@ flock /tmp/nostromo-cargo.lock nice -n 15 cargo build --release -j 4 \
 sudo install -m 0755 flagbridge/target/release/nostromo-flagxo /usr/local/bin/nostromo-flagxo
 ```
 
-**8b. THE ONE MANUAL STEP — log `flagxo`'s Claude into a pool account by hand.** The
-Flag XO account is manual (interactive OAuth) — automatic failover is per-login and
-never reaches it (MASTER_PLAN §13 rows 12/19). As `flagxo`, run `claude` once and
-complete `/login` against **one existing pool account** (no new seat), then verify a
-live turn:
+**8b. Log `flagxo`'s Claude in — TWO supported paths.** Automatic failover is per-login
+and never reaches this tier (MASTER_PLAN §13 rows 12/19), so the Flag XO's credential is
+established by hand once. Path A (**token — preferred**) needs no shell access to the
+`flagxo` account at all; Path B (interactive) is the fallback. Either way, use **one
+existing pool account** (no new Max seat).
+
+**Path A — a long-lived token, minted by the operator as THEMSELVES (preferred).**
+`claude setup-token` mints a long-lived OAuth token under whichever account is logged in
+*where you run it*. It never needs to run as `flagxo`, so the operator needs no interactive
+login as — and no shell into — that account. Run it anywhere you are already logged into
+the pool account, then paste the value into flagxo's env file (§8c):
+
+```bash
+claude setup-token                       # as YOURSELF, anywhere. Prints a token; copy it.
+# Then, as the operator (the value never appears on a command line or in shell history):
+sudo -u flagxo tee -a /home/reviewer/.nostromo-flagxo.env >/dev/null <<'ENV'
+CLAUDE_CODE_OAUTH_TOKEN=<paste the setup-token value>
+ENV
+sudo chmod 600 /home/reviewer/.nostromo-flagxo.env
+sudo systemctl restart nostromo-flagxo
+```
+
+The unit's `EnvironmentFile` is inherited by the `claude` the driver spawns — the spawn at
+`nostromo-headless/src/lib.rs:320-331` sets **no** `.env()` and **no** `.env_clear()`, so
+the child gets the parent environment wholesale and **no code change is needed**. The token
+is passed only in the environment, never in argv (`build_claude_args`), so it cannot leak
+into `ps`.
+
+**Why Path A is not merely more convenient — it removes the cause of the 2026-09-07
+outage.** The Flag XO produced nothing for 21 hours while `systemctl` reported `active`.
+Root cause, confirmed from the live file: `/home/reviewer/.claude/.credentials.json` had been
+populated by copying the operator's own credentials (`bin/nostromo-credguard.sh
+restore-flagxo`), so **two logins shared ONE OAuth grant**. Claude's refresh token
+**rotates and is single-use**, so when one side refreshed, the other's became invalid; the
+loser wrote back `accessToken: ""`, `refreshToken: ""`, `expiresAt: 0` — present-but-empty,
+which passes a key-existence check. Every subsequent turn ended `Failed to authenticate`.
+
+**Path A cannot re-enter that race at RUNTIME — this part is proven from the client
+binary (v2.1.261).** A process authenticating from `CLAUDE_CODE_OAUTH_TOKEN` builds its
+credential with **`refreshToken: null` hardcoded**, so it holds no refresh token to
+rotate; its credential resolver **short-circuits before the disk read**, so it never reads
+`.credentials.json`; the refresh writer bails `no_refresh_token` before it can `mkdir`,
+lock or write; and the sole credentials-writing function has **no setup-token call site**.
+There is therefore nothing for two files to race over.
+
+🚨 **But be precise about the one thing that is NOT proven: the MINT step.**
+`claude setup-token` authorizes against the **same OAuth `client_id`, the same claude.ai
+authorize URL, and the same account** as an ordinary `/login` — only the requested `scope`
+(`user:inference` alone) and `expires_in` (365 d) differ, and both are *request
+parameters*. Anthropic's own docs say it "opens the same browser authorization flow as
+`/login`". Whether the authorization server therefore issues an **independent** grant or
+**supersedes** the existing one for that `(client_id, user)` pair **cannot be determined
+from the client**, and no revoke endpoint exists in the binary to inspect. If it
+supersedes, minting would invalidate *the operator's own* `/login` refresh token at its
+next rotation.
+
+**So take the 10-second precaution rather than assuming either way** — snapshot before
+minting, and verify your own login still works after:
+
+```bash
+bin/nostromo-credguard.sh snapshot     # back up YOUR live creds first (never prints them)
+claude setup-token                     # mint
+claude auth status --json              # YOUR login must still read loggedIn:true
+# if it does not:  bin/nostromo-credguard.sh restore
+```
+
+Nothing observed so far suggests it does supersede, and the runtime isolation above is
+solid regardless — but this is the one link in the chain that is inference rather than
+measurement, and it is cheap to cover.
+
+**Path B — interactive device-code login (fallback).** Requires shell access as `flagxo`:
 
 ```bash
 sudo -iu flagxo
 cd ~/nostromo-flag && claude          # complete the device-code /login, then exit
 exit
-sudo -u flagxo bash -lc 'cd ~/nostromo-flag && claude -p "reply OK"'
 ```
 
-(An expired OAuth shows as `OAuth session expired` in `journalctl -u nostromo-flagxo`;
-re-do this step. Never copy or print `~/.claude/.credentials.json`.)
+**Verify — non-interactively, and BOTH halves.** `claude auth status --json` is the
+check that needs no TTY:
+
+```bash
+sudo -u flagxo env HOME=/home/reviewer claude auth status --json
+# Path A healthy → {"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "firstParty", …}
+# Path B healthy → {"loggedIn": true, "authMethod": "claude.ai",   "subscriptionType": "max", …}
+# BROKEN        → {"loggedIn": false, "authMethod": "none", …}   ← the 2026-09-07 state
+```
+
+🚨 **`auth status` alone is NOT sufficient — it reports that a token is PRESENT, not that
+it WORKS.** Measured on reviewnode 2026-09-07: with a deliberately bogus
+`CLAUDE_CODE_OAUTH_TOKEN`, `auth status --json` returned `"loggedIn": true,
+"authMethod": "oauth_token"` while a real turn failed `401 OAuth access token is invalid`.
+So always pair it with a live turn, and check the **output**, not the exit code:
+
+```bash
+sudo -u flagxo bash -lc 'cd ~/nostromo-flag && claude -p "reply OK"'   # must print a real reply
+```
+
+(An expired/absent credential shows in `journalctl -u nostromo-flagxo` as
+`flagxo turn FAILED (not overflow): …` and, after `FAILURE_ALERT_THRESHOLD` consecutive
+failures, `Flag XO: N consecutive turns FAILED`. Before that logging existed, an auth
+failure was **byte-identical to success** in the journal — see `flagbridge/src/flagxo/driver.rs`
+`failure_of`. Never copy or print `~/.claude/.credentials.json` or the token value.)
+
+**Billing — it is the subscription, not API credits.** Established from the client binary
+(v2.1.261), not from the help string: the setup-token branch forces
+`loginWithClaudeAi = true`, so it authorizes against `CLAUDE_AI_AUTHORIZE_URL` (the
+subscription endpoint) rather than the console/API one — the same endpoint an ordinary
+`/login` uses, on the same account. Corroborating at runtime: `authMethod: "oauth_token"`,
+`apiProvider: "firstParty"`, and the session's `system/init` reports `apiKeySource:
+"none"`, i.e. Claude Code does **not** treat it as an API key (an `ANTHROPIC_API_KEY`
+would be the credits path, and is a *different* variable this deployment never sets).
+`RESEARCH.md` records the first-party docs as CONFIRMED that `setup-token` /
+`CLAUDE_CODE_OAUTH_TOKEN` under one's own Pro/Max login is a sanctioned surface.
+
+The scope is deliberately narrower than a full login — **`user:inference` only**, so this
+credential can make model requests but cannot drive Remote Control or fetch claude.ai
+connectors ("Long-lived tokens … are limited to inference-only for security reasons").
+**Locally-configured MCP servers still work**, which is the whole of what the Flag XO
+needs, so there is no capability gap for this tier. To see the meter move after minting:
+
+```bash
+sudo -u flagxo env HOME=/home/reviewer claude -p "/usage"   # subscription window, not credits
+```
+
+**Note the apparent contradiction with `term/lib/src/env.dart`, which STRIPS
+`CLAUDE_CODE_OAUTH_TOKEN` from every pane.** That guard exists because a static token
+"defeats account-failover (which swaps the creds FILE, expecting claude to re-read it)" —
+a **failover** reason, not a billing one (`ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` are
+the billing entries in that deny-list). Account failover **deliberately does not reach the
+flagxo tier**, so that reason does not apply here; for a tier failover cannot swap, pinning
+auth to a stable token is strictly better than a credentials file that can lose a rotation
+race. The two rules agree.
 
 **8c. Trust the console CA + write flagxo's env file.** Install the CA (§6), then write
 the EnvironmentFile the unit reads (template:
@@ -314,6 +435,7 @@ the EnvironmentFile the unit reads (template:
 sudo -u flagxo tee /home/reviewer/.nostromo-flagxo.env >/dev/null <<'ENV'
 FLAG_BRIDGE_MCP_URL=https://127.0.0.1:8930/mcp
 FLAGBRIDGE_MCP_TOKEN=<the SAME token as the console's FLAGBRIDGE_MCP_TOKEN>
+CLAUDE_CODE_OAUTH_TOKEN=<the `claude setup-token` value from §8b Path A; omit for Path B>
 NODE_EXTRA_CA_CERTS=/usr/local/share/nostromo/flagbridge-cert.pem
 FLAGBRIDGE_FLAGXO_HOME=/home/reviewer/nostromo-flag
 # optional (driver defaults apply): FLAGBRIDGE_FLAG_ID=flagxo  FLAGBRIDGE_PSI_SHED=20
@@ -324,8 +446,20 @@ sudo chmod 600 /home/reviewer/.nostromo-flagxo.env
 
 (reviewnode's file carries `FLAGBRIDGE_FLAGXO_HOME`, `FLAGBRIDGE_FLAG_ID`,
 `FLAG_BRIDGE_MCP_URL`, `NODE_EXTRA_CA_CERTS`, `FLAGBRIDGE_PSI_SHED`,
-`FLAGBRIDGE_MCP_TOKEN`. On a `FLAGBRIDGE_TLS=0` console use `https://service.invalid/reference` and drop
-`NODE_EXTRA_CA_CERTS`.)
+`FLAGBRIDGE_MCP_TOKEN` — plus `CLAUDE_CODE_OAUTH_TOKEN` once §8b Path A is used. On a
+`FLAGBRIDGE_TLS=0` console use `https://service.invalid/reference` and drop `NODE_EXTRA_CA_CERTS`.)
+
+**Two secrets now live in this file** (`FLAGBRIDGE_MCP_TOKEN` and, under Path A,
+`CLAUDE_CODE_OAUTH_TOKEN`), so `0600` + `flagxo`-owned is load-bearing, not hygiene.
+Note the honest consequence for §8's confinement claim: the spawned `claude` inherits this
+environment and can read it back (`/proc/self/environ`), so the Flag XO session *can* see
+its own token. That is not new — the MCP bearer was already reachable the same way — but a
+subscription credential is the higher-value secret. What bounds it: `--disallowedTools
+Bash,WebFetch,WebSearch` removes the general exfiltration verbs, and a `setup-token` grant
+is **inference-only** (the binary refuses it for Remote Control: "Long-lived tokens … are
+limited to inference-only for security reasons") and is revocable on its own without
+touching the operator's login. Prefer it over copying `~/.claude/.credentials.json`, which
+grants strictly more and cannot be revoked separately.
 
 **8d. Install + enable the unit:**
 
@@ -337,6 +471,47 @@ sudo systemctl enable --now nostromo-flagxo.service
 systemctl status nostromo-flagxo               # active (running), After=nostromo-flagbridge
 journalctl -u nostromo-flagxo -n 30            # "Flag XO driver starting (login flagxo)"
 ```
+
+🚨 **`systemctl is-active` is NOT a health check for this tier, and neither is the
+journal's start line.** Both said everything was fine for the 21 hours the Flag XO
+produced nothing on 2026-09-07. Use `/api/flagxo` (§8e) or the `flagxo beat` journal line;
+they are the only signals that distinguish a working Flag XO from a running one.
+
+**8e. See what the Flag XO is doing — the beat.**
+
+The console runs as `flag` with `ProtectHome=read-only` and `/home/reviewer` is `0750
+flagxo:flagxo`, so **the console cannot read any file the driver writes**. The network is
+the only channel, and the driver uses it: every 60 s it POSTs a self-report to
+`/flagxo/beat` on the console, bearer-authed with the same `FLAGBRIDGE_MCP_TOKEN` it
+already holds for `/mcp` (no new secret). The console re-serves it on the cookie-gated
+`GET /api/flagxo`, and the viewer renders it as the **XO pill** in the command bar.
+
+```bash
+# From the browser session (cookie-gated), or with a session cookie:
+curl -sk --cookie "$COOKIE" https://127.0.0.1:8930/api/flagxo | jq
+# In the journal, once a minute, no console required:
+journalctl -u nostromo-flagxo -f | grep 'flagxo beat'
+```
+
+**Read it as TWO axes — this is the whole point.** They are independent, and one green
+light cannot carry both:
+
+| field | axis | what it means |
+|---|---|---|
+| `state` | **transport** | `live` / `stale` / `dark` — is the driver reporting at all. Derived by the console from **its own receipt clock**, so a driver that stops POSTing goes dark on its own. |
+| `working` | **work** | are its turns actually completing. `false` while `state:"live"` is the 2026-09-07 state exactly: driver alive, on cadence, every turn failing. |
+| `ever_seen` | — | `false` = never heard from since this console booted (not the same claim as "it died"). |
+| `beat.turns_ok` / `turns_failed` / `cost_usd_total` | work | `ok=0, failed=42, $0.00` over a day is proof of death that "the process is running" cannot argue with. |
+| `beat.last_turn_ok` | work | **always read beside `last_turn_end_ms`, never instead of it.** The timestamp advances on failures too (a churning driver is not a stalled one), so freshness alone reads as health — which is precisely how the outage stayed invisible. |
+| `beat.auth` | credential | `logged_in` / `auth_method` / `api_provider` / `subscription_type` only. **Presence, not validity** — see §8b: a bogus token reports `logged_in: true`. |
+| `beat.lease_read` / `observe_only_peer` | gating | reported separately, never collapsed into `can_act`, so "the lease was never read" stays distinguishable from "a peer bridge holds it". |
+
+A dead Flag XO still returns **`200 {"ok":true,"state":"dark"}`**: `ok` reports that the
+*read* succeeded, never that the subject is healthy. Returning `ok:false` would make the
+viewer render a transport error and hide the very fact the endpoint exists to show.
+
+Optional env (defaults shown): `FLAGBRIDGE_BEAT_MS=60000`, and `FLAGBRIDGE_BEAT_URL` if
+the beat must not be derived from `FLAG_BRIDGE_MCP_URL`'s origin.
 
 The unit runs `User=flagxo`, `ExecStart=/usr/local/bin/nostromo-flagxo`,
 `EnvironmentFile=/home/reviewer/.nostromo-flagxo.env` (no `-`: a missing file fails the
@@ -353,7 +528,13 @@ perms.
 **`--disallowedTools Bash,WebFetch,WebSearch`**, which DOES bind under bypass. Enforce
 for the `flagxo` login: a dedicated login (§2, structural via `User=flagxo`);
 read-only home except `reports/`; egress only to the console loopback `/mcp` and
-Anthropic; no ambient credentials reachable from the session.
+Anthropic; **no credentials beyond its own** reachable from the session. Stated precisely,
+because §8c's env file makes the loose form false: the session inherits — and can read back
+from `/proc/self/environ` — exactly the two secrets scoped to it, `FLAGBRIDGE_MCP_TOKEN`
+and (Path A) `CLAUDE_CODE_OAUTH_TOKEN`. It reaches **no** operator or console credential:
+not `FLAGBRIDGE_PASS`, not the console TLS key, not `~/.claude/.credentials.json` of any
+other login. Both of its own secrets are independently revocable without disturbing any
+other login, and the `setup-token` grant is inference-only.
 
 **Confinement evidence (S8.5 hard gate) — GREEN.**
 `PLANS/nostromo-flag-bridge/research/flagxo-confinement.md` records the live
@@ -422,9 +603,13 @@ sudo -u flagxo curl -sk -o /dev/null -w '%{http_code}\n' \
   **reviewnode gap:** its own ship's bridge is loopback-only, and the console dials the
   bridge over WireGuard, so docking reviewnode's own ship needs `BRIDGE_BIND=<wg-ip>:892N`
   + `BRIDGE_PASS` in that login's `.env` (S7.1) — a shared-infra change, operator call.
-- **Flag XO:** `journalctl -u nostromo-flagxo` shows `Flag XO driver starting (login
-  flagxo)`; `write_fleet_status` lands in `~/nostromo-flag/reports/`; every action
-  `verb()` is refused `fleet-gate-not-passed` until the fleet gate passes.
+- **Flag XO:** `write_fleet_status` lands in `~/nostromo-flag/reports/`; every action
+  `verb()` is refused `fleet-gate-not-passed` until the fleet gate passes. **Liveness is
+  signed off on `/api/flagxo` reading `state:"live"` AND `working:true` (§8e), NOT on the
+  `Flag XO driver starting` journal line** — that line, and `systemctl is-active`, were
+  both present and green throughout the 21-hour silence of 2026-09-07, because a start
+  message only ever proves a start. Confirm the beat is arriving *and* that turns are
+  completing; either half alone is the defect this gate now exists to catch.
 - **The UX gate (§8 of the console UX spec, #332):** `bin/flagbridge-gate.sh` drives the
   LIVE console over raw CDP (needs node ≥22 + a local Chrome; reads `FLAGBRIDGE_PASS`
   via `sudo -n cat` of `FLAGBRIDGE_ENV_FILE`, default `/home/reviewer/.nostromo-flag/env` —

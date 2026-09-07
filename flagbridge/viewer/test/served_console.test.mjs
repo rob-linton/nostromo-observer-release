@@ -1046,3 +1046,38 @@ test('a declared face must also be CONSUMED, or it is 16 KB that nothing can req
     assert.ok(html.includes(`var(--font-${m[1]}`), `--font-${m[1]} is referenced, not just defined`);
   }
 });
+
+// ---- the Flag XO (AI tier) liveness pill ------------------------------------------
+//
+// On 2026-09-07 the Flag XO produced nothing for 21 hours while the console showed
+// nothing wrong — because the console had no Flag XO surface at all. These assertions
+// pin the two properties that were missing, not merely that a pill exists.
+
+test('the command bar carries a Flag XO liveness pill keyed to /api/flagxo', () => {
+  assert.ok(/id="xopill"/.test(html) && /id="xodot"/.test(html) && /id="xotext"/.test(html),
+    'the XO pill, its transport dot and its work text are all present');
+  assert.ok(/\/api\/flagxo/.test(app), 'the pill is keyed to /api/flagxo');
+  assert.ok(/function renderFlagXo/.test(app), 'and rendered by its own function');
+});
+
+test('the XO pill separates TRANSPORT liveness from WORK liveness', () => {
+  // The whole point: for 21 h the driver was beating and every turn was failing. A pill
+  // that maps `state === "live"` straight to a green light would have been green
+  // throughout, so `working` must be consulted independently of `state`.
+  assert.ok(/x\.work || 'unproven'/.test(app) && /work === 'yes'/.test(app),
+    'the pill reads `working` — a beating driver is NOT automatically a healthy one');
+  assert.ok(/FAILING/.test(app),
+    'and can render FAILING on a live transport rather than folding it into the dot');
+  assert.ok(/NEVER SEEN/.test(app),
+    'never-heard-from is distinguishable from heard-from-then-died');
+});
+
+test('a failed /api/flagxo read renders UNKNOWN and never fails the whole poll', () => {
+  // A console that blanks because it could not reach the AI tier hides the ships too,
+  // and "I cannot tell" must never render as "it is fine".
+  assert.ok(/UNKNOWN/.test(app), 'an unreadable XO reads UNKNOWN');
+  const poll = app.slice(app.indexOf('async function poll()'));
+  const xoLine = poll.slice(poll.indexOf("api('/api/flagxo')"), poll.indexOf("api('/api/flagxo')") + 200);
+  assert.ok(!/throw new Error/.test(xoLine),
+    'the flagxo read must NOT throw out of poll() the way /api/fleet does');
+});

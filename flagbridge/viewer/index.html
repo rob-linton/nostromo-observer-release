@@ -1029,6 +1029,12 @@
       <button class="pill-btn sw-pill" id="themetoggle" type="button" aria-label="Cycle theme" title="Cycle theme (persists)">◱ <span class="lbl">THEME · </span><span class="tname" id="themename">LCARS</span></button>
       <a class="pill-btn sw-pill alt" id="inboxpill" href="#questionsview" hidden aria-label="Open questions">⚑ <b class="tnum" id="inboxcount">0</b> <span class="lbl">INBOX</span></a>
       <span class="pill-btn sw-pill fleet dark" id="onlinepill" role="status" aria-live="polite" title="fleet-online state"><span class="link-dot" id="fleetdot"></span> <span class="lbl" id="onlinetext">ONLINE · 0 SHIPS</span></span>
+      <!-- The Flag XO (AI tier) liveness, from /api/flagxo. Two axes, deliberately NOT one
+           light: the dot is TRANSPORT (is the driver beating at all) and the text can read
+           FAILING while the dot is green — the driver alive and every turn failing is
+           exactly the 2026-09-07 state that nothing on this console could show. Starts
+           `dark` because never-heard-from is dark, not "fine so far". -->
+      <span class="pill-btn sw-pill dark" id="xopill" role="status" aria-live="polite" title="Flag XO (AI tier) — beat liveness"><span class="link-dot dark" id="xodot"></span> <span class="lbl">XO&nbsp;</span><span id="xotext">—</span></span>
       <!-- P1 (C2) liveness: the dot + text are DERIVED from poll success (LIVE / STALE / LINK LOST +
            "updated Ns ago"), never hard-coded. role=status so a state flip is announced. -->
       <span class="pill-btn sw-pill" id="linkpill" role="status" aria-live="polite"><span class="link-dot" id="linkdot"></span> <span id="badge">connecting…</span></span>

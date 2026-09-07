@@ -9,6 +9,7 @@
 //! the headless `flagxo` session is thin boilerplate added when that session is wired
 //! (S8.5 is the operator login).
 
+pub mod beat;
 pub mod driver;
 pub mod mcp;
 

@@ -166,7 +166,7 @@ async fn shutdown_marks_the_digest_paused() {
 async fn heartbeat_posts_to_the_inform_channel() {
     let (base, st) = spawn_slack(json!([])).await;
     let p = poster(&base);
-    p.heartbeat(7, 4).await.unwrap();
+    p.heartbeat(7, 4, "live").await.unwrap();
     let posts = st.posts.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0]["channel"], INFORM);

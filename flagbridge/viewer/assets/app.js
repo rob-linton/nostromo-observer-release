@@ -2292,6 +2292,50 @@ let inFlight = false;
 function nextDelay() {
   return link.failures ? Math.min(POLL_MAX_MS, POLL_MS * 2 ** Math.min(link.failures, 3)) : POLL_MS;
 }
+
+// ---- the Flag XO (AI tier) pill -------------------------------------------------
+//
+// Renders TWO axes that a single indicator cannot carry, and that the 2026-09-07 outage
+// proved are independent:
+//
+//   * the DOT is transport — is the driver beating at all (live / stale / dark);
+//   * the TEXT is work — are its turns actually completing.
+//
+// For 21 hours the driver was alive, on cadence, and every turn was failing to
+// authenticate. A console showing one green "Flag XO: up" light would have been green
+// throughout, which is why `FAILING` is rendered on a LIVE dot rather than folded into it.
+function renderFlagXo(x) {
+  const pill = document.getElementById('xopill');
+  const dot = document.getElementById('xodot');
+  const text = document.getElementById('xotext');
+  if (!pill || !dot || !text) return;
+  // A failed read is "I cannot tell", never "it is fine".
+  if (failed(x)) {
+    pill.className = 'pill-btn sw-pill dark';
+    dot.className = 'link-dot dark';
+    text.textContent = 'UNKNOWN';
+    pill.title = 'Flag XO — the console could not read /api/flagxo';
+    return;
+  }
+  const state = String(x.state || 'dark');
+  const everSeen = x.ever_seen === true;
+  // Three-valued on purpose: 'unproven' is the honest answer between a restart and the
+  // first completed turn, and rendering it as green is how a fresh corpse looks healthy.
+  const work = String(x.work || 'unproven');
+  const cls = state === 'live' ? (work === 'yes' ? 'ok' : work === 'no' ? 'bad' : 'warn')
+            : state === 'stale' ? 'warn' : 'dark';
+  dot.className = 'link-dot ' + cls;
+  pill.className = 'pill-btn sw-pill ' + (cls === 'ok' ? '' : cls === 'warn' ? 'stale' : 'dark');
+  if (state !== 'live') {
+    text.textContent = everSeen ? state.toUpperCase() : 'NEVER SEEN';
+  } else {
+    text.textContent = work === 'yes' ? 'LIVE' : work === 'no' ? 'FAILING' : 'NO TURN YET';
+  }
+  // The reason string is the console's own derivation, not the driver's claim about
+  // itself — it names the failure ("42 consecutive turns FAILED") rather than implying it.
+  pill.title = 'Flag XO — ' + (x.reason || state);
+}
+
 function schedulePoll(ms) {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(poll, ms == null ? nextDelay() : ms);
@@ -2305,9 +2349,14 @@ async function poll() {
     if (failed(f)) throw new Error((f && f.error) || 'fleet unavailable');
     const q = await api('/api/questions');
     if (failed(q)) throw new Error((q && q.error) || 'questions unavailable');
+    // The Flag XO read must NEVER be able to fail the whole poll: a console that goes
+    // blank because it could not reach the AI tier hides the fleet as well. Its own
+    // failure is rendered AS the XO being unknown, which is the honest answer.
+    const xo = await api('/api/flagxo');
     markLinkOk();
     renderFleet(f);
     renderQuestions(q);
+    renderFlagXo(xo);
     if (selectedShip) await selectShip(selectedShip);
   } catch (e) {
     markLinkFail(String((e && e.message) || e));

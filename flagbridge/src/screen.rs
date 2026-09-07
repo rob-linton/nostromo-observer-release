@@ -27,8 +27,21 @@ pub struct PaneChunk {
 }
 
 /// The per-ship live-output store: a bounded byte tail per pane + a fan-out channel.
+/// A pane's retained tail, and the SEQ those bytes already account for.
+///
+/// The seq is load-bearing for resync. The viewer drops any `out` whose seq is
+/// <= the last one it applied, so a snapshot must be stamped with the seq its
+/// bytes already contain. Stamping a resync `0` would make every still-queued
+/// chunk look new and re-paint bytes the tail already has — divergence in the
+/// other direction, and just as invisible.
+#[derive(Default)]
+struct Tail {
+    bytes: VecDeque<u8>,
+    last_seq: u64,
+}
+
 pub struct PaneScreens {
-    tails: Mutex<HashMap<String, VecDeque<u8>>>,
+    tails: Mutex<HashMap<String, Tail>>,
     tx: broadcast::Sender<PaneChunk>,
 }
 
@@ -54,12 +67,13 @@ impl PaneScreens {
             let mut tails = self.tails.lock().unwrap();
             let tail = tails.entry(pane_id.to_string()).or_default();
             if is_snapshot {
-                tail.clear();
+                tail.bytes.clear();
             }
-            tail.extend(bytes.iter().copied());
-            while tail.len() > TAIL_CAP {
-                tail.pop_front();
+            tail.bytes.extend(bytes.iter().copied());
+            while tail.bytes.len() > TAIL_CAP {
+                tail.bytes.pop_front();
             }
+            tail.last_seq = tail.last_seq.max(seq);
         }
         // A send error only means no viewers are attached — the tail still updated.
         let _ = self.tx.send(PaneChunk {
@@ -72,11 +86,18 @@ impl PaneScreens {
 
     /// The pane's current byte tail — the first frame a newly-opened viewer replays.
     pub fn tail(&self, pane_id: &str) -> Vec<u8> {
+        self.tail_at(pane_id).0
+    }
+
+    /// The pane's byte tail AND the seq those bytes already account for. A viewer
+    /// handed this pair can drop everything at or below that seq, which is what
+    /// makes a resync idempotent rather than a double-paint.
+    pub fn tail_at(&self, pane_id: &str) -> (Vec<u8>, u64) {
         self.tails
             .lock()
             .unwrap()
             .get(pane_id)
-            .map(|t| t.iter().copied().collect())
+            .map(|t| (t.bytes.iter().copied().collect(), t.last_seq))
             .unwrap_or_default()
     }
 
