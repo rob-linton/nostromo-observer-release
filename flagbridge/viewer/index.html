@@ -148,6 +148,15 @@
     .pill-btn.alt{color:var(--warn);border-color:var(--warn)}
     .pill-btn.alt b{color:inherit}
     #inboxpill[hidden]{display:none}
+    /* The whole right column, hidden. `display:none` beats the `.col{display:contents}` that
+       dissolves the aside below 1181 (higher specificity AND both set display), so one rule covers
+       every tier. The command-bar control keeps the pill shape rather than the panel chevron's
+       26px box — it sits among pills, not in a band — and it is the ONE .hcollapse outside a
+       .panel-h, so it needs its own sizing or it inherits nothing. */
+    body.col-hidden #rightcol{display:none}
+    #colhide{gap:7px}
+    #colhide[aria-expanded="false"]{border-color:var(--accent);color:var(--accent)}
+    [data-theme="lcars"] .cmdbar #colhide[aria-expanded="false"]{background:var(--accent-3);color:var(--on-accent)}
     #onlinepill.ok .link-dot{background:var(--ok);box-shadow:0 0 8px var(--ok)}
     #onlinepill.warn .link-dot{background:var(--warn);box-shadow:0 0 8px var(--warn)}
     #onlinepill.crit .link-dot{background:var(--crit);box-shadow:0 0 8px var(--crit)}
@@ -976,6 +985,10 @@
          and defeats the point of tiling terms. Weighting only bites when both want more room than
          there is: while the drill is small (no ship selected) the equal flex-grow still lets the
          wall take the space. The wall stays fully readable because its body scrolls. */
+      /* with the column gone the workspace is ONE column — otherwise the 1fr track stays and the
+         left column keeps its old width beside an empty gutter, which is not "hidden", it is
+         "invisible but still taking up the room". */
+      body.col-hidden main.workspace{grid-template-columns:minmax(0,1fr)}
       main.workspace > section.col > #fleetview{flex:1 1 40%}
       main.workspace > section.col > #drillview{flex:1 1 60%}
       /* a COLLAPSED wall must not still claim half the column — it has no body left to show */
@@ -1173,6 +1186,16 @@
            in place (persists via settings.mjs) · ⚑ N INBOX (open-question count, hidden at 0, jumps to
            the Inbox) · ● ONLINE (fleet-online state). #linkpill (LIVE / STALE / LINK LOST — the
            console's own link liveness) stays distinct. ≤700 every pill collapses to its glyph/dot. -->
+      <!-- OPERATOR 2026-09-07: "the ability to hide/show the right hand panel with the inbox,
+           dock registration form and fleet link". ONE control over the WHOLE column, distinct from
+           the per-panel chevrons that already fold dock / fleet link / inbox individually.
+           It lives in the COMMAND BAR, and that is the load-bearing detail: a control inside the
+           column would vanish with the column, leaving no way back. Same .hcollapse/data-collapse
+           delegation as the panel chevrons, so it inherits their handler, their aria-expanded
+           bookkeeping and their persistence rather than growing a second mechanism. -->
+      <button class="pill-btn sw-pill hcollapse colhide" id="colhide" type="button" data-collapse="col" aria-expanded="true" aria-controls="rightcol" aria-label="Hide the right panel (inbox, dock, fleet link)"
+              data-label-on="Hide the right panel (inbox, dock, fleet link)" data-label-off="Show the right panel (inbox, dock, fleet link)"
+              title="Hide the right panel (inbox, dock, fleet link)">▥ <span class="lbl">PANEL</span></button>
       <button class="pill-btn sw-pill" id="themetoggle" type="button" aria-label="Cycle theme" title="Cycle theme (persists)">◱ <span class="lbl">THEME · </span><span class="tname" id="themename">LCARS</span></button>
       <a class="pill-btn sw-pill alt" id="inboxpill" href="#questionsview" hidden aria-label="Open questions">⚑ <b class="tnum" id="inboxcount">0</b> <span class="lbl">INBOX</span></a>
       <span class="pill-btn sw-pill fleet dark" id="onlinepill" role="status" aria-live="polite" title="fleet-online state"><span class="link-dot" id="fleetdot"></span> <span class="lbl" id="onlinetext">ONLINE · 0 SHIPS</span></span>
@@ -1242,7 +1265,7 @@
     </section>
 
     <!-- ============ RIGHT: FLEET INBOX + DOCK + ROSTER ============ -->
-    <aside class="col">
+    <aside class="col" id="rightcol">
       <!-- FLEET INBOX. It sat between two panels that both carried the purple band and had none
            itself — no .panel-h at all, so `[data-theme="lcars"] .panel-h{background:var(--accent-4)}`
            had nothing to paint and there was no chevron either. The operator spotted the gap from

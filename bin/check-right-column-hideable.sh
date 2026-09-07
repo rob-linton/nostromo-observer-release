@@ -37,7 +37,14 @@ grep -qE 'data-(collapse-col|hide-col|col-toggle)|\bid="colhide"|\bclass="[^"]*\
 
 # 5. NON-VACUITY: the three regions the operator named must genuinely sit inside that column.
 #    A control that hides an empty or unrelated container satisfies 1-4 and delivers nothing.
-col_block=$(awk '/<aside[^>]*class="[^"]*\bcol\b/,/<\/aside>/' "$H")
+# NOTE the boundary is spelled out rather than \b: awk uses POSIX ERE, where \b is NOT a word
+# boundary (gawk reads it as a backspace), so `\bcol\b` matched ZERO lines here and this clause
+# could never pass however correct the markup was — proven by `echo 'the col here' | awk '/\bcol\b/'`
+# printing nothing, and by the same awk without \b extracting the 56-line block correctly. The
+# header's "word-boundary matching throughout" is right for the grep clauses above and was silently
+# wrong for this one. `class="([^"]* )?col( [^"]*)?"` is the same intent in ERE both tools honour:
+# it matches class="col" and class="a col b", and still refuses class="column".
+col_block=$(awk '/<aside[^>]*class="([^"]* )?col( [^"]*)?"/,/<\/aside>/' "$H")
 [ -n "$col_block" ] || fail "VACUOUS: the aside.col block extracted empty"
 for want in 'id="dockview"' 'id="rosterview"'; do
   printf '%s' "$col_block" | grep -qF "$want" || fail "VACUOUS: $want is NOT inside the column the toggle hides"

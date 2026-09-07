@@ -1486,7 +1486,7 @@ function toggleBridgeExpanded() {
 // ONE line deliberately: the governing checks grep this as a line, and reflowing it broke a
 // check that was GREEN over working code — the same false-VIOLATED shape as an implementation
 // proxy. Formatting is not worth a red verdict on finished work.
-const COLLAPSIBLE = { dock: 'dock-collapsed', link: 'link-collapsed', inbox: 'inbox-collapsed', shipcards: 'shipcards-collapsed' };
+const COLLAPSIBLE = { dock: 'dock-collapsed', link: 'link-collapsed', inbox: 'inbox-collapsed', shipcards: 'shipcards-collapsed', col: 'col-hidden' };
 // Per-viewer, not per-fleet: which panels you keep folded is a preference about YOUR screen.
 // Wrapped because storage throws outright in a private window or with site data blocked, and a
 // console that will not load because it could not save a chevron is a worse bug than the chevron.
@@ -1512,6 +1512,14 @@ function setBlockCollapsed(key, collapsed) {
   const cls = COLLAPSIBLE[key];
   if (!cls) return;
   document.body.classList.toggle(cls, !!collapsed);
+  // The whole-column key also marks the ASIDE itself. Every other key folds a body INSIDE a panel,
+  // so <body> plus the region's own `.collapsed` says everything; 'col' hides a top-level layout
+  // element, and a reader asking "is the right column hidden?" should be able to see that on the
+  // column rather than having to know which body class governs it.
+  if (key === 'col') {
+    const aside = document.getElementById('rightcol');
+    if (aside) aside.classList.toggle('col-hidden', !!collapsed);
+  }
   for (const b of document.querySelectorAll(`.hcollapse[data-collapse="${key}"]`)) {
     // the control already names its region via aria-controls; mark THAT element collapsed as
     // well, so a region's state is legible from the region rather than only from <body>
@@ -1520,6 +1528,19 @@ function setBlockCollapsed(key, collapsed) {
       if (region) region.classList.toggle('collapsed', !!collapsed);
     }
     b.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    // A control may DECLARE its own wording. The noun-surgery below infers a label by stripping
+    // "Collapse the "/" panel" off the previous one, which works for the panel chevrons and
+    // mangles anything phrased differently: the command-bar column control starts as "Hide the
+    // right panel" and came back as "Expand the Hide the right panel". Inference is fine as the
+    // default and wrong as the only option, so a button that knows its own two labels says so.
+    const onLbl = b.getAttribute('data-label-on');
+    const offLbl = b.getAttribute('data-label-off');
+    if (onLbl && offLbl) {
+      const lbl = collapsed ? offLbl : onLbl;
+      b.setAttribute('aria-label', lbl);
+      b.title = lbl;
+      continue;
+    }
     const what = b.getAttribute('aria-label') || '';
     const noun = what.replace(/^(Collapse|Expand) the /, '').replace(/ panel$/, '');
     b.setAttribute('aria-label', `${collapsed ? 'Expand' : 'Collapse'} the ${noun} panel`);
