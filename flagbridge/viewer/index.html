@@ -292,31 +292,50 @@
     body[data-view="ship"] main.workspace{grid-template-columns:minmax(0,1fr)}
     body[data-view="ship"] main.workspace > section.col > #drillview{flex:1 1 auto;max-height:none}
     /* MINIMAL DECORATIONS: one flat panel, one rule per row, no bands, no cards, no chrome */
-    .simple{flex:1 1 auto;min-height:0;overflow:auto;padding:14px 18px;display:block}
-    .simple[hidden]{display:none}
-    /* STRUCTURED, not a text dump. One full-width card per ship — so a single ship uses the whole
-       width instead of stranding in a corner — with the agents as a responsive grid of discrete
-       cells beneath a header. Cards stack and top-align, which reads cleanly at one ship or six. */
-    .simple{display:block}
-    .simple .scard{background:var(--surface);border:1px solid var(--edge);border-radius:6px;margin-bottom:12px;overflow:hidden}
-    .simple .scard:last-child{margin-bottom:0}
-    .simple .shead{display:flex;align-items:baseline;gap:12px;padding:9px 14px;border-bottom:1px solid var(--edge)}
-    .simple .sname{font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-primary)}
-    .simple .sstate{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary)}
-    .simple .scount{margin-left:auto;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-tertiary)}
-    /* the agent grid: each cell is a discrete label + short status, so long topics ellipsise inside
-       their own cell and can never run together into a paragraph */
-    .simple .sgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;padding:12px 14px}
-    .simple .sag{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 10px;background:var(--surface-inset);border:1px solid var(--edge);border-radius:4px}
-    .simple .sag .dot{width:7px;height:7px;flex:0 0 auto}
-    .simple .agn{font-weight:700;color:var(--text-primary);white-space:nowrap;flex:0 0 auto}
-    .simple .agm{font-size:10.5px;color:var(--text-tertiary);white-space:nowrap;flex:0 0 auto}
-    .simple .agt{font-size:11px;color:var(--text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto;text-align:right}
-    .simple .none{color:var(--text-ghost);font-size:11.5px;padding:6px 0}
-    [data-theme="lcars"] .simple{grid-area:main}
-    [data-theme="lcars"] .simple .sname,[data-theme="lcars"] .simple .sstate,[data-theme="lcars"] .simple .scount{font-family:var(--font-display)}
-    [data-theme="lcars"] .simple .agn{font-family:var(--font-display)}
-    [data-theme="lcars"] .simple .agm,[data-theme="lcars"] .simple .agt{font-family:var(--font-data,ui-monospace,monospace)}
+    /* ============ THE SIMPLE VIEW — full-bleed live tiled fleet-glance ============
+       operator 2026-09-07: a grid of one tile per SHIP, each with a live sub-tile per AGENT,
+       tiny scalable font, all chrome removed except a thin NOSTROMO banner (with the way back to
+       HOME) and a small per-ship usage banner on each ship tile. IBM Plex Mono is the shipped
+       mono and stays legible small; the sub-tile text floors at 9px. */
+    #simpleview.simple{position:fixed;inset:0;z-index:200;display:flex;flex-direction:column;background:var(--ground);overflow:hidden}
+    /* belt-and-braces: the overlay already covers the chrome opaquely, but take it out of the
+       layout too so nothing peeks at an edge and focus cannot land behind the overlay */
+    body[data-view="simple"] header.cmdbar,
+    body[data-view="simple"] #lcars-rail,
+    body[data-view="simple"] #lcars-foot,
+    body[data-view="simple"] footer.credit{display:none}
+    #simpleview.simple[hidden]{display:none}
+    /* the ONE banner: NOSTROMO + return to HOME. No usage here. */
+    .sbanner{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:6px 12px;border-bottom:1px solid var(--edge);background:var(--surface-raised)}
+    .sbanner .sbrand{font-weight:700;letter-spacing:.18em;font-size:13px;color:var(--text-primary)}
+    .sbanner .sback{background:var(--surface);border:1px solid var(--edge);color:var(--text-secondary);border-radius:4px;font:inherit;font-size:11px;letter-spacing:.06em;padding:4px 10px;cursor:pointer}
+    .sbanner .sback:hover{border-color:var(--edge-bright);color:var(--text-primary)}
+    [data-theme="lcars"] .sbanner .sbrand{font-family:var(--font-display)}
+    [data-theme="lcars"] .sbanner .sback{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display)}
+    /* the fleet grid fills everything under the banner, edge to edge; cols set from ship count */
+    .sfleet{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(var(--scols,1),1fr);grid-auto-rows:1fr;gap:2px;padding:2px;overflow:auto}
+    .sfleet-empty{grid-column:1/-1;place-self:center;color:var(--text-ghost);font-size:13px}
+    .sship{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--surface);border:1px solid var(--edge);border-radius:4px;overflow:hidden}
+    /* the per-ship banner: name + this ship's own 5h/weekly usage bars */
+    .sship-cap{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:3px 8px;border-bottom:1px solid var(--edge);background:var(--surface-raised);min-width:0}
+    .sship-n{font-weight:700;letter-spacing:.06em;text-transform:uppercase;font-size:11px;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .suse-wrap{margin-left:auto;display:flex;gap:6px;flex:0 0 auto}
+    .suse{display:flex;gap:6px;align-items:center}
+    .ubar{display:inline-flex;align-items:center;gap:3px;font-size:9px;letter-spacing:.04em;color:var(--text-tertiary)}
+    .ubar b{font-weight:600}
+    .ubar .utrack{width:30px;height:5px;background:var(--edge);border-radius:2px;overflow:hidden;flex:0 0 auto}
+    .ubar .utrack i{display:block;height:100%;width:0;background:var(--ok)}
+    .ubar.hot .utrack i{background:var(--warn)}
+    .ubar.none{opacity:.5}
+    /* the live agent sub-tiles fill the ship tile */
+    .sship-grid{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(var(--acols,1),1fr);grid-auto-rows:1fr;gap:1px;overflow:hidden}
+    .sagt{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--surface-inset);overflow:hidden}
+    .sagt-cap{flex:0 0 auto;display:flex;align-items:center;gap:4px;padding:1px 5px;font-size:9px;color:var(--text-secondary);border-bottom:1px solid var(--edge);white-space:nowrap;overflow:hidden}
+    .sagt-cap .dot{width:5px;height:5px;flex:0 0 auto}
+    .sagt-n{overflow:hidden;text-overflow:ellipsis}
+    .sagt-term{flex:1 1 auto;min-height:0;margin:0;padding:2px 4px;font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:9px;line-height:1.25;color:var(--text-secondary);white-space:pre-wrap;overflow:hidden;word-break:break-word}
+    .sagt-none{grid-column:1/-1;place-self:center;color:var(--text-ghost);font-size:10px}
+    [data-theme="lcars"] .sship-n,[data-theme="lcars"] .sagt-cap{font-family:var(--font-display)}
     .panel-h{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge);background:var(--surface-raised);flex-wrap:wrap}
     .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700;min-width:0;overflow-wrap:anywhere}
     .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap;min-width:0}
@@ -1460,8 +1479,7 @@
        rule after the first ≤700 block is re-floored here) */
     @media (max-width:700px){
       .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount,.ship .tilemode{font-size:12px}
-      .simple .agn,.simple .agm,.simple .agt,.simple .sstate,.simple .scount,.simple .none{font-size:12px}
-      .simple .sgrid{grid-template-columns:minmax(0,1fr)}
+      /* SIMPLE view sub-tile text has its own 9px floor for the glance; do not 12px-floor it */
       /* the badge grows with its digits at the phone floor, so the circle stays a circle */
       #inboxcount{min-width:20px;height:20px}
     }

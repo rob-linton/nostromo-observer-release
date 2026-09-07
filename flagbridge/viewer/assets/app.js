@@ -2538,47 +2538,176 @@ function setView(view) {
   const simple = document.getElementById('simpleview');
   if (simple) simple.hidden = v !== 'simple';
   if (v === 'simple') renderSimple(lastRanked || []);
+  else unmountSimpleStreams(); // leaving SIMPLE tears down its live sockets — nothing streams off-screen
   if (lastRanked) renderRail(lastRanked);
   // the wall's whole-card boundary is measured from a rendered layout, so it has to be recomputed
   // when the layout changes underneath it
   if (v === 'home') requestAnimationFrame(fitWallToWholeRows);
 }
+// SIMPLE has no rail, so its ONE non-content control — the banner's ◂ HOME — and Esc are the way
+// back. Delegated because the banner is (re)rendered with the view.
+document.addEventListener('click', (ev) => {
+  const b = ev.target && ev.target.closest ? ev.target.closest('#simplehome') : null;
+  if (!b) return;
+  ev.preventDefault();
+  setView('home');
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && document.body.dataset.view === 'simple') {
+    ev.preventDefault();
+    setView('home');
+  }
+});
 /** ALL SHIPS AND ALL AGENTS, in one panel. The agents are the half a ship list omits, and they are
  *  already on the card: `crew_tiles.panes` has shipped since #477. Rendered flat — one row per
  *  ship, its agents inline — because "just minimal decorations" rules out the card, the band and
  *  the meter, not merely the other panels. */
+// ============ THE SIMPLE VIEW — a live tiled fleet-glance ============
+// Operator 2026-09-07, across several clarifications: a full-bleed grid of one tile PER SHIP, each
+// holding a sub-tile PER AGENT (XO + crew) whose terminal text scrolls live, at a tiny scalable
+// font, with all the console chrome removed except ONE thin banner (NOSTROMO + a minimal per-account
+// 5h/weekly usage bar) that also carries the way back to HOME.
+//
+// This reuses the console's existing per-pane stream seam — `/api/ships/:id/ws?pane=<pane_id>`
+// carrying {t:'snap'|'out', b64} — the same one the drill-in tiles consume. It does NOT spin up an
+// xterm per sub-tile (a whole fleet of them would be N x M terminals); each sub-tile is a light
+// <pre> that appends the decoded, ANSI-stripped tail, which is what "text scrolling up" at a very
+// small size wants. Headless panes decode through the same ndjEventToLines() the drill-in uses.
+//
+// PER-ACCOUNT USAGE is a DATA-PATH gap owned by cso-w6: the console does not yet expose the
+// broker's per-account Max usage (`GET /usage`) to the frontend. The banner renders the bars from
+// `window.__fleetUsage` (an array of {account, five_hour_pct, weekly_pct}) when present and a
+// placeholder when not, so display ships now and lights up when cso-w6 wires the feed.
+const stripAnsi = (x) =>
+  String(x)
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[\]P][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+const SIMPLE_TAIL = 60; // lines kept per sub-tile — the visible scrollback of the glance
+let simpleSockets = [];
+let simpleSig = '';
+function unmountSimpleStreams() {
+  for (const st of simpleSockets) {
+    st.closed = true;
+    clearTimeout(st.retry);
+    try { if (st.ws) st.ws.close(); } catch (_) { /* already gone */ }
+  }
+  simpleSockets = [];
+}
+function appendSimple(st, text) {
+  if (!text) return;
+  st.buf = (st.buf + stripAnsi(text)).slice(-8000);
+  const lines = st.buf.split('\n');
+  st.pre.textContent = lines.slice(-SIMPLE_TAIL).join('\n');
+  st.pre.scrollTop = st.pre.scrollHeight; // newest at the bottom — it scrolls up as text arrives
+}
+function openSimpleSocket(st) {
+  if (st.closed) return;
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${proto}://${location.host}/api/ships/${encodeURIComponent(st.ship)}/ws?pane=${encodeURIComponent(st.pane)}`;
+  const ws = new WebSocket(url);
+  st.ws = ws;
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (_) { return; }
+    if (m.t !== 'snap' && m.t !== 'out') return;
+    const bytes = b64ToBytes(m.b64);
+    if (st.headless) {
+      // NDJSON events → the same readable projection the drill-in renders, then flattened to text
+      const txt = new TextDecoder().decode(bytes);
+      for (const line of txt.split('\n')) {
+        const t = line.trim();
+        if (!t) continue;
+        try { appendSimple(st, ndjEventToLines(JSON.parse(t))); } catch (_) { /* partial frame */ }
+      }
+    } else {
+      appendSimple(st, new TextDecoder().decode(bytes));
+    }
+  };
+  ws.onclose = () => {
+    if (st.closed || st.ws !== ws) return;
+    st.backoff = Math.min(15000, (st.backoff || 800) * 2);
+    st.retry = setTimeout(() => openSimpleSocket(st), st.backoff);
+  };
+  ws.onerror = () => { /* onclose handles the retry */ };
+}
+function mountSimpleStreams() {
+  unmountSimpleStreams();
+  for (const el of document.querySelectorAll('#simpleview .sagt[data-pane]')) {
+    const st = {
+      ship: el.dataset.ship, pane: el.dataset.pane, headless: el.dataset.headless === '1',
+      pre: el.querySelector('.sagt-term'), buf: '', closed: false, backoff: 800,
+    };
+    if (!st.pre) continue;
+    el.setAttribute('data-ws-open', '1'); // the binding is the structural proof the check reads
+    simpleSockets.push(st);
+    openSimpleSocket(st);
+  }
+}
+// PER-SHIP usage, on the ship tile's own banner (operator: usage belongs to each ship, not the
+// top title bar). flagbridge's `/api/usage` -> UsageView is already per-ship; the fields consumed
+// here are `five_hour_pct` / `weekly_pct` on the ship object. Until cso-w6 surfaces them on the
+// ship card these read as a placeholder, so display ships now and fills in when the feed lands.
+function shipUsage(s) {
+  const u = (s && s.usage) || s || {};
+  const n = (x) => (typeof x === 'number' ? x : null);
+  return { five: n(u.five_hour_pct), week: n(u.weekly_pct) };
+}
+function shipUsageHtml(s) {
+  const { five, week } = shipUsage(s);
+  const bar = (pct, cls, lab) => {
+    if (pct == null) return `<span class="ubar ${cls} none" title="${lab} —"><b>${lab}</b><span class="utrack"><i></i></span></span>`;
+    const v = Math.max(0, Math.min(100, Math.round(pct)));
+    return `<span class="ubar ${cls}${v >= 90 ? ' hot' : ''}" title="${lab} ${v}%"><b>${lab}</b><span class="utrack"><i style="width:${v}%"></i></span></span>`;
+  };
+  return `<span class="suse">${bar(five, 'u5h', '5h')}${bar(week, 'uweek', 'wk')}</span>`;
+}
+function updateSimpleUsage(ranked) {
+  for (const s of ranked || []) {
+    const cap = document.querySelector(`#simpleview .sship[data-simple-ship="${(window.CSS && CSS.escape) ? CSS.escape(s.instance_id) : s.instance_id}"] .suse-wrap`);
+    if (cap) cap.innerHTML = shipUsageHtml(s);
+  }
+}
+// The whole SIMPLE view. Rebuilt only when the ship/pane SET changes (a signature) so the 2s poll
+// does not tear down and reconnect every live sub-tile; the usage bar updates every poll cheaply.
 function renderSimple(ranked) {
   const host = document.getElementById('simpleview');
   if (!host) return;
-  // A STRUCTURED fleet-glance, not a text dump. The first cut read "minimal decorations" as "strip
-  // all layout" and every agent became `<b>label</b> topic` inline, so long live topics ran
-  // together into a paragraph jammed top-left. Rebuilt: one CARD per ship with a header, and the
-  // agents as a responsive GRID of discrete cells beneath it — each cell a label + a short status,
-  // never a concatenated sentence. Minimal chrome, but a readable layout that uses the width.
-  host.innerHTML = ranked.length
+  const sig = ranked.map((s) => {
+    const panes = (s.crew_tiles && s.crew_tiles.panes) || [];
+    return `${s.instance_id}:${panes.map((p) => `${p.id}~${p.headless ? 1 : 0}`).join(',')}`;
+  }).join('|');
+  if (sig === simpleSig && host.querySelector('.sfleet')) { updateSimpleUsage(ranked); return; }
+  simpleSig = sig;
+
+  const cols = Math.max(1, Math.ceil(Math.sqrt(ranked.length || 1)));
+  const ships = ranked.length
     ? ranked.map((s) => {
         const panes = (s.crew_tiles && Array.isArray(s.crew_tiles.panes)) ? s.crew_tiles.panes : [];
         const ordered = [...panes.filter((p) => p.role === 'controller'), ...panes.filter((p) => p.role !== 'controller')];
-        const agents = ordered.length
+        const acols = Math.max(1, Math.ceil(Math.sqrt(ordered.length || 1)));
+        const subs = ordered.length
           ? ordered.map((p) => {
-              const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
-              // label + short status as DISCRETE elements: name, model, and the topic on its own
-              // ellipsised line (full text on hover) — so nothing concatenates into a sentence.
-              return `<div class="sag" data-simple-agent>` +
-                `<span class="dot ${st}"></span>` +
-                `<span class="agn">${esc(paneName(p))}</span>` +
-                `<span class="agm">${esc(p.model || '?')}${p.headless ? ' · headless' : ''}</span>` +
-                `<span class="agt" title="${esc(p.topic || '')}">${esc(p.topic || '—')}</span>` +
-                `</div>`;
+              const stt = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
+              return `<div class="sagt" data-simple-agent data-ship="${esc(s.instance_id)}" data-pane="${esc(p.id)}" data-headless="${p.headless ? 1 : 0}">` +
+                `<div class="sagt-cap"><span class="dot ${stt}"></span><span class="sagt-n" title="${esc(paneName(p))}">${esc(paneName(p))}</span></div>` +
+                `<pre class="sagt-term" aria-label="${esc(paneName(p))} live output"></pre></div>`;
             }).join('')
-          : '<div class="none">no agents reported</div>';
-        return `<div class="scard" data-simple-ship="${esc(s.instance_id)}">` +
-          `<div class="shead"><span class="sname">${esc(shipLabel(s))}</span>` +
-          `<span class="sstate">${esc(STATE_LABEL[cardStateOf(s)] || '')}</span>` +
-          `<span class="scount">${ordered.length} agent${ordered.length === 1 ? '' : 's'}</span></div>` +
-          `<div class="sgrid">${agents}</div></div>`;
+          : '<div class="sagt-none">no agents</div>';
+        return `<div class="sship" data-simple-ship="${esc(s.instance_id)}">` +
+          `<div class="sship-cap"><span class="sship-n" title="${esc(shipLabel(s))}">${esc(shipLabel(s))}</span>` +
+          `<span class="suse-wrap">${shipUsageHtml(s)}</span></div>` +
+          `<div class="sship-grid" style="--acols:${acols}">${subs}</div></div>`;
       }).join('')
-    : '<div class="none">No ships docked.</div>';
+    : '<div class="sfleet-empty">No ships docked.</div>';
+
+  host.innerHTML =
+    `<div class="sbanner">` +
+      `<button class="sback" type="button" id="simplehome" title="Back to HOME (Esc)" aria-label="Back to HOME">◂ HOME</button>` +
+      `<span class="sbrand">NOSTROMO</span>` +
+    `</div>` +
+    `<div class="sfleet" style="--scols:${cols}">${ships}</div>`;
+  mountSimpleStreams();
 }
 function renderRail(ranked) {
   const host = document.getElementById('railships');

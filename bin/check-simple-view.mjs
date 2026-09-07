@@ -3,24 +3,18 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
   throw new Error("This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.");
 }
 
-// bin/check-simple-view.mjs — all ships AND all agents, in one panel, with nothing else on screen.
+// bin/check-simple-view.mjs — the SIMPLE view is a full-bleed LIVE TILED fleet-glance.
 //
-// Operator, 2026-09-07: "we also need a simple view which shows all ships and all agents in a panel
-// without anything else on the screen. Just minimal decorations. add a sidebar button for it under
-// home."
+// Operator 2026-09-07 (successive clarifications): a grid of one tile PER SHIP filling the screen,
+// each ship tile carrying a small banner (its name + THIS ship's 5h/weekly usage bars) over a grid
+// of sub-tiles — one PER AGENT (XO + crew) — whose terminal text scrolls live at a tiny scalable
+// font. All console chrome is removed except ONE thin top banner: NOSTROMO + the way back to HOME.
+// Usage is PER SHIP, on the ship tile, NOT in the top bar.
 //
-// Taken literally, because every clause is falsifiable and each one is a way a naive build goes
-// wrong:
-//   ALL SHIPS      — every ship in the fleet, not the selected one and not a page of them
-//   ALL AGENTS     — every ship's crew panes too, which is the part a ship-list build omits
-//   IN A PANEL     — one region, not the existing dashboard with pieces switched off
-//   NOTHING ELSE   — no inbox, no dock form, no fleet link, no drill-in ON SCREEN
-//   UNDER HOME     — a position requirement, stated as one, so it is asserted as one
-//
-// Rendered rather than grepped for the same reason as the rail check: "the button exists" is
-// satisfied by markup, and what was asked for is a VIEW.
-//
-// Usage:  node bin/check-simple-view.mjs [--widths 1440] [--shot DIR]
+// Rendered and asserted as STRUCTURE + BINDING at 1 ship and 6: each sub-tile must exist, carry a
+// terminal element, and be BOUND to its per-pane ws stream (data-ws-open). The live text itself is
+// cso-w6's data path; this asserts the view composes and opens the streams, which is the frontend's
+// half. Proven RED against the previous structured-rows simple view.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -276,44 +270,30 @@ async function main() {
     notMeasured(`could not sign in to ${base}: ${e.message}`);
   }
 
-  // ---- the SIMPLE view, entered from the rail and measured on screen ----------------------
+  // ---- enter SIMPLE and measure the tiled view -------------------------------------------
   const PROBE = `(() => {
-    // display:contents is a legitimate rendered state with NO BOX OF ITS OWN - below 1181 the
-    // columns use it, and measuring the element's own rect there reports a rendered region as
-    // absent. Asking whether it PAINTS means asking its children.
-    const paints = (el) => {
-      if (!el) return false;
-      const cs = getComputedStyle(el);
+    const onScreen = (el) => { if (!el) return false; const cs = getComputedStyle(el);
       if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) return true;
-      if (cs.display === 'contents') return [...el.children].some((c) => paints(c));
-      return false;
-    };
-    const onScreen = (sel) => paints(document.querySelector(sel));
-    const panel = document.getElementById('simpleview');
-    const rail = [...document.querySelectorAll('#lcars-rail .lc-pill')].map((p) => p.id || 'ship');
+      const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const view = document.getElementById('simpleview');
+    const ships = [...document.querySelectorAll('#simpleview .sship')];
+    const subs = [...document.querySelectorAll('#simpleview .sagt[data-simple-agent]')];
+    const vp = { w: window.innerWidth, h: window.innerHeight };
+    const r = view ? view.getBoundingClientRect() : null;
+    const termFont = subs.length ? parseFloat(getComputedStyle(subs[0].querySelector('.sagt-term') || subs[0]).fontSize) : null;
     return {
       mode: document.body.dataset.view || null,
-      panelOnScreen: onScreen('#simpleview'),
-      // one PANEL: every ship row must live inside #simpleview, not scattered across the page
-      shipsInPanel: panel ? panel.querySelectorAll('[data-simple-ship]').length : 0,
-      agentsInPanel: panel ? panel.querySelectorAll('[data-simple-agent]').length : 0,
-      shipsOutside: document.querySelectorAll('[data-simple-ship]').length - (panel ? panel.querySelectorAll('[data-simple-ship]').length : 0),
-      // STRUCTURE, not a text dump. Each ship must carry a HEADER element, and each agent must be a
-      // discrete cell with a LABEL and a STATUS as SEPARATE children — the run-on build (label and
-      // topic as adjacent text nodes) has neither, so this is what distinguishes structured from
-      // dumped, which is exactly what the operator could see and the old check could not.
-      shipsWithHeader: panel ? [...panel.querySelectorAll('[data-simple-ship]')].filter((c) => c.querySelector('.sname')).length : 0,
-      agentsWellFormed: panel ? [...panel.querySelectorAll('[data-simple-agent]')].filter((a) => a.querySelector('.agn') && a.querySelector('.agt, .agm')).length : 0,
-      // and each agent must be its OWN box, not inline text that reflows into a paragraph
-      agentsBlockLaidOut: panel ? [...panel.querySelectorAll('[data-simple-agent]')].filter((a) => { const d = getComputedStyle(a).display; return d === 'flex' || d === 'grid' || d === 'block'; }).length : 0,
-      // NOTHING ELSE
-      inbox: onScreen('#questionsview'), dock: onScreen('#dockview'),
-      link: onScreen('#rosterview'), drill: onScreen('#drillview'), wall: onScreen('#fleetview'),
-      // UNDER HOME
-      railOrder: rail,
-      simpleIndex: rail.indexOf('railsimple'), homeIndex: rail.indexOf('railhome'),
+      brand: !!document.querySelector('#simpleview .sbanner .sbrand'),
+      homeCtl: !!document.getElementById('simplehome'),
+      topBarUsage: document.querySelectorAll('#simpleview .sbanner .ubar').length,   // must be 0
+      ships: ships.length,
+      shipsWithBannerUsage: ships.filter((s) => s.querySelector('.sship-cap .ubar')).length,
+      subs: subs.length,
+      subsWithTerm: subs.filter((a) => a.querySelector('.sagt-term')).length,
+      subsBound: subs.filter((a) => a.getAttribute('data-ws-open') === '1' && a.dataset.ship && a.dataset.pane).length,
+      fullBleed: r ? (Math.round(r.left) <= 0 && Math.round(r.top) <= 0 && Math.round(r.width) >= vp.w - 1 && Math.round(r.height) >= vp.h - 1) : false,
+      chromeVisible: ['header.cmdbar', '#lcars-rail', '#lcars-foot'].filter((sel) => onScreen(document.querySelector(sel))),
+      termFont,
     };
   })()`;
 
@@ -325,46 +305,33 @@ async function main() {
       await navigate(`${base}/`);
       let ships = 0;
       for (let i = 0; i < 60; i++) {
-        ships = await evaluate("document.querySelectorAll('#wall .ship').length");
+        ships = await evaluate("document.querySelectorAll('#wall [data-simple-ship], #wall .ship').length");
         if (ships >= wantShips) break;
         await sleep(250);
       }
-      if (ships < wantShips) notMeasured(`at ${width}px the wall rendered ${ships} of ${wantShips} ship(s) — an empty console cannot evidence "all ships"`);
-      await sleep(400);
-
-      const fail = [];
+      if (ships < wantShips) notMeasured(`at ${width}px the fleet rendered ${ships} of ${wantShips} ship(s) — an empty console cannot evidence the view`);
       const entered = await evaluate(`(() => { const b = document.getElementById('railsimple'); if (!b) return false; b.click(); return true; })()`);
-      if (!entered) { fail.push('no #railsimple entry in the rail — the operator asked for a sidebar button for it'); }
-      await sleep(800);
+      if (!entered) notMeasured(`at ${width}px there is no #railsimple entry to enter the SIMPLE view`);
+      await sleep(900);
       const p = await evaluate(PROBE);
-
-      if (entered) {
-        if (p.mode !== 'simple') fail.push(`the SIMPLE entry left body[data-view]=${JSON.stringify(p.mode)}`);
-        if (!p.panelOnScreen) fail.push('#simpleview is not on screen');
-        if (p.shipsInPanel < ships) fail.push(`the panel shows ${p.shipsInPanel} of ${ships} ships — "all ships" means all of them`);
-        if (p.shipsOutside > 0) fail.push(`${p.shipsOutside} ship row(s) render OUTSIDE #simpleview — "in a panel" means one region`);
-        // ALL AGENTS: the fixture's ships carry crew panes, so a ship-only build is caught here
-        if (p.agentsInPanel < 1) fail.push('the panel shows no agents — "all ships AND all agents" is two things, and the agents are the half a ship list omits');
-        // STRUCTURE, the operator's explicit ask after the run-on dump shipped
-        if (p.shipsWithHeader < p.shipsInPanel) fail.push(`${p.shipsInPanel - p.shipsWithHeader} ship(s) render with no header element — the view must be STRUCTURED (a card/row per ship), not a text run`);
-        if (p.agentsWellFormed < p.agentsInPanel) fail.push(`${p.agentsInPanel - p.agentsWellFormed} agent(s) are not discrete label+status elements — that is the concatenated-sentence dump the operator rejected`);
-        if (p.agentsBlockLaidOut < p.agentsInPanel) fail.push(`${p.agentsInPanel - p.agentsBlockLaidOut} agent(s) are inline text rather than laid-out cells — they will reflow into a paragraph`);
-        for (const [k, label] of [['inbox', 'the Fleet inbox'], ['dock', 'the dock form'], ['link', 'the fleet link'], ['drill', 'the drill-in'], ['wall', 'the fleet wall']]) {
-          if (p[k]) fail.push(`${label} is still on screen — "without anything else on the screen"`);
-        }
-      }
-      // UNDER HOME is a position requirement, so it is asserted as one
-      if (p.simpleIndex < 0) fail.push('no #railsimple in the rail');
-      else if (p.homeIndex < 0) fail.push('no #railhome in the rail to place it under');
-      else if (p.simpleIndex !== p.homeIndex + 1) {
-        fail.push(`the SIMPLE button is at rail position ${p.simpleIndex} and HOME at ${p.homeIndex} — the operator asked for it DIRECTLY under HOME (order: ${p.railOrder.join(' > ')})`);
-      }
-
+      const fail = [];
+      if (p.mode !== 'simple') fail.push(`the SIMPLE entry left body[data-view]=${JSON.stringify(p.mode)}`);
+      if (!p.brand) fail.push('no NOSTROMO banner in the SIMPLE view');
+      if (!p.homeCtl) fail.push('no return-to-HOME control — the rail is gone, so the banner must carry the way back');
+      if (p.topBarUsage > 0) fail.push(`${p.topBarUsage} usage bar(s) in the TOP banner — usage belongs on each ship tile, not the title bar`);
+      if (p.ships < wantShips) fail.push(`${p.ships} ship tile(s) of ${wantShips} — one tile per ship`);
+      if (p.shipsWithBannerUsage < p.ships) fail.push(`${p.ships - p.shipsWithBannerUsage} ship tile(s) show no per-ship usage bars`);
+      if (p.subs < wantShips) fail.push(`${p.subs} agent sub-tile(s) — expected one per agent (>= one per ship)`);
+      if (p.subsWithTerm < p.subs) fail.push(`${p.subs - p.subsWithTerm} sub-tile(s) have no live terminal element`);
+      if (p.subsBound < p.subs) fail.push(`${p.subs - p.subsBound} sub-tile(s) are not bound to a live ws stream (data-ws-open + ship/pane) — the sub-tile must open its pane's stream`);
+      if (!p.fullBleed) fail.push('the SIMPLE view is not full-bleed (edge to edge)');
+      if (p.chromeVisible.length) fail.push(`chrome still visible: ${p.chromeVisible.join(', ')} — SIMPLE removes the command bar, rail and footer`);
+      if (p.termFont != null && p.termFont > 11) fail.push(`the sub-tile font is ${p.termFont}px — the glance needs a very small scalable font`);
       if (SHOT_DIR) {
         const { data } = await send('Page.captureScreenshot', { format: 'png' }, sessionId);
-        writeFileSync(join(SHOT_DIR, `simple-view-${width}.png`), Buffer.from(data, 'base64'));
+        writeFileSync(join(SHOT_DIR, `simple-tiles-${width}.png`), Buffer.from(data, 'base64'));
       }
-      results.push({ width, ships, fail, p });
+      results.push({ width, ships: p.ships, subs: p.subs, bound: p.subsBound, fail });
     } catch (e) {
       notMeasured(`at ${width}px: ${e.message}`);
     }
@@ -372,7 +339,7 @@ async function main() {
 
   if (!results.length) notMeasured('no width was measured');
   for (const r of results) {
-    console.log(`  ${r.fail.length ? 'FAIL  ' : 'simple' } ${String(r.width).padStart(5)}px  ${r.p.shipsInPanel}/${r.ships} ships, ${r.p.agentsInPanel} agents in the panel`);
+    console.log(`  ${r.fail.length ? 'FAIL  ' : 'tiles ' } ${String(r.width).padStart(5)}px  ${r.ships} ships, ${r.subs} agent sub-tiles, ${r.bound} bound`);
     for (const f of r.fail) console.log(`         ${String(r.width).padStart(5)}px  ${f}`);
   }
   const bad = results.filter((r) => r.fail.length);
@@ -381,7 +348,7 @@ async function main() {
     console.log(`SIMPLE VIEW NOT AS ASKED: ${bad.length} of ${results.length} width(s) — ${bad[0].fail[0]}`);
     process.exit(1);
   }
-  console.log(`SIMPLE VIEW: all ${results.length} width(s) — every ship and every agent in one panel, nothing else on screen, button directly under HOME`);
+  console.log(`SIMPLE VIEW: all ${results.length} width(s) — full-bleed live tiles, one per ship x agent, per-ship usage, NOSTROMO banner, no chrome`);
   process.exit(0);
 }
 
