@@ -787,6 +787,16 @@
       [data-theme="lcars"] body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto 1fr auto;grid-template-areas:"sweep" "rail" "main" "foot";gap:6px;padding:6px}
       [data-theme="lcars"] #lcars-rail{flex-direction:row;flex-wrap:wrap;gap:6px;position:sticky;top:0;z-index:40;background:var(--ground);padding:2px 0;height:auto;align-self:stretch;overflow:visible}
       [data-theme="lcars"] .lc-cap,[data-theme="lcars"] .lc-grow{display:none}
+      /* THE NARROW-LCARS RAIL BUG: the rail is a horizontal WRAPPING pill band here (line above),
+         but #railships keeps its desktop `flex-direction:column` (a tall nested column of ship
+         pills). So it never joined the band — it stayed a ~400px-tall column, and its siblings
+         #railsettings/#raillogout (`.lc-pill{flex:1 1 auto}`, align stretch) grew + stretched to
+         that full height = two GIANT purple ovals in the content area, shoving the wall/inbox/
+         drill into slivers. Unwrap #railships (display:contents) so its pills become direct band
+         children: HOME/SIMPLE/ships/SETTINGS/LOG OUT are now all compact 44px pills that wrap, the
+         rail is a short band, and main gets its space back (matches the mock's ≤900 rail). The
+         ship-list content/order is unchanged; only its box stops forcing a tall column. */
+      [data-theme="lcars"] #railships{display:contents}
       [data-theme="lcars"] .lc-pill{flex:1 1 auto;width:auto;justify-content:center;min-height:44px;padding:8px 10px;font-size:12px;text-align:center}
       [data-theme="lcars"] .lc-pill .ix{display:none}
       [data-theme="lcars"] .cmdbar{border-radius:24px 8px 8px 24px;padding:6px 16px;gap:10px 14px}
