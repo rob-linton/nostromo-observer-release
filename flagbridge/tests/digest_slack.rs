@@ -22,6 +22,8 @@ struct SlackState {
     updates: Mutex<Vec<Value>>,
     pins_added: AtomicUsize,
     pins_items: Value,
+    /// canned `conversations.replies` payload (the pinned digest thread)
+    replies: Value,
 }
 
 async fn post_message(State(st): State<Arc<SlackState>>, Json(body): Json<Value>) -> Json<Value> {
@@ -40,13 +42,21 @@ async fn pins_add(State(st): State<Arc<SlackState>>, Json(_b): Json<Value>) -> J
 async fn pins_list(State(st): State<Arc<SlackState>>) -> Json<Value> {
     Json(json!({ "ok": true, "items": st.pins_items }))
 }
+async fn conversations_replies(State(st): State<Arc<SlackState>>) -> Json<Value> {
+    Json(json!({ "ok": true, "messages": st.replies }))
+}
 
 async fn spawn_slack(pins_items: Value) -> (String, Arc<SlackState>) {
+    spawn_slack_with_replies(pins_items, json!([])).await
+}
+
+async fn spawn_slack_with_replies(pins_items: Value, replies: Value) -> (String, Arc<SlackState>) {
     let state = Arc::new(SlackState {
         posts: Mutex::new(vec![]),
         updates: Mutex::new(vec![]),
         pins_added: AtomicUsize::new(0),
         pins_items,
+        replies,
     });
     let app = Router::new()
         .route("/chat.postMessage", post(post_message))
@@ -54,6 +64,7 @@ async fn spawn_slack(pins_items: Value) -> (String, Arc<SlackState>) {
         .route("/pins.add", post(pins_add))
         // pins.list is a GET in Slack; nostromo-slack uses api_get.
         .route("/pins.list", axum::routing::get(pins_list))
+        .route("/conversations.replies", axum::routing::get(conversations_replies))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -175,4 +186,42 @@ async fn heartbeat_posts_to_the_inform_channel() {
         text.contains("[FLAG] on station · 7 ships · 4 pending"),
         "got {text}"
     );
+}
+
+
+#[tokio::test]
+async fn digest_thread_operator_reply_is_ingested_bot_reply_is_not() {
+    use nostromo_slack::operators_from_env;
+
+    // The pinned digest thread: the PARENT digest (ts "1699.000"), then an OPERATOR reply
+    // answering DALLAS-q1, then a BOT reply for the same question. conversations.replies is
+    // oldest-first with the parent first.
+    let thread = json!([
+        { "ts": "1699.000", "text": "*2 questions pending* across 1 ships" },
+        { "ts": "1699.100", "user": "U_OP",    "text": "DALLAS-q1 option 2" },
+        { "ts": "1699.200", "bot_id": "B_FLAG", "user": "U_OP", "text": "DALLAS-q1 option 3" }
+    ]);
+    // a pinned digest already exists so digest_ts resolves without a post
+    let pins = json!([
+        { "type": "message", "message": { "ts": "1699.000", "text": "*2 questions pending* across 1 ships" } }
+    ]);
+    let (base, _st) = spawn_slack_with_replies(pins, thread).await;
+    let mut p = poster(&base);
+    p.ensure_digest("ignored").await.unwrap();
+    assert_eq!(p.digest_ts(), Some("1699.000"));
+
+    let operators = operators_from_env(Some("U_OP"));
+    let open_ids = vec!["DALLAS-q1".to_string()];
+    let intents = p.poll_thread_answers(&operators, &open_ids).await;
+
+    // EXACTLY ONE ingested answer — the operator reply. The bot reply (same question, same
+    // `user`) is NOT ingested (R-3.1).
+    assert_eq!(intents.len(), 1, "one operator answer ingested, the bot reply dropped: {intents:?}");
+    assert_eq!(intents[0].question_id, "DALLAS-q1");
+    assert_eq!(intents[0].option_key, Some(2));
+    assert_eq!(intents[0].by, "slack:U_OP");
+
+    // idempotent: a second poll (cursor advanced past both replies) ingests nothing more.
+    let again = p.poll_thread_answers(&operators, &open_ids).await;
+    assert!(again.is_empty(), "the answer is ingested exactly once: {again:?}");
 }

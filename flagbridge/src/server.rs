@@ -2312,13 +2312,37 @@ impl FleetSource for FleetManager {
 /// questions and edit the pinned Slack message + post the `[FLAG]` heartbeat. Runs
 /// only when Slack is configured; the DigestPoster's coalesce/lease logic is tested
 /// standalone in `digest_slack.rs`.
-async fn digest_task(manager: Arc<FleetManager>, mut poster: DigestPoster) {
+async fn digest_task(
+    manager: Arc<FleetManager>,
+    mut poster: DigestPoster,
+    operators: Vec<nostromo_slack::OperatorEntry>,
+) {
     let _ = poster.ensure_digest("No questions pending · 0 ships").await;
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
     loop {
         ticker.tick().await;
         let ships = manager.ship_count();
         let pending = manager.digest_pending_owned();
+        // S5.6 4th answer channel: ingest operator replies in the pinned digest THREAD and route
+        // each into the SAME `answer` path the console / `-ask` answers use, so it reaches the
+        // ship (previously stubbed — replies() had no production caller). A bot reply is never an
+        // operator answer; a reply must name an open question id.
+        let open_ids: Vec<String> = pending.iter().map(|q| q.id.clone()).collect();
+        for intent in poster.poll_thread_answers(&operators, &open_ids).await {
+            match manager
+                .answer(&intent.question_id, &intent.text, intent.option_key)
+                .await
+            {
+                Ok(_) => tracing::info!(
+                    question = %intent.question_id, by = %intent.by,
+                    "digest-thread operator reply routed to the ship"
+                ),
+                Err(e) => tracing::warn!(
+                    question = %intent.question_id, by = %intent.by, error = %e,
+                    "digest-thread operator reply could not be delivered"
+                ),
+            }
+        }
         let refs: Vec<&Question> = pending.iter().collect();
         let now = now_ms();
         // OP-15: the digest is the operator's off-console view of the fleet inbox, so it
@@ -3440,6 +3464,7 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
             tokio::spawn(digest_task(
                 manager.clone(),
                 DigestPoster::new(slack.clone(), ask, inform),
+                nostromo_slack::load_operators(&cfg.dir),
             ));
             tracing::info!("Fleet-Inbox digest poster started");
         }

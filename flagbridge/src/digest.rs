@@ -12,6 +12,7 @@ use nostromo_slack::Slack;
 use serde_json::Value;
 
 use crate::inbox::{Question, Severity};
+use nostromo_slack::{classify_author, OperatorEntry};
 
 /// `chat.update` hard-caps text at 4,000 chars; we truncate at 3,800 to leave room.
 const HARD_CAP: usize = 3_800;
@@ -21,6 +22,15 @@ const MAX_LINES: usize = 15;
 const LINE_CAP: usize = 160;
 /// Edits are coalesced to at most one per this window (§9.6.1).
 const COALESCE_MS: i64 = 5_000;
+
+/// Slack `ts` values are `"<secs>.<micros>"` strings; compare them numerically.
+fn ts_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let f = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+    f(a).partial_cmp(&f(b)).unwrap_or(std::cmp::Ordering::Equal)
+}
+fn ts_after(a: &str, b: &str) -> bool {
+    ts_cmp(a, b) == std::cmp::Ordering::Greater
+}
 
 fn sev_word(s: Severity) -> &'static str {
     match s {
@@ -148,6 +158,82 @@ fn is_digest_message(text: &str) -> bool {
         || text.contains("PENDING QUESTIONS UNKNOWN")
 }
 
+/// One operator answer extracted from a digest-thread reply, ready to route into the SAME
+/// answer path the console / `-ask` answers use (`AppState::answer`). `by` is the Slack
+/// provenance (`slack:<user>`), matching the inbox's other answer sources.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerIntent {
+    pub question_id: String,
+    pub text: String,
+    pub option_key: Option<u8>,
+    pub by: String,
+}
+
+/// Parse a digest-thread reply into `(question_id, answer_text, option_key)`. The operator sees
+/// each question's id at the head of its digest line (`DALLAS-q1 · high · …`), so a reply that
+/// answers one NAMES it: `DALLAS-q1 go ahead`, `DALLAS-q1: 2`, `DALLAS-q1 option 2`. The id must
+/// be one of the currently-open ids (so a stray number or chat line is ignored) and must sit at
+/// the START of the reply. A bare number / `option N` / `#N` tail becomes the `option_key`;
+/// anything else is free-text. Returns `None` when no open id is named.
+pub fn parse_digest_reply(text: &str, open_ids: &[String]) -> Option<(String, String, Option<u8>)> {
+    let t = text.trim();
+    // longest id first, so `DALLAS-q12` is not shadowed by `DALLAS-q1`
+    let mut ids: Vec<&String> = open_ids.iter().collect();
+    ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
+    for id in ids {
+        if let Some(rest) = t.strip_prefix(id.as_str()) {
+            // the id must be a whole token: next char is a separator or end-of-string
+            match rest.chars().next() {
+                None => return Some((id.clone(), String::new(), None)),
+                Some(c) if c.is_whitespace() || c == ':' || c == '-' || c == '.' => {}
+                _ => continue, // e.g. `DALLAS-q1x` is a different token
+            }
+            let ans = rest.trim_start_matches([':', ' ', '\t', '-', '.']).trim();
+            return Some((id.clone(), ans.to_string(), option_key_of(ans)));
+        }
+    }
+    None
+}
+
+/// Read a leading option choice from an answer body: a bare `2`, `#2`, or `option 2` / `opt 2`.
+fn option_key_of(ans: &str) -> Option<u8> {
+    let a = ans.trim().to_ascii_lowercase();
+    let digits = a
+        .strip_prefix("option")
+        .or_else(|| a.strip_prefix("opt"))
+        .unwrap_or(&a)
+        .trim_start_matches(['#', ' ', ':']);
+    // only when the WHOLE remaining body is that number (a free-text answer keeps option_key None)
+    digits.parse::<u8>().ok().filter(|_| digits == digits.trim())
+        .filter(|_| digits.chars().all(|c| c.is_ascii_digit()) && !digits.is_empty())
+}
+
+/// Turn one thread reply into an `AnswerIntent`, or `None`. Mechanical, R-3.1: a `bot` reply is
+/// NEVER an operator answer; a non-operator user reply is ignored; the console's own `🛰️` posts
+/// are skipped; and the reply must name an open question id.
+pub fn reply_to_intent(
+    msg: &Value,
+    operators: &[OperatorEntry],
+    open_ids: &[String],
+) -> Option<AnswerIntent> {
+    let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+    if text.trim_start().starts_with('\u{1f6f0}') {
+        return None; // NOSTROMO's own marker — never treat our post as an operator answer
+    }
+    let (kind, is_operator) = classify_author(msg, operators);
+    if kind != "user" || !is_operator {
+        return None;
+    }
+    let user = msg.get("user").and_then(Value::as_str).unwrap_or("");
+    let (question_id, ans, option_key) = parse_digest_reply(text, open_ids)?;
+    Some(AnswerIntent {
+        question_id,
+        text: ans,
+        option_key,
+        by: format!("slack:{user}"),
+    })
+}
+
 /// Posts and maintains the single pinned digest message, coalescing edits and
 /// gating them on a fleet lease.
 pub struct DigestPoster {
@@ -157,6 +243,10 @@ pub struct DigestPoster {
     digest_ts: Option<String>,
     last_edit_ms: i64,
     pending: Option<String>,
+    /// The `ts` of the newest digest-thread reply already ingested (S5.6 4th answer
+    /// channel). `None` until the first poll; advanced past every reply seen so an
+    /// operator answer is routed to the ship exactly once.
+    reply_cursor: Option<String>,
 }
 
 impl DigestPoster {
@@ -172,11 +262,76 @@ impl DigestPoster {
             digest_ts: None,
             last_edit_ms: 0,
             pending: None,
+            reply_cursor: None,
         }
     }
 
     pub fn digest_ts(&self) -> Option<&str> {
         self.digest_ts.as_deref()
+    }
+
+    /// Poll the pinned digest THREAD for new operator replies and return the answers to route
+    /// (S5.6, the Fleet-Inbox's 4th answer channel — previously stubbed with no ingestion). Reads
+    /// `conversations.replies` on the digest message, skips the parent (the digest itself) and any
+    /// reply at or before the cursor, classifies each mechanically (a bot is never the operator),
+    /// and maps a genuine operator reply that names an open question id to an `AnswerIntent`. The
+    /// caller routes each into `AppState::answer` — the SAME path the console / `-ask` answers use.
+    /// Advances the cursor past every reply seen, so an answer is ingested exactly once. No digest
+    /// thread yet (or Slack error) -> empty, never a failed tick.
+    pub async fn poll_thread_answers(
+        &mut self,
+        operators: &[OperatorEntry],
+        open_ids: &[String],
+    ) -> Vec<AnswerIntent> {
+        let Some(ts) = self.digest_ts.clone() else {
+            return Vec::new();
+        };
+        let cursor = self.reply_cursor.clone();
+        let payload = match self
+            .slack
+            .replies(&self.channel, &ts, cursor.as_deref(), 200)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        let msgs = payload
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut intents = Vec::new();
+        for m in &msgs {
+            let mts = m.get("ts").and_then(Value::as_str).unwrap_or("");
+            // the parent (the digest message itself) shares the thread ts; never an answer
+            if mts == ts {
+                continue;
+            }
+            // only replies strictly newer than the cursor (replies() `oldest` is exclusive, but
+            // guard anyway so a re-poll without a cursor cannot double-ingest)
+            if let Some(c) = cursor.as_deref() {
+                if !ts_after(mts, c) {
+                    continue;
+                }
+            }
+            if let Some(intent) = reply_to_intent(m, operators, open_ids) {
+                intents.push(intent);
+            }
+        }
+        // advance the cursor to the newest reply ts seen (answered or not — a non-answer reply
+        // must not be re-examined forever)
+        if let Some(newest) = msgs
+            .iter()
+            .filter_map(|m| m.get("ts").and_then(Value::as_str))
+            .filter(|t| *t != ts)
+            .max_by(|a, b| ts_cmp(a, b))
+        {
+            match &self.reply_cursor {
+                Some(c) if !ts_after(newest, c) => {}
+                _ => self.reply_cursor = Some(newest.to_string()),
+            }
+        }
+        intents
     }
 
     /// Re-find our pinned digest via `pins.list`; if absent, post `initial_text`
@@ -298,6 +453,52 @@ impl DigestPoster {
 mod tests {
     use super::*;
     use crate::inbox::Status;
+    use nostromo_slack::operators_from_env;
+    use serde_json::json;
+
+    fn open_ids() -> Vec<String> {
+        vec!["DALLAS-q1".to_string(), "DALLAS-q12".to_string(), "KANE-q3".to_string()]
+    }
+
+    #[test]
+    fn parse_digest_reply_names_an_open_id_and_reads_an_option() {
+        let ids = open_ids();
+        // bare option
+        assert_eq!(parse_digest_reply("DALLAS-q1 2", &ids), Some(("DALLAS-q1".into(), "2".into(), Some(2))));
+        // colon + "option N"
+        assert_eq!(parse_digest_reply("KANE-q3: option 3", &ids), Some(("KANE-q3".into(), "option 3".into(), Some(3))));
+        // free text -> no option_key
+        assert_eq!(parse_digest_reply("DALLAS-q1 go ahead and merge", &ids), Some(("DALLAS-q1".into(), "go ahead and merge".into(), None)));
+        // longest-id-first: q12 is not shadowed by q1
+        assert_eq!(parse_digest_reply("DALLAS-q12 yes", &ids).unwrap().0, "DALLAS-q12");
+        // a reply naming NO open id -> None (a stray chat line is ignored)
+        assert_eq!(parse_digest_reply("thanks!", &ids), None);
+        // a number alone -> None (must name a question)
+        assert_eq!(parse_digest_reply("2", &ids), None);
+        // an id that is only a prefix of a longer token -> None
+        assert_eq!(parse_digest_reply("DALLAS-q1x whatever", &ids), None);
+    }
+
+    #[test]
+    fn reply_to_intent_operator_yes_bot_no_stranger_no_selfpost_no() {
+        let ids = open_ids();
+        let ops = operators_from_env(Some("U_OP"));
+        // GENUINE operator reply naming a question -> an ingestable answer
+        let intent = reply_to_intent(&json!({"user":"U_OP","text":"DALLAS-q1 option 2"}), &ops, &ids);
+        assert_eq!(intent, Some(AnswerIntent {
+            question_id: "DALLAS-q1".into(), text: "option 2".into(), option_key: Some(2), by: "slack:U_OP".into(),
+        }), "an operator thread-reply becomes an ingested answer");
+        // a BOT reply (even carrying an operator `user`) -> NEVER an answer (R-3.1)
+        assert_eq!(reply_to_intent(&json!({"bot_id":"B1","user":"U_OP","text":"DALLAS-q1 option 2"}), &ops, &ids), None,
+            "a bot reply does not become an answer");
+        // a non-operator human -> ignored
+        assert_eq!(reply_to_intent(&json!({"user":"U_STRANGER","text":"DALLAS-q1 2"}), &ops, &ids), None);
+        // the console's OWN 🛰️ post -> never treated as an operator answer
+        assert_eq!(reply_to_intent(&json!({"user":"U_OP","text":"\u{1f6f0} DALLAS-q1 2"}), &ops, &ids), None);
+        // an operator reply that names no open question -> nothing to route
+        assert_eq!(reply_to_intent(&json!({"user":"U_OP","text":"looks good"}), &ops, &ids), None);
+    }
+
 
     fn q(id: &str, callsign: &str, sev: Severity, asked_at: i64, question: &str) -> Question {
         Question {

@@ -19,3 +19,4 @@ tokio = { version = "1", features = ["sync"] }
 # The round-trip tests point the client at a hand-rolled loopback fake-Slack
 # server, so no extra HTTP-server dependency is needed (tokio net only).
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync"] }
+tempfile = "3"

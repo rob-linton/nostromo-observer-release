@@ -383,8 +383,119 @@ fn last_ts(msgs: &[Value]) -> String {
         .to_string()
 }
 
+/// One operator entry in `<dir>/slack-operators.json`. `scopes` are `answer` and/or `plan`
+/// (per-ship grants land later). Parsed by hand from `serde_json::Value` so this crate keeps
+/// its serde-free footprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorEntry {
+    pub user: String,
+    pub scopes: Vec<String>,
+}
+
+fn parse_operator_entry(v: &Value) -> Option<OperatorEntry> {
+    let user = v.get("user").and_then(Value::as_str)?.trim();
+    if user.is_empty() {
+        return None;
+    }
+    let scopes = v
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(OperatorEntry { user: user.to_string(), scopes })
+}
+
+/// Load the operator allowlist from `<dir>/slack-operators.json` (accepting both
+/// `{"operators":[…]}` and a bare `[…]`). The JSON file is AUTHORITATIVE when present; when it
+/// is ABSENT the documented `NOSTROMO_SLACK_OPERATORS` env var (comma-separated Slack user ids,
+/// each granted default `answer`+`plan`) is honoured — the same contract the broker uses
+/// (broker/src/slack.rs). A missing/unparseable file never errors; Slack classification must
+/// not fail a tick.
+pub fn load_operators(dir: &Path) -> Vec<OperatorEntry> {
+    match std::fs::read_to_string(dir.join("slack-operators.json")) {
+        Ok(txt) => match serde_json::from_str::<Value>(&txt) {
+            Ok(v) => {
+                let arr = v
+                    .get("operators")
+                    .and_then(Value::as_array)
+                    .or_else(|| v.as_array());
+                arr.map(|a| a.iter().filter_map(parse_operator_entry).collect())
+                    .unwrap_or_default()
+            }
+            Err(_) => Vec::new(), // present-but-corrupt authored file: empty, not env fallback
+        },
+        Err(_) => operators_from_env(std::env::var("NOSTROMO_SLACK_OPERATORS").ok().as_deref()),
+    }
+}
+
+/// Parse `NOSTROMO_SLACK_OPERATORS` (comma-separated ids) into the allowlist, each id granted
+/// the default `answer`+`plan` scopes. Pure over its input. `None`/empty -> no operators.
+pub fn operators_from_env(val: Option<&str>) -> Vec<OperatorEntry> {
+    val.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| OperatorEntry {
+            user: s.to_string(),
+            scopes: vec!["answer".to_string(), "plan".to_string()],
+        })
+        .collect()
+}
+
+/// Classify a Slack message's author for the operator rules (R-3.1): a message carrying a
+/// `bot_id` is authored by a BOT and is NEVER the operator, regardless of any `user` field or
+/// text — this is the same mechanical gate the `-ask` path uses. Otherwise it is a `user`
+/// message, and it is the operator only if its `user` id is in the allowlist. Returns
+/// `(author_kind, is_operator)`.
+pub fn classify_author(msg: &Value, operators: &[OperatorEntry]) -> (&'static str, bool) {
+    let has_bot = msg.get("bot_id").map(|v| !v.is_null()).unwrap_or(false);
+    if has_bot {
+        return ("bot", false);
+    }
+    let is_operator = msg
+        .get("user")
+        .and_then(Value::as_str)
+        .map(|u| operators.iter().any(|o| o.user == u))
+        .unwrap_or(false);
+    ("user", is_operator)
+}
+
 #[cfg(test)]
 mod tests {
+    /// `NOSTROMO_SLACK_OPERATORS` is process-global; serialize env-touching tests.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn classify_author_bot_never_operator_and_allowlist_gates_users() {
+        use super::{classify_author, operators_from_env};
+        let ops = operators_from_env(Some("U_OP, U_TWO"));
+        // an operator id -> user + is_operator=true
+        assert_eq!(classify_author(&serde_json::json!({"user":"U_OP","text":"go"}), &ops), ("user", true));
+        // a NON-operator user -> user + false
+        assert_eq!(classify_author(&serde_json::json!({"user":"U_X","text":"go"}), &ops), ("user", false));
+        // a bot is NEVER the operator, even if its `user` is an operator id (R-3.1)
+        assert_eq!(classify_author(&serde_json::json!({"bot_id":"B1","user":"U_OP","text":"go"}), &ops), ("bot", false));
+    }
+
+    #[test]
+    fn load_operators_json_authoritative_env_fallback_when_absent() {
+        use super::load_operators;
+        let _g = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // absent JSON -> env fallback (the documented deploy path)
+        std::env::set_var("NOSTROMO_SLACK_OPERATORS", " U_ENV ,, U_TWO ");
+        let env_ops = load_operators(dir.path());
+        assert_eq!(env_ops.iter().map(|o| o.user.clone()).collect::<Vec<_>>(), vec!["U_ENV", "U_TWO"]);
+        assert_eq!(env_ops[0].scopes, vec!["answer", "plan"]);
+        // present JSON WINS over the env
+        std::fs::write(dir.path().join("slack-operators.json"), r#"[{"user":"U_JSON","scopes":["answer"]}]"#).unwrap();
+        let json_ops = load_operators(dir.path());
+        std::env::remove_var("NOSTROMO_SLACK_OPERATORS");
+        assert_eq!(json_ops.len(), 1);
+        assert_eq!(json_ops[0].user, "U_JSON");
+    }
+
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
