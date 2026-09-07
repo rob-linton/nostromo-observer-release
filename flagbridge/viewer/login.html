@@ -283,12 +283,16 @@
        overrun. The welcome STAYS — it is the registration experience, not decoration — but the
        longer prose gives way to the three steps, which are the part a first-time operator needs. */
     @media (max-width: 700px) {
-      main { padding: 12px; }
-      .stage { gap: 16px; }
-      .card { padding: 20px 18px 18px; gap: 12px; }
-      [data-theme="lcars"] .card { padding: 20px 20px 18px; }
+      /* the whole composition must fit a phone viewport (the gate measures 390×844) — trim the
+         gaps + padding (never a font size; the 12px floor and the 44px targets are untouched) so
+         the welcome + card + stripe stack without a vertical scroll. */
+      main { padding: 8px; }
+      .stage { gap: 12px; }
+      .card { padding: 18px 16px 16px; gap: 10px; }
+      [data-theme="lcars"] .card { padding: 18px 18px 16px; }
       .sweep .tag, .ribbon .sub { display: none; }
-      .welcome { gap: 12px; }
+      .welcome { gap: 10px; }
+      .flow { gap: 8px; }
       .purpose.long { display: none; }
       .flow li { grid-template-columns: 26px 1fr; gap: 10px; }
     }
