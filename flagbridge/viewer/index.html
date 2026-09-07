@@ -1654,6 +1654,11 @@
     .tile .tstate.lost{color:var(--crit)}
     .tile .zoom{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px;font-size:12px;padding:1px 7px;line-height:1.4}
     .tile.sel{outline:2px solid var(--ok);outline-offset:-1px}
+    /* the term that currently OWNS the mouse-wheel (clicked into): a distinct accent ring + glow so
+       the operator can see which term the wheel scrolls. Layers over the green .sel selection
+       outline; removed on click-out, when the wheel returns to the surrounding scroll view. */
+    .tile.wheel-own{box-shadow:inset 0 0 0 2px var(--accent),0 0 8px 0 var(--accent)}
+    [data-theme="lcars"] .tile.wheel-own{box-shadow:inset 0 0 0 2px var(--accent-3),0 0 9px 0 var(--accent-3)}
     /* a pty wider than its column at the 5px minimum font scrolls INSIDE the tile (the operator chose
        the columns) — never a clipped column, never a widened page */
     /* min-height:0 + flex, NOT a 120px floor: the floor is what made a tile taller than its row.

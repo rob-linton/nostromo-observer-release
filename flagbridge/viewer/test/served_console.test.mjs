@@ -105,6 +105,23 @@ test('the LIVE SHIP terminal (xterm.js + WS pty) is mounted', () => {
   assert.ok(/\/scrollback\?pane=/.test(app), 'scrollback-on-demand is wired');
 });
 
+test('a term captures the mouse-wheel on click and releases it on click-out (scroll-focus)', () => {
+  // clicking a feed tile sets the wheel-focus (which term owns the wheel) + a visible cue
+  assert.ok(/function setWheelFocus\(paneId\)/.test(app), 'setWheelFocus tracks which term owns the wheel');
+  assert.ok(/setWheelFocus\(sum\.id\)/.test(app), 'clicking a feed tile captures the wheel to that term');
+  assert.ok(/classList\.toggle\('wheel-own'/.test(app) && /\.tile\.wheel-own\{/.test(html), 'the wheel-owning term shows a distinct cue');
+  // the drill-in wheel handler acts ONLY for the term that owns the wheel, scrolls its own
+  // scrollback, and stops the event so it never chains to the surrounding scroll view
+  assert.ok(/termEl\.addEventListener\(\s*'wheel'/.test(app), 'a wheel handler is attached to the term');
+  assert.ok(/if \(wheelPane !== sum\.id\) return;/.test(app), 'the handler acts only for the term that owns the wheel');
+  assert.ok(/\.xterm-viewport'\);[\s\S]{0,60}scrollTop \+= evt\.deltaY/.test(app), 'it scrolls the term own scrollback');
+  assert.ok(/evt\.preventDefault\(\);\s*evt\.stopPropagation\(\);/.test(app), 'and stops the wheel chaining to the surrounding view');
+  // a click that is NOT inside a term tile RELEASES the wheel back to the surrounding view
+  assert.ok(/closest\('#shiptiles \.tile[^']*'\)\)[\s\S]{0,40}setWheelFocus\(null\)/.test(app), 'clicking outside a term releases the wheel');
+  // SIMPLE terms capture their own wheel too (the operator named the SIMPLE zoom term)
+  assert.ok(/function makeSimpleTerm[\s\S]{0,1400}addEventListener\(\s*'wheel'/.test(app), 'SIMPLE terms capture their own wheel');
+});
+
 test('the CONTROL arm-to-type panel is scope-gated and wired', () => {
   assert.ok(/id="drillcontrol"/.test(html), 'a CONTROL region');
   assert.ok(/from '\.\/picker\.mjs'/.test(app) && /\bArmState\b/.test(app), 'picker.mjs ArmState imported');
@@ -648,7 +665,7 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
   assert.ok(/term\.onScroll\(\(y\) => \{[\s\S]*?setFollow\(t, false\)/.test(region), 'S3: scrolling up pauses following');
   assert.ok(/class="follow on"/.test(region) && /id="followall"/.test(region), 'S3: per-tile ⤓ and ⤓ All buttons');
   // S5/S6 click-a-tile-to-select retargets ARM CONTROL; zoom-to-focus; dropdown = focused mode
-  assert.ok(/tile\.addEventListener\('click', \(\) => setActivePane\(sum\.id\)\)/.test(region), 'S6: click a tile to select it');
+  assert.ok(/tile\.addEventListener\('click', \(\) => \{[\s\S]*?setActivePane\(sum\.id\)/.test(region), 'S6: click a tile to select it');
   assert.ok(/function setActivePane[\s\S]*?getElementById\('ctltarget'\)[\s\S]*?sel\.dispatchEvent\(new Event\('change'\)\)/.test(region), 'S6: the control target follows the selected tile');
   assert.ok(/function setZoom\(paneId\)/.test(region) && /grid\.classList\.toggle\('zoomed', !!zoomPane\)/.test(region) && /\.tiles\.zoomed > \.tile:not\(\.zoom\)\{display:none\}/.test(html), 'S5: zoom-to-focus');
   assert.ok(/<option value="">ALL PANES · GRID<\/option>/.test(region) && /#shippane'\)\.addEventListener\('change', \(ev\) => setZoom\(ev\.target\.value \|\| null\)\)/.test(region), 'S5: the pane dropdown is the focused mode');

@@ -1301,6 +1301,26 @@ window.__flagTiles = tiles; // read-only debug handle for the measured audit (to
 let tilesShip = null;
 let activePane = null;
 let zoomPane = null;
+// Operator item `console-term-scroll-focus-capture`: clicking INTO a term captures the mouse-wheel
+// to THAT term's scrollback (no chaining to the surrounding page); clicking OUT returns the wheel
+// to the surrounding scroll view. `wheelPane` is the term id that currently owns the wheel (or
+// null). RED before this: wheeling any term scrolled the surrounding (panel-b) — the wheel was
+// never captured, focused or not, and there was no cue.
+let wheelPane = null;
+function setWheelFocus(paneId) {
+  wheelPane = paneId && tiles.has(paneId) ? paneId : null;
+  for (const [pid, t] of tiles) t.el.classList.toggle('wheel-own', pid === wheelPane);
+}
+// Click anywhere that is NOT inside a live-feed term tile RELEASES the capture, so the wheel goes
+// back to the surrounding scroll view. Wired once; the per-tile capture lives in buildShipView.
+if (!window.__termWheelWired) {
+  document.addEventListener('click', (evt) => {
+    if (!(evt.target instanceof Element) || !evt.target.closest('#shiptiles .tile, #simpleview .sagt')) {
+      setWheelFocus(null);
+    }
+  });
+  window.__termWheelWired = true;
+}
 function disposeTile(t) {
   t.closed = true;
   clearTimeout(t.retry);
@@ -2115,7 +2135,28 @@ function buildShipView(id, ship) {
       ta.tabIndex = -1;
     }
     const t = { el: tile, termEl, term, ws: null, sum, state: 'connecting', lastSeq: null, dec: null, ndjBuf: '', ro: null, closed: false, retry: null, backoff: 0, follow: true, userScale: null };
-    tile.addEventListener('click', () => setActivePane(sum.id));
+    // A tile click selects it AND captures the mouse-wheel to this term (the operator's ask).
+    tile.addEventListener('click', () => {
+      setActivePane(sum.id);
+      setWheelFocus(sum.id);
+    });
+    // While THIS term owns the wheel, a wheel over it scrolls its OWN scrollback and never chains
+    // to the surrounding page. Capture phase + preventDefault + stopPropagation: we scroll the
+    // xterm viewport ourselves so xterm's own handler can't also fire (double-scroll) and the
+    // browser's default scroll (which would move the surrounding view) is suppressed. When this
+    // term does NOT own the wheel, we do nothing — the surrounding scroll view handles it, which
+    // is the click-out behaviour.
+    termEl.addEventListener(
+      'wheel',
+      (evt) => {
+        if (wheelPane !== sum.id) return;
+        const vp = termEl.querySelector('.xterm-viewport');
+        if (vp) vp.scrollTop += evt.deltaY;
+        evt.preventDefault();
+        evt.stopPropagation();
+      },
+      { passive: false, capture: true },
+    );
     tile.querySelector('.zoom').addEventListener('click', (ev) => {
       ev.stopPropagation();
       setZoom(zoomPane === sum.id ? null : sum.id);
@@ -3062,6 +3103,20 @@ function makeSimpleTerm(container, cols, rows, scrollback) {
   // read-only mirror: xterm's hidden textarea must never open a keyboard / take focus
   const ta = container.querySelector('.xterm-helper-textarea');
   if (ta) { ta.readOnly = true; ta.tabIndex = -1; ta.setAttribute('aria-hidden', 'true'); ta.setAttribute('inputmode', 'none'); }
+  // Term scroll-focus capture (operator item), SIMPLE variant: a SIMPLE term is either the zoomed
+  // term the operator explicitly focused, or one glance tile among a fitted grid that does not
+  // itself scroll — so a wheel over it scrolls its OWN scrollback and never chains to the page.
+  // Same capture-phase + preventDefault + stopPropagation as the drill-in tiles.
+  container.addEventListener(
+    'wheel',
+    (evt) => {
+      const vp = container.querySelector('.xterm-viewport');
+      if (vp) vp.scrollTop += evt.deltaY;
+      evt.preventDefault();
+      evt.stopPropagation();
+    },
+    { passive: false, capture: true },
+  );
   return term;
 }
 // Fit the WHOLE cols x rows into the container by CSS zoom (never the live font — a font change
