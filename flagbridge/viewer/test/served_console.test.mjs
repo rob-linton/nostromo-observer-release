@@ -1000,7 +1000,15 @@ test('the aside stretches, and FLEET LINK is what grows into it', () => {
   // rows all 34px, still 0 and 0. Asserted as all three facts together, because any one of them
   // alone is satisfied by a state the operator has already rejected.
   assert.match(html, /main\.workspace > aside\.col > #rosterview\{flex:1 1 auto;min-height:0/, 'fleet link fills the column');
-  assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:0 0 auto\}/, 'the inbox is never asked to grow');
+  // "The inbox is never compressed" was satisfiable while the column could GROW. Once the shell is
+  // viewport-locked on every theme it is not: held rigid at 734px the inbox left 107px for the dock
+  // and the roster — less than their two heads — so they were CUT instead, 253px unreachable,
+  // measured under CRT at 1440. Priority now means it takes the largest share (its basis is much
+  // the biggest, so it absorbs least of any shortfall) and yields by SCROLLING its own body rather
+  // than by cutting its neighbours. Asserted with the body, because growth without the scroll is
+  // the version that clips.
+  assert.match(html, /main\.workspace > aside\.col > #questionsview\{flex:1 1 auto;min-height:0\}/, 'the inbox yields rather than cutting its neighbours');
+  assert.match(html, /#questionsview > #questionsbody,#dockview > #dockbody\{flex:1 1 auto;min-height:0;overflow:auto\}/, 'and yields by scrolling its own body');
   assert.match(html, /#rosterview #rosterlist\{flex:1 1 auto;min-height:0;overflow:auto;display:flex/, 'the list fills the panel and lays its rows out');
   // CORRECTED 2026-09-07. This asserted `flex:1 0 auto` and PASSED while the operator was
   // photographing the void. It was not wrong about the source — :393 really did say that, and

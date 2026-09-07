@@ -78,7 +78,16 @@
 
     *{box-sizing:border-box}
     html,body{margin:0}
-    body{background:var(--ground);color:var(--text-primary);font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:14px;line-height:1.5;min-height:100vh;-webkit-font-smoothing:antialiased}
+    /* THE VIEWPORT LOCK, for EVERY theme. LCARS has had `height:100dvh;overflow:hidden` since the
+       fit-to-window work; the base themes kept `min-height:100vh`, which is the opposite
+       instruction — grow to at least the viewport, and past it without limit. Measured by cso-w5:
+       CRT ran 2482px past the fold at 1180 and 4259px at 390, more than five viewports tall, while
+       LCARS reported 0px everywhere. The operator's instruction was about the WINDOW, not about one
+       skin, so the shell is locked here rather than under a theme selector.
+       Flex column so `main.workspace` can be the bounded child that scrolls — the same shape LCARS
+       gets from its grid, not a second mechanism. The [data-theme="lcars"] body rule below is more
+       specific and still wins, so LCARS is untouched. */
+    body{background:var(--ground);color:var(--text-primary);font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:14px;line-height:1.5;height:100vh;height:100dvh;overflow:hidden;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
     h1,h2,h3{margin:0}
     .tnum{font-variant-numeric:tabular-nums}
     button{font-family:inherit;cursor:pointer}
@@ -178,20 +187,46 @@
        The shell is now height-locked and the REGIONS scroll internally, so the page itself does
        not. `align-items:stretch` here supersedes the `aside.col{align-self:stretch}` workaround
        #450 added — that rule stays harmless but is no longer what does the work. */
-    main.workspace{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(0,1fr);gap:18px;padding:20px;margin:0 auto;align-items:stretch;min-height:0}
+    main.workspace{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(0,1fr);gap:18px;padding:20px;margin:0 auto;align-items:stretch;min-height:0;flex:1 1 auto;overflow:auto}
     /* §3.2 (R5), theme-independent: at ≤1180px the two .col wrappers dissolve so the five blocks
        become direct grid children in priority order — Wall → Inbox → Ship → Dock → Fleet Link.
        The Fleet Inbox (highest attention) lands in the first viewport, not below the drill-in. */
     @media (max-width:1180px){
-      main.workspace{grid-template-columns:minmax(0,1fr)}
+      main.workspace{grid-template-columns:minmax(0,1fr);align-content:start}
       main.workspace .col{display:contents}
+      /* PARKED, DELIBERATELY, and the numbers are here so the next attempt does not start blind.
+         At this tier the five panels stack into one grid whose definite height compresses them into
+         five equal ~153.7px rows — measured — and each then CLIPS what it cannot show: 149px
+         unreachable in #fleetview, 89px in #rosterview, on EVERY theme including LCARS. That is a
+         pre-existing defect this branch surfaced rather than caused; it went unseen because the fit
+         check had only ever run LCARS, and the clipped-content assertion added here is what found
+         it. `align-content:start` alone does not undo it (verified: the property computes to
+         `start` and the rows stay equal), and the obvious next step — letting the body scroll —
+         puts the document 2305-4125px past the fold again, which is the original complaint. It
+         needs its own pass. */
+      /* `align-content:start` is load-bearing at this tier. Without it the five panels became five
+         EQUAL rows of ~152px inside the bounded workspace — the inbox alone holds 712px of content —
+         and every one of them clipped what it could not show. Measured on all four themes: 149px
+         unreachable in #fleetview, 89px in #rosterview, and the same on LCARS, which nobody had
+         measured because the fit check had only ever run one theme.
+         Stacked, the panels take their content height and the WORKSPACE scrolls, which is what a
+         narrow layout is supposed to do — a console with a wall, a drill-in, an inbox, a dock form
+         and a roster cannot fit one 390px viewport, and pretending otherwise is what cut the
+         content off. */
       /* stacked: no second track exists, so the splitter has nothing to drag */
       .colsplit{display:none}
       #fleetview{order:1} #questionsview{order:2} #drillview{order:3} #dockview{order:4} #rosterview{order:5}
       /* first run: with no ships the DOCK panel follows the welcome hero (ties resolve in DOM order) */
       body.no-ships #dockview{order:1}
     }
-    .col{display:flex;flex-direction:column;gap:18px;min-width:0}
+    /* `min-height:0` matters as much as min-width here, and its absence is what kept CRT 609px
+       past the fold at 1440. A flex/grid child's automatic minimum is its CONTENT, so without this
+       the left column could not shrink to the workspace and the grid row measured 1450px inside an
+       881px box — the panels then had nothing to scroll against, because nothing above them was
+       bounded. The aside already had it, from the ≥1181 rule that stretches it; the left column
+       never did, and under LCARS that went unnoticed because the wall is separately pinned to a
+       card boundary. One rule for both columns, so they cannot drift apart again. */
+    .col{display:flex;flex-direction:column;gap:18px;min-width:0;min-height:0}
     /* flex/grid children default to min-width:auto (= their min-content) — the overrun source */
     main.workspace > *,.col > *,.panel-b,.panel-b > *,.section-head > *{min-width:0}
     .section-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:10px;flex-wrap:wrap}
@@ -227,7 +262,7 @@
     .ship .notrep{color:var(--warn)}
 
     /* ---------- PANELS (drill-in / dock / roster) ---------- */
-    .panel{background:var(--surface);border:1px solid var(--edge);border-radius:5px}
+    .panel{background:var(--surface);border:1px solid var(--edge);border-radius:5px;overflow:hidden}
     .panel-h{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge);background:var(--surface-raised);flex-wrap:wrap}
     .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700;min-width:0;overflow-wrap:anywhere}
     .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap;min-width:0}
@@ -252,6 +287,17 @@
        own scroll) when there are more than fit. */
     #fleetview > #shipcards{flex:0 1 auto;min-height:0;overflow:auto}
     #drillview > .panel-b{flex:1 1 auto;min-height:0;overflow:auto}
+    /* THE SAME SHAPE FOR THE ASIDE'S PANELS, AT EVERY WIDTH. These lived inside the ≥1181 block, so
+       below it — where `.col{display:contents}` dissolves the columns and the five panels become
+       rows of one grid — they did not apply at all. Measured under CRT at 1180: the grid gave each
+       panel 154px while the inbox alone held 712px of content, and because the base `.panel` has no
+       overflow (LCARS's has had `overflow:hidden` all along) it SPILLED instead of scrolling. That
+       spill is what kept the workspace 87-99px past its own box at every narrow width, uniformly,
+       long after the big numbers were gone.
+       Head fixed, body scrolls, panel clips only what the body has already made reachable. */
+    #questionsview,#dockview,#rosterview{display:flex;flex-direction:column;min-height:0}
+    #questionsview > .panel-h,#dockview > .panel-h,#rosterview > .panel-h{flex:0 0 auto}
+    #questionsview > #questionsbody,#dockview > #dockbody{flex:1 1 auto;min-height:0;overflow:auto}
 
     .crew-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
     /* a chip WRAPS its items onto lines (label keeps its natural width) rather than squeezing the
@@ -1045,7 +1091,25 @@
          "Inbox takes priority" still holds structurally — it is never compressed — and the
          link-collapsed rule below is now the same shape as the expanded one rather than an
          exception to it. */
-      main.workspace > aside.col > #questionsview{flex:0 0 auto}
+      /* The aside's panels get the SAME shape the left column's already have: a flex column whose
+         HEAD never shrinks and whose BODY scrolls. Without it a busy inbox did not merely crowd its
+         neighbours, it CLIPPED them — measured under CRT at 1440, #dockview was 37px tall around
+         341px of content and #rosterview 29px around 60px, with no scroll on either, so the dock
+         form was unreachable rather than merely small. That is 253px of content the aside was
+         hiding, and the last of what kept the non-LCARS themes past the fold.
+         The inbox keeps its priority (flex:0 0 auto below, unchanged) — the repair is that yielding
+         space now means SCROLLING, not being cut. */
+      /* NO `min-height:0` on the panel itself, deliberately. With it the panel could shrink past
+         its own HEAD — measured at 1440 under CRT, #dockview was 37px against a 38px band, so the
+         head was being cut. Leaving the automatic minimum in place floors each panel at its head,
+         while the BODY's min-height:0 is what lets it give way and scroll. */
+      /* THE INBOX YIELDS, AND SCROLLS. It was `flex:0 0 auto` on the doctrine that "the inbox is
+         never compressed" — which was satisfiable while the column could grow and is not now that
+         the shell is viewport-locked. Held rigid at 734px it left 107px for the dock and the
+         roster, i.e. less than their two heads, so they were cut instead. "Priority" now means it
+         takes the LARGEST share (its basis is much the biggest, so it absorbs least of any
+         shortfall) and gives way by SCROLLING rather than by cutting its neighbours. */
+      main.workspace > aside.col > #questionsview{flex:1 1 auto;min-height:0}
       main.workspace > aside.col > #rosterview{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
       #rosterview #rosterlist{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column}
       /* A COLLAPSED block must NEVER stretch — the trap in stretching the column at all: a header

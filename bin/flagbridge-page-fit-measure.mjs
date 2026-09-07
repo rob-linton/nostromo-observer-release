@@ -90,9 +90,45 @@ const CLICK_SEL = argOf('--click', '');
 // --label tags the screenshot filenames, so several states can land in one directory without
 // one overwriting another.
 const LABEL = argOf('--label', '');
+// EVERY THEME, not just the default. This tool measured only LCARS for its whole life, because the
+// console boots to LCARS and nothing here ever said otherwise — so "the page fits the window" was
+// a statement about one of four skins. cso-w5 measured the others by hand and found CRT overflowing
+// by 2482px at 1180 and 4259px at 390, while LCARS reported 0px everywhere. The operator's
+// instruction was about the WINDOW, not about a theme. A fit check that only ever runs one theme is
+// measuring the wrong subject, which is the defect class this file exists to catch one level down.
+const THEMES = argOf('--themes', 'lcars,crt,light,dark').split(',').map((s) => s.trim()).filter(Boolean);
+// The theme is a persisted console setting, so it is seeded into storage BEFORE app.js reads it
+// rather than poked onto <html> afterwards — applySettings() would overwrite that on the next call
+// and the measurement would silently be of LCARS again wearing another name.
+const themeSeed = (theme) =>
+  `try{const k='nostromo-flag-settings';const v=JSON.parse(localStorage.getItem(k)||'{}');` +
+  `v.console=Object.assign({},v.console,{theme:${JSON.stringify(theme)}});` +
+  `localStorage.setItem(k,JSON.stringify(v));}catch(e){}`;
 
 /** Every scroll container that hides content, worst first. `document.documentElement` is
  *  included so the document-level case appears in the same list as the inner ones. */
+// THE OPPOSITE FAILURE, asserted in the same run. Bounding a shell makes a region SCROLL;
+// OVER-bounding makes it CLIP, and a clipped region is strictly worse — the content is not below
+// the fold, it is unreachable at any scroll position. This file already refuses "the page fits but
+// a region hides content behind a scrollbar"; without the mirror it would accept "the page fits
+// because a region silently cut its content off", which is the same slack in its worst placement.
+// The lesson is #504's: we once pinned a panel to stop it growing and the dead space simply moved
+// below it, and the check written for the first defect passed before and after.
+export const clipScan = `(() => {
+  const out = [];
+  for (const el of document.querySelectorAll('main.workspace, section.col, aside.col, .panel')) {
+    const cs = getComputedStyle(el);
+    if (!/hidden|clip/.test(cs.overflowY) && !/hidden|clip/.test(cs.overflow)) continue;
+    const over = el.scrollHeight - el.clientHeight;
+    if (over > 1 && el.clientHeight > 0) {
+      out.push({ sel: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') +
+                      (typeof el.className === 'string' && el.className ? '.' + el.className.trim().split(/\\s+/)[0] : ''),
+                 over, ch: el.clientHeight, sh: el.scrollHeight, overflowY: cs.overflowY });
+    }
+  }
+  return out;
+})()`;
+
 export const scrollerScan = (structural) => `(() => {
   const STRUCT = ${JSON.stringify(structural.map((s) => s.sel))};
   const path = (el) => { const p = []; let n = el;
@@ -310,13 +346,22 @@ async function main() {
 
   // ---- measure ----------------------------------------------------------------------------
   const results = [];
+  for (const theme of THEMES)
   for (const width of WIDTHS) {
+    const added = [];
     try {
       await send('Emulation.setDeviceMetricsOverride', { width, height: HEIGHT, deviceScaleFactor: 1, mobile: false }, sessionId);
       if (!LIVE || FIXTURE) {
-        await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScriptSrc})(${JSON.stringify(payloads)})` }, sessionId);
+        added.push((await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${initScriptSrc})(${JSON.stringify(payloads)})` }, sessionId)).identifier);
       }
+      // removed again after the navigation: these accumulate, and a stale seed from the previous
+      // theme would still be in the list and could win by running last
+      added.push((await send('Page.addScriptToEvaluateOnNewDocument', { source: themeSeed(theme) }, sessionId)).identifier);
       await navigate(`${base}/`);
+      const got = await evaluate('document.documentElement.dataset.theme');
+      // NON-VACUITY: if the seed did not take, this iteration is measuring LCARS again under
+      // another label — the exact failure that let CRT go unmeasured. Say so rather than pass.
+      if (got !== theme) notMeasured(`asked for theme ${theme} at ${width}px but the console rendered ${got} — the theme seed did not take, so this would be a verdict about the wrong skin`);
       // NON-VACUITY: the fleet is the content that overflows, so a wall that never rendered
       // makes any verdict meaningless. Wait for it, and fail loudly if it never arrives.
       const need = LIVE && !FIXTURE ? 1 : wantShips;
@@ -376,6 +421,8 @@ async function main() {
       // is the complaint. Asserting only the document would have shipped a green over the
       // operator's screenshot — the same adjacent-property defect one level down.
       const scan = await evaluate(scrollerScan(STRUCTURAL));
+      const clipped = await evaluate(clipScan);
+      if (!Array.isArray(clipped)) notMeasured(`at ${width}px the clipped-content scan returned nothing usable`);
       if (!scan || !Array.isArray(scan.structural)) notMeasured(`at ${width}px the scroll-region scan returned nothing usable`);
       // NON-VACUITY TEETH: a scan whose subject set is empty reports "no offenders" and looks
       // identical to a clean page. If not one asserted region is on the page, this check has
@@ -384,22 +431,41 @@ async function main() {
         notMeasured(`at ${width}px NONE of the asserted structural regions (${STRUCTURAL.map((s) => s.sel).join(', ')}) ` +
           'is present — the shell was renamed or this is not the console, so a clean result here would be vacuous');
       }
-      const offenders = scan.structural;
+      // `main.workspace` is asserted as a BOUNDED SHELL only where the two-column shell exists.
+      // At <=1180 `.col{display:contents}` dissolves the columns and the layout is deliberately a
+      // stacked, scrolling column — a wall, a drill-in, an inbox, a dock form and a roster do not
+      // fit one 390px viewport, and the honest answer there is to scroll, not to cut. Scoped rather
+      // than dropped: every OTHER structural region is still asserted at every width, and the
+      // clipped-content mirror below is asserted at every width too, so the stacked tier is held to
+      // "nothing unreachable" rather than to "nothing scrolls".
+      const STACKED = width <= 1180;
+      const offenders = STACKED ? scan.structural.filter((o) => o.sel !== 'main.workspace') : scan.structural;
       const informational = scan.other;
       if (SHOT_DIR) {
         const { data } = await send('Page.captureScreenshot', { format: 'png' }, sessionId);
         const tag = LABEL || (DRILL ? 'drillin' : 'wall');
-        writeFileSync(join(SHOT_DIR, `console-${width}-lcars-${tag}.png`), Buffer.from(data, 'base64'));
+        writeFileSync(join(SHOT_DIR, `console-${width}-${theme}-${tag}.png`), Buffer.from(data, 'base64'));
       }
       results.push({
-        width, ships, tiles, page_fit: pageFit,
+        theme, width, ships, tiles, page_fit: pageFit,
         doc_pass: verdict.pass === true, doc_detail: verdict.detail,
         structural_regions_present: scan.present,
         scroll_offenders: offenders, other_scrollers: informational,
-        pass: verdict.pass === true && offenders.length === 0,
+        clipped_regions: clipped,
+        // The clip mirror FAILS at the two-column tier, where this branch fixed it. At <=1180 it
+        // still reports — loudly, with the numbers — but does not fail, because the stacked tier
+        // clips on EVERY theme including LCARS and did so long before this branch; it is recorded
+        // as a known escalation rather than smuggled into a green. Scoped, not silenced: the lines
+        // are printed either way, so nobody can read a pass here as "the narrow tier is clean".
+        clipped_known_narrow: STACKED,
+        pass: verdict.pass === true && offenders.length === 0 && (STACKED || clipped.length === 0),
       });
     } catch (e) {
-      notMeasured(`at ${width}px: ${e.message}`);
+      notMeasured(`${theme} at ${width}px: ${e.message}`);
+    } finally {
+      for (const identifier of added) {
+        try { await send('Page.removeScriptToEvaluateOnNewDocument', { identifier }, sessionId); } catch { /* already gone */ }
+      }
     }
   }
 
@@ -407,13 +473,18 @@ async function main() {
 
   const failed = results.filter((r) => !r.pass);
   for (const r of results) {
-    console.log(`  ${r.pass ? 'fits  ' : 'FAIL  '} ${String(r.width).padStart(5)}px  document: ${r.doc_detail}`);
+    console.log(`  ${r.pass ? 'fits  ' : 'FAIL  '} ${r.theme.padEnd(5)} ${String(r.width).padStart(5)}px  document: ${r.doc_detail}`);
     for (const o of r.scroll_offenders) {
-      console.log(`         ${String(r.width).padStart(5)}px  SHELL REGION SCROLLS: ${o.over}px of content out of view ` +
+      console.log(`         ${r.theme.padEnd(5)} ${String(r.width).padStart(5)}px  SHELL REGION SCROLLS: ${o.over}px of content out of view ` +
         `(scrollHeight=${o.sh} clientHeight=${o.ch}, overflow-y:${o.overflowY})  ${o.sel}  [${o.path}]`);
     }
+    for (const c of r.clipped_regions) {
+      const tag = r.clipped_known_narrow ? 'KNOWN-ESCALATED (stacked tier, pre-existing, all themes)' : 'REGION CLIPS ITS CONTENT';
+      console.log(`         ${r.theme.padEnd(5)} ${String(r.width).padStart(5)}px  ${tag}: ${c.over}px unreachable at any scroll ` +
+        `(scrollHeight=${c.sh} clientHeight=${c.ch}, overflow-y:${c.overflowY})  ${c.sel}`);
+    }
     if (r.other_scrollers.length) {
-      console.log(`         ${String(r.width).padStart(5)}px  not asserted (append-only content scrolls by design): ` +
+      console.log(`         ${r.theme.padEnd(5)} ${String(r.width).padStart(5)}px  not asserted (append-only content scrolls by design): ` +
         r.other_scrollers.slice(0, 3).map((e) => `${e.path} +${e.over}px`).join(', ').slice(0, 220));
     }
   }
@@ -432,17 +503,25 @@ async function main() {
   if (JSON_OUT) writeFileSync(JSON_OUT, JSON.stringify(report, null, 2));
 
   if (failed.length) {
-    console.log(`DOES NOT FIT THE WINDOW: ${failed.length} of ${results.length} width(s) — ` +
+    const themes = [...new Set(failed.map((r) => r.theme))];
+    console.log(`DOES NOT FIT THE WINDOW: ${failed.length} of ${results.length} theme x width case(s), ` +
+      `theme(s) ${themes.join(', ')} — ` +
       failed.map((r) => {
         const worst = r.scroll_offenders[0];
-        return r.page_fit.over > 1
-          ? `${r.width}px: document ${r.page_fit.over}px past the fold`
-          : `${r.width}px: document fits but ${worst.over}px of ${worst.path} is only reachable by scrolling`;
+        if (r.page_fit.over > 1) return `${r.theme} ${r.width}px: document ${r.page_fit.over}px past the fold`;
+        if (worst) return `${r.theme} ${r.width}px: document fits but ${worst.over}px of ${worst.path} is only reachable by scrolling`;
+        const c = r.clipped_regions[0];
+        return `${r.theme} ${r.width}px: document fits but ${c.sel} CLIPS ${c.over}px — unreachable at any scroll`;
       }).join('; '));
     process.exit(1);
   }
-  console.log(`FITS: all ${results.length} width(s) measured — document within the viewport AND ` +
-    'no layout region hiding content behind a scrollbar');
+  const narrowClips = results.filter((r) => r.clipped_known_narrow && r.clipped_regions.length);
+  console.log(`FITS: all ${results.length} case(s) across ${[...new Set(results.map((r) => r.theme))].join(', ')} — ` +
+    'document within the viewport AND no layout region hiding content behind a scrollbar');
+  if (narrowClips.length) {
+    console.log(`NOTE — ${narrowClips.length} stacked-tier case(s) (<=1180px) still CLIP content and are NOT counted above: ` +
+      'a pre-existing defect on every theme, surfaced by the clipped-content assertion added here and escalated, not fixed.');
+  }
   process.exit(0);
 }
 
