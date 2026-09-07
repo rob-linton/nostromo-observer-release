@@ -126,24 +126,38 @@ pub struct InputOpts {
     pub submit: bool,
 }
 
-/// The broker's named control keys. `Tab`/`KillLine`/`Backspace` are added only
-/// if the S2.13 buffer-clearing Phase-0 test passes (§9.9); not in v1.
+/// The named control keys the console can send. The four core keys (C-c/C-d/esc/enter) plus the
+/// editing keys the "type into the selected tile" path needs (backspace/tab/arrows). All map to a
+/// bridge `NamedKey` wire token (`console-auth::body`), which the bridge turns into a fixed,
+/// audited byte sequence — the console never sends a raw escape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlKey {
     CtrlC,
     CtrlD,
     Esc,
     Enter,
+    Backspace,
+    Tab,
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 impl ControlKey {
-    /// The wire token the broker/bridge accepts (`C-c | C-d | esc | enter`).
+    /// The wire token the bridge's `NamedKey` accepts.
     pub fn wire(&self) -> &'static str {
         match self {
             ControlKey::CtrlC => "C-c",
             ControlKey::CtrlD => "C-d",
             ControlKey::Esc => "esc",
             ControlKey::Enter => "enter",
+            ControlKey::Backspace => "backspace",
+            ControlKey::Tab => "tab",
+            ControlKey::Up => "up",
+            ControlKey::Down => "down",
+            ControlKey::Left => "left",
+            ControlKey::Right => "right",
         }
     }
 }

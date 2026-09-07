@@ -387,6 +387,10 @@
     .szoom-term{flex:1 1 auto;min-height:0;margin:0;padding:8px 12px;font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:12px;line-height:1.35;color:var(--text-secondary);white-space:pre-wrap;overflow:auto;word-break:break-word}
     /* the zoomed XO is a PTY -> xterm (native scrollback = scrollable); clear the pre styling. */
     .szoom-term.szoom-xterm{padding:2px 6px;white-space:normal;word-break:normal;overflow:hidden;position:relative}
+    /* Type-into-XO-tile (S2.13): when the ZOOM arm is up the XO tile is a live keyboard target —
+       a cyan cue (the XO colour) so a keystroke on the tile is known to go to the XO, not the page. */
+    .szoom-term.typing{outline:2px solid #4fd0e0;outline-offset:-2px}
+    .szoom-term.szoom-xterm.typing::after{content:'TYPING · XO';position:absolute;top:4px;right:6px;z-index:3;font-size:10px;font-weight:700;letter-spacing:.06em;color:#0b0f0b;background:#4fd0e0;padding:1px 7px;border-radius:3px;pointer-events:none}
     .szoom-ro{flex:0 0 auto;padding:7px 12px;font-size:11px;color:var(--text-tertiary);border-top:1px solid var(--edge);background:var(--surface-raised)}
     .szoom-ctl{flex:0 0 auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 10px;border-top:1px solid var(--edge);background:var(--surface-raised)}
     .szoom-ctl.viewonly{color:var(--text-tertiary);font-size:11px}

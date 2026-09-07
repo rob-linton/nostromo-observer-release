@@ -1143,6 +1143,38 @@ test('"no inbox messages" is decided in ONE place, and unknown is not empty', ()
   assert.match(app, /⚑ \?/, 'and carries the unknown flag rather than a confident one');
 });
 
+// ============ S2.13 — type directly into the selected XO tile (SIMPLE ZOOM) ============
+test('type-into-XO-tile: the zoomed XO term captures keystrokes and routes them through the arm + one-time-confirm + send-input path', () => {
+  const fn = app.slice(app.indexOf('async function buildZoomControl'), app.indexOf('function shipUsage(s)'));
+  assert.ok(fn.length > 400, 'buildZoomControl body found (non-vacuity)');
+  // the ONE-TIME XO confirm (option 1): a single window.confirm on the first send after arming,
+  // gated on the xoConfirm setting AND zoomArm not already in the 'xo' state; once confirmed it flows
+  assert.ok(/function ensureXoConfirm\(\)/.test(fn), 'a one-time XO-confirm helper exists');
+  assert.ok(/!settings\.console\.xoConfirm \|\| zoomArm\.state === 'xo'/.test(fn), 'confirm is one-time (skipped once armed-xo) and honours the setting');
+  assert.ok(/zoomArm\.armXo\(/.test(fn) && /window\.confirm\(/.test(fn) && /zoomArm\.confirmXo\(/.test(fn), 'the confirm uses the second-arm armXo/confirmXo gate');
+  // the keystroke capture on the ZOOMED TERM itself (a display-only disableStdin xterm)
+  const cap = fn.slice(fn.indexOf('TYPE DIRECTLY INTO THE TILE'));
+  assert.ok(cap.length > 200, 'the direct-capture block was found');
+  assert.ok(/termEl\.addEventListener\('keydown'/.test(cap), 'keystrokes are captured on the tile');
+  assert.ok(/if \(!zoomArm\.isArmed\(Date\.now\(\)\)\) return;/.test(cap), 'unarmed → the key keeps its normal scroll/navigate default (no capture)');
+  // a printable char → one send(char,false); a named/editing key → sendKey(); Ctrl-C/D → the control keys
+  assert.ok(/ev\.key\.length === 1.*send\(ev\.key, false\)/s.test(cap), 'a printable char is sent as one keystroke, no Enter');
+  assert.ok(/NAMED_KEY\[ev\.key\].*sendKey\(NAMED_KEY\[ev\.key\]\)/s.test(cap), 'a named key routes through sendKey');
+  assert.ok(/sendKey\(\/\[cC\]\/\.test\(ev\.key\) \? 'C-c' : 'C-d'\)/.test(cap), 'Ctrl-C / Ctrl-D map to the control keys');
+  // the editing keys the console ControlKey set now supports (backspace/tab/arrows) are all mapped
+  assert.ok(/Enter: 'enter'/.test(fn) && /Backspace: 'backspace'/.test(fn) && /Tab: 'tab'/.test(fn) && /Escape: 'esc'/.test(fn), 'Enter/Backspace/Tab/Esc are mapped');
+  assert.ok(/ArrowUp: 'up'/.test(fn) && /ArrowDown: 'down'/.test(fn) && /ArrowLeft: 'left'/.test(fn) && /ArrowRight: 'right'/.test(fn), 'the four arrows are mapped');
+  // the send/control POSTs reuse the console send-input path; char sends carry confirm:true (server xo-gate)
+  assert.ok(/\/usage\/swap`/.test(app), 'sanity: the app is the full console build');
+  assert.ok(/function send\(text, pressEnter\)[\s\S]*?\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/input`[\s\S]*?confirm: true/.test(fn), 'send() posts to /input with confirm:true');
+  assert.ok(/function sendKey\(key\)[\s\S]*?\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/control`/.test(fn), 'sendKey() posts to /control');
+  // the tile shows a live-typing cue when armed, and it is a LOCAL zoom arm (never the drill-in arm)
+  assert.ok(/t\.classList\.toggle\('typing', armed\)/.test(fn), 'the tile gets a live-typing cue when armed');
+  assert.ok(/const zoomArm = new ArmState\(\)/.test(app) && /LOCAL arm state for ZOOM/.test(app), 'ZOOM uses a dedicated local arm, never the drill-in control panel arm');
+  // crew tiles stay read-only — buildZoomControl (and thus the capture) is only built for the XO
+  assert.ok(/if \(z\.isXo\) buildZoomControl\(/.test(app), 'only the XO tile gets the interactive control + capture; crew stays read-only');
+});
+
 // ============ ROUND 10: no control is labelled with a glyph the client cannot render ============
 
 test('every control icon is DRAWN; no U+26F6 or U+23F8 is typed anywhere', () => {

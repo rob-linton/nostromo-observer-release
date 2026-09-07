@@ -3494,6 +3494,14 @@ fn parse_control_key(s: &str) -> Option<ControlKey> {
         "C-d" => Some(ControlKey::CtrlD),
         "esc" => Some(ControlKey::Esc),
         "enter" => Some(ControlKey::Enter),
+        // Editing keys for the "type into the selected tile" path (S2.13). The bridge maps each to
+        // a fixed byte sequence via `NamedKey`; the console never emits a raw escape.
+        "backspace" => Some(ControlKey::Backspace),
+        "tab" => Some(ControlKey::Tab),
+        "up" => Some(ControlKey::Up),
+        "down" => Some(ControlKey::Down),
+        "left" => Some(ControlKey::Left),
+        "right" => Some(ControlKey::Right),
         _ => None,
     }
 }
@@ -3778,6 +3786,35 @@ mod tests {
         sanitize_next,
     };
     use axum::http::StatusCode;
+
+    // parse_control_key accepts exactly the core keys + the editing keys the type-into-tile path
+    // needs, and each parsed key's wire() token ROUND-TRIPS to the same string — the token the
+    // bridge's NamedKey deserializer accepts (console-auth/src/body.rs). A drift here silently
+    // drops the key on the wire, so the round-trip is the tripwire.
+    #[test]
+    fn parse_control_key_round_trips_the_full_editing_key_set() {
+        use super::parse_control_key;
+        for tok in [
+            "C-c",
+            "C-d",
+            "esc",
+            "enter",
+            "backspace",
+            "tab",
+            "up",
+            "down",
+            "left",
+            "right",
+        ] {
+            let k = parse_control_key(tok).unwrap_or_else(|| panic!("{tok} must parse"));
+            assert_eq!(k.wire(), tok, "{tok} must round-trip to its wire token");
+        }
+        assert!(
+            parse_control_key("f13").is_none(),
+            "an unknown key is refused, never guessed"
+        );
+        assert!(parse_control_key("").is_none());
+    }
 
     // The card's summary age: clamped at 0 for a ship clock ahead of ours, `None` (→
     // `null`, "never reported") for an unparseable stamp — never a bogus 0.

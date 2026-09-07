@@ -3320,7 +3320,7 @@ async function buildZoomControl(el, z) {
   el.className = 'szoom-ctl';
   el.innerHTML =
     `<button id="szarm" type="button">⌁ Arm control</button>` +
-    `<input id="sztext" placeholder="type to send to the XO — armed sends a real keystroke…" autocomplete="off" aria-label="text to send to the XO" />` +
+    `<input id="sztext" placeholder="armed: click the tile & type into the XO — or type here + SEND ⏎" autocomplete="off" aria-label="text to send to the XO" />` +
     `<button id="szsend" type="button" disabled>SEND ⏎</button>` +
     `<span class="szkeys">` +
     `<button class="szkey" data-key="enter" type="button" disabled>⏎</button>` +
@@ -3334,6 +3334,7 @@ async function buildZoomControl(el, z) {
   const keyBtns = [...el.querySelectorAll('.szkey')];
   const setNote = (msg, isErr) => { note.textContent = msg || ''; note.className = isErr ? 'err' : ''; };
   const armMs = () => Math.max(1, Number(settings.console.armWindowMin) || 5) * 60000;
+  const zoomTermEl = () => el.closest('.szoom') && el.closest('.szoom').querySelector('.szoom-term');
   const refreshArm = () => {
     const now = Date.now();
     const armed = zoomArm.isArmed(now);
@@ -3341,6 +3342,10 @@ async function buildZoomControl(el, z) {
     armBtn.className = armed ? 'armed' : '';
     sendBtn.disabled = !armed;
     for (const b of keyBtns) b.disabled = !armed;
+    // The tile becomes a live keyboard target when armed — a visual cue so the operator knows a
+    // keystroke on the tile goes to the XO, not the browser.
+    const t = zoomTermEl();
+    if (t) t.classList.toggle('typing', armed);
   };
   const arm = () => {
     zoomArm.arm(Date.now());
@@ -3351,45 +3356,80 @@ async function buildZoomControl(el, z) {
   if (window.__szTimer) clearInterval(window.__szTimer);
   window.__szTimer = setInterval(refreshArm, 500);
   armBtn.addEventListener('click', arm);
+  // The ONE-TIME XO second-arm confirm (option 1): the FIRST send/keystroke into the XO after
+  // arming fires a single window.confirm; once confirmed, keystrokes flow until the arm expires.
+  // Returns false if the operator cancels. Honours the operator's xoConfirm setting.
+  function ensureXoConfirm() {
+    if (!settings.console.xoConfirm || zoomArm.state === 'xo') return true;
+    zoomArm.armXo(Date.now());
+    if (!window.confirm(`Type into the XO of ${esc(z.label)}?\n\nYour keystrokes go straight to the XO's terminal until the control arm expires.`)) {
+      zoomArm.dropOnSwitch();
+      refreshArm();
+      setNote('XO typing cancelled', true);
+      return false;
+    }
+    zoomArm.confirmXo(Date.now());
+    return true;
+  }
+  // A text send (the box, or one printable char from the tile). `confirm:true` also satisfies the
+  // server-side xo-confirm on send_input (defense in depth beside the client one-time gate).
   async function send(text, pressEnter) {
     if (!zoomArm.isArmed(Date.now())) { setNote('arm first (⌁ Arm control)', true); return; }
-    // The zoom target is always the XO (controller) — always confirm, honouring the second-arm gate.
-    let confirm = true;
-    if (settings.console.xoConfirm && zoomArm.state !== 'xo') {
-      zoomArm.armXo(Date.now());
-      if (!window.confirm(`Type into the XO of ${esc(z.label)}?\n\n"${text}"`)) {
-        zoomArm.dropOnSwitch();
-        refreshArm();
-        setNote('XO send cancelled', true);
-        return;
-      }
-      zoomArm.confirmXo(Date.now());
-    }
-    sendBtn.disabled = true;
+    if (!ensureXoConfirm()) return;
     const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/input`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ pane_id: z.pane, text, press_enter: pressEnter, confirm }),
+      body: JSON.stringify({ pane_id: z.pane, text, press_enter: pressEnter, confirm: true }),
     });
-    if (!failed(res)) { setNote(`sent to XO`); textInp.value = ''; }
-    else setNote(`refused: ${(res && res.error) || failText(res)}`, true);
+    if (failed(res)) setNote(`refused: ${(res && res.error) || failText(res)}`, true);
+    else setNote(pressEnter ? 'sent to XO ⏎' : 'typing → XO');
     refreshArm();
   }
-  sendBtn.addEventListener('click', () => textInp.value && send(textInp.value, true));
+  // A named/editing key (Enter/Backspace/Tab/Esc/arrows/C-c/C-d) — the console maps each to a fixed
+  // byte sequence server-side; the console never emits a raw escape.
+  async function sendKey(key) {
+    if (!zoomArm.isArmed(Date.now())) { setNote('arm first (⌁ Arm control)', true); return; }
+    if (!ensureXoConfirm()) return;
+    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/control`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pane_id: z.pane, key }),
+    });
+    setNote(!failed(res) ? `sent ${key}` : `refused: ${(res && res.error) || failText(res)}`, failed(res));
+    refreshArm();
+  }
+  sendBtn.addEventListener('click', () => { if (textInp.value) { send(textInp.value, true); textInp.value = ''; } });
   textInp.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && ev.altKey) { ev.preventDefault(); arm(); }
-    else if (ev.key === 'Enter') { ev.preventDefault(); if (textInp.value) send(textInp.value, true); }
+    else if (ev.key === 'Enter') { ev.preventDefault(); if (textInp.value) { send(textInp.value, true); textInp.value = ''; } }
   });
-  for (const b of keyBtns) {
-    b.addEventListener('click', async () => {
-      if (!zoomArm.isArmed(Date.now())) { setNote('arm first (⌁ Arm control)', true); return; }
-      const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/control`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ pane_id: z.pane, key: b.dataset.key }),
-      });
-      setNote(!failed(res) ? `sent ${b.dataset.key}` : `refused: ${(res && res.error) || failText(res)}`, failed(res));
+  for (const b of keyBtns) b.addEventListener('click', () => sendKey(b.dataset.key));
+
+  // TYPE DIRECTLY INTO THE TILE — the operator's ask. The zoomed XO term is a display-only
+  // (disableStdin) xterm, so capture keystrokes at the DOM keydown level on the tile and route them
+  // through the SAME arm + one-time-confirm + send-input path as the box: a printable char ->
+  // send(char, false); a named/editing key -> sendKey(); Ctrl-C / Ctrl-D -> the control keys. When
+  // unarmed the tile keeps its normal scroll/navigate behaviour (we do not preventDefault).
+  const NAMED_KEY = {
+    Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'esc',
+    ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+  };
+  const termEl = zoomTermEl();
+  if (termEl) {
+    termEl.addEventListener('keydown', (ev) => {
+      if (!zoomArm.isArmed(Date.now())) return; // unarmed → let the key scroll/navigate as normal
+      if (ev.ctrlKey && !ev.metaKey && !ev.altKey && /^[cdCD]$/.test(ev.key)) {
+        ev.preventDefault();
+        sendKey(/[cC]/.test(ev.key) ? 'C-c' : 'C-d');
+        return;
+      }
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return; // leave other modified combos to the browser
+      if (NAMED_KEY[ev.key]) { ev.preventDefault(); sendKey(NAMED_KEY[ev.key]); return; }
+      if (ev.key.length === 1) { ev.preventDefault(); send(ev.key, false); return; }
+      // F-keys, Home/End, PageUp/Down … are unsupported — leave them to the browser (scroll)
     });
+    // Arming focuses the tile so keystrokes land immediately, and clicking the tile keeps focus.
+    armBtn.addEventListener('click', () => termEl.focus());
   }
   refreshArm();
 }
