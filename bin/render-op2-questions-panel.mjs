@@ -164,6 +164,14 @@ try {
       { id: 'DALLAS-q2', callsign: 'DALLAS', severity: 'routine', status: 'open',
         question: 'A LEGACY question with no options at all — does it still render an answer box?',
         context: '', asked_at: Date.now() - 600000, options: [] },
+      { id: 'DALLAS-q3', callsign: 'DALLAS', severity: 'routine', status: 'open',
+        question: 'Bump the crew slot count to 5?',
+        context: 'The next sprint has 6 parallel lanes but this ship runs 4 crew slots.',
+        asked_at: Date.now() - 120000,
+        options: [
+          { key: 1, label: 'Keep 4 slots', effect: 'Fits RAM + disk headroom; the 6 lanes queue two-deep.', recommended: true },
+          { key: 2, label: 'Bump to 5', effect: '+25% throughput; watch aggregate RSS and the 80% disk line.' },
+        ] },
     ],
   };
 
@@ -175,10 +183,17 @@ try {
   await BR.send('Page.addScriptToEvaluateOnNewDocument', { source: `
     (() => { const F = ${JSON.stringify(fixturePayload().fleet)}, Q = ${JSON.stringify(RICH)};
       const real = window.fetch.bind(window);
+      window.__answerPosts = [];
       window.fetch = (u, o) => {
         const s = String((u && u.url) || u);
-        if (s.includes('/api/fleet')) return Promise.resolve(new Response(JSON.stringify(F), {status:200, headers:{'Content-Type':'application/json'}}));
+        // capture the answer round-trip so a browser CLICK can be verified end to end
+        if (s.indexOf('/api/questions/') !== -1 && s.indexOf('/answer') !== -1 && o && String(o.method||'').toUpperCase() === 'POST') {
+          let body = null; try { body = JSON.parse(o.body); } catch (_) { body = o.body; }
+          window.__answerPosts.push({ url: s, body });
+          return Promise.resolve(new Response(JSON.stringify({ ok: true }), {status:200, headers:{'Content-Type':'application/json'}}));
+        }
         if (s.includes('/api/questions')) return Promise.resolve(new Response(JSON.stringify(Q), {status:200, headers:{'Content-Type':'application/json'}}));
+        if (s.includes('/api/fleet')) return Promise.resolve(new Response(JSON.stringify(F), {status:200, headers:{'Content-Type':'application/json'}}));
         return real(u, o);
       };
     })();` }, S);
@@ -205,7 +220,7 @@ try {
   console.log('\nrendered QUESTIONS panel facts:');
   console.log(JSON.stringify(facts, null, 2));
   const check = (cond, msg) => cond ? ok(msg) : bad(msg);
-  check(facts.cards >= 2, `both cards rendered (${facts.cards})`);
+  check(facts.cards >= 3, `all three cards rendered (${facts.cards})`);
   check(!!facts.contextText, `context paragraph present ("${facts.contextText}…")`);
   check(facts.optionCount >= 3, `multiple-choice options rendered (${facts.optionCount})`);
   check(facts.recommendedIndex === 0, `the RECOMMENDED option is FIRST (index ${facts.recommendedIndex})`);
@@ -223,6 +238,53 @@ try {
   await sleep(400);
   const scrolled = await BR.send('Page.captureScreenshot', { format: 'png' }, S);
   if (scrolled.result?.data) { const f2 = join(shotDir, "op2-questions-panel-scrolled.png"); writeFileSync(f2, Buffer.from(scrolled.result.data, 'base64')); console.log(`   render (scrolled): ${f2}`); }
+
+  // ---- THE ANSWER ROUND-TRIP, IN A REAL BROWSER (audit gap #5: previously proven only at the
+  // API level by flagbridge-inbox-oracle.mjs B7, never through a rendered click). Drive the two
+  // answer shapes the DoD implies — a chosen OPTION and the "Something else" FREE TEXT — and
+  // assert the POST the console issues carries them. This is the render's own real code path
+  // (submitAnswer/buildAnswerRequest), not a stub.
+
+  // (a) OPTION answer on q3 (ROUTINE, so a single press submits) -> proves option_key
+  await ev(`(() => {
+    const card = [...document.querySelectorAll('.qcard')].find((c) => /q3/.test(c.textContent));
+    if (!card) return;
+    const radios = card.querySelectorAll('input[type=radio]');
+    radios[1].click();                                    // option 2 (not the pre-checked #1)
+    (card.querySelector('.qact button') || card.querySelector('button[data-id]') || card.querySelector('button')).click();
+  })()`);
+  await sleep(400);
+  // (b) "Something else" FREE TEXT on q1 (HIGH -> needsConfirm, so press twice WITHOUT changing
+  //     the selection between presses)
+  await ev(`(() => {
+    const card = [...document.querySelectorAll('.qcard')].find((c) => /q1/.test(c.textContent));
+    if (!card) return;
+    const free = [...card.querySelectorAll('input[type=radio]')].find((r) => r.value === '__free__');
+    if (free) free.click();
+    const box = card.querySelector('input.qfree');
+    if (box) { box.value = 'do something the options did not list'; box.dispatchEvent(new Event('input', {bubbles:true})); }
+    const btn = card.querySelector('.qact button') || card.querySelector('button[data-id]') || card.querySelector('button');
+    if (btn) { btn.click(); btn.click(); }               // arm, then confirm (high severity)
+  })()`);
+  await sleep(400);
+  // (c) LEGACY free-text answer on q2 (routine, single press)
+  await ev(`(() => {
+    const card = [...document.querySelectorAll('.qcard')].find((c) => /q2/.test(c.textContent));
+    if (!card) return;
+    const box = card.querySelector('input.qfree') || card.querySelector('input[placeholder="answer"]');
+    if (box) { box.value = 'a plain legacy answer'; box.dispatchEvent(new Event('input', {bubbles:true})); }
+    const btn = card.querySelector('.qact button') || card.querySelector('button[data-id]') || card.querySelector('button');
+    if (btn) btn.click();
+  })()`);
+  await sleep(400);
+
+  const posts = await ev(`window.__answerPosts || []`);
+  console.log(`\nanswer POSTs the console issued from real clicks: ${JSON.stringify(posts)}`);
+  check(posts.length >= 1, `a rendered click submitted at least one answer (${posts.length} POST(s) to /api/questions/:id/answer)`);
+  const optionPost = posts.find((p) => p.body && p.body.option_key !== undefined && p.body.option_key !== null && p.body.option_key !== '__free__');
+  const freePost = posts.find((p) => p.body && (p.body.option_key === undefined || p.body.option_key === null) && typeof (p.body.text || p.body.answer) === 'string' && String(p.body.text || p.body.answer).length > 0);
+  check(!!optionPost, `a chosen OPTION submits its option_key (${optionPost ? JSON.stringify(optionPost.body) : 'none seen'})`);
+  check(!!freePost, `free text (Something else / legacy) submits its text (${freePost ? JSON.stringify(freePost.body).slice(0,90) : 'none seen'})`);
 
   console.log(`\n---- OP-2 questions render: ${PASS} passed, ${FAIL} failed ----`);
   process.exit(FAIL === 0 ? 0 : 1);
