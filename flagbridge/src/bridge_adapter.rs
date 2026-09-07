@@ -172,6 +172,13 @@ impl BridgeAdapter {
         }
     }
 
+    /// This console's OWN pairing `client_id` for the ship — the single binding that
+    /// `crate::fleet::foreign_console_present` recognises as "us" when deciding whether a console
+    /// we did not dock is bound (§9.8 / runbook 09).
+    pub fn client_id(&self) -> &str {
+        &self.cfg.client_id
+    }
+
     /// Re-attach a stored console record without re-pairing (console restart):
     /// the credential and instance_id came from a prior successful `connect`.
     pub fn resume(&self, credential: Secret, instance_id: String, scope: Scope) {

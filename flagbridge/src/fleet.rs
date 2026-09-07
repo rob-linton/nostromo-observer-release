@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 
 use crate::adapter::SlotsView;
-use crate::model::{Health, LinkPath, PaneSummary, Summary, UnpairReason};
+use crate::model::{ConsoleRecord, Health, LinkPath, PaneSummary, Summary, UnpairReason};
 
 /// A turn frozen this long while `ready==false` is HUNG, not BUSY (§9.4.3, the
 /// busy-stuck tell). Six minutes, as `CLAUDE.md`'s busy_stuck threshold.
@@ -405,6 +405,23 @@ pub fn attention_of(sig: &ShipSignals) -> Vec<Alert> {
     alerts
 }
 
+/// §9.8 / runbook 09 — is a console we did NOT dock bound to this ship?
+///
+/// True when the ship's active-pairings list (`GET /api/pairing/clients/active`, fetched via
+/// `adapter.list_consoles()`) carries any console whose `client_id` is not this console's own.
+/// This is the source that feeds `ShipSignals::new_console_paired`, which `attention_of` maps to
+/// `AlertKind::NewConsole` — the "new console paired" security signal that, until now, had no
+/// set-true path anywhere on the serve path (runbooks/README §2).
+///
+/// PRESENCE-based, matching the runbook's detection trigger verbatim — "a `client_id` in the LIVE
+/// list that you do not recognise". The console's OWN binding is the only one it recognises, so
+/// every other bound `client_id` is, from this console's view, a console it did not dock: either a
+/// second pairing on the operator's side or a leaked Docking Code someone else consumed. Both are
+/// worth surfacing (severity 3, info); the operator tells them apart with runbook 09's evidence.
+pub fn foreign_console_present(consoles: &[ConsoleRecord], own_client_id: &str) -> bool {
+    consoles.iter().any(|c| c.client_id != own_client_id)
+}
+
 /// Tracks active alerts across recomputes so an alert re-arms only when its
 /// source clears and returns (§9.4.3), never fires twice for a persistent state.
 #[derive(Default)]
@@ -637,6 +654,61 @@ mod tests {
             new_console_paired: false,
             workers: vec![],
         }
+    }
+
+    fn console(id: &str) -> ConsoleRecord {
+        ConsoleRecord {
+            client_id: id.into(),
+            label: String::new(),
+            scope: "control".into(),
+            control_open: false,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn new_console_paired_fires_only_for_an_unrecognised_pairing() {
+        let own = "flag-console-abc";
+
+        // STEADY STATE — only THIS console is bound (or nothing is): no signal.
+        assert!(
+            !foreign_console_present(&[console(own)], own),
+            "own binding is not foreign"
+        );
+        assert!(
+            !foreign_console_present(&[], own),
+            "no pairings -> no signal"
+        );
+
+        // NEW/UNEXPECTED console paired — a client_id the console did not dock: signal fires.
+        assert!(
+            foreign_console_present(&[console(own), console("stranger-xyz")], own),
+            "a foreign binding fires"
+        );
+        assert!(
+            foreign_console_present(&[console("stranger-xyz")], own),
+            "a foreign-only list fires"
+        );
+
+        // END-TO-END through the taxonomy: the detected signal reaches attention_of as NewConsole,
+        // and a steady state produces no NewConsole alert (the property the whole gap removed).
+        let mut fired = base_signals();
+        fired.new_console_paired =
+            foreign_console_present(&[console(own), console("stranger-xyz")], own);
+        assert!(
+            attention_of(&fired)
+                .iter()
+                .any(|a| a.kind == AlertKind::NewConsole),
+            "a foreign console produces AlertKind::NewConsole"
+        );
+        let mut steady = base_signals();
+        steady.new_console_paired = foreign_console_present(&[console(own)], own);
+        assert!(
+            !attention_of(&steady)
+                .iter()
+                .any(|a| a.kind == AlertKind::NewConsole),
+            "steady state produces no NewConsole alert"
+        );
     }
 
     #[test]

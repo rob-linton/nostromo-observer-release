@@ -229,3 +229,78 @@ async fn a_silent_ship_reports_a_null_xo_pane_id_rather_than_a_guess() {
         ship["xo_pane_id"]
     );
 }
+
+/// A mock ship whose active-pairings list (`GET /api/pairing/clients/active`, what
+/// `adapter.list_consoles()` reads) is caller-supplied — so a test can put a console the
+/// operator did NOT dock into the ship's bindings and assert the console notices.
+async fn spawn_ship_with_pairings(clients: Value) -> String {
+    let appr = Router::new()
+        .route("/pair", post(ship_pair))
+        .route("/api/identity", get(ship_identity))
+        .route("/ws", get(ship_ws))
+        .route(
+            "/api/pairing/clients/active",
+            get(move || {
+                let c = clients.clone();
+                async move { Json(json!({ "clients": c })) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, appr.into_make_service()).await;
+    });
+    addr.to_string()
+}
+
+/// §9.8 / runbook 09 — the SET-TRUE path that never existed. A console the operator did not
+/// dock (a `client_id` in the ship's LIVE pairings that is not this console's own "c") makes
+/// `poll_ship_health` set `new_console_paired` on the card, which `ranking.mjs` raises as the
+/// "new console paired" attention row. Proves the whole serve path, not just the pure matcher.
+#[tokio::test]
+async fn a_foreign_paired_console_raises_the_new_console_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(
+        FleetManager::new(dir.path().into(), "c".into())
+            .with_poll_interval(Duration::from_millis(100)),
+    );
+    // The ship's bindings carry a console we did NOT dock (alongside our own "c").
+    let pairings = json!([
+        { "client_id": "c", "label": "flag@reviewnode", "scope": "control", "control_open": true, "expires_at": 1893456000000i64 },
+        { "client_id": "attacker-99", "label": "unknown", "scope": "control", "control_open": false, "expires_at": 1893456000000i64 }
+    ]);
+    dock(&mgr, spawn_ship_with_pairings(pairings).await).await;
+    let m = mgr.clone();
+    assert!(
+        wait_until(
+            || m.fleet_snapshot()["ships"][0]["new_console_paired"].as_bool() == Some(true),
+            5,
+        )
+        .await,
+        "a bound console we did not dock sets new_console_paired on the card"
+    );
+}
+
+/// The other half: only THIS console (client_id "c") is bound — the steady state — so the
+/// signal must NOT fire. Non-vacuous by construction: the sibling test above proves the poll
+/// runs and CAN set it true at this same 100 ms cadence, so a `false` here after several polls
+/// is a computed false, not an un-run poll.
+#[tokio::test]
+async fn only_our_own_paired_console_raises_no_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(
+        FleetManager::new(dir.path().into(), "c".into())
+            .with_poll_interval(Duration::from_millis(100)),
+    );
+    let pairings = json!([
+        { "client_id": "c", "label": "flag@reviewnode", "scope": "control", "control_open": true, "expires_at": 1893456000000i64 }
+    ]);
+    dock(&mgr, spawn_ship_with_pairings(pairings).await).await;
+    // Several poll cycles (>> 100 ms) so the signal is a computed false, not the init default.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        mgr.fleet_snapshot()["ships"][0]["new_console_paired"].as_bool(),
+        Some(false),
+        "only our own binding must not raise the new-console alarm"
+    );
+}

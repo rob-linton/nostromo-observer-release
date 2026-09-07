@@ -244,6 +244,14 @@ struct ShipState {
     /// the stream comes up (or on a legacy bridge that sends no `whoami`) — in which case
     /// the viewer must NOT guess which row is itself.
     my_client_id: Option<u64>,
+    /// §9.8 / runbook 09 — a console we did NOT dock is bound to this ship. Derived by
+    /// `poll_ship_health` from the ship's active-pairings list (`adapter.list_consoles()` ->
+    /// `GET /api/pairing/clients/active`): true when any bound `client_id` is not this console's
+    /// own (`crate::fleet::foreign_console_present`). Surfaced on the card so `ranking.mjs` raises
+    /// the "new console paired" attention row — the alert that had no set-true path before. Only a
+    /// successful pairings read updates it (same rule as summary/slots), so a transient failure
+    /// never blanks or fabricates the signal. `false` until the first successful read.
+    new_console_paired: bool,
     adapter: Arc<BridgeAdapter>,
     /// Consecutive failed health probes — a black-holed ship is DARK within three
     /// (§9.4.4). Incremented by `poll_ship_health`, read by `classify_harness`.
@@ -1231,6 +1239,7 @@ impl FleetManager {
             usage: None,
             clients: vec![],
             my_client_id: None,
+            new_console_paired: false,
             health: Health::Online {
                 rtt_ms: 0,
                 path: crate::model::LinkPath::Direct,
@@ -1849,6 +1858,10 @@ impl FleetManager {
             "inbox_state": link.inbox_state,
             // Answers the operator has given that this ship has not taken yet (B1/B7).
             "pending_answers": pending_answers,
+            // §9.8 / runbook 09 — a console we did NOT dock is bound to this ship (a bound
+            // `client_id` that is not this console's own). `ranking.mjs` reads `newConsolePaired`
+            // (mapped from this in `toRankShape`) and raises the "new console paired" attention row.
+            "new_console_paired": s.new_console_paired,
         });
         match card {
             Value::Object(m) => m,
@@ -2597,6 +2610,19 @@ async fn poll_ship_health(
                 tokio::time::timeout(Duration::from_secs(5), adapter.usage()).await
             {
                 ship.lock().unwrap().usage = Some(usage);
+            }
+            // §9.8 / runbook 09 — the ship's active-pairings list (who is BOUND to it). Same
+            // authenticated cadence and only-success-updates rule as the reads above. A bound
+            // console whose `client_id` is not this console's own is one we did not dock:
+            // `foreign_console_present` sets the "new console paired" signal the card surfaces.
+            // This is the set-true path that never existed (fleet.rs `new_console_paired` was only
+            // ever set false by a test); an older bridge with no pairings endpoint returns an empty
+            // list -> no signal, never a false alarm.
+            if let Ok(Ok(consoles)) =
+                tokio::time::timeout(Duration::from_secs(5), adapter.list_consoles()).await
+            {
+                ship.lock().unwrap().new_console_paired =
+                    crate::fleet::foreign_console_present(&consoles, adapter.client_id());
             }
         }
         let mut s = ship.lock().unwrap();

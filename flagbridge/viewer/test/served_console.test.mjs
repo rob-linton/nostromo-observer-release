@@ -115,6 +115,12 @@ test('the CONTROL arm-to-type panel is scope-gated and wired', () => {
   assert.ok(/controlBuiltFor/.test(app), 'the panel persists across the poll refresh');
 });
 
+test('§9.8: a new console paired flows card -> ranking (the set-true path that was dead)', () => {
+  // the Rust card sets `new_console_paired` (cargo-tested serve path); toRankShape maps it to the
+  // camelCase field ranking.mjs already raises as the severity-3 "new console paired" row.
+  assert.ok(/newConsolePaired: !!s\.new_console_paired/.test(app), 'toRankShape maps new_console_paired -> newConsolePaired');
+});
+
 test('the UNDOCK control is present, arm-gated, high-consequence-confirmed, and wired to DELETE', () => {
   // pure decision logic is imported + a framed control is rendered
   assert.ok(/from '\.\/undock\.mjs'/.test(app), 'undock.mjs imported');

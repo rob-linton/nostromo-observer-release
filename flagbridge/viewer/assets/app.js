@@ -250,6 +250,10 @@ function toRankShape(s) {
     // #396's dock clock — the ONLY age a ship that never reported has. Typed, not coerced:
     // null means the console cannot say how long, which is not the same as zero.
     dockAgeMs: typeof s.dock_age_ms === 'number' ? s.dock_age_ms : null,
+    // §9.8 / runbook 09: a console the operator did not dock is bound to this ship. The Rust card
+    // sets `new_console_paired` (snake) from the ship's active-pairings list; ranking.mjs reads
+    // `newConsolePaired` (camel) and raises the severity-3 "new console paired" attention row.
+    newConsolePaired: !!s.new_console_paired,
     alerts: [],
     identified: isIdentified(s),
     _hc: hc,
