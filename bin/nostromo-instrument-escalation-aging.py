@@ -186,8 +186,47 @@ def _aware(dt):
     return dt
 
 
+def _ident(row) -> str:
+    """The string that NAMES this row for a human and for `--match`.
+
+    `reason` when there is one; otherwise `id`, which is what the finding shape carries.
+    Without the fallback the emitted remedy was literally `--match ''` — a command that
+    matches nothing — on exactly the rows the instrument had just started being able to
+    see. An alarm that fires with an unusable remedy is only marginally better than one
+    that cannot fire.
+    """
+    return (_s_get(row, "reason") or _s_get(row, "id") or "").strip()
+
+
 def _key(row):
-    return (_s_get(row, "label").lower(), _s_get(row, "reason").lower())
+    """The identity a row is grouped and closed under.
+
+    Falls back to `id` when a row carries NEITHER `label` NOR `reason`, which is the
+    adversary-panel/finding shape (`{id, finding, evidence, owner, severity, status}`).
+
+    Without this every such row keys as `("", "")` — one bucket for all of them — and two
+    things follow, both measured on the live log 2026-09-07:
+
+      * they silence each other. `resolution_of` scans later rows in the SAME group, so
+        ANY newer finding-shaped row aged out every older one. Measured: one 9 h-old
+        finding reports 1; add an unrelated finding 6 minutes old and it reports 0. The
+        instrument got quieter the busier the log became, which is precisely backwards.
+      * they can never be closed by name. `resolution_of` looks up
+        `closures_by_reason[key[1]]`, and `key[1]` was `""` while every closure indexes
+        under the id it names — so a correct closure could never match the row it closed.
+
+    Twelve distinct open findings shared that one bucket and I10 reported ZERO, including
+    three CRITICAL rows open 6.3 hours. A guard that reports success exactly when it has
+    stopped working is the worst case, so this is the identity bug, not a tidy-up.
+    """
+    label = _s_get(row, "label").lower()
+    reason = _s_get(row, "reason").lower()
+    if not label and not reason:
+        ident = _s_get(row, "id").lower().strip()
+        if ident:
+            # Second slot, so it lands where `closures_by_reason[key[1]]` already looks.
+            return ("", ident)
+    return (label, reason)
 
 
 def analyze(path: pathlib.Path):
@@ -394,7 +433,11 @@ def analyze(path: pathlib.Path):
             continue
         findings.append({
             "ts": f["ts_raw"] or "(no ts)",
-            "label": _s_get(f["row"], "label") or "(no label)",
+            # `id` for the finding shape, so the operator sees WHICH finding is aging
+            # rather than four identical "(no label)/(no reason)" lines. `label` is the
+            # "which row is this" column, and it is also the field the lifecycle proof
+            # probes to decide whether the reader can key an id-shaped row at all.
+            "label": _s_get(f["row"], "label") or _s_get(f["row"], "id") or "(no label)",
             "reason": _s_get(f["row"], "reason") or "(no reason)",
             "age_h": round(age_h, 1),
             "excerpt": _s_get(f["row"], "screen_excerpt")[:120],
@@ -406,7 +449,7 @@ def analyze(path: pathlib.Path):
             "close_with": (
                 "bin/nostromo-escalation-close.py --match %r "
                 "--state resolved|superseded|stood_down --reason '<why, with evidence>'"
-                % (_s_get(f["row"], "reason") or "",)
+                % (_ident(f["row"]),)
             ),
         })
 

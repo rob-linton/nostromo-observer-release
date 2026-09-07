@@ -313,6 +313,50 @@ else
   c_info "This arm grades itself automatically once that lands — it is gated, not disabled."
 fi
 
+hdr "PROOF 10 — id-shaped rows must not SILENCE each other"
+# The defect this arm exists for, measured on the live log 2026-09-07: every id-shaped row
+# keyed as ("",""), so they all shared ONE bucket. `resolution_of` scans later rows in the
+# SAME group for a resolved-marker, and the aging pass reports per group — so ANY newer
+# id-shaped row aged out every older one. Twelve distinct OPEN findings sat in that bucket
+# and I10 reported ZERO, three of them CRITICAL and open 6.3 hours.
+#
+# The instrument got QUIETER the busier the log became, which is the worst possible
+# direction for an alarm. These arms fail RED against a reader whose `_key` ignores `id`.
+AGED10="$(old_ts 9)"; FRESH10="$(old_ts 0.1)"
+
+D10="$(fixture silence <<EOF
+{"ts": "$AGED10", "id": "ancient_finding", "finding": "open for nine hours", "severity": "critical", "status": "open"}
+{"ts": "$FRESH10", "id": "unrelated_recent_finding", "finding": "filed six minutes ago", "severity": "high", "status": "open"}
+EOF
+)"
+run_i10 "an aged finding is still seen beside a RECENT unrelated one" "$D10" 1 "ancient_finding"
+
+# And N distinct aged findings must be N findings, not one. A single grouped line lets
+# eleven of twelve vanish behind whichever one the instrument happened to name.
+D10B="$(fixture silence_many <<EOF
+{"ts": "$AGED10", "id": "finding_alpha", "finding": "a", "severity": "critical", "status": "open"}
+{"ts": "$AGED10", "id": "finding_bravo", "finding": "b", "severity": "critical", "status": "open"}
+{"ts": "$AGED10", "id": "finding_charlie", "finding": "c", "severity": "critical", "status": "open"}
+EOF
+)"
+NOSTROMO_REPORTS_DIR="$D10B" NOSTROMO_INSTRUMENTS_DIR="$D10B/instruments"   python3 "$I10" > "$TMP/many.txt" 2>&1
+rc=$?
+n_named=$(grep -oE '"label": "finding_(alpha|bravo|charlie)"' "$TMP/many.txt" | sort -u | wc -l)
+if [ "$rc" -eq 1 ] && [ "$n_named" -eq 3 ]; then
+  c_ok "three distinct aged findings are named individually -> exit $rc, 3 named"
+else
+  c_bad "three distinct aged findings collapsed (exit $rc, only $n_named named by id)"
+  sed 's/^/        │ /' "$TMP/many.txt" | head -4
+fi
+
+# The remedy must be USABLE. `--match ''` matches nothing, so an alarm that fires with it
+# is only marginally better than one that cannot fire.
+if [ "$(grep -cE "match 'finding_(alpha|bravo|charlie)'" "$TMP/many.txt")" -ge 1 ]; then
+  c_ok "and each finding carries a \`--match\` that names the row"
+else
+  c_bad "the emitted remedy does not name the row — \`--match ''\` matches nothing"
+fi
+
 hdr "LIVE LOG UNTOUCHED"
 now="$(sha256sum "$LIVE" 2>/dev/null | awk '{print $1}')"
 [ "$now" = "$LIVE_SHA" ] \
