@@ -323,6 +323,23 @@ function syntheticFleet(state) {
     plan: { name: `Program ${callsign}`, state, loaded: true, summary: 'A one-sentence mission summary that is long enough to wrap on a narrow card.' },
     dod: { done: i, total: 8 },
     steps: { shipped: 3 * i, total: 31 },
+    // CREW_TILES, the ship's own roster. `ship_card` has carried it since #477
+    // (server.rs:1739 -> fleet::crew_tiles), and this fixture did not — so every check driven by
+    // it was measuring a payload the console never actually receives. Caught by
+    // check-simple-view.mjs, which asks for "all ships AND all agents" and found six ships and
+    // zero agents: the console was right and the fixture was short. Shape copied from
+    // fleet.rs CrewTiles { xo_pane_id, panes } and the PaneSummary the drill already serves.
+    crew_tiles: {
+      xo_pane_id: `p-${callsign.toLowerCase()}-ctl`,
+      panes: [
+        { pane_id: `p-${callsign.toLowerCase()}-ctl`, id: `p-${callsign.toLowerCase()}-ctl`, label: 'ctl', role: 'controller', ready: true, paused: false, connected: true, model: 'Opus 4.8', headless: false, topic: 'running /tick' },
+        ...Array.from({ length: 1 + (i % 3) }, (_, k) => ({
+          pane_id: `p-${callsign.toLowerCase()}-w${k + 1}`, id: `p-${callsign.toLowerCase()}-w${k + 1}`,
+          label: `w${k + 1}`, role: 'worker', ready: true, paused: false, connected: true,
+          model: k % 2 ? 'Sonnet 5' : 'Opus 4.8', headless: true, topic: `lane ${k + 1}`,
+        })),
+      ],
+    },
     ...extra,
   });
   const ships = [

@@ -527,6 +527,7 @@ function renderFleet(data) {
     : `<span class="chip"><span class="dot dark"></span><b>NO SHIPS DOCKED</b></span>`;
   document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
   renderRail(ranked); // the rail IS the ship list, so it is drawn from the same ranked fleet
+  if (document.body.dataset.view === 'simple') renderSimple(ranked);
   requestAnimationFrame(fitWallToWholeRows); // after the cards have laid out, never mid-card
   // P2.1 (1)+(5): the sweep's ● ONLINE pill and the footer's ● ONLINE mirror the FLEET-online state
   // (distinct from #linkpill, which is this console's own link liveness)
@@ -2522,6 +2523,50 @@ let railShipSig = '';
 // while it is a ship it simply FOLLOWS whatever is drilled, so clicking a wall card moves the rail
 // too, and only an explicit HOME click parks it.
 let railView = 'home';
+// ============ THE RAIL IS MODE NAVIGATION ============
+// Operator 2026-09-07: a ship entry "should show that ship full screen"; HOME shows "the current
+// view with all ships shown"; and a SIMPLE view of every ship and agent "without anything else on
+// the screen". Three modes on body[data-view], one at a time.
+//
+// HOME RESTORES, IT DOES NOT RELOAD. Nothing here touches the collapse state, the selected ship or
+// the scroll position — leaving a mode only changes which regions are laid out, so coming back is
+// the overview the operator already had rather than a fresh default. That is why the mode lives on
+// <body> and not in a re-render: a rebuild would discard exactly the state they expect to find.
+function setView(view) {
+  const v = ['home', 'ship', 'simple'].includes(view) ? view : 'home';
+  document.body.dataset.view = v;
+  const simple = document.getElementById('simpleview');
+  if (simple) simple.hidden = v !== 'simple';
+  if (v === 'simple') renderSimple(lastRanked || []);
+  if (lastRanked) renderRail(lastRanked);
+  // the wall's whole-card boundary is measured from a rendered layout, so it has to be recomputed
+  // when the layout changes underneath it
+  if (v === 'home') requestAnimationFrame(fitWallToWholeRows);
+}
+/** ALL SHIPS AND ALL AGENTS, in one panel. The agents are the half a ship list omits, and they are
+ *  already on the card: `crew_tiles.panes` has shipped since #477. Rendered flat — one row per
+ *  ship, its agents inline — because "just minimal decorations" rules out the card, the band and
+ *  the meter, not merely the other panels. */
+function renderSimple(ranked) {
+  const host = document.getElementById('simpleview');
+  if (!host) return;
+  host.innerHTML = ranked.length
+    ? ranked.map((s) => {
+        const panes = (s.crew_tiles && Array.isArray(s.crew_tiles.panes)) ? s.crew_tiles.panes : [];
+        const ordered = [...panes.filter((p) => p.role === 'controller'), ...panes.filter((p) => p.role !== 'controller')];
+        const agents = ordered.length
+          ? ordered.map((p) => {
+              const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
+              return `<span class="ag" data-simple-agent><span class="dot ${st}"></span><b>${esc(paneName(p))}</b>${p.topic ? ` ${esc(p.topic)}` : ''}</span>`;
+            }).join('')
+          : '<span class="none">no agents reported</span>';
+        return `<div class="srow" data-simple-ship="${esc(s.instance_id)}">` +
+          `<span class="sname">${esc(shipLabel(s))}</span>` +
+          `<span class="sstate">${esc(STATE_LABEL[cardStateOf(s)] || '')}</span>` +
+          `<span class="sagents">${agents}</span></div>`;
+      }).join('')
+    : '<div class="none">No ships docked.</div>';
+}
 function renderRail(ranked) {
   const host = document.getElementById('railships');
   if (!host) return;
@@ -2531,6 +2576,8 @@ function renderRail(ranked) {
     railShipSig = sig;
     host.innerHTML =
       `<button class="lc-pill" id="railhome" type="button" aria-label="Home — every ship in the overview">HOME <span class="ix">00</span></button>` +
+      // directly under HOME, which the operator stated as a position rather than a preference
+      `<button class="lc-pill" id="railsimple" type="button" aria-label="Simple view — every ship and agent in one panel">SIMPLE <span class="ix">01</span></button>` +
       ranked
         .map(
           (s) =>
@@ -2551,29 +2598,35 @@ function renderRail(ranked) {
     railBadgeEl.textContent = open == null || unknown ? '?' : open;
     railBadgeEl.hidden = !unknown && !(open > 0);
     railBadgeEl.title = unknown || open == null ? 'open question count unknown' : `${open} open question(s)`;
-    b.classList.toggle('sel', b.dataset.ship === railView);
+    b.classList.toggle('sel', b.dataset.ship === railView && document.body.dataset.view === 'ship');
   }
+  const view = document.body.dataset.view || 'home';
   const home = document.getElementById('railhome');
-  if (home) home.classList.toggle('sel', railView === 'home');
+  if (home) home.classList.toggle('sel', view === 'home');
+  const simple = document.getElementById('railsimple');
+  if (simple) simple.classList.toggle('sel', view === 'simple');
 }
 // Delegated: #railships is replaced whenever the fleet changes, so a bound listener would not survive.
 document.addEventListener('click', (ev) => {
-  const t = ev.target && ev.target.closest ? ev.target.closest('#railhome, #lcars-rail .railship') : null;
+  const t = ev.target && ev.target.closest ? ev.target.closest('#railhome, #railsimple, #lcars-rail .railship') : null;
   if (!t) return;
   ev.preventDefault();
+  if (t.id === 'railsimple') {
+    setView('simple');
+    return;
+  }
   if (t.id === 'railhome') {
     // HOME shows the OVERVIEW — "the Home at the top showing all ships in the overview panel". The
     // drill keeps whatever ship it had; clearing it would only be undone by the next auto-pick.
     railView = 'home';
+    setView('home'); // restores — the collapse state and the selection are untouched
     if (railGo) railGo('#fleetview', true);
-    if (lastRanked) renderRail(lastRanked);
     return;
   }
   // a ship entry SELECTS that ship's bridge — the point of the change, not another scroll
   railView = t.dataset.ship;
   selectShip(t.dataset.ship);
-  if (railGo) railGo('#drillview', true);
-  if (lastRanked) renderRail(lastRanked); // move the highlight NOW, not on the next poll
+  setView('ship'); // that ship, full screen — the other views are not laid out at all
 });
 const REVEAL_MS = 1200;
 let railPickUntil = 0;
@@ -2767,6 +2820,7 @@ setInterval(() => {
 }, 1000);
 
 applySettings();
+setView('home'); // the overview is the landing view
 applyDevice();
 window.addEventListener('resize', applyDevice);
 initRail();

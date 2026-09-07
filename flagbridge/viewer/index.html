@@ -263,6 +263,34 @@
 
     /* ---------- PANELS (drill-in / dock / roster) ---------- */
     .panel{background:var(--surface);border:1px solid var(--edge);border-radius:5px;overflow:hidden}
+    /* ============ THE THREE VIEWS ============
+       body[data-view] is the single switch. Each mode RENDERS one thing and leaves the others out
+       of the layout entirely — `display:none`, not visibility or z-index. That is deliberate and it
+       is the lesson of #504: a fleet wall still in the layout competes for height, and that is how
+       a ship card came to be sliced through the DoD row. "Full screen" has to mean not laid out. */
+    body[data-view="ship"] #fleetview,
+    body[data-view="ship"] #rightcol,
+    body[data-view="ship"] #simpleview,
+    body[data-view="simple"] main.workspace,
+    body[data-view="home"] #simpleview{display:none}
+    /* in SHIP mode the one bridge takes the whole workspace */
+    body[data-view="ship"] main.workspace{grid-template-columns:minmax(0,1fr)}
+    body[data-view="ship"] main.workspace > section.col > #drillview{flex:1 1 auto;max-height:none}
+    /* MINIMAL DECORATIONS: one flat panel, one rule per row, no bands, no cards, no chrome */
+    .simple{flex:1 1 auto;min-height:0;overflow:auto;padding:14px 18px;display:block}
+    .simple[hidden]{display:none}
+    .simple .srow{display:flex;align-items:baseline;gap:10px;padding:7px 0;border-bottom:1px solid var(--edge);flex-wrap:wrap}
+    .simple .srow:last-child{border-bottom:none}
+    .simple .sname{font-weight:700;letter-spacing:.06em;text-transform:uppercase;min-width:150px;color:var(--text-primary)}
+    .simple .sstate{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary);min-width:70px}
+    .simple .sagents{display:flex;gap:6px;flex-wrap:wrap;min-width:0;flex:1 1 auto}
+    .simple .ag{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-secondary);white-space:nowrap}
+    .simple .ag .dot{width:6px;height:6px;flex:0 0 auto}
+    .simple .ag b{color:var(--text-primary);font-weight:600}
+    .simple .none{color:var(--text-ghost);font-size:11.5px}
+    [data-theme="lcars"] .simple{grid-area:main}
+    [data-theme="lcars"] .simple .sname,[data-theme="lcars"] .simple .sstate{font-family:var(--font-display)}
+    [data-theme="lcars"] .simple .ag{font-family:var(--font-data,ui-monospace,monospace)}
     .panel-h{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge);background:var(--surface-raised);flex-wrap:wrap}
     .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700;min-width:0;overflow-wrap:anywhere}
     .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap;min-width:0}
@@ -1389,6 +1417,8 @@
        rule after the first ≤700 block is re-floored here) */
     @media (max-width:700px){
       .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount,.ship .tilemode{font-size:12px}
+      .simple .ag,.simple .sstate,.simple .none{font-size:12px}
+      .simple .sname{min-width:0}
       /* the badge grows with its digits at the phone floor, so the circle stays a circle */
       #inboxcount{min-width:20px;height:20px}
     }
@@ -1560,6 +1590,12 @@
     </aside>
   </main>
 
+  <!-- SIMPLE VIEW. Operator 2026-09-07: "a simple view which shows all ships and all agents in a
+       panel without anything else on the screen. Just minimal decorations."
+       A SIBLING of main.workspace rather than a mode of it: the workspace is the dashboard, and
+       "without anything else" is easier to be sure of when the other regions are not rendered at
+       all than when they are individually switched off. body[data-view] picks exactly one. -->
+  <section id="simpleview" class="simple" aria-label="All ships and agents" hidden></section>
   <footer class="credit">NOSTROMO Flag Bridge — fleet console</footer>
 
   <!-- SETTINGS — a dismissable MODAL overlay (hidden by default; closes on ✕ / backdrop / Esc). -->
