@@ -11,9 +11,14 @@ fi
 #
 # A Flag Bridge tile is not an XO thumbnail — it is a FULL ship bridge, itself able to tile that
 # ship's crew terms. Nested grid: N ships x M crew panes, all live.
-V=/home/reviewer/src/nostromo-observer/flagbridge/viewer/index.html
-A=/home/reviewer/src/nostromo-observer/flagbridge/viewer/assets/app.js
-S=/home/reviewer/src/nostromo-observer/flagbridge/src
+# Repo-relative, NOT pinned to one clone: a gate hardcoded to the controller's checkout reports on
+# a tree the worker fixing it is not editing, so a correct fix reads as a persistent red. Same
+# repair as its siblings (1ec50dc, and the maximise gate in #487).
+R="$(cd "$(dirname "$0")/.." && pwd)"
+V="$R/flagbridge/viewer/index.html"
+A="$R/flagbridge/viewer/assets/app.js"
+S="$R/flagbridge/src"
+for f in "$V" "$A"; do [ -r "$f" ] || { echo "CHECK_BROKEN: cannot read $f"; exit 2; }; done
 fail=0
 # 1. a ship tile can render that ship's CREW panes, not just its XO — so the card must carry them
 if ! grep -rqE 'crew_pane_ids|panes:\s*Vec<|pane_ids' "$S"/fleet.rs 2>/dev/null; then
@@ -27,8 +32,15 @@ if ! grep -qE 'shiptile|tileGrid|openTileStream|tileSockets' "$A"; then
   echo "FAIL: app.js has no per-tile stream management"; fail=1
 fi
 # 3. a tile can itself switch between XO-only and all-crew-tiled (the operator's "if i want to")
-if ! grep -qE 'data-tilemode|tileMode|tile-mode' "$A"; then
+# TWO code-shaped conditions, not a token search. `data-tilemode|tileMode|tile-mode` is satisfied
+# by a COMMENT: gutting the whole control still passed on the strength of two prose lines that
+# happened to say "tile-mode". Ask for the setter and for something that actually matches the
+# control in the DOM — a comment is not plausibly going to contain either.
+if ! grep -qE 'function setTileMode\(|setTileMode *=' "$A"; then
   echo "FAIL: no per-tile mode toggle (XO-only vs all crew tiled)"; fail=1
+fi
+if ! grep -qE "closest\(['\"]\\[data-tilemode\\]" "$A"; then
+  echo "FAIL: the tile-mode control is never matched in the DOM — nothing can flip it"; fail=1
 fi
 if [ "$fail" = 0 ]; then echo "PASS: tiles render full ship bridges with a crew-tiling mode"; fi
 exit "$fail"

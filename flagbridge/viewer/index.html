@@ -1150,6 +1150,34 @@
        `.well{overflow:hidden}` meant it CLIPPED rather than scrolled. Measured before this rule at
        rows=2 in a 378px stage: every tile 182px tall around 246px of content, 64px of terminal cut
        off on all six. The row count is the operator's to choose; a tile has to honour it. */
+    /* PER-TILE MODE (operator 2026-09-07: "show all of the terms tiled in the ship bridge ... with
+       the ability to tile them for the entire fleet"). ▤ on each card flips the whole wall between
+       the XO badge and the ship's terms; it is one control because "tile all of the ship bridges"
+       is a wall-level view, not a per-card preference to set six times.
+       A crew tile is a PANE MODEL, not a terminal — see the note in app.js: five of six crew panes
+       are headless and their scrollback is empty, so the obvious build renders five blank boxes. */
+    .ship .tilemode{margin-left:6px;flex:0 0 auto;background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px;font-size:11px;line-height:1;padding:3px 6px;cursor:pointer}
+    .ship .tilemode:hover{border-color:var(--edge-bright);color:var(--text-primary)}
+    .ship .tilemode[aria-pressed="true"]{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+    [data-theme="lcars"] .ship .tilemode{border:none;border-radius:var(--radius-pill);font-family:var(--font-display)}
+    [data-theme="lcars"] .ship .tilemode[aria-pressed="true"]{background:var(--accent-3);color:var(--on-accent)}
+    /* the NESTED grid: N ships on the wall, M panes inside each one */
+    /* 210px, not 150: at 150 a narrow card fits two columns and the topic — the one field that
+       says what the pane is DOING — was almost entirely ellipsis ("til…", "bri…"). At 210 a
+       card in the two-column wall gets one legible tile per row and a wide one (right panel
+       hidden, or a big display) still gets two. The full topic is on the title attribute either way. */
+    .crewtiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:4px;margin:6px 0 2px}
+    .crewtiles.empty{display:block}
+    .ptile{display:flex;align-items:center;gap:5px;min-width:0;background:var(--surface-inset);border:1px solid var(--edge);border-radius:3px;padding:3px 6px;font-size:10.5px}
+    .ptile .dot{width:6px;height:6px;flex:0 0 auto}
+    .ptile .pn{font-weight:700;color:var(--text-primary);white-space:nowrap}
+    .ptile .pw{color:var(--text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}
+    .ptile .pm{color:var(--text-tertiary);white-space:nowrap}
+    .ptile .phl{color:var(--warn);letter-spacing:.06em;text-transform:uppercase;font-size:9.5px;white-space:nowrap}
+    [data-theme="lcars"] .ptile{border:none;border-radius:var(--radius-well,4px)}
+    [data-theme="lcars"] .ptile .pn,[data-theme="lcars"] .ptile .phl{font-family:var(--font-display)}
+    [data-theme="lcars"] .ptile .pm,[data-theme="lcars"] .ptile .pw{font-family:var(--font-data,ui-monospace,monospace)}
+    @media (max-width:700px){.crewtiles{grid-template-columns:minmax(0,1fr)}.ptile,.ptile .phl{font-size:12px}}
     .tile{cursor:pointer;min-width:0;display:flex;flex-direction:column;min-height:0}
     .tile .wtab-row{flex:0 0 auto}
     .tile .wtab-row{cursor:default}
@@ -1202,7 +1230,7 @@
     /* phone floor for the mockup-scaled fidelity type (the served test proves every sub-12px base
        rule after the first ≤700 block is re-floored here) */
     @media (max-width:700px){
-      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount{font-size:12px}
+      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount,.ship .tilemode{font-size:12px}
       /* the badge grows with its digits at the phone floor, so the circle stays a circle */
       #inboxcount{min-width:20px;height:20px}
     }

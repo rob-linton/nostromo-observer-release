@@ -304,6 +304,73 @@ function linkBadge(s) {
   if (k === 'Unpaired') return '<span class="linkb lost"><span class="dot crit"></span>UNPAIRED</span>';
   return '<span class="linkb lost"><span class="dot crit"></span>LINK LOST</span>';
 }
+// ============ PER-TILE MODE: an XO badge, or the ship's terms tiled ============
+// Operator: "so if i want to show all of the terms tiled in the ship bridge, i can, so its like
+// the original ship bridge, but with the ability to tile them for the entire fleet."
+//
+// WHAT A CREW TILE SHOWS, and why it is not a terminal. w4's measured data-path study
+// (Documentation/PLANS/FLAG-BRIDGE-GRID-DATAPATH.md) recommends: "Tiles from /api/fleet,
+// drill-in from the existing per-pane WS. Do not stream N full terminals to make thumbnails."
+// It also found the trap that makes the naive version worse than useless: FIVE OF SIX crew panes
+// are HEADLESS, and a headless pane's /scrollback is 117 bytes of HTTP 200 with an EMPTY `text`
+// — because `pane_scrollback` reads `ring_text`, which a headless pane never fills. So a tile
+// built the obvious way renders NOTHING AT ALL, silently, on five tiles out of six. Not raw
+// JSON, which at least looks broken — blank, which looks finished.
+// So a crew tile renders the pane MODEL that /api/fleet already carries (state, label, topic,
+// model, headless), which is real per-pane information that updates on the 2s poll, and it says
+// "headless" where that is what the pane is. Live bytes stay in the drill-in, one ship at a time.
+const TILE_MODE_KEY = 'flagbridge.tilemode.v1';
+const TILE_MODES = ['xo', 'crew'];
+function loadTileMode() {
+  try {
+    const v = localStorage.getItem(TILE_MODE_KEY);
+    return TILE_MODES.includes(v) ? v : 'xo'; // anything unrecognised means "never chosen"
+  } catch (_) {
+    return 'xo';
+  }
+}
+let tileMode = loadTileMode();
+function setTileMode(mode) {
+  tileMode = TILE_MODES.includes(mode) ? mode : 'xo';
+  try {
+    localStorage.setItem(TILE_MODE_KEY, tileMode);
+  } catch (_) {
+    /* storage blocked — the choice still holds for this session */
+  }
+  document.body.classList.toggle('tiles-crew', tileMode === 'crew');
+  for (const b of document.querySelectorAll('[data-tilemode]')) {
+    b.setAttribute('aria-pressed', tileMode === 'crew' ? 'true' : 'false');
+    const lbl = tileMode === 'crew' ? 'Show the XO only' : "Tile this ship's terms";
+    b.title = lbl;
+    b.setAttribute('aria-label', lbl);
+  }
+  renderFleet(lastFleet || { ships: [] }); // repaint the wall in the new mode
+}
+/** One pane, as a tile. The same fields the drill's crew chips use, so a pane reads the same
+ *  in both places rather than growing a second vocabulary. */
+function crewTileHtml(p) {
+  const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
+  const what = p.topic || roleDisplay(p.role) || '';
+  // `headless` is stated, not hidden: it is WHY there is no terminal here, and an operator who
+  // is not told reads the absence as a broken tile.
+  const kind = p.headless ? '<span class="phl" title="stream-json session — its transcript lives in the drill-in">headless</span>' : '';
+  return (
+    `<div class="ptile ${st}">` +
+    `<span class="dot ${st}"></span>` +
+    `<span class="pn">${esc(p.label || p.id || '')}</span>` +
+    `<span class="pw" title="${esc(what)}">${esc(what)}</span>` +
+    `<span class="pm">${esc(p.model || '?')}</span>${kind}` +
+    `</div>`
+  );
+}
+function crewTilesHtml(s) {
+  const panes = (s.crew_tiles && Array.isArray(s.crew_tiles.panes)) ? s.crew_tiles.panes : [];
+  if (!panes.length) return `<div class="crewtiles empty"><span class="feedempty">no crew reported yet</span></div>`;
+  // controller first, then the crew in roster order — the same order the drill uses
+  const ordered = [...panes.filter((p) => p.role === 'controller'), ...panes.filter((p) => p.role !== 'controller')];
+  return `<div class="crewtiles">${ordered.map(crewTileHtml).join('')}</div>`;
+}
+
 function shipCardHtml(s) {
   const st = cardStateOf(s);
   const dark = st === 'dark';
@@ -328,10 +395,12 @@ function shipCardHtml(s) {
   return (
     `<div class="stripe" aria-hidden="true"></div>` +
     `<div class="top"><span class="call" title="${esc(displayName(s))}">${call}</span>${tag}` +
-    `<span class="xo">XO ${esc(s.xo || '—')}</span>${qBadge}</div>` +
+    `<span class="xo">XO ${esc(s.xo || '—')}</span>${qBadge}` +
+    `<button class="tilemode" type="button" data-tilemode aria-pressed="${tileMode === 'crew' ? 'true' : 'false'}" title="${tileMode === 'crew' ? 'Show the XO only' : "Tile this ship's terms"}" aria-label="${tileMode === 'crew' ? 'Show the XO only' : "Tile this ship's terms"}">▤</button></div>` +
     `<div class="mission" title="${esc(missionPlain)}">${esc(missionPlain)}</div>` +
     meterHtml(dod ? dod.done : 0, dod ? dod.total : 0, dodLab) +
     `<div class="metrics"><span class="plan-pill ${pill.cls}">${esc(pill.label)}</span><span>steps <b class="tnum">${esc(stepsTxt)}</b></span><span>crew <b class="tnum">${s.crew || 0}</b></span><span>fresh <b class="tnum">${esc(freshText(s))}</b></span></div>` +
+    (tileMode === 'crew' ? crewTilesHtml(s) : '') +
     `<div class="foot">${linkBadge(s)}<span class="fmeta">${s.identified ? '' : '<span class="notrep">XO not reported yet · </span>'}${prov}</span></div>`
   );
 }
@@ -346,6 +415,14 @@ function shipCardHash(s) {
   return JSON.stringify([cardStateOf(s), s._hc.kind, s.xo, s.openQuestions, s.openQuestionsKnown, s.openQuestionsLastKnown, s.inboxState, s.plan, s.dod, s.steps, s.crew, s.login_host, s.endpoint, s.identified, s.callsign, s.nickname, typeof s.summaryAgeMs === 'number' ? Math.round(s.summaryAgeMs / 1000) : null,
     // the silent clock, hashed as its RENDERED form rather than raw ms: the card must
     // repaint when the displayed text changes and NOT once a second for every ship.
+    // the mode, and a signature of the pane set: without these a card keeps its old body when the
+    // operator flips modes or a crew pane appears, which is the "it did not update" class of bug.
+    // Placed BEFORE silenceKey so the hash still ENDS `silenceKey(s)]);` — served_console asserts
+    // that literal, and appending past it broke an assertion about a property I had not touched.
+    tileMode,
+    tileMode === 'crew' && s.crew_tiles && Array.isArray(s.crew_tiles.panes)
+      ? s.crew_tiles.panes.map((p) => [p.id, p.label, p.role, p.ready, p.paused, p.connected, p.topic, p.model, p.headless].join('~')).join('|')
+      : null,
     silenceKey(s)]);
 }
 
@@ -412,7 +489,9 @@ function pickAutoSelect(ranked) {
   return ((withQ[0] || pool[0]) || {}).instance_id || null;
 }
 
+let lastFleet = null; // the raw /api/fleet payload, so a tile-mode flip repaints immediately
 function renderFleet(data) {
+  lastFleet = data;
   const ranked = rankFleet((data.ships || []).map(toRankShape));
   lastRanked = ranked; // the drill's ROSTER · N NODES cascade reads the fleet from here
 
@@ -1530,6 +1609,18 @@ function loadColW() {
     handle.addEventListener('dblclick', () => { current = applyColW(COL_W.default); saveColW(current); });
   }
 }
+
+// The tile-mode control is delegated from the document: the wall rebuilds a card's innerHTML on
+// any change, so a listener bound to the button would be thrown away on the next poll. Stops the
+// click reaching the card, which would otherwise also select the ship.
+document.addEventListener('click', (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('[data-tilemode]') : null;
+  if (!btn) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  setTileMode(tileMode === 'crew' ? 'xo' : 'crew');
+});
+document.body.classList.toggle('tiles-crew', tileMode === 'crew'); // restore the saved mode at boot
 
 // ============ COLLAPSIBLE RIGHT-COLUMN BLOCKS ============
 // An explicit ALLOW-LIST of the blocks that may collapse, and the body class each one drives.
