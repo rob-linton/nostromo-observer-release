@@ -477,6 +477,20 @@
     .qcard{background:var(--surface);border:1px solid var(--edge);border-radius:5px;overflow:hidden}
     .qcard.high{border-top-color:var(--crit)}
     .qcard + .qcard{margin-top:14px}
+    /* DIV4: the inbox shows the first N questions as full cards, then a compact "+N MORE" strip —
+       one line per remaining question, click-to-expand — so a busy fleet's inbox never becomes an
+       endless wall of cards. Ported from the mockup's .qmore. */
+    .qmore{margin-top:14px;background:var(--surface);border:1px solid var(--edge);border-radius:5px;padding:8px 14px;display:flex;flex-direction:column;gap:5px}
+    .qmore .qm-h{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent-3)}
+    .qmore .qm-row{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;background:none;border:none;width:100%;text-align:left;padding:2px 0;font-family:inherit}
+    .qmore .qm-row:hover .qm-q{color:var(--text-primary);text-decoration:underline}
+    .qmore .qm-row .shiptag{font-size:10px;letter-spacing:.04em;text-transform:uppercase;background:var(--surface-inset);color:var(--text-primary);padding:1px 7px;border-radius:999px;flex:none}
+    /* quiet severity — the text carries no colour of its own (the console's design; the .sev.high
+       colour rule is deliberately absent, guarded by served_console.test.mjs). */
+    .qmore .qm-row .sev{font-size:9px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary);flex:none}
+    .qmore .qm-row .qm-q{overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .qmore .qm-row .age{margin-left:auto;font-family:var(--font-data,ui-monospace,monospace);font-size:10.5px;color:var(--text-ghost);flex:none}
+    [data-theme="lcars"] .qmore .qm-h,[data-theme="lcars"] .qmore .qm-row .shiptag,[data-theme="lcars"] .qmore .qm-row .sev{font-family:var(--font-display)}
     /* MOCKUP PARITY (round 4): the question header is a severity-coloured BAND (mockup
        `.qhead` / `.qcard.high .qhead`). This and the `.sev` colour below are ONE change:
        the band is what carries severity in the design, which is exactly why the mockup's
@@ -540,6 +554,12 @@
     .dockprog li.done{color:var(--ok);border-color:var(--ok)}
     .dockprog li.done::before{content:"✓ "}
     .dockprog li.err{color:var(--crit);border-color:var(--crit)}
+    /* the two identity fields side-by-side (operator 2026-09-07); align at the top so the differing
+       helper-text heights don't misalign the inputs; stack again only on the phone tier. */
+    .dock .row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;align-items:start}
+    /* DIV3: after VERIFY the docking code is a truncated read-only nk1…xxxx (never the full
+       credential-bearing string on screen); click restores it editable. */
+    #dockcode.codetrunc{font-family:var(--font-data,ui-monospace,monospace);letter-spacing:.02em;cursor:pointer;color:var(--text-secondary)}
     #dockpreview{border:1px solid var(--ok);border-radius:4px;padding:10px 12px;display:grid;gap:8px;background:var(--ok-soft)}
     /* C1: `display:grid` above defeated the `hidden` attribute — the preview box was ALWAYS visible. */
     #dockpreview[hidden]{display:none}
@@ -1752,16 +1772,20 @@
         <div class="panel-h"><span class="htitle">⚓ Dock a ship</span><span class="hmeta"><ol class="dockprog" id="dockprog" aria-label="Docking progress"><li data-step="code" class="on">code</li><li data-step="verify">verify</li><li data-step="dock">dock</li></ol></span><button class="hcollapse" type="button" data-collapse="dock" aria-expanded="true" aria-controls="dockbody" title="Collapse this panel" aria-label="Collapse the Dock a ship panel"></button></div>
         <div class="panel-b" id="dockbody">
           <form class="dock" id="dockform" novalidate>
-            <label class="field" for="dockcode">
-              <span class="fl">Docking code</span>
-              <input name="code" id="dockcode" placeholder="nk1…" autocomplete="off" spellcheck="false" required aria-describedby="dockcode-help" />
-              <span class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>bin/nostromo-dock.sh mint</code> on the ship.</span>
-            </label>
-            <label class="field" for="docknick">
-              <span class="fl">Nickname <span class="opt">optional</span></span>
-              <input name="nickname" id="docknick" placeholder="e.g. RIPLEY" autocomplete="off" aria-describedby="docknick-help" />
-              <span class="fh" id="docknick-help">How this ship is labelled on the wall. Defaults to its callsign.</span>
-            </label>
+            <!-- the two IDENTITY fields side-by-side (operator 2026-09-07): docking code + nickname
+                 on one row, not stacked. -->
+            <div class="row2">
+              <label class="field" for="dockcode">
+                <span class="fl">Docking code</span>
+                <input name="code" id="dockcode" placeholder="nk1…" autocomplete="off" spellcheck="false" required aria-describedby="dockcode-help" />
+                <span class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>bin/nostromo-dock.sh mint</code> on the ship.</span>
+              </label>
+              <label class="field" for="docknick">
+                <span class="fl">Nickname <span class="opt">optional</span></span>
+                <input name="nickname" id="docknick" placeholder="e.g. RIPLEY" autocomplete="off" aria-describedby="docknick-help" />
+                <span class="fh" id="docknick-help">How this ship is labelled on the wall. Defaults to its callsign.</span>
+              </label>
+            </div>
             <div id="dockpreview" hidden>
               <div class="verified"><span class="vk">✓ Verified</span><span id="dockmeta"></span></div>
               <label class="field" for="dockendpoint">
