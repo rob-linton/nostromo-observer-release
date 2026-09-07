@@ -300,6 +300,14 @@ async function main() {
       shipsInPanel: panel ? panel.querySelectorAll('[data-simple-ship]').length : 0,
       agentsInPanel: panel ? panel.querySelectorAll('[data-simple-agent]').length : 0,
       shipsOutside: document.querySelectorAll('[data-simple-ship]').length - (panel ? panel.querySelectorAll('[data-simple-ship]').length : 0),
+      // STRUCTURE, not a text dump. Each ship must carry a HEADER element, and each agent must be a
+      // discrete cell with a LABEL and a STATUS as SEPARATE children — the run-on build (label and
+      // topic as adjacent text nodes) has neither, so this is what distinguishes structured from
+      // dumped, which is exactly what the operator could see and the old check could not.
+      shipsWithHeader: panel ? [...panel.querySelectorAll('[data-simple-ship]')].filter((c) => c.querySelector('.sname')).length : 0,
+      agentsWellFormed: panel ? [...panel.querySelectorAll('[data-simple-agent]')].filter((a) => a.querySelector('.agn') && a.querySelector('.agt, .agm')).length : 0,
+      // and each agent must be its OWN box, not inline text that reflows into a paragraph
+      agentsBlockLaidOut: panel ? [...panel.querySelectorAll('[data-simple-agent]')].filter((a) => { const d = getComputedStyle(a).display; return d === 'flex' || d === 'grid' || d === 'block'; }).length : 0,
       // NOTHING ELSE
       inbox: onScreen('#questionsview'), dock: onScreen('#dockview'),
       link: onScreen('#rosterview'), drill: onScreen('#drillview'), wall: onScreen('#fleetview'),
@@ -337,6 +345,10 @@ async function main() {
         if (p.shipsOutside > 0) fail.push(`${p.shipsOutside} ship row(s) render OUTSIDE #simpleview — "in a panel" means one region`);
         // ALL AGENTS: the fixture's ships carry crew panes, so a ship-only build is caught here
         if (p.agentsInPanel < 1) fail.push('the panel shows no agents — "all ships AND all agents" is two things, and the agents are the half a ship list omits');
+        // STRUCTURE, the operator's explicit ask after the run-on dump shipped
+        if (p.shipsWithHeader < p.shipsInPanel) fail.push(`${p.shipsInPanel - p.shipsWithHeader} ship(s) render with no header element — the view must be STRUCTURED (a card/row per ship), not a text run`);
+        if (p.agentsWellFormed < p.agentsInPanel) fail.push(`${p.agentsInPanel - p.agentsWellFormed} agent(s) are not discrete label+status elements — that is the concatenated-sentence dump the operator rejected`);
+        if (p.agentsBlockLaidOut < p.agentsInPanel) fail.push(`${p.agentsInPanel - p.agentsBlockLaidOut} agent(s) are inline text rather than laid-out cells — they will reflow into a paragraph`);
         for (const [k, label] of [['inbox', 'the Fleet inbox'], ['dock', 'the dock form'], ['link', 'the fleet link'], ['drill', 'the drill-in'], ['wall', 'the fleet wall']]) {
           if (p[k]) fail.push(`${label} is still on screen — "without anything else on the screen"`);
         }

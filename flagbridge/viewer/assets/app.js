@@ -2550,6 +2550,11 @@ function setView(view) {
 function renderSimple(ranked) {
   const host = document.getElementById('simpleview');
   if (!host) return;
+  // A STRUCTURED fleet-glance, not a text dump. The first cut read "minimal decorations" as "strip
+  // all layout" and every agent became `<b>label</b> topic` inline, so long live topics ran
+  // together into a paragraph jammed top-left. Rebuilt: one CARD per ship with a header, and the
+  // agents as a responsive GRID of discrete cells beneath it — each cell a label + a short status,
+  // never a concatenated sentence. Minimal chrome, but a readable layout that uses the width.
   host.innerHTML = ranked.length
     ? ranked.map((s) => {
         const panes = (s.crew_tiles && Array.isArray(s.crew_tiles.panes)) ? s.crew_tiles.panes : [];
@@ -2557,13 +2562,21 @@ function renderSimple(ranked) {
         const agents = ordered.length
           ? ordered.map((p) => {
               const st = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
-              return `<span class="ag" data-simple-agent><span class="dot ${st}"></span><b>${esc(paneName(p))}</b>${p.topic ? ` ${esc(p.topic)}` : ''}</span>`;
+              // label + short status as DISCRETE elements: name, model, and the topic on its own
+              // ellipsised line (full text on hover) — so nothing concatenates into a sentence.
+              return `<div class="sag" data-simple-agent>` +
+                `<span class="dot ${st}"></span>` +
+                `<span class="agn">${esc(paneName(p))}</span>` +
+                `<span class="agm">${esc(p.model || '?')}${p.headless ? ' · headless' : ''}</span>` +
+                `<span class="agt" title="${esc(p.topic || '')}">${esc(p.topic || '—')}</span>` +
+                `</div>`;
             }).join('')
-          : '<span class="none">no agents reported</span>';
-        return `<div class="srow" data-simple-ship="${esc(s.instance_id)}">` +
-          `<span class="sname">${esc(shipLabel(s))}</span>` +
+          : '<div class="none">no agents reported</div>';
+        return `<div class="scard" data-simple-ship="${esc(s.instance_id)}">` +
+          `<div class="shead"><span class="sname">${esc(shipLabel(s))}</span>` +
           `<span class="sstate">${esc(STATE_LABEL[cardStateOf(s)] || '')}</span>` +
-          `<span class="sagents">${agents}</span></div>`;
+          `<span class="scount">${ordered.length} agent${ordered.length === 1 ? '' : 's'}</span></div>` +
+          `<div class="sgrid">${agents}</div></div>`;
       }).join('')
     : '<div class="none">No ships docked.</div>';
 }
