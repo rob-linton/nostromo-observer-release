@@ -22,13 +22,21 @@ V="$R/flagbridge/viewer/index.html"; J="$R/flagbridge/viewer/assets/app.js"
 for f in "$V" "$J"; do [ -r "$f" ] || { echo "CHECK_BROKEN: cannot read $f"; exit 2; }; done
 fail=0
 
+# EVERY matching rule, not `head -1`. The first `.tile .term` block in the file is the narrow
+# override `body.bridge-expanded #drillview .tile .term{min-height:220px}` at :1114, which carries
+# no overflow — so with head -1 this clause measured a rule that can never fail and reported PASS
+# with `overflow-x:auto` sitting untouched on the real rule 80 lines below. Proven by mutation:
+# restoring the scrollbar left the check green.
 for sel in '\.tile \.term' '\.tile pre\.scrollback'; do
-  r=$(grep -oE "${sel}[^{]*\{[^}]*\}" "$V" | head -1)
-  [ -n "$r" ] || continue
-  if printf '%s' "$r" | grep -qE 'overflow(-x|-y)?:\s*(auto|scroll)'; then
-    echo "FAIL: ${sel//\\/} can show a scrollbar inside the tile — shrink to fit instead: $(printf '%s' "$r" | cut -c1-120)"
-    fail=1
-  fi
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    if printf '%s' "$r" | grep -qE 'overflow(-x|-y)?:\s*(auto|scroll)'; then
+      echo "FAIL: ${sel//\\/} can show a scrollbar inside the tile — shrink to fit instead: $(printf '%s' "$r" | cut -c1-120)"
+      fail=1
+    fi
+  done <<EOF
+$(grep -oE "${sel}[^{]*\{[^}]*\}" "$V")
+EOF
 done
 
 # NON-VACUITY: the shrink-to-fit machinery must still be wired, or this passes by clipping content

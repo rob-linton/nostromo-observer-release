@@ -737,7 +737,23 @@
     [data-theme="lcars"] .crew .cn{font-family:var(--font-display);text-transform:uppercase}
     [data-theme="lcars"] .crew .cm{border:none;border-left:1px solid var(--frame);border-radius:0;padding:0 0 0 8px;font-family:var(--font-data,ui-monospace,monospace)}
     /* per-tile scrollback surface (⇊ Scrollback fills the SELECTED tile's pre) */
-    .tile pre.scrollback{margin:0 8px 8px;max-height:min(180px,28vh);overflow:auto;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary)}
+    .tile pre.scrollback{margin:0 8px 8px;max-height:min(180px,28vh);overflow:hidden;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary)}
+    /* ...and because a clipped scrollback with no way in would be a worse bug than the scrollbar
+       it replaces, ZOOM is made to actually deliver what the operator said they would do. A zoomed
+       tile sizes to its content rather than to one stage-height row, and its scrollback is
+       uncapped, so expanding a tile genuinely reveals the history. The stage scrolls, which is the
+       one place scrolling was always allowed. */
+    .tiles.zoomed .tile pre.scrollback{max-height:none}
+    /* THE SCROLLBAR THE OPERATOR ACTUALLY SEES. Removing overflow from our own rules was necessary
+       and not sufficient: xterm.js styles its OWN viewport `overflow-y:scroll` — not `auto` — so
+       every tile reserved a scrollbar gutter whether or not there was anything to scroll. Measured
+       at 1440x900: offsetWidth 418 against clientWidth 388, so 30px of every tile went to a
+       scrollbar track with scrollHeight === clientHeight. The gate greps our stylesheet and cannot
+       see a third-party element's own style, which is why it read PASS over this.
+       The CHROME is hidden, not the overflow: the wheel still reaches real scrollback when a pane
+       has some, and nothing is lost — only the permanently-reserved 30px comes back to the text. */
+    .tile .xterm-viewport{scrollbar-width:none}
+    .tile .xterm-viewport::-webkit-scrollbar{width:0;height:0;display:none}
     .tile pre.scrollback[hidden]{display:none}
     /* S11: who is on this bridge — this console + every console actively holding a pane */
     .clients-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)}
@@ -1191,11 +1207,18 @@
     /* min-height:0 + flex, NOT a 120px floor: the floor is what made a tile taller than its row.
        The usable-size guarantee lives on the STAGE instead (it scrolls once rows x cols no longer
        fit), which keeps a small tile legible without letting one clip. */
-    .tile .term{padding:6px;flex:1 1 auto;min-height:0;overflow:hidden;overflow-x:auto;background:var(--surface-inset)}
+    /* OPERATOR 2026-09-07: "dont put scrollbars in the agent tiles, just shrink them, i'll just
+       expand them if i need to read the text". The `overflow-x:auto` here was deliberate — a pty
+       wider than its column at the 5px font floor scrolled rather than being clipped — but the
+       operator has now seen it and chosen the other trade. fitTile() scales the font to the column
+       and is what makes "shrink" the answer; past its floor the tile clips and zoom is the way in.
+       The STAGE (.tiles) keeps its own overflow: that is what stops the grid growing the page, it
+       is not a scrollbar inside a tile, and the gate deliberately does not assert on it. */
+    .tile .term{padding:6px;flex:1 1 auto;min-height:0;overflow:hidden;background:var(--surface-inset)}
     .tiles.zoomed > .tile:not(.zoom){display:none}
     /* Zoom shows exactly one tile. The explicit row track has to collapse with the columns, or
        the zoomed tile keeps its 1/rows share of the stage and the other half sits empty. */
-    .tiles.zoomed{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:minmax(0,1fr) !important}
+    .tiles.zoomed{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:auto !important}
     [data-theme="lcars"] .tile .zoom{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary)}
     [data-theme="lcars"] .tile.sel{outline-color:var(--ok)}
     [data-theme="lcars"] .shipbar .cols-ctl button,[data-theme="lcars"] .shipbar .rows-ctl button{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display)}
