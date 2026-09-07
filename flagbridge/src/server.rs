@@ -60,6 +60,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// The 10-minute `/tick` cadence used to classify STALLED / stale summaries.
 const CADENCE_SECS: i64 = 600;
+/// How many recent Flag XO raw events the console retains for the wall tile's feed.
+const FLAGXO_EVENTS_CAP: usize = 1000;
 
 /// How often the answer outbox is swept for deliverable entries. Short, like the broker
 /// bus's 3 s sweeper: the queue only exists because a ship was briefly unreachable, so the
@@ -617,8 +619,23 @@ pub struct FleetManager {
     /// that verdict would freeze on the wall and stay green forever. Absence of evidence
     /// is the signal here, and only a read-time derivation can see an absence.
     flagxo_beat: Mutex<Option<FlagXoBeat>>,
+    /// Retained recent RAW Flag XO events, merged from each beat's rolling `recent_events`
+    /// window (deduped by the driver's monotonic seq; a driver restart resets the seq
+    /// space, detected via `driver_started_ms`). Served at GET /api/flagxo/events so the
+    /// wall's Flag XO tile has a live activity feed.
+    flagxo_events: Mutex<FlagXoEvents>,
     /// Console boot time, so "never seen" can still carry an age.
     console_started_ms: i64,
+}
+
+/// The retained Flag XO raw-event ring plus a dedup cursor. Successive beats carry an
+/// OVERLAPPING rolling window, so events are appended only when their monotonic `seq`
+/// exceeds `last_seq`. A driver RESTART resets that seq space to 1 (which would otherwise
+/// look stale and freeze the feed), detected via a changed `driver_started_ms`.
+struct FlagXoEvents {
+    ring: std::collections::VecDeque<Value>,
+    driver_started_ms: i64,
+    last_seq: u64,
 }
 
 /// One received Flag XO beat.
@@ -761,6 +778,11 @@ impl FleetManager {
             answer_store: AnswerStore::new(&dir),
             delivering: Mutex::new(std::collections::HashSet::new()),
             flagxo_beat: Mutex::new(None),
+            flagxo_events: Mutex::new(FlagXoEvents {
+                ring: std::collections::VecDeque::new(),
+                driver_started_ms: 0,
+                last_seq: 0,
+            }),
             console_started_ms: now_ms(),
         }
     }
@@ -795,10 +817,48 @@ impl FleetManager {
 
     /// Record a beat from the Flag XO driver. Stamped with the console's own clock.
     pub fn record_flagxo_beat(&self, body: Value) {
+        // Retain the beat's rolling raw-event window, deduped by the driver's monotonic
+        // seq. A driver RESTART resets that seq to 1, which would otherwise be <= the last
+        // seen seq and be silently dropped (a frozen feed) — so a changed
+        // `driver_started_ms` resets the cursor; the old driver's lines stay in the ring as
+        // the visible history of the restart.
+        if let Some(events) = body.get("recent_events").and_then(Value::as_array) {
+            let started = body
+                .get("driver_started_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let mut ev = self.flagxo_events.lock().unwrap();
+            if ev.driver_started_ms != started {
+                ev.driver_started_ms = started;
+                ev.last_seq = 0;
+            }
+            for e in events {
+                let seq = e.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                if seq > ev.last_seq {
+                    ev.last_seq = seq;
+                    ev.ring.push_back(e.clone());
+                }
+            }
+            while ev.ring.len() > FLAGXO_EVENTS_CAP {
+                ev.ring.pop_front();
+            }
+        }
         *self.flagxo_beat.lock().unwrap() = Some(FlagXoBeat {
             received_ms: now_ms(),
             body,
         });
+    }
+
+    /// The retained Flag XO raw-event ring, oldest first, for the wall tile's activity
+    /// feed. `ok:true` means this READ succeeded — an empty feed is `events:[]`, never an
+    /// error (the same stance as `flagxo_snapshot`: absence is data, not a transport fault).
+    pub fn flagxo_events_snapshot(&self) -> Value {
+        let ev = self.flagxo_events.lock().unwrap();
+        json!({
+            "ok": true,
+            "count": ev.ring.len(),
+            "events": ev.ring.iter().cloned().collect::<Vec<_>>(),
+        })
     }
 
     /// The Flag XO's liveness, derived fresh on every read.
@@ -2683,6 +2743,7 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
         .route("/api/questions/:id/answer", post(api_answer))
         .route("/api/dock", post(api_dock))
         .route("/api/flagxo", get(api_flagxo))
+        .route("/api/flagxo/events", get(api_flagxo_events))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
@@ -3008,6 +3069,10 @@ async fn api_fleet(State(state): State<AppState>) -> Json<Value> {
 /// XO is still a `200 {"ok":true}`.
 async fn api_flagxo(State(state): State<AppState>) -> Json<Value> {
     Json(state.manager.flagxo_snapshot())
+}
+
+async fn api_flagxo_events(State(state): State<AppState>) -> Json<Value> {
+    Json(state.manager.flagxo_events_snapshot())
 }
 
 /// The viewer's `api()` error contract (spec §9.2 C3): every non-2xx from an API route
