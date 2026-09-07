@@ -35,7 +35,7 @@ const PASS = 'inbox-oracle-test-pass';
 const DEBUG_BIN = join(REPO, 'flagbridge/target/debug/nostromo-flagbridge');
 const OUT = resolve(process.argv[2] || join(REPO, 'reports/orchestrator/renders'));
 const DIR = join(tmpdir(), 'drill-fidelity-dir');
-const WIDTH = 1680, HEIGHT = Number(process.env.RENDER_H) || 1050;
+const WIDTH = Number(process.env.RENDER_W) || 1680, HEIGHT = Number(process.env.RENDER_H) || 1050;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function extractFn(src, name) {
@@ -177,6 +177,18 @@ async function main() {
       busSegsOn:document.querySelectorAll('#drillcascade .barmeter .bg i.on').length,
       busLabel:(q('#drillcascade .barmeter .lb')||{}).textContent,
       trafficRows:((q('#drillcascade .tlog')||{}).innerHTML||'').split('<br>').length,
+      // MIN-FONT (mirrors flagbridge-gate.mjs min_font: smallest computed font-size of VISIBLE
+      // text in <main>, ≥12 is the floor the gate enforces at width<=700). Reports the min + its
+      // element + #ctlundock's own size, so the 11.5px->12px floor fix is checkable per width.
+      minFont:(()=>{const root=document.querySelector('main')||document.body;let min=Infinity,el='';
+        for(const e of root.querySelectorAll('*')){const cs=getComputedStyle(e);
+          if(cs.display==='none'||cs.visibility==='hidden')continue;
+          const hasText=[...e.childNodes].some(n=>n.nodeType===3&&n.textContent.trim());
+          if(!hasText)continue;const r=e.getBoundingClientRect();if(r.width<1||r.height<1)continue;
+          const fs=parseFloat(cs.fontSize);if(fs&&fs<min){min=fs;el=e.id?'#'+e.id:('.'+String(e.className||'').split(' ')[0]);}}
+        return {px:isFinite(min)?Math.round(min*100)/100:null,el};})(),
+      undockFontPx:(()=>{const b=q('#ctlundock');return b?Math.round(parseFloat(getComputedStyle(b).fontSize)*100)/100:null;})(),
+      viewportW:window.innerWidth,
     };
   })()`);
   console.log('DRILL PROBE:', JSON.stringify(probe, null, 2));
