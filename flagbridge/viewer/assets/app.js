@@ -1315,17 +1315,61 @@ let gridRo = null;
  *  the grid. Two console-side additions: the choice PERSISTS (settings.termCols) and the grid
  *  never allots a tile below MIN_TILE_W, so a narrow window shows fewer columns than asked while
  *  the button keeps showing what the operator chose. Call with no argument to re-apply. */
+/** The tile grid's SHAPE — both operator choices applied in one pass.
+ *  Split out of setGridCols because the row count has to land on the same element on the same
+ *  pass: they are one grid, and writing them from two places meant whichever ran second could
+ *  re-read a stale value for the other.
+ *
+ *  THE ROW TRACK IS THE FIX. The grid only ever had grid-template-COLUMNS, so it had one
+ *  implicit row and every tile stretched to the full stage height — three tiles under a
+ *  four-column choice rendered as three tall strips (274x468 measured in the maximised bridge at
+ *  1440x900, taller than wide), which is exactly the render the operator sent. `minmax(0, 1fr)`
+ *  rather than a fixed height so the rows divide whatever stage there is: the maximised bridge
+ *  hands them a tall one, the inline drill sizes them to content. `gridAutoRows` matches the
+ *  explicit track so a fifth tile under a 2x2 choice is the same height as the first four
+ *  instead of becoming one stray tall row. */
+function applyTileGrid() {
+  const grid = document.getElementById('shiptiles');
+  const wantedCols = Math.max(1, Math.min(4, Number(settings.console.termCols) || 2));
+  const rows = Math.max(1, Math.min(4, Number(settings.console.termRows) || 2));
+  if (!grid) return { grid: null, fit: wantedCols, effective: wantedCols, rows };
+  // EFFECTIVE columns: the operator's choice, capped by what the grid's width can hold
+  const fit = grid.clientWidth ? Math.max(1, Math.floor((grid.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP))) : wantedCols;
+  const effective = Math.max(1, Math.min(wantedCols, fit));
+  grid.style.gridTemplateColumns = `repeat(${effective}, minmax(0, 1fr))`;
+  // The stage has a DEFINITE height (index.html `.tiles{height:var(--tile-stage-h,42vh)}`), so the
+  // row count can divide it into exactly that many visible rows. Both tracks are set to the SAME
+  // pixel height on purpose: `minmax(0,1fr)` explicit rows plus `1fr` auto rows would give the
+  // overflow rows no free space left to claim, collapsing tile 5 of a 2x2 choice to zero height.
+  // A px value applies equally to the rows that fit and the rows you scroll to.
+  const stageH = grid.clientHeight;
+  const rowH = stageH > 0 ? Math.max(120, Math.floor((stageH - (rows - 1) * TILE_GAP) / rows)) : 0;
+  grid.style.gridTemplateRows = rowH ? `repeat(${rows}, ${rowH}px)` : `repeat(${rows}, minmax(0, 1fr))`;
+  grid.style.gridAutoRows = rowH ? `${rowH}px` : 'minmax(0, 1fr)';
+  return { grid, fit, effective, rows };
+}
+/** S1 ROWS — the twin of setGridCols. Same clamp, same persistence, same re-apply-on-no-argument
+ *  contract, so the two halves of the grid shape are one idiom rather than two. */
+function setGridRows(n) {
+  if (n != null) {
+    const r = settings.setTermRows(n);
+    if (r.ok) saveSettings();
+  }
+  const wanted = Math.max(1, Math.min(4, Number(settings.console.termRows) || 2));
+  applyTileGrid();
+  for (const b of document.querySelectorAll('#rowsctl button')) {
+    b.classList.toggle('on', Number(b.dataset.rows) === wanted);
+    b.title = `${b.dataset.rows} row${b.dataset.rows === '1' ? '' : 's'} of tiles`;
+  }
+  requestAnimationFrame(() => tiles.forEach(fitTile));
+}
 function setGridCols(n) {
   if (n != null) {
     const r = settings.setTermCols(n);
     if (r.ok) saveSettings();
   }
   const wanted = Math.max(1, Math.min(4, Number(settings.console.termCols) || 2));
-  const grid = document.getElementById('shiptiles');
-  // EFFECTIVE columns: the operator's choice, capped by what the grid's width can hold
-  const fit = grid && grid.clientWidth ? Math.max(1, Math.floor((grid.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP))) : wanted;
-  const effective = Math.max(1, Math.min(wanted, fit)); // NOT `n` — that is the parameter
-  if (grid) grid.style.gridTemplateColumns = `repeat(${effective}, minmax(0, 1fr))`;
+  const { grid, fit, effective } = applyTileGrid();
   for (const b of document.querySelectorAll('#colsctl button')) {
     b.classList.toggle('on', Number(b.dataset.cols) === wanted);
     b.title = Number(b.dataset.cols) > fit ? `${b.dataset.cols} columns need a wider window (showing ${effective})` : `${b.dataset.cols} column${b.dataset.cols === '1' ? '' : 's'}`;
@@ -1564,7 +1608,10 @@ function buildShipView(id, ship) {
     // the section's own title, so the pane grid reads as a delineated region like every other
     // section rather than as controls floating on the panel background
     `<span class="bandtitle">Live feed</span>` +
-    `<span class="cols-ctl" id="colsctl"><span class="lbl">Cols</span>${[1, 2, 3, 4].map((n) => `<button type="button" data-cols="${n}" aria-label="${n} column${n === 1 ? '' : 's'}">${n}</button>`).join('')}</span>` +
+    `<span class="cols-ctl colsel" id="colsctl"><span class="lbl">Cols</span>${[1, 2, 3, 4].map((n) => `<button type="button" data-cols="${n}" aria-label="${n} column${n === 1 ? '' : 's'}">${n}</button>`).join('')}</span>` +
+    // ROWS, immediately beside COLS and built the same way. The operator asked to "select the
+    // number of columns AND rows"; a row control anywhere else would read as an unrelated setting.
+    `<span class="rows-ctl colsel" id="rowsctl"><span class="lbl">Rows</span>${[1, 2, 3, 4].map((n) => `<button type="button" data-rows="${n}" aria-label="${n} row${n === 1 ? '' : 's'}">${n}</button>`).join('')}</span>` +
     `<select id="shippane" aria-label="focus a pane"><option value="">ALL PANES · GRID</option>${opts}</select>` +
     `<button id="shipprev" type="button" title="Previous pane ([)" aria-label="Previous pane">◀</button>` +
     `<button id="shipnext" type="button" title="Next pane (])" aria-label="Next pane">▶</button>` +
@@ -1635,6 +1682,7 @@ function buildShipView(id, ship) {
   }
   tilesShip = id;
   setGridCols();
+  setGridRows();
   renderSwitcher();
   setActivePane((ordered[0] || {}).id || null);
   updateShipDot();
@@ -1653,6 +1701,9 @@ function buildShipView(id, ship) {
   if (deviceMode(window.innerWidth) === 'phone') setZoom((ordered[0] || {}).id || null);
   for (const b of el.querySelectorAll('#colsctl button')) {
     b.addEventListener('click', () => setGridCols(b.dataset.cols));
+  }
+  for (const b of el.querySelectorAll('#rowsctl button')) {
+    b.addEventListener('click', () => setGridRows(b.dataset.rows));
   }
   el.querySelector('#shippane').addEventListener('change', (ev) => setZoom(ev.target.value || null));
   el.querySelector('#shipzoom').addEventListener('click', () => setZoom(zoomPane ? null : activePane));

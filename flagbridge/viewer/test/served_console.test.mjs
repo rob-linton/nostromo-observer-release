@@ -225,7 +225,14 @@ test('mockup parity: quiet severity, plain FLAG BRIDGE tag, option labels in the
   // the band, base + the LCARS colours the mockup specifies
   assert.ok(/\n\s*\.qhdr\{[^}]*background:var\(--surface-raised\)/.test(html), 'the header is a band in every theme');
   assert.ok(/\.qcard\.high \.qhdr\{background:var\(--crit-soft\)\}/.test(html), 'the high band is distinct from the routine band');
-  assert.ok(/\[data-theme="lcars"\] \.qhdr\{[^}]*background:var\(--accent-4\)/.test(html), 'LCARS routine band is the mockup purple');
+  // REVERSED by operator directive 2026-09-07: "You keep purple for section headers and avoid the
+  // use of purple within sections." A question CARD is an item inside the Fleet Inbox section, not
+  // a section, so its head takes the interior surface. The assertion is inverted rather than
+  // deleted: the rule it now protects is that purple does NOT leak into card heads.
+  assert.ok(!/\[data-theme="lcars"\] \.qhdr\{[^}]*background:var\(--accent-4\)/.test(html),
+    'the routine question head is NOT purple — purple marks a section, and a card is not one');
+  assert.ok(/\[data-theme="lcars"\] \.qcard\.high \.qhdr\{[^}]*background:var\(--crit\)/.test(html),
+    'severity still colours the high band — that is meaning, not decoration');
   assert.ok(/\[data-theme="lcars"\] \.qcard\.high \.qhdr\{[^}]*background:var\(--crit\)/.test(html), 'LCARS high band is the mockup crit');
   assert.ok(/\[data-theme="lcars"\] \.qcard\.high \.qhdr \.ship-tag\{[^}]*color:var\(--crit\)/.test(html), 'the ship tag inverts on the high band so it stays legible');
   // (2b) the ANSWER button is the mockup's pill: --ok fill, display face, uppercase
@@ -809,7 +816,13 @@ test('every drill section carries the SAME band, not three different treatments'
   // undelineated. One fill, one face, one padding, on all three.
   const band = /\[data-theme="lcars"\] \.feed \.fh,\s*\n?\s*\[data-theme="lcars"\] \.shipbar\{([^}]*)\}/.exec(html);
   assert.ok(band, 'the feed headers and the pane-grid bar share one band rule');
-  assert.match(band[1], /background:var\(--accent-4\)/, 'same fill as .panel-h');
+  // REVERSED by operator directive 2026-09-07: "You keep purple for section headers and avoid the
+  // use of purple within sections." These two bars sit INSIDE the drill-in, under its own purple
+  // .panel-h, and painting them accent-4 too made the section read as one continuous purple slab.
+  // They keep the band's SHAPE — same face, same padding, so the regions stay delineated, which is
+  // what this test was written to protect — and only the fill drops to the interior surface.
+  assert.match(band[1], /background:var\(--surface-raised\)/, 'interior bars take the interior surface, NOT the section purple');
+  assert.ok(!/background:var\(--accent-4\)/.test(band[1]), 'and specifically not accent-4, which now marks section heads only');
   assert.match(band[1], /font-family:var\(--font-display\)/, 'same display face as the mockup band');
   assert.match(band[1], /padding:8px 14px/, "the mockup's band padding");
   assert.match(html, /\[data-theme="lcars"\] \.panel-h\{[^}]*background:var\(--accent-4\)/, '.panel-h keeps the band it already had');

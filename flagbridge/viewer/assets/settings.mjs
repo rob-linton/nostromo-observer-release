@@ -20,10 +20,15 @@ export function defaultConsoleSettings() {
     // the SHIP drill's live-terminal grid: operator-chosen column count (1–4), persisted like
     // the theme (the original bridge's COLS 1|2|3|4 control, restored 2026-09-06)
     termCols: 2,
+    // ...and its ROW twin. A column count alone could never fix what the operator screenshotted:
+    // with no row track the grid has ONE implicit row, so three tiles under a four-column choice
+    // became three full-height strips rather than a grid.
+    termRows: 2,
   };
 }
 
 export const TERM_COLS = { min: 1, max: 4, default: 2 };
+export const TERM_ROWS = { min: 1, max: 4, default: 2 };
 
 export class SettingsModel {
   constructor(state = {}) {
@@ -94,6 +99,17 @@ export class SettingsModel {
       return { ok: false, reason: `columns must be ${TERM_COLS.min}–${TERM_COLS.max}` };
     }
     this.console.termCols = v;
+    return { ok: true };
+  }
+
+  /** The drill's terminal-grid ROW count (1–4). Twin of setTermCols, same clamp and same
+   *  reject-leaves-it-alone contract, so the two halves of the grid shape behave identically. */
+  setTermRows(n) {
+    const v = Math.round(Number(n));
+    if (!Number.isFinite(v) || v < TERM_ROWS.min || v > TERM_ROWS.max) {
+      return { ok: false, reason: `rows must be ${TERM_ROWS.min}–${TERM_ROWS.max}` };
+    }
+    this.console.termRows = v;
     return { ok: true };
   }
 

@@ -201,6 +201,17 @@
     .panel-h .hmeta > *{min-width:0;overflow-wrap:anywhere}
     .panel-h .hmeta b{color:var(--text-primary)}
     .panel-b{padding:14px}
+    /* A PANEL IS A COLUMN WHOSE BODY SCROLLS — at every width, deliberately outside the ≥1181
+       block. An LCARS .panel carries overflow:hidden (it clips the band to the rounded corners),
+       so a panel compressed below its content CUTS instead of scrolling. That is what amputated a
+       ship card in #474, and the ≥1181-only repair left the same bug live below 1180, where
+       `.col{display:contents}` dissolves the flex column and the panels become grid items of a
+       fixed-height workspace: measured at 900x650, #fleetview cut 608px and #drillview cut 1125px
+       with no way to reach either. Scoping the SHAPE here and only the column-sharing to ≥1181
+       fixes both tiers with one idiom. */
+    #fleetview,#drillview{display:flex;flex-direction:column;min-height:0}
+    #fleetview > .panel-h,#drillview > .panel-h{flex:0 0 auto}
+    #fleetview > #shipcards,#drillview > .panel-b{flex:1 1 auto;min-height:0;overflow:auto}
 
     .crew-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
     /* a chip WRAPS its items onto lines (label keeps its natural width) rather than squeezing the
@@ -448,7 +459,9 @@
     [data-theme="lcars"] #ctlsend,[data-theme="lcars"] #dockbtn{background:var(--accent);color:var(--on-accent);border:none}
     /* the mockup's bands: purple for routine, crit for high, with the ship tag inverted on
        the high band so it stays legible (`.qcard.high .qhead .shiptag{color:var(--crit)}`) */
-    [data-theme="lcars"] .qhdr{background:var(--accent-4);color:var(--text-primary)}
+    /* a question CARD is an item inside the Fleet Inbox section, not a section of its own —
+       it falls back to the base .qhdr surface. `.qcard.high .qhdr` keeps its red: that is meaning. */
+    [data-theme="lcars"] .qhdr{color:var(--text-primary)}
     [data-theme="lcars"] .qcard.high .qhdr{background:var(--crit);color:var(--on-accent)}
     [data-theme="lcars"] .qhdr .ship-tag{background:var(--on-accent);color:var(--text-primary);border:none}
     [data-theme="lcars"] .qcard.high .qhdr .ship-tag{background:var(--on-accent);color:var(--crit)}
@@ -799,8 +812,16 @@
        sweep for elements painted accent-4 returned DRILL-IN / DOCK / FLEET LINK and neither feed
        header nor any ancestor of #shiptiles. These two rules bring the remaining sections up to
        the same weight; the drill band itself already matched the mockup exactly. */
+    /* OPERATOR 2026-09-07: "You keep purple for section headers and avoid the use of purple
+       within sections." These two bars are INSIDE the drill-in section, under its own purple
+       .panel-h — painting them accent-4 as well made the whole drill read as one continuous
+       purple slab, which is the exact opposite of purple meaning "a section starts here".
+       They keep the band's SHAPE (same padding, face, caps, radius) so the region stays
+       delineated; only the fill drops to the interior surface. The rule that earlier added the
+       accent-4 here was right that these regions were undelineated and wrong about the colour
+       to fix it with. */
     [data-theme="lcars"] .feed .fh,
-    [data-theme="lcars"] .shipbar{background:var(--accent-4);color:var(--text-primary);font-family:var(--font-display);
+    [data-theme="lcars"] .shipbar{background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display);
       text-transform:uppercase;letter-spacing:.06em;font-size:13px;padding:8px 14px;border-bottom:none;
       border-radius:var(--radius-panel,4px) var(--radius-panel,4px) 0 0}
     [data-theme="lcars"] .feed .fh{border-bottom-color:var(--surface)}
@@ -916,8 +937,27 @@
          wall did back when it was a bare div with visible overflow.
          Only ≥1181 needs saying: below that `.col{display:contents}` dissolves the flex container
          and its children become grid items, which cannot be flex-shrunk. */
-      main.workspace > section.col > #fleetview,
-      main.workspace > section.col > #drillview{flex:0 0 auto}
+      /* SUPERSEDES the flex:0 0 auto this rule shipped with in #474. That stopped the wall being
+         AMPUTATED (an LCARS .panel clips, so a compressed one cuts rather than scrolls) by letting
+         both sections take their full content height — which is correct about the clipping and is
+         why the page then ran long: 779px of wall plus 879px of drill into 772px of column, so
+         904px sat below the fold inside main.workspace. The operator's "the window is WAY too
+         long. its supposed to fit in the viewable window" is that number.
+         Both facts are satisfied by sharing the column and scrolling the BODIES instead: the
+         sections shrink, but each one's body is overflow:auto, so a card pushed out of view is
+         reachable by scrolling that section rather than being cut off. This is the same idiom the
+         right column already uses for #rosterview. The heads never shrink, so the purple band and
+         its collapse control are always on screen — and collapsing the ship cards is how the
+         operator hands the whole column to the drill. */
+      /* Both share the column, but the WALL yields first (shrink 3 vs 1). Equal shrink split a
+         772px column into 354/400 and left the tile stage about 110px tall, which fits the window
+         and defeats the point of tiling terms. Weighting only bites when both want more room than
+         there is: while the drill is small (no ship selected) the equal flex-grow still lets the
+         wall take the space. The wall stays fully readable because its body scrolls. */
+      main.workspace > section.col > #fleetview{flex:1 1 40%}
+      main.workspace > section.col > #drillview{flex:1 1 60%}
+      /* a COLLAPSED wall must not still claim half the column — it has no body left to show */
+      body.shipcards-collapsed main.workspace > section.col > #fleetview{flex:0 0 auto}
     }
     /* The one thing the STRICT four-part predicate buys that nothing else can: only when the
        console can VOUCH the inbox is empty does its notice shrink to the compact single row,
@@ -992,7 +1032,8 @@
     /* the band must still read as a band when the region fills the window */
     body.bridge-expanded #drillview .panel-h{flex:0 0 auto;position:sticky;top:0;z-index:2}
     /* at full width the cascade keeps its column and the tiles take the rest */
-    body.bridge-expanded #drillview .tiles{min-height:52vh}
+    /* maximised: the same bounded stage, just a taller one — the panel is fixed to the window */
+    body.bridge-expanded #drillview .tiles{--tile-stage-h:62vh;min-height:0}
     body.bridge-expanded #drillview .tile .term{min-height:220px}
     /* the console behind it keeps its scroll position but must not scroll under the panel */
     body.bridge-expanded{overflow:hidden}
@@ -1000,7 +1041,7 @@
        single-column rule the drill already uses below 1180 */
     @media (max-width:1180px){body.bridge-expanded #drillview .drill{grid-template-columns:minmax(0,1fr)}}
     @media (max-width:700px){body.bridge-expanded #drillview{inset:4px}
-      body.bridge-expanded #drillview .tiles{min-height:40vh}}
+      body.bridge-expanded #drillview .tiles{--tile-stage-h:52vh;min-height:0}}
     [data-theme="lcars"] .roster li{border-bottom-color:var(--surface-raised)}
     [data-theme="lcars"] .roster .rmeta,[data-theme="lcars"] .buslog{font-family:var(--font-data,ui-monospace,monospace)}
     [data-theme="lcars"] .qempty{border-radius:var(--radius-panel);border-color:var(--surface-raised)}
@@ -1009,12 +1050,31 @@
        to SELECT it (ARM CONTROL retargets while the grid stays visible), zoom-to-focus, the pane
        dropdown as the focused mode. Tiles keep the ship's pty size and scale their FONT to the
        column (text shrinks, content never clips). */
-    .shipbar .cols-ctl{display:inline-flex;align-items:center;gap:4px}
-    .shipbar .cols-ctl .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);margin-right:2px}
-    .shipbar .cols-ctl button{min-width:30px;padding:3px 0}
-    .shipbar .cols-ctl button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
-    .tiles{display:grid;gap:10px;min-width:0}
-    .tile{cursor:pointer;min-width:0}
+    /* COLS and ROWS are one control idiom in two halves — the selectors are shared so they can
+       never drift into looking like two different kinds of setting. */
+    .shipbar .cols-ctl,.shipbar .rows-ctl{display:inline-flex;align-items:center;gap:4px}
+    .shipbar .cols-ctl .lbl,.shipbar .rows-ctl .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);margin-right:2px}
+    .shipbar .cols-ctl button,.shipbar .rows-ctl button{min-width:30px;padding:3px 0}
+    .shipbar .cols-ctl button.on,.shipbar .rows-ctl button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+    /* OPERATOR 2026-09-07: "the window is WAY too long. its supposed to fit in the viewable
+       window". The tile stage was unbounded, so N panes made the drill as tall as it liked and
+       the workspace scrolled a long way beneath the fold — measured at 1440x900 with six panes:
+       main.workspace clientHeight 772 against scrollHeight 2063, so 1291px sat below the fold.
+       Note this passed `page_fits_viewport`: the LCARS shell is height:100dvh + overflow:hidden,
+       so the PAGE never grows — the overflow was inside a nested scroller, where a page-level
+       fit check cannot see it.
+       The stage now has a DEFINITE height, which is also what makes the row count mean anything:
+       `grid-template-rows: repeat(rows, minmax(0,1fr))` can only divide a height that exists.
+       Panes beyond rows x cols scroll INSIDE the stage rather than lengthening the page. */
+    .tiles{display:grid;gap:10px;min-width:0;height:var(--tile-stage-h,32vh);overflow:auto}
+    /* A tile is a COLUMN: its tab row keeps its natural height and the terminal absorbs whatever
+       the chosen row height leaves. Without this the tile is a plain block whose term carries a
+       120px floor, so any row shorter than tab-row + 120 made the tile overflow its own row — and
+       `.well{overflow:hidden}` meant it CLIPPED rather than scrolled. Measured before this rule at
+       rows=2 in a 378px stage: every tile 182px tall around 246px of content, 64px of terminal cut
+       off on all six. The row count is the operator's to choose; a tile has to honour it. */
+    .tile{cursor:pointer;min-width:0;display:flex;flex-direction:column;min-height:0}
+    .tile .wtab-row{flex:0 0 auto}
     .tile .wtab-row{cursor:default}
     .tile .tstate{font-size:10.5px;color:var(--text-secondary);white-space:nowrap}
     .tile .tstate.live{color:var(--ok)}
@@ -1023,13 +1083,18 @@
     .tile.sel{outline:2px solid var(--ok);outline-offset:-1px}
     /* a pty wider than its column at the 5px minimum font scrolls INSIDE the tile (the operator chose
        the columns) — never a clipped column, never a widened page */
-    .tile .term{padding:6px;min-height:120px;overflow:hidden;overflow-x:auto;background:var(--surface-inset)}
+    /* min-height:0 + flex, NOT a 120px floor: the floor is what made a tile taller than its row.
+       The usable-size guarantee lives on the STAGE instead (it scrolls once rows x cols no longer
+       fit), which keeps a small tile legible without letting one clip. */
+    .tile .term{padding:6px;flex:1 1 auto;min-height:0;overflow:hidden;overflow-x:auto;background:var(--surface-inset)}
     .tiles.zoomed > .tile:not(.zoom){display:none}
-    .tiles.zoomed{grid-template-columns:minmax(0,1fr) !important}
-    [data-theme="lcars"] .tile .zoom{border:none;border-radius:var(--radius-pill);background:var(--accent-4);color:var(--text-primary)}
+    /* Zoom shows exactly one tile. The explicit row track has to collapse with the columns, or
+       the zoomed tile keeps its 1/rows share of the stage and the other half sits empty. */
+    .tiles.zoomed{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:minmax(0,1fr) !important}
+    [data-theme="lcars"] .tile .zoom{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary)}
     [data-theme="lcars"] .tile.sel{outline-color:var(--ok)}
-    [data-theme="lcars"] .shipbar .cols-ctl button{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display)}
-    [data-theme="lcars"] .shipbar .cols-ctl button.on{background:var(--accent-3);color:var(--on-accent)}
+    [data-theme="lcars"] .shipbar .cols-ctl button,[data-theme="lcars"] .shipbar .rows-ctl button{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display)}
+    [data-theme="lcars"] .shipbar .cols-ctl button.on,[data-theme="lcars"] .shipbar .rows-ctl button.on{background:var(--accent-3);color:var(--on-accent)}
     /* OP-13 superset controls: S9 switcher strip · S12 link LED · S10 quick keys · S3 follow · S7 font/fit */
     .switcher{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;min-width:0}
     .swchip{display:inline-flex;align-items:center;gap:6px;background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);border-radius:999px;padding:4px 11px;font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
@@ -1044,14 +1109,14 @@
     .shipbar .font-ctl{display:inline-flex;gap:4px}
     .tile .follow{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px;font-size:12px;padding:1px 7px;line-height:1.4}
     .tile .follow.on{color:var(--ok);border-color:var(--ok)}
-    [data-theme="lcars"] .tile .follow{border:none;border-radius:var(--radius-pill);background:var(--accent-4);color:var(--text-primary)}
+    [data-theme="lcars"] .tile .follow{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary)}
     [data-theme="lcars"] .tile .follow.on{background:var(--ok);color:var(--on-accent)}
     .qk-row{display:inline-flex;gap:4px;flex-wrap:wrap}
     .qk{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;font:inherit;font-size:12px;min-width:32px;padding:6px 0}
     [data-theme="lcars"] .qk{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display)}
     [data-theme="lcars"] .qk:disabled{background:var(--surface-raised);color:var(--text-ghost)}
     @media (max-width:900px){.qk,.tile .follow,.tile .zoom,.swchip{min-height:44px}}
-    @media (max-width:700px){.tiles{grid-template-columns:minmax(0,1fr) !important}.shipbar .cols-ctl{display:none}.tile .tstate,.shipbar .cols-ctl .lbl,.swchip,.link-led,.swchip .ix{font-size:12px}}
+    @media (max-width:700px){.tiles{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:none !important}.shipbar .cols-ctl,.shipbar .rows-ctl{display:none}.tile .tstate,.shipbar .cols-ctl .lbl,.shipbar .rows-ctl .lbl,.swchip,.link-led,.swchip .ix{font-size:12px}}
     /* (5) the footer ribbon's left side: STARDATE · ● ONLINE (fleet-online, mirrors #onlinepill) */
     #lcars-foot .stardate{white-space:nowrap}
     #lcars-foot .online{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}

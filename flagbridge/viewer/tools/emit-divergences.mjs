@@ -142,7 +142,11 @@ const ITEMS = [
       const hi = rule('[data-theme="lcars"] .qcard.high .qhdr');
       return !!base && /background:var\(--surface-raised\)/.test(base)
         && /\.qcard\.high \.qhdr\{background:var\(--crit-soft\)\}/.test(html)
-        && !!lc && /background:var\(--accent-4\)/.test(lc)
+        // The LCARS base head is no longer purple (operator 2026-09-07: purple marks a section
+        // header, and a question card is an item inside the Fleet Inbox, not a section). What this
+        // divergence tracks is that SEVERITY colours the band — so assert the high band still
+        // does, and that the base head has explicitly given the purple up.
+        && !!lc && !/background:var\(--accent-4\)/.test(lc)
         && !!hi && /background:var\(--crit\)/.test(hi);
     },
   },
