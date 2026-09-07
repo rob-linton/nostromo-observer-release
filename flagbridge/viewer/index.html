@@ -242,7 +242,14 @@
        fixes both tiers with one idiom. */
     #fleetview,#drillview{display:flex;flex-direction:column;min-height:0}
     #fleetview > .panel-h,#drillview > .panel-h{flex:0 0 auto}
-    #fleetview > #shipcards,#drillview > .panel-b{flex:1 1 auto;min-height:0;overflow:auto}
+    /* SPLIT, because the two bodies want opposite things. The drill's body SHOULD grow — it holds
+       the pane grid and is the working surface. The ship cards should not: flex-grow:1 stretched
+       #shipcards to whatever height the column gave it however few cards it held, which is the
+       operator's "black empty space under the ship card" — measured at 1440x900 with one ship,
+       77px of it below the last card. `0 1 auto` sizes to the cards and still shrinks (with its
+       own scroll) when there are more than fit. */
+    #fleetview > #shipcards{flex:0 1 auto;min-height:0;overflow:auto}
+    #drillview > .panel-b{flex:1 1 auto;min-height:0;overflow:auto}
 
     .crew-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
     /* a chip WRAPS its items onto lines (label keeps its natural width) rather than squeezing the
@@ -1000,8 +1007,15 @@
          left column keeps its old width beside an empty gutter, which is not "hidden", it is
          "invisible but still taking up the room". */
       body.col-hidden main.workspace{grid-template-columns:minmax(0,1fr)}
-      main.workspace > section.col > #fleetview{flex:1 1 40%}
-      main.workspace > section.col > #drillview{flex:1 1 60%}
+      /* The PANEL has to stop growing too, or the dead space just moves inside it: a 40% BASIS
+         with grow:1 pinned #fleetview to 302px whether it held one card or six. `0 0 auto` sizes
+         it to its content and never shrinks below it: shrink:1 was still wrong, because with the
+         drill wanting more than the column both got compressed proportionally and the one card was
+         cut 50px short — dead space traded for a clipped card. max-height:40% keeps the cap that
+         stops a full wall crowding the drill out (past it the wall's own body scrolls), and the
+         drill absorbs all the shrinking, which is right because its body scrolls anyway. */
+      main.workspace > section.col > #fleetview{flex:0 0 auto;max-height:40%}
+      main.workspace > section.col > #drillview{flex:1 1 auto}
       /* a COLLAPSED wall must not still claim half the column — it has no body left to show */
       body.shipcards-collapsed main.workspace > section.col > #fleetview{flex:0 0 auto}
     }
