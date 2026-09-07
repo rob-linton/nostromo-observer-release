@@ -2598,6 +2598,9 @@ document.addEventListener('click', (ev) => {
         tile.dataset.headless === '1',
         tile.dataset.xo === '1',
         nameEl ? nameEl.textContent.replace(/^XO · /, '') : tile.dataset.pane,
+        tile.dataset.pty === '1',
+        Number(tile.dataset.cols) || 0,
+        Number(tile.dataset.rows) || 0,
       );
     }
   }
@@ -2702,6 +2705,42 @@ function ansiRenderTail(raw, n) {
     return style.length ? `<span style="${style.join(';')}">${txt}</span>` : txt;
   }).join('')).join('\n');
 }
+// ============ PTY panes render through XTERM, not a cursor-blind <pre> (the REAL storm fix) ============
+// ROOT CAUSE (byte-grounded, cso-w6 capture 2026-09-07 — DIRECTIVE #2): the XO/controller pane is a
+// FULLSCREEN-TUI pty whose spinner + status line redraw IN PLACE via cursor-up / carriage-return
+// (1746 sync frames, 657 "thinking" reprints, 3494 cursor-ups, 240 OSC title-sets in ~10 s). A
+// `<pre>` fed by stripAnsi/ansiRenderTail is CURSOR-BLIND — it drops the cursor moves and APPENDS
+// every reprinted line, so the tile floods = the on-open "scroll storm". An xterm interprets the
+// cursor moves and OVERWRITES in place (exactly like the drill-in), so the spinner stays stable.
+// So: PTY panes (headless===false) render through xterm here too; headless CREW panes (clean event
+// lines, no cursor redraws) keep the cheap coloured <pre> path — one emulator only per PTY pane.
+const SIMPLE_XTERM_COLS = 120, SIMPLE_XTERM_ROWS = 32; // fallback pty size when the pane hasn't reported one
+function makeSimpleTerm(container, cols, rows, scrollback) {
+  // eslint-disable-next-line no-undef
+  const term = new Terminal({ fontFamily: TERM_FONT, fontSize: TERM_PX, scrollback: scrollback || 1000, disableStdin: true, cursorBlink: false, convertEol: false, allowProposedApi: true });
+  term.open(container);
+  term.resize(cols >= 2 ? cols : SIMPLE_XTERM_COLS, rows >= 2 ? rows : SIMPLE_XTERM_ROWS);
+  // read-only mirror: xterm's hidden textarea must never open a keyboard / take focus
+  const ta = container.querySelector('.xterm-helper-textarea');
+  if (ta) { ta.readOnly = true; ta.tabIndex = -1; ta.setAttribute('aria-hidden', 'true'); ta.setAttribute('inputmode', 'none'); }
+  return term;
+}
+// Fit the WHOLE cols x rows into the container by CSS zoom (never the live font — a font change
+// blanks xterm's DOM renderer; see fitTile). Fits BOTH dimensions so the bottom status line (the
+// spinner) stays visible — a glance shows the stable spinner, not a clipped view.
+function fitSimpleTerm(term, container) {
+  if (!term || !term.element || !container) return;
+  const el = term.element;
+  el.style.zoom = '';
+  el.style.transform = 'none';
+  const screen = el.querySelector('.xterm-screen') || el;
+  const nW = screen.offsetWidth, nH = screen.offsetHeight;
+  const iW = container.clientWidth, iH = container.clientHeight;
+  if (!nW || !nH || iW <= 0 || iH <= 0) return; // not laid out yet — the ResizeObserver calls back
+  const s = Math.max(0.06, Math.min(1, Math.min(iW / nW, iH / nH)));
+  if (SUPPORTS_ZOOM) { el.style.zoom = s === 1 ? '' : String(s); }
+  else { el.style.transformOrigin = '0 0'; el.style.transform = s === 1 ? 'none' : `scale(${s})`; }
+}
 let simpleSockets = [];
 let simpleSig = '';
 // OP-5.12: THREE SIMPLE modes on one view (operator 2026-09-07). The banner toggles the two GRID
@@ -2720,6 +2759,8 @@ function unmountSimpleStreams() {
     clearTimeout(st.retry);
     clearTimeout(st.rt);
     try { if (st.ws) st.ws.close(); } catch (_) { /* already gone */ }
+    try { if (st.ro) st.ro.disconnect(); } catch (_) { /* gone */ }
+    try { if (st.term) st.term.dispose(); } catch (_) { /* disposed — mirror the drill-in teardown */ }
   }
   simpleSockets = [];
 }
@@ -2777,12 +2818,18 @@ function openSimpleSocket(st) {
     let m;
     try { m = JSON.parse(ev.data); } catch (_) { return; }
     const bytes = b64ToBytes(m.b64);
+    if (st.term) {
+      // PTY pane: write the RAW pty bytes to the emulator, which interprets the cursor moves and
+      // OVERWRITES the spinner/status region in place (no flood). Seq-dedupe out like the drill-in.
+      if (m.t === 'snap') { st.term.reset(); st.term.write(bytes); st.lastSeq = m.seq || 0; requestAnimationFrame(() => fitSimpleTerm(st.term, st.container)); }
+      else if (m.t === 'out') { if (m.seq != null && st.lastSeq != null && m.seq <= st.lastSeq) return; st.term.write(bytes); if (m.seq != null) st.lastSeq = m.seq; }
+      return;
+    }
     if (m.t === 'snap') {
-      // THE HISTORICAL BUFFER. Operator: opening a tile "scrolled text for a long time like it had
-      // to fill the buffer ... which is pointless as you cant scroll any of the terms anyway." So a
-      // snap is shown as its TAIL, once, NOT animated through — the tile starts at the latest lines
-      // and the backfill is dropped. (If cso-w6's stream ever sent the backlog as a burst of `out`
-      // frames instead, this would need the tail-cap on their side; today the pty ring is one snap.)
+      // HEADLESS pane, cheap <pre>. Operator: opening a tile "scrolled text for a long time like it
+      // had to fill the buffer ... pointless as you cant scroll any of the terms anyway." So a snap
+      // is shown as its TAIL, once, not animated through. (Crew emit clean event lines with no
+      // cursor redraws, so a <pre> renders them correctly and far more cheaply than an emulator.)
       st.buf = decodeSimple(st, bytes).slice(-8000); // keep RAW (with ANSI) for colour rendering
       clearTimeout(st.rt);
       flushSimple(st);
@@ -2800,11 +2847,22 @@ function openSimpleSocket(st) {
 function mountSimpleStreams() {
   unmountSimpleStreams();
   for (const el of document.querySelectorAll('#simpleview .sagt[data-pane]')) {
+    const host = el.querySelector('.sagt-term');
+    if (!host) continue;
+    const isPty = el.dataset.pty === '1'; // PTY (controller) -> xterm; headless (crew) -> <pre>
     const st = {
       ship: el.dataset.ship, pane: el.dataset.pane, headless: el.dataset.headless === '1',
-      pre: el.querySelector('.sagt-term'), buf: '', closed: false, backoff: 800,
+      buf: '', closed: false, backoff: 800,
     };
-    if (!st.pre) continue;
+    if (isPty) {
+      st.container = host;
+      st.term = makeSimpleTerm(host, Number(el.dataset.cols) || 0, Number(el.dataset.rows) || 0, 1000);
+      st.lastSeq = null;
+      fitSimpleTerm(st.term, host);
+      if ('ResizeObserver' in window) { st.ro = new ResizeObserver(() => fitSimpleTerm(st.term, host)); st.ro.observe(host); }
+    } else {
+      st.pre = host;
+    }
     el.setAttribute('data-ws-open', '1'); // the binding is the structural proof the check reads
     simpleSockets.push(st);
     openSimpleSocket(st);
@@ -2827,6 +2885,8 @@ function unmountZoomStream() {
   clearTimeout(zoomStream.retry);
   clearTimeout(zoomStream.rt);
   try { if (zoomStream.ws) zoomStream.ws.close(); } catch (_) { /* already gone */ }
+  try { if (zoomStream.ro) zoomStream.ro.disconnect(); } catch (_) { /* gone */ }
+  try { if (zoomStream.term) zoomStream.term.dispose(); } catch (_) { /* disposed */ }
   zoomStream = null;
 }
 function flushZoom(st) {
@@ -2858,6 +2918,13 @@ function openZoomSocket(st) {
     let m;
     try { m = JSON.parse(ev.data); } catch (_) { return; }
     const bytes = b64ToBytes(m.b64);
+    if (st.term) {
+      // PTY (XO) zoom: the emulator interprets the cursor redraws — the spinner overwrites in place;
+      // xterm's own viewport scrollback makes it scrollable natively.
+      if (m.t === 'snap') { st.term.reset(); st.term.write(bytes); st.lastSeq = m.seq || 0; requestAnimationFrame(() => fitSimpleTerm(st.term, st.container)); }
+      else if (m.t === 'out') { if (m.seq != null && st.lastSeq != null && m.seq <= st.lastSeq) return; st.term.write(bytes); if (m.seq != null) st.lastSeq = m.seq; }
+      return;
+    }
     if (m.t === 'snap') {
       st.buf = decodeSimple(st, bytes).slice(-ZOOM_BUF_CAP);
       clearTimeout(st.rt);
@@ -2875,10 +2942,10 @@ function openZoomSocket(st) {
 }
 // Enter ZOOM on one term. Remembers the grid it came from (BACK returns there) and tears down the
 // grid's many sockets first (only the zoomed term streams while zoomed).
-function enterSimpleZoom(ship, pane, headless, isXo, label) {
+function enterSimpleZoom(ship, pane, headless, isXo, label, isPty, cols, rows) {
   if (!ship || !pane) return;
   simplePrevMode = ['all', 'xos'].includes(simpleMode) ? simpleMode : 'all';
-  simpleZoom = { ship, pane, headless: !!headless, isXo: !!isXo, label: label || pane };
+  simpleZoom = { ship, pane, headless: !!headless, isXo: !!isXo, label: label || pane, isPty: !!isPty, cols: cols || 0, rows: rows || 0 };
   unmountSimpleStreams();
   renderSimple(lastRanked || []);
 }
@@ -3025,9 +3092,15 @@ function simpleModeToggle() {
 function simpleAgentTile(s, p, xoId) {
   const stt = p.paused ? 'warn' : p.connected === false ? 'dark' : p.ready ? 'ok' : 'warn';
   const isXo = p.role === 'controller' || (xoId && p.id === xoId);
-  return `<div class="sagt${isXo ? ' xo' : ''}" data-simple-agent data-ship="${esc(s.instance_id)}" data-pane="${esc(p.id)}" data-headless="${p.headless ? 1 : 0}"${isXo ? ' data-xo="1"' : ''} title="click to zoom${isXo ? ' — the XO is interactive' : ' (read-only)'}">` +
+  // A PTY pane (controller, NOT headless) renders through xterm — it redraws its spinner/status in
+  // place, which a cursor-blind <pre> would flood. Headless crew stay on the cheap coloured <pre>.
+  const isPty = p.headless === false;
+  const term = isPty
+    ? `<div class="sagt-term sagt-xterm" data-pty="1" aria-label="${esc(paneName(p))} live terminal"></div>`
+    : `<pre class="sagt-term" aria-label="${esc(paneName(p))} live output"></pre>`;
+  return `<div class="sagt${isXo ? ' xo' : ''}" data-simple-agent data-ship="${esc(s.instance_id)}" data-pane="${esc(p.id)}" data-headless="${p.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''}${isXo ? ' data-xo="1"' : ''} data-cols="${p.cols || 0}" data-rows="${p.rows || 0}" title="click to zoom${isXo ? ' — the XO is interactive' : ' (read-only)'}">` +
     `<div class="sagt-cap"><span class="dot ${stt}"></span><span class="sagt-n" title="${esc(paneName(p))}">${isXo ? 'XO · ' : ''}${esc(paneName(p))}</span></div>` +
-    `<pre class="sagt-term" aria-label="${esc(paneName(p))} live output"></pre></div>`;
+    `${term}</div>`;
 }
 // SIMPLE view = a mode DISPATCHER. ZOOM is guarded so the 2 s poll never tears its live term down;
 // the two GRID modes share a signature guard so a same-set poll only refreshes the cheap usage bars.
@@ -3105,6 +3178,12 @@ function renderSimpleZoom(host) {
   const cur = host.querySelector('.szoom');
   if (cur && cur.dataset.ship === z.ship && cur.dataset.pane === z.pane) return; // already mounted for this term
   unmountZoomStream();
+  // The XO/controller is a PTY -> xterm (interprets the cursor redraws, stable spinner); a headless
+  // crew term keeps the scrollable coloured <pre>.
+  const isPty = z.isPty;
+  const termEl = isPty
+    ? `<div class="szoom-term szoom-xterm" data-pty="1" tabindex="0" aria-label="${esc(z.label)} live terminal — scrollable"></div>`
+    : `<pre class="szoom-term" tabindex="0" aria-label="${esc(z.label)} live output — scrollable"></pre>`;
   host.innerHTML =
     `<div class="sbanner">` +
       `<button class="sback" type="button" id="simplehome" title="Back to HOME (Esc twice)" aria-label="Back to HOME">◂ HOME</button>` +
@@ -3112,15 +3191,23 @@ function renderSimpleZoom(host) {
       `<button class="sback szback" type="button" id="simplezback" title="Back to the grid (Esc)" aria-label="Back to the grid">◂ BACK</button>` +
       `<span class="szoom-title${z.isXo ? ' xo' : ''}">${z.isXo ? 'XO · ' : 'CREW · '}${esc(z.label)}${z.isXo ? ' · interactive' : ' · read-only'}</span>` +
     `</div>` +
-    `<div class="szoom" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${z.isXo ? ' data-xo="1"' : ''}>` +
-      `<pre class="szoom-term" tabindex="0" aria-label="${esc(z.label)} live output — scrollable"></pre>` +
+    `<div class="szoom" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''}${z.isXo ? ' data-xo="1"' : ''}>` +
+      termEl +
       (z.isXo ? `<div class="szoom-ctl" id="szoomctl"></div>` : `<div class="szoom-ro">🔒 read-only crew term — scroll to read back. Only the XO is interactive.</div>`) +
     `</div>`;
-  const pre = host.querySelector('.szoom-term');
-  const st = { ship: z.ship, pane: z.pane, headless: z.headless, pre, buf: '', closed: false, backoff: 800, follow: true };
-  pre.addEventListener('scroll', () => {
-    st.follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-  });
+  const termHost = host.querySelector('.szoom-term');
+  const st = { ship: z.ship, pane: z.pane, headless: z.headless, closed: false, backoff: 800, follow: true };
+  if (isPty) {
+    st.container = termHost;
+    st.term = makeSimpleTerm(termHost, z.cols, z.rows, 8000); // deeper scrollback for the focused zoom
+    st.lastSeq = null;
+    fitSimpleTerm(st.term, termHost);
+    if ('ResizeObserver' in window) { st.ro = new ResizeObserver(() => fitSimpleTerm(st.term, termHost)); st.ro.observe(termHost); }
+  } else {
+    st.pre = termHost;
+    st.buf = '';
+    termHost.addEventListener('scroll', () => { st.follow = termHost.scrollTop + termHost.clientHeight >= termHost.scrollHeight - 4; });
+  }
   zoomStream = st;
   openZoomSocket(st);
   if (z.isXo) buildZoomControl(host.querySelector('#szoomctl'), z);

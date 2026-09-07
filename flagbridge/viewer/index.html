@@ -339,6 +339,10 @@
     .sagt-cap .dot{width:5px;height:5px;flex:0 0 auto}
     .sagt-n{overflow:hidden;text-overflow:ellipsis}
     .sagt-term{flex:1 1 auto;min-height:0;margin:0;padding:2px 4px;font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:9px;line-height:1.25;color:var(--text-secondary);white-space:pre-wrap;overflow:hidden;word-break:break-word}
+    /* PTY panes render through xterm (a div host), not a <pre>: clear the pre padding/wrap and clip
+       the CSS-zoom-scaled emulator to the tile. The XO tile's xterm shows a STABLE spinner. */
+    .sagt-term.sagt-xterm{padding:0;white-space:normal;word-break:normal;overflow:hidden;position:relative}
+    .sagt-xterm .xterm{padding:1px}
     .sagt-none{grid-column:1/-1;place-self:center;color:var(--text-ghost);font-size:10px}
     [data-theme="lcars"] .sship-n,[data-theme="lcars"] .sagt-cap{font-family:var(--font-display)}
     /* OP-5.12 · the SIMPLE MODE TOGGLE — a prominent segmented ALL | XOs control in the banner. */
@@ -359,6 +363,8 @@
     .szoom{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:var(--surface-inset);border:1px solid var(--edge);margin:2px;overflow:hidden}
     .szoom[data-xo]{border-color:#4fd0e0;box-shadow:inset 0 0 0 1px rgba(79,208,224,.30)}
     .szoom-term{flex:1 1 auto;min-height:0;margin:0;padding:8px 12px;font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:12px;line-height:1.35;color:var(--text-secondary);white-space:pre-wrap;overflow:auto;word-break:break-word}
+    /* the zoomed XO is a PTY -> xterm (native scrollback = scrollable); clear the pre styling. */
+    .szoom-term.szoom-xterm{padding:2px 6px;white-space:normal;word-break:normal;overflow:hidden;position:relative}
     .szoom-ro{flex:0 0 auto;padding:7px 12px;font-size:11px;color:var(--text-tertiary);border-top:1px solid var(--edge);background:var(--surface-raised)}
     .szoom-ctl{flex:0 0 auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 10px;border-top:1px solid var(--edge);background:var(--surface-raised)}
     .szoom-ctl.viewonly{color:var(--text-tertiary);font-size:11px}
