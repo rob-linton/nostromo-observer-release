@@ -212,6 +212,13 @@ struct ShipState {
     /// authenticated cadence as the summary; a failed or empty read never replaces what we
     /// hold, so a transient 404 cannot blank a real count.
     slots: Option<crate::adapter::SlotsView>,
+    /// Per-account Max usage (5h / weekly %) from the ship's OWN broker `GET /api/usage`
+    /// via `adapter.usage()` -> [`crate::model::UsageView`]. Refreshed on the same
+    /// authenticated cadence as the summary and slots, and by the SAME rule: only a
+    /// successful read replaces what we hold, so a transient failure never blanks a real
+    /// number. Surfaced on the ship object (`/api/fleet`) so the per-tile usage bar has
+    /// data. `None` until the first successful read.
+    usage: Option<crate::model::UsageView>,
     health: Health,
     /// S11 CONNECTED CLIENTS: the ship's OWN list of everyone attached to its fan-out
     /// (`{t:"clients"}`, frozen flag-wire v1). The bridge registers every WS connection —
@@ -1148,6 +1155,7 @@ impl FleetManager {
             summary: None,
             roster: vec![],
             slots: None,
+            usage: None,
             clients: vec![],
             my_client_id: None,
             health: Health::Online {
@@ -1742,6 +1750,10 @@ impl FleetManager {
             // Slot inventory (`GET /api/slots` on the ship) — the capability the original
             // bridge had and the flag bridge dropped. `null` until the first poll answers.
             "slots": crate::fleet::slots_summary(s.slots.as_ref()),
+            // Per-ship 5h/weekly Max usage for w1's per-tile bar (shipUsage reads
+            // `s.usage.five_hour_pct` / `weekly_pct`). Null until the ship's broker has
+            // answered `/api/usage` once — the bar then simply shows nothing, never a zero.
+            "usage": s.usage.clone(),
             // What the SHIP says is pending, when its bridge is new enough to tell us —
             // and how far behind the console's own received set is (OP-15 #348).
             "ship_open_questions": s.ship_inbox.as_ref().and_then(|i| i.open),
@@ -2413,6 +2425,14 @@ async fn poll_ship_health(
                 tokio::time::timeout(Duration::from_secs(5), adapter.slots()).await
             {
                 ship.lock().unwrap().slots = Some(slots);
+            }
+            // Per-account Max usage on the same authenticated cadence, same rule: only a
+            // successful read replaces what we hold, so a capped account's transient read
+            // failure never blanks the last-known bar. Feeds w1's per-tile usage display.
+            if let Ok(Ok(Some(usage))) =
+                tokio::time::timeout(Duration::from_secs(5), adapter.usage()).await
+            {
+                ship.lock().unwrap().usage = Some(usage);
             }
         }
         let mut s = ship.lock().unwrap();
