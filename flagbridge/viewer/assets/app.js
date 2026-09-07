@@ -2590,16 +2590,35 @@ function unmountSimpleStreams() {
   for (const st of simpleSockets) {
     st.closed = true;
     clearTimeout(st.retry);
+    clearTimeout(st.rt);
     try { if (st.ws) st.ws.close(); } catch (_) { /* already gone */ }
   }
   simpleSockets = [];
 }
+// Decode one frame's bytes to plain text: NDJSON events (headless) through the same projection the
+// drill-in uses, or raw pty bytes.
+function decodeSimple(st, bytes) {
+  if (!st.headless) return new TextDecoder().decode(bytes);
+  let out = '';
+  const txt = new TextDecoder().decode(bytes);
+  for (const line of txt.split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    try { out += ndjEventToLines(JSON.parse(t)); } catch (_) { /* partial frame */ }
+  }
+  return out;
+}
+function flushSimple(st) {
+  st.rt = null;
+  if (!st.pre) return;
+  st.pre.textContent = st.buf.split('\n').slice(-SIMPLE_TAIL).join('\n');
+  st.pre.scrollTop = st.pre.scrollHeight; // newest at the bottom
+}
+// A live delta: append and render, throttled so a burst does not re-render per frame.
 function appendSimple(st, text) {
   if (!text) return;
   st.buf = (st.buf + stripAnsi(text)).slice(-8000);
-  const lines = st.buf.split('\n');
-  st.pre.textContent = lines.slice(-SIMPLE_TAIL).join('\n');
-  st.pre.scrollTop = st.pre.scrollHeight; // newest at the bottom — it scrolls up as text arrives
+  if (!st.rt) st.rt = setTimeout(() => flushSimple(st), 120);
 }
 function openSimpleSocket(st) {
   if (st.closed) return;
@@ -2610,18 +2629,18 @@ function openSimpleSocket(st) {
   ws.onmessage = (ev) => {
     let m;
     try { m = JSON.parse(ev.data); } catch (_) { return; }
-    if (m.t !== 'snap' && m.t !== 'out') return;
     const bytes = b64ToBytes(m.b64);
-    if (st.headless) {
-      // NDJSON events → the same readable projection the drill-in renders, then flattened to text
-      const txt = new TextDecoder().decode(bytes);
-      for (const line of txt.split('\n')) {
-        const t = line.trim();
-        if (!t) continue;
-        try { appendSimple(st, ndjEventToLines(JSON.parse(t))); } catch (_) { /* partial frame */ }
-      }
-    } else {
-      appendSimple(st, new TextDecoder().decode(bytes));
+    if (m.t === 'snap') {
+      // THE HISTORICAL BUFFER. Operator: opening a tile "scrolled text for a long time like it had
+      // to fill the buffer ... which is pointless as you cant scroll any of the terms anyway." So a
+      // snap is shown as its TAIL, once, NOT animated through — the tile starts at the latest lines
+      // and the backfill is dropped. (If cso-w6's stream ever sent the backlog as a burst of `out`
+      // frames instead, this would need the tail-cap on their side; today the pty ring is one snap.)
+      st.buf = stripAnsi(decodeSimple(st, bytes)).slice(-8000);
+      clearTimeout(st.rt);
+      flushSimple(st);
+    } else if (m.t === 'out') {
+      appendSimple(st, decodeSimple(st, bytes));
     }
   };
   ws.onclose = () => {
