@@ -1746,6 +1746,10 @@ document.addEventListener('click', (ev) => {
   }
   const saved = loadCollapsed();
   for (const key of Object.keys(COLLAPSIBLE)) {
+    // q3: the inbox is NEVER restored collapsed. A persisted fold must not survive a reload and
+    // hide questions that arrived while the tab was closed; renderQuestions re-derives the inbox
+    // fold from live state each poll (force-open on pending, thin via inbox-empty when empty).
+    if (key === 'inbox') continue;
     if (saved[key] === true) setBlockCollapsed(key, true);
   }
 }
@@ -2121,6 +2125,18 @@ function renderQuestions(data) {
   // to "not empty" by construction rather than by a flag someone has to remember to clear.
   const inboxEmpty = badgeKnown && openCount === 0 && alerts.length === 0 && r.cards.length === 0;
   document.body.classList.toggle('inbox-empty', inboxEmpty);
+  // q3 FORCE-OPEN GUARD (operator: "make sure the question inbox ... is bulletproof, we cant miss
+  // questions pending in the fleet"). The instant anything is pending — a known open count OR an
+  // inbox we cannot read (unknown) — the panel is forced OPEN, overriding any fold (a manual one
+  // or a stale persisted one), and the collapsed state is scrubbed from storage so no reload can
+  // restore a fold that hides pending questions. EMPTY stays foldable: inbox-empty (above) is the
+  // thin treatment and is untouched here, so a 0-open inbox still reads as its header.
+  const inboxPending = openCount > 0 || !badgeKnown;
+  if (inboxPending) {
+    if (document.body.classList.contains('inbox-collapsed')) setBlockCollapsed('inbox', false);
+    const st = loadCollapsed();
+    if (st.inbox) { delete st.inbox; saveCollapsed(st); }
+  }
   const list = document.getElementById('qlist');
 
   if (!r.cards.length) {
