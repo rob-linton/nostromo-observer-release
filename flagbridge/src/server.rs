@@ -597,6 +597,34 @@ pub struct FleetManager {
     /// and without this they can be in flight for the same question at the same time, so
     /// the ship is asked twice. Held across the await; entries are removed on completion.
     delivering: Mutex<std::collections::HashSet<String>>,
+    /// The Flag XO driver's last self-report, and when THIS CONSOLE received it.
+    ///
+    /// `None` means this console has not heard from the AI tier since boot — which is
+    /// deliberately not the same claim as "it died", so the read reports `ever_seen:
+    /// false` beside `console_started_ms` rather than inventing an age (the same
+    /// never-reported doctrine as `summary_age_ms_at`).
+    ///
+    /// Nothing is stored pre-classified. Staleness is computed at READ time from
+    /// `received_ms` against the console's own clock, because a stored `state:"live"`
+    /// could only ever be written by a *living* driver — so the moment the driver died,
+    /// that verdict would freeze on the wall and stay green forever. Absence of evidence
+    /// is the signal here, and only a read-time derivation can see an absence.
+    flagxo_beat: Mutex<Option<FlagXoBeat>>,
+    /// Console boot time, so "never seen" can still carry an age.
+    console_started_ms: i64,
+}
+
+/// One received Flag XO beat.
+pub struct FlagXoBeat {
+    /// The CONSOLE's clock at receipt — authoritative for ageing. The driver's own
+    /// `sent_at_ms` is echoed inside `body` for diagnosis but is never used to age the
+    /// beat: a driver with a skewed or frozen clock must not be able to report itself
+    /// fresh.
+    pub received_ms: i64,
+    /// The driver's payload, kept verbatim and never merged into the top level of the
+    /// response, so console-derived fields (`state`, `beat_age_ms`) cannot be spoofed by
+    /// the driver's own JSON.
+    pub body: Value,
 }
 
 /// Holds a question id in the manager's in-flight set for the life of one delivery, and
@@ -725,7 +753,162 @@ impl FleetManager {
             outbox: Mutex::new(AnswerOutbox::new()),
             answer_store: AnswerStore::new(&dir),
             delivering: Mutex::new(std::collections::HashSet::new()),
+            flagxo_beat: Mutex::new(None),
+            console_started_ms: now_ms(),
         }
+    }
+
+    /// One word for the Slack heartbeat: what the Flag XO tier is actually doing.
+    ///
+    /// Distinguishes the two axes the outage proved are independent — `dark` (the driver
+    /// is not reporting at all) from `failing` (it is reporting, and every turn it takes
+    /// fails). Collapsing those into "up" is what let a dead tier ride under a green line.
+    pub fn flagxo_heartbeat_word(&self) -> String {
+        let s = self.flagxo_snapshot();
+        let state = s["state"].as_str().unwrap_or("dark");
+        if state != "live" {
+            return state.to_string();
+        }
+        match s["work"].as_str().unwrap_or("unproven") {
+            "yes" => "live".to_string(),
+            "no" => "FAILING".to_string(),
+            _ => "live?".to_string(),
+        }
+    }
+
+    /// Backdate the stored beat's RECEIPT time. Test-only: this is how a test ages a
+    /// beat without sleeping, and it deliberately touches only the console-side clock —
+    /// the field the verdict is actually derived from.
+    #[doc(hidden)]
+    pub fn set_flagxo_beat_received_for_test(&self, received_ms: i64) {
+        if let Some(b) = self.flagxo_beat.lock().unwrap().as_mut() {
+            b.received_ms = received_ms;
+        }
+    }
+
+    /// Record a beat from the Flag XO driver. Stamped with the console's own clock.
+    pub fn record_flagxo_beat(&self, body: Value) {
+        *self.flagxo_beat.lock().unwrap() = Some(FlagXoBeat {
+            received_ms: now_ms(),
+            body,
+        });
+    }
+
+    /// The Flag XO's liveness, derived fresh on every read.
+    ///
+    /// **`ok` reports that this READ succeeded — never that the subject is healthy.** A
+    /// dead Flag XO returns `200 {"ok":true,"state":"dark"}`, because the viewer's
+    /// `failed()` helper treats `ok:false` as "the request failed" and would render a
+    /// transport error instead of the very fact this endpoint exists to show. Confusing
+    /// "I could not ask" with "the answer is bad" is how a monitor ends up hiding the
+    /// outage it was built to surface.
+    pub fn flagxo_snapshot(&self) -> Value {
+        let now = now_ms();
+        let beat = self.flagxo_beat.lock().unwrap();
+        let Some(b) = beat.as_ref() else {
+            let age_s = (now - self.console_started_ms) / 1000;
+            return json!({
+                "ok": true,
+                // Never seen is DARK, not LIVE and not unknown — the same collapse
+                // `classify_harness` makes for a harness that has never reported.
+                "state": "dark",
+                "ever_seen": false,
+                // Always present, so a consumer never has to special-case this branch —
+                // an absent field and a real value are exactly the ambiguity this
+                // endpoint exists to remove, and it would be poor form to reintroduce it
+                // in the endpoint's own shape.
+                "work": "unproven",
+                "last_beat_ms": null,
+                // null, never 0: a fabricated zero age would read as "just heard from it".
+                "beat_age_ms": null,
+                "console_started_ms": self.console_started_ms,
+                "beat": null,
+                "reason": format!("no beat since this console started {age_s}s ago"),
+            });
+        };
+        let age_ms = now - b.received_ms;
+        let age_s = age_ms / 1000;
+        let state = if age_s > crate::flagxo::beat::BEAT_DARK_SECS {
+            "dark"
+        } else if age_s > crate::flagxo::beat::BEAT_STALE_SECS {
+            "stale"
+        } else {
+            "live"
+        };
+        // The beat ARRIVING proves the driver process lives. It does NOT prove the AI
+        // tier works — for 21 hours the driver was alive and dispatching while every turn
+        // failed. So a fresh beat whose own counters say the turns are failing is called
+        // out explicitly here rather than left for a reader to notice.
+        let body = &b.body;
+        let turns_ok = body.get("turns_ok").and_then(Value::as_u64).unwrap_or(0);
+        let consecutive_failures = body
+            .get("consecutive_failures")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let last_turn_ok = body
+            .get("last_turn_ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Is the tier WORKING? Three answers, not two.
+        //
+        // This was a bool, and on the very first live run it returned `true` for a Flag XO
+        // with NO CREDENTIAL AT ALL — because it had not failed a turn yet, having not yet
+        // attempted one. That is the same false green this endpoint exists to abolish,
+        // reproduced inside the fix. A boolean cannot distinguish "proven working" from
+        // "nothing has happened yet", and collapsing those is what makes a fresh corpse
+        // look healthy for the first 30 minutes — the exact window a restart lands in.
+        //
+        // `unproven` is not a hedge: it is the accurate answer between a restart and the
+        // first completed turn, and it is what stops a restart from laundering a broken
+        // tier into a green one.
+        let logged_in = body
+            .get("auth")
+            .and_then(|a| a.get("logged_in"))
+            .and_then(Value::as_bool);
+        let work = if state != "live" {
+            "unproven"
+        } else if consecutive_failures > 0 {
+            "no"
+        } else if logged_in == Some(false) {
+            // Decisive without waiting for a turn: a tier with no credential cannot work,
+            // and making the operator wait 30 minutes to be told so is the outage again.
+            "no"
+        } else if turns_ok > 0 {
+            "yes"
+        } else {
+            "unproven"
+        };
+        let reason = if state != "live" {
+            format!("last beat {age_s}s ago")
+        } else if consecutive_failures > 0 {
+            format!(
+                "beating, but {consecutive_failures} consecutive turns FAILED — the driver \
+                 is alive and the AI tier is not working"
+            )
+        } else if logged_in == Some(false) {
+            "beating, but NOT LOGGED IN — no turn can succeed until the credential is fixed \
+             (DEPLOY.md §8b)"
+                .to_string()
+        } else if turns_ok == 0 {
+            "beating; no turn has completed successfully yet".to_string()
+        } else {
+            format!("beat {age_s}s ago")
+        };
+        json!({
+            "ok": true,
+            "state": state,
+            "ever_seen": true,
+            "last_beat_ms": b.received_ms,
+            "beat_age_ms": age_ms,
+            "console_started_ms": self.console_started_ms,
+            // Transport liveness and WORK liveness are two different axes and a single
+            // green light cannot carry both. `state` says whether the driver is reporting;
+            // `work` says whether its turns are actually completing — yes / no / unproven.
+            "work": work,
+            "last_turn_ok": last_turn_ok,
+            "reason": reason,
+            "beat": body.clone(),
+        })
     }
 
     /// Where the durable dock records live (`<dir>/peers.json`).
@@ -1513,6 +1696,12 @@ impl FleetManager {
             "rtt_ms": s.rtt_ms,
             "failed_polls": s.failed_polls,
             "xo": xo_str(xo),
+            // The XO's PANE ID, not its state. `xo` above is a derived XoState
+            // (fleet.rs:55); the ids lived only on /api/ships/:id, so a wall of N tiles
+            // had to poll the fleet and then make N more round trips just to learn which
+            // pane to open. With this, N sockets open from ONE poll. Null when the ship
+            // has not reported a roster yet — absent, never a guess.
+            "xo_pane_id": crate::fleet::controller_pane(&s.roster).map(|p| p.id.clone()),
             "identified": identified,
             "summary_age_ms": summary_age_ms,
             // How long since this ship's dock bound. The companion to `summary_age_ms`,
@@ -2068,7 +2257,11 @@ async fn digest_task(manager: Arc<FleetManager>, mut poster: DigestPoster) {
         let text = render_digest(&refs, now, &hhmm_utc(), ships, 0, unreadable);
         let _ = poster.update(&text, now, true).await;
         let _ = poster.flush(now).await;
-        let _ = poster.heartbeat(ships, refs.len()).await;
+        // Report the AI tier's REAL state, not merely that this console is up. See
+        // `DigestPoster::heartbeat` — the old line vouched for the wrong subject.
+        let _ = poster
+            .heartbeat(ships, refs.len(), &manager.flagxo_heartbeat_word())
+            .await;
     }
 }
 
@@ -2432,6 +2625,12 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// The console's clock, exposed for tests that need to construct an age.
+#[doc(hidden)]
+pub fn now_ms_for_test() -> i64 {
+    now_ms()
+}
+
 fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -2463,6 +2662,7 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
         .route("/api/questions", get(api_questions))
         .route("/api/questions/:id/answer", post(api_answer))
         .route("/api/dock", post(api_dock))
+        .route("/api/flagxo", get(api_flagxo))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
@@ -2538,6 +2738,39 @@ pub fn mcp_router(tools: Arc<FlagBridgeTools>, mcp_token: String) -> Router {
     Router::new()
         .nest_service("/mcp", svc)
         .route_layer(middleware::from_fn_with_state(auth, require_mcp_bearer))
+}
+
+/// The Flag XO driver's beat ingest, bearer-guarded by the SAME `FLAGBRIDGE_MCP_TOKEN`
+/// the `/mcp` leg uses — the driver already holds it in its own environment, so this
+/// introduces no new secret and no new trust boundary.
+///
+/// Two placement decisions that are easy to get wrong:
+///
+/// * **The route is registered BEFORE `route_layer`.** `route_layer` applies only to
+///   routes added before it; anything added after is silently UNAUTHENTICATED, with no
+///   panic and no warning. `beat_ingest_is_401_without_the_bearer` exists solely to
+///   catch a future reorder.
+/// * **The path is NOT under `/api/`.** `jsonify_api_errors` is applied inside `app()`
+///   and so does not wrap a merged sibling router; a bearer rejection here returns
+///   text/plain, which under `/api/*` would quietly break the §9.2 C3 invariant that
+///   every non-2xx API body is JSON. This caller is a machine, so text/plain is fine —
+///   at a path that never promised otherwise.
+pub fn flagxo_beat_router(manager: Arc<FleetManager>, mcp_token: String) -> Router {
+    let auth = McpAuth {
+        token: Arc::new(mcp_token),
+    };
+    Router::new()
+        .route("/flagxo/beat", post(ingest_flagxo_beat))
+        .route_layer(middleware::from_fn_with_state(auth, require_mcp_bearer))
+        .with_state(manager)
+}
+
+async fn ingest_flagxo_beat(
+    State(manager): State<Arc<FleetManager>>,
+    Json(body): Json<Value>,
+) -> Response {
+    manager.record_flagxo_beat(body);
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
 async fn require_session(
@@ -2751,6 +2984,12 @@ async fn api_fleet(State(state): State<AppState>) -> Json<Value> {
     Json(state.manager.fleet_snapshot())
 }
 
+/// The Flag XO tier's liveness. See `FleetManager::flagxo_snapshot` for why a dead Flag
+/// XO is still a `200 {"ok":true}`.
+async fn api_flagxo(State(state): State<AppState>) -> Json<Value> {
+    Json(state.manager.flagxo_snapshot())
+}
+
 /// The viewer's `api()` error contract (spec §9.2 C3): every non-2xx from an API route
 /// is a JSON body `{"ok":false,"status":<code>,"error":<msg>}` — never HTML, never
 /// empty — so the client can render the failure instead of parsing garbage.
@@ -2959,8 +3198,10 @@ async fn ship_terminal_ws(
 ) {
     use tokio::sync::broadcast::error::RecvError;
     // First frame: the pane's current byte tail as a snapshot (reconstructs the screen).
-    let tail = screens.tail(&pane);
-    let first = json!({ "t": "snap", "id": pane, "seq": 0, "b64": b64(&tail) }).to_string();
+    // Stamp the snapshot with the seq its bytes already account for, so the viewer can
+    // drop anything at or below it. A `0` here makes every still-queued chunk look new.
+    let (tail, tail_seq) = screens.tail_at(&pane);
+    let first = json!({ "t": "snap", "id": pane, "seq": tail_seq, "b64": b64(&tail) }).to_string();
     if socket.send(Message::Text(first)).await.is_err() {
         return;
     }
@@ -2976,7 +3217,27 @@ async fn ship_terminal_ws(
                     }
                 }
                 Ok(_) => {} // a chunk for another pane — ignore
-                Err(RecvError::Lagged(_)) => {} // a slow viewer skipped some — keep going
+                // RESYNC, and SAY SO. Terminal output is a byte stream where every escape
+                // sequence matters: silently skipping chunks leaves the client screen
+                // PERMANENTLY diverged from the ship — not visibly broken, just quietly
+                // wrong. On a single drill-in a human notices; on a WALL of N tiles nobody
+                // is staring at any one, so a diverged tile can misreport a ship
+                // indefinitely. Same class as an instrument that looks fine after it has
+                // stopped being true.
+                //
+                // Rebuilding from the current tail costs one frame and restores truth.
+                // `resync`/`dropped` are additive: today viewer repaints correctly with no
+                // change (writeSnap resets unconditionally) and a later one can mark the
+                // tile as having lost sync.
+                Err(RecvError::Lagged(n)) => {
+                    let (tail, tail_seq) = screens.tail_at(&pane);
+                    let msg = json!({ "t": "snap", "id": pane, "seq": tail_seq,
+                                      "b64": b64(&tail), "resync": true, "dropped": n })
+                        .to_string();
+                    if socket.send(Message::Text(msg)).await.is_err() {
+                        break;
+                    }
+                }
                 Err(RecvError::Closed) => break,
             },
             m = socket.recv() => match m {
@@ -3127,7 +3388,14 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
     // The flag-bridge MCP (`/mcp`, bearer-authed) alongside the browser console: the
     // Flag XO session dials it; the human viewer uses the cookie-gated `/api/*`.
     tracing::info!("flag-bridge MCP mounted at /mcp (bearer FLAGBRIDGE_MCP_TOKEN)");
-    let router = app(manager, auth).merge(mcp_router(tools, cfg.mcp_token.clone()));
+    // …and the Flag XO's beat ingest beside it. The driver runs as `flagxo` and this
+    // console as `flag` with ProtectHome=read-only, so no file the driver writes is
+    // readable here — the network is the only channel by which the operator can learn
+    // the AI tier is alive.
+    tracing::info!("flag-bridge beat ingest mounted at /flagxo/beat (same bearer)");
+    let router = app(manager.clone(), auth)
+        .merge(mcp_router(tools, cfg.mcp_token.clone()))
+        .merge(flagxo_beat_router(manager, cfg.mcp_token.clone()));
 
     // FLAGBRIDGE_TLS=0 is the plaintext-loopback escape hatch (headless tests / dev).
     if std::env::var("FLAGBRIDGE_TLS").as_deref() == Ok("0") {

@@ -417,6 +417,23 @@ impl HeadlessSession {
         })
     }
 
+    /// The child's OS pid **and** whether it is still running, as one call.
+    ///
+    /// These are deliberately not two accessors. `Child::try_wait` reaps on success and
+    /// flips the handle to `FusedChild::Done`, after which `Child::id()` returns `None` —
+    /// so the obvious `(alive(), pid())` pairing loses the pid on *exactly* the sample
+    /// that reports the death, which is the one sample a heartbeat needs it on. Reading
+    /// the id first makes that mis-ordering unrepresentable at the call site.
+    ///
+    /// Non-blocking. `try_wait` neither blocks nor drops stdin; an `Err` is reported as
+    /// not-alive rather than swallowed, since a child we can no longer interrogate is not
+    /// one we should report as healthy.
+    pub fn child_status(&mut self) -> (Option<u32>, bool) {
+        let pid = self.child.id();
+        let alive = matches!(self.child.try_wait(), Ok(None));
+        (pid, alive)
+    }
+
     /// Write one user turn to stdin (newline-terminated + flushed).
     pub async fn send_turn(&mut self, text: &str) -> anyhow::Result<()> {
         let stdin = self

@@ -266,13 +266,28 @@ impl DigestPoster {
         Ok(())
     }
 
-    /// The `🛰️ [FLAG] on station · N ships · M pending` heartbeat to
+    /// The `🛰️ [FLAG] on station · N ships · M pending · XO <state>` heartbeat to
     /// `#nostromo-fleet-inform` every fleet-tick (§9.6.1 "Who watches the console").
-    pub async fn heartbeat(&self, ship_count: usize, pending: usize) -> Result<(), String> {
+    ///
+    /// **`flagxo` is not decoration — it is the correction of a wrong-subject defect.**
+    /// This line used to report only `ship_count` and `pending`, both of which are
+    /// properties of the CONSOLE's view of the ships. Neither says anything about the AI
+    /// tier. Through the 21-hour Flag XO outage of 2026-09-07 this heartbeat would have
+    /// posted a cheerful "on station" roughly 2,500 times while the thing an operator
+    /// would reasonably assume it was vouching for was completely dead. A green heartbeat
+    /// about the adjacent subject is worse than no heartbeat, because it is trusted.
+    pub async fn heartbeat(
+        &self,
+        ship_count: usize,
+        pending: usize,
+        flagxo: &str,
+    ) -> Result<(), String> {
         self.slack
             .post_message(
                 &self.inform_channel,
-                &format!("🛰️ [FLAG] on station · {ship_count} ships · {pending} pending"),
+                &format!(
+                    "🛰️ [FLAG] on station · {ship_count} ships · {pending} pending · XO {flagxo}"
+                ),
             )
             .await?;
         Ok(())

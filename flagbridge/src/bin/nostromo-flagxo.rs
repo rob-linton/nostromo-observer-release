@@ -49,7 +49,16 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "nostromo_flagxo=info,flagbridge=info".into()),
+                // `nostromo_headless=debug` is deliberate and load-bearing: the spawned
+                // `claude`'s own stderr — where a login/OAuth/network banner prints — is
+                // logged there, and only there. Without it DEPLOY.md's instruction to
+                // look for "OAuth session expired" in `journalctl -u nostromo-flagxo`
+                // was telling operators to grep for a string that had no path to the
+                // journal at all. That crate has exactly one debug call site (the stderr
+                // relay), so this is precise rather than chatty.
+                .unwrap_or_else(|_| {
+                    "nostromo_flagxo=info,flagbridge=info,nostromo_headless=debug".into()
+                }),
         )
         .init();
 
