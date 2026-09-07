@@ -710,6 +710,47 @@ async fn pairing_revoke_client(
 mod pairing_route_tests {
     use super::*;
 
+    /// The HTTP roster must carry the pane's `topic`.
+    ///
+    /// It was stored (`PaneState::topic`, set by `set_pane_topic`, which `/tick` pushes
+    /// every cycle) and it was surfaced to the TERM sidebar's roster
+    /// (`bus.rs::PaneRosterSnapshot`) — and the field's own doc comment in `registry.rs`
+    /// says "surfaced in the roster". But `pane_summary_json`, the roster the bridge and
+    /// the Flag Bridge console read, never emitted it. The console consequently rendered
+    /// every crew chip as a bare role word where the design shows what the pane is doing.
+    /// A doc comment that describes a behaviour the code does not have is exactly the kind
+    /// of claim only a test can hold honest.
+    #[tokio::test]
+    async fn the_http_roster_carries_the_pane_topic() {
+        let state = crate::state::AppState::for_test();
+        let pane = crate::registry::PaneState::new(
+            crate::registry::Role::Worker,
+            "w1".into(),
+            "/tmp".into(),
+            80,
+            24,
+            "tok".into(),
+        );
+        state.registry.insert(pane.clone());
+
+        // Unset: the key must be null, NOT an empty string. An empty topic would render
+        // as a blank chip, which reads as "doing nothing" rather than "not reported".
+        let before = pane_summary_json(&pane);
+        assert!(
+            before["topic"].is_null(),
+            "an unset topic must be null, not \"\": {}",
+            before["topic"]
+        );
+
+        pane.topic
+            .store(std::sync::Arc::new("wiring the console UI".to_string()));
+        let after = pane_summary_json(&pane);
+        assert_eq!(
+            after["topic"], "wiring the console UI",
+            "set_pane_topic must reach the roster the console reads"
+        );
+    }
+
     // Building the full router must not panic on a route conflict (the
     // static `/pairing/clients/active` vs param `/pairing/clients/:id`).
     #[tokio::test]
@@ -1878,6 +1919,21 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
     // `console_active` like `user_active`, and w2's PaneSummary can carry
     // `console_active_by` (H6/S2.5).
     let console_lease = p.console_lease();
+    // H6: the orchestrator's one-line description of what this pane is working on, set
+    // via `set_pane_topic`. It was already stored, and already surfaced to the TERM
+    // sidebar's roster (`bus.rs::PaneRosterSnapshot`) — and this field's own doc comment
+    // in `registry.rs` says "surfaced in the roster" — but the HTTP roster, the one the
+    // bridge and the Flag Bridge console actually read, never carried it. The console
+    // consequently rendered every crew chip as a bare role word. `None` when unset, so an
+    // absent topic stays absent rather than becoming an empty chip.
+    let topic = {
+        let t = p.topic.load_full();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
     json!({
         "pane_id": p.pane_id.to_string(),
         "role": role_str(p.role),
@@ -1894,6 +1950,7 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
         "console_active": console_lease.is_some(),
         "console_active_until_ms": console_lease.as_ref().map(|(u, _)| *u),
         "console_active_by": console_lease.as_ref().map(|(_, c)| c.clone()),
+        "topic": topic,
         "started_at_ms": p.started_at_ms,
         "last_activity_at_ms": p.last_activity_at_ms.load(Ordering::Relaxed),
         "idle_for_secs": ((now_millis() - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),

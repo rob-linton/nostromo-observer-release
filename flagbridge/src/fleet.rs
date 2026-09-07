@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 
 use crate::adapter::SlotsView;
-use crate::model::{Health, LinkPath, PaneSummary, UnpairReason};
+use crate::model::{Health, LinkPath, PaneSummary, Summary, UnpairReason};
 
 /// A turn frozen this long while `ready==false` is HUNG, not BUSY (§9.4.3, the
 /// busy-stuck tell). Six minutes, as `CLAUDE.md`'s busy_stuck threshold.
@@ -79,6 +79,71 @@ pub fn crew_tiles(roster: &[PaneSummary]) -> CrewTiles {
         xo_pane_id: controller_pane(roster).map(|p| p.id.clone()),
         panes: roster.to_vec(),
     }
+}
+
+/// Fold each worker's one-line topic out of the Mission summary and onto the pane it
+/// belongs to, **joined by `pane_id`**.
+///
+/// # Why this exists
+///
+/// The crew chips rendered `DOCS-DEPLOY · Crew · ?` where the design shows
+/// `CREW-1 · wiring the console UI · [Opus 4.8]`. The topic was never missing from the
+/// console — it arrives every poll inside `summary.workers[]`, with real content
+/// (`"batch-2 committed (1eecd81e9); hit 5h cap; re-kick next tick"`). It was simply
+/// never folded onto the roster, so `PaneSummary::topic` stayed `None`.
+///
+/// **The join key is the whole point.** The summary's worker `label` is a COMPOSITE —
+/// `"W1/sampleproject2"`, `"docs-deploy/sampleproject5"` — while the pane's label is the bare
+/// `"sampleproject2"` / `"docs-deploy"`. Measured on the live docked ship, matching those
+/// two by label intersects to the **empty set**: 0 of 5. Every worker also carries
+/// `pane_id`, and that matches **5 of 5**. So a label join silently produces nothing on
+/// every pane, which is exactly the failure shape that reaches the operator as a wall of
+/// identical placeholders rather than as an error.
+///
+/// A pane's OWN topic wins when it has one (the broker's `set_pane_topic`); the summary
+/// is the fallback. `current_step` backs up `topic` because a summary generator may fill
+/// either.
+pub fn with_summary_topics(roster: &[PaneSummary], summary: Option<&Summary>) -> Vec<PaneSummary> {
+    let by_pane = summary_topics_by_pane(summary);
+    roster
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            if p.topic.as_deref().unwrap_or("").trim().is_empty() {
+                if let Some(t) = by_pane.get(&p.id) {
+                    p.topic = Some(t.clone());
+                }
+            }
+            p
+        })
+        .collect()
+}
+
+/// `pane_id -> topic` from the Mission summary's `workers[]`, skipping entries with no
+/// usable text. Returns an empty map when the ship has reported no summary yet — the
+/// chips then fall back to the role word, which is honest rather than blank.
+fn summary_topics_by_pane(summary: Option<&Summary>) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(workers) = summary
+        .and_then(|s| s.extra.get("workers"))
+        .and_then(|w| w.as_array())
+    else {
+        return out;
+    };
+    for w in workers {
+        let Some(pane_id) = w.get("pane_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let text = ["topic", "current_step"]
+            .iter()
+            .filter_map(|k| w.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .find(|s| !s.is_empty());
+        if let Some(t) = text {
+            out.insert(pane_id.to_string(), t.to_string());
+        }
+    }
+    out
 }
 
 /// Derive the XO state from the controller pane + summary + usage (§9.4.3).
@@ -745,5 +810,129 @@ mod tests {
         let t = crew_tiles(&[]);
         assert!(t.panes.is_empty());
         assert_eq!(t.xo_pane_id, None);
+    }
+
+    // ---- the crew chip's "what it is doing" ---------------------------------------
+    //
+    // Production rendered `DOCS-DEPLOY · Crew · ?` where the design shows
+    // `CREW-1 · wiring the console UI · [Opus 4.8]`. The topic was never missing — it
+    // arrives every poll in `summary.workers[]`. It was joined on the wrong key.
+
+    fn summary_with_workers(workers: serde_json::Value) -> Summary {
+        let mut extra = serde_json::Map::new();
+        extra.insert("workers".into(), workers);
+        Summary {
+            schema: String::new(),
+            generated_at: String::new(),
+            generator: String::new(),
+            plan: crate::model::PlanSummary::default(),
+            extra,
+        }
+    }
+
+    #[test]
+    fn the_topic_joins_on_pane_id_because_the_labels_do_not_match() {
+        // The exact live shape: the summary's worker label is a COMPOSITE
+        // ("W1/sampleproject2") and the pane's is the bare basename ("sampleproject2"). A
+        // label join intersects to nothing — 0 of 5 on the real ship — while pane_id
+        // matches all of them. This test fails if anyone "simplifies" the join to label.
+        let roster = [pane("pid-a", "worker", true), pane("pid-b", "worker", true)];
+        let mut a = roster[0].clone();
+        a.label = "sampleproject2".into();
+        let mut b = roster[1].clone();
+        b.label = "sampleproject3".into();
+        let roster = vec![a, b];
+
+        let sm = summary_with_workers(serde_json::json!([
+            { "pane_id": "pid-a", "label": "W1/sampleproject2",
+              "topic": "batch-2 committed; hit 5h cap" },
+            { "pane_id": "pid-b", "label": "W2/sampleproject3",
+              "topic": "Architecture 5/11; re-kicked" }
+        ]));
+
+        // The premise, asserted explicitly so this cannot pass for the wrong reason.
+        let pane_labels: Vec<&str> = roster.iter().map(|p| p.label.as_str()).collect();
+        assert!(
+            !pane_labels.contains(&"W1/sampleproject2"),
+            "the labels genuinely differ — that is why the label join found nothing"
+        );
+
+        let out = with_summary_topics(&roster, Some(&sm));
+        assert_eq!(
+            out[0].topic.as_deref(),
+            Some("batch-2 committed; hit 5h cap")
+        );
+        assert_eq!(
+            out[1].topic.as_deref(),
+            Some("Architecture 5/11; re-kicked")
+        );
+    }
+
+    #[test]
+    fn a_panes_own_topic_wins_over_the_summary() {
+        // `set_pane_topic` on the broker is the more direct signal; the summary is the
+        // fallback. Overwriting would let a stale summary clobber a live topic.
+        let mut p0 = pane("pid-a", "worker", true);
+        p0.topic = Some("live topic from set_pane_topic".into());
+        let sm = summary_with_workers(serde_json::json!([
+            { "pane_id": "pid-a", "topic": "stale summary topic" }
+        ]));
+        let out = with_summary_topics(&[p0], Some(&sm));
+        assert_eq!(
+            out[0].topic.as_deref(),
+            Some("live topic from set_pane_topic")
+        );
+    }
+
+    #[test]
+    fn current_step_backs_up_an_absent_or_blank_topic() {
+        // A summary generator may fill either field; an empty string must not count as
+        // a topic, or the chip renders blank instead of falling through.
+        let sm = summary_with_workers(serde_json::json!([
+            { "pane_id": "pid-a", "topic": "", "current_step": "audit batch 1 resume" },
+            { "pane_id": "pid-b", "current_step": "await v3 deploy dispatch" }
+        ]));
+        let out = with_summary_topics(
+            &[pane("pid-a", "worker", true), pane("pid-b", "worker", true)],
+            Some(&sm),
+        );
+        assert_eq!(out[0].topic.as_deref(), Some("audit batch 1 resume"));
+        assert_eq!(out[1].topic.as_deref(), Some("await v3 deploy dispatch"));
+    }
+
+    #[test]
+    fn no_summary_and_unmatched_panes_leave_the_topic_absent_rather_than_blank() {
+        // A ship that has not reported yet, and a pane with no worker entry (the XO has
+        // none). `None` lets the viewer fall back to the role word; `Some("")` would
+        // render an empty chip, which reads as "doing nothing" rather than "not known".
+        let roster = vec![pane("pid-xo", "controller", false)];
+        assert_eq!(with_summary_topics(&roster, None)[0].topic, None);
+
+        let sm = summary_with_workers(serde_json::json!([
+            { "pane_id": "pid-other", "topic": "not this pane" }
+        ]));
+        assert_eq!(with_summary_topics(&roster, Some(&sm))[0].topic, None);
+
+        // A worker entry with no usable text must not create an empty topic either.
+        let blank = summary_with_workers(serde_json::json!([
+            { "pane_id": "pid-xo", "topic": "   ", "current_step": "" }
+        ]));
+        assert_eq!(with_summary_topics(&roster, Some(&blank))[0].topic, None);
+    }
+
+    #[test]
+    fn a_malformed_workers_block_is_survived_not_panicked_on() {
+        // The summary is remote data from another login's harness. A `workers` that is
+        // an object, or entries with no pane_id, must degrade to "no topics".
+        let obj = summary_with_workers(serde_json::json!({ "not": "an array" }));
+        assert_eq!(
+            with_summary_topics(&[pane("p", "worker", true)], Some(&obj))[0].topic,
+            None
+        );
+        let noid = summary_with_workers(serde_json::json!([{ "topic": "orphan" }]));
+        assert_eq!(
+            with_summary_topics(&[pane("p", "worker", true)], Some(&noid))[0].topic,
+            None
+        );
     }
 }

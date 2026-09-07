@@ -1547,7 +1547,9 @@ impl FleetManager {
             // `/api/ships/:id` a wall would otherwise fetch per ship to obtain the same
             // ~2 KB (that document is 97%+ activity + bus feed). Six ships: ~13 KB
             // instead of 0.7–2.1 MB.
-            "crew_tiles": crate::fleet::crew_tiles(&s.roster),
+            "crew_tiles": crate::fleet::crew_tiles(
+                &crate::fleet::with_summary_topics(&s.roster, s.summary.as_ref()),
+            ),
             // Slot inventory (`GET /api/slots` on the ship) — the capability the original
             // bridge had and the flag bridge dropped. `null` until the first poll answers.
             "slots": crate::fleet::slots_summary(s.slots.as_ref()),
@@ -1636,7 +1638,13 @@ impl FleetManager {
         // drill-in arm-to-type gate (S6 Stage 2b). `view` = read-only, no CONTROL panel.
         card.insert("scope".into(), json!(scope_str(s.adapter.scope())));
         // Full per-worker roster (id/label/role/ready/paused/user_active/topic/model/…).
-        card.insert("crew_panes".into(), json!(s.roster));
+        card.insert(
+            "crew_panes".into(),
+            json!(crate::fleet::with_summary_topics(
+                &s.roster,
+                s.summary.as_ref()
+            )),
+        );
         // Full Mission summary for mission.mjs (null until the ship reports one).
         card.insert("summary".into(), json!(s.summary));
         // S6 Stage 2a: the live per-worker activity tail + bus/traffic log, folded from
