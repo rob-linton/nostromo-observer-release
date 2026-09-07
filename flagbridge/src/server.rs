@@ -2599,7 +2599,10 @@ async fn run_ship(
                     if headless {
                         s.activity.push_headless_out(&label, seq, &bytes);
                     } else {
-                        s.activity.push_out(&label, seq, &bytes);
+                        // A PTY controller/XO emits fullscreen-TUI redraws (spinner + OSC title
+                        // animation); the cursor-aware derivation collapses them instead of
+                        // flooding the feed a line per frame and leaking the title text.
+                        s.activity.push_out_pty(&label, seq, &bytes);
                     }
                     (label, s.screens.clone())
                 };
