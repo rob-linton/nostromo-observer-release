@@ -3225,18 +3225,20 @@ async fn ship_terminal_ws(
     if socket.send(Message::Text(first)).await.is_err() {
         return;
     }
-    let mut rx = screens.subscribe();
+    // Per-pane channel: this receiver carries ONLY `pane`'s chunks, so there is no
+    // cross-pane filtering and a Lagged reflects only this pane's backlog (screen.rs).
+    let mut rx = screens.subscribe(&pane);
     loop {
         tokio::select! {
             r = rx.recv() => match r {
-                Ok(chunk) if chunk.pane_id == pane => {
+                // The channel is this pane's own, so every chunk is for `pane` — no filter.
+                Ok(chunk) => {
                     let t = if chunk.is_snapshot { "snap" } else { "out" };
                     let msg = json!({ "t": t, "id": pane, "seq": chunk.seq, "b64": b64(&chunk.bytes) }).to_string();
                     if socket.send(Message::Text(msg)).await.is_err() {
                         break;
                     }
                 }
-                Ok(_) => {} // a chunk for another pane — ignore
                 // RESYNC, and SAY SO. Terminal output is a byte stream where every escape
                 // sequence matters: silently skipping chunks leaves the client screen
                 // PERMANENTLY diverged from the ship — not visibly broken, just quietly
