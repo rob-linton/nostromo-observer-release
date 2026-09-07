@@ -737,20 +737,85 @@ const USAGE_STATE_CHIPS = {
 function usageStateChip(state) {
   return USAGE_STATE_CHIPS[state] || '';
 }
-function accountsCascadeHtml(usage) {
+// Whether this console may drive the ACCOUNTS controls on `ship`: control/xo pairing scope, not
+// global-read-only, and (for the live/armed state) the shared CONTROL arm is up. Same gate as the
+// CONTROL panel — the account buttons share ITS ⌁ Arm control interlock.
+function accountsCtl(ship) {
+  const scope = (ship && ship.scope) || 'view';
+  const canControl = !settings.console.globalReadOnly && (scope === 'control' || scope === 'xo');
+  return { canControl, armed: canControl && armState.isArmed(Date.now()) };
+}
+// Delegated (document-level, survives the 2 s cascade re-render) handler for the ACCOUNTS
+// controls. ARM + a window.confirm are enforced here; the server + the ship's bridge re-run the
+// scope gate. Success shows in #ctlnote and the panel reflects the change on the next poll; the
+// account uuid is never sent — ACTIVATE carries only the label the operator sees and confirmed.
+async function onAccountControlClick(e) {
+  const actBtn = e.target.closest('[data-usage-activate]');
+  const swBtn = e.target.closest('[data-usage-autoswap]');
+  if (!actBtn && !swBtn) return;
+  const id = selectedShip;
+  const ship = lastShipDetail;
+  if (!id || !ship) return;
+  const note = document.getElementById('ctlnote');
+  const setMsg = (m, isErr) => { if (note) { note.textContent = m; note.className = isErr ? 'err' : ''; } };
+  if (!accountsCtl(ship).canControl) { setMsg('view-scope: this console cannot control this ship', true); return; }
+  if (!armState.isArmed(Date.now())) { setMsg('arm control first (⌁ Arm control)', true); return; }
+  if (actBtn) {
+    const label = actBtn.dataset.usageActivate;
+    if (!window.confirm(`Activate "${label}" on ${displayName(ship)}?\n\nThe ship switches its active Claude login to this account; in-flight work continues on the new account.`)) {
+      setMsg('activate cancelled');
+      return;
+    }
+    actBtn.disabled = true;
+    const res = await api(`/api/ships/${encodeURIComponent(id)}/usage/swap`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ label }),
+    });
+    if (failed(res)) { setMsg(`activate refused: ${(res && res.error) || failText(res)}`, true); actBtn.disabled = false; return; }
+    setMsg(`✓ activating "${label}" — the panel updates on the next poll`);
+  } else {
+    const enable = swBtn.dataset.usageAutoswap === '1';
+    const msg = enable
+      ? `Turn auto-swap ON for ${displayName(ship)}?\n\nThe ship will swap accounts automatically when one nears its cap.\nNote: this reverts to MANUAL if the ship's broker restarts.`
+      : `Turn auto-swap OFF (MANUAL) for ${displayName(ship)}?\n\nAccounts change only when you ACTIVATE one.`;
+    if (!window.confirm(msg)) { setMsg('auto-swap change cancelled'); return; }
+    swBtn.disabled = true;
+    const res = await api(`/api/ships/${encodeURIComponent(id)}/usage/autoswap`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: enable }),
+    });
+    if (failed(res)) { setMsg(`auto-swap refused: ${(res && res.error) || failText(res)}`, true); swBtn.disabled = false; return; }
+    setMsg(`✓ auto-swap ${enable ? 'ON' : 'OFF'} — the panel updates on the next poll`);
+  }
+}
+document.addEventListener('click', onAccountControlClick);
+// `ctl` = { canControl, armed } from renderCascade (control/xo scope, not global-read-only, and
+// the shared CONTROL arm). When canControl the AUTO/MANUAL toggle + per-account ACTIVATE render as
+// live buttons (gated on the arm; a confirm fires on click); otherwise they are display-only
+// badges (PR1 behaviour, and what a VIEW-scope console always sees). ENABLED/DISABLED stays
+// display-only in both — there is no broker endpoint to write per-account auto-eligibility (§9.8).
+function accountsCascadeHtml(usage, ctl) {
   const u = usage && typeof usage === 'object' ? usage : {};
   const accounts = Array.isArray(u.accounts) ? u.accounts : [];
   const autoswap = u.autoswap === true;
-  // AUTO (amber, armed — will swap on its own) vs MANUAL (calm, safe default) — same colour
-  // sense as the term panel. Display-only in PR1 (the toggle is PR2).
+  const canControl = !!(ctl && ctl.canControl);
+  const armed = !!(ctl && ctl.armed);
+  const dis = armed ? '' : ' disabled';
+  const armTitle = armed ? '' : ' — arm control below first';
   const modeCls = autoswap ? 'auto' : 'manual';
   const modeLab = autoswap ? 'AUTO' : 'MANUAL';
-  const head =
-    `<div class="casc-h acct-head">Accounts` +
-    `<span class="acct-mode ${modeCls}" title="${autoswap ? 'AUTO — this ship swaps accounts on its own when one caps' : 'MANUAL — no automatic account swap'}">${modeLab}</span></div>`;
+  // AUTO (amber, armed — will swap on its own) vs MANUAL (calm, safe default) — same colour sense
+  // as the term panel. A live toggle when controllable, else a display-only badge.
+  const modeCtl = canControl
+    ? `<button type="button" class="acct-mode acct-ctl ${modeCls}" data-usage-autoswap="${autoswap ? '0' : '1'}"${dis} title="${autoswap ? 'AUTO is on — click to switch to MANUAL' : 'MANUAL — click to turn AUTO on'}${armTitle}">${modeLab}</button>`
+    : `<span class="acct-mode ${modeCls}" title="${autoswap ? 'AUTO — this ship swaps accounts on its own when one caps' : 'MANUAL — no automatic account swap'}">${modeLab}</span>`;
+  const head = `<div class="casc-h acct-head">Accounts${modeCtl}</div>`;
   if (!accounts.length) {
     return head + `<div class="feedempty">not reported by this ship yet</div>`;
   }
+  // The autoswap-reverts-on-restart caveat (usage.rs autoswap_default=false) — surfaced whenever
+  // the toggle is available, so a remotely-set AUTO is never a silent surprise after a restart.
+  const caveat = canControl
+    ? `<div class="acct-caveat">AUTO reverts to MANUAL if the ship's broker restarts</div>`
+    : '';
   let active = null;
   for (const a of accounts) if (a && a.is_active) active = a;
   const activeUtil = active
@@ -770,12 +835,19 @@ function accountsCascadeHtml(usage) {
       const enabled = !!(a && a.auto_enabled);
       const enCls = enabled ? 'en' : 'dis';
       const enLab = enabled ? 'ENABLED' : 'DISABLED';
+      // ACTIVATE is offered for an inactive account whose token is live (needs_login can't be
+      // activated). ENABLED/DISABLED stays a display-only badge (no write endpoint).
+      const canActivate = canControl && !on && (a && a.state) !== 'needs_login';
+      const activateBtn = canActivate
+        ? `<button type="button" class="acct-activate acct-ctl" data-usage-activate="${esc(label)}"${dis} title="Activate this account on the ship${armTitle}">ACTIVATE</button>`
+        : '';
       return (
         `<div class="acct-row${on ? ' active' : ''}">` +
         `<div class="acct-id"><span class="acct-mark${on ? ' on' : ''}">${marker}</span>` +
         `<span class="acct-label" title="${esc(label)}">${esc(label)}</span>` +
         usageStateChip(a && a.state) +
         `<span class="acct-badge ${enCls}" title="${enabled ? 'eligible for auto-swap' : 'excluded from auto-swap target selection'}">${enLab}</span>` +
+        activateBtn +
         `</div>` +
         usageBarRow('5h', a && a.five_hour) +
         usageBarRow('7d', a && a.seven_day) +
@@ -783,7 +855,7 @@ function accountsCascadeHtml(usage) {
       );
     })
     .join('');
-  return head + advise + rows;
+  return head + caveat + advise + rows;
 }
 function renderCascade(ship) {
   const el = document.getElementById('drillcascade');
@@ -830,7 +902,7 @@ function renderCascade(ship) {
     `<div class="casc-h">Roster · ${lastRanked.length} node${lastRanked.length === 1 ? '' : 's'}</div>${rows || '<div class="feedempty">no ships docked</div>'}` +
     slotsHtml +
     `<div class="casc-h">Bus throughput</div><div class="barmeter" role="img" aria-label="${perHour} bus events in the last hour"><div class="bg">${segs}</div><span class="lb tnum">${String(perHour).padStart(2, '0')}/h</span></div>` +
-    accountsCascadeHtml(ship.usage) +
+    accountsCascadeHtml(ship.usage, accountsCtl(ship)) +
     `<div class="casc-h">Traffic</div><div class="tlog">${tlog}</div>`;
   if (html !== cascadeHash) {
     el.innerHTML = html;
@@ -1071,6 +1143,9 @@ function buildControlPanel(id, ship) {
     for (const b of keyBtns) b.disabled = !armed;
     for (const b of qkBtns) b.disabled = !armed;
     undockBtn.disabled = !armed;
+    // The ACCOUNTS controls (ACTIVATE / AUTO-MANUAL) live up in the cascade but share THIS arm —
+    // track it at the 500 ms cadence so they enable/disable with the same interlock as SEND/UNDOCK.
+    for (const b of document.querySelectorAll('#drillcascade .acct-ctl')) b.disabled = !armed;
   };
   const arm = () => {
     armState.arm(Date.now());

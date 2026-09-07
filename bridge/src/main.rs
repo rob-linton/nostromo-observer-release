@@ -326,6 +326,11 @@ fn build_router(state: AppState) -> Router {
         .route("/api/identity", get(api_identity))
         .route("/api/summary", get(api_summary))
         .route("/api/usage", get(api_usage))
+        // §9.8 accounts panel PR2 — the console usage CONTROLS, scope-gated through console-auth
+        // exactly like a pane send. ACTIVATE resolves a LABEL to the account_key server-side (the
+        // console never sees the uuid) and proxies to the broker; AUTO/MANUAL carries a bool.
+        .route("/api/usage/swap", post(api_usage_swap))
+        .route("/api/usage/autoswap", post(api_usage_autoswap))
         .route("/api/slots", get(api_slots))
         .route("/api/panes/:id/scrollback", get(api_scrollback))
         .route("/api/panes/:id/input", post(proxy_input))
@@ -741,6 +746,149 @@ fn derive_usage(raw: &serde_json::Value) -> serde_json::Value {
     json!({ "autoswap": raw.get("autoswap").cloned().unwrap_or(json!(false)), "accounts": accounts })
 }
 
+/// `POST /api/usage/swap` — the console ACTIVATE control (§9.8 accounts panel PR2). Scope-gated
+/// through console-auth exactly like a pane send: a `view` peer is refused and the control window
+/// must be open. The console never sees the account uuid (`derive_usage` strips `account_key`,
+/// H10), so it activates by the LABEL it does see; this resolves that label to the account's
+/// `account_key` against the CURRENT broker `/usage` and proxies to `POST /usage/swap
+/// {target_key}`. A unique match is required — 0 or 2+ refuse rather than swap the wrong account.
+/// NO credential crosses the wire: the request carries only "swap to <label>".
+async fn api_usage_swap(
+    State(state): State<AppState>,
+    Extension(auth): Extension<auth::AuthContext>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    if let console_auth::Authorization::Deny(reason) =
+        console_auth::authorize_usage(&auth.peer, &auth.ip, crate::now_millis() as u64)
+    {
+        return deny_response(reason);
+    }
+    let label = match raw.get("label").and_then(|l| l.as_str()) {
+        Some(l) if !l.trim().is_empty() => l.trim().to_string(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "missing account label" })),
+            )
+                .into_response()
+        }
+    };
+    let raw_usage = match broker::get_json(&state, "/usage").await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("broker unreachable: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    match resolve_swap_target(&raw_usage, &label) {
+        SwapTarget::Unique(key) => {
+            // Do NOT relay the broker's response body: its SUCCESS payload echoes
+            // `active:<account_key>` — the account uuid H10 strips from /api/usage — and an error
+            // body could echo `target_key` too. POST directly and return a LOCALLY-built body so
+            // the uuid never crosses this console-facing boundary (a control-scope caller of this
+            // bridge, or the off-ship flag console, must never receive it).
+            let url = format!("{}/usage/swap", state.broker_http);
+            match state
+                .http
+                .post(&url)
+                .bearer_auth(&state.broker_token)
+                .json(&json!({ "target_key": key }))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => Json(json!({ "ok": true })).into_response(),
+                Ok(resp) => {
+                    // Relay the STATUS CLASS only — never the broker's body — with a generic
+                    // reason, so no `target_key` can leak on the error path either.
+                    let status = StatusCode::from_u16(resp.status().as_u16())
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    (
+                        status,
+                        Json(json!({ "error": "the ship refused the account swap" })),
+                    )
+                        .into_response()
+                }
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("broker unreachable: {e}") })),
+                )
+                    .into_response(),
+            }
+        }
+        SwapTarget::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no account labelled {label:?} on this ship") })),
+        )
+            .into_response(),
+        SwapTarget::Ambiguous(n) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("account label {label:?} is ambiguous ({n} accounts) — cannot pick one safely")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// The outcome of resolving a console-supplied account LABEL to a broker `account_key`.
+#[derive(Debug, PartialEq, Eq)]
+enum SwapTarget {
+    Unique(String),
+    NotFound,
+    Ambiguous(usize),
+}
+
+/// Resolve an account label to its `account_key` against a broker `/usage` document — the
+/// security-sensitive "which account does ACTIVATE hit" decision, kept pure + unit-tested. A
+/// UNIQUE match is required: activating the wrong account is worse than refusing, so 0 matches
+/// is `NotFound` and 2+ is `Ambiguous`. (The console only ever sees the label — `derive_usage`
+/// strips `account_key` — so the label is the only handle it can send back.)
+fn resolve_swap_target(raw_usage: &serde_json::Value, label: &str) -> SwapTarget {
+    let keys: Vec<&str> = raw_usage
+        .get("accounts")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|a| a.get("label").and_then(|l| l.as_str()) == Some(label))
+                .filter_map(|a| a.get("account_key").and_then(|k| k.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    match keys.as_slice() {
+        [k] => SwapTarget::Unique((*k).to_string()),
+        [] => SwapTarget::NotFound,
+        _ => SwapTarget::Ambiguous(keys.len()),
+    }
+}
+
+/// `POST /api/usage/autoswap` — the console AUTO/MANUAL toggle. Scope-gated exactly like the swap,
+/// then proxied to the broker `POST /usage/autoswap {enabled}`. Carries only a boolean.
+async fn api_usage_autoswap(
+    State(state): State<AppState>,
+    Extension(auth): Extension<auth::AuthContext>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    if let console_auth::Authorization::Deny(reason) =
+        console_auth::authorize_usage(&auth.peer, &auth.ip, crate::now_millis() as u64)
+    {
+        return deny_response(reason);
+    }
+    let enabled = match raw.get("enabled").and_then(|e| e.as_bool()) {
+        Some(b) => b,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "missing enabled boolean" })),
+            )
+                .into_response()
+        }
+    };
+    broker::proxy_post(&state, "/usage/autoswap", json!({ "enabled": enabled })).await
+}
+
 impl AppState {
     pub fn role_of(&self, pane_id: &str) -> Option<String> {
         self.roster
@@ -813,6 +961,33 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_swap_target_requires_a_unique_label_match() {
+        // ACTIVATE resolves the console-supplied LABEL to an account_key. A unique match is
+        // required — the wrong account activated is worse than a refusal.
+        let raw = json!({ "accounts": [
+            { "label": "primary", "account_key": "uuid-a" },
+            { "label": "backup",  "account_key": "uuid-b" },
+            { "label": "dup",     "account_key": "uuid-c" },
+            { "label": "dup",     "account_key": "uuid-d" },
+        ]});
+        assert_eq!(
+            resolve_swap_target(&raw, "primary"),
+            SwapTarget::Unique("uuid-a".into())
+        );
+        assert_eq!(resolve_swap_target(&raw, "missing"), SwapTarget::NotFound);
+        assert_eq!(resolve_swap_target(&raw, "dup"), SwapTarget::Ambiguous(2));
+        // a malformed / empty document never resolves to some arbitrary account
+        assert_eq!(
+            resolve_swap_target(&json!({}), "primary"),
+            SwapTarget::NotFound
+        );
+        assert_eq!(
+            resolve_swap_target(&json!({ "accounts": [] }), "primary"),
+            SwapTarget::NotFound
+        );
+    }
 
     #[test]
     fn derive_usage_strips_uuid_and_email_keeps_derived() {
@@ -1114,6 +1289,138 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A fake broker that replies with a chosen JSON body PER PATH (default `{"ok":true}`), so a
+    /// test can make the broker ECHO the account uuid on `/usage/swap` and assert the bridge does
+    /// NOT relay it back toward the console (H10).
+    async fn fake_broker_paths(routes: Vec<(String, String)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(x) => x,
+                    Err(_) => break,
+                };
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            let first = head.lines().next().unwrap_or("").to_string();
+                            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                            let body = routes
+                                .iter()
+                                .find(|(p, _)| *p == path)
+                                .map(|(_, b)| b.clone())
+                                .unwrap_or_else(|| "{\"ok\":true}".into());
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn control_peer(scope: console_auth::Scope) -> auth::AuthContext {
+        auth::AuthContext {
+            peer: console_auth::PeerRecord {
+                client_id: "cid-1".into(),
+                label: "cap-laptop".into(),
+                scope,
+                revoked: false,
+                expires_at_ms: None,
+                control_window_until_ms: None,
+            },
+            ip: "192.0.2.105".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_swap_never_relays_the_account_uuid_back_to_the_console() {
+        // The broker's /usage/swap SUCCESS body echoes `active:<account_key>` (the uuid H10 strips
+        // from /api/usage). The bridge resolves the label -> key, posts, and must return its OWN
+        // `{ok:true}` — the uuid must never come back across this console-facing boundary.
+        let secret = "SECRET-ACCOUNT-UUID-e1f2a3";
+        let broker = fake_broker_paths(vec![
+            (
+                "/usage".into(),
+                format!("{{\"accounts\":[{{\"label\":\"cap\",\"account_key\":\"{secret}\"}}]}}"),
+            ),
+            (
+                "/usage/swap".into(),
+                format!("{{\"ok\":true,\"active\":\"{secret}\"}}"),
+            ),
+        ])
+        .await;
+        let state = test_state(broker);
+        let resp = api_usage_swap(
+            State(state),
+            Extension(control_peer(console_auth::Scope::Control)),
+            Json(json!({ "label": "cap" })),
+        )
+        .await;
+        assert!(
+            resp.status().is_success(),
+            "a resolvable label under control scope succeeds"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            !body.contains(secret),
+            "the account uuid must NEVER be relayed to the console; got {body}"
+        );
+        assert_eq!(
+            body.trim(),
+            "{\"ok\":true}",
+            "the bridge returns its own sanitized body"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_swap_and_autoswap_refuse_a_view_scope_peer_before_any_broker_call() {
+        // Defense-in-depth: even if the flag console's own gate were bypassed, the bridge refuses a
+        // view-scope peer (403) before it ever calls the broker.
+        let state = test_state(fake_broker_paths(vec![]).await);
+        let resp = api_usage_swap(
+            State(state.clone()),
+            Extension(control_peer(console_auth::Scope::View)),
+            Json(json!({ "label": "cap" })),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "view scope may not swap"
+        );
+        let resp2 = api_usage_autoswap(
+            State(state),
+            Extension(control_peer(console_auth::Scope::View)),
+            Json(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(
+            resp2.status(),
+            StatusCode::FORBIDDEN,
+            "view scope may not toggle autoswap"
+        );
     }
 
     fn test_state(broker_http: String) -> AppState {

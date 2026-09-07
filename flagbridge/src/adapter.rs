@@ -312,6 +312,17 @@ pub trait HarnessAdapter: Send + Sync {
 
     async fn usage(&self) -> Result<Option<UsageView>, AdapterError>;
 
+    /// ACTIVATE an account on the ship — the console usage CONTROL path (§9.8 accounts panel
+    /// PR2, control scope). POSTs to the bridge `/api/usage/swap {label}`; the bridge scope-gates
+    /// it (a `view` credential is refused [`Rejection::ViewScope`]) and resolves the LABEL to the
+    /// account uuid server-side — the console never holds or sends the uuid. NO credential
+    /// crosses the wire; the body is only "swap to <label>".
+    async fn usage_swap(&self, label: &str) -> Result<(), Rejection>;
+
+    /// Toggle the ship's auto-swap between AUTO and MANUAL (§9.8, control scope). POSTs to the
+    /// bridge `/api/usage/autoswap {enabled}`; same scope gate as [`Self::usage_swap`].
+    async fn usage_autoswap(&self, enabled: bool) -> Result<(), Rejection>;
+
     async fn slots(&self) -> Result<Option<SlotsView>, AdapterError>;
 
     /// The ship's paired-console list (`GET /api/pairing/clients/active`) for the

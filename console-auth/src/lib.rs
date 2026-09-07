@@ -181,6 +181,22 @@ pub fn authorize_control(
     })
 }
 
+/// Authorize a console **ship-level usage control** (activate an account / toggle
+/// auto-swap). This is NOT a pane send: there is no target pane, no text, and no XO —
+/// so it runs only the liveness → scope → control-window gates (a `view` peer is refused
+/// exactly like typing, and the control window must be open), never the XO-confirm.
+/// The console's own second-arm confirm is a separate UX gate on the console side.
+pub fn authorize_usage(peer: &PeerRecord, ip: &str, now_ms: u64) -> Authorization {
+    if let Err(d) = gate(peer, false, false, now_ms) {
+        return Authorization::Deny(d);
+    }
+    Authorization::Allow(AllowedSend {
+        allow_controller: false,
+        origin: origin_for(peer, ip),
+        target_is_xo: false,
+    })
+}
+
 /// The scope a cookie (password) session gets. On a non-loopback bind the default
 /// is [`Scope::View`] (closing the path where any password holder could type into
 /// the XO, H9); on loopback it defaults to [`Scope::Control`]. An explicit
@@ -248,6 +264,37 @@ mod tests {
                 1000
             ),
             Authorization::Deny(DenyReason::ViewScope)
+        );
+    }
+
+    #[test]
+    fn usage_control_is_view_refused_control_allowed_and_window_gated() {
+        // view scope may not activate an account / toggle auto-swap
+        assert_eq!(
+            authorize_usage(&peer(Scope::View), "192.0.2.50", 1000),
+            Authorization::Deny(DenyReason::ViewScope)
+        );
+        // control + xo scope may, and the origin is stamped server-side
+        for scope in [Scope::Control, Scope::Xo] {
+            match authorize_usage(&peer(scope), "192.0.2.105", 1000) {
+                Authorization::Allow(a) => {
+                    assert!(
+                        !a.allow_controller,
+                        "usage control never targets the XO pane"
+                    );
+                    assert!(!a.target_is_xo);
+                    assert_eq!(a.origin.client_id, "cid-42");
+                    assert_eq!(a.origin.ip, "192.0.2.105");
+                }
+                other => panic!("expected Allow for {scope:?}, got {other:?}"),
+            }
+        }
+        // a closed control window degrades even a control peer to refused (same as typing)
+        let mut closed = peer(Scope::Control);
+        closed.control_window_until_ms = Some(500); // window ended at t=500, now=1000
+        assert_eq!(
+            authorize_usage(&closed, "192.0.2.50", 1000),
+            Authorization::Deny(DenyReason::ControlWindowClosed)
         );
     }
 

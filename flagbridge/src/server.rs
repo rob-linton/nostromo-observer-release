@@ -1733,6 +1733,54 @@ impl FleetManager {
             .map_err(|r| r.to_string())
     }
 
+    /// ACTIVATE an account on a docked ship — the console→ship usage CONTROL path (§9.8
+    /// accounts panel PR2). Scope-gated exactly like [`Self::send_input`]: a `view` console is
+    /// refused here (defense in depth; the ship's bridge re-runs the same gate). Audited as a
+    /// `UsageSwap` row before the call. The account uuid never reaches the console, so the
+    /// operator activates by the `label` it sees; the bridge resolves that to the account key.
+    pub async fn usage_swap(&self, id: &str, label: &str) -> Result<(), String> {
+        let (adapter, ship_lbl) = {
+            let ship = self.ships.get(id).ok_or("ship not docked")?;
+            let s = ship.value().lock().unwrap();
+            match s.adapter.scope() {
+                Some(Scope::Control) | Some(Scope::Xo) => {}
+                _ => return Err("view-scope: this console is paired for VIEW only".into()),
+            }
+            (s.adapter.clone(), ship_label(&s))
+        };
+        let _ = self.audit.append(&crate::audit::AuditRow::usage_swap(
+            Some("flag-console".into()),
+            id,
+            ship_lbl,
+            label,
+        ));
+        adapter.usage_swap(label).await.map_err(|r| r.to_string())
+    }
+
+    /// Toggle a docked ship's auto-swap AUTO/MANUAL (§9.8). Same scope gate + audit as
+    /// [`Self::usage_swap`]; audited as a `UsageAutoswap` row (`on`/`off`).
+    pub async fn usage_autoswap(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let (adapter, ship_lbl) = {
+            let ship = self.ships.get(id).ok_or("ship not docked")?;
+            let s = ship.value().lock().unwrap();
+            match s.adapter.scope() {
+                Some(Scope::Control) | Some(Scope::Xo) => {}
+                _ => return Err("view-scope: this console is paired for VIEW only".into()),
+            }
+            (s.adapter.clone(), ship_label(&s))
+        };
+        let _ = self.audit.append(&crate::audit::AuditRow::usage_autoswap(
+            Some("flag-console".into()),
+            id,
+            ship_lbl,
+            enabled,
+        ));
+        adapter
+            .usage_autoswap(enabled)
+            .await
+            .map_err(|r| r.to_string())
+    }
+
     /// The ONE documented ship shape (P1-server, spec §9.1 V10 / §9.4 item 3;
     /// ARCHITECTURE.md "Console API contracts"). `fleet_snapshot` emits exactly this per
     /// ship and `ship_detail` EXTENDS it with the drill-in extras, so a viewer can read
@@ -2879,6 +2927,13 @@ pub fn app(manager: Arc<FleetManager>, auth: Arc<Auth>) -> Router {
         .route("/api/ships/:id/scrollback", get(api_ship_scrollback))
         .route("/api/ships/:id/input", post(api_ship_input))
         .route("/api/ships/:id/control", post(api_ship_control))
+        // §9.8 accounts panel PR2 — the console usage CONTROLS (ACTIVATE / AUTO-MANUAL). Scope-
+        // gated (control/xo) like input; the ARM + confirm interlock is client-side.
+        .route("/api/ships/:id/usage/swap", post(api_ship_usage_swap))
+        .route(
+            "/api/ships/:id/usage/autoswap",
+            post(api_ship_usage_autoswap),
+        )
         .route("/api/questions", get(api_questions))
         .route("/api/questions/:id/answer", post(api_answer))
         .route("/api/dock", post(api_dock))
@@ -3373,6 +3428,46 @@ async fn api_ship_control(
         return json_err(StatusCode::BAD_REQUEST, "unknown control key");
     };
     match state.manager.send_control(&id, &body.pane_id, key).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// The console ACTIVATE body (§9.8 accounts panel PR2): the target account's LABEL (the console
+/// never holds the account uuid — the ship's bridge resolves the label to the key). The ARM +
+/// confirm interlock is enforced client-side; the scope gate is server- + bridge-side.
+#[derive(serde::Deserialize)]
+struct UsageSwapBody {
+    label: String,
+}
+
+async fn api_ship_usage_swap(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UsageSwapBody>,
+) -> Response {
+    match state.manager.usage_swap(&id, &body.label).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        // An unknown ship is the 404 `unknown ship` contract; `view-scope` is 403; every other
+        // adapter rejection (an unknown/ambiguous account label the bridge answered 404/409, a
+        // broker error) collapses to 400 here, with the bridge's human-readable reason forwarded
+        // in `error` so the UI can show it.
+        Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// The console AUTO/MANUAL body (§9.8): `enabled` = AUTO on|off.
+#[derive(serde::Deserialize)]
+struct UsageAutoswapBody {
+    enabled: bool,
+}
+
+async fn api_ship_usage_autoswap(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UsageAutoswapBody>,
+) -> Response {
+    match state.manager.usage_autoswap(&id, body.enabled).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
     }

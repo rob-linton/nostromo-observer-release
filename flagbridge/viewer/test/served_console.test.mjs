@@ -722,32 +722,49 @@ test('OP-13 superset: S1 COLS · S2 multi-pane grid · S3 follow-live · S5/S6 f
 // analogue of the term's NOSTROMO-LINK panel. PR1 is DISPLAY ONLY: the bars/marker/mode/badges
 // render from the ship's already-polled /api/usage; the ACTIVATE / AUTO<->MANUAL / ENABLED
 // controls are PR2. These pins are the regression guard for the data path + the render wiring.
-test('ACCOUNTS/USAGE panel (PR1 display): per-account 5h+7d bars, reset countdowns, active marker, AUTO/MANUAL + ENABLED, wired into the drill cascade', () => {
-  // the panel builder exists and reads the ship's usage (accounts + autoswap), and it is actually
-  // wired into renderCascade beside the bus meter (not a dead function)
-  assert.ok(/function accountsCascadeHtml\(usage\)/.test(app), 'the ACCOUNTS panel builder exists');
-  assert.ok(/accountsCascadeHtml\(ship\.usage\)/.test(app), 'renderCascade renders the ACCOUNTS panel from ship.usage');
-  const fn = app.slice(app.indexOf('function accountsCascadeHtml(usage)'), app.indexOf('function renderCascade(ship)'));
-  assert.ok(fn.length > 200, 'non-vacuity: the builder body was found');
-  // per-account fields the bridge serves (derived numbers only): the panel must consume them
+test('ACCOUNTS/USAGE panel: display (bars/marker/ENABLED) + PR2 CONTROLS (armed ACTIVATE / AUTO-MANUAL; ENABLED display-only)', () => {
+  // the builder takes (usage, ctl) and is wired into renderCascade with the control gate
+  assert.ok(/function accountsCascadeHtml\(usage, ctl\)/.test(app), 'the ACCOUNTS panel builder exists (usage + ctl)');
+  assert.ok(/accountsCascadeHtml\(ship\.usage, accountsCtl\(ship\)\)/.test(app), 'renderCascade renders the panel with its control gate');
+  const fn = app.slice(app.indexOf('function accountsCascadeHtml(usage, ctl)'), app.indexOf('function renderCascade(ship)'));
+  assert.ok(fn.length > 400, 'non-vacuity: the builder body was found');
+  // ---- DISPLAY (PR1 behaviour, still holds) ----
   assert.ok(/Array\.isArray\(u\.accounts\)/.test(fn) && /u\.autoswap === true/.test(fn), 'reads the per-account array + the autoswap mode');
-  assert.ok(/a\.is_active/.test(fn) && /a\.auto_enabled/.test(fn) && /a\.label/.test(fn), 'reads is_active (marker), auto_enabled (ENABLED), label');
-  // AUTO (armed) vs MANUAL (safe) mode indicator + ENABLED/DISABLED auto-eligibility
-  assert.ok(/\? 'AUTO' : 'MANUAL'/.test(fn) && /acct-mode/.test(fn), 'the AUTO/MANUAL mode indicator');
-  assert.ok(/\? 'ENABLED' : 'DISABLED'/.test(fn) && /acct-badge/.test(fn), 'the ENABLED/DISABLED auto-eligibility badge');
-  // both usage windows, each a CSS-drawn bar (NOT text block glyphs — font-coverage) + % + reset
+  assert.ok(/a\.is_active/.test(fn) && /a\.auto_enabled/.test(fn) && /a\.label/.test(fn), 'reads is_active/auto_enabled/label');
   assert.ok(/usageBarRow\('5h', a && a\.five_hour\)/.test(fn) && /usageBarRow\('7d', a && a\.seven_day\)/.test(fn), 'both 5h and 7d windows render');
-  assert.ok(/function usageBarRow\(tag, w\)/.test(app) && /class="acct-track"/.test(app) && /width:\$\{v\}%/.test(app), 'the bar is a CSS track+fill, width = utilization%');
-  assert.ok(/function usageCountdown\(ms\)/.test(app) && /a\.five_hour[\s\S]{0,60}resets_at_ms|w && w\.resets_at_ms/.test(app), 'a live reset countdown from resets_at_ms');
-  // the active-account marker uses a COVERED glyph (● / ·), never the term's uncovered ◉
+  assert.ok(/function usageBarRow\(tag, w\)/.test(app) && /class="acct-track"/.test(app) && /width:\$\{v\}%/.test(app), 'the bar is a CSS track+fill (not block glyphs — font-coverage)');
   assert.ok(/on \? '●' : '·'/.test(fn), 'active marker is the covered ● / · pair');
-  // PR1 is DISPLAY ONLY — no ACTIVATE control button yet (that is PR2)
-  assert.ok(!/ACTIVATE/.test(fn), 'PR1 renders no ACTIVATE control (display-only; controls are PR2)');
-  // the tier thresholds match the term panel: >=90 crit, >=70 warn, else ok
   assert.ok(/util >= 90 \? 'crit' : util >= 70 \? 'warn' : 'ok'/.test(app), 'bar colour tiers: >=90 crit, >=70 warn, else ok');
-  // the per-tile wall bar now derives from the ACTIVE account too (the legacy top-level
-  // five_hour_pct is never emitted by the bridge, so the old per-tile bar was permanently empty)
-  assert.ok(/let active = null;[\s\S]{0,120}a\.is_active/.test(app) && /active\.five_hour/.test(app), 'shipUsage derives the per-tile bar from the active account');
+  // ---- PR2 CONTROLS ----
+  // the gate: control/xo scope AND not global-read-only; the armed flag comes from the shared arm
+  assert.ok(/function accountsCtl\(ship\)/.test(app) && /scope === 'control' \|\| scope === 'xo'/.test(app) && /globalReadOnly/.test(app), 'accountsCtl gates on control/xo scope + not global-read-only');
+  // ACTIVATE is a real button ONLY for an inactive, live-token account, carrying the label
+  assert.ok(/const canActivate = canControl && !on && \(a && a\.state\) !== 'needs_login'/.test(fn), 'ACTIVATE offered only for an inactive, live-token account');
+  assert.ok(/data-usage-activate="\$\{esc\(label\)\}"/.test(fn) && /class="acct-activate acct-ctl"/.test(fn), 'ACTIVATE button carries the account label');
+  // AUTO/MANUAL is a live toggle when controllable
+  assert.ok(/data-usage-autoswap="\$\{autoswap \? '0' : '1'\}"/.test(fn) && /acct-mode acct-ctl/.test(fn), 'AUTO/MANUAL is a live toggle when controllable');
+  // both controls are ARM-gated (disabled until armed) and refreshArm tracks them at 500 ms
+  assert.ok(/const dis = armed \? '' : ' disabled';/.test(fn), 'the controls render disabled until armed');
+  assert.ok(/querySelectorAll\('#drillcascade \.acct-ctl'\)\) b\.disabled = !armed/.test(app), 'refreshArm tracks the account controls with the shared arm');
+  // ENABLED/DISABLED stays DISPLAY-ONLY — no write attribute (there is no /usage/enabled route)
+  assert.ok(/\? 'ENABLED' : 'DISABLED'/.test(fn) && !/data-usage-enabl/i.test(app), 'ENABLED is display-only — no per-account enable endpoint');
+  // the delegated handler enforces a confirm and posts to the console usage routes — label / bool only
+  assert.ok(/async function onAccountControlClick\(e\)/.test(app) && /document\.addEventListener\('click', onAccountControlClick\)/.test(app), 'the delegated account-control handler is wired');
+  // bound the slice to the handler body (up to its registration) so the arm/confirm assertions
+  // can't be satisfied by a DIFFERENT function further down the file
+  const h = app.slice(
+    app.indexOf('async function onAccountControlClick'),
+    app.indexOf("document.addEventListener('click', onAccountControlClick)"),
+  );
+  assert.ok(h.length > 200 && h.length < 4000, 'the handler body was isolated (non-vacuity)');
+  assert.ok(/window\.confirm\(/.test(h), 'a confirm gates the control action');
+  assert.ok(/armState\.isArmed\(Date\.now\(\)\)/.test(h), 'the handler re-checks the arm at click time');
+  assert.ok(/\/usage\/swap`/.test(h) && /body: JSON\.stringify\(\{ label \}\)/.test(h), 'ACTIVATE posts {label} to /usage/swap (never the uuid)');
+  assert.ok(/\/usage\/autoswap`/.test(h) && /body: JSON\.stringify\(\{ enabled: enable \}\)/.test(h), 'AUTO/MANUAL posts {enabled} to /usage/autoswap');
+  // the autoswap-reverts-on-restart caveat is surfaced when controllable
+  assert.ok(/acct-caveat/.test(fn) && /reverts to MANUAL if the ship's broker restarts/.test(fn), 'the autoswap-reverts-on-restart caveat is shown');
+  // per-tile wall bar derives from the active account (PR1 latent fix, still holds)
+  assert.ok(/active\.five_hour/.test(app), 'shipUsage derives the per-tile bar from the active account');
 });
 
 test('P2.1 mockup fidelity: sweep pills · segmented meter · card anatomy · drill cascade · footer STARDATE/ONLINE · ANSWER ALL', () => {

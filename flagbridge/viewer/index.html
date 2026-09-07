@@ -1199,6 +1199,15 @@
     .acct-pct{color:var(--text-secondary);flex:none}
     .acct-reset{color:var(--text-tertiary);flex:none;white-space:nowrap}
     [data-theme="lcars"] .casc-h.acct-head{font-family:var(--font-display);color:var(--accent-3)}
+    /* PR2 CONTROLS — the ACTIVATE button + the AUTO/MANUAL toggle (rendered as <button>). Shared
+       .acct-ctl resets the native button chrome + carries the disabled (un-armed) look; the
+       AUTO/MANUAL keeps its .acct-mode box, ACTIVATE gets an amber pill like the term's. */
+    .acct-ctl{cursor:pointer;background:transparent;font-family:inherit;box-sizing:border-box;line-height:1.3}
+    .acct-ctl:disabled{opacity:.4;cursor:not-allowed}
+    .acct-ctl:not(:disabled):hover{filter:brightness(1.18)}
+    .acct-activate{font-size:8.5px;font-weight:700;letter-spacing:.05em;padding:1px 7px;border:1px solid var(--warn);color:var(--warn);border-radius:999px;white-space:nowrap;flex:none}
+    .acct-activate:not(:disabled):hover{background:var(--warn);color:var(--on-accent);filter:none}
+    .acct-caveat{font-size:10px;color:var(--text-tertiary);padding:1px 4px 2px;font-style:italic;line-height:1.3;overflow-wrap:anywhere}
     /* OPERATOR 2026-09-07: "the traffic widget is way too long and causing the ship bridge window
        to scroll". TRAFFIC is append-only — every bus event adds a row and nothing ever removes one
        — and this rule bounded nothing, so the widget's height was however many events the ship had
@@ -1670,7 +1679,7 @@
     /* phone floor for the mockup-scaled fidelity type (the served test proves every sub-12px base
        rule after the first ≤700 block is re-floored here) */
     @media (max-width:700px){
-      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount,.ship .tilemode,.acct-mode,.acct-advise,.acct-mark,.acct-label,.acct-chip,.acct-badge,.acct-bar{font-size:12px}
+      .state-tag,.meter .lab,.ship .metrics .plan-pill,.linkb,[data-theme="lcars"] #drillview .htitle,.well .wtab,.casc-h,.crow,.crow .nm,.crow .st,.crow .chip,.barmeter .lb,.tlog,.tile .zoom,.tile .follow,.qk,.link-led,.link-led .ledtext,.swchip .ix,.hlabel,.answerall,.dockprog li,.field .fl .opt,.wall-empty .copy,#inboxcount,.ship .tilemode,.acct-mode,.acct-advise,.acct-mark,.acct-label,.acct-chip,.acct-badge,.acct-bar,.acct-activate,.acct-caveat{font-size:12px}
       /* SIMPLE view sub-tile text has its own 9px floor for the glance; do not 12px-floor it */
       /* the badge grows with its digits at the phone floor, so the circle stays a circle */
       #inboxcount{min-width:20px;height:20px}

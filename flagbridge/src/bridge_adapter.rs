@@ -800,6 +800,47 @@ impl HarnessAdapter for BridgeAdapter {
         self.get_json::<UsageView>("/api/usage").await
     }
 
+    async fn usage_swap(&self, label: &str) -> Result<(), Rejection> {
+        let cred = self.credential().ok_or(Rejection::Unauthorized)?;
+        // Only the label crosses the wire — never a token, never the account uuid.
+        let body = json!({ "label": label });
+        let resp = self
+            .http
+            .post(self.url("/api/usage/swap"))
+            .bearer_auth(nkc1_bearer(&cred))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| Rejection::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            let text = resp.text().await.unwrap_or_default();
+            Err(body_to_rejection(status, &text))
+        }
+    }
+
+    async fn usage_autoswap(&self, enabled: bool) -> Result<(), Rejection> {
+        let cred = self.credential().ok_or(Rejection::Unauthorized)?;
+        let body = json!({ "enabled": enabled });
+        let resp = self
+            .http
+            .post(self.url("/api/usage/autoswap"))
+            .bearer_auth(nkc1_bearer(&cred))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| Rejection::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            let text = resp.text().await.unwrap_or_default();
+            Err(body_to_rejection(status, &text))
+        }
+    }
+
     async fn slots(&self) -> Result<Option<SlotsView>, AdapterError> {
         self.get_json::<SlotsView>("/api/slots").await
     }

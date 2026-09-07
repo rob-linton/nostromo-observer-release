@@ -206,7 +206,37 @@ async function main() {
 
   await shotSel(`drill-${theme}.png`, '#drillview');
   await shotSel(`cascade-${theme}.png`, '#drillcascade');
-  await shotPanel(`accounts-${theme}.png`);
+  // PR2: the controls render UNARMED here (scope=control, but the CONTROL arm is down), so ACTIVATE
+  // + AUTO/MANUAL show disabled — the "you must arm first" state.
+  await shotPanel(`accounts-${theme}-unarmed.png`);
+
+  // ARM the control (the account buttons share the CONTROL panel's ⌁ Arm interlock), then capture
+  // the ACTIONABLE state: ACTIVATE + AUTO/MANUAL enabled.
+  await ev(`(()=>{const b=document.getElementById('ctlarm'); if(b) b.click(); return !!b;})()`);
+  await sleep(700); // let refreshArm (500 ms) enable the .acct-ctl buttons
+  await ev(`(()=>{const h=document.querySelector('#drillcascade .acct-head'); if(h) h.scrollIntoView({block:'start',behavior:'instant'}); return true;})()`);
+  await sleep(300);
+  const armedProbe = await ev(`(()=>{
+    const btns=[...document.querySelectorAll('#drillcascade .acct-ctl')].map(b=>({txt:b.textContent,disabled:b.disabled,attr:b.dataset.usageActivate?('activate:'+b.dataset.usageActivate):('autoswap:'+b.dataset.usageAutoswap)}));
+    return { armButton:(document.getElementById('ctlarm')||{}).textContent, controlButtons:btns };
+  })()`);
+  console.log('ARMED PROBE:', JSON.stringify(armedProbe, null, 2));
+  await shotPanel(`accounts-${theme}-armed.png`);
+
+  // The CONFIRM: ACTIVATE/AUTO fire a native window.confirm (same interlock as remote undock),
+  // which headless Chrome does not paint — so capture its exact TEXT as the proof of the warning
+  // (cost/effect/caveat) the operator sees. Override confirm to record + decline (no POST fires).
+  await ev(`(()=>{ window.__confirms=[]; window.confirm=(m)=>{ window.__confirms.push(m); return false; }; return true; })()`);
+  await ev(`(()=>{const b=document.querySelector('#drillcascade .acct-activate:not([disabled])'); if(b) b.click(); return !!b;})()`);
+  await sleep(200);
+  await ev(`(()=>{const b=document.querySelector('#drillcascade [data-usage-autoswap]:not([disabled])'); if(b) b.click(); return !!b;})()`);
+  await sleep(200);
+  const confirms = await ev(`window.__confirms || []`);
+  console.log('CONFIRM TEXTS:', JSON.stringify(confirms, null, 2));
+  writeFileSync(
+    join(OUT, `accounts-${theme}-controls.json`),
+    JSON.stringify({ theme, armed: armedProbe, confirmDialogs: confirms }, null, 2),
+  );
 
   try { chrome.kill('SIGKILL'); } catch { /* */ }
   await cons.stop();

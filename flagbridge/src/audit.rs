@@ -45,6 +45,12 @@ pub enum AuditKind {
     /// §9.4 item 4. Records who, the ship id (`pane`) and its label (`ship_label`);
     /// no on-disk evidence for the ship is removed, only the live registration.
     Undock,
+    /// The console ACTIVATED an account on a ship (§9.8 accounts panel PR2). Records who,
+    /// the ship id (`pane`), the ship label (`ship_label`) and the target account label
+    /// (`detail`). No credential — the account uuid never reaches the console.
+    UsageSwap,
+    /// The console toggled a ship's auto-swap AUTO/MANUAL (§9.8). `detail` is `on`/`off`.
+    UsageAutoswap,
 }
 
 /// One console audit row. `payload_blake3` + `payload_len` stand in for the bytes,
@@ -74,6 +80,10 @@ pub struct AuditRow {
     /// endpoint), so the audit reads without a lookup once the ship is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ship_label: Option<String>,
+    /// Free-text detail for control rows that need one: the target account label on a
+    /// `UsageSwap`, `on`/`off` on a `UsageAutoswap`. Never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl AuditRow {
@@ -101,6 +111,7 @@ impl AuditRow {
             payload_len: Some(payload.len()),
             submitted: Some(submitted),
             ship_label: None,
+            detail: None,
         }
     }
 
@@ -121,6 +132,7 @@ impl AuditRow {
             payload_len: Some(key.len()),
             submitted: None,
             ship_label: None,
+            detail: None,
         }
     }
 
@@ -136,6 +148,7 @@ impl AuditRow {
             payload_len: None,
             submitted: None,
             ship_label: None,
+            detail: None,
         }
     }
 
@@ -153,6 +166,51 @@ impl AuditRow {
             payload_len: None,
             submitted: None,
             ship_label: label,
+            detail: None,
+        }
+    }
+
+    /// A usage ACTIVATE row (§9.8 accounts panel PR2): `who` activated `target_label` on
+    /// ship `ship_id` (`ship_label` its display name). No payload — the account uuid never
+    /// reaches the console, and nothing about any credential is recorded.
+    pub fn usage_swap(
+        who: Option<String>,
+        ship_id: impl Into<String>,
+        ship_label: Option<String>,
+        target_label: impl Into<String>,
+    ) -> Self {
+        AuditRow {
+            ts: Self::now_ts(),
+            kind: AuditKind::UsageSwap,
+            pane: Some(ship_id.into()),
+            origin_client_id: None,
+            origin_label: who,
+            payload_blake3: None,
+            payload_len: None,
+            submitted: None,
+            ship_label,
+            detail: Some(target_label.into()),
+        }
+    }
+
+    /// A usage AUTO/MANUAL toggle row (§9.8): `who` set auto-swap `on`/`off` on `ship_id`.
+    pub fn usage_autoswap(
+        who: Option<String>,
+        ship_id: impl Into<String>,
+        ship_label: Option<String>,
+        enabled: bool,
+    ) -> Self {
+        AuditRow {
+            ts: Self::now_ts(),
+            kind: AuditKind::UsageAutoswap,
+            pane: Some(ship_id.into()),
+            origin_client_id: None,
+            origin_label: who,
+            payload_blake3: None,
+            payload_len: None,
+            submitted: None,
+            ship_label,
+            detail: Some(if enabled { "on" } else { "off" }.into()),
         }
     }
 }
