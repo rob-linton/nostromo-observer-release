@@ -70,3 +70,29 @@ left alone, because a pixel face is a strong choice the design does not ask for 
   from https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/OFL.txt
 - `OFL-Silkscreen.txt` — Copyright 2001 The Silkscreen Project Authors, fetched verbatim from
   https://raw.githubusercontent.com/google/fonts/main/ofl/silkscreen/OFL.txt
+
+## `nostromo-flag-icons.woff2` — the UI's 12 symbol glyphs
+
+**Why it exists.** The console renders 12 glyphs above U+2000 — `⎋ ▚ ▥ ▦ ▸ ◈ ◱ ⚑ ⚓ ⚙ ✓ ✕` — and
+**not one of the four latin faces contains any of them**. Measured from the files, not assumed:
+`antonio-latin.woff2`'s cmap holds 220 codepoints and stops at U+2215; inter, plex and silkscreen
+cover 0 of the 12 likewise. A glyph a font does not have cannot be served by it, so the browser
+substituted whatever the *client machine* offered, mid-string, inside otherwise-100%-Antonio text.
+On this box that was DejaVu Sans — which does not itself contain `⎋ U+238B` (11/12), so that one
+glyph fell through further still. Self-hosting them makes the result identical on every machine,
+which is the same reason every other face here is self-hosted.
+
+**Provenance.** Subsetted from **DejaVu Sans Mono** (`/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`,
+the only face on the build box covering all 12) to exactly those codepoints — 4436 bytes, cmap
+contains the 12 and nothing else. Rebuild with `fontTools.subset` over that codepoint list.
+
+**Renamed on purpose.** The internal family is `NOSTROMO Flag Icons`, not DejaVu: the Bitstream Vera
+licence requires that a modified font not ship under the original names. Licence shipped verbatim as
+`LICENSE-DejaVu.txt`. It is *not* OFL, unlike the other four here.
+
+**The `font-weight` on each `@font-face` is load-bearing** — it must match the weight its host family
+already declares. Chrome buckets a family's faces by weight *before* applying `unicode-range`, so an
+icon face declared at `100 900` beside Antonio's latin face at `100 700` was never consulted at all
+(while `document.fonts.check('12px Antonio','▥')` returned true throughout). Hence one rule per
+declared weight: Plex Mono and Silkscreen ship static weights, so they get one each. If a family's
+weights change in fonts.css, change them here too or the icons silently regress to a system face.

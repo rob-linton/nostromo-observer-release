@@ -37,25 +37,70 @@ F="$R/flagbridge/viewer/assets/fonts.css"; H="$R/flagbridge/viewer/index.html"
 for f in "$F" "$H"; do [ -r "$f" ] || { echo "CHECK_BROKEN: cannot read $f"; exit 2; }; done
 fail=0
 
-# 1. No family may declare the SAME src file under more than one static weight.
-dupes=$(python3 - "$F" <<'PY'
-import re,sys,collections
-css=open(sys.argv[1]).read()
+# 1. A VARIABLE file may not be declared under more than one static weight -- that is the
+#    case a font-weight RANGE exists for. A STATIC file legitimately can be: the icon face
+#    is one static woff2 deliberately declared at each weight its host families declare,
+#    because Chrome buckets a family's faces by weight BEFORE applying unicode-range
+#    (measured: a weight-mismatched icon face is never consulted at all, while
+#    document.fonts.check still reports true). Flagging that was a FALSE POSITIVE from
+#    reading the declaration instead of the file, so this now opens the woff2.
+#
+#    fvar detection is dependency-free ON PURPOSE: a woff2's table DIRECTORY is uncompressed,
+#    so the tags are readable without brotli or fontTools (neither is installed system-wide
+#    here). Cross-checked against fontTools on all 8 shipped faces -- both agree exactly.
+dupes=$(python3 - "$F" "$R/flagbridge/viewer/assets/fonts" <<'PYFVAR'
+import re,sys,collections,struct,os
+css=open(sys.argv[1]).read(); FONTDIR=sys.argv[2]
+KNOWN=['cmap','head','hhea','hmtx','maxp','name','OS/2','post','cvt ','fpgm','glyf','loca',
+ 'prep','CFF ','VORG','EBDT','EBLC','gasp','hdmx','kern','LTSH','PCLT','VDMX','vhea','vmtx',
+ 'BASE','GDEF','GPOS','GSUB','EBSC','JSTF','MATH','CBDT','CBLC','COLR','CPAL','SVG ','sbix',
+ 'acnt','avar','bdat','bloc','bsln','cvar','fdsc','feat','fmtx','fvar','gvar','hsty','just',
+ 'lcar','mort','morx','opbd','prop','trak','Zapf','Silf','Glat','Gloc','Feat','Sill']
+def b128(b,o):
+    v=0
+    for _ in range(5):
+        by=b[o]; o+=1; v=(v<<7)|(by&0x7f)
+        if not (by&0x80): return v,o
+    raise ValueError
+def is_variable(path):
+    try:
+        b=open(path,'rb').read()
+        if len(b)<48 or struct.unpack('>I',b[0:4])[0]!=0x774F4632: return None
+        n=struct.unpack('>H',b[12:14])[0]; o=48
+        for _ in range(n):
+            fl=b[o]; o+=1; idx=fl&0x3f
+            if idx==0x3f:
+                tag=b[o:o+4].decode('latin1'); o+=4
+            else:
+                tag=KNOWN[idx]
+            _ol,o=b128(b,o)
+            tv=(fl>>6)&0x3
+            transformed=(tv==0) if tag in ('glyf','loca') else (tv!=0)
+            if transformed: _tl,o=b128(b,o)
+            if tag=='fvar': return True
+        return False
+    except Exception:
+        return None
 seen=collections.defaultdict(list)
 for blk in re.findall(r'@font-face\s*\{[^}]*\}', css):
     fam=re.search(r"font-family:\s*'([^']+)'", blk)
-    wt =re.search(r'font-weight:\s*([0-9]+)\s*;', blk)      # a RANGE has a space, so this is static-only
+    wt =re.search(r'font-weight:\s*([0-9]+)\s*;', blk)
     src=re.search(r"url\('([^']+)'\)", blk)
     if fam and wt and src: seen[(fam.group(1), src.group(1))].append(wt.group(1))
 for (fam,src),wts in sorted(seen.items()):
-    if len(wts) > 1: print(f"{fam}|{src}|{','.join(wts)}")
-PY
+    if len(wts) <= 1: continue
+    var = is_variable(os.path.join(FONTDIR, os.path.basename(src)))
+    print(f"{fam}|{src}|{','.join(wts)}|" + ("UNREADABLE" if var is None else ("VARIABLE" if var else "STATIC")))
+PYFVAR
 )
 if [ -n "$dupes" ]; then
-  while IFS='|' read -r fam src wts; do
-    echo "FAIL: '$fam' declares ONE file ($(basename "$src")) at $(echo "$wts" | tr ',' ' ' | wc -w) static weights ($wts) — a variable font needs a font-weight RANGE, or the browser synthesises the heavier ones"
+  while IFS='|' read -r fam src wts why; do
+    case "$why" in
+      UNREADABLE) echo "CHECK_BROKEN: '$fam' shares $(basename "$src") across weights ($wts) but the file could not be read, so variable-vs-static cannot be told"; fail=1 ;;
+      VARIABLE)   echo "FAIL: '$fam' declares ONE VARIABLE file ($(basename "$src")) at $(echo "$wts" | tr ',' ' ' | wc -w) static weights ($wts) — a variable font needs a font-weight RANGE"; fail=1 ;;
+      STATIC)     : ;;   # deliberate and correct — see the note above
+    esac
   done <<< "$dupes"
-  fail=1
 fi
 
 # 2. font-synthesis must be off, so a missing weight is visible rather than smeared.

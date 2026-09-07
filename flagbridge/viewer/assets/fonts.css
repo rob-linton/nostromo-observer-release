@@ -55,6 +55,68 @@
   src: url('/assets/fonts/silkscreen-700-latin.woff2') format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
 
+/* ---- The UI's 12 symbol glyphs, self-hosted. ------------------------------------------
+   Operator 2026-09-07: "the font is showing weird artifacts". #494 measured the weight
+   story out (the axis was already applied; renders were byte-identical). THIS is the
+   artifact that was left: the console renders 12 glyphs above U+2000 --
+   ⎋ ▚ ▥ ▦ ▸ ◈ ◱ ⚑ ⚓ ⚙ ✓ ✕ -- and NOT ONE of the four shipped faces contains any of them.
+   Measured from the files, not assumed: antonio-latin.woff2's cmap holds 220 codepoints and
+   stops at U+2215; inter, plex and silkscreen likewise cover 0 of the 12. A glyph a font
+   does not have cannot be served by it, so the browser substituted whatever the CLIENT
+   machine happened to offer, mid-string, inside otherwise-100%-Antonio text. CDP
+   CSS.getPlatformFontsForNode caught it as `1 glyphs DejaVu Sans` beside `19 glyphs
+   Antonio` in the wordmark.
+
+   WHY NOT "SUBSET ANTONIO TO INCLUDE THEM": you cannot subset IN a glyph a font does not
+   have. Antonio is a latin display face; these shapes are not in it upstream either. The
+   only ways to cover them are to ship a face that HAS them, or to stop rendering them as
+   text -- and the 12 glyphs appear 22 times in index.html and 29 times in app.js, both of
+   which another worker is mid-flight in, so changing the markup is not this change to make.
+
+   WHAT THIS DOES: pins the substitution to a face WE ship, restricted by unicode-range to
+   exactly those 12 codepoints, so it can never affect a latin glyph. The result is
+   deterministic on every machine instead of "whatever the OS picked" -- which is the part
+   the operator actually sees, since the substitute differs per OS. On this box the previous
+   substitute was DejaVu Sans, which does not even contain ⎋ U+238B (measured: 11/12), so
+   that one glyph was falling through further still.
+
+   Source: DejaVu Sans Mono (12/12 coverage), subsetted to these codepoints and RENAMED --
+   the Bitstream Vera licence requires a modified font not ship under the original names.
+   See fonts/SOURCES.md and fonts/LICENSE-DejaVu.txt.
+
+   THE FONT-WEIGHT ON EACH RULE BELOW IS LOAD-BEARING -- it must MATCH the weight the family
+   already declares, and this was measured, not reasoned. With the icon face declared at
+   `font-weight: 100 900` beside Antonio's latin face at `100 700`, Chrome NEVER consulted it:
+   ◈ (family Inter, whose latin face is also 100 900) resolved to the icon face, while ▥
+   (family Antonio) still fell back to DejaVu Sans -- with document.fonts.check('12px Antonio',
+   '▥') returning TRUE the whole time. Chrome buckets a family's faces by weight before
+   applying unicode-range, so a mismatched weight makes the sibling face unreachable. Changing
+   that one rule to `100 700` flipped all five probed glyphs to the icon face. Hence one rule
+   per DECLARED weight: Plex Mono and Silkscreen ship static weights, so they get one each.
+   If a family's weights change above, change them here too or the icons silently regress to
+   a system face -- which looks exactly like this bug did. ---- */
+@font-face { font-family: 'Antonio'; font-style: normal; font-weight: 100 700; font-display: swap;
+  src: url('/assets/fonts/nostromo-flag-icons.woff2') format('woff2');
+  unicode-range: U+238B, U+259A, U+25A5-25A6, U+25B8, U+25C8, U+25F1, U+2691, U+2693, U+2699, U+2713, U+2715; }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 100 900; font-display: swap;
+  src: url('/assets/fonts/nostromo-flag-icons.woff2') format('woff2');
+  unicode-range: U+238B, U+259A, U+25A5-25A6, U+25B8, U+25C8, U+25F1, U+2691, U+2693, U+2699, U+2713, U+2715; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('/assets/fonts/nostromo-flag-icons.woff2') format('woff2');
+  unicode-range: U+238B, U+259A, U+25A5-25A6, U+25B8, U+25C8, U+25F1, U+2691, U+2693, U+2699, U+2713, U+2715; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 600; font-display: swap;
+  src: url('/assets/fonts/nostromo-flag-icons.woff2') format('woff2');
+  unicode-range: U+238B, U+259A, U+25A5-25A6, U+25B8, U+25C8, U+25F1, U+2691, U+2693, U+2699, U+2713, U+2715; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 700; font-display: swap;
+  src: url('/assets/fonts/nostromo-flag-icons.woff2') format('woff2');
+  unicode-range: U+238B, U+259A, U+25A5-25A6, U+25B8, U+25C8, U+25F1, U+2691, U+2693, U+2699, U+2713, U+2715; }
+@font-face { font-family: 'Silkscreen'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('/assets/fonts/nostromo-flag-icons.woff2') format('woff2');
+  unicode-range: U+238B, U+259A, U+25A5-25A6, U+25B8, U+25C8, U+25F1, U+2691, U+2693, U+2699, U+2713, U+2715; }
+@font-face { font-family: 'Silkscreen'; font-style: normal; font-weight: 700; font-display: swap;
+  src: url('/assets/fonts/nostromo-flag-icons.woff2') format('woff2');
+  unicode-range: U+238B, U+259A, U+25A5-25A6, U+25B8, U+25C8, U+25F1, U+2691, U+2693, U+2699, U+2713, U+2715; }
+
 /* ---- No faked weights, anywhere. ------------------------------------------------------
    font-synthesis is a normal inherited property, not an @font-face descriptor, so it needs a
    selector; :root carries it to every element. fonts.css is linked by BOTH index.html and
