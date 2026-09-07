@@ -175,20 +175,19 @@ and each socket receives **every pane's** chunks for its ship and discards the n
 ## Recommendation — smallest data path that satisfies the directive
 
 1. **Build nothing in the broker or the bridge.** The path exists and is already open.
-2. **Expose the XO pane id on the fleet card.** `/api/fleet`'s `xo` is a derived *state*, not an
-   id (`fleet.rs:55` returns `XoState`). The roster with ids is only on `/api/ships/:id`
-   (`crew_panes`, `server.rs:1629`). Add `xo_pane_id` to `ship_card` so the grid can open N
-   sockets from ONE `/api/fleet` poll instead of N detail calls. **This is the one genuine
-   prerequisite, and it is a few lines.**
+2. ~~**Expose the XO pane id on the fleet card.**~~ **DONE — and widened.** Shipped as
+   `crew_tiles {xo_pane_id, panes}` on `ship_card`, so the fleet card carries the XO id *and*
+   the full pane list. Widened because the operator's directive moved from an XO grid to
+   tiling **all** of a ship's terms, which needs the roster, not just one id. See §6.
 3. **Fix the `Lagged` resync** before N tiles ship — mirror the bridge and re-send the tail as a
    `snap`. Cheap, and it prevents a class of "the tile is lying" bug that is very hard to
    diagnose from a screenshot.
 4. **Tiles from `/api/fleet`, drill-in from the existing per-pane WS.** Do not stream N full
    terminals to make thumbnails.
-5. **Expose the broker's text grid through the bridge** (~3 lines, `bridge/src/main.rs`) if
-   tiles should show live content rather than a badge. This is the cheap alternative to N byte
-   streams and needs no new machinery — the broker endpoint and the bridge's client for it both
-   already exist.
+5. **Expose the broker's text grid through the bridge** if tiles should show live content
+   rather than a badge — still the right call, but **"~3 lines" was too optimistic**: it is
+   three *additions*, not one. The bridge route is one line; the flag-wire adapter also needs a
+   `screen()` method (it has none), and the console needs a route. Measured in §6.
 6. **Flag XO tile: decide what it shows.** It cannot be a terminal. The honest options are a
    status/last-turn card from the driver's state, or a new transcript feed built from
    `HeadlessEvent` — which does not exist yet and is the only real build in this feature.
@@ -220,3 +219,168 @@ mistaken for unanimity:
 - I did not verify how the browser behaves with N simultaneous xterm instances at flag-bridge
   scale; the evidence that it is viable is the ship bridge doing it one level down, not a test
   at N ships.
+
+---
+
+# 6. Nested tiling — to w1, three answers from live measurement (w4, 2026-09-07)
+
+The directive moved on from an XO grid. Operator, verbatim:
+
+> "When you tile all of the ship bridges, make it so i can display the full functionality of
+> the ship bridge in the tile. so if i want to show all of the terms tiled in the ship bridge,
+> i can, so its like the original ship bridge, but with the ability to tile them for the
+> entire fleet"
+
+Gate: `bin/check-tile-full-ship-bridge.sh`. Everything below is measured on reviewnode against the
+live docked ship `594ed520…` (6 crew panes) through the real cookie-gated console — not
+derived from source reading, which is what §1–§5 above did.
+
+**A method note, because it nearly fooled me.** The console's 401 body is **67 bytes**, which
+reads exactly like a plausibly-small payload. My first size run reported "67 B" for every
+endpoint and looked like a wonderful result. **Probe `HTTP 200` before trusting any byte count
+from `/api/*`.**
+
+## 6.1 `/panes/:id/screen` does NOT reach a docked ship's crew
+
+§5 above said the text grid is "reachable one hop away". Measured: the hop is **not** one, and
+today the answer is a flat no.
+
+| layer | file | has `/screen`? |
+|---|---|---|
+| broker | `broker/src/routes.rs:62`, `:1007` | **yes** — `{pane_id, cols, rows, text}` |
+| ship bridge | `bridge/src/main.rs:337-345` | **no** — only `/api/panes`, `…/scrollback`, `…/input`, `…/control` |
+| flag-wire adapter | `flagbridge/src/bridge_adapter.rs` | **no** — `scrollback`, `input`, `control`, `paused`, `usage`, `slots` |
+| console | `flagbridge/src/server.rs` | **no** |
+
+Probed live: `GET /api/ships/:id/screen?pane=…` → **HTTP 404**.
+
+**`scrollback` DOES reach, for every pane**: `GET /api/ships/:id/scrollback?pane=<id>&lines=N`
+returned **HTTP 200 on all six**. Two properties to know before building on it:
+
+**(a) `text` is double-encoded.** The adapter returns the bridge's response *body* verbatim
+(`bridge_adapter.rs:772-790`, `resp.text()`) and the console wraps that string:
+
+```jsonc
+{ "ok": true, "text": "{\"pane_id\":\"…\",\"text\":\"  ⏵⏵ bypass permissions…\",\"total_lines_available\":0}" }
+```
+
+`d.text` is a JSON **document as a string**. Rendering it into a terminal widget shows raw
+JSON — **on the pty pane, the one tile that would otherwise have worked.** The screen text is
+`JSON.parse(d.text).text`.
+
+**(b) `lines` is silently dropped.** `bridge/src/main.rs:712` proxies without forwarding the
+query, so `&lines=500` never reaches the broker. Not a blocker; just don't debug it.
+
+## 6.2 Cost — both earlier estimates were right, about different endpoints
+
+That is why they disagreed. Measured, gzip off, one live ship:
+
+| request | bytes |
+|---|---|
+| `/api/fleet` (the wall) | **1,246 B** |
+| `/api/ships/:id` (drill-in) | **120,886 B** — and 302,664 / 353,750 B on other samples |
+| `…/scrollback`, **headless** pane | **117 B** (×5) |
+| `…/scrollback`, **pty** pane | **10,855 B** |
+| all six panes | **11,340 B** |
+
+**"117 B – 13 KB" was scrollback and is correct.** **"~2.1 MB for six tiles" was
+`/api/ships/:id` and is also correct** (6 × ~354 KB). The detail document swings 120–354 KB
+because it carries two bounded rings whose fullness varies. One sample's breakdown:
+
+| field | bytes | share |
+|---|---|---|
+| `bus` | 88,150 | 73.5% |
+| `activity` | 28,673 | 23.9% |
+| `summary` | 4,568 | 3.8% |
+| **`crew_panes`** | **1,964** | **1.6%** |
+
+**So the wall must not fetch `/api/ships/:id` per ship** — it would move 0.7–2.1 MB per refresh
+to use 1.6% of it. Poll `/api/fleet` for the whole wall (~1.2 KB + ~2 KB/ship) and fetch pane
+*content* only for tiles that are actually expanded.
+
+## 6.3 The headless trap is worse than raw JSON — it is silent
+
+Five of six panes are headless. Their scrollback is **117 bytes, HTTP 200**, verbatim:
+
+```json
+{"ok":true,"text":"{\"pane_id\":\"01a076b7-…\",\"text\":\"\",\"total_lines_available\":0}"}
+```
+
+**`text` is empty.** A headless tile built on scrollback renders **nothing at all** — not raw
+JSON — with a 200 and no error, five tiles in six. A blank tile looks like a quiet worker, so
+this would ship looking like it worked.
+
+The cause is which ring each route reads: `pane_scrollback` reads `ring_text`, which a headless
+pane never populates (its output is NDJSON in `ring_raw`). Only `pane_screen` calls
+`transcript_from_pane`, which reads `ring_raw` — and that is the route §6.1 shows is
+unreachable. The transcript renderer exists and is correct; it simply cannot be reached.
+
+**What a headless tile should render instead: state, not output.** Every field is already on
+each pane in `crew_tiles.panes`, so no extra request:
+
+| field | type | use |
+|---|---|---|
+| `headless` | bool | **the branch** — `true` → state tile, `false` → terminal tile |
+| `headless_state` | string | **the headline.** Closed set `starting` \| `working` \| `idle` \| `error` (`nostromo_headless::headless_state`). `error` = the pane's last turn ended `is_error:true` — a real fault, style it loudly |
+| `idle_for_secs` | int | "idle 59m"; with `headless_state` this is the whole status line |
+| `label` | string | tile title |
+| `role` | string | frozen wire value `controller`/`worker` → display XO/Crew |
+| `cwd` | string | which clone it is working in — the best single line of context |
+| `ready`, `connected`, `paused`, `user_active` | bool | badges |
+| `cols`, `rows` | int | pty geometry; not meaningful for a headless tile |
+| `started_at_ms` | int | uptime |
+
+A pty pane carries **no `headless_state`** (`skip_serializing_if = "Option::is_none"`). That
+absence is a reliable discriminator, but branch on `headless`, which is always present.
+
+Real transcript text in a headless tile needs `/panes/:id/screen` proxied through bridge →
+adapter → console (§6.1). Deliberately **not** built here: it is speculative until the state
+tile is shown to be insufficient.
+
+## 6.4 What shipped with this document
+
+The gate's assertion 1 reads `flagbridge/src/fleet.rs` for a crew pane list; the fleet card
+carried `crew: 6`, a **count**.
+
+- **`flagbridge/src/fleet.rs`** — `CrewTiles { xo_pane_id, panes }` + `crew_tiles()`.
+- **`flagbridge/src/server.rs`** — `ship_card` emits `crew_tiles`, so it is on `/api/fleet` as
+  well as the drill-in. Additive; `crew` is unchanged.
+
+```jsonc
+// GET /api/fleet → ships[i]
+"crew": 6,
+"crew_tiles": {
+  "xo_pane_id": "01a07680-…",        // null when no controller pane is connected
+  "panes": [ { "id": "…", "label": "docs-deploy", "role": "worker", "headless": true,
+               "headless_state": "idle", "idle_for_secs": 3566, "ready": true,
+               "connected": true, "paused": false, "user_active": false,
+               "cwd": "/home/reviewer/src/sampleproject5", "cols": 100, "rows": 32,
+               "started_at_ms": 1788698129055 }, … ]
+}
+```
+
+`xo_pane_id` exists for the per-tile **"XO only vs all crew tiled"** toggle — it is which pane
+to keep when a tile collapses. It is `null` rather than a guess when no controller is
+connected; defaulting to `panes[0]` would put an arbitrary worker under the XO toggle. The pane
+shape is the **same `PaneSummary`** the drill-in serves: two pane shapes in one API is a trap
+where the wrong one reads as absent fields rather than false ones.
+
+Cost ~2 KB/ship — a six-ship wall goes from ~2 MB to ~13 KB.
+
+Tests: 4 unit (`fleet.rs`) + 2 integration (`tests/fleet_crew_tiles.rs`, a fake ship with the
+live 5-headless/1-pty roster). Each proven RED first; the integration pair against its real
+failure mode — the projection existing but wired to the drill-in only.
+
+**Not touched:** `flagbridge/viewer/index.html` and `assets/app.js`. w1 owns those. The gate's
+remaining failure (`data-tilemode|tileMode|tile-mode`) is the per-tile toggle, in that surface.
+
+## 6.5 Summary
+
+1. **`/panes/:id/screen` does not reach a docked ship** — three layers missing, not one hop.
+   `scrollback` does reach, for every pane.
+2. **Poll `/api/fleet`, never `/api/ships/:id` per ship** — 1.2 KB + 2 KB/ship vs 120–354 KB
+   per ship. Content only for expanded tiles.
+3. **Headless tiles render `headless_state` + `idle_for_secs`, not output** — scrollback comes
+   back empty for them, silently.
+4. `crew_tiles` is on the fleet card; assertion 1 flips to PASS.
+5. If you render a pty tile from scrollback, unwrap it: `JSON.parse(d.text).text`.

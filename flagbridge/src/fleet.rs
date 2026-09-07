@@ -47,6 +47,40 @@ pub fn controller_pane(roster: &[PaneSummary]) -> Option<&PaneSummary> {
     roster.iter().find(|p| p.role == "controller")
 }
 
+/// What a fleet TILE needs to render a ship's crew — the pane list plus which of
+/// them is the XO (operator directive 2026-09-07: a tile is a full ship bridge,
+/// itself able to tile that ship's terms, with a per-tile "XO only" vs "all crew
+/// tiled" toggle). The `xo_pane_id` is what lets a tile honour that toggle without
+/// re-deriving the role, and what tells it which pane to show when collapsed.
+///
+/// **Why this rides on the FLEET card and not only the drill-in.** `/api/ships/:id`
+/// already carried the roster, but it also carries the `activity` and `bus` feeds:
+/// measured live on reviewnode, that document is **120–354 KB** per ship (it varies with
+/// how full the bounded rings are), of which the roster is **~2 KB, 1.6%**. A wall
+/// that fetched it per ship to learn the pane list would move **0.7–2.1 MB per
+/// refresh for six ships** to use 1.6% of it. Carrying the same roster on the fleet
+/// card costs ~2 KB/ship — a six-ship wall goes from ~2 MB to ~13 KB.
+///
+/// The pane shape is deliberately the SAME [`PaneSummary`] the drill-in serves. A
+/// slimmer tile-only projection would mean two different pane shapes in one API,
+/// and a caller that learned the wrong one would be reading fields that are simply
+/// absent rather than false — the harder bug to see.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CrewTiles {
+    /// The XO/controller pane id, or `None` when no controller pane is connected.
+    pub xo_pane_id: Option<String>,
+    /// Every crew pane, in roster order.
+    pub panes: Vec<PaneSummary>,
+}
+
+/// Build the [`CrewTiles`] projection for a ship's roster.
+pub fn crew_tiles(roster: &[PaneSummary]) -> CrewTiles {
+    CrewTiles {
+        xo_pane_id: controller_pane(roster).map(|p| p.id.clone()),
+        panes: roster.to_vec(),
+    }
+}
+
 /// Derive the XO state from the controller pane + summary + usage (§9.4.3).
 ///
 /// Precedence (first match wins): Off → Operator → Parked → Hung/Busy (turn in
@@ -630,5 +664,86 @@ mod tests {
             1,
             "a cleared-then-returned alert re-arms"
         );
+    }
+
+    // ---- the crew pane LIST a fleet tile needs ----------------------------------
+    //
+    // Operator directive 2026-09-07: a Flag Bridge tile must be able to show the full
+    // ship bridge — all of that ship's terms tiled — not just its XO. The fleet card
+    // carried `crew: 6`, a COUNT, which tells a wall how many crew exist and nothing
+    // about who they are; `bin/check-tile-full-ship-bridge.sh` reads exactly that as
+    // "the ship card exposes no crew pane list".
+
+    fn pane(id: &str, role: &str, headless: bool) -> PaneSummary {
+        PaneSummary {
+            id: id.into(),
+            label: id.into(),
+            role: role.into(),
+            headless,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn crew_tiles_carry_every_pane_and_name_the_xo() {
+        let roster = vec![
+            pane("w1", "worker", true),
+            pane("ctrl", "controller", false),
+            pane("w2", "worker", true),
+        ];
+        let t = crew_tiles(&roster);
+        assert_eq!(
+            t.panes.len(),
+            3,
+            "a tile renders the ship's TERMS, so every pane must survive — a count cannot"
+        );
+        assert_eq!(
+            t.xo_pane_id.as_deref(),
+            Some("ctrl"),
+            "the XO must be nameable, or the per-tile 'XO only vs all crew' toggle \
+             cannot know which pane to keep when collapsed"
+        );
+        // Roster ORDER is preserved: the wall lays tiles out in it, so a reorder here
+        // would shuffle the operator's grid between refreshes for no reason.
+        assert_eq!(
+            t.panes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["w1", "ctrl", "w2"]
+        );
+    }
+
+    #[test]
+    fn crew_tiles_preserve_the_headless_flag_that_decides_how_a_tile_renders() {
+        // The trap this exists to keep open: 5 of the 6 crew panes on the live docked
+        // ship are headless, and a headless pane's scrollback comes back EMPTY (its
+        // output is NDJSON in the raw ring, which the text ring never sees). A tile
+        // must therefore branch on `headless` — so the flag has to survive the
+        // projection, not be dropped as tile-irrelevant.
+        let roster = vec![
+            pane("w1", "worker", true),
+            pane("ctrl", "controller", false),
+        ];
+        let t = crew_tiles(&roster);
+        assert!(t.panes[0].headless, "a headless pane must still say so");
+        assert!(
+            !t.panes[1].headless,
+            "and a pty pane must still say it is not"
+        );
+    }
+
+    #[test]
+    fn crew_tiles_with_no_controller_report_no_xo_rather_than_guessing_one() {
+        // `None` is the honest answer for a ship whose controller pane is not
+        // connected. Defaulting to panes[0] would put an arbitrary worker under the
+        // XO-only toggle and make the tile lie about which pane is in charge.
+        let t = crew_tiles(&[pane("w1", "worker", true), pane("w2", "worker", true)]);
+        assert_eq!(t.xo_pane_id, None);
+        assert_eq!(t.panes.len(), 2, "but the crew are still all tileable");
+    }
+
+    #[test]
+    fn crew_tiles_of_an_empty_roster_is_empty_not_a_phantom_tile() {
+        let t = crew_tiles(&[]);
+        assert!(t.panes.is_empty());
+        assert_eq!(t.xo_pane_id, None);
     }
 }

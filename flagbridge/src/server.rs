@@ -1538,6 +1538,16 @@ impl FleetManager {
             "dod": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("dod")).cloned(),
             "steps": s.summary.as_ref().and_then(|sm| sm.plan.extra.get("steps")).cloned(),
             "crew": s.roster.len(),
+            // The crew pane LIST, not just the count — so a fleet tile can render the
+            // ship's terms without a per-ship drill-in fetch. `crew` alone tells a wall
+            // how many crew a ship has and nothing about who they are, which is why the
+            // tiling check reads "the ship card exposes no crew pane list".
+            //
+            // Cost measured live on reviewnode: ~2 KB/ship here, versus the 120–354 KB
+            // `/api/ships/:id` a wall would otherwise fetch per ship to obtain the same
+            // ~2 KB (that document is 97%+ activity + bus feed). Six ships: ~13 KB
+            // instead of 0.7–2.1 MB.
+            "crew_tiles": crate::fleet::crew_tiles(&s.roster),
             // Slot inventory (`GET /api/slots` on the ship) — the capability the original
             // bridge had and the flag bridge dropped. `null` until the first poll answers.
             "slots": crate::fleet::slots_summary(s.slots.as_ref()),
