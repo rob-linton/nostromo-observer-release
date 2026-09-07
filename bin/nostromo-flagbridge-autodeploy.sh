@@ -55,7 +55,10 @@ fi
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC_REPO="$(cd "$HERE/.." && pwd)"
+# AD_SRCREPO lets the unit name a STABLE clone to create the worktree from, so the
+# script works when installed at /usr/local/bin (where $HERE/.. is not a repo). Only used
+# if the worktree must be (re)created; a live worktree needs no source repo.
+SRC_REPO="${AD_SRCREPO:-$(cd "$HERE/.." 2>/dev/null && pwd || echo /home/reviewer/src/nostromo-observer)}"
 
 AD_WORKTREE="${AD_WORKTREE:-$HOME/.nostromo-flagbridge-deploy}"
 AD_STATE="${AD_STATE:-$HOME/.observer-term-review/flagbridge-autodeploy.state}"
@@ -67,6 +70,7 @@ AD_UNIT="${AD_UNIT:-nostromo-flagbridge.service}"
 AD_JOBS="${AD_JOBS:-4}"
 AD_CHECK="${AD_CHECK:-$AD_WORKTREE/bin/check-deploy-current.sh}"
 AD_CARGO_LOCK_WAIT="${AD_CARGO_LOCK_WAIT:-3600}"   # seconds to wait for the shared cargo lock
+AD_HEARTBEAT="${AD_HEARTBEAT:-$HOME/.observer-term-review/flagbridge-autodeploy.heartbeat}"
 
 MODE="deploy"
 case "${1:-}" in
@@ -258,6 +262,10 @@ case "$MODE" in
   status) main_status ;;
   dryrun) main_deploy ;;
   *)
+    # Liveness: record that the timer fired and invoked us, BEFORE the lock — so even a
+    # run that skips (a build already in progress) proves the timer is alive. The I19
+    # instrument reads this file's mtime; a stale mtime means the timer stopped firing.
+    : > "$AD_HEARTBEAT" 2>/dev/null || true
     # Serialize (rule 2, first half): a non-blocking deploy lock. An overlapping timer
     # firing SKIPS rather than stacking a second build behind the first.
     exec 9>"$AD_LOCK" || die "cannot open lock $AD_LOCK"

@@ -13,8 +13,9 @@ Type=oneshot
 User=operator2
 Environment=HOME=/home/reviewer
 Environment=PATH=/home/reviewer/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=AD_SRCREPO=/home/reviewer/src/nostromo-observer
 # The script self-serializes (a non-blocking deploy lock + the shared cargo lock), so a
 # missed or overlapping firing is safe.
-ExecStart=/home/reviewer/src/cso-w4/bin/nostromo-flagbridge-autodeploy.sh
+ExecStart=/usr/local/bin/nostromo-flagbridge-autodeploy.sh
 # A deploy build is bounded work; if it wedges, kill it rather than hold the lock forever.
 TimeoutStartSec=1800
