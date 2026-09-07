@@ -442,6 +442,20 @@
     .ctlpanel.viewonly{overflow-wrap:anywhere}
     .ctlpanel select{max-width:100%;min-width:0}
     body.read-only .ctlpanel:not(.viewonly){opacity:.5}
+    /* UNDOCK — a FRAMED high-consequence control, set apart at the trailing edge of the control
+       bar (margin-left:auto) so it reads as a distinct, deliberate action, not one more key. Its
+       own critical frame (border-left accent + crit-soft ground) marks it as destructive. */
+    .ctlnopanes{color:var(--text-ghost);font-size:11.5px;overflow-wrap:anywhere}
+    /* Sits right after ARM on the control bar's first (always-visible) row; its own critical
+       frame + a small left separator keep it a distinct, deliberate destructive action. */
+    .ctlundock{display:inline-flex;align-items:center;border:1px solid var(--crit);border-left:4px solid var(--crit);border-radius:3px;padding:5px 7px;background:var(--crit-soft);margin-left:4px}
+    #ctlundock{background:transparent;border:1px solid var(--crit);color:var(--crit);border-radius:3px;padding:8px 14px;font-size:11.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;cursor:pointer}
+    #ctlundock:hover:not(:disabled){background:var(--crit);color:var(--frame,#0b0b12)}
+    #ctlundock:disabled{opacity:.45;cursor:not-allowed}
+    [data-theme="lcars"] .ctlundock{border:none;border-radius:var(--radius-pill);padding:4px 6px;background:transparent}
+    [data-theme="lcars"] #ctlundock{border:none;border-radius:var(--radius-pill);background:var(--crit);color:var(--on-accent);font-family:var(--font-display)}
+    [data-theme="lcars"] #ctlundock:disabled{background:var(--surface-raised);color:var(--text-ghost)}
+    body[data-device="phone"] .ctlundock{margin-left:0;width:100%;justify-content:center}
 
     /* feeds */
     .feeds{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin-top:12px}
@@ -772,7 +786,7 @@
       [data-theme="lcars"] #lcars-foot{padding:0 16px;font-size:12px}
       [data-theme="lcars"] #lcars-foot .sub{display:none}
       /* §6: ≥44px touch targets on every control */
-      .qopt,.qopts button,#dockbtn,.modal-h .close,.pill-btn,#ctlarm,#ctlsend,.ctlkey,.primary{min-height:44px}
+      .qopt,.qopts button,#dockbtn,.modal-h .close,.pill-btn,#ctlarm,#ctlsend,.ctlkey,#ctlundock,.primary{min-height:44px}
       /* V6: the PAGE scrolls on touch (momentum), not a nested 246px pane; the sticky rail band works. */
       [data-theme="lcars"] main.workspace{overflow:visible}
       /* P0.1 (8) attention-first on narrow: with open questions the Inbox precedes the wall.
