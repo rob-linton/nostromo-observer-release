@@ -3376,6 +3376,27 @@ function leaveSimpleZoom() {
 // reachable (HOME + GLANCE here, the rail elsewhere). The zoom stream machinery (zoomStream /
 // openZoomSocket / makeSimpleTerm) is shared with the SIMPLE zoom; only one view streams at a time.
 let consoleSel = null; // { ship, pane } the home is showing; null = auto-pick the top-ranked XO
+// MODEL + EFFORT choices for the console home (operator: "change the MODEL and the EFFORT from the
+// console"). Sent as `/model <arg>` / `/effort <arg>` slash-commands over the SAME passthrough — no
+// new seam. The model display→arg map MIRRORS the fleet's canonical one (term _knownModelIds /
+// broker model_relay): `/model claude-opus-4-8` is live-confirmed (headless_worker.dart). `/effort
+// ultracode` is the term's proven inject. A bare-family `/model` arg (opus/…) is always valid too.
+const CONSOLE_MODEL_CHOICES = [
+  { label: 'Opus 4.8', arg: 'claude-opus-4-8' },
+  { label: 'Opus 5', arg: 'claude-opus-5' },
+  { label: 'Sonnet 5', arg: 'claude-sonnet-5' },
+  { label: 'Haiku 4.5', arg: 'claude-haiku-4-5-20251001' },
+  { label: 'Fable 5', arg: 'claude-fable-5' },
+  { label: 'default (account)', arg: 'default' },
+];
+const CONSOLE_EFFORT_CHOICES = [
+  { label: 'ultracode', arg: 'ultracode' },
+  { label: 'max', arg: 'max' },
+  { label: 'xhigh', arg: 'xhigh' },
+  { label: 'high', arg: 'high' },
+  { label: 'medium', arg: 'medium' },
+  { label: 'low', arg: 'low' },
+];
 // Every XO/controller pane across the ranked fleet, in rank order — the switcher walks this list.
 function consoleXoList(ranked) {
   const out = [];
@@ -3500,8 +3521,15 @@ async function buildConsolePassthrough(el, z, termEl) {
     el.innerHTML = '🔒 VIEW — this console is paired for VIEW only (no control on this ship). Scroll the term to read back.';
     return;
   }
+  const curModel = (z.p && z.p.model) || '';
+  const modelOpts = `<option value="" disabled${curModel ? ' selected' : ''}>MODEL${curModel ? ': ' + esc(curModel) : ''}</option>` +
+    CONSOLE_MODEL_CHOICES.map((c) => `<option value="${esc(c.arg)}">${esc(c.label)}</option>`).join('');
+  const effortOpts = `<option value="" disabled selected>EFFORT</option>` +
+    CONSOLE_EFFORT_CHOICES.map((c) => `<option value="${esc(c.arg)}">${esc(c.label)}</option>`).join('');
   el.className = 'szoom-ctl chome-ctl';
   el.innerHTML =
+    `<select id="chomemodel" class="chome-sel" aria-label="change the XO model" title="change the XO's model (/model)">${modelOpts}</select>` +
+    `<select id="chomeeffort" class="chome-sel" aria-label="change the XO effort" title="change the XO's effort (/effort)">${effortOpts}</select>` +
     `<span class="chome-hint">▸ click the term &amp; type — keystrokes go straight to the XO</span>` +
     `<input id="chometext" placeholder="…or type a line here + SEND ⏎" autocomplete="off" aria-label="text to send to the XO" />` +
     `<button id="chomesend" type="button">SEND ⏎</button>` +
@@ -3535,6 +3563,19 @@ async function buildConsolePassthrough(el, z, termEl) {
   sendBtn.addEventListener('click', () => { if (textInp.value) { send(textInp.value, true); textInp.value = ''; } });
   textInp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); if (textInp.value) { send(textInp.value, true); textInp.value = ''; } } });
   for (const b of el.querySelectorAll('.szkey')) b.addEventListener('click', () => sendKey(b.dataset.key));
+  // CHANGE MODEL / EFFORT from the console (operator ask). A slash-command is typed WITHOUT a glued
+  // Enter, then submitted by a SEPARATE /control enter ~220 ms later — the proven autocomplete-safe
+  // pattern (a glued CR is swallowed by Claude Code's slash-command autocomplete; see CLAUDE.md).
+  async function sendCommand(text) {
+    if (!ensureConfirm()) return;
+    await send(text, false);
+    setTimeout(() => sendKey('enter'), 220);
+    setNote(`→ ${text}`);
+  }
+  const modelSel = el.querySelector('#chomemodel');
+  const effortSel = el.querySelector('#chomeeffort');
+  if (modelSel) modelSel.addEventListener('change', () => { const a = modelSel.value; if (a) sendCommand(`/model ${a}`); });
+  if (effortSel) effortSel.addEventListener('change', () => { const a = effortSel.value; if (a) { sendCommand(`/effort ${a}`); effortSel.selectedIndex = 0; } });
   // TYPE DIRECTLY INTO THE TERM — no arm. A printable char → send(char,false); a named/editing key →
   // sendKey(); Ctrl-C / Ctrl-D → the control keys. Other modified combos are left to the browser
   // (PR-B extends the key vocabulary — Home/End, Ctrl-A/E/K/U/W, Shift/Option+Enter).

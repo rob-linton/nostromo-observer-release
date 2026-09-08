@@ -1366,3 +1366,21 @@ test('console home: the brand mark is CSS-DRAWN, not an uncovered glyph (font-co
   assert.match(html, /\.chome-mark\{[^}]*border:/, 'the brand mark is a CSS-drawn bordered square');
   assert.ok(/<span class="chome-mark"/.test(app), 'app.js renders the CSS mark, not a glyph');
 });
+
+test('console home: MODEL + EFFORT are changeable from the console (PR-C, /model + /effort over the passthrough)', () => {
+  const pass = sliceFn(app, 'async function buildConsolePassthrough');
+  // the two selectors are built into the control bar (control scope only)
+  assert.ok(/id="chomemodel"/.test(pass) && /id="chomeeffort"/.test(pass), 'a MODEL and an EFFORT selector');
+  // MODEL sends /model <arg>; EFFORT sends /effort <arg>; via the autocomplete-safe separated-Enter sender
+  assert.ok(/function sendCommand/.test(pass), 'a slash-command sender exists');
+  assert.match(pass, /sendCommand\(`\/model \$\{a\}`\)/, 'the MODEL select sends /model <arg>');
+  assert.match(pass, /sendCommand\(`\/effort \$\{a\}`\)/, 'the EFFORT select sends /effort <arg>');
+  // autocomplete-safe: the command is typed WITHOUT a glued Enter, then a SEPARATE /control enter submits it
+  assert.match(pass, /await send\(text, false\)[\s\S]{0,120}sendKey\('enter'\)/, 'command typed then submitted by a separate Enter (autocomplete-safe)');
+  // the model display→arg map MIRRORS the fleet canonical map (/model claude-opus-4-8 is live-confirmed)
+  assert.match(app, /\{ label: 'Opus 4\.8', arg: 'claude-opus-4-8' \}/, 'the canonical Opus 4.8 → claude-opus-4-8 mapping');
+  assert.ok(/arg: 'default'/.test(app), 'a "default (account)" model option');
+  assert.match(app, /\{ label: 'ultracode', arg: 'ultracode' \}/, 'ultracode is an effort choice (the fleet default)');
+  // the current model is surfaced as the MODEL placeholder (read from the pane, not invented)
+  assert.match(pass, /z\.p && z\.p\.model/, 'the current model is read from the pane and shown');
+});
