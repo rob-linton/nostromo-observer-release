@@ -263,6 +263,54 @@ impl AlertKind {
             PlanDone | NewConsole | HumanTyping => 3,
         }
     }
+
+    /// A stable snake_case wire slug for the JSON card (`alerts[].kind`).
+    pub fn slug(&self) -> &'static str {
+        use AlertKind::*;
+        match self {
+            ShipOffline => "ship_offline",
+            BrokerOffline => "broker_offline",
+            XoOff => "xo_off",
+            XoHung => "xo_hung",
+            Unpaired => "unpaired",
+            OperatorItem => "operator_item",
+            OpenQuestion => "open_question",
+            Escalation => "escalation",
+            WorkerError => "worker_error",
+            XoStalled => "xo_stalled",
+            SummaryStale => "summary_stale",
+            UsageHigh => "usage_high",
+            IntentViolated => "intent_violated",
+            WorkerStuck => "worker_stuck",
+            PlanDone => "plan_done",
+            NewConsole => "new_console",
+            HumanTyping => "human_typing",
+        }
+    }
+
+    /// The human ATTENTION reason the card renders, matching `viewer/assets/ranking.mjs`.
+    pub fn reason(&self) -> &'static str {
+        use AlertKind::*;
+        match self {
+            ShipOffline => "ship offline",
+            BrokerOffline => "broker offline",
+            XoOff => "XO off",
+            XoHung => "XO hung",
+            Unpaired => "unpaired",
+            OperatorItem => "operator item",
+            OpenQuestion => "open question",
+            Escalation => "escalations",
+            WorkerError => "worker in error",
+            XoStalled => "XO stalled",
+            SummaryStale => "summary stale",
+            UsageHigh => "usage >=90%",
+            IntentViolated => "intent violated",
+            WorkerStuck => "worker stuck / at a permission prompt",
+            PlanDone => "plan done, awaiting a new plan",
+            NewConsole => "new console paired",
+            HumanTyping => "human typing on a crew pane",
+        }
+    }
 }
 
 /// One ATTENTION alert. `pane` is the crew/XO pane it concerns, if any; alerts are

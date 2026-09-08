@@ -255,7 +255,12 @@ function toRankShape(s) {
     // sets `new_console_paired` (snake) from the ship's active-pairings list; ranking.mjs reads
     // `newConsolePaired` (camel) and raises the severity-3 "new console paired" attention row.
     newConsolePaired: !!s.new_console_paired,
-    alerts: [],
+    // F1 (S5.2): the ATTENTION alerts the Rust console computed (`fleet::attention_of`),
+    // carried verbatim on the card as `s.alerts = [{severity, kind, reason, pane}]`. This
+    // was a hardcoded `[]` — the whole server model was tested-green but never surfaced, so
+    // the wall re-derived only the partial subset it could see. `ranking.mjs` now prefers
+    // these server alerts (the complete, authoritative set).
+    alerts: Array.isArray(s.alerts) ? s.alerts.filter((a) => a && typeof a.severity === 'number') : [],
     identified: isIdentified(s),
     _hc: hc,
   };

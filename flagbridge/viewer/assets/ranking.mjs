@@ -21,6 +21,17 @@ export const SEVERITY = { CRITICAL: 0, HIGH: 1, WARN: 2, INFO: 3, NONE: 99 };
 
 /** Every triggered (severity, reason) for a ship — the ATTENTION detail. */
 export function severityReasons(ship) {
+  // Server-authoritative (F1): when the Rust console has computed this ship's ATTENTION
+  // alerts (`fleet::attention_of`) and carried them on the card, use them verbatim — the
+  // complete §9.4.3 set, including the signals the wall cannot see itself (operator items,
+  // escalations, usage, intent). The client-side derivation below remains the FALLBACK for
+  // an older server, or a unit test, that hands a ship without `alerts`, so a half-known
+  // ship still ranks sensibly and this never double-counts a signal.
+  if (Array.isArray(ship.alerts) && ship.alerts.length) {
+    return ship.alerts
+      .filter((a) => a && typeof a.severity === 'number')
+      .map((a) => ({ severity: a.severity, reason: a.reason || a.kind || 'alert' }));
+  }
   const r = [];
   const health = ship.health || {};
   const kind = health.kind;

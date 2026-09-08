@@ -1788,6 +1788,90 @@ impl FleetManager {
     /// documented, never absent). `open` is the ship's open Fleet-Inbox count and
     /// `pending_answers` its queued answers, both computed by the caller under their locks
     /// (lock order is always inbox → outbox → ship).
+    /// Build the S5.2 ATTENTION signals for one ship from its LIVE derived state — the
+    /// input to [`crate::fleet::attention_of`]. This is the serve-path caller the model
+    /// never had (F1): health/XO come from the same derivations the card renders, the
+    /// operator-item / escalation / intent counts from the harness summary's `attention`
+    /// block, and usage from the ship's own `/api/usage`. `summary_stale` is the DERIVED
+    /// staleness (`link_view`), disaggregated from the ship's self-reported broker-offline
+    /// `Degraded`, so the two fire as distinct alerts (§9.4.3).
+    fn ship_signals(s: &ShipState, open: usize, xo: XoState) -> crate::fleet::ShipSignals {
+        Self::build_ship_signals(
+            s.health.clone(),
+            xo,
+            open,
+            s.summary.as_ref().and_then(|sm| sm.extra.get("attention")),
+            s.usage.as_ref(),
+            &s.roster,
+            s.new_console_paired,
+            link_view(s, now_ms()).stale,
+        )
+    }
+
+    /// The PURE half of [`Self::ship_signals`] — extraction over exactly the parts a
+    /// `ShipState` can hand it, so the wiring (summary `attention` block → counts, the
+    /// higher of the two usage %s, a human on a crew pane → `human_typing`) is unit-tested
+    /// without a live adapter. `broker_offline` is the ship's self-reported `Degraded`;
+    /// `summary_stale` is the DERIVED staleness passed in by the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn build_ship_signals(
+        health: Health,
+        xo: XoState,
+        open: usize,
+        attention_extra: Option<&Value>,
+        usage: Option<&crate::model::UsageView>,
+        roster: &[PaneSummary],
+        new_console_paired: bool,
+        summary_stale: bool,
+    ) -> crate::fleet::ShipSignals {
+        let att = attention_extra;
+        let operator_items = att
+            .and_then(|a| a.get("operator_items"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let escalations = att
+            .and_then(|a| a.get("escalations_1h"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let intent_violated = att
+            .and_then(|a| a.get("intent_violated"))
+            .map(|v| v.as_u64().unwrap_or(0) > 0 || v.as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        let usage_pct = usage.and_then(|u| match (u.five_hour_pct, u.weekly_pct) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        });
+        // Per-worker signal the console can stand behind from the roster alone: a human
+        // active on a crew pane is the §9.4.3 sev-3 "human typing" alert. (Error/stuck are
+        // harness-categorised and fold in when a worker-state field reaches the roster.)
+        let workers = roster
+            .iter()
+            .filter(|p| !crate::role::is_controller(&p.role))
+            .map(|p| crate::fleet::WorkerSignal {
+                pane: p.id.clone(),
+                state: if p.user_active {
+                    "human_typing".into()
+                } else {
+                    "working".into()
+                },
+            })
+            .collect();
+        crate::fleet::ShipSignals {
+            broker_offline: matches!(health, Health::Degraded),
+            health,
+            xo,
+            operator_items,
+            open_questions: open,
+            escalations,
+            usage_pct,
+            summary_stale,
+            intent_violated,
+            new_console_paired,
+            workers,
+        }
+    }
+
     fn ship_card(
         s: &ShipState,
         open: usize,
@@ -1809,6 +1893,19 @@ impl FleetManager {
             None,
             CADENCE_SECS,
         );
+        // F1: the LIVE ATTENTION alerts, computed from the real model — no longer a stub.
+        let attention_alerts: Vec<Value> =
+            crate::fleet::attention_of(&Self::ship_signals(s, open, xo))
+                .iter()
+                .map(|a| {
+                    json!({
+                        "severity": a.severity,
+                        "kind": a.kind.slug(),
+                        "reason": a.kind.reason(),
+                        "pane": a.pane,
+                    })
+                })
+                .collect();
         let (label, identified, summary_age_ms) = ship_shape_extras(s);
         let card = json!({
             "instance_id": s.identity.as_ref().map(|i| i.instance_id.clone()),
@@ -1923,6 +2020,11 @@ impl FleetManager {
             // `client_id` that is not this console's own). `ranking.mjs` reads `newConsolePaired`
             // (mapped from this in `toRankShape`) and raises the "new console paired" attention row.
             "new_console_paired": s.new_console_paired,
+            // F1 (S5.2): the ship's ATTENTION alerts, computed server-side by
+            // `fleet::attention_of` from the live signals above — the model that was
+            // tested-green but never surfaced. `ranking.mjs` reads `s.alerts` verbatim
+            // (server-authoritative) instead of re-deriving a partial set client-side.
+            "alerts": attention_alerts,
         });
         match card {
             Value::Object(m) => m,
@@ -1964,6 +2066,35 @@ impl FleetManager {
             })
             .collect();
         json!({ "ships": ships })
+    }
+
+    /// Number of docked ships with ≥1 ATTENTION alert — the digest's "N need attention".
+    /// F1: computed from the real [`crate::fleet::attention_of`] model, replacing the
+    /// literal `0` the digest passed. A ship needs attention when its live signals raise
+    /// any alert, exactly as its wall card renders.
+    pub fn attention_count(&self) -> usize {
+        let inbox = self.inbox.lock().unwrap();
+        self.ships
+            .iter()
+            .filter(|e| {
+                let s = e.value().lock().unwrap();
+                let open = Self::open_questions_for(&inbox, &s);
+                let plan_state = s
+                    .summary
+                    .as_ref()
+                    .map(|sm| sm.plan.state.clone())
+                    .unwrap_or_default();
+                let xo = derive_xo_state(
+                    controller_pane(&s.roster),
+                    Some(&plan_state),
+                    None,
+                    false,
+                    None,
+                    CADENCE_SECS,
+                );
+                !crate::fleet::attention_of(&Self::ship_signals(&s, open, xo)).is_empty()
+            })
+            .count()
     }
 
     /// Per-ship detail for the drill-in (§9.7): the full card (`ship_card`) PLUS the
@@ -2441,7 +2572,16 @@ async fn digest_task(
         // reading "No questions pending" over an unreadable ship is the incident again,
         // in the one place the operator is most likely to trust it unexamined.
         let unreadable = manager.unreadable_count();
-        let text = render_digest(&refs, now, &hhmm_utc(), ships, 0, unreadable);
+        // F1: the fleet's "N need attention" — the real count from `attention_of`, not the
+        // literal 0 the digest carried while the whole S5.2 model went unsurfaced.
+        let text = render_digest(
+            &refs,
+            now,
+            &hhmm_utc(),
+            ships,
+            manager.attention_count(),
+            unreadable,
+        );
         let _ = poster.update(&text, now, true).await;
         let _ = poster.flush(now).await;
         // Report the AI tier's REAL state, not merely that this console is up. See
@@ -3860,6 +4000,86 @@ mod tests {
             summary_age_ms_at("yesterday-ish", now),
             None,
             "garbage → null"
+        );
+    }
+
+    // F1 (S5.2): the ATTENTION model must be WIRED to the serve path, not just computed. A
+    // ship carrying real signals produces real alerts through `build_ship_signals` +
+    // `attention_of` — this is the caller the model never had, the reason the digest passed a
+    // literal `attention_count=0` and the console hardcoded `alerts:[]`. If either the
+    // extraction or the model is reverted to a stub, this fails.
+    #[test]
+    fn attention_alerts_wire_from_live_signals_f1() {
+        use super::FleetManager;
+        use crate::fleet::{attention_of, AlertKind, XoState};
+        use crate::model::{Health, LinkPath, PaneSummary, UsageView};
+        use serde_json::json;
+
+        let attention =
+            json!({ "operator_items": ["ship #6931"], "escalations_1h": 2, "intent_violated": 1 });
+        let usage = UsageView {
+            five_hour_pct: Some(40),
+            weekly_pct: Some(95),
+            ..Default::default()
+        };
+        let roster = vec![PaneSummary {
+            id: "crew-1".into(),
+            role: "worker".into(),
+            user_active: true,
+            ..Default::default()
+        }];
+        let sig = FleetManager::build_ship_signals(
+            Health::Online {
+                rtt_ms: 5,
+                path: LinkPath::Direct,
+            },
+            XoState::Off,
+            1, // open questions
+            Some(&attention),
+            Some(&usage),
+            &roster,
+            true, // new console paired
+            true, // summary stale (derived)
+        );
+        let alerts = attention_of(&sig);
+        assert!(
+            !alerts.is_empty(),
+            "F1: a ship needing attention must raise alerts — not a literal 0 / hardcoded []"
+        );
+        for want in [
+            AlertKind::XoOff,
+            AlertKind::OperatorItem,
+            AlertKind::Escalation,
+            AlertKind::OpenQuestion,
+            AlertKind::IntentViolated,
+            AlertKind::UsageHigh, // 95% is the higher of the two usage figures
+            AlertKind::SummaryStale,
+            AlertKind::NewConsole,
+            AlertKind::HumanTyping, // the user-active crew pane
+        ] {
+            assert!(
+                alerts.iter().any(|a| a.kind == want),
+                "the serve path dropped the {want:?} signal"
+            );
+        }
+
+        // A clean ship raises NOTHING, so it cannot inflate the digest's "N need attention".
+        let clean = FleetManager::build_ship_signals(
+            Health::Online {
+                rtt_ms: 5,
+                path: LinkPath::Direct,
+            },
+            XoState::Busy,
+            0,
+            None,
+            None,
+            &[],
+            false,
+            false,
+        );
+        assert!(
+            attention_of(&clean).is_empty(),
+            "a healthy ship raises no attention — the count is real, not a constant"
         );
     }
 
