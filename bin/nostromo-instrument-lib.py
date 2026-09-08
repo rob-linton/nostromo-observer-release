@@ -177,9 +177,7 @@ def repo_root() -> pathlib.Path:
 # made five of ten instruments go vacuous purely because of the cwd, which is
 # indistinguishable from a subject that genuinely dried up. That ambiguity
 # defeats the whole point, so resolution is now explicit AND printed.
-CONTROLLER_REPORTS_DEFAULT = (
-    "/home/reviewer/src/nostromo-observer/reports/orchestrator"
-)
+CONTROLLER_REPORTS_DEFAULT = None  # removed hardcoded /home/<user> default (see _resolve_reports)
 
 _REPORTS_CACHE: tuple | None = None
 
@@ -194,15 +192,22 @@ def _resolve_reports() -> tuple:
     if env:
         resolved = (pathlib.Path(env), "env NOSTROMO_REPORTS_DIR")
     else:
-        ctl = pathlib.Path(
-            os.environ.get("NOSTROMO_CONTROLLER_REPORTS", CONTROLLER_REPORTS_DEFAULT)
-        )
-        if ctl.is_dir():
-            resolved = (ctl, "controller repo (default)")
+        # login-agnostic: an explicit controller-reports env, else THIS clone's own
+        # reports/orchestrator. is_dir() is GUARDED so an unreadable path (e.g. a
+        # stale hardcoded /home/<other-user> default) degrades to the fallback
+        # instead of raising PermissionError and killing every lib-based instrument.
+        ctl_env = os.environ.get("NOSTROMO_CONTROLLER_REPORTS")
+        ctl = pathlib.Path(ctl_env) if ctl_env else None
+        try:
+            ctl_ok = ctl is not None and ctl.is_dir()
+        except OSError:
+            ctl_ok = False
+        if ctl_ok:
+            resolved = (ctl, "env NOSTROMO_CONTROLLER_REPORTS")
         else:
             resolved = (
                 repo_root() / "reports" / "orchestrator",
-                "local clone fallback (controller repo not present)",
+                "this clone (repo_root)",
             )
     _REPORTS_CACHE = resolved
     return resolved
@@ -238,9 +243,7 @@ def master_plan_path() -> pathlib.Path:
     env = os.environ.get("NOSTROMO_MASTER_PLAN")
     if env:
         return pathlib.Path(env)
-    return pathlib.Path(
-        "/home/reviewer/src/nostromo-observer/MASTER_PLAN.md"
-    )
+    return repo_root() / "MASTER_PLAN.md"
 
 
 def now_iso() -> str:

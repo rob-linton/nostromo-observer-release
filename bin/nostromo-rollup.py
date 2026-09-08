@@ -35,15 +35,15 @@ def _run(cmd):
 
 
 def escalations():
-    rc, out = _run([sys.executable, "bin/nostromo-instrument-escalations-open-stale.py"])
-    m = re.search(r"escalations-open-stale:\s*(.*)", out)
+    rc, out = _run([sys.executable, "bin/nostromo-instrument-escalation-aging.py"])
+    m = re.search(r"\[I10 escalation-aging\]\s*(.*)", out)
     verdict = m.group(1).strip() if m else out.strip().splitlines()[-1] if out.strip() else "no output"
     checked = 0
     mc = re.search(r"checked=(\d+)", out)
     if mc:
         checked = int(mc.group(1))
     # green ONLY on exit 0 AND a non-vacuous corpus
-    if rc == 0 and checked > 0 and "OK" in verdict:
+    if rc == 0 and checked > 0 and ("PASS" in verdict.upper() or "OK" in verdict):
         rollup = "GREEN: 0 unhandled (whole corpus)"
     elif checked == 0:
         rollup = "UNKNOWN (VACUOUS: instrument examined 0 escalations)"

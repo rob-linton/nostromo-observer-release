@@ -188,6 +188,7 @@ if ran < total:
     sys.exit(3)
 sys.exit(0)
 PYEOF
+PYEXIT=$?  # the check's REAL verdict (0 ok / 1 violated / 2-3 vacuous); the trailing --write block must NOT mask it (read-only was always exiting 0)
 
 # BIND THE TWO LEDGERS. Stamping them independently is what let a MET survive beside a
 # VIOLATED for the same id (console-recheck-vs-mockup-no-overrun, hourly, for 12.5h).
@@ -211,3 +212,5 @@ if [ "${1:-}" = "--write" ]; then
     [ "$_rc" -gt 1 ] && echo "WARNING: ledger reconciliation exited $_rc (vacuous) — the two ledgers are NOT bound this pass" >&2
   fi
 fi
+
+exit "$PYEXIT"
