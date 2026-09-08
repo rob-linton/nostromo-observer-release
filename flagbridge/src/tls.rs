@@ -183,13 +183,39 @@ pub fn load_or_generate_identity(dir: &Path) -> std::io::Result<ConsoleIdentity>
 
         // --- the browser-valid leaf (served), signed by the CA. rcgen `new()` auto-detects
         //     IP vs DNS SANs; loopback IPs avoid ERR_TLS_CERT_ALTNAME_INVALID on 127.0.0.1. ---
-        let mut leaf_params = rcgen::CertificateParams::new(vec![
+        // Loopback SANs are always present (the box's own health checks / VNC-localhost keep
+        // working). When the console is bound to a VPN address (FLAGBRIDGE_BIND=<wg-ip>:8930)
+        // the browser hits https://<wg-ip>:8930 and, once the console CA is trusted, the cert
+        // must carry that IP as a SAN or the handshake fails ERR_TLS_CERT_ALTNAME_INVALID. So
+        // append the bind host and any explicit FLAGBRIDGE_TLS_SANS (comma-separated) here.
+        let mut sans: Vec<String> = vec![
             "nostromo-flag".to_string(),
             "localhost".to_string(),
             "127.0.0.1".to_string(),
             "::1".to_string(),
-        ])
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        ];
+        let mut extra: Vec<String> = Vec::new();
+        if let Ok(bind) = std::env::var("FLAGBRIDGE_BIND") {
+            if let Some((host, _)) = bind.rsplit_once(':') {
+                extra.push(host.trim_matches(|c| c == '[' || c == ']').to_string());
+            }
+        }
+        if let Ok(list) = std::env::var("FLAGBRIDGE_TLS_SANS") {
+            extra.extend(list.split(',').map(|s| s.trim().to_string()));
+        }
+        for v in extra {
+            if !v.is_empty()
+                && !matches!(
+                    v.as_str(),
+                    "0.0.0.0" | "::" | "127.0.0.1" | "localhost" | "::1" | "nostromo-flag"
+                )
+                && !sans.contains(&v)
+            {
+                sans.push(v);
+            }
+        }
+        let mut leaf_params = rcgen::CertificateParams::new(sans)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let mut leaf_dn = rcgen::DistinguishedName::new();
         leaf_dn.push(rcgen::DnType::CommonName, "nostromo-flag");
         leaf_params.distinguished_name = leaf_dn;
