@@ -64,10 +64,10 @@ REGISTRY=(
   "I8|plan-progress-numeric|local"
   "I9|turn-start-rate|local"
   "I10|escalation-aging|local"
-  # The two AWS gates. Both read a real billing system and were wired to nothing until
-  # 2026-09-07; I12 was already finding a live orphan that nothing surfaced.
-  "I11|cloud-spend-groundtruth|network"
-  "I12|current-plan-budget|network"
+  # I11 cloud-spend-groundtruth + I12 current-plan-budget REMOVED 2026-09-08 by operator
+  # directive ("STOP TELLING ME ABOUT AWS COSTS, REMOVE THIS WARNING"). The fleet instrument
+  # set no longer runs, counts, or surfaces the proactive AWS-spend warnings. AWS stays
+  # READ-ONLY; this only removes the cost alarm from the rollup.
   "I13|ship-unlabelled|network"
   # The category-vocabulary guard. Added 2026-09-07 after the orchestrator stamped
   # panes `cap_killed_turn`, an invented category, which made every category-keyed
@@ -120,8 +120,6 @@ remedy_for() {
     I4)  echo "give the overlapping file ONE owner — reassign the other lane" ;;
     I5)  echo "pull the stale clone: git -C <repo> pull --rebase (commit or stash first if dirty)" ;;
     I6)  echo "answer the pending fleet question(s); re-identify or prune the stale/ghost ship record" ;;
-    I11) echo "no artifact? run python3 bin/aws-orphan-sweep.py (READ-ONLY). Artifact present but RED = running instances with no operator-approved permanent_allowlist; get that list signed off, do NOT self-approve it" ;;
-    I12) echo "an instance tagged to a retired plan is still billing — hand the operator the id + \$/mo; TEARDOWN IS THEIR CALL" ;;
     I7)  echo "re-run the claimed check yourself, then record it with the CANONICAL helper, never a hand-rolled row: bin/nostromo-rerun-receipt.sh. On 2026-09-07 25 of 27 receipts were hand-rolled and bound to NOTHING; the 2 written by the helper were the 2 that counted" ;;
     I8)  echo "write plan_progress_pct as a NUMBER 0-100 in the super-tick row, never prose" ;;
     I9)  echo "reactivate at most 2 panes per tick — stagger the rest to the next tick" ;;
@@ -148,10 +146,6 @@ starve_env_for() {
     I2|I3|I15|I16|I17) echo "NOSTROMO_REPO_ROOT=$STARVE_NOTAREPO" ;;
     I5)    echo "NOSTROMO_REPO_ROOT=$STARVE_NOTAREPO NOSTROMO_CONTROLLER_REPO=$STARVE_NOTAREPO" ;;
     I6)    echo "NOSTROMO_INBOX_POLLER=$STARVE_EMPTY/no-such-poller.sh" ;;
-    # Starve the AWS gates: point one at a repo with no reports dir, the other at a region
-    # that cannot resolve. Both must go VACUOUS, never quietly green.
-    I11)   echo "NOSTROMO_CONTROLLER_REPO=$STARVE_NOTAREPO" ;;
-    I12)   echo "CURRENT_PLAN_REGION=xx-nowhere-1 AWS_EC2_METADATA_DISABLED=true" ;;
     I13)   echo "NOSTROMO_FLEET_JSON=$STARVE_EMPTY/no-such-fleet.json" ;;
     *)     echo "" ;;
   esac
