@@ -2021,8 +2021,12 @@ impl FleetManager {
         let now = now_ms();
         let inbox = self.inbox.lock().unwrap();
         let outbox = self.outbox.lock().unwrap();
+        // The panel render set: open/answered PLUS the bounded recently-resolved trail,
+        // so a question answered away from this console (XO terminal / Slack / Flag XO)
+        // stays visible instead of vanishing on its `acked` delta. The `open_badge` below
+        // still counts `is_open` only, so the trail never inflates the `? N` badge.
         let list: Vec<Value> = inbox
-            .active_sorted()
+            .render_sorted()
             .iter()
             .map(|e| {
                 let mut v = serde_json::to_value(&e.question).unwrap_or(json!({}));

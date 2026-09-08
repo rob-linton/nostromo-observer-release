@@ -66,6 +66,23 @@ test('sortQuestions: high first, then oldest, then id', () => {
   assert.deepEqual(sortQuestions(list).map((x) => x.id), ['C-q1', 'B-q1', 'A-q1']);
 });
 
+test('sortQuestions: the recently-resolved trail sorts BELOW anything still active', () => {
+  // A question answered away from the console (acked) is retained as a trail entry, but it
+  // must never sort above one still awaiting an answer — even a high-severity resolved one
+  // below a routine open one. Mirrors the console's render_sorted (inbox.rs).
+  const list = [
+    q({ id: 'HIGH-acked', severity: 'high', status: 'acked', asked_at: 1 }),
+    q({ id: 'ROUTINE-open', severity: 'routine', status: 'open', asked_at: 9 }),
+    q({ id: 'HIGH-open', severity: 'high', status: 'open', asked_at: 5 }),
+    q({ id: 'ROUTINE-withdrawn', severity: 'routine', status: 'withdrawn', asked_at: 2 }),
+  ];
+  assert.deepEqual(
+    sortQuestions(list).map((x) => x.id),
+    ['HIGH-open', 'ROUTINE-open', 'HIGH-acked', 'ROUTINE-withdrawn'],
+    'active band (high then routine) first, then the resolved trail',
+  );
+});
+
 test('cardState maps status + provenance', () => {
   assert.equal(cardState(q({ status: 'open' })), 'open');
   assert.equal(cardState(q({ status: 'withdrawn' })), 'withdrawn');
@@ -82,6 +99,34 @@ test('cardState maps status + provenance', () => {
     cardState(q({ status: 'answered', answer: { by: 'terminal', at: 1 } })),
     'answered-terminal',
   );
+});
+
+test('cardState: a RESOLVED (acked) question keeps its answer provenance in the trail', () => {
+  // The retained-trail fix: an acked question that was answered away from the console must
+  // still show HOW it was answered, not read as "open" or blankly "cleared".
+  assert.equal(
+    cardState(q({ status: 'acked', answer: { by: 'terminal', at: 1 } })),
+    'answered-terminal',
+    'answered at the XO terminal, then acked',
+  );
+  assert.equal(
+    cardState(q({ status: 'acked', answer: { by: 'slack:U9', at: 1 } })),
+    'answered-slack',
+  );
+  // A console answer is "delivering" only until acked; once acked it is plain "answered".
+  assert.equal(
+    cardState(q({ status: 'answered', answer: { by: 'console:x', at: 1 } })),
+    'answered-delivering',
+  );
+  assert.equal(
+    cardState(q({ status: 'acked', answer: { by: 'console:x', at: 1 } })),
+    'answered',
+  );
+  // A bare ack with no answer, and an expired question, read as a plain "resolved".
+  assert.equal(cardState(q({ status: 'acked' })), 'cleared');
+  assert.equal(cardState(q({ status: 'expired' })), 'cleared');
+  assert.equal(stateLabel(q({ status: 'acked', answer: { by: 'terminal', at: 1 } })).startsWith('answered at the terminal'), true);
+  assert.equal(stateLabel(q({ status: 'acked' })), 'resolved');
 });
 
 test('stateLabel is human and names the ship for delivery', () => {

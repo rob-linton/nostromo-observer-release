@@ -50,6 +50,13 @@ pub struct StoredQuestion {
     /// current link means "carried over, not re-confirmed".
     #[serde(default)]
     pub last_confirmed_ms: i64,
+    /// When the question reached a terminal state (acked/withdrawn/expired), taken from
+    /// the wire's own `ack_at`/`answer.at` — NOT the console clock — so a reconnect replay
+    /// of month-old terminal records is pruned by its true age, not stamped fresh. `None`
+    /// while the question is still open/answered. Never persisted (a live-session trail;
+    /// [`InboxPersist`] writes open-only), so it is `skip_serializing_if` empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ms: Option<i64>,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -321,6 +328,7 @@ mod tests {
             question: q("DALLAS-q17"),
             first_seen_ms: 111,
             last_confirmed_ms: 222,
+            resolved_ms: None,
         }];
         store.save(&stored).unwrap();
         let back = store.load();

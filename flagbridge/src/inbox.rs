@@ -208,8 +208,18 @@ impl QuestionEvent {
     }
 }
 
-/// The live fleet-wide question set, keyed by fully-qualified id. Terminal events
-/// (acked/withdrawn/expired) drop the question; opened/answered upsert it, so the
+/// How long a resolved (acked/withdrawn/expired) question lingers in the console's inbox
+/// as a "recently resolved" trail. Aged by the wire's OWN resolution time (`ack_at` /
+/// `answer.at`), not the console clock — long enough for an operator to notice a question
+/// arrived and was answered (including away from this console), short enough not to clutter.
+const RESOLVED_TTL_MS: i64 = 30 * 60 * 1000;
+/// Hard cap on the retained resolved trail, so a reconnect replay of a ship's terminal
+/// history (the broker keeps terminal records ~30 days) can never grow the set unbounded.
+const MAX_RESOLVED: usize = 50;
+
+/// The live fleet-wide question set, keyed by fully-qualified id. Opened/answered upsert;
+/// terminal events (acked/withdrawn/expired) mark the question resolved and RETAIN it as a
+/// bounded, TTL-pruned trail (they used to drop it — see [`FleetInbox::apply`]). The
 /// full-set replay a console gets on connect and the deltas after it converge.
 ///
 /// Every entry carries its console-side provenance ([`StoredQuestion`]): when the console
@@ -232,24 +242,29 @@ impl FleetInbox {
     /// Apply one delta, stamping `now_ms` as the ship's confirmation of this question.
     /// Returns the resulting transition so the UI can animate (answered → "delivering",
     /// withdrawn → "XO resolved it", then clear).
-    pub fn apply(&mut self, event: QuestionEvent, q: Question, now_ms: i64) -> InboxTransition {
+    pub fn apply(&mut self, event: QuestionEvent, mut q: Question, now_ms: i64) -> InboxTransition {
         let id = q.id.clone();
         self.revision = self.revision.wrapping_add(1);
-        if event.is_terminal() {
-            self.questions.remove(&id);
-            return match event {
-                QuestionEvent::Acked => InboxTransition::Cleared(id),
-                QuestionEvent::Withdrawn => InboxTransition::Withdrawn(id),
-                QuestionEvent::Expired => InboxTransition::Expired(id),
-                _ => unreachable!(),
-            };
-        }
         let first_seen_ms = self
             .questions
             .get(&id)
             .map(|e| e.first_seen_ms)
             .unwrap_or(now_ms);
         let existed = self.questions.contains_key(&id);
+        // A terminal delta from the ship SHOULD carry the full question state (answer +
+        // ack_at), but if it omits them, keep what the earlier `answered` delta gave us so
+        // the trail card can still read "answered at the terminal" instead of losing its
+        // provenance (fail-toward-visible, same principle as the `Unknown` status).
+        if event.is_terminal() {
+            if let Some(prev) = self.questions.get(&id) {
+                if q.answer.is_none() {
+                    q.answer = prev.question.answer.clone();
+                }
+                if q.ack_at.is_none() {
+                    q.ack_at = prev.question.ack_at;
+                }
+            }
+        }
         // The set is keyed by the question id alone, because that is all an answer carries
         // back. Ids are `<CALLSIGN>-q<n>`, so a collision means two docked ships are using
         // the same callsign — a fleet misconfiguration in which one ship's question would
@@ -268,18 +283,76 @@ impl FleetInbox {
                 );
             }
         }
+        // A terminal event no longer DROPS the question. Before this, a question answered
+        // AWAY from this console — in the XO terminal, over Slack, by the Flag XO — was
+        // received and then immediately removed, so an operator watching the console saw a
+        // permanently empty inbox even as questions flowed (the reported incident). We now
+        // retain it as a bounded, TTL-pruned "recently resolved" trail so the panel shows
+        // that questions arrive AND resolve. The `? N` open badge is unaffected: a resolved
+        // question is neither `is_open` nor `is_active`.
+        let resolved_ms = if event.is_terminal() {
+            // Age the trail by the wire's OWN resolution time, never the console clock, so
+            // a reconnect replay of long-settled terminal records prunes out by true age
+            // instead of being stamped fresh and re-seating a month of history.
+            let at = q
+                .ack_at
+                .filter(|t| *t > 0)
+                .or_else(|| q.answer.as_ref().map(|a| a.at).filter(|t| *t > 0))
+                .unwrap_or(now_ms);
+            // Reflect the terminal state on the card regardless of what the wire's `status`
+            // field carried, so the viewer renders "cleared" / "XO resolved it" correctly.
+            q.status = match event {
+                QuestionEvent::Acked => Status::Acked,
+                QuestionEvent::Withdrawn => Status::Withdrawn,
+                QuestionEvent::Expired => Status::Expired,
+                _ => q.status,
+            };
+            Some(at)
+        } else {
+            None
+        };
         self.questions.insert(
             id.clone(),
             StoredQuestion {
                 question: q,
                 first_seen_ms,
                 last_confirmed_ms: now_ms,
+                resolved_ms,
             },
         );
+        if resolved_ms.is_some() {
+            self.prune_resolved(now_ms);
+        }
         match event {
             QuestionEvent::Opened if !existed => InboxTransition::Opened(id),
             QuestionEvent::Answered => InboxTransition::Answered(id),
+            QuestionEvent::Acked => InboxTransition::Cleared(id),
+            QuestionEvent::Withdrawn => InboxTransition::Withdrawn(id),
+            QuestionEvent::Expired => InboxTransition::Expired(id),
             _ => InboxTransition::Updated(id),
+        }
+    }
+
+    /// Keep the recently-resolved trail bounded: drop resolved entries older than
+    /// [`RESOLVED_TTL_MS`] (by their wire resolution time), and if more than
+    /// [`MAX_RESOLVED`] remain, evict the oldest by resolution time. OPEN/ANSWERED
+    /// (still-active) questions are never touched.
+    fn prune_resolved(&mut self, now_ms: i64) {
+        self.questions.retain(|_, e| match e.resolved_ms {
+            Some(r) => now_ms.saturating_sub(r) <= RESOLVED_TTL_MS,
+            None => true,
+        });
+        let mut resolved: Vec<(String, i64)> = self
+            .questions
+            .iter()
+            .filter_map(|(id, e)| e.resolved_ms.map(|r| (id.clone(), r)))
+            .collect();
+        if resolved.len() > MAX_RESOLVED {
+            resolved.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let excess = resolved.len() - MAX_RESOLVED;
+            for (id, _) in resolved.into_iter().take(excess) {
+                self.questions.remove(&id);
+            }
         }
     }
 
@@ -308,6 +381,7 @@ impl FleetInbox {
                         question: q,
                         first_seen_ms: now_ms,
                         last_confirmed_ms: now_ms,
+                        resolved_ms: None,
                     },
                 )
             })
@@ -371,6 +445,22 @@ impl FleetInbox {
             .filter(|e| e.question.is_active())
             .collect();
         sort_severity_then_age(&mut v);
+        v
+    }
+
+    /// The QUESTIONS-panel render set: every OPEN/ANSWERED question PLUS the bounded
+    /// recently-resolved trail. Still-active questions (answerable) sort first, then the
+    /// resolved trail; each band severity-first then oldest-first. The `? N` open badge
+    /// still counts `is_open` only, so a resolved card can never inflate it.
+    pub fn render_sorted(&self) -> Vec<&StoredQuestion> {
+        let mut v: Vec<&StoredQuestion> = self.questions.values().collect();
+        v.sort_by(|a, b| {
+            resolved_rank(&a.question)
+                .cmp(&resolved_rank(&b.question))
+                .then_with(|| sev_rank(a.question.severity).cmp(&sev_rank(b.question.severity)))
+                .then_with(|| a.question.asked_at.cmp(&b.question.asked_at))
+                .then_with(|| a.question.id.cmp(&b.question.id))
+        });
         v
     }
 
@@ -465,6 +555,16 @@ fn sev_rank(s: Severity) -> u8 {
     match s {
         Severity::High => 0,
         _ => 1,
+    }
+}
+
+/// Render band: still-active (open/answered/unknown) = 0 (first, answerable), resolved
+/// (acked/withdrawn/expired) = 1 (the trail below). Mirrors the viewer's `sortQuestions`.
+fn resolved_rank(q: &Question) -> u8 {
+    if q.is_active() {
+        0
+    } else {
+        1
     }
 }
 
@@ -589,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn open_answered_upsert_and_terminal_clears() {
+    fn open_answered_upsert_and_terminal_retains_as_resolved_trail() {
         let mut inbox = FleetInbox::new();
         let t = inbox.apply(
             QuestionEvent::Opened,
@@ -612,14 +712,194 @@ mod tests {
             "still in the live list until acked"
         );
 
-        // Acked: cleared.
+        // Acked: the transition is still `Cleared`, but the question is RETAINED as a
+        // recently-resolved trail entry instead of being dropped — this is the fix for the
+        // "answered in the XO terminal never reaches the console inbox" incident.
         let t = inbox.apply(
             QuestionEvent::Acked,
             q("D-q1", "DALLAS", Severity::High, Status::Acked, 100),
             1_200,
         );
         assert_eq!(t, InboxTransition::Cleared("D-q1".into()));
-        assert!(inbox.is_empty());
+        assert!(
+            !inbox.is_empty(),
+            "resolved question is retained, not dropped"
+        );
+        assert_eq!(
+            inbox.open_count(),
+            0,
+            "resolved never counts toward the badge"
+        );
+        assert_eq!(
+            inbox.active_sorted().len(),
+            0,
+            "resolved is not active (delivering)"
+        );
+        assert_eq!(
+            inbox.render_sorted().len(),
+            1,
+            "but it stays in the QUESTIONS panel render set as a trail entry"
+        );
+        assert_eq!(inbox.get("D-q1").unwrap().status, Status::Acked);
+    }
+
+    #[test]
+    fn a_question_answered_at_the_xo_terminal_stays_in_the_console_inbox() {
+        // The reported incident: the operator answers a question in the XO TERMINAL, the
+        // broker marks it answered (`by:"terminal"`) then acked, and the ship pushes both
+        // deltas. Before the fix the `acked` delta DROPPED it, so an operator watching the
+        // console saw a permanently empty inbox. It must now remain visible as a resolved
+        // trail entry, with its provenance intact for the "answered at the terminal" label.
+        let now = 2_000_000i64;
+        let mut inbox = FleetInbox::new();
+        inbox.apply(
+            QuestionEvent::Opened,
+            q("DALLAS-q7", "DALLAS", Severity::High, Status::Open, 100),
+            now,
+        );
+        let mut answered = q("DALLAS-q7", "DALLAS", Severity::High, Status::Answered, 100);
+        answered.answer = Some(Answer {
+            text: "after the cert run".into(),
+            option_key: Some(1),
+            by: "terminal".into(),
+            at: now + 10,
+        });
+        inbox.apply(QuestionEvent::Answered, answered, now + 10);
+        let mut acked = q("DALLAS-q7", "DALLAS", Severity::High, Status::Acked, 100);
+        acked.ack_at = Some(now + 20);
+        inbox.apply(QuestionEvent::Acked, acked, now + 20);
+
+        let rendered: Vec<&str> = inbox
+            .render_sorted()
+            .iter()
+            .map(|e| e.question.id.as_str())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec!["DALLAS-q7"],
+            "the answered-in-terminal question stays visible in the panel"
+        );
+        let held = inbox.get("DALLAS-q7").unwrap();
+        assert_eq!(held.status, Status::Acked);
+        assert_eq!(
+            held.answer.as_ref().unwrap().by,
+            "terminal",
+            "provenance is preserved so the card reads 'answered at the terminal'"
+        );
+        assert_eq!(
+            inbox.open_count(),
+            0,
+            "resolved never inflates the ? N badge"
+        );
+    }
+
+    #[test]
+    fn resolved_trail_prunes_stale_terminals_by_their_wire_time() {
+        // A reconnect replay of a ship's terminal history arrives "now" but must not bloat
+        // the trail: each is aged by its OWN `ack_at`, so a long-settled one is dropped in
+        // the same apply. Fresh resolutions linger; open questions are never pruned.
+        let now = 10_000_000i64;
+        let mut inbox = FleetInbox::new();
+
+        let mut fresh = q("F-q1", "F", Severity::Routine, Status::Acked, 1);
+        fresh.ack_at = Some(now);
+        inbox.apply(QuestionEvent::Acked, fresh, now);
+        assert_eq!(inbox.render_sorted().len(), 1, "a fresh resolution lingers");
+
+        let mut stale = q("S-q1", "S", Severity::Routine, Status::Acked, 1);
+        stale.ack_at = Some(now - RESOLVED_TTL_MS - 1);
+        let t = inbox.apply(QuestionEvent::Acked, stale, now);
+        assert_eq!(t, InboxTransition::Cleared("S-q1".into()));
+        assert!(
+            inbox.get("S-q1").is_none(),
+            "a long-settled terminal replay is aged out immediately, not stamped fresh"
+        );
+        assert_eq!(inbox.render_sorted().len(), 1, "still just the fresh one");
+
+        inbox.apply(
+            QuestionEvent::Opened,
+            q("O-q1", "O", Severity::High, Status::Open, 1),
+            now,
+        );
+        let mut stale2 = q("S-q2", "S", Severity::Routine, Status::Acked, 1);
+        stale2.ack_at = Some(now - RESOLVED_TTL_MS - 5);
+        inbox.apply(QuestionEvent::Acked, stale2, now);
+        assert!(
+            inbox.get("O-q1").is_some(),
+            "an open question is never pruned, regardless of age"
+        );
+    }
+
+    #[test]
+    fn resolved_trail_is_capped_and_never_evicts_open_questions() {
+        let now = 5_000_000i64;
+        let mut inbox = FleetInbox::new();
+        inbox.apply(
+            QuestionEvent::Opened,
+            q("OPEN-q1", "O", Severity::High, Status::Open, 1),
+            now,
+        );
+        // Push MAX_RESOLVED + 10 fresh resolutions (all within the TTL, increasing ack_at).
+        for i in 0..(MAX_RESOLVED + 10) {
+            let id = format!("R-q{i}");
+            let mut a = q(&id, "R", Severity::Routine, Status::Acked, i as i64);
+            a.ack_at = Some(now - (MAX_RESOLVED as i64 + 10 - i as i64));
+            inbox.apply(QuestionEvent::Acked, a, now);
+        }
+        let resolved = inbox
+            .render_sorted()
+            .iter()
+            .filter(|e| e.resolved_ms.is_some())
+            .count();
+        assert_eq!(resolved, MAX_RESOLVED, "the resolved trail is capped");
+        assert!(
+            inbox.get("OPEN-q1").is_some(),
+            "the cap never evicts an open question"
+        );
+        assert!(
+            inbox.get(&format!("R-q{}", MAX_RESOLVED + 9)).is_some(),
+            "the newest resolution is kept"
+        );
+        assert!(
+            inbox.get("R-q0").is_none(),
+            "the oldest resolution is evicted"
+        );
+    }
+
+    #[test]
+    fn an_open_question_survives_a_restart_via_persist_and_restore() {
+        // D (durability): a question that reached the console must survive a restart. The
+        // live path persists `snapshot_pending()` (open-only) on every mutation and re-seats
+        // it with `restore()` on boot. A resolved trail entry is deliberately NOT persisted
+        // (the ship replays its store on reconnect; persisting settled history would grow the
+        // file without bound), so only the still-pending question comes back.
+        let now = 3_000_000i64;
+        let mut live = FleetInbox::new();
+        live.apply(
+            QuestionEvent::Opened,
+            q("D-q1", "DALLAS", Severity::High, Status::Open, 100),
+            now,
+        );
+        let mut acked = q("D-q2", "DALLAS", Severity::Routine, Status::Acked, 100);
+        acked.ack_at = Some(now);
+        live.apply(QuestionEvent::Acked, acked, now);
+
+        let persisted = live.snapshot_pending();
+        assert_eq!(persisted.len(), 1, "open-only hits the disk");
+        assert_eq!(persisted[0].question.id, "D-q1");
+
+        let mut booted = FleetInbox::new();
+        booted.restore(persisted);
+        assert_eq!(
+            booted.open_count(),
+            1,
+            "the pending question survived the restart"
+        );
+        assert!(booted.get("D-q1").is_some());
+        assert!(
+            booted.get("D-q2").is_none(),
+            "the resolved trail is not durable by design"
+        );
     }
 
     #[test]
@@ -708,6 +988,7 @@ mod tests {
             question: q("D-q1", "DALLAS", Severity::High, Status::Open, 100),
             first_seen_ms: 10,
             last_confirmed_ms: 20,
+            resolved_ms: None,
         }]);
         assert_eq!(
             inbox.open_count(),
@@ -742,11 +1023,13 @@ mod tests {
                 question: q("A-q1", "A", Severity::High, Status::Open, 1),
                 first_seen_ms: 1,
                 last_confirmed_ms: 1,
+                resolved_ms: None,
             },
             StoredQuestion {
                 question: q("B-q1", "B", Severity::Routine, Status::Acked, 2),
                 first_seen_ms: 1,
                 last_confirmed_ms: 1,
+                resolved_ms: None,
             },
         ]);
         assert_eq!(inbox.len(), 1);

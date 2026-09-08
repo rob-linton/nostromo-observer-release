@@ -40,31 +40,45 @@ function sevRank(sev) {
   return SEV_RANK[sev] ?? 1;
 }
 
-/** Sort high-severity first, then oldest (smallest asked_at) first, then id. */
+/** Render band: still-active (answerable) first, the recently-resolved trail after.
+ *  Mirrors the console's `render_sorted` (inbox.rs). */
+const RESOLVED_STATUS = new Set(['acked', 'withdrawn', 'expired']);
+function resolvedRank(q) {
+  return RESOLVED_STATUS.has(q.status) ? 1 : 0;
+}
+
+/** Sort active-before-resolved, then high-severity first, then oldest (smallest asked_at)
+ *  first, then id. The resolved trail is the console's answer to "questions answered away
+ *  from here should still be visible" — it sorts below anything still awaiting an answer. */
 export function sortQuestions(questions) {
   return [...questions].sort(
     (a, b) =>
+      resolvedRank(a) - resolvedRank(b) ||
       sevRank(a.severity) - sevRank(b.severity) ||
       (a.asked_at ?? 0) - (b.asked_at ?? 0) ||
       String(a.id).localeCompare(String(b.id)),
   );
 }
 
-/** The display state of a card, from status + answer provenance (§9.7). */
+/** The display state of a card, from status + answer provenance (§9.7).
+ *  An `acked` question that carries an answer keeps its provenance ("answered at the
+ *  terminal") — a resolved trail entry the operator now sees instead of it vanishing. Only a
+ *  resolved question with NO answer (a bare ack, or expired) reads as plain "resolved". */
 export function cardState(q) {
   switch (q.status) {
     case 'withdrawn':
       return 'withdrawn'; // "XO resolved it"
-    case 'acked':
     case 'expired':
       return 'cleared';
+    case 'acked':
     case 'answered': {
       const by = (q.answer && q.answer.by) || '';
       if (by.startsWith('slack:')) return 'answered-slack';
       if (by.startsWith('terminal')) return 'answered-terminal';
-      if (by.startsWith('console:')) return 'answered-delivering';
       if (by.startsWith('flag:')) return 'answered-flag';
-      return 'answered';
+      // A console answer is "delivering" only until it is acked; once acked it is done.
+      if (by.startsWith('console:')) return q.status === 'acked' ? 'answered' : 'answered-delivering';
+      return q.status === 'acked' ? 'cleared' : 'answered';
     }
     default:
       return 'open';
@@ -88,6 +102,8 @@ export function stateLabel(q) {
       return `Flag XO candidate ${at}`;
     case 'answered':
       return `answered ${at}`;
+    case 'cleared':
+      return 'resolved';
     default:
       return 'open';
   }
