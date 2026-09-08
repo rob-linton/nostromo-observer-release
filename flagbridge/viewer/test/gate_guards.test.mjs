@@ -39,7 +39,7 @@ test('the overflow scan records WHICH regions it covered, by their body not thei
   assert.match(sel[1], /link: '#rosterlist'/, 'fleet link is the roster list, not its band');
   assert.match(sel[1], /drill: '#drillview \.panel-b'/, 'drill is the panel body');
   assert.match(gate, /regions\[name\] = root \? els\.filter\(\(e\) => root\.contains\(e\)\)\.length : 0/, 'counted from the SCANNED set, not from the DOM — the two differ once anything is hidden');
-  assert.match(gate, /selftest, regions \};/, 'and returned so the check can assert it');
+  assert.match(gate, /return \{[^{}]*\bregions\b[^{}]*\};/, 'the scan result returns `regions` so the check can assert it (robust to trailing fields like page_fit)');
 });
 
 test('a region the scan never reached fails the check instead of passing quietly', () => {

@@ -830,7 +830,7 @@ function accountsCascadeHtml(usage, ctl) {
                Number(active.seven_day && active.seven_day.utilization) || 0)
     : 0;
   const advise = active && activeUtil >= 90 && !autoswap
-    ? `<div class="acct-advise">! active ${Math.round(activeUtil)}% — near cap</div>`
+    ? `<div class="acct-advise" title="! active ${Math.round(activeUtil)}% — near cap">! active ${Math.round(activeUtil)}% — near cap</div>`
     : '';
   const rows = accounts
     .map((a) => {
@@ -2588,10 +2588,10 @@ function buildQmore(cards) {
   const rows = cards.map((c) => {
     const high = String(c.severity || '').toLowerCase() === 'high';
     const sevLabel = c.severity ? c.severity[0].toUpperCase() + c.severity.slice(1) : 'Routine';
-    return `<button type="button" class="qm-row" data-qexpand="${esc(String(c.id))}" title="Expand this question">` +
+    return `<button type="button" class="qm-row" title="Expand this question" data-qexpand="${esc(String(c.id))}">` +
       `<span class="shiptag">${esc(c.callsign || '—')}</span>` +
       `<span class="sev${high ? ' high' : ''}">${esc(sevLabel)}</span>` +
-      `<span class="qm-q">${esc(String(c.id))} · ${esc(c.question || '')}</span>` +
+      `<span class="qm-q" title="${esc(String(c.id) + ' · ' + (c.question || ''))}">${esc(String(c.id))} · ${esc(c.question || '')}</span>` +
       `<span class="age tnum">${esc(c.ageStr || '')}</span></button>`;
   }).join('');
   el.innerHTML = `<div class="qm-h">+${cards.length} more</div>${rows}`;
@@ -4091,7 +4091,7 @@ function renderSimpleZoom(host) {
       `<button class="sback" type="button" id="simplehome" title="Back to HOME (Esc twice)" aria-label="Back to HOME">◂ HOME</button>` +
       `<span class="sbrand">NOSTROMO</span>` +
       `<button class="sback szback" type="button" id="simplezback" title="Back to the grid (Esc)" aria-label="Back to the grid">◂ BACK</button>` +
-      `<span class="szoom-title${z.isXo ? ' xo' : ''}">${z.isXo ? 'XO · ' : 'CREW · '}${esc(z.label)}${z.isXo ? ' · interactive' : ' · read-only'}</span>` +
+      `<span class="szoom-title${z.isXo ? ' xo' : ''}" title="${esc((z.isXo ? 'XO · ' : 'CREW · ') + z.label + (z.isXo ? ' · interactive' : ' · read-only'))}">${z.isXo ? 'XO · ' : 'CREW · '}${esc(z.label)}${z.isXo ? ' · interactive' : ' · read-only'}</span>` +
     `</div>` +
     `<div class="szoom" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''}${z.isXo ? ' data-xo="1"' : ''}>` +
       termEl +
