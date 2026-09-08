@@ -89,6 +89,31 @@ FALSEY_STRINGS = {"", "false", "no", "0", "none", "null", "unresolved", "open", 
 RESOLVED_MARKERS = ("resolved", "cleared", "closed", "stand down", "stood down")
 CLEAN_VERDICT_MARKERS = ("violated 0", "0 violated", "ledger clean")
 
+# Severity-scaled age thresholds — harness v2 (2026-09-09). The old flat
+# NOSTROMO_ESCALATION_AGE_H gave a CRITICAL the same grace as a routine note; a
+# critical must block far sooner than a low. The base (env, default 4h) is the
+# "med" tier and the fallback for a row with no severity; the multiplier scales it:
+# critical=1h, high/major=2h, med=4h, minor/low=8h (at the default base). This is
+# the mechanical half of the close-or-block forcing function — the rewritten tick
+# treats a non-zero exit here as a HARD BLOCK on the operator surface.
+SEVERITY_BLOCK_MULT = {
+    "critical": 0.25, "crit": 0.25,
+    "high": 0.5, "major": 0.5,
+    "med": 1.0, "medium": 1.0, "moderate": 1.0,
+    "minor": 2.0, "low": 2.0, "info": 2.0,
+}
+
+
+def _severity(row) -> str:
+    """Normalised severity of an escalation row; '' if none (→ base/med tier)."""
+    s = _norm(_s_get(row, "severity") or _s_get(row, "sev"))
+    return s.split()[0] if s else ""
+
+
+def _sev_threshold(row, base_h) -> float:
+    """Age (hours) past which THIS row counts as unattended, scaled by severity."""
+    return base_h * SEVERITY_BLOCK_MULT.get(_severity(row), 1.0)
+
 
 def _norm(text) -> str:
     """Lowercase; `_` and `-` become spaces; runs of whitespace collapse.
@@ -428,11 +453,14 @@ def analyze(path: pathlib.Path):
         age_h = f["age_h"]
         if age_h is None:
             continue  # undateable: cannot prove it is past threshold; counted below
-        if age_h <= hours:
+        thr_h = _sev_threshold(f["row"], hours)
+        if age_h <= thr_h:
             n_open_young += 1
             continue
         findings.append({
             "ts": f["ts_raw"] or "(no ts)",
+            "severity": _severity(f["row"]) or "(none)",
+            "threshold_h": round(thr_h, 2),
             # `id` for the finding shape, so the operator sees WHICH finding is aging
             # rather than four identical "(no label)/(no reason)" lines. `label` is the
             # "which row is this" column, and it is also the field the lifecycle proof
@@ -499,8 +527,8 @@ def main() -> None:
             if name not in uniq:
                 uniq.append(name)
         names = ", ".join(uniq[:3]) + (f" +{len(uniq) - 3} more" if len(uniq) > 3 else "")
-        detail = (f"{len(findings)} of {checked} escalation rows sit unresolved past {hours}h "
-                  f"(oldest {oldest}h): {names}{tail}")
+        detail = (f"{len(findings)} of {checked} escalations past their severity age threshold "
+                  f"(base {hours}h; crit~{hours*0.25:g}h/high~{hours*0.5:g}h; oldest {oldest}h): {names}{tail}")
     else:
         detail = (f"All {checked} escalation rows are resolved or newer than {hours}h "
                   f"({result['n_resolved']} resolved, {result['n_open_young']} open but recent{tail})")
