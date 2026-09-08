@@ -177,7 +177,9 @@ def repo_root() -> pathlib.Path:
 # made five of ten instruments go vacuous purely because of the cwd, which is
 # indistinguishable from a subject that genuinely dried up. That ambiguity
 # defeats the whole point, so resolution is now explicit AND printed.
-CONTROLLER_REPORTS_DEFAULT = None  # removed hardcoded /home/<user> default (see _resolve_reports)
+CONTROLLER_REPORTS_DEFAULT = (
+    "/home/reviewer/src/nostromo-observer/reports/orchestrator"
+)
 
 _REPORTS_CACHE: tuple | None = None
 
@@ -192,22 +194,25 @@ def _resolve_reports() -> tuple:
     if env:
         resolved = (pathlib.Path(env), "env NOSTROMO_REPORTS_DIR")
     else:
-        # login-agnostic: an explicit controller-reports env, else THIS clone's own
-        # reports/orchestrator. is_dir() is GUARDED so an unreadable path (e.g. a
-        # stale hardcoded /home/<other-user> default) degrades to the fallback
-        # instead of raising PermissionError and killing every lib-based instrument.
-        ctl_env = os.environ.get("NOSTROMO_CONTROLLER_REPORTS")
-        ctl = pathlib.Path(ctl_env) if ctl_env else None
+        ctl = pathlib.Path(
+            os.environ.get("NOSTROMO_CONTROLLER_REPORTS", CONTROLLER_REPORTS_DEFAULT)
+        )
+        # is_dir() RAISES (not returns False) when the path EXISTS but is
+        # unreadable — e.g. the hardcoded operator2 clone as seen from a
+        # different unix user (PermissionError). An unguarded raise here crashed
+        # EVERY instrument to vacuous on this clone (cva1 fossil, confirmed by the
+        # 2026-09-08 adversary panel), so a real controller dir that is simply
+        # another user's must fall through to the local clone, never crash.
         try:
-            ctl_ok = ctl is not None and ctl.is_dir()
+            ctl_ok = ctl.is_dir()
         except OSError:
             ctl_ok = False
         if ctl_ok:
-            resolved = (ctl, "env NOSTROMO_CONTROLLER_REPORTS")
+            resolved = (ctl, "controller repo (default)")
         else:
             resolved = (
                 repo_root() / "reports" / "orchestrator",
-                "this clone (repo_root)",
+                "local clone fallback (controller repo not present/readable)",
             )
     _REPORTS_CACHE = resolved
     return resolved
@@ -243,6 +248,11 @@ def master_plan_path() -> pathlib.Path:
     env = os.environ.get("NOSTROMO_MASTER_PLAN")
     if env:
         return pathlib.Path(env)
+    # Was hardcoded to a /home/reviewer clone — unreadable from any other unix
+    # user, so I1 (idle-vs-open-work) + I19 read a foreign path and went vacuous
+    # (checked=0) on every non-operator2 clone. Resolve to THIS controller
+    # repo's MASTER_PLAN.md, same as the reports-dir resolver ladder. (adversary
+    # panel wychvxj1w 2026-09-09 confirmed the DIRECTIVE-#1 guard was blind here.)
     return repo_root() / "MASTER_PLAN.md"
 
 
