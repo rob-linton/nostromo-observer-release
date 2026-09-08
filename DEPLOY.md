@@ -516,10 +516,19 @@ the beat must not be derived from `FLAG_BRIDGE_MCP_URL`'s origin.
 The unit runs `User=flagxo`, `ExecStart=/usr/local/bin/nostromo-flagxo`,
 `EnvironmentFile=/home/reviewer/.nostromo-flagxo.env` (no `-`: a missing file fails the
 unit), `After=/Wants=nostromo-flagbridge`, `MemoryHigh=1500M` / `MemoryMax=2G` (+ the
-driver's `FLAGBRIDGE_PSI_SHED` shed), `NoNewPrivileges`, `ProtectSystem=strict`,
-`PrivateTmp`. `ProtectHome` is deliberately NOT set — `claude` must write `~/.claude`;
-the doctrine home (`~/nostromo-flag`, read-only except `reports/`) is enforced by file
-perms.
+driver's `FLAGBRIDGE_PSI_SHED` shed), `NoNewPrivileges`, `ProtectSystem=strict`
+**paired with `ReadWritePaths=/home/reviewer`**, `PrivateTmp`. The `ReadWritePaths` is
+load-bearing, **not** optional: `ProtectSystem=strict` mounts the whole filesystem
+read-only except the listed paths, and the flagxo login writes throughout its home — the
+driver's `~/nostromo-flag/reports` (hub-audit, `FLEET_STATUS.md`, `FLEET_PLAN.md`) and the
+spawned `claude`'s `~/.claude` **and `~/.claude.json`** (a `$HOME` file, so a per-subdir
+allow-list would miss it). Without the carve-out every write is `EROFS` and
+`Restart=on-failure` crash-loops, and this tier — whose only enable path is the unit
+(in-process spawn is hard-gated off) — never boots. The whole home is the narrowest
+correct scope for a dedicated login; the rest of the OS stays read-only.
+`ProtectHome` is deliberately NOT set — `claude` must write `~/.claude`; the doctrine home
+(`~/nostromo-flag`, read-only except `reports/`) is enforced by file perms, which the
+`ReadWritePaths` carve-out does not weaken.
 
 **OS confinement is the real boundary (MASTER_PLAN §5 line 452).**
 `.claude/settings.json`'s deny list binds only when `claude` runs **without**

@@ -26,12 +26,24 @@ RestartSec=5
 MemoryHigh=1500M
 MemoryMax=2G
 
-# Confinement (defense in depth on the OS login separation + the FS-level read-only
-# runtime home). ProtectHome is NOT set: `claude` legitimately writes ~/.claude; the
-# runtime doctrine home (~/nostromo-flag, read-only except reports/) is enforced by file
-# perms, so a compromised session still cannot tamper with its own doctrine.
+# Confinement (defense in depth on the OS login separation + the file-perm read-only doctrine
+# home). ProtectHome is NOT set: `claude` legitimately writes ~/.claude; the runtime doctrine
+# home (~/nostromo-flag, read-only except reports/) is enforced by FILE PERMS, so a compromised
+# session still cannot tamper with its own doctrine.
 NoNewPrivileges=yes
 ProtectSystem=strict
+# ProtectSystem=strict mounts the WHOLE filesystem read-only except the paths listed here — so the
+# flagxo login's home MUST be carved out or EVERY write is EROFS and Restart=on-failure crash-loops
+# (and this tier's only enable path — in-process spawn is hard-gated off in server.rs — never
+# boots). The writes: the driver's reports (FLAGBRIDGE_FLAGXO_HOME/reports, default
+# /home/reviewer/nostromo-flag/reports — hub-audit/, FLEET_STATUS.md, FLEET_PLAN.md; see
+# flagbridge/src/flagxo/mod.rs write_row/write_fleet_status + bin/nostromo-flagxo.rs) AND the
+# spawned `claude`'s state (~/.nostromo-review-agent, ~/.claude.json, and other $HOME dotfiles — the driver sets
+# no CLAUDE_CONFIG_DIR). The WHOLE home is the narrowest CORRECT scope: a per-subdir list would
+# miss ~/.claude.json (a $HOME file, not under ~/.nostromo-review-agent). flagxo is a dedicated login, so this is
+# not a widening — the rest of the OS (/usr /etc /var /home/reviewer …) stays read-only. If you point
+# FLAGBRIDGE_FLAGXO_HOME outside /home/flagxo, add that path here as well.
+ReadWritePaths=/home/reviewer
 PrivateTmp=yes
 
 [Install]
