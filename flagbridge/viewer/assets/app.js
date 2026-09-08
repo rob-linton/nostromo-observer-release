@@ -756,6 +756,7 @@ function accountsCtl(ship) {
 // scope gate. Success shows in #ctlnote and the panel reflects the change on the next poll; the
 // account uuid is never sent — ACTIVATE carries only the label the operator sees and confirmed.
 async function onAccountControlClick(e) {
+  if (e.target.closest && e.target.closest('#consolehome')) return; // the console home has its OWN scoped handler
   const actBtn = e.target.closest('[data-usage-activate]');
   const swBtn = e.target.closest('[data-usage-autoswap]');
   if (!actBtn && !swBtn) return;
@@ -3376,6 +3377,8 @@ function leaveSimpleZoom() {
 // reachable (HOME + GLANCE here, the rail elsewhere). The zoom stream machinery (zoomStream /
 // openZoomSocket / makeSimpleTerm) is shared with the SIMPLE zoom; only one view streams at a time.
 let consoleSel = null; // { ship, pane } the home is showing; null = auto-pick the top-ranked XO
+let consoleScope = 'view'; // the shown ship's console scope (set by buildConsolePassthrough)
+let consoleAcctOpen = false; // the ACCOUNTS drawer's open state (persists across the 2 s poll)
 // MODEL + EFFORT choices for the console home (operator: "change the MODEL and the EFFORT from the
 // console"). Sent as `/model <arg>` / `/effort <arg>` slash-commands over the SAME passthrough — no
 // new seam. The model display→arg map MIRRORS the fleet's canonical one (term _knownModelIds /
@@ -3437,7 +3440,9 @@ function consoleHomeHtml(ranked, z) {
         (alt ? `<span class="alt">${esc(alt)}${xos.length > 6 ? ' · +' + (xos.length - 6) : ''}</span>` : '') +
       `</button>` +
       `<span class="chome-spacer"></span>` +
-      `<span class="chome-usage" id="chomeusage"></span>` +
+      `<button class="chome-usage" id="chomeaccts" type="button" aria-haspopup="true" aria-expanded="false" title="Accounts — per-account 5h/weekly usage + swap the active account">` +
+        `<span class="chome-usagebars" id="chomeusage"></span><span class="chome-acctcaret" aria-hidden="true"></span></button>` +
+      `<div class="chome-acctdrawer" id="chomeacctdrawer" hidden></div>` +
       `<button class="chome-glance" id="chomeglance" type="button" title="The 3-mode ALL / XOs / ZOOM glance (belayed from the landing)">▤ GLANCE</button>` +
       `<button class="chome-homebtn" id="chomehome" type="button" title="The fleet wall — every ship in the overview">◂ HOME</button>` +
     `</div>` +
@@ -3460,7 +3465,61 @@ function updateConsoleBanner(ranked, z) {
     live.textContent = (ok ? '● LIVE' : '○ offline') + host;
     live.className = 'live' + (ok ? '' : ' off');
   }
+  if (consoleAcctOpen) renderConsoleAccounts(z); // keep the open ACCOUNTS drawer fresh each poll
 }
+// The console-home ACCOUNTS drawer (addendum, operator 2026-09-08) — reuses accountsCascadeHtml (the
+// drill-in panel) for the CURRENT ship, wired to the SAME /api/ships/:id/usage/{swap,autoswap}
+// endpoints (PR1/PR2). Honors /account-usage: tokens NEVER cross the wire (labels + %/resets only),
+// the ship's broker does the mkdir-locked hot-swap, manual swap is the default, and the AUTO-reverts-
+// on-restart caveat is shown. Controls are live when consoleScope is control/xo; each is confirmed
+// (the console home is no-arm, and an account swap is a deliberate confirmed action, not a keystroke).
+function renderConsoleAccounts(z) {
+  const drawer = document.getElementById('chomeacctdrawer');
+  const btn = document.getElementById('chomeaccts');
+  if (!drawer) return;
+  drawer.hidden = !consoleAcctOpen;
+  if (btn) btn.setAttribute('aria-expanded', consoleAcctOpen ? 'true' : 'false');
+  if (!consoleAcctOpen) return;
+  const s = (lastRanked || []).find((x) => x.instance_id === z.ship);
+  const usage = (s && s.usage) || null;
+  const canControl = !settings.console.globalReadOnly && (consoleScope === 'control' || consoleScope === 'xo');
+  drawer.innerHTML = accountsCascadeHtml(usage, { canControl, armed: true }) + `<div class="chome-acctnote" id="chomeacctnote"></div>`;
+}
+// The ACCOUNTS controls INSIDE the console home. The drill-in's onAccountControlClick keys on
+// selectedShip/lastShipDetail — a different ship — so it is made to IGNORE #consolehome clicks and
+// this scoped handler drives the SHOWN ship instead. No credential ever leaves the browser: ACTIVATE
+// sends only the label the operator confirmed; the ship's broker performs the local hot-swap.
+async function onConsoleAccountControlClick(e) {
+  if (!e.target.closest || !e.target.closest('#consolehome')) return;
+  const actBtn = e.target.closest('[data-usage-activate]');
+  const swBtn = e.target.closest('[data-usage-autoswap]');
+  if (!actBtn && !swBtn) return;
+  const z = consoleResolve(lastRanked || []);
+  if (!z) return;
+  const note = document.getElementById('chomeacctnote');
+  const setMsg = (m, isErr) => { if (note) { note.textContent = m; note.className = isErr ? 'err' : ''; } };
+  const canControl = !settings.console.globalReadOnly && (consoleScope === 'control' || consoleScope === 'xo');
+  if (!canControl) { setMsg('view-scope: this console cannot control this ship', true); return; }
+  if (actBtn) {
+    const label = actBtn.dataset.usageActivate;
+    if (!window.confirm(`Activate "${label}" on ${z.shipLabel}?\n\nThe ship switches its active Claude login to this account; in-flight work continues on the new account. No credential leaves your browser — only the label is sent, and the ship's broker does the local hot-swap.`)) { setMsg('activate cancelled'); return; }
+    actBtn.disabled = true;
+    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/usage/swap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ label }) });
+    if (failed(res)) { setMsg(`activate refused: ${(res && res.error) || failText(res)}`, true); actBtn.disabled = false; return; }
+    setMsg(`✓ activating "${label}" — the panel updates on the next poll`);
+  } else {
+    const enable = swBtn.dataset.usageAutoswap === '1';
+    const msg = enable
+      ? `Turn auto-swap ON for ${z.shipLabel}?\n\nThe ship swaps accounts automatically when one nears its cap.\nNote: this reverts to MANUAL if the ship's broker restarts.`
+      : `Turn auto-swap OFF (MANUAL) for ${z.shipLabel}?\n\nAccounts change only when you ACTIVATE one.`;
+    if (!window.confirm(msg)) { setMsg('auto-swap change cancelled'); return; }
+    swBtn.disabled = true;
+    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/usage/autoswap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: enable }) });
+    if (failed(res)) { setMsg(`auto-swap refused: ${(res && res.error) || failText(res)}`, true); swBtn.disabled = false; return; }
+    setMsg(`✓ auto-swap ${enable ? 'ON' : 'OFF'} — the panel updates on the next poll`);
+  }
+}
+document.addEventListener('click', onConsoleAccountControlClick);
 // Poll-SAFE: rebuild only when the selected (ship,pane) changes — otherwise just refresh the banner,
 // so the 2 s poll never tears the live term down (mirrors renderSimpleZoom's mount guard).
 function renderConsoleHome(ranked) {
@@ -3481,6 +3540,7 @@ function renderConsoleHome(ranked) {
   const cur = host.querySelector('.szoom');
   if (cur && cur.dataset.ship === z.ship && cur.dataset.pane === z.pane) { updateConsoleBanner(ranked, z); return; }
   unmountZoomStream();
+  consoleScope = 'view'; // unknown until buildConsolePassthrough re-fetches — never show control buttons for the wrong ship
   host.innerHTML = consoleHomeHtml(ranked, z);
   mountConsoleTerm(host, z);
   updateConsoleBanner(ranked, z);
@@ -3514,8 +3574,10 @@ async function buildConsolePassthrough(el, z, termEl) {
   el.innerHTML = '<span class="szoom-note">checking control scope…</span>';
   const ship = await api(`/api/ships/${encodeURIComponent(z.ship)}`);
   if (!zoomStream || zoomStream.ship !== z.ship || zoomStream.pane !== z.pane) return; // switched away while awaiting
-  if (failed(ship)) { el.className = 'szoom-ctl chome-ctl viewonly'; el.innerHTML = `🔒 control unavailable: ${esc((ship && ship.error) || failText(ship))}`; return; }
+  if (failed(ship)) { el.className = 'szoom-ctl chome-ctl viewonly'; el.innerHTML = `🔒 control unavailable: ${esc((ship && ship.error) || failText(ship))}`; consoleScope = 'view'; renderConsoleAccounts(z); return; }
   const scope = ship.scope || 'view';
+  consoleScope = scope; // the ACCOUNTS drawer's controls gate on this (control/xo → live, else display-only)
+  renderConsoleAccounts(z); // scope is now known — (re)render the accounts drawer live-or-read-only
   if (scope === 'view') {
     el.className = 'szoom-ctl chome-ctl viewonly';
     el.innerHTML = '🔒 VIEW — this console is paired for VIEW only (no control on this ship). Scroll the term to read back.';
@@ -3607,6 +3669,7 @@ document.addEventListener('click', (ev) => {
   if (t.closest('#chomehome')) { ev.preventDefault(); setView('home'); return; }
   if (t.closest('#chomeglance')) { ev.preventDefault(); setView('simple'); return; }
   if (t.closest('#chomeswitch')) { ev.preventDefault(); consoleCycle(); return; }
+  if (t.closest('#chomeaccts')) { ev.preventDefault(); consoleAcctOpen = !consoleAcctOpen; renderConsoleAccounts(consoleResolve(lastRanked || [])); return; }
 });
 // The interactive XO input row — the SAME contract as the drill-in control panel (`/input` +
 // `/control`, arm gate, XO second-arm confirm), scoped to this one XO pane. Scope is confirmed

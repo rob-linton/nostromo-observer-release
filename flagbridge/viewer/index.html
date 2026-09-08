@@ -340,7 +340,7 @@
     body[data-view="console"] #lcars-rail,
     body[data-view="console"] #lcars-foot,
     body[data-view="console"] footer.credit{display:none}
-    .chome-banner{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:8px 14px;border-bottom:2px solid var(--accent);background:var(--surface-raised)}
+    .chome-banner{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:8px 14px;border-bottom:2px solid var(--accent);background:var(--surface-raised);position:relative}
     .chome-brand{font-weight:700;letter-spacing:.14em;font-size:16px;color:var(--text-primary);display:inline-flex;align-items:center}
     /* CSS-DRAWN brand mark (a bordered square with an inner fill) — NOT a glyph: the white-square-
        containing-black-small-square codepoint is outside every declared @font-face unicode-range, so
@@ -356,7 +356,16 @@
     .chome-switch .alt{color:var(--text-tertiary);font-size:11px;margin-left:4px;max-width:38vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     [data-theme="lcars"] .chome-switch,[data-theme="lcars"] .chome-switch .alt{font-family:var(--font-body)}
     .chome-spacer{flex:1 1 auto}
-    .chome-usage{display:inline-flex;align-items:center;gap:10px}
+    /* the usage bar is a BUTTON that opens the full ACCOUNTS drawer (per-account 5h/wk + swap) */
+    .chome-usage{display:inline-flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--edge);border-radius:var(--radius-pill,999px);padding:4px 12px;cursor:pointer;color:var(--text-secondary);font:inherit}
+    .chome-usage:hover{border-color:#4fd0e0}
+    /* CSS-DRAWN down caret (a border triangle) — NOT a glyph: the down-triangle codepoint is outside
+       every @font-face unicode-range (test #33), so it is drawn with borders. */
+    .chome-acctcaret{display:inline-block;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid var(--text-tertiary)}
+    .chome-acctdrawer{position:absolute;top:calc(100% + 4px);right:96px;z-index:210;min-width:320px;max-width:460px;max-height:72vh;overflow:auto;background:var(--surface);border:1px solid #4fd0e0;border-radius:6px;box-shadow:0 8px 28px rgba(0,0,0,.6);padding:8px 10px}
+    .chome-acctdrawer[hidden]{display:none}
+    .chome-acctnote{font-size:11px;color:var(--text-tertiary);padding:4px 2px 0}
+    .chome-acctnote.err{color:#e05561}
     .chome-glance,.chome-homebtn{background:var(--surface);border:1px solid var(--edge);color:var(--text-secondary);border-radius:4px;font:inherit;font-size:11px;letter-spacing:.06em;padding:5px 12px;cursor:pointer}
     .chome-glance:hover,.chome-homebtn:hover{border-color:var(--edge-bright);color:var(--text-primary)}
     [data-theme="lcars"] .chome-glance,[data-theme="lcars"] .chome-homebtn{border:none;border-radius:var(--radius-pill,999px);font-family:var(--font-body)}

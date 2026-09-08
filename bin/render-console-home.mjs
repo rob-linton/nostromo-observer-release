@@ -52,6 +52,22 @@ async function main() {
   mkdirSync(OUT, { recursive: true });
   if (!existsSync(DEBUG_BIN)) throw new Error(`no debug console at ${DEBUG_BIN}`);
   const payloads = eval('(' + extractFn(readFileSync(GATE, 'utf8'), 'syntheticFleet').replace(/^function syntheticFleet/, 'function') + ')')('populated');
+  // Inject synthetic per-ship USAGE (the fixture omits it) so the minimal 5h/wk bar + the ACCOUNTS
+  // drawer show content. Shape mirrors the bridge's derive_usage AccountUsageView (label + windows +
+  // state + auto_enabled; NO token material — tokens never cross the wire, /account-usage invariant).
+  const nowMs = Date.now();
+  const acct = (label, active, five, week, state, enabled) => ({
+    label, is_active: active, auto_enabled: enabled, state, subscription_type: 'max', updated_at_ms: nowMs,
+    five_hour: { utilization: five, resets_at_ms: nowMs + 2 * 3600e3 },
+    seven_day: { utilization: week, resets_at_ms: nowMs + 3 * 86400e3 },
+  });
+  const usage = { autoswap: false, accounts: [
+    acct('memberdde478d@example.invalid', true, 41, 63, 'fresh', true),
+    acct('memberc3c6b66@example.invalid', false, 12, 28, 'fresh', true),
+    acct('member8ddb394@example.invalid', false, 0, 0, 'fresh', false),
+  ] };
+  for (const s of payloads.fleet.ships) s.usage = usage;
+  if (payloads.ship) payloads.ship.usage = usage;
 
   const cons = new PrivateConsole(join(tmpdir(), 'console-home-dir'), DEBUG_BIN);
   await cons.start();
@@ -99,6 +115,14 @@ async function main() {
   await sleep(900);
   await shot('proposed-home-LIVE.png', '#consolehome');
   console.log('captured console-home landing → proposed-home-LIVE.png');
+
+  // Open the ACCOUNTS drawer (per-account 5h/wk + ACTIVATE swap + AUTO/MANUAL) and capture it.
+  await ev(`(()=>{const b=document.getElementById('chomeaccts'); if(b) b.click(); return !!b;})()`);
+  for (let i = 0; i < 40; i++) { if (await ev(`!!document.querySelector('#chomeacctdrawer:not([hidden]) .acct-row')`)) break; await sleep(150); }
+  await sleep(400);
+  await shot('proposed-home-ACCOUNTS.png', '#consolehome');
+  console.log('captured ACCOUNTS drawer → proposed-home-ACCOUNTS.png');
+  await ev(`(()=>{const b=document.getElementById('chomeaccts'); if(b) b.click(); return true;})()`); // close
 
   // Prove the belayed GLANCE (3-mode grid) is still reachable from the home.
   await ev(`(()=>{const b=document.getElementById('chomeglance'); if(b) b.click(); return !!b;})()`);

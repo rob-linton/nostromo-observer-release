@@ -1384,3 +1384,23 @@ test('console home: MODEL + EFFORT are changeable from the console (PR-C, /model
   // the current model is surfaced as the MODEL placeholder (read from the pane, not invented)
   assert.match(pass, /z\.p && z\.p\.model/, 'the current model is read from the pane and shown');
 });
+
+test('console home: ACCOUNTS show + swap (addendum) — reuses PR1/PR2 usage, tokens never cross the wire', () => {
+  // a banner ACCOUNTS toggle + a drawer that reuses the drill-in accountsCascadeHtml panel
+  assert.ok(/id="chomeaccts"/.test(app) && /id="chomeacctdrawer"/.test(app), 'a banner ACCOUNTS toggle + a drawer');
+  const rca = sliceFn(app, 'function renderConsoleAccounts');
+  assert.ok(/accountsCascadeHtml\(usage, \{ canControl, armed: true \}\)/.test(rca), 'the drawer reuses the accountsCascadeHtml panel');
+  assert.match(app, /if \(t\.closest\('#chomeaccts'\)\)[\s\S]{0,120}consoleAcctOpen = !consoleAcctOpen/, 'the ACCOUNTS button toggles the drawer');
+  // a CONSOLE-SCOPED control handler drives the SHOWN ship (not the drill-in selectedShip)
+  const cac = sliceFn(app, 'async function onConsoleAccountControlClick');
+  assert.ok(cac, 'a console-scoped account control handler exists');
+  assert.match(cac, /\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/usage\/swap/, 'ACTIVATE swaps the SHOWN ship via /usage/swap (PR2 endpoint)');
+  assert.match(cac, /\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/usage\/autoswap/, 'AUTO/MANUAL via /usage/autoswap');
+  assert.ok(/body: JSON\.stringify\(\{ label \}\)/.test(cac), 'ACTIVATE sends only the LABEL — no credential/token/uuid crosses the wire');
+  assert.ok(/window\.confirm/.test(cac), 'a deliberate confirm gates the swap');
+  // the drill-in handler must IGNORE console-home clicks (else it swaps the wrong ship)
+  const oacc = sliceFn(app, 'async function onAccountControlClick');
+  assert.match(oacc, /closest\('#consolehome'\)\) return/, 'the drill-in account handler ignores #consolehome (no wrong-ship swap)');
+  // scope is resolved fresh and never assumed control for a new ship
+  assert.match(app, /consoleScope = 'view'; \/\/ unknown until buildConsolePassthrough re-fetches/, 'scope resets to view on a ship switch until re-fetched');
+});
