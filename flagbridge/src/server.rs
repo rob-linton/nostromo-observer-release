@@ -1697,6 +1697,9 @@ impl FleetManager {
                 InputOpts {
                     press_enter,
                     submit: press_enter,
+                    // Forward the operator's confirm to the ship — the console gate above is
+                    // satisfied, but the SHIP re-runs the XO-confirm gate and refuses without it.
+                    confirm,
                 },
             )
             .await
@@ -1705,11 +1708,14 @@ impl FleetManager {
 
     /// Send a named control key (`C-c`/`C-d`/`esc`/`enter`) to a pane on a docked ship.
     /// Same scope gate as [`Self::send_input`]; the console stamps its own audit origin.
+    /// `confirm` is the operator's second-arm XO confirm — forwarded to the ship so a named
+    /// key into a controller pane is not refused `xo-confirm-required` where a char succeeds.
     pub async fn send_control(
         &self,
         id: &str,
         pane_id: &str,
         key: ControlKey,
+        confirm: bool,
     ) -> Result<(), String> {
         let adapter = {
             let ship = self.ships.get(id).ok_or("ship not docked")?;
@@ -1728,7 +1734,7 @@ impl FleetManager {
         };
         let pane = PaneRef::new(id, pane_id);
         adapter
-            .control(&pane, key, origin)
+            .control(&pane, key, origin, confirm)
             .await
             .map_err(|r| r.to_string())
     }
@@ -3319,20 +3325,47 @@ fn abort_ship_tasks(ship: &Arc<Mutex<ShipState>>) {
     }
 }
 
-async fn index() -> Response {
-    serve_asset("index.html")
+async fn index(headers: HeaderMap) -> Response {
+    serve_asset("index.html", &headers)
 }
 
-async fn asset(Path(path): Path<String>) -> Response {
-    serve_asset(&format!("assets/{path}"))
+async fn asset(Path(path): Path<String>, headers: HeaderMap) -> Response {
+    serve_asset(&format!("assets/{path}"), &headers)
 }
 
-fn serve_asset(path: &str) -> Response {
+fn serve_asset(path: &str, headers: &HeaderMap) -> Response {
     match Assets::get(path) {
         Some(content) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
+            // CACHE-BUST (the reported live bug): the viewer assets are referenced BARE and
+            // unversioned (`assets/app.js`), and were served with NO cache headers — so a
+            // RETURNING browser kept running a STALE cached app.js across deploys. That old
+            // app.js sent `confirm:false`, and the console's XO gate correctly refused it, so
+            // the operator's XO typing was rejected until a manual hard-refresh. `no-cache`
+            // forces the browser to revalidate on every load; the content ETag makes that a
+            // cheap 304 when unchanged, so EVERY deploy reaches returning browsers at once.
+            const CACHE: &str = "no-cache, must-revalidate";
+            let etag = format!("\"{}\"", hex::encode(content.metadata.sha256_hash()));
+            let unchanged = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|inm| inm == etag);
+            if unchanged {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::ETAG, etag.as_str()),
+                        (header::CACHE_CONTROL, CACHE),
+                    ],
+                )
+                    .into_response();
+            }
             (
-                [(header::CONTENT_TYPE, mime.as_ref())],
+                [
+                    (header::CONTENT_TYPE, mime.as_ref()),
+                    (header::CACHE_CONTROL, CACHE),
+                    (header::ETAG, etag.as_str()),
+                ],
                 content.data.into_owned(),
             )
                 .into_response()
@@ -3346,7 +3379,10 @@ fn serve_asset(path: &str) -> Response {
 /// stripped by bouncing to a clean `/login` (keeping `reason=expired`), so the login
 /// page's own `next` handling can only ever see a value the server already vetted —
 /// a crafted `/login?next=/%09/evil.com` never reaches the client regex.
-async fn login_page(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+async fn login_page(
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(next) = q.get("next") {
         if sanitize_next(Some(next)) != *next {
             let clean = if q.get("reason").map(String::as_str) == Some("expired") {
@@ -3357,7 +3393,7 @@ async fn login_page(Query(q): Query<std::collections::HashMap<String, String>>) 
             return Redirect::to(clean).into_response();
         }
     }
-    serve_asset("login.html")
+    serve_asset("login.html", &headers)
 }
 
 #[derive(serde::Deserialize)]
@@ -3574,6 +3610,9 @@ struct ShipControlBody {
     pane_id: String,
     /// `C-c` | `C-d` | `esc` | `enter` (the broker's frozen control-key set).
     key: String,
+    /// The operator's second-arm XO confirm, forwarded to the ship (parity with `/input`).
+    #[serde(default)]
+    confirm: bool,
 }
 
 async fn api_ship_control(
@@ -3584,7 +3623,11 @@ async fn api_ship_control(
     let Some(key) = parse_control_key(&body.key) else {
         return json_err(StatusCode::BAD_REQUEST, "unknown control key");
     };
-    match state.manager.send_control(&id, &body.pane_id, key).await {
+    match state
+        .manager
+        .send_control(&id, &body.pane_id, key, body.confirm)
+        .await
+    {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => manager_err(e, StatusCode::BAD_REQUEST),
     }
@@ -4080,6 +4123,47 @@ mod tests {
         assert!(
             attention_of(&clean).is_empty(),
             "a healthy ship raises no attention — the count is real, not a constant"
+        );
+    }
+
+    // The reported live bug: a returning browser ran a STALE cached app.js (pre-confirm:true)
+    // because the viewer assets were served with NO cache headers and referenced unversioned.
+    // Every viewer asset must now carry `no-cache` + a content ETag so a deploy reaches a
+    // returning browser at once, with a cheap 304 when unchanged.
+    #[test]
+    fn viewer_assets_are_no_cache_with_an_etag_so_deploys_reach_returning_browsers() {
+        use super::{header, serve_asset};
+        use axum::http::HeaderMap;
+        let resp = serve_asset("index.html", &HeaderMap::new());
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cc = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            cc.contains("no-cache"),
+            "a bare-referenced asset must be no-cache, or a stale build persists in the browser: {cc:?}"
+        );
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !etag.is_empty(),
+            "the asset carries a content ETag for revalidation"
+        );
+
+        // A conditional request with the matching ETag revalidates cheaply to 304.
+        let mut inm = HeaderMap::new();
+        inm.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp2 = serve_asset("index.html", &inm);
+        assert_eq!(
+            resp2.status(),
+            StatusCode::NOT_MODIFIED,
+            "an unchanged asset revalidates to 304, not a full re-serve"
         );
     }
 

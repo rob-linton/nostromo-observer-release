@@ -21,7 +21,7 @@ use flagbridge::server::{DockRequest, FleetManager};
 
 const IID: &str = "iid-RIPLEY-01";
 
-type Recorded = Arc<Mutex<Vec<(String, String)>>>; // (pane_id, text)
+type Recorded = Arc<Mutex<Vec<(String, String, bool)>>>; // (pane_id, text-or-key, confirm)
 
 async fn ship_ws(up: WebSocketUpgrade) -> Response {
     up.on_upgrade(|mut socket: WebSocket| async move {
@@ -48,7 +48,31 @@ async fn pane_input(
         .and_then(|t| t.as_str())
         .unwrap_or("")
         .to_string();
-    rec.lock().unwrap().push((pane_id, text));
+    // The ship records the `confirm` the console forwarded — dropping it was the reported
+    // XO-typing-refused bug (the console gate passed but the ship never saw the confirm).
+    let confirm = body
+        .get("confirm")
+        .and_then(|c| c.as_bool())
+        .unwrap_or(false);
+    rec.lock().unwrap().push((pane_id, text, confirm));
+    Json(json!({ "ok": true }))
+}
+
+async fn pane_control(
+    State(rec): State<Recorded>,
+    Path(pane_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let key = body
+        .get("key")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    let confirm = body
+        .get("confirm")
+        .and_then(|c| c.as_bool())
+        .unwrap_or(false);
+    rec.lock().unwrap().push((pane_id, key, confirm));
     Json(json!({ "ok": true }))
 }
 
@@ -77,6 +101,7 @@ async fn spawn_ship(scope: &'static str) -> (String, Recorded) {
         .route("/api/identity", get(ship_identity))
         .route("/ws", get(ship_ws))
         .route("/api/panes/:id/input", post(pane_input))
+        .route("/api/panes/:id/control", post(pane_control))
         .with_state(rec.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -128,7 +153,10 @@ async fn control_scope_console_input_reaches_the_ship() {
         .await
         .expect("control input accepted");
     let got = rec.lock().unwrap().clone();
-    assert_eq!(got, vec![("p-w1".to_string(), "run the tests".to_string())]);
+    assert_eq!(
+        got,
+        vec![("p-w1".to_string(), "run the tests".to_string(), false)]
+    );
 
     // The exposed scope reads `control` so the UI shows the arm-to-type panel.
     assert_eq!(mgr.ship_detail(IID).unwrap()["scope"], "control");
@@ -150,13 +178,45 @@ async fn typing_into_the_xo_needs_the_second_arm_confirm() {
     assert_eq!(err, "xo-confirm-required");
     assert!(rec.lock().unwrap().is_empty(), "nothing sent to the ship");
 
-    // With the confirm, it goes through.
+    // With the confirm, it goes through AND the confirm is FORWARDED to the ship — the fix.
+    // Before it, the console gate passed but `adapter.input` dropped `confirm`, so the ship's
+    // own XO-confirm gate refused the operator's typing even though they had confirmed.
     mgr.send_input(IID, "p-xo", "/compact", true, true)
         .await
         .expect("confirmed XO input accepted");
     assert_eq!(
         rec.lock().unwrap().clone(),
-        vec![("p-xo".to_string(), "/compact".to_string())]
+        vec![("p-xo".to_string(), "/compact".to_string(), true)],
+        "the operator's confirm must reach the ship, or its XO-confirm gate refuses the write"
+    );
+}
+
+#[tokio::test]
+async fn a_named_key_into_the_xo_forwards_the_confirm() {
+    // Parity with `/input`: a control key (⏎/esc/C-c/…) into the XO must also carry the
+    // operator's confirm to the ship, or the ship refuses it where a char would succeed.
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(FleetManager::new(dir.path().into(), "c".into()));
+    let (addr, rec) = spawn_ship("control").await;
+    dock(&mgr, addr).await;
+    wait_roster(&mgr).await;
+
+    use flagbridge::adapter::ControlKey;
+    // A crew pane needs no confirm — forwarded as false.
+    mgr.send_control(IID, "p-w1", ControlKey::Enter, false)
+        .await
+        .expect("crew control accepted");
+    // The XO pane carries the confirm through to the ship.
+    mgr.send_control(IID, "p-xo", ControlKey::Enter, true)
+        .await
+        .expect("confirmed XO control accepted");
+    assert_eq!(
+        rec.lock().unwrap().clone(),
+        vec![
+            ("p-w1".to_string(), "enter".to_string(), false),
+            ("p-xo".to_string(), "enter".to_string(), true),
+        ],
+        "the confirm must reach the ship on the /control path too"
     );
 }
 

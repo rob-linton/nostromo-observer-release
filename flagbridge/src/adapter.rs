@@ -124,6 +124,11 @@ pub enum HarnessEvent {
 pub struct InputOpts {
     pub press_enter: bool,
     pub submit: bool,
+    /// The operator's second-arm XO confirm, forwarded to the ship. The ship's bridge
+    /// re-runs the XO-confirm gate (`console-auth::authorize_input`), so a controller-pane
+    /// write is refused `xo-confirm-required` unless this reaches it — dropping it here (as
+    /// the console did before) refuses the operator's typing even though they DID confirm.
+    pub confirm: bool,
 }
 
 /// The named control keys the console can send. The four core keys (C-c/C-d/esc/enter) plus the
@@ -320,11 +325,16 @@ pub trait HarnessAdapter: Send + Sync {
 
     async fn input(&self, pane: &PaneRef, text: &str, opts: InputOpts) -> Result<(), Rejection>;
 
+    /// Send a named control key. `confirm` is the operator's second-arm XO confirm,
+    /// forwarded to the ship — same reason as [`InputOpts::confirm`]: a named key
+    /// (⏎/esc/C-c/…) into a controller pane is gated `xo-confirm-required` on the ship
+    /// unless it reaches the bridge.
     async fn control(
         &self,
         pane: &PaneRef,
         key: ControlKey,
         origin: Origin,
+        confirm: bool,
     ) -> Result<(), Rejection>;
 
     async fn set_paused(&self, pane: &PaneRef, paused: bool) -> Result<(), Rejection>;

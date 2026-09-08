@@ -619,6 +619,7 @@ async fn input_both_halves_allowed_and_guard_refused() {
         InputOpts {
             press_enter: false,
             submit: true,
+            confirm: false,
         },
     )
     .await

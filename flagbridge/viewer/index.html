@@ -392,6 +392,12 @@
     #consolehome .chome-ctl .chome-sel:hover{border-color:#4fd0e0;color:var(--text-primary)}
     [data-theme="lcars"] #consolehome .chome-ctl .chome-sel{font-family:var(--font-body)}
     #consolehome .chome-ctl .chome-hint{font-size:11px;color:#4fd0e0}
+    #consolehome .chome-ctl .chome-hint.muted{color:var(--text-tertiary)}
+    /* UX-honesty inline recovery: shown on a refusal or when XO typing is not yet enabled */
+    #consolehome .chome-ctl .chome-recover{display:inline-flex;gap:6px;align-items:center}
+    #consolehome .chome-ctl .chome-recover[hidden],#consolehome .chome-ctl .chome-fix[hidden]{display:none}
+    #consolehome .chome-ctl .chome-fix{font-size:11px;font-weight:700;color:var(--ground);background:var(--warn);border:none;border-radius:4px;padding:3px 9px;cursor:pointer}
+    #consolehome .chome-ctl .chome-fix:hover{filter:brightness(1.1)}
     #consolehome .chome-ctl #chometext{flex:1 1 220px;min-width:120px;background:var(--surface);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:12px;border-radius:4px;padding:5px 9px}
     #consolehome .chome-ctl #chomenote{font-size:11px;color:var(--text-tertiary)}
     #consolehome .chome-ctl #chomenote.err{color:#e05561}

@@ -681,7 +681,11 @@ impl HarnessAdapter for BridgeAdapter {
 
     async fn input(&self, pane: &PaneRef, text: &str, opts: InputOpts) -> Result<(), Rejection> {
         let cred = self.credential().ok_or(Rejection::Unauthorized)?;
-        let body = json!({ "text": text, "press_enter": opts.press_enter, "submit": opts.submit });
+        // `confirm` MUST be forwarded: the bridge reads it from this body and re-runs the
+        // XO-confirm gate (`bridge/src/main.rs::proxy_input` → `console_auth::authorize_input`).
+        // Dropping it refused the operator's XO typing with `xo-confirm-required` even after
+        // they confirmed on the console (the reported live bug — captured on dev1's bridge).
+        let body = json!({ "text": text, "press_enter": opts.press_enter, "submit": opts.submit, "confirm": opts.confirm });
         let resp = self
             .http
             .post(self.url(&format!("/api/panes/{}/input", pane.pane_id)))
@@ -704,12 +708,15 @@ impl HarnessAdapter for BridgeAdapter {
         pane: &PaneRef,
         key: ControlKey,
         origin: Origin,
+        confirm: bool,
     ) -> Result<(), Rejection> {
         // The bridge stamps `origin` server-side from the peer record and drops any
         // client value (§9.8 T18); we pass ours only for the console's own audit.
-        tracing::debug!(pane = %pane, key = key.wire(), ?origin, "console control send");
+        tracing::debug!(pane = %pane, key = key.wire(), ?origin, confirm, "console control send");
         let cred = self.credential().ok_or(Rejection::Unauthorized)?;
-        let body = json!({ "key": key.wire() });
+        // Forward `confirm` for the same reason as `input` — `bridge/src/main.rs::proxy_control`
+        // gates a named key into a controller pane on it (`authorize_control`).
+        let body = json!({ "key": key.wire(), "confirm": confirm });
         let resp = self
             .http
             .post(self.url(&format!("/api/panes/{}/control", pane.pane_id)))

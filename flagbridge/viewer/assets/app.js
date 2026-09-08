@@ -3707,35 +3707,69 @@ async function buildConsolePassthrough(el, z, termEl) {
   el.innerHTML =
     `<select id="chomemodel" class="chome-sel" aria-label="change the XO model" title="change the XO's model (/model)">${modelOpts}</select>` +
     `<select id="chomeeffort" class="chome-sel" aria-label="change the XO effort" title="change the XO's effort (/effort)">${effortOpts}</select>` +
-    `<span class="chome-hint">▸ click the term &amp; type — keystrokes go straight to the XO</span>` +
+    `<span id="chomehint" class="chome-hint"></span>` +
     `<input id="chometext" placeholder="…or type a line here + SEND ⏎" autocomplete="off" aria-label="text to send to the XO" />` +
     `<button id="chomesend" type="button">SEND ⏎</button>` +
     `<span class="szkeys">` +
     `<button class="szkey" data-key="enter" type="button">⏎</button>` +
     `<button class="szkey" data-key="esc" type="button">esc</button>` +
     `<button class="szkey" data-key="C-c" type="button">C-c</button></span>` +
-    `<span id="chomenote"></span>`;
+    `<span id="chomenote"></span>` +
+    // UX-honesty recovery: a refused operator is never stranded at a bare corner "refused"
+    // while the hint promises typing works. This inline row offers the two real recoveries —
+    // ⌁ re-enable XO typing (the second-arm confirm, without a modal that can be dismissed to
+    // a dead end) and reload (fetch the current app.js if a stale cached build is the cause).
+    `<span id="chomerecover" class="chome-recover" hidden>` +
+    `<button id="chomearm" type="button" class="chome-fix">⌁ enable XO typing</button>` +
+    `<button id="chomereload" type="button" class="chome-fix" title="reload the console to fetch the latest build">reload</button></span>`;
   const note = el.querySelector('#chomenote');
+  const hint = el.querySelector('#chomehint');
+  const recover = el.querySelector('#chomerecover');
+  const armBtn = el.querySelector('#chomearm');
+  const reloadBtn = el.querySelector('#chomereload');
   const textInp = el.querySelector('#chometext');
   const sendBtn = el.querySelector('#chomesend');
   const setNote = (m, e) => { note.textContent = m || ''; note.className = e ? 'err' : ''; };
   let armedOnce = false; // true after the one-time confirm; 'declined' after a cancel until re-click
+  // typing is enabled when either the console does not require the second-arm confirm, or it has
+  // been armed this session — the hint MUST reflect this, never a static "keystrokes go straight".
+  const typingEnabled = () => !settings.console.xoConfirm || armedOnce === true;
+  function refreshHint() {
+    if (typingEnabled()) { hint.textContent = '▸ typing → XO'; hint.classList.remove('muted'); recover.hidden = true; }
+    else { hint.textContent = '▸ click the term (or ⌁) to enable XO typing'; hint.classList.add('muted'); recover.hidden = false; }
+  }
+  function arm() { armedOnce = true; setNote('typing → XO'); refreshHint(); }
+  // A refusal presents a VISIBLE recovery, not a dead-end corner note. xo-confirm-required →
+  // offer to re-arm; anything else (a likely stale cached build, or a closed control window) →
+  // offer reload. The bare reason is still shown so the operator knows why.
+  function onRefused(res) {
+    const reason = (res && res.error) || failText(res);
+    setNote(`refused: ${reason}`, true);
+    recover.hidden = false;
+    const confirmish = /xo-confirm/.test(String(reason));
+    armBtn.hidden = !confirmish && typingEnabled();
+    reloadBtn.hidden = false; // reload is always a valid recovery for a stale build
+  }
+  if (armBtn) armBtn.addEventListener('click', () => { arm(); });
+  if (reloadBtn) reloadBtn.addEventListener('click', () => { location.reload(); });
+  refreshHint();
   function ensureConfirm() {
-    if (!settings.console.xoConfirm) return true;
-    if (armedOnce === true) return true;
-    if (armedOnce === 'declined') return false; // stay muted until a fresh click re-prompts
-    if (window.confirm(`Type into the XO of ${z.shipLabel}?\n\nKeystrokes on this terminal go straight to the XO's live session until you leave the console home.`)) { armedOnce = true; setNote('typing → XO'); return true; }
-    armedOnce = 'declined'; setNote('XO typing cancelled — click the term to enable', true); return false;
+    if (typingEnabled()) return true;
+    if (armedOnce === 'declined') { refreshHint(); return false; } // stay muted until a fresh click re-prompts
+    if (window.confirm(`Type into the XO of ${z.shipLabel}?\n\nKeystrokes on this terminal go straight to the XO's live session until you leave the console home.`)) { arm(); return true; }
+    armedOnce = 'declined'; setNote('XO typing cancelled — click the term or ⌁ to enable', true); refreshHint(); return false;
   }
   async function send(text, pressEnter) {
     if (!ensureConfirm()) return;
     const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/input`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane_id: z.pane, text, press_enter: pressEnter, confirm: true }) });
-    if (failed(res)) setNote(`refused: ${(res && res.error) || failText(res)}`, true); else if (pressEnter) setNote('sent ⏎');
+    if (failed(res)) onRefused(res); else if (pressEnter) setNote('sent ⏎');
   }
   async function sendKey(key) {
     if (!ensureConfirm()) return;
-    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/control`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane_id: z.pane, key }) });
-    if (failed(res)) setNote(`refused: ${(res && res.error) || failText(res)}`, true); else setNote(`sent ${key}`);
+    // Parity with send(): a named key into the XO carries the operator's confirm too, or the
+    // ship's XO-confirm gate refuses it where a char would succeed.
+    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/control`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane_id: z.pane, key, confirm: true }) });
+    if (failed(res)) onRefused(res); else setNote(`sent ${key}`);
   }
   sendBtn.addEventListener('click', () => { if (textInp.value) { send(textInp.value, true); textInp.value = ''; } });
   textInp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); if (textInp.value) { send(textInp.value, true); textInp.value = ''; } } });
@@ -3762,7 +3796,7 @@ async function buildConsolePassthrough(el, z, termEl) {
   // are page-level and cancel cleanly. Ctrl-C/D are the interrupt/eof.
   const CTRL_KEY = { c: 'C-c', d: 'C-d', a: 'c-a', e: 'c-e', k: 'c-k', u: 'c-u' };
   if (termEl) {
-    termEl.addEventListener('click', () => { if (armedOnce === 'declined') armedOnce = false; });
+    termEl.addEventListener('click', () => { if (armedOnce === 'declined') { armedOnce = false; refreshHint(); } });
     termEl.addEventListener('keydown', (ev) => {
       // Shift+Enter → newline (LF); Alt/Option+Enter → ESC+CR — a newline that does NOT submit (PR-B).
       if (ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { ev.preventDefault(); sendKey('newline'); return; }
