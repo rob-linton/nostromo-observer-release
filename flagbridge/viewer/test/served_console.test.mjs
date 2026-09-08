@@ -1292,3 +1292,77 @@ test('a declared face must also be CONSUMED, or it is 16 KB that nothing can req
     assert.ok(html.includes(`var(--font-${m[1]}`), `--font-${m[1]} is referenced, not just defined`);
   }
 });
+
+// ============ THE CONSOLE HOME — the DEFAULT landing view (PR-A, operator 2026-09-08) ============
+// The zoomed single XO term as the console's landing surface (realizes proposed-home-mockup.html),
+// with keystroke PASSTHROUGH (no per-message arm). These guard the four properties that make it
+// correct: it is a full-bleed view; it is the DEFAULT landing; the passthrough is NO-ARM; and the
+// existing views (home/ship/simple) stay reachable + unbroken. Each is RED-provable (delete the
+// feature → the assert fires).
+function sliceFn(src, sig) {
+  const i = src.indexOf(sig);
+  if (i < 0) return '';
+  let d = 0; const j = src.indexOf('{', i);
+  for (let k = j; k < src.length; k++) { if (src[k] === '{') d++; else if (src[k] === '}' && --d === 0) return src.slice(i, k + 1); }
+  return src.slice(i);
+}
+
+test('console home: a full-bleed #consolehome view exists, taken out of the layout like SIMPLE', () => {
+  assert.ok(/id="consolehome"/.test(html), 'the #consolehome section is mounted');
+  assert.match(html, /#consolehome\.chome\{position:fixed;inset:0;z-index:200/, 'a full-bleed overlay (not a card in the workspace)');
+  assert.match(html, /#consolehome\.chome\[hidden\]\{display:none\}/, 'hidden when not the active view');
+  // the console view takes the workspace + simpleview OUT of the layout (display:none), same lesson as #504
+  assert.match(html, /body\[data-view="console"\] main\.workspace/, 'console view drops the workspace from the layout');
+  assert.match(html, /body\[data-view="console"\] #simpleview/, 'console view drops the simple overlay from the layout');
+  // its chrome is hidden like SIMPLE (full screen, minimal decorations)
+  assert.match(html, /body\[data-view="console"\] header\.cmdbar[\s\S]{0,160}display:none/, 'the cmdbar/rail/foot/credit are hidden in console view');
+});
+
+test('console home: it is the DEFAULT landing view (boot) and a poll-safe render is wired', () => {
+  assert.match(app, /\['home', 'ship', 'simple', 'console'\]\.includes\(view\)/, 'console is a first-class view in setView');
+  assert.match(app, /setView\('console'\); \/\/ the console home/, 'boot lands on the console home, not the wall');
+  assert.ok(/function renderConsoleHome/.test(app), 'renderConsoleHome exists');
+  assert.match(app, /dataset\.view === 'console'\) renderConsoleHome\(ranked\)/, 'the 2 s poll re-renders the console home');
+  // poll-SAFE: it must NOT rebuild the live term every poll — it guards on the mounted (ship,pane)
+  const rch = sliceFn(app, 'function renderConsoleHome');
+  assert.ok(/cur\.dataset\.ship === z\.ship && cur\.dataset\.pane === z\.pane/.test(rch) && /updateConsoleBanner\(ranked, z\); return;/.test(rch), 'renderConsoleHome guards the mounted term (no teardown-per-poll)');
+  // the term reuses the LIVE stream machinery (xterm + the shared zoom socket), so it scrolls + shows a live cursor
+  const mnt = sliceFn(app, 'function mountConsoleTerm');
+  assert.ok(/makeSimpleTerm\(termHost/.test(mnt) && /openZoomSocket\(st\)/.test(mnt), 'the XO term is a live xterm on the shared zoom stream');
+});
+
+test('console home: keystroke PASSTHROUGH is NO-ARM (one-time confirm, then it flows)', () => {
+  const pass = sliceFn(app, 'async function buildConsolePassthrough');
+  assert.ok(pass, 'buildConsolePassthrough exists');
+  // NO per-message arm gate (unlike the SIMPLE zoom's buildZoomControl, which gates every send on isArmed)
+  assert.ok(!/isArmed/.test(pass), 'the console passthrough never gates a send on an arm state');
+  assert.ok(!/Arm control/.test(pass), 'no "Arm control" button in the console home (no arm/SEND lease)');
+  // a single confirm on the first keystroke (option 1, operator-approved), honouring the xoConfirm setting
+  assert.ok(/function ensureConfirm/.test(pass) && /settings\.console\.xoConfirm/.test(pass), 'a one-time confirm gates the first keystroke');
+  // printable -> /input (confirm:true); named/editing keys -> /control; Ctrl-C/D -> control keys
+  assert.ok(/\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/input/.test(pass) && /confirm: true/.test(pass), 'printable text is a confirm:true /input write');
+  assert.ok(/\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/control/.test(pass), 'named/editing keys go via /control');
+  assert.ok(/ev\.key\.length === 1.*send\(ev\.key, false\)/s.test(pass), 'a printable keydown on the term sends the char (no arm)');
+  assert.ok(/NAMED_KEY\[ev\.key\]/.test(pass) && /'C-c' : 'C-d'/.test(pass), 'Enter/Backspace/Tab/Esc/arrows + Ctrl-C/D route to keys');
+});
+
+test('console home: the banner + the existing views stay reachable (nothing broken)', () => {
+  // banner: switcher + minimal usage + GLANCE (the belayed 3-mode grid) + HOME (the fleet wall)
+  assert.ok(/id="chomeswitch"/.test(app), 'a ship/XO switcher');
+  assert.ok(/id="chomeusage"/.test(app) && /shipUsageHtml\(s\)/.test(app), 'the minimal 5h/wk usage bar (wired to the active account, PR1)');
+  assert.match(app, /id="chomeglance"[\s\S]{0,240}▤ GLANCE/, 'a GLANCE button — the 3-mode glance is kept reachable, not the landing');
+  assert.match(app, /id="chomehome"[\s\S]{0,240}◂ HOME/, 'a HOME button to the fleet wall');
+  // the console click handler routes GLANCE -> simple and HOME -> home (the belayed views are one click away)
+  assert.match(app, /closest\('#chomeglance'\).*setView\('simple'\)/s, 'GLANCE reaches the 3-mode glance');
+  assert.match(app, /closest\('#chomehome'\).*setView\('home'\)/s, 'HOME reaches the fleet wall');
+  // the rail carries CONSOLE + HOME + SIMPLE, and the ship pills still drill in — no existing view removed
+  assert.ok(/id="railconsole"/.test(app) && /id="railhome"/.test(app) && /id="railsimple"/.test(app), 'the rail has CONSOLE + HOME + SIMPLE pills');
+  assert.match(app, /t\.id === 'railconsole'[\s\S]{0,120}setView\('console'\)/, 'the CONSOLE pill returns to the landing');
+  assert.ok(/setView\('ship'\)/.test(app), 'ship pills still drill into a ship (existing view intact)');
+});
+
+test('console home: the brand mark is CSS-DRAWN, not an uncovered glyph (font-coverage regression guard)', () => {
+  assert.ok(!/▣/.test(html) && !/▣/.test(app), 'no U+25A3 glyph (outside every @font-face unicode-range — test #33)');
+  assert.match(html, /\.chome-mark\{[^}]*border:/, 'the brand mark is a CSS-drawn bordered square');
+  assert.ok(/<span class="chome-mark"/.test(app), 'app.js renders the CSS mark, not a glyph');
+});

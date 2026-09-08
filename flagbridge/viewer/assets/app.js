@@ -542,6 +542,7 @@ function renderFleet(data) {
   document.getElementById('wallcount').textContent = `· ${ranked.length} ship${ranked.length === 1 ? '' : 's'}`;
   renderRail(ranked); // the rail IS the ship list, so it is drawn from the same ranked fleet
   if (document.body.dataset.view === 'simple') renderSimple(ranked);
+  else if (document.body.dataset.view === 'console') renderConsoleHome(ranked);
   requestAnimationFrame(fitWallToWholeRows); // after the cards have laid out, never mid-card
   // P2.1 (1)+(5): the sweep's ● ONLINE pill and the footer's ● ONLINE mirror the FLEET-online state
   // (distinct from #linkpill, which is this console's own link liveness)
@@ -2929,16 +2930,22 @@ let railView = 'home';
 // the overview the operator already had rather than a fresh default. That is why the mode lives on
 // <body> and not in a re-render: a rebuild would discard exactly the state they expect to find.
 function setView(view) {
-  const v = ['home', 'ship', 'simple'].includes(view) ? view : 'home';
+  const v = ['home', 'ship', 'simple', 'console'].includes(view) ? view : 'console';
+  const prev = document.body.dataset.view;
   document.body.dataset.view = v;
   const simple = document.getElementById('simpleview');
   if (simple) simple.hidden = v !== 'simple';
-  if (v === 'simple') renderSimple(lastRanked || []);
-  else {
-    unmountSimpleStreams(); // leaving SIMPLE tears down its live sockets — nothing streams off-screen
+  const chome = document.getElementById('consolehome');
+  if (chome) chome.hidden = v !== 'console';
+  // Leaving a STREAMING view (simple OR console) tears down its live sockets first — nothing streams
+  // off-screen, and only one view holds the shared zoomStream at a time.
+  if (prev !== v) {
+    unmountSimpleStreams();
     unmountZoomStream();
-    simpleZoom = null; // re-entering SIMPLE starts on the grid (the chosen ALL/XOs mode is kept)
+    if (prev === 'simple') simpleZoom = null; // re-entering SIMPLE starts on the grid (chosen mode kept)
   }
+  if (v === 'simple') renderSimple(lastRanked || []);
+  else if (v === 'console') renderConsoleHome(lastRanked || []);
   if (lastRanked) renderRail(lastRanked);
   // the wall's whole-card boundary is measured from a rendered layout, so it has to be recomputed
   // when the layout changes underneath it
@@ -3356,6 +3363,210 @@ function leaveSimpleZoom() {
   simpleSig = ''; // force a grid rebuild (the DOM currently holds the zoom, not the grid)
   renderSimple(lastRanked || []);
 }
+// ============ THE CONSOLE HOME — the DEFAULT landing view (operator 2026-09-08) ============
+// Realizes reports/orchestrator/renders/simple-view-2026-09-08/proposed-home-mockup.html: the ZOOMED
+// SINGLE TERM as the console's landing surface. One large live terminal (the active XO by default),
+// a thin NOSTROMO banner with a ship/XO switcher + minimal 5h/wk usage + the way to the fleet wall
+// (◂ HOME) and the belayed 3-mode glance (▤ GLANCE). The XO term is INTERACTIVE with keystroke
+// PASSTHROUGH — NO per-message arm (operator-ruled): click the term and type, and each keystroke
+// goes straight to the XO. A single confirm fires on the first keystroke (option 1, approved); once
+// given, every keystroke flows and each write renews the broker's 60 s console driver-lease. Every
+// write also carries confirm:true so the server-side xo-confirm is satisfied too (defense in depth).
+// The existing views — home (wall), ship (drill), simple (3-mode glance) — are UNTOUCHED and stay
+// reachable (HOME + GLANCE here, the rail elsewhere). The zoom stream machinery (zoomStream /
+// openZoomSocket / makeSimpleTerm) is shared with the SIMPLE zoom; only one view streams at a time.
+let consoleSel = null; // { ship, pane } the home is showing; null = auto-pick the top-ranked XO
+// Every XO/controller pane across the ranked fleet, in rank order — the switcher walks this list.
+function consoleXoList(ranked) {
+  const out = [];
+  for (const s of ranked || []) {
+    const ct = s.crew_tiles || {};
+    const panes = Array.isArray(ct.panes) ? ct.panes : [];
+    const xo = panes.find((p) => p.id === ct.xo_pane_id) || panes.find((p) => p.role === 'controller');
+    if (xo) out.push({ ship: s.instance_id, shipLabel: shipLabel(s), pane: xo.id, label: paneName(xo), headless: !!xo.headless, isPty: xo.headless === false, cols: xo.cols || 0, rows: xo.rows || 0, s, p: xo });
+  }
+  return out;
+}
+// Resolve the selected home term to a concrete XO descriptor (falls back to the first, then by ship).
+function consoleResolve(ranked) {
+  const xos = consoleXoList(ranked);
+  if (!xos.length) return null;
+  if (consoleSel) {
+    const exact = xos.find((x) => x.ship === consoleSel.ship && x.pane === consoleSel.pane);
+    if (exact) return exact;
+    const byShip = xos.find((x) => x.ship === consoleSel.ship); // XO pane id may have changed on reconnect
+    if (byShip) return byShip;
+  }
+  return xos[0];
+}
+function consoleHomeHtml(ranked, z) {
+  const xos = consoleXoList(ranked);
+  const idx = xos.findIndex((x) => x.ship === z.ship && x.pane === z.pane);
+  const alt = xos.filter((_, i) => i !== idx).map((x) => x.shipLabel).slice(0, 5).join(' · ');
+  const isPty = z.isPty;
+  const termEl = isPty
+    ? `<div class="szoom-term szoom-xterm" data-pty="1" tabindex="0" aria-label="${esc(z.label)} live terminal — type to drive the XO"></div>`
+    : `<pre class="szoom-term" tabindex="0" aria-label="${esc(z.label)} live output — scrollable"></pre>`;
+  return (
+    `<div class="chome-banner">` +
+      `<span class="chome-brand"><span class="chome-mark" aria-hidden="true"></span>NOSTROMO</span>` +
+      `<button class="chome-switch" id="chomeswitch" type="button" title="Switch ship / XO"${xos.length < 2 ? ' disabled' : ''}>` +
+        `<span class="dot"></span><b>${esc(z.shipLabel)} · XO</b>` +
+        (xos.length > 1 ? `<span class="chev">◂ ▸</span>` : '') +
+        (alt ? `<span class="alt">${esc(alt)}${xos.length > 6 ? ' · +' + (xos.length - 6) : ''}</span>` : '') +
+      `</button>` +
+      `<span class="chome-spacer"></span>` +
+      `<span class="chome-usage" id="chomeusage"></span>` +
+      `<button class="chome-glance" id="chomeglance" type="button" title="The 3-mode ALL / XOs / ZOOM glance (belayed from the landing)">▤ GLANCE</button>` +
+      `<button class="chome-homebtn" id="chomehome" type="button" title="The fleet wall — every ship in the overview">◂ HOME</button>` +
+    `</div>` +
+    `<div class="szoom chome-stage" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''} data-xo="1">` +
+      `<div class="chome-ttitle"><span class="k">XO · ${esc(z.shipLabel)}${z.label ? ' · ' + esc(z.label) : ''}</span><span class="sub" id="chomesub">interactive — click the term and type to drive the XO</span><span class="live" id="chomelive"></span></div>` +
+      termEl +
+      `<div class="szoom-ctl chome-ctl" id="chomectl"></div>` +
+    `</div>`
+  );
+}
+function updateConsoleBanner(ranked, z) {
+  const u = document.getElementById('chomeusage');
+  const s = (ranked || []).find((x) => x.instance_id === z.ship);
+  if (u && s) u.innerHTML = shipUsageHtml(s);
+  const live = document.getElementById('chomelive');
+  if (live) {
+    const cur = (consoleXoList(ranked).find((x) => x.ship === z.ship && x.pane === z.pane) || z);
+    const ok = !cur.p || cur.p.connected !== false;
+    const host = (s && s.login_host) ? ` · ${s.login_host}` : '';
+    live.textContent = (ok ? '● LIVE' : '○ offline') + host;
+    live.className = 'live' + (ok ? '' : ' off');
+  }
+}
+// Poll-SAFE: rebuild only when the selected (ship,pane) changes — otherwise just refresh the banner,
+// so the 2 s poll never tears the live term down (mirrors renderSimpleZoom's mount guard).
+function renderConsoleHome(ranked) {
+  const host = document.getElementById('consolehome');
+  if (!host) return;
+  const z = consoleResolve(ranked);
+  if (!z) {
+    unmountZoomStream();
+    if (!host.querySelector('.chome-empty')) {
+      host.innerHTML =
+        `<div class="chome-banner"><span class="chome-brand"><span class="chome-mark" aria-hidden="true"></span>NOSTROMO</span>` +
+        `<span class="chome-spacer"></span>` +
+        `<button class="chome-homebtn" id="chomehome" type="button" title="The fleet wall">◂ HOME</button></div>` +
+        `<div class="chome-empty">No XO connected on any docked ship yet. The console home shows the XO terminal — <button class="chome-inline" id="chomeglance" type="button">open the GLANCE</button> to see all agents.</div>`;
+    }
+    return;
+  }
+  const cur = host.querySelector('.szoom');
+  if (cur && cur.dataset.ship === z.ship && cur.dataset.pane === z.pane) { updateConsoleBanner(ranked, z); return; }
+  unmountZoomStream();
+  host.innerHTML = consoleHomeHtml(ranked, z);
+  mountConsoleTerm(host, z);
+  updateConsoleBanner(ranked, z);
+}
+function mountConsoleTerm(host, z) {
+  const termHost = host.querySelector('.szoom-term');
+  const st = { ship: z.ship, pane: z.pane, headless: z.headless, closed: false, backoff: 800, follow: true };
+  if (z.isPty) {
+    st.container = termHost;
+    st.term = makeSimpleTerm(termHost, z.cols, z.rows, 8000); // deep scrollback for the focused home term
+    st.lastSeq = null;
+    fitSimpleTerm(st.term, termHost);
+    if ('ResizeObserver' in window) { st.ro = new ResizeObserver(() => fitSimpleTerm(st.term, termHost)); st.ro.observe(termHost); }
+  } else {
+    st.pre = termHost;
+    st.buf = '';
+    termHost.addEventListener('scroll', () => { st.follow = termHost.scrollTop + termHost.clientHeight >= termHost.scrollHeight - 4; });
+  }
+  zoomStream = st;
+  openZoomSocket(st);
+  buildConsolePassthrough(host.querySelector('#chomectl'), z, termHost);
+}
+// The NO-ARM interactive path — the operator's "click the term, keystrokes go straight to the XO"
+// ruling. A single confirm fires on the FIRST keystroke (once per mount); once given, keystrokes
+// flow. `armedOnce` is true after the confirm, or 'declined' after a cancel (muted until a fresh
+// click re-prompts). Scope is confirmed against /api/ships/:id; a VIEW-only credential shows the
+// read-only note instead of the input row.
+async function buildConsolePassthrough(el, z, termEl) {
+  if (!el) return;
+  el.className = 'szoom-ctl chome-ctl';
+  el.innerHTML = '<span class="szoom-note">checking control scope…</span>';
+  const ship = await api(`/api/ships/${encodeURIComponent(z.ship)}`);
+  if (!zoomStream || zoomStream.ship !== z.ship || zoomStream.pane !== z.pane) return; // switched away while awaiting
+  if (failed(ship)) { el.className = 'szoom-ctl chome-ctl viewonly'; el.innerHTML = `🔒 control unavailable: ${esc((ship && ship.error) || failText(ship))}`; return; }
+  const scope = ship.scope || 'view';
+  if (scope === 'view') {
+    el.className = 'szoom-ctl chome-ctl viewonly';
+    el.innerHTML = '🔒 VIEW — this console is paired for VIEW only (no control on this ship). Scroll the term to read back.';
+    return;
+  }
+  el.className = 'szoom-ctl chome-ctl';
+  el.innerHTML =
+    `<span class="chome-hint">▸ click the term &amp; type — keystrokes go straight to the XO</span>` +
+    `<input id="chometext" placeholder="…or type a line here + SEND ⏎" autocomplete="off" aria-label="text to send to the XO" />` +
+    `<button id="chomesend" type="button">SEND ⏎</button>` +
+    `<span class="szkeys">` +
+    `<button class="szkey" data-key="enter" type="button">⏎</button>` +
+    `<button class="szkey" data-key="esc" type="button">esc</button>` +
+    `<button class="szkey" data-key="C-c" type="button">C-c</button></span>` +
+    `<span id="chomenote"></span>`;
+  const note = el.querySelector('#chomenote');
+  const textInp = el.querySelector('#chometext');
+  const sendBtn = el.querySelector('#chomesend');
+  const setNote = (m, e) => { note.textContent = m || ''; note.className = e ? 'err' : ''; };
+  let armedOnce = false; // true after the one-time confirm; 'declined' after a cancel until re-click
+  function ensureConfirm() {
+    if (!settings.console.xoConfirm) return true;
+    if (armedOnce === true) return true;
+    if (armedOnce === 'declined') return false; // stay muted until a fresh click re-prompts
+    if (window.confirm(`Type into the XO of ${z.shipLabel}?\n\nKeystrokes on this terminal go straight to the XO's live session until you leave the console home.`)) { armedOnce = true; setNote('typing → XO'); return true; }
+    armedOnce = 'declined'; setNote('XO typing cancelled — click the term to enable', true); return false;
+  }
+  async function send(text, pressEnter) {
+    if (!ensureConfirm()) return;
+    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/input`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane_id: z.pane, text, press_enter: pressEnter, confirm: true }) });
+    if (failed(res)) setNote(`refused: ${(res && res.error) || failText(res)}`, true); else if (pressEnter) setNote('sent ⏎');
+  }
+  async function sendKey(key) {
+    if (!ensureConfirm()) return;
+    const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/control`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane_id: z.pane, key }) });
+    if (failed(res)) setNote(`refused: ${(res && res.error) || failText(res)}`, true); else setNote(`sent ${key}`);
+  }
+  sendBtn.addEventListener('click', () => { if (textInp.value) { send(textInp.value, true); textInp.value = ''; } });
+  textInp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); if (textInp.value) { send(textInp.value, true); textInp.value = ''; } } });
+  for (const b of el.querySelectorAll('.szkey')) b.addEventListener('click', () => sendKey(b.dataset.key));
+  // TYPE DIRECTLY INTO THE TERM — no arm. A printable char → send(char,false); a named/editing key →
+  // sendKey(); Ctrl-C / Ctrl-D → the control keys. Other modified combos are left to the browser
+  // (PR-B extends the key vocabulary — Home/End, Ctrl-A/E/K/U/W, Shift/Option+Enter).
+  const NAMED_KEY = { Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'esc', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
+  if (termEl) {
+    termEl.addEventListener('click', () => { if (armedOnce === 'declined') armedOnce = false; });
+    termEl.addEventListener('keydown', (ev) => {
+      if (ev.ctrlKey && !ev.metaKey && !ev.altKey && /^[cdCD]$/.test(ev.key)) { ev.preventDefault(); sendKey(/[cC]/.test(ev.key) ? 'C-c' : 'C-d'); return; }
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return; // leave other modified combos to the browser (PR-B)
+      if (NAMED_KEY[ev.key]) { ev.preventDefault(); sendKey(NAMED_KEY[ev.key]); return; }
+      if (ev.key.length === 1) { ev.preventDefault(); send(ev.key, false); return; }
+    });
+  }
+}
+// The console-home banner controls (HOME → fleet wall, GLANCE → the 3-mode glance, switch → next XO).
+// Delegated because the banner is re-rendered whenever the shown term changes.
+function consoleCycle() {
+  const xos = consoleXoList(lastRanked || []);
+  if (xos.length < 2) return;
+  const z = consoleResolve(lastRanked || []);
+  const i = xos.findIndex((x) => x.ship === z.ship && x.pane === z.pane);
+  const next = xos[(i + 1) % xos.length];
+  consoleSel = { ship: next.ship, pane: next.pane };
+  renderConsoleHome(lastRanked || []);
+}
+document.addEventListener('click', (ev) => {
+  const t = ev.target;
+  if (!t || !t.closest || document.body.dataset.view !== 'console') return;
+  if (t.closest('#chomehome')) { ev.preventDefault(); setView('home'); return; }
+  if (t.closest('#chomeglance')) { ev.preventDefault(); setView('simple'); return; }
+  if (t.closest('#chomeswitch')) { ev.preventDefault(); consoleCycle(); return; }
+});
 // The interactive XO input row — the SAME contract as the drill-in control panel (`/input` +
 // `/control`, arm gate, XO second-arm confirm), scoped to this one XO pane. Scope is confirmed
 // against `/api/ships/:id`; a VIEW-only credential renders the lock note instead of the row.
@@ -3677,9 +3888,10 @@ function renderRail(ranked) {
   if (sig !== railShipSig) {
     railShipSig = sig;
     host.innerHTML =
-      `<button class="lc-pill" id="railhome" type="button" aria-label="Home — every ship in the overview">HOME <span class="ix">00</span></button>` +
+      `<button class="lc-pill" id="railconsole" type="button" aria-label="Console — the XO terminal, the landing view">CONSOLE <span class="ix">00</span></button>` +
+      `<button class="lc-pill" id="railhome" type="button" aria-label="Home — every ship in the overview">HOME <span class="ix">01</span></button>` +
       // directly under HOME, which the operator stated as a position rather than a preference
-      `<button class="lc-pill" id="railsimple" type="button" aria-label="Simple view — every ship and agent in one panel">SIMPLE <span class="ix">01</span></button>` +
+      `<button class="lc-pill" id="railsimple" type="button" aria-label="Simple view — every ship and agent in one panel">SIMPLE <span class="ix">02</span></button>` +
       ranked
         .map(
           (s) =>
@@ -3702,7 +3914,9 @@ function renderRail(ranked) {
     railBadgeEl.title = unknown || open == null ? 'open question count unknown' : `${open} open question(s)`;
     b.classList.toggle('sel', b.dataset.ship === railView && document.body.dataset.view === 'ship');
   }
-  const view = document.body.dataset.view || 'home';
+  const view = document.body.dataset.view || 'console';
+  const consolePill = document.getElementById('railconsole');
+  if (consolePill) consolePill.classList.toggle('sel', view === 'console');
   const home = document.getElementById('railhome');
   if (home) home.classList.toggle('sel', view === 'home');
   const simple = document.getElementById('railsimple');
@@ -3710,9 +3924,13 @@ function renderRail(ranked) {
 }
 // Delegated: #railships is replaced whenever the fleet changes, so a bound listener would not survive.
 document.addEventListener('click', (ev) => {
-  const t = ev.target && ev.target.closest ? ev.target.closest('#railhome, #railsimple, #lcars-rail .railship') : null;
+  const t = ev.target && ev.target.closest ? ev.target.closest('#railconsole, #railhome, #railsimple, #lcars-rail .railship') : null;
   if (!t) return;
   ev.preventDefault();
+  if (t.id === 'railconsole') {
+    setView('console'); // back to the landing — the XO terminal
+    return;
+  }
   if (t.id === 'railsimple') {
     setView('simple');
     return;
@@ -3922,7 +4140,7 @@ setInterval(() => {
 }, 1000);
 
 applySettings();
-setView('home'); // the overview is the landing view
+setView('console'); // the console home (zoomed XO term) is the landing view (operator 2026-09-08)
 applyDevice();
 window.addEventListener('resize', applyDevice);
 initRail();

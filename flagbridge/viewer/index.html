@@ -309,6 +309,8 @@
     body[data-view="ship"] #rightcol,
     body[data-view="ship"] #simpleview,
     body[data-view="simple"] main.workspace,
+    body[data-view="console"] main.workspace,
+    body[data-view="console"] #simpleview,
     body[data-view="home"] #simpleview{display:none}
     /* in SHIP mode the one bridge takes the whole workspace */
     body[data-view="ship"] main.workspace{grid-template-columns:minmax(0,1fr)}
@@ -327,6 +329,54 @@
     body[data-view="simple"] #lcars-foot,
     body[data-view="simple"] footer.credit{display:none}
     #simpleview.simple[hidden]{display:none}
+    /* ============ THE CONSOLE HOME — the DEFAULT landing view (operator 2026-09-08) ============
+       Realizes proposed-home-mockup.html: the zoomed single XO term as the landing surface. A
+       full-bleed overlay like SIMPLE (chrome taken out of the layout), a thin banner (NOSTROMO
+       wordmark · ship/XO switcher · minimal 5h/wk usage · GLANCE · HOME) over one large live term
+       with keystroke passthrough. Reuses .szoom / .szoom-term / .szoom-ctl for the term area. */
+    #consolehome.chome{position:fixed;inset:0;z-index:200;display:flex;flex-direction:column;background:var(--ground);overflow:hidden}
+    #consolehome.chome[hidden]{display:none}
+    body[data-view="console"] header.cmdbar,
+    body[data-view="console"] #lcars-rail,
+    body[data-view="console"] #lcars-foot,
+    body[data-view="console"] footer.credit{display:none}
+    .chome-banner{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:8px 14px;border-bottom:2px solid var(--accent);background:var(--surface-raised)}
+    .chome-brand{font-weight:700;letter-spacing:.14em;font-size:16px;color:var(--text-primary);display:inline-flex;align-items:center}
+    /* CSS-DRAWN brand mark (a bordered square with an inner fill) — NOT a glyph: the white-square-
+       containing-black-small-square codepoint is outside every declared @font-face unicode-range, so
+       a glyph would be substituted mid-string (test #33 catches it). Drawn with borders instead. */
+    .chome-mark{display:inline-block;width:12px;height:12px;margin-right:8px;border:1.5px solid var(--accent-3);background:radial-gradient(var(--accent-3) 0 2.5px,transparent 2.6px) center/100% 100% no-repeat;border-radius:2px}
+    [data-theme="lcars"] .chome-brand{font-family:var(--font-display)}
+    .chome-switch{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--edge);border-radius:var(--radius-pill,999px);padding:5px 13px;color:var(--text-primary);font:inherit;font-size:12px;cursor:pointer}
+    .chome-switch:hover:not(:disabled){border-color:#4fd0e0}
+    .chome-switch:disabled{cursor:default;opacity:.8}
+    .chome-switch .dot{width:8px;height:8px;border-radius:50%;background:#4fd0e0;flex:0 0 auto}
+    .chome-switch b{color:#4fd0e0;font-weight:700}
+    .chome-switch .chev{color:var(--text-tertiary);letter-spacing:.04em}
+    .chome-switch .alt{color:var(--text-tertiary);font-size:11px;margin-left:4px;max-width:38vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    [data-theme="lcars"] .chome-switch,[data-theme="lcars"] .chome-switch .alt{font-family:var(--font-body)}
+    .chome-spacer{flex:1 1 auto}
+    .chome-usage{display:inline-flex;align-items:center;gap:10px}
+    .chome-glance,.chome-homebtn{background:var(--surface);border:1px solid var(--edge);color:var(--text-secondary);border-radius:4px;font:inherit;font-size:11px;letter-spacing:.06em;padding:5px 12px;cursor:pointer}
+    .chome-glance:hover,.chome-homebtn:hover{border-color:var(--edge-bright);color:var(--text-primary)}
+    [data-theme="lcars"] .chome-glance,[data-theme="lcars"] .chome-homebtn{border:none;border-radius:var(--radius-pill,999px);font-family:var(--font-body)}
+    [data-theme="lcars"] .chome-homebtn{background:var(--accent-3);color:var(--on-accent);font-weight:700}
+    [data-theme="lcars"] .chome-glance{background:var(--surface);color:var(--text-secondary);border:1px solid var(--edge)}
+    /* the term STAGE — one .szoom filling the rest, XO-cyan framed, always the live keyboard target */
+    #consolehome .chome-stage{flex:1 1 auto;min-height:0;margin:6px;border-color:#4fd0e0;box-shadow:inset 0 0 0 1px rgba(79,208,224,.30)}
+    #consolehome .chome-ttitle{flex:0 0 auto;display:flex;align-items:center;gap:10px;padding:6px 12px;border-bottom:1px solid var(--edge);background:var(--surface-raised)}
+    #consolehome .chome-ttitle .k{color:#4fd0e0;font-weight:700;letter-spacing:.06em;font-size:12px}
+    #consolehome .chome-ttitle .sub{color:var(--text-tertiary);font-size:11px}
+    #consolehome .chome-ttitle .live{margin-left:auto;color:#4fd0e0;font-size:11px;font-weight:700}
+    #consolehome .chome-ttitle .live.off{color:var(--text-tertiary);font-weight:400}
+    [data-theme="lcars"] #consolehome .chome-ttitle .k,[data-theme="lcars"] #consolehome .chome-ttitle .sub{font-family:var(--font-body)}
+    #consolehome .chome-ctl .chome-hint{font-size:11px;color:#4fd0e0}
+    #consolehome .chome-ctl #chometext{flex:1 1 220px;min-width:120px;background:var(--surface);border:1px solid var(--edge);color:var(--text-primary);font:inherit;font-size:12px;border-radius:4px;padding:5px 9px}
+    #consolehome .chome-ctl #chomenote{font-size:11px;color:var(--text-tertiary)}
+    #consolehome .chome-ctl #chomenote.err{color:#e05561}
+    [data-theme="lcars"] #consolehome .chome-ctl #chometext{font-family:var(--font-body)}
+    .chome-empty{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--text-tertiary);font-size:13px;text-align:center;padding:24px}
+    .chome-inline{background:none;border:none;color:#4fd0e0;text-decoration:underline;cursor:pointer;font:inherit}
     /* the ONE banner: NOSTROMO + return to HOME. No usage here. */
     .sbanner{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:6px 12px;border-bottom:1px solid var(--edge);background:var(--surface-raised)}
     .sbanner .sbrand{font-weight:700;letter-spacing:.18em;font-size:13px;color:var(--text-primary)}
@@ -1904,6 +1954,11 @@
        "without anything else" is easier to be sure of when the other regions are not rendered at
        all than when they are individually switched off. body[data-view] picks exactly one. -->
   <section id="simpleview" class="simple" aria-label="All ships and agents" hidden></section>
+
+  <!-- CONSOLE HOME — the DEFAULT landing view (operator 2026-09-08). The zoomed single XO term with
+       keystroke passthrough; a SIBLING of main.workspace like #simpleview so body[data-view] picks
+       exactly one. Rendered by renderConsoleHome(). -->
+  <section id="consolehome" class="chome" aria-label="Console home — the XO terminal" hidden></section>
   <footer class="credit">NOSTROMO Flag Bridge — fleet console</footer>
 
   <!-- SETTINGS — a dismissable MODAL overlay (hidden by default; closes on ✕ / backdrop / Esc). -->
