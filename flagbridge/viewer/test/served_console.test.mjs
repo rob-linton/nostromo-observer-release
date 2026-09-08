@@ -1449,3 +1449,33 @@ test('drill-centre divergence is RESOLVED in the register (operator ruled keep-b
   assert.ok(/KEEP BOTH/.test(block) && /toggle/i.test(block), 'the note records the operator ruling + the toggle as the mechanism');
   assert.ok(/drillFeed/.test(block) && /drillmodectl/.test(block), 'its predicate asserts the toggle actually exists (non-vacuous)');
 });
+
+test('console home DEFECT-1: paints on mount (scrollback prefetch); an empty snap never wipes to black', () => {
+  // openZoomSocket: an EMPTY snap must NOT reset the term (that was the black-forever bug)
+  assert.match(app, /if \(bytes && bytes\.length\) \{ st\.term\.reset\(\); st\.term\.write\(bytes\); st\.painted = true; \}/, 'an empty snap is not painted (no reset→black)');
+  // mountConsoleTerm: a placeholder + a scrollback prefetch on mount
+  const mct = sliceFn(app, 'function mountConsoleTerm');
+  assert.ok(/loading the XO/.test(mct), 'a placeholder is written on mount (never pure-black)');
+  assert.ok(/prefetchConsoleScreen\(st, z\)/.test(mct), 'the scrollback prefetch is kicked off on mount');
+  // the prefetch fetches /scrollback, guards live content, skips headless, CRLF-normalizes
+  const pf = sliceFn(app, 'async function prefetchConsoleScreen');
+  assert.ok(pf, 'prefetchConsoleScreen exists');
+  assert.match(pf, /\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/scrollback\?pane=/, 'it fetches the pane scrollback (REST)');
+  assert.ok(/if \(st\.painted\) return;/.test(pf), 'it never overwrites live content already painted');
+  assert.ok(/st\.headless/.test(pf), 'it skips headless panes (their /scrollback is empty by design)');
+  assert.ok(/\\r\\n/.test(pf), 'CRLF-normalizes for xterm (convertEol:false)');
+});
+
+test('console home DEFECT-2: a card strip is the PRIMARY XO switcher (click to swap)', () => {
+  assert.ok(/id="chomecards"/.test(app), 'the card strip container is in the console home');
+  const rcc = sliceFn(app, 'function renderConsoleCards');
+  assert.ok(rcc, 'renderConsoleCards exists');
+  assert.ok(/consoleXoList\(ranked\)/.test(rcc) && /chome-card/.test(rcc), 'one card per XO across ships (rank order)');
+  assert.ok(/active/.test(rcc) && /data-ship=/.test(rcc) && /data-pane=/.test(rcc), 'cards carry ship/pane + mark the active XO');
+  // clicking a card sets consoleSel + re-mounts (the swap mechanism)
+  assert.match(app, /closest\('\.chome-card\[data-ship\]'\)[\s\S]{0,240}consoleSel = \{ ship: card\.dataset\.ship, pane: card\.dataset\.pane \}[\s\S]{0,80}renderConsoleHome/, 'clicking a card switches the shown XO');
+  assert.match(app, /renderConsoleCards\(ranked, z\); \/\/ DEFECT-2/, 'the strip refreshes each poll (add/remove ships, move highlight)');
+  // the active card carries the XO-cyan border (not grey), and the strip scrolls on overflow
+  assert.match(html, /\.chome-card\.active\{border-color:#4fd0e0/, 'the active card has the XO-accent border');
+  assert.match(html, /\.chome-cards\{[^}]*overflow-x:auto/, 'the strip scrolls horizontally on overflow (cards stay legible)');
+});

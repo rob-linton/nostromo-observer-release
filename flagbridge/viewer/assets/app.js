@@ -3375,16 +3375,25 @@ function openZoomSocket(st) {
     if (st.term) {
       // PTY (XO) zoom: the emulator interprets the cursor redraws — the spinner overwrites in place;
       // xterm's own viewport scrollback makes it scrollable natively.
-      if (m.t === 'snap') { st.term.reset(); st.term.write(bytes); st.lastSeq = m.seq || 0; requestAnimationFrame(() => fitSimpleTerm(st.term, st.container)); }
-      else if (m.t === 'out') { if (m.seq != null && st.lastSeq != null && m.seq <= st.lastSeq) return; st.term.write(bytes); if (m.seq != null) st.lastSeq = m.seq; }
+      if (m.t === 'snap') {
+        // DEFECT-1 (console home): an EMPTY snap — an idle pane whose server-side tail is empty —
+        // must NOT reset the term, or the viewport goes solid-black with nothing to bring it back
+        // (an idle XO then emits no `out` to repaint). Keep whatever is shown (the scrollback
+        // prefetch / the placeholder) and only reset+repaint when the snap actually carries bytes.
+        if (bytes && bytes.length) { st.term.reset(); st.term.write(bytes); st.painted = true; }
+        st.lastSeq = m.seq || 0;
+        requestAnimationFrame(() => fitSimpleTerm(st.term, st.container));
+      } else if (m.t === 'out') { if (m.seq != null && st.lastSeq != null && m.seq <= st.lastSeq) return; st.term.write(bytes); st.painted = true; if (m.seq != null) st.lastSeq = m.seq; }
       return;
     }
     if (m.t === 'snap') {
-      st.buf = decodeSimple(st, bytes).slice(-ZOOM_BUF_CAP);
-      clearTimeout(st.rt);
-      flushZoom(st);
+      // DEFECT-1 (headless XO): an EMPTY snap must not blank the pane — keep the placeholder / prior
+      // transcript. Only replace the buffer when the snapshot actually decodes to something.
+      const dec = decodeSimple(st, bytes);
+      if (dec) { st.buf = dec.slice(-ZOOM_BUF_CAP); st.painted = true; clearTimeout(st.rt); flushZoom(st); }
     } else if (m.t === 'out') {
-      appendZoom(st, decodeSimple(st, bytes));
+      const dec = decodeSimple(st, bytes);
+      if (dec) { if (!st.painted) { st.buf = ''; } st.painted = true; appendZoom(st, dec); } // first real output clears the placeholder
     }
   };
   ws.onclose = () => {
@@ -3473,8 +3482,6 @@ function consoleResolve(ranked) {
 }
 function consoleHomeHtml(ranked, z) {
   const xos = consoleXoList(ranked);
-  const idx = xos.findIndex((x) => x.ship === z.ship && x.pane === z.pane);
-  const alt = xos.filter((_, i) => i !== idx).map((x) => x.shipLabel).slice(0, 5).join(' · ');
   const isPty = z.isPty;
   const termEl = isPty
     ? `<div class="szoom-term szoom-xterm" data-pty="1" tabindex="0" aria-label="${esc(z.label)} live terminal — type to drive the XO"></div>`
@@ -3482,10 +3489,11 @@ function consoleHomeHtml(ranked, z) {
   return (
     `<div class="chome-banner">` +
       `<span class="chome-brand"><span class="chome-mark" aria-hidden="true"></span>NOSTROMO</span>` +
-      `<button class="chome-switch" id="chomeswitch" type="button" title="Switch ship / XO"${xos.length < 2 ? ' disabled' : ''}>` +
+      // The ‹ › switch pill is now the SECONDARY (keyboard/edge) affordance — the operator preferred
+      // the CARD STRIP below as the primary switcher. Kept compact: current XO + a cycle arrow pair.
+      `<button class="chome-switch" id="chomeswitch" type="button" title="Cycle XO (the card strip below is the primary switcher)"${xos.length < 2 ? ' disabled' : ''}>` +
         `<span class="dot"></span><b>${esc(z.shipLabel)} · XO</b>` +
         (xos.length > 1 ? `<span class="chev">◂ ▸</span>` : '') +
-        (alt ? `<span class="alt">${esc(alt)}${xos.length > 6 ? ' · +' + (xos.length - 6) : ''}</span>` : '') +
       `</button>` +
       `<span class="chome-spacer"></span>` +
       `<button class="chome-usage" id="chomeaccts" type="button" aria-haspopup="true" aria-expanded="false" title="Accounts — per-account 5h/weekly usage + swap the active account">` +
@@ -3494,6 +3502,10 @@ function consoleHomeHtml(ranked, z) {
       `<button class="chome-glance" id="chomeglance" type="button" title="The 3-mode ALL / XOs / ZOOM glance (belayed from the landing)">▤ GLANCE</button>` +
       `<button class="chome-homebtn" id="chomehome" type="button" title="The fleet wall — every ship in the overview">◂ HOME</button>` +
     `</div>` +
+    // DEFECT-2: the PRIMARY XO switcher — a thin horizontal strip of small cards, one per docked
+    // ship's XO (consoleXoList, rank order). Click a card to switch the term to that XO. The active
+    // card is XO-cyan bordered. Scrolls horizontally when it overflows (cards stay legible).
+    `<div class="chome-cards" id="chomecards" role="tablist" aria-label="Switch XO"></div>` +
     `<div class="szoom chome-stage" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''} data-xo="1">` +
       `<div class="chome-ttitle"><span class="k">XO · ${esc(z.shipLabel)}${z.label ? ' · ' + esc(z.label) : ''}</span><span class="sub" id="chomesub">interactive — click the term and type to drive the XO</span><span class="live" id="chomelive"></span></div>` +
       termEl +
@@ -3514,6 +3526,28 @@ function updateConsoleBanner(ranked, z) {
     live.className = 'live' + (ok ? '' : ' off');
   }
   if (consoleAcctOpen) renderConsoleAccounts(z); // keep the open ACCOUNTS drawer fresh each poll
+  renderConsoleCards(ranked, z); // DEFECT-2: refresh the XO card strip (add/remove ships, move highlight)
+}
+// DEFECT-2: the PRIMARY XO switcher — a thin strip of small cards, one per docked ship's XO. Poll-safe
+// (rebuilt only when the XO set / active / liveness changes). Clicking a card switches the term (the
+// delegated handler sets consoleSel + re-mounts). The active card carries the XO-cyan border.
+function renderConsoleCards(ranked, z) {
+  const host = document.getElementById('chomecards');
+  if (!host) return;
+  const xos = consoleXoList(ranked);
+  const sig = xos.map((x) => `${x.ship}~${x.pane}~${x.shipLabel}~${!x.p || x.p.connected !== false ? 1 : 0}`).join('|') + `|@${z.ship}~${z.pane}`;
+  if (host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = xos
+    .map((x) => {
+      const active = x.ship === z.ship && x.pane === z.pane;
+      const liveOk = !x.p || x.p.connected !== false;
+      return (
+        `<button class="chome-card${active ? ' active' : ''}" type="button" role="tab" aria-selected="${active ? 'true' : 'false'}" data-ship="${esc(x.ship)}" data-pane="${esc(x.pane)}" title="Show ${esc(x.shipLabel)}'s XO">` +
+        `<span class="dot ${liveOk ? 'ok' : 'dark'}"></span><b class="cn">${esc(x.shipLabel)}</b><span class="xo">XO</span></button>`
+      );
+    })
+    .join('');
 }
 // The console-home ACCOUNTS drawer (addendum, operator 2026-09-08) — reuses accountsCascadeHtml (the
 // drill-in panel) for the CURRENT ship, wired to the SAME /api/ships/:id/usage/{swap,autoswap}
@@ -3595,21 +3629,49 @@ function renderConsoleHome(ranked) {
 }
 function mountConsoleTerm(host, z) {
   const termHost = host.querySelector('.szoom-term');
-  const st = { ship: z.ship, pane: z.pane, headless: z.headless, closed: false, backoff: 800, follow: true };
+  const st = { ship: z.ship, pane: z.pane, headless: z.headless, closed: false, backoff: 800, follow: true, painted: false };
   if (z.isPty) {
     st.container = termHost;
     st.term = makeSimpleTerm(termHost, z.cols, z.rows, 8000); // deep scrollback for the focused home term
     st.lastSeq = null;
+    // DEFECT-1: never a pure-black viewport. Paint a placeholder immediately, then PREFETCH the XO's
+    // scrollback so its recent screen shows on mount even when the live snap-on-connect is empty (an
+    // idle XO with an empty server-side tail). A real snap/out later replaces it (openZoomSocket).
+    st.term.write(`\x1b[2m● LIVE · ${z.label || z.pane} — loading the XO's screen…\x1b[0m\r\n`);
     fitSimpleTerm(st.term, termHost);
     if ('ResizeObserver' in window) { st.ro = new ResizeObserver(() => fitSimpleTerm(st.term, termHost)); st.ro.observe(termHost); }
+    prefetchConsoleScreen(st, z);
+    // one delayed refit for the 0-height-at-mount case (flex layout not settled on the first frame)
+    setTimeout(() => { if (zoomStream === st) fitSimpleTerm(st.term, termHost); }, 260);
   } else {
     st.pre = termHost;
-    st.buf = '';
+    // DEFECT-1 (headless XO): a placeholder so an idle headless XO with an empty snap is never blank;
+    // the first real `out` transcript frame clears it (openZoomSocket). Scrollback is empty for
+    // headless by design (ring_text never fills), so there is no prefetch — the out stream paints it.
+    st.buf = `\x1b[2m● LIVE · ${z.label || z.pane} — awaiting the XO transcript…\x1b[0m\n`;
+    flushZoom(st);
     termHost.addEventListener('scroll', () => { st.follow = termHost.scrollTop + termHost.clientHeight >= termHost.scrollHeight - 4; });
   }
   zoomStream = st;
   openZoomSocket(st);
   buildConsolePassthrough(host.querySelector('#chomectl'), z, termHost);
+}
+// DEFECT-1 scrollback prefetch: fetch the pane's recent scrollback over REST and paint it on mount,
+// so a PTY XO shows its current screen immediately even if the live snap is empty. Guarded so it
+// never clobbers real live content (skips if a snap/out already painted). Headless panes are skipped
+// — their /scrollback is empty by design (ring_text never fills; see the crew-tile caveat), and the
+// pre/decodeSimple path + the placeholder already cover them.
+async function prefetchConsoleScreen(st, z) {
+  if (!st || !st.term || st.headless) return;
+  const res = await api(`/api/ships/${encodeURIComponent(z.ship)}/scrollback?pane=${encodeURIComponent(z.pane)}&lines=400`);
+  if (!st.term || st.closed || zoomStream !== st) return; // switched away / torn down while awaiting
+  if (st.painted) return; // a live snap/out already painted the real screen — don't overwrite it
+  const text = (!failed(res) && res && typeof res.text === 'string') ? res.text : '';
+  if (!text.trim()) return; // nothing to prefill (idle with empty ring) — the placeholder stays
+  st.term.reset();
+  st.term.write(text.replace(/\r?\n/g, '\r\n')); // xterm needs CRLF (convertEol:false)
+  st.prefilled = true;
+  if (st.container) requestAnimationFrame(() => fitSimpleTerm(st.term, st.container));
 }
 // The NO-ARM interactive path — the operator's "click the term, keystrokes go straight to the XO"
 // ruling. A single confirm fires on the FIRST keystroke (once per mount); once given, keystrokes
@@ -3729,6 +3791,15 @@ document.addEventListener('click', (ev) => {
   if (t.closest('#chomeglance')) { ev.preventDefault(); setView('simple'); return; }
   if (t.closest('#chomeswitch')) { ev.preventDefault(); consoleCycle(); return; }
   if (t.closest('#chomeaccts')) { ev.preventDefault(); consoleAcctOpen = !consoleAcctOpen; renderConsoleAccounts(consoleResolve(lastRanked || [])); return; }
+  // DEFECT-2: click an XO card → make it the shown XO (set consoleSel + re-mount the home term).
+  const card = t.closest('.chome-card[data-ship]');
+  if (card) {
+    ev.preventDefault();
+    if (consoleSel && consoleSel.ship === card.dataset.ship && consoleSel.pane === card.dataset.pane) return; // already shown
+    consoleSel = { ship: card.dataset.ship, pane: card.dataset.pane };
+    renderConsoleHome(lastRanked || []);
+    return;
+  }
 });
 // The interactive XO input row — the SAME contract as the drill-in control panel (`/input` +
 // `/control`, arm gate, XO second-arm confirm), scoped to this one XO pane. Scope is confirmed
