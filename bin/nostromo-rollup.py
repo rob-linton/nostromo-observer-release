@@ -72,35 +72,19 @@ def intent():
             "directives_open": uninstrumented, "intent_grounded": grounded, "intent_total": total}
 
 
-def cost():
-    rc, out = _run([sys.executable, "bin/nostromo-instrument-cost-spend.py"])
-    m = re.search(r"cost-spend:\s*(.*)", out)
-    verdict = m.group(1).strip() if m else (out.strip().splitlines()[-1] if out.strip() else "no output")
-    checked = 0
-    mc = re.search(r"checked=(\d+)", out)
-    if mc:
-        checked = int(mc.group(1))
-    # green ONLY on exit 0 AND a non-vacuous CE read (>=1 day)
-    if rc == 0 and checked > 0:
-        rollup = f"GREEN: {verdict}"
-    elif rc == 2 or checked == 0:
-        rollup = f"CHECK_BROKEN: {verdict}"
-    else:
-        rollup = f"RED: {verdict}"
-    return {"cost_rollup": rollup, "cost_exit": rc, "cost_checked": checked}
+# cost() removed in harness v2 (2026-09-09): all AWS/cost tooling deleted per operator
+# directive ("delete all cost tooling — I'll manage billing"). Do NOT re-add a cost gate here.
 
 
 def main():
     e = escalations()
     i = intent()
-    c = cost()
-    out = {**e, **i, **c,
+    out = {**e, **i,
            # the fields the harness attention block copies verbatim:
            "attention": {
                "escalations_rollup": e["escalations_rollup"],
                "intent": i["intent_line"],
                "directives_open": i["directives_open"],
-               "cost_rollup": c["cost_rollup"],
            }}
     if "--json" in sys.argv:
         print(json.dumps(out, indent=2))
@@ -108,7 +92,6 @@ def main():
     print("nostromo rollup (computed from gate exit codes — NOT hand-authored):")
     print(f"  escalations : {e['escalations_rollup']}  (exit {e['escalations_exit']}, checked {e['escalations_checked']})")
     print(f"  intent      : {i['intent_line']}  (exit {i['intent_exit']})")
-    print(f"  cost-spend  : {c['cost_rollup']}  (exit {c['cost_exit']}, checked {c['cost_checked']})")
     print("  → copy these into harness-summary.attention verbatim; if a gate is non-zero the field is RED.")
     return 0
 
