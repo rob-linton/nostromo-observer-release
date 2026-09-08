@@ -11,7 +11,10 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import json, os, glob, datetime, re, sys
-R = '/home/reviewer/src/nostromo-observer'
+# Repo root: resolve to THIS repo (this script lives in <repo>/bin/), not a
+# hardcoded /home/reviewer clone that PermissionError-crashes as any other unix
+# user (operator "Fix now" 2026-09-08; adversary panel wx8tt0xb0 F3/hardcode-triage).
+R = os.environ.get('NOSTROMO_REPO_ROOT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 D = os.path.join(os.path.expanduser("~"), ".nostromo-review-agent", "projects",
                  os.path.expanduser("~/src/nostromo-observer").replace("/", "-"))
 hours = int(os.environ.get("WINDOW_H", "24"))
