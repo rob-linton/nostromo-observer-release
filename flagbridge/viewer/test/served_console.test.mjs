@@ -1343,7 +1343,7 @@ test('console home: keystroke PASSTHROUGH is NO-ARM (one-time confirm, then it f
   assert.ok(/\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/input/.test(pass) && /confirm: true/.test(pass), 'printable text is a confirm:true /input write');
   assert.ok(/\/api\/ships\/\$\{encodeURIComponent\(z\.ship\)\}\/control/.test(pass), 'named/editing keys go via /control');
   assert.ok(/ev\.key\.length === 1.*send\(ev\.key, false\)/s.test(pass), 'a printable keydown on the term sends the char (no arm)');
-  assert.ok(/NAMED_KEY\[ev\.key\]/.test(pass) && /'C-c' : 'C-d'/.test(pass), 'Enter/Backspace/Tab/Esc/arrows + Ctrl-C/D route to keys');
+  assert.ok(/NAMED_KEY\[ev\.key\]/.test(pass) && /c: 'C-c', d: 'C-d'/.test(pass), 'Enter/Backspace/Tab/Esc/arrows + Ctrl-C/D route to keys');
 });
 
 test('console home: the banner + the existing views stay reachable (nothing broken)', () => {
@@ -1403,4 +1403,17 @@ test('console home: ACCOUNTS show + swap (addendum) — reuses PR1/PR2 usage, to
   assert.match(oacc, /closest\('#consolehome'\)\) return/, 'the drill-in account handler ignores #consolehome (no wrong-ship swap)');
   // scope is resolved fresh and never assumed control for a new ship
   assert.match(app, /consoleScope = 'view'; \/\/ unknown until buildConsolePassthrough re-fetches/, 'scope resets to view on a ship switch until re-fetched');
+});
+
+test('console home: fuller keystroke vocabulary (PR-B) — newline, Home/End, Ctrl-A/E/K/U', () => {
+  const pass = sliceFn(app, 'async function buildConsolePassthrough');
+  // Shift+Enter → newline (LF, no submit); Alt/Option+Enter → alt-enter (ESC+CR, no submit)
+  assert.match(pass, /ev\.key === 'Enter' && ev\.shiftKey[\s\S]{0,80}sendKey\('newline'\)/, 'Shift+Enter sends a non-submitting newline');
+  assert.match(pass, /ev\.key === 'Enter' && ev\.altKey[\s\S]{0,80}sendKey\('alt-enter'\)/, 'Alt/Option+Enter sends a non-submitting newline');
+  // Ctrl+<letter> readline editing — a/e/k/u present; c/d are the interrupt/eof
+  assert.match(pass, /CTRL_KEY = \{[^}]*a: 'c-a'[^}]*e: 'c-e'[^}]*k: 'c-k'[^}]*u: 'c-u'/, 'Ctrl-A/E/K/U map to readline edits');
+  // Ctrl-W/R/L are DELIBERATELY excluded (browser-reserved: close tab / reload / omnibox)
+  assert.ok(!/w: 'c-w'/.test(pass) && !/r: 'c-r'/.test(pass), 'browser-reserved Ctrl-W/R are not intercepted');
+  // Home/End join the named-key map
+  assert.match(pass, /Home: 'home', End: 'end'/, 'Home/End are line-nav keys');
 });

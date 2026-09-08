@@ -40,10 +40,18 @@ pub struct ControlBody {
 #[serde(rename_all = "kebab-case")]
 pub enum NamedKey {
     Enter,
+    // The flag-bridge (adapter.rs ControlKey::wire) and the broker /control both use "esc"; the
+    // kebab-case default would only accept "escape", so a console Esc was silently rejected by the
+    // bridge's deserialize (unknown variant) end-to-end — the "Esc cancels" path never reached the
+    // pty. Accept "esc" (primary) + "escape" (back-compat). Surfaced by the PR-B wire-token pin test.
+    #[serde(rename = "esc", alias = "escape")]
     Escape,
-    #[serde(rename = "c-c", alias = "ctrl-c")]
+    // The flag-bridge emits the UPPERCASE "C-c"/"C-d" (adapter.rs ControlKey::wire, matching the
+    // broker /control token), so accept those too — the kebab-case "c-c"/"ctrl-c" alone silently
+    // rejected the console's Ctrl-C/Ctrl-D at the bridge deserialize (same class as the esc bug).
+    #[serde(rename = "c-c", alias = "ctrl-c", alias = "C-c")]
     CtrlC,
-    #[serde(rename = "c-d", alias = "ctrl-d")]
+    #[serde(rename = "c-d", alias = "ctrl-d", alias = "C-d")]
     CtrlD,
     Tab,
     Backspace,
@@ -51,6 +59,23 @@ pub enum NamedKey {
     Down,
     Left,
     Right,
+    // Fuller terminal fidelity for the console home (PR-B). Still a CLOSED, audited set — each maps
+    // to ONE fixed byte sequence; a console can still never emit an arbitrary escape.
+    Home,
+    End,
+    #[serde(rename = "c-a", alias = "ctrl-a")]
+    CtrlA,
+    #[serde(rename = "c-e", alias = "ctrl-e")]
+    CtrlE,
+    #[serde(rename = "c-k", alias = "ctrl-k")]
+    CtrlK,
+    #[serde(rename = "c-u", alias = "ctrl-u")]
+    CtrlU,
+    /// Shift+Enter — a newline that does NOT submit (LF), matching the term's own Shift+Enter.
+    Newline,
+    /// Option/Alt+Enter — a newline that does NOT submit (ESC+CR), matching the term's Option+Enter.
+    #[serde(rename = "alt-enter")]
+    AltEnter,
 }
 
 impl NamedKey {
@@ -68,6 +93,14 @@ impl NamedKey {
             NamedKey::Down => b"\x1b[B",
             NamedKey::Right => b"\x1b[C",
             NamedKey::Left => b"\x1b[D",
+            NamedKey::Home => b"\x1b[H",
+            NamedKey::End => b"\x1b[F",
+            NamedKey::CtrlA => b"\x01",
+            NamedKey::CtrlE => b"\x05",
+            NamedKey::CtrlK => b"\x0b",
+            NamedKey::CtrlU => b"\x15",
+            NamedKey::Newline => b"\n",
+            NamedKey::AltEnter => b"\x1b\r",
         }
     }
 }
@@ -207,6 +240,42 @@ mod tests {
         assert_eq!(NamedKey::Left.to_bytes(), b"\x1b[D");
         assert_eq!(NamedKey::CtrlC.to_bytes(), b"\x03");
         assert_eq!(NamedKey::Enter.to_bytes(), b"\r");
+        // PR-B fuller-fidelity keys: line nav, readline editing, newline-without-submit.
+        assert_eq!(NamedKey::Home.to_bytes(), b"\x1b[H");
+        assert_eq!(NamedKey::End.to_bytes(), b"\x1b[F");
+        assert_eq!(NamedKey::CtrlA.to_bytes(), b"\x01");
+        assert_eq!(NamedKey::CtrlE.to_bytes(), b"\x05");
+        assert_eq!(NamedKey::CtrlK.to_bytes(), b"\x0b");
+        assert_eq!(NamedKey::CtrlU.to_bytes(), b"\x15");
+        assert_eq!(NamedKey::Newline.to_bytes(), b"\n"); // Shift+Enter — newline, no submit
+        assert_eq!(NamedKey::AltEnter.to_bytes(), b"\x1b\r"); // Option+Enter — newline, no submit
+    }
+
+    #[test]
+    fn named_key_wire_tokens_deserialize() {
+        // The exact wire tokens the flag-bridge emits (adapter.rs ControlKey::wire) must deserialize
+        // — this pins the two independent enums (flagbridge ControlKey ↔ bridge NamedKey) together.
+        let de = |s: &str| serde_json::from_str::<NamedKey>(&format!("\"{s}\"")).unwrap();
+        assert_eq!(de("home"), NamedKey::Home);
+        assert_eq!(de("end"), NamedKey::End);
+        assert_eq!(de("c-a"), NamedKey::CtrlA);
+        assert_eq!(de("c-e"), NamedKey::CtrlE);
+        assert_eq!(de("c-k"), NamedKey::CtrlK);
+        assert_eq!(de("c-u"), NamedKey::CtrlU);
+        assert_eq!(de("newline"), NamedKey::Newline);
+        assert_eq!(de("alt-enter"), NamedKey::AltEnter);
+        // the pre-existing set still round-trips (kebab-case + the c-* renames)
+        // The flag-bridge's wire() emits these EXACT tokens (adapter.rs) — each was silently rejected
+        // by this deserialize pre-PR-B, so the console's Ctrl-C/Ctrl-D/Esc never reached the pty.
+        assert_eq!(de("enter"), NamedKey::Enter);
+        assert_eq!(de("esc"), NamedKey::Escape);
+        assert_eq!(de("C-c"), NamedKey::CtrlC);
+        assert_eq!(de("C-d"), NamedKey::CtrlD);
+        assert_eq!(de("backspace"), NamedKey::Backspace);
+        // and the pre-existing kebab/alias forms still round-trip (any other caller)
+        assert_eq!(de("escape"), NamedKey::Escape);
+        assert_eq!(de("c-c"), NamedKey::CtrlC);
+        assert_eq!(de("ctrl-d"), NamedKey::CtrlD);
     }
 
     #[test]

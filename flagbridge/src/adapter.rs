@@ -142,6 +142,16 @@ pub enum ControlKey {
     Down,
     Left,
     Right,
+    // Fuller terminal fidelity for the console home (PR-B). Each wire token below is one the bridge's
+    // `NamedKey` accepts (kebab-case + the c-* renames), so the closed audited set holds end-to-end.
+    Home,
+    End,
+    CtrlA,
+    CtrlE,
+    CtrlK,
+    CtrlU,
+    Newline,
+    AltEnter,
 }
 
 impl ControlKey {
@@ -158,6 +168,14 @@ impl ControlKey {
             ControlKey::Down => "down",
             ControlKey::Left => "left",
             ControlKey::Right => "right",
+            ControlKey::Home => "home",
+            ControlKey::End => "end",
+            ControlKey::CtrlA => "c-a",
+            ControlKey::CtrlE => "c-e",
+            ControlKey::CtrlK => "c-k",
+            ControlKey::CtrlU => "c-u",
+            ControlKey::Newline => "newline",
+            ControlKey::AltEnter => "alt-enter",
         }
     }
 }

@@ -533,7 +533,10 @@ fn control_dispatch(key: console_auth::NamedKey) -> ControlTarget {
         Escape => ControlTarget::BrokerKey("esc"),
         CtrlC => ControlTarget::BrokerKey("C-c"),
         CtrlD => ControlTarget::BrokerKey("C-d"),
-        Tab | Up | Down | Left | Right | Backspace => ControlTarget::InputBytes(key.to_bytes()),
+        // Every other key (nav, readline editing, newline-no-submit) is delivered as its fixed byte
+        // sequence through /input — the broker /control only models the four keys above.
+        Tab | Up | Down | Left | Right | Backspace | Home | End | CtrlA | CtrlE | CtrlK | CtrlU
+        | Newline | AltEnter => ControlTarget::InputBytes(key.to_bytes()),
     }
 }
 

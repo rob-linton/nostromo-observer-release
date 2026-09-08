@@ -3502,6 +3502,16 @@ fn parse_control_key(s: &str) -> Option<ControlKey> {
         "down" => Some(ControlKey::Down),
         "left" => Some(ControlKey::Left),
         "right" => Some(ControlKey::Right),
+        // Fuller terminal fidelity for the console home (PR-B): line nav + readline editing +
+        // newline-without-submit. Each still maps to a fixed byte sequence via NamedKey.
+        "home" => Some(ControlKey::Home),
+        "end" => Some(ControlKey::End),
+        "c-a" => Some(ControlKey::CtrlA),
+        "c-e" => Some(ControlKey::CtrlE),
+        "c-k" => Some(ControlKey::CtrlK),
+        "c-u" => Some(ControlKey::CtrlU),
+        "newline" => Some(ControlKey::Newline),
+        "alt-enter" => Some(ControlKey::AltEnter),
         _ => None,
     }
 }
@@ -3805,6 +3815,15 @@ mod tests {
             "down",
             "left",
             "right",
+            // PR-B fuller-fidelity keys (console home): line nav + readline editing + newline-no-submit
+            "home",
+            "end",
+            "c-a",
+            "c-e",
+            "c-k",
+            "c-u",
+            "newline",
+            "alt-enter",
         ] {
             let k = parse_control_key(tok).unwrap_or_else(|| panic!("{tok} must parse"));
             assert_eq!(k.wire(), tok, "{tok} must round-trip to its wire token");

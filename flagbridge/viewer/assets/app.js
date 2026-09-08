@@ -3641,12 +3641,23 @@ async function buildConsolePassthrough(el, z, termEl) {
   // TYPE DIRECTLY INTO THE TERM — no arm. A printable char → send(char,false); a named/editing key →
   // sendKey(); Ctrl-C / Ctrl-D → the control keys. Other modified combos are left to the browser
   // (PR-B extends the key vocabulary — Home/End, Ctrl-A/E/K/U/W, Shift/Option+Enter).
-  const NAMED_KEY = { Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'esc', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
+  const NAMED_KEY = { Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'esc', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Home: 'home', End: 'end' };
+  // Ctrl+<letter> readline editing (PR-B). Ctrl-W/R/L are DELIBERATELY absent — the browser reserves
+  // them (close tab / reload / omnibox) and keydown often cannot preventDefault them; Ctrl-A/E/K/U
+  // are page-level and cancel cleanly. Ctrl-C/D are the interrupt/eof.
+  const CTRL_KEY = { c: 'C-c', d: 'C-d', a: 'c-a', e: 'c-e', k: 'c-k', u: 'c-u' };
   if (termEl) {
     termEl.addEventListener('click', () => { if (armedOnce === 'declined') armedOnce = false; });
     termEl.addEventListener('keydown', (ev) => {
-      if (ev.ctrlKey && !ev.metaKey && !ev.altKey && /^[cdCD]$/.test(ev.key)) { ev.preventDefault(); sendKey(/[cC]/.test(ev.key) ? 'C-c' : 'C-d'); return; }
-      if (ev.ctrlKey || ev.metaKey || ev.altKey) return; // leave other modified combos to the browser (PR-B)
+      // Shift+Enter → newline (LF); Alt/Option+Enter → ESC+CR — a newline that does NOT submit (PR-B).
+      if (ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { ev.preventDefault(); sendKey('newline'); return; }
+      if (ev.key === 'Enter' && ev.altKey && !ev.ctrlKey && !ev.metaKey) { ev.preventDefault(); sendKey('alt-enter'); return; }
+      // Ctrl+<letter> (interrupt/eof + readline editing).
+      if (ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        const c = CTRL_KEY[ev.key.toLowerCase()];
+        if (c) { ev.preventDefault(); sendKey(c); return; }
+      }
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return; // leave other modified combos to the browser
       if (NAMED_KEY[ev.key]) { ev.preventDefault(); sendKey(NAMED_KEY[ev.key]); return; }
       if (ev.key.length === 1) { ev.preventDefault(); send(ev.key, false); return; }
     });
