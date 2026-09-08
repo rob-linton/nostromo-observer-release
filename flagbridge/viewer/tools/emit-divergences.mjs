@@ -306,10 +306,15 @@ const ITEMS = [
     id: 'drill-centre-pane-grid-vs-single-feed',
     surface: 'drill-in-and-dock',
     kind: 'superset',
-    state: 'by_decision',
+    state: 'mockup_stale',
     note:
-      'the mockup draws ONE curated LIVE FEED · P-XO panel in the drill centre. Live draws a four-pane grid with a COLS selector, Zoom / A- / A+ / Fit / All / Pause, ARM CONTROL, a send box and a key row. This is the ORIGINAL BRIDGE functionality the operator required be kept ("I could see the controller AND the workers in one full screen panel with selectable columns... terms autoscrolled, I could send prompts, change columns"), so the superset directive and "iterate until they match" pull against each other here and no amount of iterating closes it. Either the mockup is updated to draw the grid, or the drill-in is restructured to the single feed and the capability is lost. Operator\'s call; named, not resolved.',
-    verify: () => /function setGridCols/.test(appJs) && /id="colsctl"/.test(appJs),
+      'RESOLVED by operator ruling (2026-09-08): "KEEP BOTH — grid default + feed alternate mode." The drill centre now carries a GRID/FEED toggle (#drillmodectl, PR-E), the same spirit as the console-home HOME/GLANCE toggle. GRID (default) is the four-pane bridge grid — selectable Cols/Rows, Zoom / A- / A+ / Fit / All / Pause, ARM CONTROL, the send box and the key row (the original-bridge capability the operator required be kept). FEED is the mockup\'s ONE curated LIVE FEED — the XO/controller pane shown full-bleed (the non-primary tiles are display:none\'d; the same live socket, so nothing is torn down). No capability is lost either way, and toggling back to GRID restores the saved columns/rows exactly. The mockup draws ONLY the single feed, so it is the stale artefact; live is the superset that also contains it. The toggle IS the mechanism the ruling asked for.',
+    verify: () =>
+      /function setGridCols/.test(appJs) &&
+      /id="colsctl"/.test(appJs) &&
+      /let drillFeed/.test(appJs) &&
+      /id="drillmodectl"/.test(appJs) &&
+      /#drillship\.feed-mode #shiptiles \.tile:not\(\.feed-primary\)\{display:none\}/.test(html),
   },
   {
     id: 'ship-bridge-expand-to-window',

@@ -1663,6 +1663,16 @@
     .shipbar .cols-ctl .lbl,.shipbar .rows-ctl .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);margin-right:2px}
     .shipbar .cols-ctl button,.shipbar .rows-ctl button{min-width:30px;padding:3px 0}
     .shipbar .cols-ctl button.on,.shipbar .rows-ctl button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+    /* PR-E: the GRID/FEED drill-centre mode toggle (segmented, same idiom as cols/rows) */
+    .shipbar .drillmode-ctl{display:inline-flex;align-items:center;gap:4px}
+    .shipbar .drillmode-ctl .lbl{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-secondary);margin-right:2px}
+    .shipbar .drillmode-ctl button{min-width:44px;padding:3px 8px;letter-spacing:.06em}
+    .shipbar .drillmode-ctl button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+    [data-theme="lcars"] .shipbar .drillmode-ctl button{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-body)}
+    [data-theme="lcars"] .shipbar .drillmode-ctl button.on{background:var(--accent-3);color:var(--on-accent)}
+    /* FEED mode: show ONLY the curated (XO) tile full-bleed; the grid-only Cols/Rows don't apply */
+    #drillship.feed-mode #shiptiles .tile:not(.feed-primary){display:none}
+    #drillship.feed-mode #colsctl,#drillship.feed-mode #rowsctl{opacity:.45;pointer-events:none}
     /* OPERATOR 2026-09-07: "the window is WAY too long. its supposed to fit in the viewable
        window". The tile stage was unbounded, so N panes made the drill as tall as it liked and
        the workspace scrolled a long way beneath the fold — measured at 1440x900 with six panes:
@@ -1763,7 +1773,7 @@
     [data-theme="lcars"] .qk{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-body)}
     [data-theme="lcars"] .qk:disabled{background:var(--surface-raised);color:var(--text-ghost)}
     @media (max-width:900px){.qk,.tile .follow,.tile .zoom,.swchip{min-height:44px}}
-    @media (max-width:700px){.tiles{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:none !important}.shipbar .cols-ctl,.shipbar .rows-ctl{display:none}.tile .tstate,.shipbar .cols-ctl .lbl,.shipbar .rows-ctl .lbl,.swchip,.link-led,.swchip .ix{font-size:12px}}
+    @media (max-width:700px){.tiles{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:none !important}.shipbar .cols-ctl,.shipbar .rows-ctl{display:none}.tile .tstate,.shipbar .cols-ctl .lbl,.shipbar .rows-ctl .lbl,.shipbar .drillmode-ctl .lbl,.swchip,.link-led,.swchip .ix{font-size:12px}}
     /* (5) the footer ribbon's left side: ● ONLINE (fleet-online, mirrors #onlinepill). The
        derived date readout that used to lead it was removed on operator directive 2026-09-07,
        along with the clock maths behind it. */

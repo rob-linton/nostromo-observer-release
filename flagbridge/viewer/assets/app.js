@@ -1303,6 +1303,12 @@ window.__flagTiles = tiles; // read-only debug handle for the measured audit (to
 let tilesShip = null;
 let activePane = null;
 let zoomPane = null;
+// PR-E: the drill-in centre has TWO modes (operator ruled "keep both"). GRID (default) = the
+// four-pane tiled grid with Cols/Rows + all controls (the original-bridge capability). FEED = the
+// mockup's ONE curated live feed — the XO/controller pane shown full-bleed. A toggle switches them;
+// no capability is lost (GRID restores everything). applyTileGrid + the grid ResizeObserver read
+// this flag so FEED lays out as a single cell without fighting the grid sizing.
+let drillFeed = false;
 // Operator item `console-term-scroll-focus-capture`: clicking INTO a term captures the mouse-wheel
 // to THAT term's scrollback (no chaining to the surrounding page); clicking OUT returns the wheel
 // to the surrounding scroll view. `wheelPane` is the term id that currently owns the wheel (or
@@ -1667,11 +1673,14 @@ let gridRo = null;
 function applyTileGrid() {
   const grid = document.getElementById('shiptiles');
   const wantedCols = Math.max(1, Math.min(4, Number(settings.console.termCols) || 2));
-  const rows = Math.max(1, Math.min(4, Number(settings.console.termRows) || 2));
+  let rows = Math.max(1, Math.min(4, Number(settings.console.termRows) || 2));
   if (!grid) return { grid: null, fit: wantedCols, effective: wantedCols, rows };
-  // EFFECTIVE columns: the operator's choice, capped by what the grid's width can hold
+  // EFFECTIVE columns: the operator's choice, capped by what the grid's width can hold. FEED mode
+  // (PR-E) overrides to a single cell — one curated feed, the non-primary tiles are display:none'd
+  // in CSS — without disturbing the operator's saved Cols/Rows (restored on the GRID toggle).
   const fit = grid.clientWidth ? Math.max(1, Math.floor((grid.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP))) : wantedCols;
-  const effective = Math.max(1, Math.min(wantedCols, fit));
+  const effective = drillFeed ? 1 : Math.max(1, Math.min(wantedCols, fit));
+  if (drillFeed) rows = 1;
   grid.style.gridTemplateColumns = `repeat(${effective}, minmax(0, 1fr))`;
   // The stage has a DEFINITE height (index.html `.tiles{height:var(--tile-stage-h,42vh)}`), so the
   // row count can divide it into exactly that many visible rows. Both tracks are set to the SAME
@@ -1727,6 +1736,7 @@ function setGridCols(n) {
   }
   if (grid && !gridRo && 'ResizeObserver' in window) {
     gridRo = new ResizeObserver(() => {
+      if (drillFeed) return; // FEED mode owns the layout (single cell) — don't re-impose the grid
       const g = document.getElementById('shiptiles');
       if (!g) return;
       const f = Math.max(1, Math.floor((g.clientWidth + TILE_GAP) / (MIN_TILE_W + TILE_GAP)));
@@ -1738,6 +1748,38 @@ function setGridCols(n) {
   }
   requestAnimationFrame(() => tiles.forEach(fitTile));
 }
+// PR-E: apply the drill centre mode (GRID default / FEED = one curated XO feed). FEED marks the
+// controller/XO tile `.feed-primary`; CSS shows ONLY it (the others display:none) and dims the
+// Cols/Rows controls that don't apply. Reuses the SAME live tiles + sockets — no capability is lost,
+// and toggling back to GRID restores the operator's saved columns/rows exactly. Re-applied after
+// each buildShipView so the chosen mode survives a rebuild (ship change / pane-set change).
+function applyDrillMode() {
+  const el = document.getElementById('drillship');
+  if (!el) return;
+  el.classList.toggle('feed-mode', drillFeed);
+  // the curated feed is the controller/XO pane; fall back to the first tile so FEED is never blank
+  const ctl = (lastShipDetail && (lastShipDetail.crew_panes || []).find((p) => p.role === 'controller')) || null;
+  let primaryId = ctl ? ctl.id : null;
+  if (!primaryId) { const first = tiles.values().next().value; primaryId = first ? first.sum.id : null; }
+  for (const t of tiles.values()) t.el.classList.toggle('feed-primary', t.sum.id === primaryId);
+  for (const b of el.querySelectorAll('#drillmodectl button')) {
+    b.classList.toggle('on', (b.dataset.drillmode === 'feed') === drillFeed);
+    b.setAttribute('aria-selected', ((b.dataset.drillmode === 'feed') === drillFeed) ? 'true' : 'false');
+  }
+  setGridCols(); // re-lay under the new mode (applyTileGrid is feed-aware); restores Cols on GRID
+  requestAnimationFrame(() => tiles.forEach(fitTile));
+}
+// Delegated: the GRID/FEED toggle survives the drill re-render, and the drill is rebuilt on ship /
+// pane-set change. A click sets the mode and re-applies it (no tile teardown — the live sockets stay).
+document.addEventListener('click', (ev) => {
+  const b = ev.target && ev.target.closest ? ev.target.closest('#drillmodectl button[data-drillmode]') : null;
+  if (!b) return;
+  ev.preventDefault();
+  const want = b.dataset.drillmode === 'feed';
+  if (want === drillFeed) return;
+  drillFeed = want;
+  applyDrillMode();
+});
 // S9 pane SWITCHER strip: one chip per pane (state dot + label); click selects (and, when
 // zoomed or on a phone, focuses) it. S8: ◀ ▶ and the [ / ] keys cycle panes.
 function paneOrder() {
@@ -2086,6 +2128,11 @@ function buildShipView(id, ship) {
     // the section's own title, so the pane grid reads as a delineated region like every other
     // section rather than as controls floating on the panel background
     `<span class="bandtitle">Live feed</span>` +
+    // PR-E: the drill centre's GRID (default, the four-pane bridge) / FEED (one curated XO feed)
+    // toggle — the operator ruled "keep both". Same segmented idiom as the SIMPLE ALL/XOs toggle.
+    `<span class="drillmode-ctl colsel" id="drillmodectl" role="tablist" aria-label="Drill centre mode"><span class="lbl">View</span>` +
+    `<button type="button" data-drillmode="grid" title="Four-pane grid — every pane, selectable columns/rows (default)" aria-label="Grid mode">GRID</button>` +
+    `<button type="button" data-drillmode="feed" title="One curated live feed — the XO pane, full width" aria-label="Feed mode">FEED</button></span>` +
     `<span class="cols-ctl colsel" id="colsctl"><span class="lbl">Cols</span>${[1, 2, 3, 4].map((n) => `<button type="button" data-cols="${n}" aria-label="${n} column${n === 1 ? '' : 's'}">${n}</button>`).join('')}</span>` +
     // ROWS, immediately beside COLS and built the same way. The operator asked to "select the
     // number of columns AND rows"; a row control anywhere else would read as an unrelated setting.
@@ -2182,6 +2229,7 @@ function buildShipView(id, ship) {
   tilesShip = id;
   setGridCols();
   setGridRows();
+  applyDrillMode(); // PR-E: re-assert the GRID/FEED mode after a rebuild (default GRID; keeps FEED if set)
   renderSwitcher();
   setActivePane((ordered[0] || {}).id || null);
   updateShipDot();

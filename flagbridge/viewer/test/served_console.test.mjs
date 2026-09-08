@@ -1417,3 +1417,35 @@ test('console home: fuller keystroke vocabulary (PR-B) — newline, Home/End, Ct
   // Home/End join the named-key map
   assert.match(pass, /Home: 'home', End: 'end'/, 'Home/End are line-nav keys');
 });
+
+test('drill-in centre: GRID default + FEED alternate toggle (PR-E) — keep both, no capability lost', () => {
+  // the GRID/FEED toggle in the shipbar (segmented, like the SIMPLE ALL/XOs toggle)
+  assert.ok(/id="drillmodectl"/.test(app) && /data-drillmode="grid"/.test(app) && /data-drillmode="feed"/.test(app), 'a GRID + FEED segmented toggle in the shipbar');
+  // GRID is the DEFAULT (drillFeed starts false)
+  assert.match(app, /let drillFeed = false;/, 'GRID is the default mode (drillFeed starts false)');
+  // the original-bridge GRID capability is NOT regressed: cols/rows + the tiles path stay
+  assert.ok(/function setGridCols/.test(app) && /id="colsctl"/.test(app) && /id="rowsctl"/.test(app), 'the four-pane grid + Cols/Rows controls are kept');
+  // applyTileGrid is FEED-aware — one cell, without disturbing the saved Cols/Rows
+  const atg = sliceFn(app, 'function applyTileGrid');
+  assert.ok(/drillFeed \? 1 :/.test(atg) && /if \(drillFeed\) rows = 1;/.test(atg), 'FEED lays out as a single cell; GRID restores the saved cols/rows');
+  // FEED marks the controller/XO tile and shows ONLY it (CSS), dimming the grid-only controls
+  const adm = sliceFn(app, 'function applyDrillMode');
+  assert.ok(adm && /role === 'controller'/.test(adm) && /feed-primary/.test(adm), 'FEED = the controller/XO pane, marked feed-primary');
+  assert.match(html, /#drillship\.feed-mode #shiptiles \.tile:not\(\.feed-primary\)\{display:none\}/, 'FEED shows only the curated tile');
+  assert.match(html, /#drillship\.feed-mode #colsctl,#drillship\.feed-mode #rowsctl\{opacity:[.0-9]+;pointer-events:none\}/, 'the grid-only Cols/Rows are dimmed in FEED');
+  // the mode is re-applied after a rebuild (so it survives a ship / pane-set change) and toggled on click
+  assert.match(app, /applyDrillMode\(\); \/\/ PR-E/, 'buildShipView re-asserts the mode after a rebuild');
+  assert.match(app, /closest\('#drillmodectl button\[data-drillmode\]'\)/, 'a click on the toggle switches mode');
+  // the grid ResizeObserver stands aside in FEED (does not re-impose the grid)
+  assert.match(app, /if \(drillFeed\) return; \/\/ FEED mode owns the layout/, 'the grid ResizeObserver yields to FEED');
+});
+
+test('drill-centre divergence is RESOLVED in the register (operator ruled keep-both; toggle is the mechanism)', () => {
+  const reg = read('tools/emit-divergences.mjs');
+  const i = reg.indexOf("id: 'drill-centre-pane-grid-vs-single-feed'");
+  assert.ok(i >= 0, 'the item is still registered');
+  const block = reg.slice(i, i + 1400);
+  assert.match(block, /state: 'mockup_stale'/, 'no longer an open by_decision — resolved (live is the superset, the mockup is behind)');
+  assert.ok(/KEEP BOTH/.test(block) && /toggle/i.test(block), 'the note records the operator ruling + the toggle as the mechanism');
+  assert.ok(/drillFeed/.test(block) && /drillmodectl/.test(block), 'its predicate asserts the toggle actually exists (non-vacuous)');
+});
