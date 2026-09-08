@@ -271,11 +271,11 @@ fn headless_event_to_lines(ev: &nostromo_headless::HeadlessEvent) -> Vec<String>
     }
 }
 
-/// Rows retained in a PTY pane's virtual screen before the top scrolls off (and is
-/// emitted to the feed). Generously larger than any spinner/input-box region, so an
-/// in-place redraw never overflows and thus never floods; real output that advances the
-/// cursor past this many rows scrolls the oldest line off and into the feed.
-const PTY_SCREEN_ROWS: usize = 48;
+/// Rows retained in a PTY pane's virtual screen. A bound only — completed lines are emitted
+/// as the cursor advances past them (not on scroll-off), so already-emitted rows below the
+/// live region are dropped from the front once the buffer exceeds this. Generously larger
+/// than any spinner/input-box region.
+const PTY_SCREEN_ROWS: usize = 256;
 
 /// A bounded, cursor-aware virtual screen that distils a PTY pane's cursor-addressed
 /// output into feed lines. Deliberately NOT a full terminal — just enough of a cursor
@@ -289,8 +289,13 @@ struct PtyScreen {
     rows: Vec<Vec<char>>,
     cur_row: usize,
     cur_col: usize,
-    /// The last line emitted to the feed, so an unchanged row that scrolls off twice does
-    /// not duplicate (the ring dedups too; this is the screen's own consecutive guard).
+    /// The highest row the cursor has reached. A newline that advances the cursor PAST this
+    /// (to fresh ground) completes a real line and emits it; a newline that stays at or below
+    /// it is part of an in-place redraw (a spinner returns to its rows via cursor-up, so they
+    /// never reach a new max) and emits nothing — the wall-scale collapse of c8cad2e.
+    max_row: usize,
+    /// The last line emitted to the feed, so an unchanged row committed twice does not
+    /// duplicate (the ring dedups too; this is the screen's own consecutive guard).
     last_emitted: Option<String>,
 }
 
@@ -356,25 +361,36 @@ impl PtyScreen {
         self.cur_col += 1;
     }
 
-    /// While the screen exceeds its bound, scroll the top row off and emit it (trimmed,
-    /// non-empty, consecutive-deduped).
-    fn scroll(&mut self, out: &mut Vec<String>) {
-        while self.rows.len() > PTY_SCREEN_ROWS {
-            let row = self.rows.remove(0);
-            self.cur_row = self.cur_row.saturating_sub(1);
-            let text: String = row.into_iter().collect();
-            let t = text.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if self.last_emitted.as_deref() != Some(t) {
-                self.last_emitted = Some(t.to_string());
-                out.push(t.to_string());
-            }
+    /// Emit ONE completed row (trimmed, non-empty, consecutive-deduped). Called when a
+    /// newline advances the cursor past this row to fresh ground — the line is finished —
+    /// so real output populates the feed promptly, while an in-place spinner redraw (which
+    /// never reaches a new max row) commits nothing.
+    fn commit(&mut self, idx: usize, out: &mut Vec<String>) {
+        let Some(row) = self.rows.get(idx) else {
+            return;
+        };
+        let text: String = row.iter().collect();
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        if self.last_emitted.as_deref() != Some(t) {
+            self.last_emitted = Some(t.to_string());
+            out.push(t.to_string());
         }
     }
 
-    /// Fold one chunk of PTY bytes, returning the lines that scrolled off (feed order).
+    /// Bound the buffer: rows below the live region are already committed, so drop the
+    /// oldest and shift the cursor/max indices down with them.
+    fn trim(&mut self) {
+        while self.rows.len() > PTY_SCREEN_ROWS {
+            self.rows.remove(0);
+            self.cur_row = self.cur_row.saturating_sub(1);
+            self.max_row = self.max_row.saturating_sub(1);
+        }
+    }
+
+    /// Fold one chunk of PTY bytes, returning the completed lines (feed order).
     fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
         let mut out = Vec::new();
         let mut buf = std::mem::take(&mut self.carry);
@@ -407,7 +423,10 @@ impl PtyScreen {
                             b'B' => {
                                 self.cur_row += num.unwrap_or(1);
                                 self.ensure_row(self.cur_row);
-                                self.scroll(&mut out);
+                                if self.cur_row > self.max_row {
+                                    self.max_row = self.cur_row;
+                                }
+                                self.trim();
                             }
                             b'C' => self.cur_col += num.unwrap_or(1),
                             b'D' => self.cur_col = self.cur_col.saturating_sub(num.unwrap_or(1)),
@@ -417,7 +436,10 @@ impl PtyScreen {
                                 self.cur_row = nums.first().copied().unwrap_or(1).saturating_sub(1);
                                 self.cur_col = nums.get(1).copied().unwrap_or(1).saturating_sub(1);
                                 self.ensure_row(self.cur_row);
-                                self.scroll(&mut out);
+                                if self.cur_row > self.max_row {
+                                    self.max_row = self.cur_row;
+                                }
+                                self.trim();
                             }
                             b'K' => {
                                 self.ensure_row(self.cur_row);
@@ -438,6 +460,7 @@ impl PtyScreen {
                                     self.rows.clear();
                                     self.cur_row = 0;
                                     self.cur_col = 0;
+                                    self.max_row = 0;
                                 }
                             }
                             _ => {}
@@ -474,9 +497,17 @@ impl PtyScreen {
                     i += 1;
                 }
                 0x0a => {
+                    let old = self.cur_row;
                     self.cur_row += 1;
                     self.ensure_row(self.cur_row);
-                    self.scroll(&mut out);
+                    // A newline reaching FRESH ground (a new max row) finished the line we
+                    // just left — emit it. A newline that stays within an already-drawn
+                    // region (a spinner's cursor-up redraw never reaches a new max) does not.
+                    if self.cur_row > self.max_row {
+                        self.max_row = self.cur_row;
+                        self.commit(old, &mut out);
+                    }
+                    self.trim();
                     self.cur_col = 0;
                     i += 1;
                 }
@@ -786,7 +817,10 @@ mod tests {
             "the old derivation floods (got {} lines)",
             old_lines.len()
         );
-        assert!(old_osc > 0, "the old derivation leaks OSC title text (got {old_osc})");
+        assert!(
+            old_osc > 0,
+            "the old derivation leaks OSC title text (got {old_osc})"
+        );
 
         // GREEN: the cursor-aware PTY derivation neither floods nor leaks.
         let mut new = ActivityLog::default();
@@ -798,7 +832,12 @@ mod tests {
             .count();
         let new_think = new_lines
             .iter()
-            .filter(|l| l["text"].as_str().unwrap_or("").contains("thinking with xhigh effort"))
+            .filter(|l| {
+                l["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("thinking with xhigh effort")
+            })
             .count();
         assert_eq!(new_osc, 0, "pty derivation must not leak OSC title text");
         assert!(
@@ -822,7 +861,11 @@ mod tests {
         }
         log.push_out_pty("ctl", 1, &real);
         let lines = log.recent_activity(100_000);
-        assert!(lines.len() >= 10, "real content must emit (got {})", lines.len());
+        assert!(
+            lines.len() >= 10,
+            "real content must emit (got {})",
+            lines.len()
+        );
         assert_eq!(lines[0]["text"], "progress line 0");
 
         // CR + erase-line (the real spinner idiom) overwrites to the FINAL content.
@@ -843,7 +886,8 @@ mod tests {
         }
         let l3 = log3.recent_activity(100_000);
         assert!(
-            l3.iter().all(|l| !l["text"].as_str().unwrap().contains("1m")),
+            l3.iter()
+                .all(|l| !l["text"].as_str().unwrap().contains("1m")),
             "a split CSI must not leak '1m' as text"
         );
         assert!(
