@@ -24,12 +24,15 @@ WHY IT CANNOT GO GREEN BY DRYING UP
     no code path where an unmeasurable repo reads as a pass.
 
 TARGETS
-    NOSTROMO_CONTROLLER_REPO (default /home/reviewer/src/nostromo-observer)
-    plus lib.repo_root() when it resolves to a different directory. Each repo is
-    its own `checked` item and its own finding.
+    lib.repo_root() — THIS controller repo — always. NOSTROMO_CONTROLLER_REPO
+    adds a second target when set. There is NO hardcoded default clone: a fixed
+    /home/reviewer path was unreadable from any other unix user and made this
+    instrument CRASH to vacuous on every non-operator2 clone (operator "Fix now"
+    2026-09-08; adversary panel wx8tt0xb0). Each repo is its own `checked` item
+    and its own finding.
 
 ENV KNOBS
-    NOSTROMO_CONTROLLER_REPO   controller clone to check   (default above)
+    NOSTROMO_CONTROLLER_REPO   extra controller clone to check   (default: none)
     NOSTROMO_REPO_ROOT         second target, via lib.repo_root()
     NOSTROMO_BEHIND_MAX        commits behind tolerated    (default 0)
     NOSTROMO_FETCH_TIMEOUT     seconds for `git fetch`     (default 60)
@@ -55,7 +58,11 @@ _s.loader.exec_module(lib)
 
 IDENT = "I5"
 SLUG = "controller-clone-fresh"
-DEFAULT_CONTROLLER_REPO = "/home/reviewer/src/nostromo-observer"
+# No hardcoded default clone. The controller repo to measure is lib.repo_root()
+# (added unconditionally in _targets); NOSTROMO_CONTROLLER_REPO adds an optional
+# extra. A former /home/reviewer hardcode was unreadable as any other unix user
+# and crashed the instrument to vacuous every tick (operator "Fix now" 2026-09-08).
+DEFAULT_CONTROLLER_REPO = os.environ.get("NOSTROMO_CONTROLLER_REPO") or None
 
 
 def _resolve(p) -> pathlib.Path:
@@ -83,8 +90,7 @@ def _targets() -> list:
         seen.add(key)
         out.append({"path": path, "why": why})
 
-    add(os.environ.get("NOSTROMO_CONTROLLER_REPO") or DEFAULT_CONTROLLER_REPO,
-        "controller-repo")
+    add(DEFAULT_CONTROLLER_REPO, "controller-repo")  # None unless env set → skipped
     try:
         add(lib.repo_root(), "repo-root")
     except Exception:
@@ -123,7 +129,17 @@ def _measure(repo: pathlib.Path, why: str, fetch_timeout: int) -> dict:
     res = {"repo": str(repo), "why": why, "ok": False, "reason": "",
            "behind": None, "dirty": None, "dirty_files": None, "ref": ""}
 
-    if not repo.is_dir():
+    try:
+        _is_dir = repo.is_dir()
+    except OSError as exc:
+        # is_dir() RAISES (not False) when the path EXISTS but is unreadable —
+        # e.g. another unix user's clone → PermissionError. Skip it as
+        # unmeasurable rather than letting it crash the whole instrument
+        # (the operator2-hardcode crash this fix removes; belt-and-braces so a
+        # bad NOSTROMO_CONTROLLER_REPO can never re-introduce it).
+        res["reason"] = "path not readable: %s" % type(exc).__name__
+        return res
+    if not _is_dir:
         res["reason"] = "path is not a directory"
         return res
 
