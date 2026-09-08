@@ -252,11 +252,14 @@ test('mockup parity: quiet severity, plain FLAG BRIDGE tag, option labels in the
   // PLANS/nostromo-flag-bridge/design/flag-bridge-console-lcars-mockup.html at 1440 and found
   // three divergences. These assertions hold the resolution so a later edit cannot drift back.
 
-  // (1) OPTION LABELS take the display face + uppercase, matching the mockup's `.opt .ol`.
-  assert.ok(/\[data-theme="lcars"\] \.qoptlabel\{[^}]*font-family:var\(--font-display\)/.test(html),
-    'option labels use the display face under LCARS');
+  // (1) OPTION LABELS keep the mockup's uppercase, but the FACE is now the body face (Inter).
+  // OPERATOR DECISION 2026-09-08 (via /blockers): Inter SUPERSEDES the mockup for the LCARS
+  // small-UI — the Antonio display face rendered janky at UI sizes (uneven stems / muddy counters,
+  // measured at deviceScaleFactor:1). Recorded as a by_decision divergence in emit-divergences.mjs.
+  assert.ok(/\[data-theme="lcars"\] \.qoptlabel\{[^}]*font-family:var\(--font-body\)/.test(html),
+    'option labels use the body face (Inter) under LCARS — operator ruled Inter supersedes the mockup display face');
   assert.ok(/\[data-theme="lcars"\] \.qoptlabel\{[^}]*text-transform:uppercase/.test(html),
-    'option labels are uppercase under LCARS');
+    'option labels keep the mockup uppercase under LCARS');
   // ...and the per-option EFFECT line stays in the body face, as `.opt .od` does in the mockup.
   assert.ok(!/\[data-theme="lcars"\] \.qopt \.qeff\{[^}]*text-transform:uppercase/.test(html),
     'the option effect line is NOT uppercased');
@@ -291,7 +294,9 @@ test('mockup parity: quiet severity, plain FLAG BRIDGE tag, option labels in the
   // (2b) the ANSWER button is the mockup's pill: --ok fill, display face, uppercase
   const ans = /\[data-theme="lcars"\] \.qopts button\{([^}]*)\}/.exec(html);
   assert.ok(ans, 'the LCARS answer-button rule is identifiable');
-  for (const need of ['background:var\\(--ok\\)', 'font-family:var\\(--font-display\\)', 'text-transform:uppercase']) {
+  // OPERATOR DECISION 2026-09-08: the ANSWER pill keeps the mockup --ok fill + uppercase, but its
+  // FACE is now the body face (Inter) — Inter supersedes the mockup for the LCARS small-UI.
+  for (const need of ['background:var\\(--ok\\)', 'font-family:var\\(--font-body\\)', 'text-transform:uppercase']) {
     assert.ok(new RegExp(need).test(ans[1]), `the ANSWER button carries ${need}`);
   }
 
@@ -499,7 +504,8 @@ test('P2 (1): LCARS is the DEFAULT theme — settings.mjs literal, THEMES lcars-
 
 test('P2 (2): the first-run WELCOME — display heading, purpose line, 3-step strip, separated copy pill, helper text, progress states, compact rows', () => {
   assert.ok(/class="welcome-h">No ships docked — <span class="hl">welcome aboard<\/span><\/h2>/.test(app), 'display-face heading NO SHIPS DOCKED — WELCOME ABOARD');
-  assert.ok(/\[data-theme="lcars"\] \.welcome-h\{font-family:var\(--font-display\)/.test(html), 'heading in Antonio under LCARS');
+  // OPERATOR DECISION 2026-09-08: Inter supersedes the mockup for the LCARS small-UI headings.
+  assert.ok(/\[data-theme="lcars"\] \.welcome-h\{font-family:var\(--font-body\)/.test(html), 'WELCOME heading in the body face (Inter) under LCARS — operator ruled Inter supersedes the mockup');
   assert.ok(/\.wall-empty\{[^}]*border-left:8px solid var\(--accent\)/.test(html) && /\[data-theme="lcars"\] \.wall-empty\{border-left-color:var\(--accent-3\);border-radius:var\(--radius-panel\)\}/.test(html), 'gold stripe + elbow radius like the #333 login card');
   assert.ok(/class="lede">The Flag Bridge shows every NOSTROMO ship/.test(app), 'one-line purpose');
   assert.ok((app.match(/<li class="step"><span class="n">0[123]<\/span>/g) || []).length === 3, 'three numbered registration steps');
@@ -927,7 +933,9 @@ test('every drill section carries the SAME band, not three different treatments'
   // what this test was written to protect — and only the fill drops to the interior surface.
   assert.match(band[1], /background:var\(--surface-raised\)/, 'interior bars take the interior surface, NOT the section purple');
   assert.ok(!/background:var\(--accent-4\)/.test(band[1]), 'and specifically not accent-4, which now marks section heads only');
-  assert.match(band[1], /font-family:var\(--font-display\)/, 'same display face as the mockup band');
+  // OPERATOR DECISION 2026-09-08: the LCARS small-UI face is now Inter (--font-body). The test's
+  // intent — ONE consistent face across all drill bands — still holds; only the face changed.
+  assert.match(band[1], /font-family:var\(--font-body\)/, 'one consistent band face (Inter) — operator ruled Inter supersedes the mockup display face');
   assert.match(band[1], /padding:8px 14px/, "the mockup's band padding");
   assert.match(html, /\[data-theme="lcars"\] \.panel-h\{[^}]*background:var\(--accent-4\)/, '.panel-h keeps the band it already had');
   // the pane grid has to say WHAT the section is, or a band with only controls is still unlabelled

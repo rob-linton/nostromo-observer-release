@@ -123,11 +123,11 @@ const ITEMS = [
     id: 'option-label-typography',
     surface: 'wall-sweep-rail-inbox',
     kind: 'fidelity',
-    state: 'closed',
-    note: 'option LABELS in the display face, uppercase; the effect line stays body face (mockup .opt .ol / .od)',
+    state: 'by_decision',
+    note: 'OPERATOR DECISION 2026-09-08 (via /blockers): Inter SUPERSEDES the mockup for the LCARS small-UI. Option labels now take the BODY face (Inter), not the display face (Antonio) the mockup .opt .ol specifies — Antonio rendered janky at UI sizes (uneven stems / muddy counters, measured at deviceScaleFactor:1). The mockup uppercase is kept.',
     verify: () => {
       const r = rule('[data-theme="lcars"] .qoptlabel');
-      return !!r && /font-family:var\(--font-display\)/.test(r) && /text-transform:uppercase/.test(r);
+      return !!r && /font-family:var\(--font-body\)/.test(r) && /text-transform:uppercase/.test(r);
     },
   },
   {
@@ -154,11 +154,11 @@ const ITEMS = [
     id: 'answer-pill',
     surface: 'wall-sweep-rail-inbox',
     kind: 'fidelity',
-    state: 'closed',
-    note: 'ANSWER is the mockup pill: --ok fill, display face, uppercase (mockup .qact .ans)',
+    state: 'by_decision',
+    note: 'OPERATOR DECISION 2026-09-08: Inter supersedes the mockup for the LCARS small-UI. The ANSWER pill keeps the mockup .qact .ans shape (--ok fill + uppercase) but the FACE is now the BODY face (Inter), not the display face.',
     verify: () => {
       const r = rule('[data-theme="lcars"] .qopts button');
-      return !!r && /background:var\(--ok\)/.test(r) && /font-family:var\(--font-display\)/.test(r) && /text-transform:uppercase/.test(r);
+      return !!r && /background:var\(--ok\)/.test(r) && /font-family:var\(--font-body\)/.test(r) && /text-transform:uppercase/.test(r);
     },
   },
   {

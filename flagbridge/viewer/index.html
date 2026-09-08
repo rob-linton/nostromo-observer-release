@@ -293,7 +293,7 @@
     .sship-planwrap{flex:0 0 auto;padding:4px 7px;border-bottom:1px solid var(--edge);min-width:0}
     .sship-planwrap .shipplan{background:transparent;border:none;padding:0}
     [data-theme="lcars"] .shipplan-x{color:var(--accent-2)}
-    [data-theme="lcars"] .shipplan-row .k{font-family:var(--font-display)}
+    [data-theme="lcars"] .shipplan-row .k{font-family:var(--font-body)}
     .ship .foot{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--text-ghost);flex-wrap:wrap}
     .ship .foot .fmeta{min-width:0;overflow-wrap:anywhere}
     .ship .notrep{color:var(--warn)}
@@ -333,7 +333,7 @@
     .sbanner .sback{background:var(--surface);border:1px solid var(--edge);color:var(--text-secondary);border-radius:4px;font:inherit;font-size:11px;letter-spacing:.06em;padding:4px 10px;cursor:pointer}
     .sbanner .sback:hover{border-color:var(--edge-bright);color:var(--text-primary)}
     [data-theme="lcars"] .sbanner .sbrand{font-family:var(--font-display)}
-    [data-theme="lcars"] .sbanner .sback{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display)}
+    [data-theme="lcars"] .sbanner .sback{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-body)}
     /* the fleet grid fills everything under the banner, edge to edge; cols set from ship count */
     .sfleet{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(var(--scols,1),1fr);grid-auto-rows:1fr;gap:2px;padding:2px;overflow:auto}
     .sfleet-empty{grid-column:1/-1;place-self:center;color:var(--text-ghost);font-size:13px}
@@ -366,7 +366,7 @@
     .sagt-term.sagt-xterm{padding:0;white-space:normal;word-break:normal;overflow:hidden;position:relative}
     .sagt-xterm .xterm{padding:1px}
     .sagt-none{grid-column:1/-1;place-self:center;color:var(--text-ghost);font-size:10px}
-    [data-theme="lcars"] .sship-n,[data-theme="lcars"] .sagt-cap{font-family:var(--font-display)}
+    [data-theme="lcars"] .sship-n,[data-theme="lcars"] .sagt-cap{font-family:var(--font-body)}
     /* OP-5.12 · the SIMPLE MODE TOGGLE — a prominent segmented ALL | XOs control in the banner. */
     .stoggle{margin-left:auto;display:inline-flex;border:1px solid var(--edge-bright);border-radius:5px;overflow:hidden;flex:0 0 auto}
     .stoggle .stog{background:var(--surface);border:none;color:var(--text-secondary);font:inherit;font-size:11px;font-weight:700;letter-spacing:.1em;padding:5px 14px;cursor:pointer}
@@ -374,13 +374,13 @@
     .stoggle .stog:hover{color:var(--text-primary)}
     .stoggle .stog.on{background:#4fd0e0;color:#06121a}
     [data-theme="lcars"] .stoggle{border:none;border-radius:var(--radius-pill);gap:2px;background:transparent}
-    [data-theme="lcars"] .stoggle .stog{font-family:var(--font-display);border-radius:var(--radius-pill);border-left:none;background:var(--surface-raised)}
+    [data-theme="lcars"] .stoggle .stog{font-family:var(--font-body);border-radius:var(--radius-pill);border-left:none;background:var(--surface-raised)}
     [data-theme="lcars"] .stoggle .stog.on{background:var(--accent-3);color:var(--on-accent)}
     /* ◂ BACK (from ZOOM) sits just after NOSTROMO; the zoomed term's label is pushed to the right. */
     .sbanner .szback{margin-left:6px}
     .szoom-title{margin-left:auto;font-size:11px;letter-spacing:.06em;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
     .szoom-title.xo{color:#4fd0e0;font-weight:700}
-    [data-theme="lcars"] .szoom-title{font-family:var(--font-display)}
+    [data-theme="lcars"] .szoom-title{font-family:var(--font-body)}
     /* MODE 2 (ZOOM) — one term filling the content area, SCROLLABLE, with an optional XO input row. */
     .szoom{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;background:var(--surface-inset);border:1px solid var(--edge);margin:2px;overflow:hidden}
     .szoom[data-xo]{border-color:#4fd0e0;box-shadow:inset 0 0 0 1px rgba(79,208,224,.30)}
@@ -402,7 +402,7 @@
     .szoom-ctl .szkeys{display:inline-flex;gap:4px}
     .szoom-ctl #sznote{font-size:11px;color:var(--text-tertiary)}
     .szoom-ctl #sznote.err{color:#e05561}
-    [data-theme="lcars"] .szoom-ctl button,[data-theme="lcars"] .szoom-ctl #sztext{font-family:var(--font-display)}
+    [data-theme="lcars"] .szoom-ctl button,[data-theme="lcars"] .szoom-ctl #sztext{font-family:var(--font-body)}
     .panel-h{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge);background:var(--surface-raised);flex-wrap:wrap}
     .panel-h .htitle{font-size:12px;letter-spacing:.06em;color:var(--text-primary);font-weight:700;min-width:0;overflow-wrap:anywhere}
     .panel-h .hmeta{font-size:11px;color:var(--text-secondary);margin-left:auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap;min-width:0}
@@ -459,7 +459,7 @@
        border + a coherent hover, so the whole row reads as one control cluster. */
     .shipbar select,.shipbar button{min-height:26px;box-sizing:border-box}
     .shipbar button{display:inline-flex;align-items:center;justify-content:center;gap:5px}
-    [data-theme="lcars"] .shipbar button,[data-theme="lcars"] .shipbar select{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display)}
+    [data-theme="lcars"] .shipbar button,[data-theme="lcars"] .shipbar select{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-body)}
     [data-theme="lcars"] .shipbar button:hover:not(.on):not(:disabled){background:var(--accent-2);color:var(--on-accent)}
     #shipdot{font-size:10.5px;color:var(--text-secondary)}
 
@@ -488,7 +488,7 @@
     #ctlundock:hover:not(:disabled){background:var(--crit);color:var(--frame,#0b0b12)}
     #ctlundock:disabled{opacity:.45;cursor:not-allowed}
     [data-theme="lcars"] .ctlundock{border:none;border-radius:var(--radius-pill);padding:4px 6px;background:transparent}
-    [data-theme="lcars"] #ctlundock{border:none;border-radius:var(--radius-pill);background:var(--crit);color:var(--on-accent);font-family:var(--font-display)}
+    [data-theme="lcars"] #ctlundock{border:none;border-radius:var(--radius-pill);background:var(--crit);color:var(--on-accent);font-family:var(--font-body)}
     [data-theme="lcars"] #ctlundock:disabled{background:var(--surface-raised);color:var(--text-ghost)}
     body[data-device="phone"] .ctlundock{margin-left:0;width:100%;justify-content:center}
 
@@ -525,7 +525,7 @@
     .qmore .qm-row .sev{font-size:9px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary);flex:none}
     .qmore .qm-row .qm-q{overflow:hidden;text-overflow:ellipsis;min-width:0}
     .qmore .qm-row .age{margin-left:auto;font-family:var(--font-data,ui-monospace,monospace);font-size:10.5px;color:var(--text-ghost);flex:none}
-    [data-theme="lcars"] .qmore .qm-h,[data-theme="lcars"] .qmore .qm-row .shiptag,[data-theme="lcars"] .qmore .qm-row .sev{font-family:var(--font-display)}
+    [data-theme="lcars"] .qmore .qm-h,[data-theme="lcars"] .qmore .qm-row .shiptag,[data-theme="lcars"] .qmore .qm-row .sev{font-family:var(--font-body)}
     /* MOCKUP PARITY (round 4): the question header is a severity-coloured BAND (mockup
        `.qhead` / `.qcard.high .qhead`). This and the `.sev` colour below are ONE change:
        the band is what carries severity in the design, which is exactly why the mockup's
@@ -727,8 +727,8 @@
     [data-theme="lcars"] .cmdbar .wordmark .tier{color:var(--on-accent);font-family:var(--font-display)}
     [data-theme="lcars"] .cmdbar .chip,[data-theme="lcars"] .cmdbar .chip b{color:var(--on-accent)}
     /* mockup: the sweep chips are display-face uppercase (6 SHIPS · 3 ONLINE · …) */
-    [data-theme="lcars"] .cmdbar .chip{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.04em;font-size:13px}
-    [data-theme="lcars"] .cmdbar .pill-btn{background:var(--on-accent);color:var(--frame);border:none;border-radius:var(--radius-pill);font-family:var(--font-display);text-transform:uppercase;font-weight:600}
+    [data-theme="lcars"] .cmdbar .chip{font-family:var(--font-body);text-transform:uppercase;letter-spacing:.04em;font-size:13px}
+    [data-theme="lcars"] .cmdbar .pill-btn{background:var(--on-accent);color:var(--frame);border:none;border-radius:var(--radius-pill);font-family:var(--font-body);text-transform:uppercase;font-weight:600}
     /* the mockup's sw-pill.alt: the ⚑ INBOX pill in accent-2 */
     [data-theme="lcars"] .cmdbar .pill-btn.alt{color:var(--accent-2)}
     [data-theme="lcars"] .cmdbar #inboxpill.unknown{color:var(--warn)}
@@ -750,13 +750,13 @@
       position:sticky;top:8px;align-self:start;height:calc(100dvh - 80px);overflow:hidden}
     [data-theme="lcars"] .lc-cap{height:var(--elbow);background:var(--frame);border-radius:8px 8px 0 var(--elbow)}
     [data-theme="lcars"] .lc-cap.bot{border-radius:0 var(--elbow) 8px 8px}
-    [data-theme="lcars"] .lc-pill{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;text-align:right;text-decoration:none;padding:12px 14px;border-radius:var(--radius-pill);min-height:38px;display:flex;align-items:center;justify-content:flex-end;gap:8px;white-space:nowrap}
+    [data-theme="lcars"] .lc-pill{background:var(--accent-3);color:var(--on-accent);font-family:var(--font-body);text-transform:uppercase;letter-spacing:.05em;font-size:13px;text-align:right;text-decoration:none;padding:12px 14px;border-radius:var(--radius-pill);min-height:38px;display:flex;align-items:center;justify-content:flex-end;gap:8px;white-space:nowrap}
     [data-theme="lcars"] .lc-pill.p1{background:var(--accent)}
     [data-theme="lcars"] .lc-pill.p2{background:var(--accent-2)}
     [data-theme="lcars"] .lc-pill:hover{filter:brightness(1.12)}
     [data-theme="lcars"] .lc-grow{flex:1;background:var(--accent-4);border-radius:var(--radius-pill);min-height:24px}
     /* the ribbon wraps BETWEEN its labels, never mid-word */
-    [data-theme="lcars"] #lcars-foot{grid-area:foot;background:var(--frame);color:var(--on-accent);min-height:var(--foot-h);border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;display:flex;align-items:center;gap:18px;padding:0 24px;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:12px;flex-wrap:wrap;min-width:0;font-weight:600}
+    [data-theme="lcars"] #lcars-foot{grid-area:foot;background:var(--frame);color:var(--on-accent);min-height:var(--foot-h);border-radius:8px calc(var(--foot-h)/2) calc(var(--foot-h)/2) 8px;display:flex;align-items:center;gap:18px;padding:0 24px;font-family:var(--font-body);text-transform:uppercase;letter-spacing:.06em;font-size:12px;flex-wrap:wrap;min-width:0;font-weight:600}
     [data-theme="lcars"] #lcars-foot span{white-space:nowrap}
     [data-theme="lcars"] #lcars-foot .sp{flex:1}
     [data-theme="lcars"] footer.credit{display:none}
@@ -765,7 +765,7 @@
        only. The 1px hairline stays for crt/light/dark, whose bands are too soft to delimit
        the card on their own. */
     [data-theme="lcars"] .qcard{border:none}
-    [data-theme="lcars"] h2,[data-theme="lcars"] .eyebrow,[data-theme="lcars"] .htitle,[data-theme="lcars"] .ship .call{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.08em;color:var(--accent-3)}
+    [data-theme="lcars"] h2,[data-theme="lcars"] .eyebrow,[data-theme="lcars"] .htitle,[data-theme="lcars"] .ship .call{font-family:var(--font-body);text-transform:uppercase;letter-spacing:.08em;color:var(--accent-3)}
     [data-theme="lcars"] .ship .call{color:var(--text-primary)}
     [data-theme="lcars"] button,[data-theme="lcars"] .qopt{border-radius:var(--radius-pill)}
     /* MOCKUP PARITY (option labels ONLY). The design sets the option LABEL in the display
@@ -774,7 +774,7 @@
        word-shape cues that carry long prose, and the question is the sentence the operator
        reads carefully and sometimes acts on irreversibly. Controller agreed 2026-09-07 —
        do NOT "restore" uppercase on the question headline. */
-    [data-theme="lcars"] .qoptlabel{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.02em;font-size:13px}
+    [data-theme="lcars"] .qoptlabel{font-family:var(--font-body);text-transform:uppercase;letter-spacing:.02em;font-size:13px}
     [data-theme="lcars"] #ctlsend,[data-theme="lcars"] #dockbtn{background:var(--accent);color:var(--on-accent);border:none}
     /* the mockup's bands: purple for routine, crit for high, with the ship tag inverted on
        the high band so it stays legible (`.qcard.high .qhead .shiptag{color:var(--crit)}`) */
@@ -793,14 +793,14 @@
        purple-for-routine is a real divergence and it is an OPERATOR CALL, raised not silently
        closed. Side effect, disclosed: the question id renders uppercase (DALLAS-Q17), as it
        does on every other band. */
-    [data-theme="lcars"] .qhdr{color:var(--text-primary);font-family:var(--font-display);
+    [data-theme="lcars"] .qhdr{color:var(--text-primary);font-family:var(--font-body);
       text-transform:uppercase;letter-spacing:.06em;
       border-radius:var(--radius-panel,4px) var(--radius-panel,4px) 0 0}
     [data-theme="lcars"] .qcard.high .qhdr{background:var(--crit);color:var(--on-accent)}
     [data-theme="lcars"] .qhdr .ship-tag{background:var(--on-accent);color:var(--text-primary);border:none}
     [data-theme="lcars"] .qcard.high .qhdr .ship-tag{background:var(--on-accent);color:var(--crit)}
     /* (3) ANSWER is the mockup's pill: --ok fill, display face, uppercase (`.qact .ans`) */
-    [data-theme="lcars"] .qopts button{background:var(--ok);color:var(--on-accent);border:none;font-family:var(--font-display);text-transform:uppercase;letter-spacing:.05em;font-size:13px;padding:9px 22px;font-weight:400}
+    [data-theme="lcars"] .qopts button{background:var(--ok);color:var(--on-accent);border:none;font-family:var(--font-body);text-transform:uppercase;letter-spacing:.05em;font-size:13px;padding:9px 22px;font-weight:400}
 
     /* ===== OP-6 P0 — responsive LCARS tiers + rail controls (ux-spec §3.3 / §3.4) ===== */
     /* rail pills render alike whether <a> (nav) or <button> (SETTINGS/LOG OUT) */
@@ -978,20 +978,20 @@
     li.feedempty{padding:8px 14px;font-size:12px;color:var(--text-ghost);overflow-wrap:anywhere}
     [data-theme="lcars"] .wall-empty{border-left-color:var(--accent-3);border-radius:var(--radius-panel)}
     [data-theme="lcars"] .wall-empty .eyebrow{color:var(--accent-3)}
-    [data-theme="lcars"] .welcome-h{font-family:var(--font-display);letter-spacing:.08em;font-size:30px}
+    [data-theme="lcars"] .welcome-h{font-family:var(--font-body);letter-spacing:.08em;font-size:30px}
     [data-theme="lcars"] .welcome-h .hl{color:var(--accent-3)}
     [data-theme="lcars"] .wall-empty .step{border:none;border-radius:var(--radius-panel);border-left:4px solid var(--accent-4);background:var(--surface-raised);padding:14px 16px 13px}
-    [data-theme="lcars"] .wall-empty .steps .n{font-family:var(--font-display);color:var(--accent-3)}
-    [data-theme="lcars"] .wall-empty .st{font-family:var(--font-display);text-transform:uppercase;letter-spacing:.06em;font-size:14px}
+    [data-theme="lcars"] .wall-empty .steps .n{font-family:var(--font-body);color:var(--accent-3)}
+    [data-theme="lcars"] .wall-empty .st{font-family:var(--font-body);text-transform:uppercase;letter-spacing:.06em;font-size:14px}
     [data-theme="lcars"] .wall-empty code.cmd{border:none;border-radius:var(--radius-pill);padding:8px 14px}
-    [data-theme="lcars"] .primary{font-family:var(--font-display);font-size:16px;letter-spacing:.12em;border:none;border-radius:var(--radius-pill)}
-    [data-theme="lcars"] .wall-empty .copy{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display);text-transform:uppercase}
+    [data-theme="lcars"] .primary{font-family:var(--font-body);font-size:16px;letter-spacing:.12em;border:none;border-radius:var(--radius-pill)}
+    [data-theme="lcars"] .wall-empty .copy{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-body);text-transform:uppercase}
     /* the DOCK panel under LCARS matches the login card's fields: pill inputs, display-face labels */
-    [data-theme="lcars"] .field .fl,[data-theme="lcars"] .dockprog li{font-family:var(--font-display);letter-spacing:.12em}
+    [data-theme="lcars"] .field .fl,[data-theme="lcars"] .dockprog li{font-family:var(--font-body);letter-spacing:.12em}
     [data-theme="lcars"] .field .fl{color:var(--accent-3)}
     [data-theme="lcars"] form.dock input{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);padding:10px 16px}
     [data-theme="lcars"] form.dock input[aria-invalid="true"]{box-shadow:inset 0 0 0 2px var(--crit)}
-    [data-theme="lcars"] #dockbtn{font-family:var(--font-display);font-size:14px;letter-spacing:.12em;border-radius:var(--radius-pill)}
+    [data-theme="lcars"] #dockbtn{font-family:var(--font-body);font-size:14px;letter-spacing:.12em;border-radius:var(--radius-pill)}
     /* the mockup's verified state: an ok-blue "✓ VERIFIED — DOCK <ship>" pill */
     [data-theme="lcars"] #dockbtn.go{background:var(--ok);color:var(--on-accent);border:none}
     [data-theme="lcars"] #dockpreview{border-radius:var(--radius-panel)}
@@ -1033,7 +1033,7 @@
     .term-empty{border:1px dashed var(--edge);border-radius:4px;padding:14px;font-size:12px;color:var(--text-ghost);line-height:1.5}
     /* (I3) drill data-unavailable */
     #drillsub .unavail{color:var(--warn)}
-    [data-theme="lcars"] .wall-group{font-family:var(--font-display);color:var(--accent-3)}
+    [data-theme="lcars"] .wall-group{font-family:var(--font-body);color:var(--accent-3)}
     [data-theme="lcars"] .wall-group.needs{color:var(--warn)}
     @media (max-width:700px){.wall-group,.ship .dodtxt{font-size:12px}}
     /* rail nav feedback (operator bug 2026-09-06): a pill click REVEALS its section — a 1.2 s outline
@@ -1054,7 +1054,7 @@
     .answerall{background:var(--surface-raised);border:1px solid var(--edge-bright);color:var(--text-primary);border-radius:3px;padding:6px 14px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
     .answerall[hidden]{display:none}
     .answerall.confirm{background:var(--warn);border-color:var(--warn);color:var(--on-accent)}
-    [data-theme="lcars"] .answerall{background:var(--accent-3);color:var(--on-accent);border:none;border-radius:var(--radius-pill);font-family:var(--font-display);font-size:12px}
+    [data-theme="lcars"] .answerall{background:var(--accent-3);color:var(--on-accent);border:none;border-radius:var(--radius-pill);font-family:var(--font-body);font-size:12px}
     [data-theme="lcars"] .answerall.confirm{background:var(--warn)}
     /* (2) + (3) ship cards: stripe · callsign · state tag · XO · mission · segmented meter · metrics · link badge */
     /* 228, not 258. The mockup fits all six cards three-across at 1440; production laid out TWO
@@ -1071,7 +1071,7 @@
     .crew .cn{font-weight:600;color:var(--text-primary);font-size:12px;flex:none;max-width:100%;overflow-wrap:anywhere}
     .crew .cw{font-size:11px;color:var(--text-secondary);max-width:34ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .crew .cm{font-size:10px;color:var(--text-ghost);border:1px solid var(--edge);padding:1px 5px;border-radius:2px;overflow-wrap:anywhere}
-    [data-theme="lcars"] .crew .cn{font-family:var(--font-display);text-transform:uppercase}
+    [data-theme="lcars"] .crew .cn{font-family:var(--font-body);text-transform:uppercase}
     [data-theme="lcars"] .crew .cm{border:none;border-left:1px solid var(--frame);border-radius:0;padding:0 0 0 8px;font-family:var(--font-data,ui-monospace,monospace)}
     /* per-tile scrollback surface (⇊ Scrollback fills the SELECTED tile's pre) */
     .tile pre.scrollback{margin:0 8px 8px;max-height:min(180px,28vh);overflow:hidden;white-space:pre-wrap;border:1px dashed var(--edge);padding:6px;font-size:11px;color:var(--text-secondary)}
@@ -1114,7 +1114,7 @@
     .linkb .silent.crit{color:var(--crit)}
     .linkb .silent.unknown{color:var(--warn);border-bottom:1px dashed var(--warn)}
     .clients-bar .client-box.unknown{border-color:var(--warn);border-style:dashed;color:var(--warn)}
-    [data-theme="lcars"] .clients-bar .client-box{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-display)}
+    [data-theme="lcars"] .clients-bar .client-box{border:none;border-radius:var(--radius-pill);background:var(--accent-3);color:var(--on-accent);font-family:var(--font-body)}
     [data-theme="lcars"] .clients-bar .client-box.me{background:var(--ok)}
     [data-theme="lcars"] .clients-bar .client-box.named{background:transparent;color:var(--accent-3);border:1px dashed var(--accent-3)}
     [data-theme="lcars"] .linkb .silent.warn{color:var(--warn)}
@@ -1147,7 +1147,7 @@
     [data-theme="lcars"] .ship.sel{outline:2px solid var(--ok);outline-offset:-1px;box-shadow:none}
     [data-theme="lcars"] .ship .call{font-size:16px;letter-spacing:.05em}
     [data-theme="lcars"] .ship.unid .call{color:var(--text-secondary)}
-    [data-theme="lcars"] .state-tag,[data-theme="lcars"] .linkb,[data-theme="lcars"] .ship .xo,[data-theme="lcars"] .ship .foot{font-family:var(--font-display)}
+    [data-theme="lcars"] .state-tag,[data-theme="lcars"] .linkb,[data-theme="lcars"] .ship .xo,[data-theme="lcars"] .ship .foot{font-family:var(--font-body)}
     [data-theme="lcars"] .meter .seg.on{background:var(--accent-3)}
     [data-theme="lcars"] .ship .metrics,[data-theme="lcars"] .meter .lab{font-family:var(--font-data,ui-monospace,monospace)}
     /* (4) + (6) panels: accent-4 header bands with display-face titles; the drill's name pill */
@@ -1157,10 +1157,10 @@
     [data-theme="lcars"] .panel-h .hmeta{font-family:var(--font-data,ui-monospace,monospace);color:var(--text-secondary)}
     [data-theme="lcars"] #drillview .htitle{background:var(--accent);color:var(--on-accent);border-radius:var(--radius-pill);padding:2px 9px;font-size:11px;letter-spacing:.06em}
     .hlabel{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)}
-    [data-theme="lcars"] .hlabel{font-family:var(--font-display);color:var(--text-primary)}
+    [data-theme="lcars"] .hlabel{font-family:var(--font-body);color:var(--text-primary)}
     body.no-ships .hlabel{display:none}
     [data-theme="lcars"] .crew{background:var(--surface-raised);border:none;border-radius:var(--radius-pill);padding:5px 12px}
-    [data-theme="lcars"] .crew .cname{font-family:var(--font-display);text-transform:uppercase}
+    [data-theme="lcars"] .crew .cname{font-family:var(--font-body);text-transform:uppercase}
     /* the LIVE FEED well + the data cascade beside it */
     /* the tile grid takes the width; the data cascade is a fixed 260px rail beside it at desktop
        and drops below it on the narrower tiers (so COLS 2/3 actually get their columns) */
@@ -1174,18 +1174,18 @@
     .well .wtab-row .spacer{flex:1}
     .well #shipterm{border:none;border-radius:0;min-height:0}
     [data-theme="lcars"] .well{border-radius:var(--radius-well,4px 4px 18px 4px);border-color:var(--surface-raised)}
-    [data-theme="lcars"] .well .wtab{background:var(--accent-3);font-family:var(--font-display);font-weight:400}
+    [data-theme="lcars"] .well .wtab{background:var(--accent-3);font-family:var(--font-body);font-weight:400}
     .cascade{display:flex;flex-direction:column;gap:6px;min-width:0}
     .casc-h{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary);padding-top:2px}
-    [data-theme="lcars"] .casc-h{font-family:var(--font-display);color:var(--accent-3)}
+    [data-theme="lcars"] .casc-h{font-family:var(--font-body);color:var(--accent-3)}
     .crow{display:flex;align-items:center;gap:8px;background:var(--surface-raised);border-radius:999px;padding:4px 12px;font-size:11.5px;min-width:0}
     .crow > *{min-width:0}
     .crow .nm{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--text-primary);overflow-wrap:anywhere}
-    [data-theme="lcars"] .crow .nm{font-family:var(--font-display)}
+    [data-theme="lcars"] .crow .nm{font-family:var(--font-body)}
     .crow .st{margin-left:auto;font-size:10.5px;color:var(--text-secondary);white-space:nowrap}
     .crow .chip{font-size:9px;font-weight:700;letter-spacing:.05em;color:var(--on-accent);padding:1px 7px;border-radius:999px;white-space:nowrap}
     .crow .chip.online{background:var(--ok)} .crow .chip.stale{background:var(--warn)} .crow .chip.dark{background:var(--offline);color:var(--text-primary)}
-    [data-theme="lcars"] .crow .chip{font-family:var(--font-display);font-weight:400}
+    [data-theme="lcars"] .crow .chip{font-family:var(--font-body);font-weight:400}
     .barmeter{display:flex;align-items:center;gap:8px;background:var(--surface-raised);border-radius:999px;padding:5px 12px;min-width:0}
     .barmeter .bg{flex:1;display:flex;gap:2px;min-width:0}
     .barmeter .bg i{flex:1;height:8px;background:var(--surface);border-radius:1px;min-width:2px}
@@ -1224,7 +1224,7 @@
     .acct-bar.t-crit .acct-track i{background:var(--crit)}
     .acct-pct{color:var(--text-secondary);flex:none}
     .acct-reset{color:var(--text-tertiary);flex:none;white-space:nowrap}
-    [data-theme="lcars"] .casc-h.acct-head{font-family:var(--font-display);color:var(--accent-3)}
+    [data-theme="lcars"] .casc-h.acct-head{font-family:var(--font-body);color:var(--accent-3)}
     /* PR2 CONTROLS — the ACTIVATE button + the AUTO/MANUAL toggle (rendered as <button>). Shared
        .acct-ctl resets the native button chrome + carries the disabled (un-armed) look; the
        AUTO/MANUAL keeps its .acct-mode box, ACTIVATE gets an amber pill like the term's. */
@@ -1265,7 +1265,7 @@
        accent-4 here was right that these regions were undelineated and wrong about the colour
        to fix it with. */
     [data-theme="lcars"] .feed .fh,
-    [data-theme="lcars"] .shipbar{background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display);
+    [data-theme="lcars"] .shipbar{background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-body);
       text-transform:uppercase;letter-spacing:.06em;font-size:13px;padding:8px 14px;border-bottom:none;
       border-radius:var(--radius-panel,4px) var(--radius-panel,4px) 0 0}
     [data-theme="lcars"] .feed .fh{border-bottom-color:var(--surface)}
@@ -1276,7 +1276,7 @@
     /* the pane-grid band carries the grid's own controls, so it needs the band's own spacing
        rather than the toolbar's old free-floating margin */
     [data-theme="lcars"] .shipbar{margin-bottom:0;gap:8px}
-    [data-theme="lcars"] .shipbar .bandtitle{font-family:var(--font-display);text-transform:uppercase;
+    [data-theme="lcars"] .shipbar .bandtitle{font-family:var(--font-body);text-transform:uppercase;
       letter-spacing:.06em;font-size:13px;color:var(--text-primary);margin-right:2px;white-space:nowrap}
     /* the rows that continue the section sit flush under its band, inside the same region */
     [data-theme="lcars"] .clients-bar{background:var(--surface-raised);margin-bottom:0;padding:6px 14px}
@@ -1627,7 +1627,7 @@
     .ship .tilemode{margin-left:6px;flex:0 0 auto;background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-secondary);border-radius:3px;font-size:11px;line-height:1;padding:3px 6px;cursor:pointer}
     .ship .tilemode:hover{border-color:var(--edge-bright);color:var(--text-primary)}
     .ship .tilemode[aria-pressed="true"]{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
-    [data-theme="lcars"] .ship .tilemode{border:none;border-radius:var(--radius-pill);font-family:var(--font-display)}
+    [data-theme="lcars"] .ship .tilemode{border:none;border-radius:var(--radius-pill);font-family:var(--font-body)}
     [data-theme="lcars"] .ship .tilemode[aria-pressed="true"]{background:var(--accent-3);color:var(--on-accent)}
     /* the NESTED grid: N ships on the wall, M panes inside each one */
     /* 210px, not 150: at 150 a narrow card fits two columns and the topic — the one field that
@@ -1643,7 +1643,7 @@
     .ptile .pm{color:var(--text-tertiary);white-space:nowrap}
     .ptile .phl{color:var(--warn);letter-spacing:.06em;text-transform:uppercase;font-size:9.5px;white-space:nowrap}
     [data-theme="lcars"] .ptile{border:none;border-radius:var(--radius-well,4px)}
-    [data-theme="lcars"] .ptile .pn,[data-theme="lcars"] .ptile .phl{font-family:var(--font-display)}
+    [data-theme="lcars"] .ptile .pn,[data-theme="lcars"] .ptile .phl{font-family:var(--font-body)}
     [data-theme="lcars"] .ptile .pm,[data-theme="lcars"] .ptile .pw{font-family:var(--font-data,ui-monospace,monospace)}
     @media (max-width:700px){.crewtiles{grid-template-columns:minmax(0,1fr)}.ptile,.ptile .phl{font-size:12px}}
     .tile{cursor:pointer;min-width:0;display:flex;flex-direction:column;min-height:0}
@@ -1678,7 +1678,7 @@
     .tiles.zoomed{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:auto !important}
     [data-theme="lcars"] .tile .zoom{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary)}
     [data-theme="lcars"] .tile.sel{outline-color:var(--ok)}
-    [data-theme="lcars"] .shipbar .cols-ctl button,[data-theme="lcars"] .shipbar .rows-ctl button{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-display)}
+    [data-theme="lcars"] .shipbar .cols-ctl button,[data-theme="lcars"] .shipbar .rows-ctl button{border:none;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--text-primary);font-family:var(--font-body)}
     [data-theme="lcars"] .shipbar .cols-ctl button.on,[data-theme="lcars"] .shipbar .rows-ctl button.on{background:var(--accent-3);color:var(--on-accent)}
     /* OP-13 superset controls: S9 switcher strip · S12 link LED · S10 quick keys · S3 follow · S7 font/fit */
     .switcher{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;min-width:0}
@@ -1686,7 +1686,7 @@
     .swchip .dot{width:7px;height:7px}
     .swchip .ix{font-size:9.5px;opacity:.7;letter-spacing:.08em}
     .swchip.on{border-color:var(--ok);box-shadow:0 0 0 1px var(--ok)}
-    [data-theme="lcars"] .swchip{border:none;font-family:var(--font-display)}
+    [data-theme="lcars"] .swchip{border:none;font-family:var(--font-body)}
     [data-theme="lcars"] .swchip.on{background:var(--accent-3);color:var(--on-accent);box-shadow:none}
     .link-led{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--text-secondary);margin-left:auto;white-space:nowrap}
     .link-led.ok{color:var(--ok)} .link-led.warn{color:var(--warn)} .link-led.crit{color:var(--crit)}
@@ -1698,7 +1698,7 @@
     [data-theme="lcars"] .tile .follow.on{background:var(--ok);color:var(--on-accent)}
     .qk-row{display:inline-flex;gap:4px;flex-wrap:wrap}
     .qk{background:var(--surface-raised);border:1px solid var(--edge);color:var(--text-primary);border-radius:3px;font:inherit;font-size:12px;min-width:32px;padding:6px 0}
-    [data-theme="lcars"] .qk{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-display)}
+    [data-theme="lcars"] .qk{border:none;border-radius:var(--radius-pill);background:var(--accent-2);color:var(--on-accent);font-family:var(--font-body)}
     [data-theme="lcars"] .qk:disabled{background:var(--surface-raised);color:var(--text-ghost)}
     @media (max-width:900px){.qk,.tile .follow,.tile .zoom,.swchip{min-height:44px}}
     @media (max-width:700px){.tiles{grid-template-columns:minmax(0,1fr) !important;grid-template-rows:none !important}.shipbar .cols-ctl,.shipbar .rows-ctl{display:none}.tile .tstate,.shipbar .cols-ctl .lbl,.shipbar .rows-ctl .lbl,.swchip,.link-led,.swchip .ix{font-size:12px}}
