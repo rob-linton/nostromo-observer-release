@@ -2996,6 +2996,7 @@ function setView(view) {
   if (prev !== v) {
     unmountSimpleStreams();
     unmountZoomStream();
+    if (v !== 'console' && consoleCapture) consoleCapture.off(); // leaving console-home turns CAPTURE OFF
     if (prev === 'simple') simpleZoom = null; // re-entering SIMPLE starts on the grid (chosen mode kept)
   }
   if (v === 'simple') renderSimple(lastRanked || []);
@@ -3440,6 +3441,8 @@ function leaveSimpleZoom() {
 // openZoomSocket / makeSimpleTerm) is shared with the SIMPLE zoom; only one view streams at a time.
 let consoleSel = null; // { ship, pane } the home is showing; null = auto-pick the top-ranked XO
 let consoleScope = 'view'; // the shown ship's console scope (set by buildConsolePassthrough)
+let consoleCapture = null; // { off } for the active console-home CAPTURE → XO toggle, or null — lets a
+// re-mount (XO switch) or leaving console-home turn the sticky capture OFF (brief requirement 1).
 let consoleAcctOpen = false; // the ACCOUNTS drawer's open state (persists across the 2 s poll)
 // MODEL + EFFORT choices for the console home (operator: "change the MODEL and the EFFORT from the
 // console"). Sent as `/model <arg>` / `/effort <arg>` slash-commands over the SAME passthrough — no
@@ -3512,7 +3515,7 @@ function consoleHomeHtml(ranked, z) {
     // card is XO-cyan bordered. Scrolls horizontally when it overflows (cards stay legible).
     `<div class="chome-cards" id="chomecards" role="tablist" aria-label="Switch XO"></div>` +
     `<div class="szoom chome-stage" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''} data-xo="1">` +
-      `<div class="chome-ttitle"><span class="k">XO · ${esc(z.shipLabel)}${z.label ? ' · ' + esc(z.label) : ''}</span><span class="sub" id="chomesub">interactive — click the term and type to drive the XO</span><span class="live" id="chomelive"></span></div>` +
+      `<div class="chome-ttitle"><span class="k">XO · ${esc(z.shipLabel)}${z.label ? ' · ' + esc(z.label) : ''}</span><span class="sub" id="chomesub">interactive — toggle ⌨ CAPTURE → XO below to type into the live XO</span><span class="live" id="chomelive"></span></div>` +
       termEl +
       `<div class="szoom-ctl chome-ctl" id="chomectl"></div>` +
     `</div>`
@@ -3685,6 +3688,9 @@ async function prefetchConsoleScreen(st, z) {
 // read-only note instead of the input row.
 async function buildConsolePassthrough(el, z, termEl) {
   if (!el) return;
+  // A prior mount's sticky CAPTURE → XO toggle is turned OFF here (removes its document listener) so
+  // switching XO / re-mounting never leaves a stray capture live against the old pane's transport.
+  if (consoleCapture) { consoleCapture.off(); consoleCapture = null; }
   el.className = 'szoom-ctl chome-ctl';
   el.innerHTML = '<span class="szoom-note">checking control scope…</span>';
   const ship = await api(`/api/ships/${encodeURIComponent(z.ship)}`);
@@ -3705,9 +3711,11 @@ async function buildConsolePassthrough(el, z, termEl) {
     CONSOLE_EFFORT_CHOICES.map((c) => `<option value="${esc(c.arg)}">${esc(c.label)}</option>`).join('');
   el.className = 'szoom-ctl chome-ctl';
   el.innerHTML =
+    // The sticky CAPTURE → XO toggle — the single reliable keystroke path (replaces click-to-focus).
+    `<button id="chomecapture" type="button" class="chome-capture" aria-pressed="false" title="Capture keystrokes and send them straight to the XO">⌨ CAPTURE → XO</button>` +
+    `<span id="chomehint" class="chome-hint"></span>` +
     `<select id="chomemodel" class="chome-sel" aria-label="change the XO model" title="change the XO's model (/model)">${modelOpts}</select>` +
     `<select id="chomeeffort" class="chome-sel" aria-label="change the XO effort" title="change the XO's effort (/effort)">${effortOpts}</select>` +
-    `<span id="chomehint" class="chome-hint"></span>` +
     `<input id="chometext" placeholder="…or type a line here + SEND ⏎" autocomplete="off" aria-label="text to send to the XO" />` +
     `<button id="chomesend" type="button">SEND ⏎</button>` +
     `<span class="szkeys">` +
@@ -3729,14 +3737,18 @@ async function buildConsolePassthrough(el, z, termEl) {
   const reloadBtn = el.querySelector('#chomereload');
   const textInp = el.querySelector('#chometext');
   const sendBtn = el.querySelector('#chomesend');
+  const captureBtn = el.querySelector('#chomecapture');
   const setNote = (m, e) => { note.textContent = m || ''; note.className = e ? 'err' : ''; };
   let armedOnce = false; // true after the one-time confirm; 'declined' after a cancel until re-click
-  // typing is enabled when either the console does not require the second-arm confirm, or it has
-  // been armed this session — the hint MUST reflect this, never a static "keystrokes go straight".
+  let capturing = false; // the sticky CAPTURE → XO toggle: while true a document keydown capture is live
+  let captureHandler = null; // the installed document keydown capture listener (capture phase), or null
+  // typing is enabled when either the console does not require the second-arm confirm, or it has been
+  // armed this session (turning CAPTURE on arms it) — the hint MUST reflect the real state.
   const typingEnabled = () => !settings.console.xoConfirm || armedOnce === true;
   function refreshHint() {
-    if (typingEnabled()) { hint.textContent = '▸ typing → XO'; hint.classList.remove('muted'); recover.hidden = true; }
-    else { hint.textContent = '▸ click the term (or ⌁) to enable XO typing'; hint.classList.add('muted'); recover.hidden = false; }
+    recover.hidden = true;
+    if (capturing) { hint.textContent = '▸ CAPTURING → XO'; hint.classList.remove('muted'); }
+    else { hint.textContent = '▸ read-only — click ⌨ CAPTURE → XO to type (scroll / select / copy work)'; hint.classList.add('muted'); }
   }
   function arm() { armedOnce = true; setNote('typing → XO'); refreshHint(); }
   // A refusal presents a VISIBLE recovery, not a dead-end corner note. xo-confirm-required →
@@ -3750,14 +3762,14 @@ async function buildConsolePassthrough(el, z, termEl) {
     armBtn.hidden = !confirmish && typingEnabled();
     reloadBtn.hidden = false; // reload is always a valid recovery for a stale build
   }
-  if (armBtn) armBtn.addEventListener('click', () => { arm(); });
+  if (armBtn) armBtn.addEventListener('click', () => { setCapture(true); });
   if (reloadBtn) reloadBtn.addEventListener('click', () => { location.reload(); });
   refreshHint();
   function ensureConfirm() {
     if (typingEnabled()) return true;
     if (armedOnce === 'declined') { refreshHint(); return false; } // stay muted until a fresh click re-prompts
     if (window.confirm(`Type into the XO of ${z.shipLabel}?\n\nKeystrokes on this terminal go straight to the XO's live session until you leave the console home.`)) { arm(); return true; }
-    armedOnce = 'declined'; setNote('XO typing cancelled — click the term or ⌁ to enable', true); refreshHint(); return false;
+    armedOnce = 'declined'; setNote('XO typing cancelled — toggle ⌨ CAPTURE → XO to enable', true); refreshHint(); return false;
   }
   async function send(text, pressEnter) {
     if (!ensureConfirm()) return;
@@ -3787,30 +3799,72 @@ async function buildConsolePassthrough(el, z, termEl) {
   const effortSel = el.querySelector('#chomeeffort');
   if (modelSel) modelSel.addEventListener('change', () => { const a = modelSel.value; if (a) sendCommand(`/model ${a}`); });
   if (effortSel) effortSel.addEventListener('change', () => { const a = effortSel.value; if (a) { sendCommand(`/effort ${a}`); effortSel.selectedIndex = 0; } });
-  // TYPE DIRECTLY INTO THE TERM — no arm. A printable char → send(char,false); a named/editing key →
-  // sendKey(); Ctrl-C / Ctrl-D → the control keys. Other modified combos are left to the browser
-  // (PR-B extends the key vocabulary — Home/End, Ctrl-A/E/K/U/W, Shift/Option+Enter).
+  // ── CAPTURE → XO — the single reliable keystroke path (replaces the old click-to-focus keydown on
+  // the term div, which only fired while the term div held focus; xterm's hidden helper-textarea
+  // steals that focus, so keys were silently lost). While the sticky toggle is ON, a DOCUMENT-level
+  // keydown capture listener routes keys to the XO regardless of focus and preventDefault-s each
+  // captured key so the page never acts on it. Genuine editable targets (the SEND box, the MODEL /
+  // EFFORT selects) are passed THROUGH so they keep working; xterm's read-only helper-textarea is
+  // NOT — that is exactly what we capture from. Turning the toggle OFF removes the listener entirely,
+  // restoring the term's native scroll / select / copy.
   const NAMED_KEY = { Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'esc', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Home: 'home', End: 'end' };
-  // Ctrl+<letter> readline editing (PR-B). Ctrl-W/R/L are DELIBERATELY absent — the browser reserves
-  // them (close tab / reload / omnibox) and keydown often cannot preventDefault them; Ctrl-A/E/K/U
-  // are page-level and cancel cleanly. Ctrl-C/D are the interrupt/eof.
+  // Ctrl+<letter> readline editing. Ctrl-W/R/L are DELIBERATELY absent — the browser reserves them
+  // (close tab / reload / omnibox) and keydown often cannot preventDefault them; Ctrl-A/E/K/U are
+  // page-level and cancel cleanly. Ctrl-C/D are the interrupt/eof.
   const CTRL_KEY = { c: 'C-c', d: 'C-d', a: 'c-a', e: 'c-e', k: 'c-k', u: 'c-u' };
-  if (termEl) {
-    termEl.addEventListener('click', () => { if (armedOnce === 'declined') { armedOnce = false; refreshHint(); } });
-    termEl.addEventListener('keydown', (ev) => {
-      // Shift+Enter → newline (LF); Alt/Option+Enter → ESC+CR — a newline that does NOT submit (PR-B).
-      if (ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { ev.preventDefault(); sendKey('newline'); return; }
-      if (ev.key === 'Enter' && ev.altKey && !ev.ctrlKey && !ev.metaKey) { ev.preventDefault(); sendKey('alt-enter'); return; }
-      // Ctrl+<letter> (interrupt/eof + readline editing).
-      if (ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-        const c = CTRL_KEY[ev.key.toLowerCase()];
-        if (c) { ev.preventDefault(); sendKey(c); return; }
-      }
-      if (ev.ctrlKey || ev.metaKey || ev.altKey) return; // leave other modified combos to the browser
-      if (NAMED_KEY[ev.key]) { ev.preventDefault(); sendKey(NAMED_KEY[ev.key]); return; }
-      if (ev.key.length === 1) { ev.preventDefault(); send(ev.key, false); return; }
-    });
+  // A genuine editable we must NOT capture from — the SEND box, the MODEL/EFFORT selects, any input /
+  // textarea / contenteditable. xterm's hidden helper-textarea is explicitly EXCLUDED: it is read-only
+  // (disableStdin) and is precisely the element we want to capture from when the term holds focus.
+  function isRealEditable(t) {
+    if (!t || !t.tagName) return false;
+    if (t.classList && t.classList.contains('xterm-helper-textarea')) return false;
+    const tag = t.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable === true;
   }
+  // Map one keydown to the XO. Shift+Enter → newline (LF); Alt/Option+Enter → ESC+CR (a newline that
+  // does NOT submit). Ctrl-C/D + readline editing → the control keys. Other modified combos are left
+  // to the browser. A printable char → send(char,false); a named/editing key → sendKey().
+  function keyToXo(ev) {
+    if (ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { ev.preventDefault(); sendKey('newline'); return; }
+    if (ev.key === 'Enter' && ev.altKey && !ev.ctrlKey && !ev.metaKey) { ev.preventDefault(); sendKey('alt-enter'); return; }
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey) { const c = CTRL_KEY[ev.key.toLowerCase()]; if (c) { ev.preventDefault(); sendKey(c); return; } }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return; // leave other modified combos to the browser
+    if (NAMED_KEY[ev.key]) { ev.preventDefault(); sendKey(NAMED_KEY[ev.key]); return; }
+    if (ev.key.length === 1) { ev.preventDefault(); send(ev.key, false); return; }
+  }
+  function onDocKeydown(ev) {
+    if (!capturing) return;
+    if (document.body.dataset.view !== 'console') return; // self-guard: view left console-home
+    if (!termEl || !termEl.isConnected) return;           // self-guard: this term was unmounted
+    if (isRealEditable(ev.target)) return;                // let the SEND box / selects keep working
+    keyToXo(ev);
+  }
+  // Turn the sticky CAPTURE → XO toggle on/off. ON is the deliberate second-arm confirm (armedOnce),
+  // installs the document capture listener, glows the button, frames the term LIVE CAPTURE, and makes
+  // the hint say so. OFF removes the listener and restores the read-only term.
+  function setCapture(on) {
+    capturing = !!on;
+    if (capturing) {
+      armedOnce = true; // turning CAPTURE on IS the explicit XO-typing confirm (one deliberate act)
+      if (!captureHandler) { captureHandler = onDocKeydown; document.addEventListener('keydown', captureHandler, true); }
+      if (termEl) termEl.classList.add('capturing');
+      try { if (termEl && termEl.focus) termEl.focus(); } catch (e) { /* focus is a nicety; capture is document-level */ }
+    } else {
+      if (captureHandler) { document.removeEventListener('keydown', captureHandler, true); captureHandler = null; }
+      if (termEl) termEl.classList.remove('capturing');
+    }
+    if (captureBtn) {
+      captureBtn.classList.toggle('on', capturing);
+      captureBtn.setAttribute('aria-pressed', capturing ? 'true' : 'false');
+      captureBtn.textContent = capturing ? '⌨ CAPTURING → XO ●' : '⌨ CAPTURE → XO';
+      captureBtn.title = capturing ? 'Keystrokes are going to the XO — click to stop capturing' : 'Capture keystrokes and send them straight to the XO';
+    }
+    refreshHint();
+  }
+  if (captureBtn) captureBtn.addEventListener('click', () => setCapture(!capturing));
+  // Publish this passthrough's capture control so a re-mount (XO switch) or leaving console-home can
+  // turn it OFF — the toggle survives the 2 s poll but NOT a context change (brief requirement 1).
+  consoleCapture = { off: () => setCapture(false) };
 }
 // The console-home banner controls (HOME → fleet wall, GLANCE → the 3-mode glance, switch → next XO).
 // Delegated because the banner is re-rendered whenever the shown term changes.
