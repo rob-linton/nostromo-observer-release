@@ -144,9 +144,22 @@ def _has_marker(text, markers) -> bool:
     return any(re.search(r"\b" + re.escape(_norm(m)) + r"\b", n) for m in markers)
 
 
+# A resol*-stem field can still name a PENDING CONDITION rather than assert resolution:
+# `resolves_when` / `resolves_if` / `resolves_at` say "this resolves WHEN/AT <x>", i.e. the
+# row is STILL OPEN. Treating them as resolution assertions silently auto-closed open
+# escalations — the ONE close-or-block gate's own bypass (adversary panel wjhmz9cl7,
+# RED-proven: an open severity:critical row +resolves_when returned 0 findings; -resolves_when
+# returned 1). Exclude any resol*-stem field carrying a condition/schedule marker; the
+# underscore strip catches resolves_at without touching resolved_at (past-tense, legit).
+_CONDITION_MARKERS = ("when", "if", "unless", "cond", "crit", "pending", "await", "blocked",
+                      "resolvesat", "resolvesby", "resolveby")
 def _is_resolution_field(name) -> bool:
     n = _norm(name).replace(" ", "")
-    return any(n.startswith(stem) for stem in RESOLUTION_FIELD_STEMS)
+    if not any(n.startswith(stem) for stem in RESOLUTION_FIELD_STEMS):
+        return False
+    if any(m in n.replace("_", "") for m in _CONDITION_MARKERS):
+        return False  # pending-condition shape (resolves_when/_if/_at), NOT a resolution assertion
+    return True
 
 
 def _pointer_target(row) -> str:
