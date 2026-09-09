@@ -139,7 +139,7 @@ function saveSettings() {
     /* private mode / quota */
   }
 }
-const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark' };
+const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'graphite · orange' };
 function applySettings() {
   const c = settings.console;
   // LCARS is the default (operator order 2026-09-06); an unknown persisted value falls back to it.
@@ -2614,7 +2614,7 @@ function buildQmore(cards) {
 function buildSettingsPanel() {
   const c = settings.console;
   const el = document.getElementById('settingsbody');
-  const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark' };
+  const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'graphite · orange' };
   const themeOpts = THEMES.map((t) => `<option value="${t}"${t === c.theme ? ' selected' : ''}>${THEME_LABELS[t] || t}</option>`).join('');
   el.innerHTML =
     `<div class="row"><label for="setTheme">Theme</label><select id="setTheme">${themeOpts}</select></div>` +
@@ -3466,6 +3466,26 @@ const CONSOLE_EFFORT_CHOICES = [
   { label: 'low', arg: 'low' },
 ];
 // Every XO/controller pane across the ranked fleet, in rank order — the switcher walks this list.
+// The operator's custom CONSOLE card order (drag-to-reorder, persisted; operator 2026-09-09). A
+// list of ship instance_ids. Ships not in it keep their attention-rank position AFTER the ordered
+// ones — a newly-docked ship appears at the end until the operator places it. Applied inside
+// consoleXoList so the card strip, the ‹ › cycle and the resolve-fallback all follow the order.
+const CONSOLE_ORDER_KEY = 'flagbridge.console.order.v1';
+function loadConsoleOrder() {
+  try { const v = JSON.parse(localStorage.getItem(CONSOLE_ORDER_KEY) || '[]'); return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []; }
+  catch (e) { return []; }
+}
+function saveConsoleOrder(ids) {
+  try { localStorage.setItem(CONSOLE_ORDER_KEY, JSON.stringify(ids)); } catch (e) { /* private mode: the order is a convenience, not load-bearing */ }
+}
+function orderConsoleXos(list) {
+  const order = loadConsoleOrder();
+  if (!order.length) return list;
+  const pos = new Map(order.map((id, i) => [id, i]));
+  const rank = (x) => (pos.has(x.ship) ? pos.get(x.ship) : Infinity);
+  // Array.sort is stable in V8, so unknown ships (Infinity, NaN diff → 0) keep their rank order.
+  return [...list].sort((a, b) => rank(a) - rank(b));
+}
 function consoleXoList(ranked) {
   const out = [];
   for (const s of ranked || []) {
@@ -3474,7 +3494,7 @@ function consoleXoList(ranked) {
     const xo = panes.find((p) => p.id === ct.xo_pane_id) || panes.find((p) => p.role === 'controller');
     if (xo) out.push({ ship: s.instance_id, shipLabel: shipLabel(s), pane: xo.id, label: paneName(xo), headless: !!xo.headless, isPty: xo.headless === false, cols: xo.cols || 0, rows: xo.rows || 0, s, p: xo });
   }
-  return out;
+  return orderConsoleXos(out);
 }
 // Resolve the selected home term to a concrete XO descriptor (falls back to the first, then by ship).
 function consoleResolve(ranked) {
@@ -3563,7 +3583,7 @@ function renderConsoleCards(ranked, z) {
       const active = x.ship === z.ship && x.pane === z.pane;
       const liveOk = !x.p || x.p.connected !== false;
       return (
-        `<button class="chome-card${active ? ' active' : ''}" type="button" role="tab" aria-selected="${active ? 'true' : 'false'}" data-ship="${esc(x.ship)}" data-pane="${esc(x.pane)}" title="Show ${esc(x.shipLabel)}'s XO">` +
+        `<button class="chome-card${active ? ' active' : ''}" type="button" role="tab" draggable="true" aria-selected="${active ? 'true' : 'false'}" data-ship="${esc(x.ship)}" data-pane="${esc(x.pane)}" title="Show ${esc(x.shipLabel)}'s XO — drag to reorder">` +
         `<span class="dot ${liveOk ? 'ok' : 'dark'}"></span><b class="cn">${esc(x.shipLabel)}</b><span class="xo">XO</span></button>`
       );
     })
@@ -3905,6 +3925,56 @@ document.addEventListener('click', (ev) => {
     renderConsoleHome(lastRanked || []);
     return;
   }
+});
+// DRAG-REORDER the XO card strip (operator 2026-09-09). HTML5 drag-and-drop: drag a card onto
+// another to place it before/after (by which half the cursor is over); the new order persists
+// (saveConsoleOrder) and drives the strip, the ‹ › cycle and the resolve-fallback via
+// orderConsoleXos. A plain click still switches the XO — a click that does not move never starts a
+// drag, so the two interactions coexist. Delegated so the listeners survive the strip's per-poll
+// rebuild. Mouse-only (HTML5 DnD is not keyboard-driven); a fine default for this operator console.
+let consoleDragShip = null;
+function clearConsoleDropMarks(host) {
+  for (const c of (host || document).querySelectorAll('#chomecards .chome-card.dragging,#chomecards .chome-card.dropinto')) c.classList.remove('dragging', 'dropinto');
+}
+document.addEventListener('dragstart', (ev) => {
+  const card = ev.target && ev.target.closest ? ev.target.closest('#chomecards .chome-card[data-ship]') : null;
+  if (!card) return;
+  consoleDragShip = card.dataset.ship;
+  card.classList.add('dragging');
+  if (ev.dataTransfer) { ev.dataTransfer.effectAllowed = 'move'; try { ev.dataTransfer.setData('text/plain', consoleDragShip); } catch (e) { /* some engines require a payload to start a drag */ } }
+});
+document.addEventListener('dragend', () => { consoleDragShip = null; clearConsoleDropMarks(); });
+document.addEventListener('dragover', (ev) => {
+  if (!consoleDragShip) return;
+  const host = ev.target && ev.target.closest ? ev.target.closest('#chomecards') : null;
+  if (!host) return;
+  ev.preventDefault(); // REQUIRED so the strip is a valid drop target
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  const over = ev.target.closest('.chome-card[data-ship]');
+  for (const c of host.querySelectorAll('.chome-card.dropinto')) if (c !== over) c.classList.remove('dropinto');
+  if (over && over.dataset.ship !== consoleDragShip) over.classList.add('dropinto');
+});
+document.addEventListener('drop', (ev) => {
+  if (!consoleDragShip) return;
+  const host = ev.target && ev.target.closest ? ev.target.closest('#chomecards') : null;
+  const dragged = consoleDragShip;
+  consoleDragShip = null;
+  if (!host) { clearConsoleDropMarks(); return; }
+  ev.preventDefault();
+  const ids = [...host.querySelectorAll('.chome-card[data-ship]')].map((c) => c.dataset.ship);
+  const from = ids.indexOf(dragged);
+  if (from < 0) { clearConsoleDropMarks(host); return; }
+  ids.splice(from, 1);
+  const over = ev.target.closest('.chome-card[data-ship]');
+  let to = ids.length; // default: dropped past the last card → append
+  if (over && over.dataset.ship !== dragged) {
+    const oi = ids.indexOf(over.dataset.ship);
+    if (oi >= 0) { const r = over.getBoundingClientRect(); to = ev.clientX > r.left + r.width / 2 ? oi + 1 : oi; }
+  }
+  ids.splice(Math.max(0, Math.min(ids.length, to)), 0, dragged);
+  saveConsoleOrder(ids);
+  clearConsoleDropMarks(host);
+  renderConsoleCards(lastRanked || [], consoleResolve(lastRanked || []) || {});
 });
 // The interactive XO input row — the SAME contract as the drill-in control panel (`/input` +
 // `/control`, arm gate, XO second-arm confirm), scoped to this one XO pane. Scope is confirmed

@@ -12,7 +12,7 @@ test('defaults: view-safe, 5-min arm, XO confirm on, LCARS theme (operator order
   assert.equal(c.reducedMotion, false);
   assert.equal(c.theme, 'lcars');
   assert.equal(THEMES[0], 'lcars', 'lcars is listed first (the default leads the picker)');
-  assert.deepEqual([...THEMES].sort(), ['crt', 'dark', 'lcars', 'light'], 'all four themes stay selectable');
+  assert.deepEqual([...THEMES].sort(), ['crt', 'dark', 'graphite', 'lcars', 'light'], 'all five themes stay selectable (graphite added 2026-09-09)');
 });
 
 test('the drill terminal grid remembers its column count (1–4, default 2), like the theme', () => {

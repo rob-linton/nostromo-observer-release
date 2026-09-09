@@ -59,12 +59,16 @@ test('SETTINGS is a DISMISSABLE modal overlay, never pinned to the page', () => 
   assert.ok(/new SettingsModel\(/.test(app) && /function buildSettingsPanel/.test(app), 'settings.mjs is wired');
 });
 
-test('all FOUR themes reskin the one layout through the token seam', () => {
+test('all FIVE themes reskin the one layout through the token seam', () => {
   assert.ok(/:root\s*\{[^}]*--ground/.test(html), 'bare :root (crt values) token block');
   assert.ok(/<html lang="en" data-theme="lcars">/.test(html), 'the initial <html data-theme> is lcars — the default, no CRT flash');
   assert.ok(/\[data-theme="light"\]/.test(html), 'light theme');
   assert.ok(/\[data-theme="dark"\]/.test(html), 'dark theme');
   assert.ok(/\[data-theme="lcars"\]/.test(html), 'lcars theme');
+  assert.ok(/\[data-theme="graphite"\]/.test(html), 'graphite theme (added 2026-09-09)');
+  // graphite's highlight is graphite ORANGE (#ff6600, brand accent 2), NOT the red accent (#e23626)
+  assert.match(html, /:root\[data-theme="graphite"\][^}]*--accent:#ff6600/, 'graphite accent is the brand orange');
+  assert.ok(!/:root\[data-theme="graphite"\][^}]*--accent:#e23626/.test(html), 'graphite does NOT use the red accent for the highlight');
   assert.ok(/documentElement\.dataset\.theme/.test(app), 'the theme is applied as [data-theme] on :root');
   // The layout uses token vars, not hardcoded colours, so a theme reskins it.
   assert.ok(/var\(--surface\)/.test(html) && /var\(--accent\)/.test(html) && /var\(--text-primary\)/.test(html), 'components use token vars');
@@ -204,7 +208,11 @@ test('§3.4: SETTINGS + LOG OUT live in the rail as pills 88/99; nav pills numbe
   assert.ok(/id="raillogout"[^>]*>LOG OUT <span class="ix">99<\/span>/.test(html), 'rail LOG OUT 99 pill');
   assert.ok(/railsettings'\)\.addEventListener\('click', openSettings\)/.test(app), 'rail SETTINGS bound to openSettings');
   assert.ok(/raillogout'\)\.addEventListener\('click', doLogout\)/.test(app), 'rail LOG OUT bound to the logout handler');
-  assert.ok(/\.cmdbar #settingsbtn,\[data-theme="lcars"\] \.cmdbar #logout\{display:none\}/.test(html), 'cmdbar copies hidden under LCARS only');
+  // operator 2026-09-09: SETTINGS + LOG OUT now live in the rail BOTTOM-LEFT on EVERY theme (they
+  // were missing there on crt/light/dark). So the cmdbar copies are hidden on ALL themes, and the
+  // rail copies are NO LONGER hidden on non-LCARS.
+  assert.ok(/\.cmdbar #settingsbtn,\.cmdbar #logout\{display:none\}/.test(html), 'cmdbar copies hidden on EVERY theme (the rail carries them)');
+  assert.ok(!/#lcars-rail #raillogout\{display:none\}/.test(html), 'the rail SETTINGS/LOG OUT are no longer hidden on non-LCARS');
   // REVERSED by operator directive 2026-09-07: "you can remove these UX items from the left
   // sidepanel, they dont really do anything, and replace them with each ship that is docked". The
   // four numbered anchors scrolled a page that already fits the window. Asserted as the inverse so
@@ -495,10 +503,10 @@ const settingsSrc = read('assets/settings.mjs');
 
 test('P2 (1): LCARS is the DEFAULT theme — settings.mjs literal, THEMES lcars-first, <html data-theme="lcars">, app.js fallback', () => {
   assert.ok(/theme: 'lcars'/.test(settingsSrc), "settings.mjs default reads literally theme: 'lcars'");
-  assert.ok(/export const THEMES = \['lcars', 'crt', 'light', 'dark'\]/.test(settingsSrc), 'THEMES lists lcars first and keeps all four');
+  assert.ok(/export const THEMES = \['lcars', 'crt', 'light', 'dark', 'graphite'\]/.test(settingsSrc), 'THEMES lists lcars first and keeps all five (graphite added 2026-09-09)');
   assert.ok(/<html lang="en" data-theme="lcars">/.test(html), 'initial attribute is lcars (no CRT flash before the persisted choice applies)');
   assert.ok(/THEMES\.includes\(c\.theme\) \? c\.theme : 'lcars'/.test(app), 'app.js falls back to lcars, never crt');
-  assert.ok(/THEME_LABELS = \{ lcars: 'LCARS · Star Trek \(default\)', crt: 'CRT green', light: 'Light', dark: 'Dark' \}/.test(app), 'the picker still offers all four, labelled');
+  assert.ok(/THEME_LABELS = \{ lcars: 'LCARS · Star Trek \(default\)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'graphite · orange' \}/.test(app), 'the picker offers all five, labelled');
   assert.ok(/\[data-theme="crt"\] body::before/.test(html), 'the CRT scanline stays scoped to crt (selectable, not default)');
 });
 
@@ -1499,4 +1507,28 @@ test('console home: a per-console PLAN band summarises the shown console (like t
   // CSS: the wrap never steals the terminal's flex height, and un-boxes the inner band (like SIMPLE)
   assert.match(html, /#consolehome \.chome-planwrap\{[^}]*flex:0 0 auto/, 'the plan band is flex:0 0 auto (never steals the term height)');
   assert.match(html, /#consolehome \.chome-planwrap \.shipplan\{[^}]*border:none/, 'the inner band is un-boxed; the wrap supplies the divider');
+});
+
+test('console home: the XO card strip is DRAG-REORDERABLE, and the order persists + drives the list', () => {
+  // cards are draggable
+  const rcc = sliceFn(app, 'function renderConsoleCards');
+  assert.match(rcc, /draggable="true"/, 'each XO card is draggable');
+  // a persisted order store, applied inside consoleXoList so the strip, cycle + resolve all follow it
+  assert.match(app, /const CONSOLE_ORDER_KEY = 'flagbridge\.console\.order\.v1'/, 'a persisted console-order key');
+  assert.ok(/function loadConsoleOrder\(/.test(app) && /function saveConsoleOrder\(/.test(app) && /function orderConsoleXos\(/.test(app), 'load/save/order helpers exist');
+  const cxl = sliceFn(app, 'function consoleXoList');
+  assert.match(cxl, /return orderConsoleXos\(out\)/, 'consoleXoList applies the operator order (so the cycle + resolve follow it too)');
+  // unknown ships keep rank order after the ordered ones (stable sort, Infinity rank)
+  assert.match(app, /pos\.has\(x\.ship\) \? pos\.get\(x\.ship\) : Infinity/, 'ships not in the saved order fall after the ordered ones');
+  // delegated drag listeners survive the per-poll rebuild, and a drop persists + re-renders the strip
+  assert.ok(/addEventListener\('dragstart'/.test(app) && /addEventListener\('dragover'/.test(app) && /addEventListener\('drop'/.test(app), 'delegated dragstart/dragover/drop handlers');
+  const dropIdx = app.indexOf("addEventListener('drop'");
+  const dropChunk = app.slice(dropIdx, dropIdx + 1600);
+  assert.match(dropChunk, /saveConsoleOrder\(ids\)/, 'a drop persists the new order');
+  assert.match(dropChunk, /renderConsoleCards\(lastRanked \|\| \[\]/, 'a drop re-renders the strip in the new order');
+  assert.match(dropChunk, /ev\.clientX > r\.left \+ r\.width \/ 2/, 'drop places before/after by which half of the target the cursor is over');
+  // CSS affordances: grab cursor, faded drag source, insertion outline
+  assert.match(html, /\.chome-card\[draggable="true"\]\{cursor:grab\}/, 'a grab cursor signals reorderability');
+  assert.match(html, /\.chome-card\.dragging\{opacity/, 'the dragged card fades');
+  assert.match(html, /\.chome-card\.dropinto\{/, 'the drop target shows an insertion outline');
 });
