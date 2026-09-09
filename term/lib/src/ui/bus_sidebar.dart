@@ -850,9 +850,9 @@ class _BusSidebarState extends State<BusSidebar>
         Builder(builder: (_) {
           final (glyph, color) = _ledFor(e);
           final isSelf = e.paneId == m.selfPaneId;
-          final st = e.ready
-              ? 'RDY'
-              : (e.paused ? 'PAU' : (e.connected ? '...' : 'OFF'));
+          // The idle-vs-working status pill: WORK / IDLE / ERR for a headless
+          // worker, RDY for a pty/controller pane, coloured per the CRT theme.
+          final (stLabel, stColor) = _statusFor(e);
           final idle = e.idleForSecs > 90
               ? '${(e.idleForSecs / 60).floor()}m'
               : '${e.idleForSecs}s';
@@ -873,7 +873,9 @@ class _BusSidebarState extends State<BusSidebar>
                     text: e.label.length > _kRosterNameClip
                         ? e.label.substring(0, _kRosterNameClip)
                         : e.label.padRight(_kRosterNamePad)),
-                TextSpan(text: ' $st ', style: _style(color: _dim, size: 11)),
+                TextSpan(
+                    text: ' ${stLabel.padRight(4)} ',
+                    style: _style(color: stColor, size: 11)),
                 TextSpan(text: 'ack#${e.lastBusAckId}', style: _style(color: _dim, size: 10)),
                 if (e.busQueueLen > 0)
                   TextSpan(text: ' q${e.busQueueLen}', style: _style(color: _amber, size: 10)),
@@ -987,6 +989,26 @@ class _BusSidebarState extends State<BusSidebar>
     if (e.userActive) return ('◐', _amber);
     if (e.ready) return ('●', _bright);
     return ('·', _dim);
+  }
+
+  /// The ROSTER status pill — idle vs working per node. A headless worker carries
+  /// a real turn-state (`working`/`idle`/`error`); a pty / controller pane
+  /// carries `ready`. Disconnect + pause override the state (a dead or held pane
+  /// isn't "idle"). Colour follows the CRT phosphor palette: amber = working,
+  /// green = idle/ready, red = error/off.
+  (String, Color) _statusFor(PaneRosterEntry e) {
+    if (!e.connected) return ('OFF', _red);
+    if (e.paused) return ('PAU', _amber);
+    switch (e.state) {
+      case 'working':
+        return ('WORK', _amber);
+      case 'idle':
+        return ('IDLE', _base);
+      case 'error':
+        return ('ERR', _red);
+      default: // 'ready' | 'starting' | unknown → ready-or-connecting fallback.
+        return e.ready ? ('RDY', _base) : ('...', _dim);
+    }
   }
 
   // ---- text helpers --------------------------------------------------------

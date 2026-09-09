@@ -173,9 +173,17 @@ class PaneRosterEntry {
   final int idleForSecs;
   final String topic;
   final bool visible;
+
+  /// The pane's turn-state for the ROSTER idle-vs-working indicator:
+  /// `"starting" | "working" | "idle" | "error"` for a headless worker, or
+  /// `"ready"` for a pty / controller pane. Rendered as WORK / IDLE / ERR / RDY.
+  /// Trailing-optional (default `"ready"`) so an older broker that omits the
+  /// field — and existing positional call sites — degrade to RDY.
+  final String state;
   PaneRosterEntry(this.paneId, this.label, this.role, this.ready, this.paused,
       this.userActive, this.connected, this.lastBusAckId, this.busQueueLen,
-      this.idleForSecs, this.topic, this.visible);
+      this.idleForSecs, this.topic, this.visible,
+      [this.state = 'ready']);
 
   static PaneRosterEntry fromJson(Map<String, dynamic> j) => PaneRosterEntry(
         (j['pane_id'] as String?) ?? '',
@@ -190,6 +198,7 @@ class PaneRosterEntry {
         (j['idle_for_secs'] as num?)?.toInt() ?? 0,
         (j['topic'] as String?) ?? '',
         (j['visible'] as bool?) ?? true,
+        (j['state'] as String?) ?? 'ready',
       );
 }
 

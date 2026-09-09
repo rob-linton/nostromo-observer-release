@@ -136,11 +136,24 @@ async fn async_main() -> anyhow::Result<()> {
             let mut any = false;
             for pane in bus_state.registry.iter() {
                 bus::flush_pane(&bus_state, &pane).await;
+                // Refresh the sync-readable headless turn-state cache that
+                // build_roster reads lock-free (the ROSTER's idle-vs-working
+                // indicator). The derivation is ASYNC (a parse of the NDJSON
+                // ring), so it must happen here on the sweep tick — never inside
+                // the synchronous, lock-free build_roster.
+                if pane
+                    .headless
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let s = headless::headless_state_from_pane(&pane).await;
+                    pane.store_headless_state(&s);
+                }
                 any = true;
             }
             // Roster-only refresh each tick so sidebars keep idle counters,
-            // connect/disconnect LEDs, and queue depth live even with zero bus
-            // traffic. Cheap (lock-free roster + try_send) at single-user scale.
+            // connect/disconnect LEDs, queue depth, and the idle-vs-working
+            // state live even with zero bus traffic. Cheap (lock-free roster +
+            // try_send) at single-user scale.
             if any {
                 bus::broadcast_global_feed(
                     &bus_state,
