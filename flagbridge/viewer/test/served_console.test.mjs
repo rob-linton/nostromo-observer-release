@@ -126,6 +126,22 @@ test('a term captures the mouse-wheel on click and releases it on click-out (scr
   assert.ok(/function makeSimpleTerm[\s\S]{0,1400}addEventListener\(\s*'wheel'/.test(app), 'SIMPLE terms capture their own wheel');
 });
 
+test('SIMPLE grid: a controller (pty) glance tile FILLS the tile width like the worker tiles', () => {
+  // operator 2026-09-09: the controller rendered "weirdly narrow" — contain-fit is height-bound for
+  // a tall pty in a wide tile. fitSimpleTerm gained a fillWidth mode: scale by iW/nW, anchored to the
+  // bottom-left so the width fills and the spinner/newest output stays visible.
+  const fit = sliceFn(app, 'function fitSimpleTerm');
+  assert.match(fit, /function fitSimpleTerm\(term, container, fillWidth\)/, 'fitSimpleTerm takes a fillWidth mode');
+  assert.match(fit, /if \(fillWidth\)/, 'a fillWidth branch');
+  assert.match(fit, /Math\.min\(4, iW \/ nW\)/, 'fillWidth scales by tile-width / natural-width (fills the width)');
+  assert.match(fit, /transformOrigin = 'bottom left'/, 'anchored bottom-left so the newest rows + spinner stay visible');
+  assert.match(fit, /position = 'absolute'[\s\S]{0,80}bottom = '0'/, 'pinned to the tile bottom (top overflow clips)');
+  // the SIMPLE GRID passes fillWidth (contain-fit is kept for the ZOOM view + console home)
+  const mss = sliceFn(app, 'function mountSimpleStreams');
+  assert.match(mss, /st\.fillWidth = true/, 'grid tiles are marked fillWidth');
+  assert.match(mss, /fitSimpleTerm\(st\.term, host, true\)/, 'the grid initial fit + ResizeObserver fill width');
+});
+
 test('the CONTROL arm-to-type panel is scope-gated and wired', () => {
   assert.ok(/id="drillcontrol"/.test(html), 'a CONTROL region');
   assert.ok(/from '\.\/picker\.mjs'/.test(app) && /\bArmState\b/.test(app), 'picker.mjs ArmState imported');

@@ -3185,18 +3185,43 @@ function makeSimpleTerm(container, cols, rows, scrollback) {
   );
   return term;
 }
-// Fit the WHOLE cols x rows into the container by CSS zoom (never the live font — a font change
-// blanks xterm's DOM renderer; see fitTile). Fits BOTH dimensions so the bottom status line (the
-// spinner) stays visible — a glance shows the stable spinner, not a clipped view.
-function fitSimpleTerm(term, container) {
+// Fit a mirrored pty (cols x rows) into the container by scaling the whole element (never the live
+// font — a font change blanks xterm's DOM renderer; see fitTile). Two modes:
+//   default ('contain'): fit BOTH dimensions (cap 1x) so the whole screen shows — used by the ZOOM
+//     view and the console home, where the operator wants the entire screen visible.
+//   fillWidth=true: fit the WIDTH and anchor to the BOTTOM — used by the SIMPLE GRID glance tiles so
+//     a controller pty uses the FULL tile width like the headless-worker <pre> tiles do (operator
+//     2026-09-09: the controller rendered "weirdly narrow" because contain-fit is height-bound for a
+//     tall pty in a wide tile, leaving a big right-hand gap). Anchoring bottom-left keeps the live
+//     status line / spinner + newest output visible; the older top rows clip off the top, which is
+//     exactly what a glance wants. Verified: contain filled ~72% of a wide tile, fillWidth 100%.
+function fitSimpleTerm(term, container, fillWidth) {
   if (!term || !term.element || !container) return;
   const el = term.element;
+  // reset every style either branch may set, so switching modes / re-fitting never leaves residue
   el.style.zoom = '';
   el.style.transform = 'none';
+  el.style.transformOrigin = '';
+  el.style.position = '';
+  el.style.left = '';
+  el.style.top = '';
+  el.style.bottom = '';
   const screen = el.querySelector('.xterm-screen') || el;
   const nW = screen.offsetWidth, nH = screen.offsetHeight;
   const iW = container.clientWidth, iH = container.clientHeight;
   if (!nW || !nH || iW <= 0 || iH <= 0) return; // not laid out yet — the ResizeObserver calls back
+  if (fillWidth) {
+    const s = Math.max(0.06, Math.min(4, iW / nW)); // scale so the pty's cols span the tile width
+    el.style.transformOrigin = 'bottom left';
+    el.style.transform = s === 1 ? 'none' : `scale(${s})`;
+    // pin the element to the tile bottom so the newest rows + spinner sit at the bottom and the top
+    // overflow clips (the tile is position:relative + overflow:hidden)
+    el.style.position = 'absolute';
+    el.style.left = '0';
+    el.style.bottom = '0';
+    el.style.top = 'auto';
+    return;
+  }
   const s = Math.max(0.06, Math.min(1, Math.min(iW / nW, iH / nH)));
   if (SUPPORTS_ZOOM) { el.style.zoom = s === 1 ? '' : String(s); }
   else { el.style.transformOrigin = '0 0'; el.style.transform = s === 1 ? 'none' : `scale(${s})`; }
@@ -3281,7 +3306,7 @@ function openSimpleSocket(st) {
     if (st.term) {
       // PTY pane: write the RAW pty bytes to the emulator, which interprets the cursor moves and
       // OVERWRITES the spinner/status region in place (no flood). Seq-dedupe out like the drill-in.
-      if (m.t === 'snap') { st.term.reset(); st.term.write(bytes); st.lastSeq = m.seq || 0; requestAnimationFrame(() => fitSimpleTerm(st.term, st.container)); }
+      if (m.t === 'snap') { st.term.reset(); st.term.write(bytes); st.lastSeq = m.seq || 0; requestAnimationFrame(() => fitSimpleTerm(st.term, st.container, st.fillWidth)); }
       else if (m.t === 'out') { if (m.seq != null && st.lastSeq != null && m.seq <= st.lastSeq) return; st.term.write(bytes); if (m.seq != null) st.lastSeq = m.seq; }
       return;
     }
@@ -3316,10 +3341,11 @@ function mountSimpleStreams() {
     };
     if (isPty) {
       st.container = host;
+      st.fillWidth = true; // SIMPLE GRID glance tile: fill the tile width like the worker <pre> tiles
       st.term = makeSimpleTerm(host, Number(el.dataset.cols) || 0, Number(el.dataset.rows) || 0, 1000);
       st.lastSeq = null;
-      fitSimpleTerm(st.term, host);
-      if ('ResizeObserver' in window) { st.ro = new ResizeObserver(() => fitSimpleTerm(st.term, host)); st.ro.observe(host); }
+      fitSimpleTerm(st.term, host, true);
+      if ('ResizeObserver' in window) { st.ro = new ResizeObserver(() => fitSimpleTerm(st.term, host, true)); st.ro.observe(host); }
     } else {
       st.pre = host;
     }
