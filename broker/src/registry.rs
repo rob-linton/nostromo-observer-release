@@ -10,7 +10,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 use uuid::Uuid;
@@ -191,6 +191,37 @@ pub enum ServerToTerm {
 
 pub type PaneId = Uuid;
 
+/// `AtomicU8` encoding of a headless pane's turn-state (see
+/// `PaneState::headless_state_cache`). Kept in one place so the roster's encode
+/// and decode never drift.
+pub const HEADLESS_STATE_STARTING: u8 = 0;
+pub const HEADLESS_STATE_WORKING: u8 = 1;
+pub const HEADLESS_STATE_IDLE: u8 = 2;
+pub const HEADLESS_STATE_ERROR: u8 = 3;
+
+/// Map the `nostromo_headless::headless_state` string to its `AtomicU8` code.
+/// Anything unrecognised (including `"starting"`) maps to `starting` — a
+/// pane whose state we can't yet read reads as warming up, never as idle/error.
+pub fn encode_headless_state(s: &str) -> u8 {
+    match s {
+        "working" => HEADLESS_STATE_WORKING,
+        "idle" => HEADLESS_STATE_IDLE,
+        "error" => HEADLESS_STATE_ERROR,
+        _ => HEADLESS_STATE_STARTING,
+    }
+}
+
+/// Inverse of [`encode_headless_state`] — decode the cached `AtomicU8` back to
+/// the canonical state string the roster JSON carries.
+pub fn decode_headless_state(v: u8) -> &'static str {
+    match v {
+        HEADLESS_STATE_WORKING => "working",
+        HEADLESS_STATE_IDLE => "idle",
+        HEADLESS_STATE_ERROR => "error",
+        _ => "starting",
+    }
+}
+
 /// Per-pane state. Wrapped in `Arc<PaneState>` and stored in the registry.
 pub struct PaneState {
     pub pane_id: PaneId,
@@ -214,6 +245,15 @@ pub struct PaneState {
     /// output is NDJSON events, not pty screen bytes, so `read_screen` renders a
     /// transcript from `ring_raw` instead of `screen_text`. Set at register.
     pub headless: AtomicBool,
+    /// Sync-readable cache of this pane's latest headless turn-state
+    /// (`nostromo_headless::headless_state`: starting/working/idle/error),
+    /// encoded via [`encode_headless_state`]. The truth is derived ASYNC from the
+    /// NDJSON `ring_raw`, so it can't be read from `bus::build_roster` (which MUST
+    /// stay synchronous + lock-free — the reentrant-`Mutex` deadlock note). The
+    /// 3 s bus-sweep tick in `main.rs` refreshes this atomic for every headless
+    /// pane; `build_roster` reads it lock-free. `0` (= "starting") until the first
+    /// refresh. Meaningless for non-headless (pty/controller) panes.
+    pub headless_state_cache: AtomicU8,
     pub user_active_until_ms: AtomicI64,
     /// H7 (S4.3): the driver lease. A human-origin console send sets
     /// `console_active_until_ms = now + 60 s` and records the holder's
@@ -314,6 +354,7 @@ impl PaneState {
             paused: AtomicBool::new(false),
             visible: AtomicBool::new(true),
             headless: AtomicBool::new(false),
+            headless_state_cache: AtomicU8::new(HEADLESS_STATE_STARTING),
             user_active_until_ms: AtomicI64::new(0),
             console_active_until_ms: AtomicI64::new(0),
             console_active_client: ArcSwapOption::from(None),
@@ -340,6 +381,20 @@ impl PaneState {
     pub fn is_user_active(&self) -> bool {
         let until = self.user_active_until_ms.load(Ordering::Relaxed);
         until > now_millis()
+    }
+
+    /// Cache the latest headless turn-state string (async-derived by the sweep
+    /// tick) into the sync-readable atomic. See `headless_state_cache`.
+    pub fn store_headless_state(&self, s: &str) {
+        self.headless_state_cache
+            .store(encode_headless_state(s), Ordering::Relaxed);
+    }
+
+    /// Read the cached headless turn-state, lock-free — safe to call from the
+    /// synchronous `bus::build_roster`. Returns `"starting"` until the first
+    /// refresh (and for a pane that has emitted no events yet).
+    pub fn headless_state_cached(&self) -> &'static str {
+        decode_headless_state(self.headless_state_cache.load(Ordering::Relaxed))
     }
 
     pub fn mark_user_active(&self) {

@@ -114,10 +114,21 @@ pub struct PaneRosterSnapshot {
     /// WORKERS n/m count + per-row eye).
     #[serde(default = "default_visible")]
     pub visible: bool,
+    /// The pane's turn-state for the ROSTER's idle-vs-working indicator:
+    /// `"starting" | "working" | "idle" | "error"` for a headless worker (read
+    /// lock-free from the sync `headless_state_cache`), or `"ready"` for a pty /
+    /// controller pane whose working/idle truth the broker can't cleanly derive.
+    /// The term renders WORK / IDLE / ERR / RDY from this.
+    #[serde(default = "default_state")]
+    pub state: String,
 }
 
 fn default_visible() -> bool {
     true
+}
+
+fn default_state() -> String {
+    "ready".to_string()
 }
 
 /// Where a publish should be delivered.
@@ -302,6 +313,18 @@ pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
         .filter(|p| p.is_connected())
         .map(|p| {
             let ua = p.user_active_until_ms.load(Ordering::Relaxed);
+            // A headless worker's idle-vs-working truth comes from the
+            // sync-readable `headless_state_cache` (an atomic load — never the
+            // async NDJSON read, which would break this fn's lock-free/sync
+            // invariant). A pty / controller pane has no clean working/idle
+            // signal here, so it reports "ready" (RDY) / "starting" (…).
+            let state = if p.headless.load(Ordering::Relaxed) {
+                p.headless_state_cached().to_string()
+            } else if p.ready.load(Ordering::Relaxed) {
+                "ready".to_string()
+            } else {
+                "starting".to_string()
+            };
             PaneRosterSnapshot {
                 pane_id: p.pane_id.to_string(),
                 label: p.label.clone(),
@@ -315,6 +338,7 @@ pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
                 idle_for_secs: ((now - p.last_activity_at_ms.load(Ordering::Relaxed)) / 1000).max(0),
                 topic: p.topic.load_full().to_string(),
                 visible: p.visible.load(Ordering::Relaxed),
+                state,
             }
         })
         .collect()
@@ -1040,5 +1064,50 @@ mod tests {
             .unwrap();
         let enter = frames.iter().position(is_enter).unwrap();
         assert!(enter > last_bus, "enter arrives after the last drained line");
+    }
+
+    #[tokio::test]
+    async fn roster_reports_headless_turn_state() {
+        let state = test_state();
+
+        // A headless worker: its roster `state` mirrors the sync-cached turn-state.
+        let w = mk_worker(&state, "w-headless");
+        w.headless.store(true, Ordering::Relaxed);
+        let (_rx, _n) = w.open_ws_channel(); // connected → appears on the roster
+
+        // A pty controller: no headless truth → "starting" until ready, then "ready".
+        let ctrl = mk_role(&state, Role::Controller, "xo");
+        let (_rxc, _nc) = ctrl.open_ws_channel();
+
+        let find = |roster: &[PaneRosterSnapshot], label: &str| -> String {
+            roster
+                .iter()
+                .find(|s| s.label == label)
+                .unwrap()
+                .state
+                .clone()
+        };
+
+        // Default (no refresh yet) → "starting" for both.
+        let r = build_roster(&state.registry);
+        assert_eq!(find(&r, "w-headless"), "starting");
+        assert_eq!(find(&r, "xo"), "starting");
+
+        // working / idle / error propagate through the cache into the roster.
+        w.store_headless_state("working");
+        assert_eq!(
+            find(&build_roster(&state.registry), "w-headless"),
+            "working"
+        );
+        w.store_headless_state("idle");
+        assert_eq!(find(&build_roster(&state.registry), "w-headless"), "idle");
+        w.store_headless_state("error");
+        assert_eq!(find(&build_roster(&state.registry), "w-headless"), "error");
+
+        // A ready pty pane reports "ready" (RDY), never a headless state — even if
+        // a stale value happens to sit in its (meaningless-for-pty) cache.
+        ctrl.ready.store(true, Ordering::Relaxed);
+        ctrl.store_headless_state("working");
+        assert_eq!(find(&build_roster(&state.registry), "xo"), "ready");
     }
 }
