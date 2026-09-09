@@ -3211,7 +3211,13 @@ function fitSimpleTerm(term, container, fillWidth) {
   const iW = container.clientWidth, iH = container.clientHeight;
   if (!nW || !nH || iW <= 0 || iH <= 0) return; // not laid out yet — the ResizeObserver calls back
   if (fillWidth) {
-    const s = Math.max(0.06, Math.min(4, iW / nW)); // scale so the pty's cols span the tile width
+    // Fit the WIDTH but NEVER scale UP past the natural font (cap 1x): scaling a fixed-cols pty up
+    // to fill a big single-pane tile blew the text up huge (operator 2026-09-09 "ridiculous"). So a
+    // pty WIDER than the tile scales down to fit the width (fills it, no horizontal clip); a pty
+    // NARROWER than the tile stays at natural 12px (readable, a right-hand gap it cannot fill without
+    // blowing up — the honest limit of its column count). Height is ignored (bottom-anchored, top
+    // clips) so a tall pty is never scaled DOWN by height into the tiny/narrow look it started as.
+    const s = Math.max(0.06, Math.min(1, iW / nW));
     el.style.transformOrigin = 'bottom left';
     el.style.transform = s === 1 ? 'none' : `scale(${s})`;
     // pin the element to the tile bottom so the newest rows + spinner sit at the bottom and the top

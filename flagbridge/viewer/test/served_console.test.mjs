@@ -133,7 +133,7 @@ test('SIMPLE grid: a controller (pty) glance tile FILLS the tile width like the 
   const fit = sliceFn(app, 'function fitSimpleTerm');
   assert.match(fit, /function fitSimpleTerm\(term, container, fillWidth\)/, 'fitSimpleTerm takes a fillWidth mode');
   assert.match(fit, /if \(fillWidth\)/, 'a fillWidth branch');
-  assert.match(fit, /Math\.min\(4, iW \/ nW\)/, 'fillWidth scales by tile-width / natural-width (fills the width)');
+  assert.match(fit, /Math\.min\(1, iW \/ nW\)/, 'fillWidth scales by tile-width / natural-width, capped at 1x (never blows the font up)');
   assert.match(fit, /transformOrigin = 'bottom left'/, 'anchored bottom-left so the newest rows + spinner stay visible');
   assert.match(fit, /position = 'absolute'[\s\S]{0,80}bottom = '0'/, 'pinned to the tile bottom (top overflow clips)');
   // the SIMPLE GRID passes fillWidth (contain-fit is kept for the ZOOM view + console home)
