@@ -179,6 +179,12 @@
     a.logout{color:var(--text-secondary);text-decoration:none}
     /* P2.1 sweep pills: theme cycle · ⚑ N INBOX (alt style) · ● fleet ONLINE (state classes) */
     .pill-btn{line-height:1.2;text-decoration:none;white-space:nowrap}
+    /* LIVE-link pill: FIXED width so it never reflows as the "updated Ns ago" seconds tick /
+       LIVE↔STALE flips (operator 2026-09-09). Reserve the badge (the varying part) to the widest
+       state text — LCARS uppercase "STALE · UPDATED 120S AGO" (measured 189px across all 5 themes),
+       + a small buffer. The pill is then a constant ~230px in every theme. The badge is hidden in
+       the compact cmdbar tier (.cmdbar #badge{display:none}), so a hidden badge's min-width is inert. */
+    #badge{min-width:193px}
     .pill-btn .tname{letter-spacing:.08em;text-transform:uppercase}
     .pill-btn.alt{color:var(--warn);border-color:var(--warn)}
     .pill-btn.alt b{color:inherit}

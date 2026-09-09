@@ -400,6 +400,9 @@ test('P0.1 (4) V6 SUPERSEDED: the LCARS shell is LOCKED to the viewport, not mer
 
 test('P0.1 (5): ≤700px the ONLINE pill collapses to the dot only (text hidden); the ⚑ chip stays', () => {
   assert.ok(/id="linkpill"/.test(html) && /class="link-dot" id="linkdot"/.test(html) && /id="badge"/.test(html), 'the pill is dot + badge text');
+  // operator 2026-09-09: the LIVE pill is FIXED width — the badge (the "updated Ns ago" part) has a
+  // reserved min-width so the pill never reflows as the seconds tick or LIVE flips to STALE.
+  assert.ok(/#badge\{min-width:\d+px\}/.test(html), 'the link badge has a reserved min-width (fixed pill, no per-second jitter)');
   assert.ok(/\.cmdbar #badge\{display:none\}/.test(at700), 'badge text hidden ≤700');
   assert.ok(/\.cmdbar #linkpill\{padding:6px 8px;gap:0\}/.test(at700), 'pill tightens to the dot');
   assert.ok(!/\.qbadge\{display:none\}/.test(at700), 'the ⚑ open-questions chip is not hidden');
