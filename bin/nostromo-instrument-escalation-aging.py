@@ -172,6 +172,39 @@ def _pointer_target(row) -> str:
     return ""
 
 
+# The panel/disposition shape `{kind:"resolution", ref:"<reason>", disposition:"<verdict>",
+# evidence:"..."}` (written by the adversary-panel / super-tick disposition step). It names its
+# target in `ref` and its verdict in `disposition` — NEITHER of which the closes/resol*/text-marker
+# detection above reads — so a legitimate close written this way is invisible to I10 and its target
+# ages as an open escalation. Measured live 2026-09-09: I10 reported 47 aged, but 50 of the 52 open
+# idents already carried a `kind:resolution` row it could not see. This is the exact "close vocabulary
+# the reader does not accept" defect this file keeps rediscovering; accepting the shape on the READ
+# side is the fix, because rejecting an unambiguous, evidenced disposition buys only a perpetual false
+# alarm. `operator_gated` is honoured alongside the close verdicts: an on-record operator deferral IS
+# the "or the operator explicitly defers it" branch of the close-or-block rule, so ageing it forever
+# is the write-only loop the forcing function exists to prevent.
+RESOLUTION_DISPOSITIONS = {
+    _norm(d) for d in ("resolved", "superseded", "stood_down", "cleared", "closed", "operator_gated")
+}
+
+
+def _resolution_ref_target(row) -> str:
+    """The escalation closed by a `kind:"resolution"` disposition row, or '' when the row is not
+    that shape or not a genuine close. Requires a close-class `disposition` (or `state`) AND a
+    non-empty `evidence` (or `close_reason`) — a disposition with no reason is deletion with extra
+    steps, the same "say WHY" rule the explicit `state`/`closes` shape carries."""
+    if not isinstance(row, dict):
+        return ""
+    if _norm(_s_get(row, "kind")) != "resolution":
+        return ""
+    if _norm(_s_get(row, "disposition") or _s_get(row, "state")) not in RESOLUTION_DISPOSITIONS:
+        return ""
+    if not (_s_get(row, "evidence").strip() or _s_get(row, "close_reason").strip()):
+        return ""
+    target = _s_get(row, "ref").split(" (")[0].strip()
+    return target if target and _norm(target) not in FALSEY_STRINGS else ""
+
+
 def _truthy(value) -> bool:
     """Is an explicit resolution field actually asserting resolution?"""
     if value is None or value is False:
@@ -311,10 +344,20 @@ def analyze(path: pathlib.Path):
         elif label == "resolution" and reason:
             target = reason.strip()
         else:
-            # A pointer FIELD (`resolves` / `resolution` / `closes`). Without this a
-            # stand-down that names its target explicitly, in the clearest way a
-            # writer could, indexes as nothing at all.
-            target = _pointer_target(f.get("row") or {})
+            # The kind:"resolution"/ref/disposition shape FIRST (most specific), then a
+            # generic pointer FIELD (`resolves` / `resolution` / `closes`). Order matters:
+            # `_pointer_target` matches any field whose name starts "resol", which includes
+            # the AUTHORSHIP field `resolved_by` a resolution row carries — so calling it
+            # first returned the author ("orchestrator") as the target and shadowed the real
+            # `ref`, indexing all 52 dispositions under garbage. The specific shape wins.
+            _row = f.get("row") or {}
+            # `.lower()` because the lookup side is `closures_by_reason.get(f["key"][1])`
+            # and `_key` lowercases reason/id — an uppercase `ref` (disk_..._RETRACTED,
+            # ..._FINAL) would index under a key the lookup can never form, so a genuine
+            # disposition of an upper-cased ref stayed invisible. The `resolved:`/`resolution`
+            # paths above already come pre-lowercased from `_key`; this makes the pointer/ref
+            # path consistent with them.
+            target = (_resolution_ref_target(_row) or _pointer_target(_row)).lower()
         if target:
             closures_by_reason.setdefault(target, []).append(f)
 
@@ -333,6 +376,10 @@ def analyze(path: pathlib.Path):
         label = _s_get(row, "label").lower()
         reason = _s_get(row, "reason").lower().strip()
         if label == "resolution" or reason.startswith("resolved:"):
+            return True
+        # The kind:"resolution"/ref/disposition shape is a closure too — and must never
+        # be aged as though it were an open escalation.
+        if _resolution_ref_target(row):
             return True
         # A row that names what it closes IS a closure, whatever it called the
         # field — and must never be aged as though it were an open escalation.
