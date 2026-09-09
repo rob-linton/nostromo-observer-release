@@ -1739,6 +1739,27 @@ class _TerminalScreenState extends State<TerminalScreen> {
       return KeyEventResult.handled;
     }
 
+    // ---- hold / freeze output: ⌘S (macOS) / Ctrl+Shift+S (Linux) ------------
+    // Handled HERE, at the terminal's own onKeyEvent seam, exactly like the copy
+    // shortcut above — NOT only via the outer app-level Shortcuts widget
+    // (appShortcut(keyS) → _ToggleHoldIntent). When the TerminalView holds focus
+    // — i.e. whenever the operator can type into the pane — a bare Ctrl+Shift+S
+    // did not reliably reach that outer Shortcuts on the Linux fleet, so the hold
+    // toggle silently never fired in crew panes (operator-reported). This seam is
+    // the FIRST thing xterm consults for any key it is about to process
+    // (_handleKeyEvent → widget.onKeyEvent, before terminal.keyInput), so every
+    // key that reaches the pty provably passes through here first — making the
+    // toggle as reliable as typing itself. Toggle on KeyDown only so a held combo
+    // can't flap it (mirrors the outer SingleActivator's includeRepeats:false).
+    // The outer Shortcuts wiring is kept as a fallback for when focus is NOT on
+    // the terminal (e.g. before the first click).
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.keyS &&
+        isAppModifierPressed(kb)) {
+      _toggleHold();
+      return KeyEventResult.handled;
+    }
+
     // ---- image paste: clipboard image → temp PNG → inject its path ----------
     // xterm.dart's paste is text-only (it reads Clipboard.kTextPlain), so an
     // IMAGE on the clipboard pastes nothing. Claude Code attaches a pasted /
