@@ -1479,3 +1479,24 @@ test('console home DEFECT-2: a card strip is the PRIMARY XO switcher (click to s
   assert.match(html, /\.chome-card\.active\{border-color:#4fd0e0/, 'the active card has the XO-accent border');
   assert.match(html, /\.chome-cards\{[^}]*overflow-x:auto/, 'the strip scrolls horizontally on overflow (cards stay legible)');
 });
+
+test('console home: a per-console PLAN band summarises the shown console (like the SIMPLE ship box)', () => {
+  const chh = sliceFn(app, 'function consoleHomeHtml');
+  assert.ok(chh, 'consoleHomeHtml exists');
+  // it resolves the shown console's ship and renders the SAME tested band the SIMPLE view uses
+  assert.match(chh, /const s = \(ranked \|\| \[\]\)\.find\(\(x\) => x\.instance_id === z\.ship\)/, 'resolves the shown ship for its plan band');
+  assert.match(chh, /class="chome-planwrap" id="chomeplan">\$\{shipPlanBandHtml\(s, \{ variant: 'console' \}\)\}/, 'renders shipPlanBandHtml (the SIMPLE/HOME band) for the shown console');
+  // ORDER: the band sits between the XO card strip and the term stage — "at the top of the console"
+  const cards = chh.indexOf('id="chomecards"');
+  const plan = chh.indexOf('id="chomeplan"');
+  const stage = chh.indexOf('szoom chome-stage');
+  assert.ok(cards >= 0 && plan >= 0 && stage >= 0 && cards < plan && plan < stage, 'the plan band is between the card strip and the term stage');
+  // it refreshes each poll (plan.summary stays live; EXPANDED preserves an open expander)
+  const ucb = sliceFn(app, 'function updateConsoleBanner');
+  assert.match(ucb, /getElementById\('chomeplan'\)[\s\S]{0,160}shipPlanBandHtml\(s, \{ variant: 'console' \}\)/, 'updateConsoleBanner refreshes the band each poll');
+  // the expander toggle is document-delegated, so it works in the console with no per-view wiring
+  assert.match(app, /closest\('\[data-shipplan-x\]'\)/, 'the plan-band expander is document-delegated (works in every view)');
+  // CSS: the wrap never steals the terminal's flex height, and un-boxes the inner band (like SIMPLE)
+  assert.match(html, /#consolehome \.chome-planwrap\{[^}]*flex:0 0 auto/, 'the plan band is flex:0 0 auto (never steals the term height)');
+  assert.match(html, /#consolehome \.chome-planwrap \.shipplan\{[^}]*border:none/, 'the inner band is un-boxed; the wrap supplies the divider');
+});

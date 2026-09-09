@@ -358,6 +358,11 @@
     /* DEFECT-2: the XO card strip — the PRIMARY switcher (a thin scrollable row of small cards) */
     .chome-cards{flex:0 0 auto;display:flex;gap:6px;overflow-x:auto;padding:6px 12px;background:var(--surface-raised);border-bottom:1px solid var(--edge)}
     .chome-cards:empty{display:none}
+    /* per-console PLAN band — the shown console's plan summary, above the term stage (mirrors
+       .sship-planwrap). flex:0 0 auto so it never steals the terminal's flex height; the .shipplan
+       inside is un-boxed (the wrap supplies the divider) exactly as in the SIMPLE view. */
+    #consolehome .chome-planwrap{flex:0 0 auto;padding:5px 12px;border-bottom:1px solid var(--edge);background:var(--surface-raised);min-width:0}
+    #consolehome .chome-planwrap .shipplan{background:transparent;border:none;padding:0}
     .chome-card{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--edge);border-radius:6px;padding:4px 10px;cursor:pointer;color:var(--text-secondary);font:inherit;font-size:11px;white-space:nowrap}
     .chome-card:hover{border-color:#4fd0e0}
     .chome-card.active{border-color:#4fd0e0;box-shadow:inset 0 0 0 1px rgba(79,208,224,.45);color:var(--text-primary)}

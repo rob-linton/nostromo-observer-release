@@ -3490,6 +3490,7 @@ function consoleResolve(ranked) {
 }
 function consoleHomeHtml(ranked, z) {
   const xos = consoleXoList(ranked);
+  const s = (ranked || []).find((x) => x.instance_id === z.ship); // the shown console's ship, for its PLAN band
   const isPty = z.isPty;
   const termEl = isPty
     ? `<div class="szoom-term szoom-xterm" data-pty="1" tabindex="0" aria-label="${esc(z.label)} live terminal — type to drive the XO"></div>`
@@ -3514,6 +3515,12 @@ function consoleHomeHtml(ranked, z) {
     // ship's XO (consoleXoList, rank order). Click a card to switch the term to that XO. The active
     // card is XO-cyan bordered. Scrolls horizontally when it overflows (cards stay legible).
     `<div class="chome-cards" id="chomecards" role="tablist" aria-label="Switch XO"></div>` +
+    // A per-console PLAN band at the top of the SHOWN console — the same tested band the SIMPLE view
+    // puts atop each ship box (shipPlanBandHtml → missionModel; untrusted plan text escaped there;
+    // the expander is document-delegated so it works here for free). It summarises what THIS console's
+    // XO is doing and switches with the card strip; refreshed each poll in updateConsoleBanner so
+    // plan.summary stays live and the EXPANDED set preserves an open expander across the refresh.
+    `<div class="chome-planwrap" id="chomeplan">${shipPlanBandHtml(s, { variant: 'console' })}</div>` +
     `<div class="szoom chome-stage" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''} data-xo="1">` +
       `<div class="chome-ttitle"><span class="k">XO · ${esc(z.shipLabel)}${z.label ? ' · ' + esc(z.label) : ''}</span><span class="sub" id="chomesub">interactive — toggle ⌨ CAPTURE → XO below to type into the live XO</span><span class="live" id="chomelive"></span></div>` +
       termEl +
@@ -3534,6 +3541,11 @@ function updateConsoleBanner(ranked, z) {
     live.className = 'live' + (ok ? '' : ' off');
   }
   if (consoleAcctOpen) renderConsoleAccounts(z); // keep the open ACCOUNTS drawer fresh each poll
+  // Refresh the per-console PLAN band each poll (mirrors updateSimpleUsage). shipPlanBandHtml reads
+  // EXPANDED, so an open expander stays open across the refresh; the band is not part of the term
+  // stage, so this never touches the live terminal.
+  const plan = document.getElementById('chomeplan');
+  if (plan && s) plan.innerHTML = shipPlanBandHtml(s, { variant: 'console' });
   renderConsoleCards(ranked, z); // DEFECT-2: refresh the XO card strip (add/remove ships, move highlight)
 }
 // DEFECT-2: the PRIMARY XO switcher — a thin strip of small cards, one per docked ship's XO. Poll-safe
