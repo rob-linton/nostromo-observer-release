@@ -52,24 +52,10 @@ def escalations():
     return {"escalations_rollup": rollup, "escalations_exit": rc, "escalations_checked": checked}
 
 
-def intent():
-    rc, out = _run(["bash", "bin/check-intent-ledger.sh"])
-    cov = None
-    mcov = re.search(r"coverage\s+(\d+)\s*/\s*(\d+)", out)
-    if mcov:
-        cov = f"{mcov.group(1)}/{mcov.group(2)}"
-    grounded = int(mcov.group(1)) if mcov else None
-    total = int(mcov.group(2)) if mcov else None
-    uninstrumented = (total - grounded) if (total is not None and grounded is not None) else None
-    # exit 0 = compliant; exit 1 = a VIOLATED directive; exit 3 = vacuous/not-compliant
-    if rc == 0:
-        intent_line = f"OK ({cov} grounded)"
-    elif rc == 1:
-        intent_line = f"VIOLATED (a directive is violated; {cov} grounded)"
-    else:
-        intent_line = f"UNKNOWN/VACUOUS ({cov} grounded, {uninstrumented} uninstrumented, exit {rc})"
-    return {"intent_line": intent_line, "intent_exit": rc, "intent_coverage": cov,
-            "directives_open": uninstrumented, "intent_grounded": grounded, "intent_total": total}
+# intent() removed in harness v2 (2026-09-09): the per-directive check-intent-ledger.sh
+# machinery was deleted. Intent-drift is now the adversary panel's operator-intent lens, which
+# files drift as an escalation — escalations() above already surfaces it and escalation-aging
+# (severity-scaled) ages it. Do NOT re-add a directive-coverage gate here.
 
 
 # cost() removed in harness v2 (2026-09-09): all AWS/cost tooling deleted per operator
@@ -78,21 +64,17 @@ def intent():
 
 def main():
     e = escalations()
-    i = intent()
-    out = {**e, **i,
-           # the fields the harness attention block copies verbatim:
+    out = {**e,
+           # the field the harness attention block copies verbatim:
            "attention": {
                "escalations_rollup": e["escalations_rollup"],
-               "intent": i["intent_line"],
-               "directives_open": i["directives_open"],
            }}
     if "--json" in sys.argv:
         print(json.dumps(out, indent=2))
         return 0
     print("nostromo rollup (computed from gate exit codes — NOT hand-authored):")
     print(f"  escalations : {e['escalations_rollup']}  (exit {e['escalations_exit']}, checked {e['escalations_checked']})")
-    print(f"  intent      : {i['intent_line']}  (exit {i['intent_exit']})")
-    print("  → copy these into harness-summary.attention verbatim; if a gate is non-zero the field is RED.")
+    print("  → copy this into harness-summary.attention verbatim; if the gate is non-zero the field is RED.")
     return 0
 
 
