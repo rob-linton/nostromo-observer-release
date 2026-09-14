@@ -96,12 +96,35 @@ def cmd_report(args) -> int:
     toks = [int(r["tokens"]) for r in rows]
     durs = [int(r["duration_ms"]) for r in rows if isinstance(r.get("duration_ms"), (int, float))]
     mean_tok = int(statistics.mean(toks))
+    # phase distribution — the panel is 2h-gated so in practice only phase=deep is sampled;
+    # surface the breakdown so a reader knows the narrow per-tick pass is NOT in these numbers.
+    phases = {}
+    for r in rows:
+        phases[r.get("phase") or "?"] = phases.get(r.get("phase") or "?", 0) + 1
+    # ACTUAL cadence from the timestamps — the deep panel is 2h-gated, NOT every-tick, so the
+    # old "at 15-min cadence" headline overstated the real burn ~9x (panel-w1yy3hjaw-confirmed
+    # 2026-09-15). Compute the real rate from first->last span; the 15-min figure is kept only as
+    # an explicit CEILING (what it WOULD cost if the panel fired every tick, which it does not).
+    actual = None
+    try:
+        t0 = datetime.datetime.fromisoformat(rows[0].get("ts"))
+        t1 = datetime.datetime.fromisoformat(rows[-1].get("ts"))
+        span_h = (t1 - t0).total_seconds() / 3600.0
+        if n >= 2 and span_h > 0:
+            pph = (n - 1) / span_h                      # passes per hour, measured
+            actual = {"passes_per_hour": round(pph, 3),
+                      "tokens_per_hour": int(mean_tok * pph),
+                      "tokens_per_day": int(mean_tok * pph * 24),
+                      "span_hours": round(span_h, 2)}
+    except Exception:
+        actual = None
     out = {
-        "samples": n,
+        "samples": n, "phase_counts": phases,
         "tokens": {"mean": mean_tok, "median": int(statistics.median(toks)),
                    "max": max(toks), "min": min(toks), "total": sum(toks)},
         "duration_ms": {"mean": int(statistics.mean(durs))} if durs else None,
-        "projected_at_15min_cadence": {
+        "actual_measured": actual,
+        "ceiling_at_15min_cadence": {
             "tokens_per_hour": mean_tok * TICKS_PER_HOUR,
             "tokens_per_day": mean_tok * TICKS_PER_HOUR * 24,
         },
@@ -110,10 +133,14 @@ def cmd_report(args) -> int:
     if args.json:
         print(json.dumps(out, indent=2))
     else:
-        print(f"adversarial-cost: {n} samples · mean {mean_tok:,} tok/pass "
-              f"(median {out['tokens']['median']:,}, max {out['tokens']['max']:,}) · "
-              f"projected {out['projected_at_15min_cadence']['tokens_per_hour']:,} tok/h, "
-              f"{out['projected_at_15min_cadence']['tokens_per_day']:,} tok/day at 15-min cadence")
+        head = (f"adversarial-cost: {n} samples ({','.join(f'{k}={v}' for k,v in phases.items())}) · "
+                f"mean {mean_tok:,} tok/pass (median {out['tokens']['median']:,}, max {out['tokens']['max']:,})")
+        if actual:
+            head += (f" · ACTUAL ~{actual['passes_per_hour']}/h → ~{actual['tokens_per_hour']:,} tok/h, "
+                     f"~{actual['tokens_per_day']:,} tok/day (over {actual['span_hours']}h)")
+        head += (f" · ceiling {out['ceiling_at_15min_cadence']['tokens_per_hour']:,} tok/h "
+                 f"IF fired every tick (it is 2h-gated, so this is NOT the real rate)")
+        print(head)
     return 0
 
 
