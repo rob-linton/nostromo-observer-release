@@ -120,22 +120,75 @@ EXEC_REPO = os.environ.get("NOSTROMO_EXECUTION_REPO", "ExampleOrg/sampleproject"
 # A merged PR whose GitHub status checks RAN and none failed is an INDEPENDENT re-run
 # receipt: GitHub Actions ran the checks, not the claiming worker, and this fleet's
 # adjudicator waits on the gating check before merge — that IS the second observation.
+# BUT CI can only corroborate a claim of a KIND it actually RAN (below).
 _CI_FAIL = ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE")
 
+# Per claim KIND, the check-NAME pattern that must be PRESENT-and-SUCCESS in the rollup
+# for CI to count as an independent re-run of THAT kind. The execution repo (ExampleOrg/
+# sampleproject) runs a rustfmt-only PR CI — tests + clippy moved to a LOCAL /check-tests
+# (2026-08-14) — so a merged PR that says "179 passed, 0 failed" has a rustfmt SUCCESS
+# but NO test check ever ran. The old code returned True on ANY success-with-no-failure,
+# which FALSELY marked such TEST claims "CI-corroborated" (a false test oracle: HIGH
+# escalation panel-wgiz2ruv0-confirmed:claim-vs-rerun-false-corroboration, 2026-09-15).
+# A claim whose kind's check is ABSENT from the rollup still needs a reruns.jsonl receipt.
+_KIND_CHECK_RX = {
+    "test": re.compile(r"\b(test|check-?test|cargo\s*test|nextest|unit|integration|pytest)\b", re.I),
+    "clippy": re.compile(r"clippy", re.I),
+    "fmt": re.compile(r"\b(rustfmt|fmt|format)\b", re.I),
+    "analyze": re.compile(r"analy", re.I),
+    "shellcheck": re.compile(r"shellcheck", re.I),
+}
 
-def _ci_corroborated(rollup) -> bool:
-    """True iff the PR's statusCheckRollup has >=1 SUCCESS and NO failing conclusion.
-    SKIPPED/NEUTRAL count neither way; an empty rollup (no CI ran) is NOT corroboration."""
+
+def _claim_kind(phrase) -> str:
+    """Map a matched claim phrase to the KIND of check that would corroborate it.
+    'generic' (a claim ABOUT ci itself, e.g. 'ci green') is corroborated by any green
+    check; every other kind requires a check whose NAME matches it (see _KIND_CHECK_RX)."""
+    p = (phrase or "").lower()
+    if "clippy" in p:
+        return "clippy"
+    if "shellcheck" in p:
+        return "shellcheck"
+    if "fmt" in p or "rustfmt" in p:
+        return "fmt"
+    if "analy" in p:                      # "analyze clean" / "flutter analyze … clean"
+        return "analyze"
+    if "ci green" in p:                   # a claim about CI itself
+        return "generic"
+    # test-shaped: "tests green", "all tests pass", "suite green", "N passed, 0 failed",
+    # "12/12 pass", "40/40 passing"
+    if ("test" in p or "suite" in p or "passed" in p or "passing" in p
+            or "pass" in p or re.search(r"\d+\s*/\s*\d+", p)):
+        return "test"
+    return "generic"
+
+
+def _ci_corroborated(rollup, claim_kind="generic") -> bool:
+    """True iff GitHub Actions independently ran a check CORRESPONDING TO THE CLAIM'S KIND
+    and it passed, with NO failing check anywhere in the rollup.
+
+    The old version returned True on ANY success-with-no-failure, regardless of what the
+    claim asserted — so on this fleet's execution repo (rustfmt-only PR CI) a TEST claim
+    read as 'CI-corroborated' although no test check ever ran. CI can only be the second
+    observation for a claim of a kind it actually executed; anything else must be
+    discharged by an independent reruns.jsonl receipt. SKIPPED/NEUTRAL count neither way;
+    an empty rollup (no CI ran) is NOT corroboration."""
     if not isinstance(rollup, list) or not rollup:
         return False
-    concls = []
+    names, concls = [], []
     for c in rollup:
         if not isinstance(c, dict):
             continue
+        names.append(str(c.get("name") or c.get("context") or ""))
         concls.append(str(c.get("conclusion") or c.get("state") or "").upper())
     if any(x in _CI_FAIL for x in concls):
         return False
-    return any(x == "SUCCESS" for x in concls)
+    # A claim ABOUT ci itself ('ci green') is corroborated by any green check.
+    rx = _KIND_CHECK_RX.get(claim_kind)
+    if rx is None:
+        return any(x == "SUCCESS" for x in concls)
+    # Otherwise require a check whose NAME matches the claim's kind AND is SUCCESS.
+    return any(rx.search(n) and cc == "SUCCESS" for n, cc in zip(names, concls))
 
 CLAIM_PHRASES = (
     "tests green",
@@ -504,7 +557,7 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
                 "phrase": phrase,
                 "text": text[:400],
                 "refs": refs,
-                "ci_ok": _ci_corroborated(pr.get("statusCheckRollup")),
+                "ci_ok": _ci_corroborated(pr.get("statusCheckRollup"), _claim_kind(phrase)),
             }
         )
     return claims, None
