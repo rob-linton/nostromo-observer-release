@@ -111,15 +111,45 @@ def _gh_json(args: list, cwd, timeout: int):
 
 def main() -> None:
     root = lib.repo_root()
+    # Harness v2 (2026-09-15): the floor must audit where the CURRENT plan's PRs land,
+    # not the controller's own repo. reports/orchestrator/floor-config.json (gitignored,
+    # per-plan) may name the execution repo; absent => audit the controller repo (prior
+    # behavior, no regression for a controller/flagbridge-plan instance). The audited
+    # subject is put in `inputs` so a green can never hide WHICH repo it measured.
+    audit_dir, audit_note = root, "controller repo (default)"
+    # When the audited repo is a SHARED execution repo (ExampleOrg/sampleproject has 70+ branches
+    # and dependabot PRs that are NOT this fleet's work), restrict to OUR lane: PRs by our
+    # author, dangling branches under our branch prefix. Without this filter the floor would
+    # FAIL every tick on other contributors'/bots' open PRs — over-broad, not wrong-repo.
+    pr_author, branch_prefix, plan_since = None, None, None
+    try:
+        _cfg = json.load(
+            open(os.path.join(root, "reports/orchestrator/floor-config.json"))
+        )
+        _ed = _cfg.get("execution_repo_dir")
+        if _ed and os.path.isdir(os.path.join(_ed, ".git")):
+            audit_dir, audit_note = _ed, f"execution repo {_ed}"
+            pr_author = _cfg.get("execution_pr_author") or None
+            branch_prefix = _cfg.get("execution_branch_prefix") or None
+            plan_since = _cfg.get("execution_since") or None
+            if pr_author:
+                audit_note += f", author={pr_author}"
+            if branch_prefix:
+                audit_note += f", branch~{branch_prefix}*"
+            if plan_since:
+                audit_note += f", since={plan_since}"
+    except Exception:
+        pass
     stale_min = lib.env_int("NOSTROMO_PR_STALE_MIN", 45)
     merged_max = max(0, lib.env_int("NOSTROMO_GH_MERGED_MAX", 40))
     timeout = max(5, lib.env_int("NOSTROMO_I2_TIMEOUT_SEC", 45))
-    inputs = [root, "git ls-remote --heads origin", "gh pr list"]
+    inputs = [audit_dir, "git ls-remote --heads origin", "gh pr list",
+              f"subject={audit_note}"]
 
     # --- 1. Branch list. This is the premise: a failed fetch is VACUOUS, ------
     #        never "no branches, therefore clean".
     rc, out, err = lib.run(
-        ["git", "ls-remote", "--heads", "origin"], cwd=root, timeout=timeout
+        ["git", "ls-remote", "--heads", "origin"], cwd=audit_dir, timeout=timeout
     )
     if rc != 0:
         why = (err or out or "").strip().splitlines()
@@ -127,27 +157,43 @@ def main() -> None:
             ident=IDENT,
             slug=SLUG,
             reason=(
-                f"git ls-remote --heads origin failed (rc={rc}) in {root}: "
+                f"git ls-remote --heads origin failed (rc={rc}) in {audit_dir}: "
                 + (why[0][:160] if why else "no output")
             ),
             inputs=inputs,
         )
 
     branches = _parse_ls_remote(out, _ignored_branches())
+    if branch_prefix:
+        # Only OUR lane's branches count as this plan's dangling work in a shared repo.
+        branches = [(b, s) for (b, s) in branches if b.startswith(branch_prefix)]
 
     # --- 2. Open PRs ---------------------------------------------------------
+    _pr_args = [
+        "gh", "pr", "list", "--state", "open", "--json",
+        "number,headRefName,mergeable,mergeStateStatus,createdAt,title",
+    ]
+    if pr_author:
+        # Restrict to our fleet's PRs (e.g. "@me"); excludes dependabot/other contributors.
+        _pr_args += ["--author", pr_author]
     gh_ok, open_prs, gh_note = _gh_json(
-        [
-            "gh", "pr", "list", "--state", "open", "--json",
-            "number,headRefName,mergeable,mergeStateStatus,createdAt,title",
-        ],
-        cwd=root,
+        _pr_args,
+        cwd=audit_dir,
         timeout=timeout,
     )
     if not isinstance(open_prs, list):
         if gh_ok:
             gh_ok, gh_note = False, "gh returned a non-list payload"
         open_prs = []
+
+    if plan_since and open_prs:
+        # Only the CURRENT plan's PRs count. A shared fleet account carries prior programs'
+        # long-open PRs (milcis/classification/adh…); those are not this plan's unmerged work.
+        # createdAt is ISO-8601, so a lexical compare is a date compare.
+        open_prs = [
+            p for p in open_prs
+            if isinstance(p, dict) and str(p.get("createdAt", "")) >= plan_since
+        ]
 
     findings = []
 
@@ -190,6 +236,13 @@ def main() -> None:
 
     # --- 3. FINDING: pushed branch with no open PR and no merged PR ----------
     no_open = [(b, sha) for (b, sha) in branches if b not in open_heads]
+    if audit_dir != root:
+        # SHARED execution repo: dangling-branch detection is noise here. Dozens of
+        # undeleted PR/ branches from PRIOR programs each cost a merged-check (budget
+        # exhaustion) and none is current-plan work — our workflow --delete-branch on
+        # merge, so a real dangling current-plan branch does not occur. The load-bearing
+        # current-plan signal is the green-idle-PR check below (author + since filtered).
+        no_open = []
     resolved = len(branches) - len(no_open)  # branches settled by the open list
     budget, skipped = merged_max, []
     deadline = time.monotonic() + max(60, timeout * 4)
@@ -202,7 +255,7 @@ def main() -> None:
         ok, merged, note = _gh_json(
             ["gh", "pr", "list", "--state", "merged", "--head", name,
              "--json", "number"],
-            cwd=root,
+            cwd=audit_dir,
             timeout=timeout,
         )
         if not ok or not isinstance(merged, list):

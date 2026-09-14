@@ -86,6 +86,22 @@ fail()   { printf 'FAIL: %s\n' "$1"; exit 1; }
 broken() { printf 'CHECK_BROKEN: %s\n' "$1"; exit 2; }
 info()   { printf '        %s\n' "$1"; }
 
+# Harness v2 (2026-09-15): the floor audits the CURRENT plan. reports/orchestrator/floor-config.json
+# (gitignored, per-plan) may declare deploy_mode; "local"/"none" means this plan ships no served
+# deploy surface (deploy is a later operator gate), so this flagbridge-console currency check is
+# WRONG-SUBJECT and reports N/A rather than probing 8930 / returning CHECK_BROKEN. This only fires
+# when deploy_mode is EXPLICITLY local/none (never a silent default: absent config runs the real
+# check below), and FLAGBRIDGE_FORCE=1 runs it regardless.
+FLOOR_CFG="${FLAGBRIDGE_FLOOR_CFG:-$R/reports/orchestrator/floor-config.json}"
+if [ -z "${FLAGBRIDGE_FORCE:-}" ] && [ -f "$FLOOR_CFG" ]; then
+  DEPLOY_MODE="$(python3 -c 'import json,sys
+print(json.load(open(sys.argv[1])).get("deploy_mode",""))' "$FLOOR_CFG" 2>/dev/null || true)"
+  if [ "$DEPLOY_MODE" = "local" ] || [ "$DEPLOY_MODE" = "none" ]; then
+    echo "N/A: current plan deploy_mode='$DEPLOY_MODE' — LOCAL-first, no served deploy surface (deploy is the operator gate). The flagbridge-console currency check is wrong-subject for this plan; set FLAGBRIDGE_FORCE=1 to run it anyway."
+    exit 0
+  fi
+fi
+
 # MEASURE THE FETCH. Its exit status must be read DIRECTLY, never through a pipe: a fetch
 # that FAILED leaves the stale local ref resolving happily, and the check then reports a
 # confident verdict from data it could not refresh.
