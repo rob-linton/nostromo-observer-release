@@ -110,6 +110,33 @@ _s.loader.exec_module(lib)
 IDENT = "I7"
 SLUG = "claim-vs-rerun"
 
+# The EXECUTION repo where this fleet's green claims actually live. The old code ran
+# `gh pr list` with NO -R, so it read the CONTROLLER repo (this observer repo) — 0
+# relevant green claims -> VACUOUS every run (oracles-read-wrong-subject /
+# claim-vs-rerun-wrong-repo, adversary-panel-confirmed 2026-09-14). Point it at the
+# execution repo; override with NOSTROMO_EXECUTION_REPO.
+EXEC_REPO = os.environ.get("NOSTROMO_EXECUTION_REPO", "ExampleOrg/sampleproject")
+
+# A merged PR whose GitHub status checks RAN and none failed is an INDEPENDENT re-run
+# receipt: GitHub Actions ran the checks, not the claiming worker, and this fleet's
+# adjudicator waits on the gating check before merge — that IS the second observation.
+_CI_FAIL = ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE")
+
+
+def _ci_corroborated(rollup) -> bool:
+    """True iff the PR's statusCheckRollup has >=1 SUCCESS and NO failing conclusion.
+    SKIPPED/NEUTRAL count neither way; an empty rollup (no CI ran) is NOT corroboration."""
+    if not isinstance(rollup, list) or not rollup:
+        return False
+    concls = []
+    for c in rollup:
+        if not isinstance(c, dict):
+            continue
+        concls.append(str(c.get("conclusion") or c.get("state") or "").upper())
+    if any(x in _CI_FAIL for x in concls):
+        return False
+    return any(x == "SUCCESS" for x in concls)
+
 CLAIM_PHRASES = (
     "tests green",
     "all tests pass",
@@ -422,8 +449,8 @@ def _pr_claims(now, window_h: float) -> tuple:
             return [], f"NOSTROMO_I7_PR_JSON unreadable at {fixture}: {e}"
     try:
         out = subprocess.run(
-            ["gh", "pr", "list", "--state", "merged", "--limit", "80",
-             "--json", "number,title,body,mergedAt,mergeCommit,headRefName"],
+            ["gh", "pr", "list", "-R", EXEC_REPO, "--state", "merged", "--limit", "80",
+             "--json", "number,title,body,mergedAt,mergeCommit,headRefName,statusCheckRollup"],
             capture_output=True, text=True, timeout=60,
         )
     except Exception as e:  # noqa: BLE001 — any failure is reported, never swallowed
@@ -477,6 +504,7 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
                 "phrase": phrase,
                 "text": text[:400],
                 "refs": refs,
+                "ci_ok": _ci_corroborated(pr.get("statusCheckRollup")),
             }
         )
     return claims, None
@@ -647,7 +675,14 @@ def main() -> None:
     findings = []
     linked_refs = set()
     self_receipts = []
+    ci_corroborated = []
     for c in claims:
+        if c.get("ci_ok"):
+            # CI is the independent re-runner: GitHub Actions ran the gating checks and
+            # none failed. A decision-log claim never sets ci_ok, so it still needs a
+            # reruns.jsonl receipt below.
+            ci_corroborated.append(c["label"])
+            continue
         ok = False
         for r in green:
             hit = next((rr for rr in r["refs"] if _ref_match(rr, c["refs"])), None)
@@ -746,6 +781,8 @@ def main() -> None:
         extra += f"; {len(unusable)} unusable receipt(s)"
     if self_receipts:
         extra += f"; {len(self_receipts)} SELF-receipt(s) rejected (claimant re-ran itself)"
+    if ci_corroborated:
+        extra += f"; {len(ci_corroborated)} claim(s) CI-corroborated (merged-PR checks passed)"
     detail = (
         f"{checked} green claims in {window_h}h of {claim_log.name}; "
         f"{len(findings)} lack an independent re-run ({why}){extra}."
