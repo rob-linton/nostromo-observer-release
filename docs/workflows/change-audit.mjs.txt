@@ -13,9 +13,12 @@ export const meta = {
 
 const MAX_AGENTS_TOTAL = 5
 
-const HOME = "/home/reviewer"
+const HOME = (typeof process !== 'undefined' && process.env && process.env.HOME) || null
 const OBS = (typeof args !== 'undefined' && args && args.obs) || "/home/reviewer/observer"
 const SD  = (typeof args !== 'undefined' && args && args.sd)  || "/home/reviewer/sample-project"
+if (!OBS || !SD) {
+  throw new Error("Supply explicit review workspace paths.")
+}
 
 const FINDINGS = {
   type: 'object',
