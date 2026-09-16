@@ -109,6 +109,72 @@ def _gh_json(args: list, cwd, timeout: int):
         return False, None, f"unparseable gh JSON: {exc!r}"[:160]
 
 
+def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout):
+    """Scan ONE additional plan repo for the two unmerged-work signals.
+
+    Harness v2 (panel wlrycysvr, 2026-09-16): the gate's default subject is the
+    controller repo (or floor-config's single `execution_repo_dir`), so a plan
+    that lands work in OTHER repos — e.g. ExampleOrg-deployment PR #41, the licence
+    headline deliverable — is invisible to the floor. This is a COMPACT, additive
+    second pass (the primary scan in main() is untouched, so no regression): it
+    reuses `_parse_ls_remote`/`_gh_json` and reports branch_no_pr + stale_green_pr
+    for OUR lane (`pr_author`) only. It is deliberately used ONLY for LOW-NOISE
+    plan repos (a dedicated lane like ExampleOrg-deployment) — NOT a shared repo such
+    as ExampleOrg/sampleproject, which carries 10+ prior-program open PRs the author/since
+    filters cannot cleanly isolate (that would make the floor WORSE, not better).
+    Returns (findings, checked, note). Never raises — a failed repo is a degraded
+    finding, not a crash.
+    """
+    tag = os.path.basename(str(repo_dir).rstrip("/")) or str(repo_dir)
+    if not os.path.isdir(os.path.join(repo_dir, ".git")):
+        return ([{"kind": "extra_repo_unavailable", "repo": tag,
+                  "detail": f"{repo_dir} is not a git repo — cannot audit"}], 0, "not-a-repo")
+    rc, out, _ = lib.run(["git", "ls-remote", "--heads", "origin"], cwd=repo_dir, timeout=timeout)
+    if rc != 0:
+        return ([{"kind": "extra_repo_unavailable", "repo": tag,
+                  "detail": f"git ls-remote failed in {repo_dir} (rc={rc}) — DEGRADED, not clean"}], 0, "ls-remote-fail")
+    branches = _parse_ls_remote(out, _ignored_branches())
+    pr_args = ["gh", "pr", "list", "--state", "open", "--json",
+               "number,headRefName,mergeable,mergeStateStatus,createdAt,title"]
+    if pr_author:
+        pr_args += ["--author", pr_author]
+    gh_ok, open_prs, gh_note = _gh_json(pr_args, cwd=repo_dir, timeout=timeout)
+    if not isinstance(open_prs, list):
+        open_prs = []
+    if not gh_ok:
+        return ([{"kind": "extra_repo_unavailable", "repo": tag,
+                  "detail": f"gh unusable in {repo_dir} ({gh_note[:48]}) — {len(branches)} branches unresolved, DEGRADED"}],
+                len(branches), "gh-unavailable")
+    open_heads = {p.get("headRefName") for p in open_prs if isinstance(p, dict)}
+    findings, checked = [], len(open_prs)
+    budget = merged_max
+    for name, sha in [(b, s) for (b, s) in branches if b not in open_heads]:
+        if budget <= 0:
+            break
+        budget -= 1
+        ok, merged, _ = _gh_json(["gh", "pr", "list", "--state", "merged", "--head", name,
+                                  "--json", "number"], cwd=repo_dir, timeout=timeout)
+        if not ok or not isinstance(merged, list):
+            continue
+        checked += 1
+        if not merged:
+            findings.append({"kind": "branch_no_pr", "repo": tag, "branch": name, "sha": str(sha)[:9],
+                             "detail": f"{tag}: pushed to origin with no open PR and no merged PR"})
+    for pr in open_prs:
+        if not isinstance(pr, dict):
+            continue
+        green = (pr.get("mergeStateStatus") == "CLEAN") or (pr.get("mergeable") == "MERGEABLE")
+        if not green:
+            continue
+        age = lib.age_minutes(pr.get("createdAt"))
+        if age is None or age <= stale_min:
+            continue
+        findings.append({"kind": "stale_green_pr", "repo": tag, "pr": pr.get("number"),
+                         "branch": pr.get("headRefName"), "age_min": int(age),
+                         "detail": f"{tag}: green PR open {int(age)} min (> {stale_min}) and unmerged"})
+    return (findings, checked, f"ok ({len(branches)} branches, {len(open_prs)} open PRs)")
+
+
 def main() -> None:
     root = lib.repo_root()
     # Harness v2 (2026-09-15): the floor must audit where the CURRENT plan's PRs land,
@@ -320,7 +386,24 @@ def main() -> None:
             }
         )
 
-    checked = resolved + len(open_prs)
+    # --- 5. ALSO-AUDIT extra plan repos (panel wlrycysvr fix) ---------------
+    # floor-config.json `also_audit_repos` (list of absolute dirs) names LOW-NOISE
+    # plan repos the fleet lands work in besides the primary subject (e.g.
+    # ExampleOrg-deployment). Additive: the primary scan above is unchanged.
+    extra_checked = 0
+    try:
+        _cfg2 = json.load(open(os.path.join(root, "reports/orchestrator/floor-config.json")))
+        _extra = _cfg2.get("also_audit_repos") or []
+        _extra_author = _cfg2.get("also_audit_pr_author") or "@me"
+    except Exception:
+        _extra, _extra_author = [], "@me"
+    for _rd in (_extra if isinstance(_extra, list) else []):
+        _ef, _ec, _en = _scan_extra_repo(_rd, _extra_author, stale_min, merged_max, timeout)
+        findings.extend(_ef)
+        extra_checked += _ec
+        inputs.append(f"also_audit={os.path.basename(str(_rd).rstrip('/'))}:{_en}")
+
+    checked = resolved + len(open_prs) + extra_checked
     n_nopr = sum(1 for f in findings if f.get("kind") == "branch_no_pr")
     n_stale = sum(1 for f in findings if f.get("kind") == "stale_green_pr")
     detail = (
