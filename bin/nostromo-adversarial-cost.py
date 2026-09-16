@@ -118,12 +118,31 @@ def cmd_report(args) -> int:
                       "span_hours": round(span_h, 2)}
     except Exception:
         actual = None
+    # per-ACTIVE-day burn (panel-wm51bh6nh-3): the span-based tokens_per_day above averages
+    # across idle gaps (e.g. a 6-day zero-fire span) and UNDERSTATES real active-day cost ~4x,
+    # which is exactly the wrong direction for the operator's cap-burn question. Group fires by
+    # calendar day and report the worst + mean ACTIVE day — the number that answers "how much on
+    # a day it actually fires".
+    active_day = None
+    try:
+        from collections import defaultdict as _dd
+        _byday = _dd(int)
+        for _r in rows:
+            _byday[str(_r.get("ts",""))[:10]] += int(_r["tokens"])
+        if _byday:
+            _vals = sorted(_byday.values(), reverse=True)
+            active_day = {"active_days": len(_byday),
+                          "worst_day_tokens": _vals[0],
+                          "mean_active_day_tokens": int(statistics.mean(_vals))}
+    except Exception:
+        active_day = None
     out = {
         "samples": n, "phase_counts": phases,
         "tokens": {"mean": mean_tok, "median": int(statistics.median(toks)),
                    "max": max(toks), "min": min(toks), "total": sum(toks)},
         "duration_ms": {"mean": int(statistics.mean(durs))} if durs else None,
         "actual_measured": actual,
+        "active_day_burn": active_day,
         "ceiling_at_15min_cadence": {
             "tokens_per_hour": mean_tok * TICKS_PER_HOUR,
             "tokens_per_day": mean_tok * TICKS_PER_HOUR * 24,
@@ -135,9 +154,11 @@ def cmd_report(args) -> int:
     else:
         head = (f"adversarial-cost: {n} samples ({','.join(f'{k}={v}' for k,v in phases.items())}) · "
                 f"mean {mean_tok:,} tok/pass (median {out['tokens']['median']:,}, max {out['tokens']['max']:,})")
+        if active_day:
+            head += (f" · ACTIVE-DAY worst {active_day['worst_day_tokens']:,} tok, "
+                     f"mean {active_day['mean_active_day_tokens']:,} tok over {active_day['active_days']} fire-day(s)")
         if actual:
-            head += (f" · ACTUAL ~{actual['passes_per_hour']}/h → ~{actual['tokens_per_hour']:,} tok/h, "
-                     f"~{actual['tokens_per_day']:,} tok/day (over {actual['span_hours']}h)")
+            head += (f" · long-run avg ~{actual['tokens_per_day']:,} tok/day (smeared over {actual['span_hours']}h incl idle gaps — NOT active-day burn)")
         head += (f" · ceiling {out['ceiling_at_15min_cadence']['tokens_per_hour']:,} tok/h "
                  f"IF fired every tick (it is 2h-gated, so this is NOT the real rate)")
         print(head)
