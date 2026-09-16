@@ -418,9 +418,22 @@ def analyze(path: pathlib.Path):
         """None if open, else a short string naming which rule closed it."""
         row = f.get("row")
         if isinstance(row, dict):
-            for field in row:
-                if _is_resolution_field(field) and _truthy(row.get(field)):
-                    return "explicit:" + field
+            # Rule 1 (inline explicit-field self-close) applies ONLY to a genuine
+            # CLOSURE record — a row carrying a closure pointer/state, or labelled/
+            # reasoned as a resolution. A plain FINDING row that merely carries an
+            # inline resolved/resolution field must NOT self-close (born-resolved
+            # defect: panel wyuo24d2m 2026-09-16 — a finding written already-resolved
+            # was absorbed and never aged, defeating CLOSE-OR-BLOCK). Such a finding
+            # must be closed by a SEPARATE later closure record (rule 2 below).
+            _is_closure_record = (
+                "closes" in row or "state" in row
+                or _norm(_s_get(row, "label")) == "resolution"
+                or _norm(_s_get(row, "reason")).startswith("resolved")
+            )
+            if _is_closure_record:
+                for field in row:
+                    if _is_resolution_field(field) and _truthy(row.get(field)):
+                        return "explicit:" + field
         for later in closures_by_reason.get(f["key"][1], ()):
             if later["idx"] <= f["idx"]:
                 continue
