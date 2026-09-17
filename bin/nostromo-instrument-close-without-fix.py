@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""I8 `close-without-fix` — a prose close that CLAIMS a fix landed but points at nothing checkable.
+
+ADDED under an EXPLICIT one-time operator authorization (2026-09-17: "just this once do the
+tooling") as the structural control for the adversary panel's recurring F6 / completeness-critic
+finding: the self-correction loop CLOSES escalations WITHOUT actually fixing anything. Because
+CLOSE-OR-BLOCK is satisfied by a close-ROW, a close that merely CLAIMS "REAL FIX LANDED" /
+"REAL EDIT LANDED" — with no code, file, PR, or commit behind it — games the forcing function.
+This makes that mechanically detectable. It is NOT a re-instrumentation of the tick (harness-v2
+"do not re-instrument" stands); it is one operator-sanctioned FLOOR gate for exactly this class.
+
+WHAT IT DETECTS
+  Close/resolution rows in `<reports>/escalations.jsonl` (the SAME file escalation-aging reads —
+  both escalation rows AND close/resolution rows live in it) whose human-written justification
+  CLAIMS a fix but references NO artifact verifiable OFFLINE. One FINDING per such row.
+
+THE CHECK (mechanical, $0, OFFLINE — no network, no gh)
+  For each close/resolution row whose ts/closed_at is within a recent window (default 7 days):
+   1. justification text = close_reason  OR  resolution  OR  reason.
+   2. EXEMPT (win over fix-claim) if the text carries an advisory/ruling/supersede/stand-down
+      marker (operator-accepted/-ruled/-gated, advisory, superseded, shadowed, non-load-bearing,
+      known-accepted-limitation, stand-down/stood-down, retired, archived, transient, expired).
+      An operator-gated or superseded close is legitimately closed by DECISION, not by a code
+      delta — flagging it would be the false-positive that gets the whole gate ignored.
+   3. FIX-CLAIMING if (and only if, once not exempt) the text carries a fix-claim marker
+      (real fix/edit, fix/edit landed, "landed", real surface/state change, implemented, wrote,
+      fixed, root-cause-fixed, corrected, commit, merged, added). Word-boundary matched on a
+      normalised string so `stand_down`/`Stand-Down` etc. all reduce alike and a marker can't
+      match a substring of a longer word (`unresolved` != `resolved`).
+   4. A fix-claiming row is BACKED iff at least ONE candidate artifact is verifiable offline:
+        * a named file path whose basename EXISTS on disk anywhere under the repo/reports tree, OR
+        * a referenced PR number `#<2-5 digits>` (a PR# is a checkable pointer; we do NOT call gh), OR
+        * a commit SHA that `git cat-file -e <sha>^{commit}` resolves in THIS repo.
+   5. FINDING (FAIL) — a fix-claiming close that is NOT backed:
+        * "no-artifact"      — references nothing checkable at all, OR
+        * "names-absent-file"— names a file path whose basename does not exist on disk.
+
+  KNOWN SCOPE. Offline + this-repo only: a SHA or PR that belongs to ANOTHER repo (a worker's
+  sampleproject clone) cannot be resolved here, so such a close is (correctly) reported unbacked —
+  it is unverifiable from this offline vantage, which for an ADVISORY surface is the honest read.
+
+ADVISORY, NOT CLOSE-OR-BLOCK. A non-zero exit here is SURFACED, never a block — only
+escalation-aging drives CLOSE-OR-BLOCK. This gate names prose-closes for human review; it does
+not gate the operator surface.
+
+NON-VACUITY GUARDS (a green here must mean "measured and clean")
+  * file missing / unreadable                 -> VACUOUS (exit 2), per the lib contract.
+  * file readable but zero rows               -> checked=0, lib forces VACUOUS.
+  * rows present but ZERO close rows in window -> checked=0 -> VACUOUS, with the count of total
+    rows and in/out-of-window closes stated in the detail. A scan that matched no close rows is
+    NEVER a confident PASS.
+  `checked` is the real number of close rows examined (in window). Never padded.
+
+ENV KNOBS
+  NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D  recent-window size in DAYS (default 7)
+  NOSTROMO_REPORTS_DIR                  runtime dir holding escalations.jsonl (via lib)
+  NOSTROMO_REPO_ROOT / NOSTROMO_INSTRUMENTS_DIR  (via lib)
+
+EXIT  0 = pass, 1 = unbacked fix-claiming closes, 2 = VACUOUS (a FAILURE).
+Read-only: opens one file + walks the tree for basenames + `git cat-file -e`; mutates nothing.
+"""
+from __future__ import annotations
+
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import importlib.util
+import os
+import pathlib
+import re
+import sys
+
+_p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
+_s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
+lib = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(lib)
+
+IDENT = "I8"
+SLUG = "close-without-fix"
+
+# --- vocabulary (normalised, word-boundary matched) --------------------------------------------
+# Exempt markers WIN over fix markers: an operator-gated / superseded / stood-down close is
+# legitimately closed by decision, not by a code delta.
+EXEMPT_MARKERS = (
+    "operator accepted", "operator constrained", "operator ruled", "operator directive",
+    "operator gated", "operator gate", "advisory", "superseded", "supersedes", "shadowed",
+    "non load bearing", "known accepted limitation", "known gap", "stand down", "stood down",
+    "retired", "archived", "transient", "expired", "duplicate", "wont fix", "will not act",
+    "by decision",
+)
+# Fix-claim markers: the text asserts a change was actually made.
+FIX_MARKERS = (
+    "real fix", "real edit", "fix landed", "edit landed", "landed", "real surface change",
+    "real state change", "root cause fixed", "implemented", "wrote", "fixed", "corrected",
+    "commit", "committed", "merged", "ff merged", "added", "patched", "registered fix",
+)
+
+FALSEY = {"", "false", "no", "0", "none", "null", "unresolved", "open", "pending"}
+CLOSE_STATES = {"resolved", "superseded", "stood_down", "cleared", "closed"}
+# States/statuses/dispositions that mean the row is STILL OPEN — never a close.
+OPEN_MARKERS = {"open", "carried", "pending", "surfaced_operator", "known_gap", "acknowledged"}
+CLOSE_DISPOSITIONS = {
+    "resolved", "superseded", "stood_down", "cleared", "closed", "operator_gated",
+    "root_cause_fixed", "record_corrected", "fixed", "fixing_now", "fixed_now",
+    "corrected_now", "mitigated_now",
+}
+
+# File-path tokens: a name (with optional dir prefix) ending in a code/doc/data extension,
+# with a trailing anchor so `.jsonl` is captured whole (not truncated to `.json`, which is a
+# substring of it — the "a pattern can match the thing it excludes" class).
+_FILE_EXT = (
+    "jsonl", "json", "py", "md", "sh", "hcl", "rs", "dart", "js", "ts", "yaml", "yml",
+    "txt", "pem", "toml",
+)
+FILE_RE = re.compile(
+    r"([A-Za-z0-9._/\-]+\.(?:" + "|".join(sorted(_FILE_EXT, key=len, reverse=True)) + r"))(?![A-Za-z0-9])"
+)
+PR_RE = re.compile(r"#(\d{2,5})(?!\d)")
+SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+_SKIP_DIRS = {
+    ".git", "target", "node_modules", "build", ".dart_tool", ".pub-cache", "worktrees",
+    ".venv", "venv", "dist", "__pycache__", ".next", ".cache",
+}
+
+
+def _norm(text) -> str:
+    """Lowercase; `_`/`-` -> space; collapse whitespace (same normaliser as escalation-aging)."""
+    return re.sub(r"\s+", " ", re.sub(r"[_\-]+", " ", str(text).lower())).strip()
+
+
+def _has_marker(text, markers) -> bool:
+    n = _norm(text)
+    return any(re.search(r"\b" + re.escape(_norm(m)) + r"\b", n) for m in markers)
+
+
+def _s_get(row, key) -> str:
+    try:
+        v = row.get(key)
+    except Exception:
+        return ""
+    if v is None or isinstance(v, (dict, list, tuple, set)):
+        return ""
+    return str(v).strip()
+
+
+# --- file-existence index (basename-anywhere) --------------------------------------------------
+_INDEX_CACHE: tuple | None = None
+
+
+def _search_roots() -> list:
+    """Roots to walk for file existence: the instrument's repo, the runtime reports dir, and the
+    checkout that OWNS that reports dir (so a runtime file named by basename — harness-summary.json,
+    reruns.jsonl — and a tracked file named by basename — MASTER_PLAN.md, super-tick.md — both
+    resolve, whether or not the reports dir and the code tree are the same clone)."""
+    roots = []
+    try:
+        roots.append(lib.repo_root())
+    except Exception:
+        pass
+    try:
+        rd = lib.reports_dir()
+        roots.append(rd)
+        roots.append(rd.parent.parent)  # the checkout root owning <root>/reports/orchestrator
+    except Exception:
+        pass
+    seen, uniq = set(), []
+    for r in roots:
+        try:
+            rp = pathlib.Path(r).resolve()
+        except Exception:
+            continue
+        if str(rp) in seen:
+            continue
+        seen.add(str(rp))
+        uniq.append(rp)
+    return uniq
+
+
+def _build_index() -> tuple:
+    global _INDEX_CACHE
+    if _INDEX_CACHE is not None:
+        return _INDEX_CACHE
+    exact, base = set(), set()
+    for root in _search_roots():
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
+            continue
+        try:
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if d not in _SKIP_DIRS]
+                for fn in fns:
+                    base.add(fn)
+                    try:
+                        exact.add(os.path.relpath(os.path.join(dp, fn), root))
+                    except Exception:
+                        pass
+        except Exception:
+            continue
+    _INDEX_CACHE = (exact, base)
+    return _INDEX_CACHE
+
+
+def _file_present(token: str) -> bool:
+    token = token.strip().lstrip("./")
+    if not token:
+        return False
+    exact, base = _build_index()
+    if token in exact:
+        return True
+    return os.path.basename(token) in base
+
+
+_SHA_CACHE: dict = {}
+
+
+def _sha_resolves(sha: str) -> bool:
+    if sha in _SHA_CACHE:
+        return _SHA_CACHE[sha]
+    try:
+        repo = lib.repo_root()
+    except Exception:
+        repo = pathlib.Path(".")
+    rc, _out, _err = lib.run(["git", "-C", str(repo), "cat-file", "-e", sha + "^{commit}"], timeout=10)
+    ok = rc == 0
+    _SHA_CACHE[sha] = ok
+    return ok
+
+
+# --- close-row model ---------------------------------------------------------------------------
+def _is_close_row(row) -> bool:
+    """A genuine CLOSURE/RESOLUTION record (not an open escalation).
+
+    Union of the signals escalation-aging treats as closures, plus an explicit close-class
+    `state`/`disposition`. Any row whose state/status/disposition explicitly says OPEN is NOT a
+    close, even if it carries a resolution-shaped field."""
+    if not isinstance(row, dict):
+        return False
+    st = _norm(_s_get(row, "state"))
+    status = _norm(_s_get(row, "status"))
+    disp = _norm(_s_get(row, "disposition"))
+    if st in OPEN_MARKERS:
+        return False
+    if _s_get(row, "label").lower() == "resolution":
+        return True
+    if _s_get(row, "reason").startswith("resolved:"):
+        return True
+    if "close_reason" in row or "closes" in row:
+        return True
+    if st in CLOSE_STATES:
+        return True
+    if disp in CLOSE_DISPOSITIONS:
+        return True
+    for f in ("resolution", "resolved", "resolved_at"):
+        if f in row and _norm(row.get(f)) not in FALSEY:
+            # A row that is otherwise an OPEN escalation but happens to carry a resolution-shaped
+            # field is NOT a close (born-resolved / carried shapes).
+            if status in OPEN_MARKERS or disp in ("carried", "code_bug", "ledger_defect",
+                                                  "sink_fossil", "steer_heeded"):
+                return False
+            return True
+    return False
+
+
+def _justification(row) -> str:
+    return _s_get(row, "close_reason") or _s_get(row, "resolution") or _s_get(row, "reason")
+
+
+def _ident(row) -> str:
+    """Which escalation this close names — for a human and for the finding."""
+    return (_s_get(row, "closes") or _s_get(row, "reason") or _s_get(row, "id") or "(unnamed)").strip()
+
+
+def _close_ts(row) -> str:
+    return _s_get(row, "closed_at") or _s_get(row, "ts")
+
+
+def analyze(path: pathlib.Path):
+    rows = lib.read_jsonl(path)
+    if rows is None:
+        return {"vacuous": f"{path} is missing or unreadable"}
+
+    total = len(rows)
+    if total == 0:
+        return {"vacuous": f"{path} is readable but holds 0 rows"}
+
+    window_d = lib.env_int("NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D", 7)
+    window_min = window_d * 24 * 60.0
+
+    closes = [r for r in rows if _is_close_row(r)]
+    n_close_total = len(closes)
+
+    # Recent window: a close with a parseable ts newer than the window is examined; an out-of-window
+    # close is skipped; a close with NO parseable ts is examined (cannot prove it is old, so err
+    # toward examining it — a fix-claim with no ts is exactly the shape worth surfacing).
+    examined, n_out_of_window = [], 0
+    for r in closes:
+        age = lib.age_minutes(_close_ts(r))
+        if age is not None and age > window_min:
+            n_out_of_window += 1
+            continue
+        examined.append(r)
+
+    checked = len(examined)  # real close rows examined — never padded
+    if checked == 0:
+        if n_close_total == 0:
+            reason = (f"{total} rows read from {path.name}, but 0 are close/resolution rows — "
+                      "no close to scrutinise")
+        else:
+            reason = (f"{total} rows read from {path.name}; {n_close_total} close rows, but all are "
+                      f"older than the {window_d}d window — none recent to scrutinise")
+        return {"vacuous": reason}
+
+    findings = []
+    n_exempt = n_fixclaim = n_backed = 0
+    for r in examined:
+        just = _justification(r)
+        if _has_marker(just, EXEMPT_MARKERS):
+            n_exempt += 1
+            continue
+        if not _has_marker(just, FIX_MARKERS):
+            continue  # a close that does not CLAIM a fix is not this gate's concern
+        n_fixclaim += 1
+
+        files = FILE_RE.findall(just)
+        prs = PR_RE.findall(just)
+        shas = list(dict.fromkeys(SHA_RE.findall(just)))
+        present_files = [f for f in files if _file_present(f)]
+        absent_files = [f for f in files if not _file_present(f)]
+        good_sha = next((s for s in shas if _sha_resolves(s)), None)
+
+        if present_files or prs or good_sha:
+            n_backed += 1
+            continue
+
+        kind = "names-absent-file" if absent_files else "no-artifact"
+        if kind == "names-absent-file":
+            why = (f"claims a fix but the file(s) it names are ABSENT on disk: "
+                   f"{', '.join(absent_files[:4])}; no PR# and no resolvable commit SHA")
+        else:
+            why = "claims a fix but references NO verifiable artifact (no existing file, PR#, or resolvable SHA)"
+        findings.append({
+            "closes": _ident(r)[:120],
+            "ts": _close_ts(r) or "(no ts)",
+            "state": _s_get(r, "state") or _s_get(r, "disposition") or "(none)",
+            "kind": kind,
+            "why": why,
+            "justification": just[:200],
+        })
+
+    findings.sort(key=lambda d: (d["kind"] != "no-artifact", d["closes"]))
+    return {
+        "checked": checked,
+        "findings": findings,
+        "window_d": window_d,
+        "total_rows": total,
+        "n_close_total": n_close_total,
+        "n_out_of_window": n_out_of_window,
+        "n_exempt": n_exempt,
+        "n_fixclaim": n_fixclaim,
+        "n_backed": n_backed,
+    }
+
+
+def main() -> None:
+    try:
+        path = lib.reports_dir() / "escalations.jsonl"
+    except Exception as exc:
+        path = pathlib.Path("escalations.jsonl")
+        lib.vacuous(ident=IDENT, slug=SLUG, inputs=[path],
+                    reason=f"cannot resolve reports dir: {type(exc).__name__}: {exc}"[:200])
+        return
+
+    try:
+        result = analyze(path)
+    except Exception as exc:
+        lib.vacuous(ident=IDENT, slug=SLUG, inputs=[path],
+                    reason=f"instrument raised {type(exc).__name__}: {exc}"[:200])
+        return
+
+    if result.get("vacuous"):
+        lib.vacuous(ident=IDENT, slug=SLUG, reason=str(result["vacuous"])[:200], inputs=[path])
+        return
+
+    checked = result["checked"]
+    findings = result["findings"]
+    window_d = result["window_d"]
+    if findings:
+        names = ", ".join(f["closes"] for f in findings[:3])
+        if len(findings) > 3:
+            names += f" +{len(findings) - 3} more"
+        detail = (f"{len(findings)} of {result['n_fixclaim']} fix-claiming closes (of {checked} "
+                  f"close rows, last {window_d}d) point at NOTHING checkable [advisory]: {names}")
+    else:
+        detail = (f"All {result['n_fixclaim']} fix-claiming closes of {checked} close rows "
+                  f"(last {window_d}d) are backed by a file/PR#/SHA "
+                  f"({result['n_exempt']} exempt, {result['n_backed']} backed)")
+
+    lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
+             detail=detail[:180], inputs=[path])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise  # lib.emit / lib.vacuous own the exit code
+    except Exception as exc:  # last resort: never raise out of this script
+        print(f"[{IDENT} {SLUG}] VACUOUS checked=0 findings=0 :: "
+              f"instrument failed to report: {type(exc).__name__}: {exc}")
+        sys.exit(2)
