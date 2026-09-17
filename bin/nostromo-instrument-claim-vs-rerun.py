@@ -117,6 +117,50 @@ SLUG = "claim-vs-rerun"
 # execution repo; override with NOSTROMO_EXECUTION_REPO.
 EXEC_REPO = os.environ.get("NOSTROMO_EXECUTION_REPO", "ExampleOrg/sampleproject")
 
+# PLAN-SUBJECT ATTRIBUTION (F2 fix 2026-09-17).
+# The execution repo (ExampleOrg/sampleproject) is SHARED by two live NOSTROMO programs — this
+# plan (ExampleOrg MCP server + chat app: PR/f1-ExampleOrg-mcp-*, PR/dod6a-*, PR/chat-oauth-*,
+# PR/mcp-*) AND a peer auto-classification/deploy program (01/*, fix/cfn-*, deploy/*,
+# PR/classification-*, packer/FIPS/mN.M/sN.M). With NO plan filter, `gh pr list` returned
+# ALL merged PRs (measured 2026-09-17: 80 in 24h, only 2 this plan), so this plan's
+# claim-vs-rerun FLOOR gate flagged ~21 PEER green-claims it can never corroborate and can
+# never action — a false RED on the wrong subject (panel ww23r2svg MAJOR, ground-truthed
+# per DIRECTIVE #2: the peer's branches are NOT a clean shared prefix, so the panel's
+# `execution_branch_prefix:"PR/"` remedy was a no-op — the peer uses `01/*`/`fix/*`/`deploy/*`
+# too; a plan-SUBJECT allowlist on headRefName is the real discriminator).
+#
+# `execution_branch_include` (a regex, from floor-config or NOSTROMO_I7_BRANCH_INCLUDE) is
+# searched against each PR's headRefName; a PR whose branch does NOT match is EXCLUDED as
+# other-plan (counted + reported, never silently dropped). UNSET => prior behaviour (all
+# PRs) — backward-compatible for a single-program ship. The decision-log claims (INPUT A)
+# are already this-plan-scoped (they are THIS controller's own log), so the filter is
+# PR-only. Default-DENY by design: a this-plan branch that stops matching escapes the gate,
+# which is why the excluded count is surfaced and the pattern is broad over this plan's
+# stable themes; the alternative (a peer denylist) leaks a new peer namespace in.
+_STATS = {"pr_excluded_other_plan": 0}
+
+
+def _branch_include_rx():
+    """Compiled regex to scope PRs to THIS plan by headRefName, or None (no scoping).
+    env NOSTROMO_I7_BRANCH_INCLUDE first (test/override), then floor-config's
+    `execution_branch_include`. A bad regex fails OPEN (None) with a stderr note — never
+    a hard error that would make the whole FLOOR gate vacuous."""
+    pat = os.environ.get("NOSTROMO_I7_BRANCH_INCLUDE")
+    if pat is None:
+        try:
+            cfg = json.loads((lib.reports_dir() / "floor-config.json").read_text())
+            pat = cfg.get("execution_branch_include")
+        except Exception:
+            pat = None
+    if not pat:
+        return None
+    try:
+        return re.compile(pat, re.I)
+    except Exception as e:  # noqa: BLE001
+        print(f"    WARN: execution_branch_include is not a valid regex ({e}) — not scoping")
+        return None
+
+
 # A merged PR whose GitHub status checks RAN and none failed is an INDEPENDENT re-run
 # receipt: GitHub Actions ran the checks, not the claiming worker, and this fleet's
 # adjudicator waits on the gating check before merge — that IS the second observation.
@@ -527,6 +571,8 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
     """
     claims = []
     cutoff_min = window_h * 60.0
+    include_rx = _branch_include_rx()
+    _STATS["pr_excluded_other_plan"] = 0
     for pr in prs:
         # WHO MADE THIS CLAIM. Every PR in this fleet is authored by the same GitHub
         # account (measured 2026-09-07: 12/12 = review-maintainer), so `author` cannot identify a
@@ -534,6 +580,11 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
         # does identify the worker — `w3/...` -> w3, `PR/...` -> the controller.
         num = pr.get("number")
         if not num:
+            continue
+        # PLAN-SUBJECT filter (F2): on the shared execution repo, exclude a PR whose branch
+        # is not this plan's. Counted + surfaced, never silently dropped.
+        if include_rx is not None and not include_rx.search(str(pr.get("headRefName") or "")):
+            _STATS["pr_excluded_other_plan"] += 1
             continue
         text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
         phrase, _why = _matched_phrase(text.lower())
@@ -684,13 +735,20 @@ def main() -> None:
     pr_note = f"; PR claim source UNAVAILABLE ({pr_err})" if pr_err else ""
 
     if not claims:
+        excl = _STATS.get("pr_excluded_other_plan") or 0
+        excl_note = (
+            f"; {excl} PR(s) excluded as OTHER-PLAN via execution_branch_include "
+            f"(this plan made 0 in-window green claims — expected while it is at DIRECTIVE-#0 rest; "
+            f"reactivates automatically on its next green-claim PR)"
+            if excl else ""
+        )
         lib.vacuous(
             ident=IDENT,
             slug=SLUG,
             reason=(
                 f"0 green claims in the last {window_h}h of {claim_log.name} "
                 f"or in merged PRs{pr_note} "
-                f"({len(rows)} rows scanned) — nothing to corroborate"
+                f"({len(rows)} rows scanned){excl_note} — nothing to corroborate"
             ),
             inputs=[claim_log, rerun_path],
         )
@@ -826,6 +884,8 @@ def main() -> None:
     else:
         why = f"{len(green)} usable receipt(s)"
     extra = ""
+    if _STATS.get("pr_excluded_other_plan"):
+        extra += f"; {_STATS['pr_excluded_other_plan']} PR(s) excluded as other-plan (execution_branch_include)"
     if suppressed:
         extra += f"; {len(suppressed)} quoted/negated hit(s) suppressed"
     if orphans:
