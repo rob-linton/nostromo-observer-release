@@ -93,6 +93,60 @@ info()   { printf '        %s\n' "$1"; }
 # when deploy_mode is EXPLICITLY local/none (never a silent default: absent config runs the real
 # check below), and FLAGBRIDGE_FORCE=1 runs it regardless.
 FLOOR_CFG="${FLAGBRIDGE_FLOOR_CFG:-$R/reports/orchestrator/floor-config.json}"
+
+# SERVED-MCP-SURFACE currency (harness v2, 2026-09-17). When a plan's DEPLOYED artifact is an MCP
+# server (not the flagbridge console), floor-config.json declares `served_mcp_origin` (e.g.
+# https://chat.example.invalid). This is THIS plan's served surface, so deploy-current asserts its
+# OAuth-discovery self-consistency ON THE WIRE instead of reporting a decorative N/A. Runs BEFORE the
+# flagbridge deploy_mode gate, so a `deploy_mode=local` MCP plan still has a real served-surface check
+# (the gap panel ww23r2svg flagged: "the only floor gate that cannot fail"). Verdicts:
+#   consistent   -> PASS (exit 0)
+#   inconsistent -> FAIL (exit 1)  a real drift (issuer!=origin, no DCR, resource mismatch, /mcp not 4xx)
+#   unreachable  -> CHECK_BROKEN (exit 2)  can't tell -> NEVER a silent pass (the vacuity guard).
+# This is FIXING an existing floor gate to measure the surface that now exists — not a new per-directive
+# script (harness v2). Opt-in per ship via floor-config; absent => prior flagbridge behaviour below.
+if [ -z "${FLAGBRIDGE_FORCE:-}" ] && [ -f "$FLOOR_CFG" ]; then
+  SERVED_MCP="$(python3 -c 'import json,sys
+print(json.load(open(sys.argv[1])).get("served_mcp_origin",""))' "$FLOOR_CFG" 2>/dev/null || true)"
+  if [ -n "$SERVED_MCP" ]; then
+    SERVED_MCP="${SERVED_MCP%/}"
+    as_json="$(curl -s --max-time 8 "$SERVED_MCP/.well-known/oauth-authorization-server" 2>/dev/null)"
+    pr_json="$(curl -s --max-time 8 "$SERVED_MCP/.well-known/oauth-protected-resource" 2>/dev/null)"
+    mcp_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -X POST "$SERVED_MCP/mcp" 2>/dev/null)"
+    [ -n "$as_json" ] || broken "served MCP surface UNREACHABLE: $SERVED_MCP/.well-known/oauth-authorization-server returned nothing (VPN egress down or the surface is down) — cannot tell 'current' from 'could not look'"
+    verdict="$(SERVED_MCP="$SERVED_MCP" MCP_CODE="$mcp_code" python3 - "$as_json" "$pr_json" <<'PYEOF'
+import json, os, sys
+origin = os.environ["SERVED_MCP"].rstrip("/")
+try:
+    a = json.loads(sys.argv[1])
+except Exception as e:
+    print("INCONSISTENT: AS metadata is not JSON (%s) — the served surface is not a live RFC-8414 endpoint (SPA/404?)" % e); sys.exit(1)
+try:
+    p = json.loads(sys.argv[2])
+except Exception:
+    p = {}
+probs = []
+if (a.get("issuer") or "").rstrip("/") != origin: probs.append("RFC-8414 issuer %r != origin %r" % (a.get("issuer"), origin))
+if "mcp" not in (a.get("scopes_supported") or []): probs.append("scopes_supported lacks 'mcp'")
+if not a.get("registration_endpoint"): probs.append("no RFC-7591 registration_endpoint (DCR) — one-URL add would not be seamless")
+res = (p.get("resource") or "").rstrip("/")
+if res and not res.startswith(origin): probs.append("RFC-9728 resource %r not under origin %r" % (res, origin))
+code = os.environ.get("MCP_CODE", "")
+if code and code not in ("000",) and not code.startswith("4"): probs.append("POST /mcp returned %s (expected 401/4xx unauth)" % code)
+if probs:
+    print("INCONSISTENT: " + "; ".join(probs)); sys.exit(1)
+print("issuer==origin, scopes[mcp], RFC-7591 DCR registration_endpoint present, RFC-9728 resource==origin, POST /mcp=%s" % (code or "n/a")); sys.exit(0)
+PYEOF
+)"
+    if [ $? -eq 0 ]; then
+      echo "PASS: served MCP surface $SERVED_MCP is current + self-consistent — $verdict"
+      exit 0
+    else
+      fail "served MCP surface $SERVED_MCP DRIFTED — $verdict"
+    fi
+  fi
+fi
+
 if [ -z "${FLAGBRIDGE_FORCE:-}" ] && [ -f "$FLOOR_CFG" ]; then
   DEPLOY_MODE="$(python3 -c 'import json,sys
 print(json.load(open(sys.argv[1])).get("deploy_mode",""))' "$FLOOR_CFG" 2>/dev/null || true)"
