@@ -118,7 +118,7 @@ CLOSE_DISPOSITIONS = {
 # substring of it — the "a pattern can match the thing it excludes" class).
 _FILE_EXT = (
     "jsonl", "json", "py", "md", "sh", "hcl", "rs", "dart", "js", "ts", "yaml", "yml",
-    "txt", "pem", "toml",
+    "txt", "pem", "toml", "html", "htm",
 )
 FILE_RE = re.compile(
     r"([A-Za-z0-9._/\-]+\.(?:" + "|".join(sorted(_FILE_EXT, key=len, reverse=True)) + r"))(?![A-Za-z0-9])"
