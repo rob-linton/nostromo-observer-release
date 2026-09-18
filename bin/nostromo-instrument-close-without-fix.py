@@ -87,15 +87,35 @@ IDENT = "I8"
 SLUG = "close-without-fix"
 
 # --- vocabulary (normalised, word-boundary matched) --------------------------------------------
-# Exempt markers WIN over fix markers: an operator-gated / superseded / stood-down close is
-# legitimately closed by decision, not by a code delta.
-EXEMPT_MARKERS = (
+# Exempt markers split into STRONG and WEAK (harness hardening, operator GO 2026-09-18 /blockers
+# "targeted hardening pass"). The recurring panel finding: CLOSE-OR-BLOCK is satisfiable by a bare
+# stand-down marker, so a SELF-FIXABLE defect can be laundered closed with prose ("stood down") and
+# no code delta. The fix is NOT to require an artifact on every exempt close — a genuine operator
+# decision / supersession legitimately has none — but to distinguish the two:
+#
+#   STRONG_EXEMPT — a close carrying external DECISION authority (an operator ruling/gate, a
+#   supersession, a duplicate/retire, a by-decision, or the technical fact non-load-bearing). This
+#   IS a legitimate close without a code delta; it ALWAYS wins, exactly as before.
+#
+#   WEAK_EXEMPT — the stand-down family a session can assert about its OWN work (advisory, stand
+#   down, known gap, transient). A close carrying ONLY a weak marker is still fine UNLESS it also
+#   CLAIMS a fix AND references no checkable artifact — that combination is the laundering vector
+#   (a self-fixable defect "stood down" while claiming it was handled), and it is now FLAGGED.
+#
+# Corpus-safe (proven zero-flip on the live escalations.jsonl 2026-09-18): every existing exempt
+# fix-claiming close carries a STRONG marker (operator gate/ruled, superseded, by-directive) or an
+# artifact, so none flips; the change only future-proofs against a bare-stand-down fix-claim.
+STRONG_EXEMPT = (
     "operator accepted", "operator constrained", "operator ruled", "operator directive",
-    "operator gated", "operator gate", "advisory", "superseded", "supersedes", "shadowed",
-    "non load bearing", "known accepted limitation", "known gap", "stand down", "stood down",
-    "retired", "archived", "transient", "expired", "duplicate", "wont fix", "will not act",
-    "by decision",
+    "operator gated", "operator gate", "superseded", "supersedes", "shadowed",
+    "non load bearing", "known accepted limitation", "retired", "archived", "duplicate",
+    "wont fix", "will not act", "by decision",
 )
+WEAK_EXEMPT = (
+    "advisory", "stand down", "stood down", "known gap", "transient", "expired",
+)
+# Union kept for any external reference / back-compat (e.g. a caller importing EXEMPT_MARKERS).
+EXEMPT_MARKERS = STRONG_EXEMPT + WEAK_EXEMPT
 # Fix-claim markers: the text asserts a change was actually made.
 FIX_MARKERS = (
     "real fix", "real edit", "fix landed", "edit landed", "landed", "real surface change",
@@ -190,6 +210,7 @@ def _build_index() -> tuple:
     if _INDEX_CACHE is not None:
         return _INDEX_CACHE
     exact, base = set(), set()
+    base_to_paths: dict = {}  # basename -> [absolute paths], for git-history corroboration (#3)
     for root in _search_roots():
         try:
             if not root.is_dir():
@@ -201,24 +222,76 @@ def _build_index() -> tuple:
                 dns[:] = [d for d in dns if d not in _SKIP_DIRS]
                 for fn in fns:
                     base.add(fn)
+                    base_to_paths.setdefault(fn, []).append(os.path.join(dp, fn))
                     try:
                         exact.add(os.path.relpath(os.path.join(dp, fn), root))
                     except Exception:
                         pass
         except Exception:
             continue
-    _INDEX_CACHE = (exact, base)
+    _INDEX_CACHE = (exact, base, base_to_paths)
     return _INDEX_CACHE
 
 
 def _file_present(token: str) -> bool:
+    """Does a file with this token EXIST — by exact relative path, or by basename anywhere?
+    Used only for MESSAGING (distinguishing 'names an absent file' from 'names a present file
+    that is not git-backed'). Backing a fix-claim uses _file_backs, which is stricter (#3)."""
     token = token.strip().lstrip("./")
     if not token:
         return False
-    exact, base = _build_index()
+    exact, base, _paths = _build_index()
     if token in exact:
         return True
     return os.path.basename(token) in base
+
+
+_TOUCH_CACHE: dict = {}
+
+
+def _path_touched_recently(abspath: str) -> bool:
+    """Was this file MODIFIED by a commit within the close window? A file merely EXISTING with the
+    right basename is not evidence a fix landed there (the coincidental-name match #3 closes); a
+    commit touching it within the window is. Only files under the repo tree can be git-checked;
+    a file outside it (a runtime artifact) is not git-corroboratable, so it does not back by
+    basename (name its exact path to back it)."""
+    if abspath in _TOUCH_CACHE:
+        return _TOUCH_CACHE[abspath]
+    try:
+        repo = lib.repo_root()
+    except Exception:
+        repo = pathlib.Path(".")
+    ok = False
+    try:
+        rel = os.path.relpath(abspath, str(repo))
+        if not rel.startswith(".."):  # inside the repo tree
+            window_d = lib.env_int("NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D", 7)
+            rc, out, _err = lib.run(
+                ["git", "-C", str(repo), "log", f"--since={window_d} days ago",
+                 "--oneline", "-1", "--", rel], timeout=10)
+            ok = (rc == 0 and out.strip() != "")
+    except Exception:
+        ok = False
+    _TOUCH_CACHE[abspath] = ok
+    return ok
+
+
+def _file_backs(token: str) -> bool:
+    """Does this file token BACK a fix-claim — i.e. is it real evidence a fix landed there?
+    (harness hardening #3, operator GO 2026-09-18): a file existing SOMEWHERE with the right
+    basename is NOT proof (the old basename-anywhere test let a coincidental same-name file count).
+    Backing requires EITHER an exact relative-path match (the close named the actual path), OR a
+    basename match whose resolved file was actually MODIFIED in git within the window."""
+    token = token.strip().lstrip("./")
+    if not token:
+        return False
+    exact, base, base_to_paths = _build_index()
+    if token in exact:
+        return True
+    bn = os.path.basename(token)
+    if bn not in base:
+        return False
+    return any(_path_touched_recently(p) for p in base_to_paths.get(bn, ()))
 
 
 _SHA_CACHE: dict = {}
@@ -351,32 +424,65 @@ def analyze(path: pathlib.Path):
 
     findings = []            # BLOCKING: fix-claiming, no artifact, at/after the cutoff
     pre_cutoff_advisory = []  # same shape but BEFORE the cutoff — surfaced, non-blocking
-    n_exempt = n_fixclaim = n_backed = 0
+    n_exempt = n_fixclaim = n_backed = n_weak_laundered = 0
     for r in examined:
         just = _justification(r)
-        if _has_marker(just, EXEMPT_MARKERS):
+        strong = _has_marker(just, STRONG_EXEMPT)
+        weak = _has_marker(just, WEAK_EXEMPT)
+        fix = _has_marker(just, FIX_MARKERS)
+
+        # A STRONG decision/supersession/duplicate close ALWAYS wins — legitimately closed without
+        # a code delta (an operator ruling, a supersession, a by-decision). Unchanged from before.
+        if strong:
             n_exempt += 1
             continue
-        if not _has_marker(just, FIX_MARKERS):
-            continue  # a close that does not CLAIM a fix is not this gate's concern
-        n_fixclaim += 1
 
+        # Backing evidence, computed up front: a WEAK-marker close needs it to stay exempt (#1),
+        # and a non-exempt fix-claim needs it to be backed. Backing is _file_backs (exact path OR a
+        # git-corroborated basename), NOT mere basename-anywhere existence (#3). _file_present is
+        # kept only to distinguish 'names an absent file' from 'names a present-but-not-git-backed one'.
         files = FILE_RE.findall(just)
         prs = PR_RE.findall(just)
         shas = list(dict.fromkeys(SHA_RE.findall(just)))
-        present_files = [f for f in files if _file_present(f)]
+        backing_files = [f for f in files if _file_backs(f)]
         absent_files = [f for f in files if not _file_present(f)]
+        name_only_files = [f for f in files if _file_present(f) and not _file_backs(f)]
         good_sha = next((s for s in shas if _sha_resolves(s)), None)
+        has_artifact = bool(backing_files or prs or good_sha)
 
-        if present_files or prs or good_sha:
+        # A WEAK stand-down-family close (advisory/stand-down/known-gap/transient) is a legitimate
+        # close UNLESS it ALSO claims a fix AND references no checkable artifact — that combination is
+        # the laundering vector this hardening closes (#1): a self-fixable defect stood down on prose.
+        if weak:
+            if not (fix and not has_artifact):
+                n_exempt += 1
+                continue
+            n_weak_laundered += 1  # falls through to be flagged (kind: laundered-standdown)
+
+        if not fix:
+            continue  # a close that does not CLAIM a fix is not this gate's concern
+        n_fixclaim += 1
+
+        if has_artifact:
             n_backed += 1
             continue
 
-        kind = "names-absent-file" if absent_files else "no-artifact"
-        if kind == "names-absent-file":
+        if weak:
+            kind = "laundered-standdown"
+            why = ("claims a fix but is exempted ONLY by a weak stand-down marker "
+                   "(advisory / stand-down / known-gap / transient) with NO checkable artifact "
+                   "— a self-fixable defect stood down on prose")
+        elif absent_files:
+            kind = "names-absent-file"
             why = (f"claims a fix but the file(s) it names are ABSENT on disk: "
                    f"{', '.join(absent_files[:4])}; no PR# and no resolvable commit SHA")
+        elif name_only_files:
+            kind = "name-not-git-backed"
+            why = (f"claims a fix and names present file(s) {', '.join(name_only_files[:4])}, but NONE "
+                   f"was modified in git within the window (a coincidental same-name match, not a landed "
+                   f"fix); no PR# and no resolvable commit SHA")
         else:
+            kind = "no-artifact"
             why = "claims a fix but references NO verifiable artifact (no existing file, PR#, or resolvable SHA)"
         cts = _close_ts(r) or ""
         entry = {
@@ -402,6 +508,7 @@ def analyze(path: pathlib.Path):
         "n_exempt": n_exempt,
         "n_fixclaim": n_fixclaim,
         "n_backed": n_backed,
+        "n_weak_laundered": n_weak_laundered,
     }
 
 

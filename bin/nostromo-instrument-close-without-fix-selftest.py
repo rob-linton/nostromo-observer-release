@@ -28,13 +28,24 @@ PRESENT_FILE = "bin/nostromo-instrument-lib.py"
 ABSENT_FILE = "bin/this-file-does-not-exist-xyz.py"
 
 
-def run(rows):
-    """Write rows to a temp escalations.jsonl, run the gate, return (exit, verdict_dict)."""
+def run(rows, extra_env=None, drop_files=None):
+    """Write rows to a temp escalations.jsonl, run the gate, return (exit, verdict_dict, stdout).
+
+    extra_env: extra env vars for the gate (e.g. a wider window).
+    drop_files: {relpath: contents} of extra files to create UNDER the temp reports dir before the
+    run — used to construct a file that EXISTS (basename indexed) but lives OUTSIDE any git tree, so
+    it is present-but-not-git-backed (the #3 name-not-git-backed case)."""
     with tempfile.TemporaryDirectory() as d:
         rep = pathlib.Path(d)
         (rep / "escalations.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for rel, contents in (drop_files or {}).items():
+            fp = rep / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(contents)
         inst = rep / "instruments"
         env = dict(os.environ, NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_INSTRUMENTS_DIR=str(inst))
+        if extra_env:
+            env.update(extra_env)
         r = subprocess.run([sys.executable, str(GATE)], capture_output=True, text=True, env=env)
         verdict = {}
         vf = inst / "close-without-fix.json"
@@ -44,6 +55,10 @@ def run(rows):
             except Exception:
                 verdict = {}
         return r.returncode, verdict, r.stdout.strip()
+
+
+def finding_kinds(v):
+    return {(f.get("closes", ""), f.get("kind", "")) for f in v.get("findings", [])}
 
 
 FAILS = []
@@ -135,8 +150,61 @@ rc, v, _ = run([
 check("MIXED-1: only the unbacked close is flagged",
       finding_names(v) == {"mix-bad"} and rc == 1, f"findings={finding_names(v)}")
 
+# ============================================================================================
+# HARDENING (operator GO 2026-09-18 /blockers "targeted hardening pass"):
+#   #1 the STRONG/WEAK exempt split — a bare stand-down + fix-claim + no artifact is laundering
+#   #3 file backing by CONTENT (exact path or git-corroborated basename), not basename-anywhere
+# ============================================================================================
+
+# --- #1 RED: a WEAK stand-down marker + a fix-claim + NO artifact is LAUNDERING -> flagged ------
+rc, v, _ = run([esc("wl-a"),
+                close("wl-a", "STOOD DOWN: fixed the thing, no longer an issue", state="stood_down")])
+check("HARD1-RED: weak stand-down + fix-claim + no artifact is flagged (laundered-standdown)",
+      ("wl-a", "laundered-standdown") in finding_kinds(v) and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+
+# --- #1 GREEN: a WEAK marker + fix-claim but BACKED by a PR# stays exempt (no over-flagging) ----
+rc, v, _ = run([esc("wl-b"), close("wl-b", "advisory: fixed and merged in PR #4321", state="resolved")])
+check("HARD1-GREEN-a: weak marker + fix-claim + a real PR# is NOT flagged (backed)",
+      "wl-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+
+# --- #1 GREEN (corpus pattern): a STRONG marker + fix-word + no artifact stays exempt -----------
+# This is the shape of EVERY real exempt fix-claiming close on the live log (operator gate/ruled,
+# superseded + "corrected"): a genuine decision/supersession close must NOT flip to a finding.
+rc, v, _ = run([esc("wl-c"),
+                close("wl-c", "superseded: corrected the record this session per the ruling",
+                      state="superseded")])
+check("HARD1-GREEN-b: strong marker + fix-word + no artifact stays EXEMPT (corpus-safe)",
+      "wl-c" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+
+# --- #3 RED: a fix-claim naming a PRESENT file that is NOT git-backed (coincidental name) --------
+# The dropped file exists (basename indexed) but lives OUTSIDE any git tree, so it cannot be
+# git-corroborated — the old basename-anywhere test would have called it BACKED; it must not.
+UNIQ = "redd-zzz-unique-9k7.py"
+rc, v, _ = run([esc("gb-a"),
+                close("gb-a", f"REAL FIX LANDED in {UNIQ}, all done")],
+               drop_files={f"sub/{UNIQ}": "# coincidental same-name file, never committed\n"})
+check("HARD3-RED: fix-claim naming a present-but-not-git-backed file is flagged (name-not-git-backed)",
+      ("gb-a", "name-not-git-backed") in finding_kinds(v) and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+
+# --- #3 GREEN: a fix-claim naming a repo file by BASENAME that IS in git history stays BACKED ----
+# (the real super-tick.md case: named by basename, actually modified in git). A wide window makes
+# this robust to time — any file with ANY commit history backs, exactly the legitimate case.
+BN = os.path.basename(PRESENT_FILE)  # a real repo file, referenced by basename only
+rc, v, _ = run([esc("gb-b"), close("gb-b", f"REAL FIX LANDED in {BN} this session")],
+               extra_env={"NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D": "99999"})
+check("HARD3-GREEN-a: fix-claim naming a git-tracked file by basename is NOT flagged (git-backed)",
+      "gb-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+
+# --- #3 GREEN: an EXACT relative-path match still backs (unchanged, belt-and-braces) ------------
+rc, v, _ = run([esc("gb-c"), close("gb-c", f"REAL FIX LANDED: edited {PRESENT_FILE}")])
+check("HARD3-GREEN-b: fix-claim naming the EXACT repo path is NOT flagged (backed)",
+      "gb-c" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
     sys.exit(1)
-print("SELFTEST PASSED: RED + GREEN + exempt + non-vacuity + window all hold")
+print("SELFTEST PASSED: RED + GREEN + exempt + non-vacuity + window "
+      "+ strong/weak-laundering (#1) + content-not-basename backing (#3) all hold")
