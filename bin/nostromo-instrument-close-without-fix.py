@@ -65,6 +65,7 @@ import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
+import datetime
 import importlib.util
 import os
 import pathlib
@@ -290,6 +291,34 @@ def analyze(path: pathlib.Path):
     window_d = lib.env_int("NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D", 7)
     window_min = window_d * 24 * 60.0
 
+    # BLOCKING CUTOFF (operator directive 2026-09-18, /blockers — I8 promoted advisory->blocking).
+    # I8 became part of CLOSE-OR-BLOCK at the #681 merge (2026-09-18T00:03:32Z). A blocking rule
+    # must enforce FORWARD, not retroactively wall on closes written under the prior advisory
+    # regime. So a fix-claiming close with NO checkable artifact whose ts is BEFORE the cutoff is
+    # still surfaced (advisory, counted separately) but does NOT drive the blocking (non-zero) exit;
+    # only closes at/after the cutoff block. Override with NOSTROMO_CLOSE_WITHOUT_FIX_BLOCK_SINCE
+    # (an ISO instant); set it empty to make ALL findings blocking (retroactive).
+    block_since_raw = os.environ.get("NOSTROMO_CLOSE_WITHOUT_FIX_BLOCK_SINCE", "2026-09-18T00:03:32+00:00")
+    block_since = None
+    if block_since_raw.strip():
+        try:
+            block_since = datetime.datetime.fromisoformat(block_since_raw.replace("Z", "+00:00"))
+            if block_since.tzinfo is None:
+                block_since = block_since.replace(tzinfo=datetime.timezone.utc)
+        except Exception:
+            block_since = None  # unparseable cutoff -> treat as no cutoff (all findings block)
+
+    def _is_pre_cutoff(close_ts: str) -> bool:
+        if block_since is None or not close_ts:
+            return False
+        try:
+            t = datetime.datetime.fromisoformat(close_ts.replace("Z", "+00:00"))
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=datetime.timezone.utc)
+            return t < block_since
+        except Exception:
+            return False  # unparseable close ts -> not provably pre-cutoff -> block (surface it)
+
     closes = [r for r in rows if _is_close_row(r)]
     n_close_total = len(closes)
 
@@ -314,7 +343,8 @@ def analyze(path: pathlib.Path):
                       f"older than the {window_d}d window — none recent to scrutinise")
         return {"vacuous": reason}
 
-    findings = []
+    findings = []            # BLOCKING: fix-claiming, no artifact, at/after the cutoff
+    pre_cutoff_advisory = []  # same shape but BEFORE the cutoff — surfaced, non-blocking
     n_exempt = n_fixclaim = n_backed = 0
     for r in examined:
         just = _justification(r)
@@ -342,19 +372,23 @@ def analyze(path: pathlib.Path):
                    f"{', '.join(absent_files[:4])}; no PR# and no resolvable commit SHA")
         else:
             why = "claims a fix but references NO verifiable artifact (no existing file, PR#, or resolvable SHA)"
-        findings.append({
+        cts = _close_ts(r) or ""
+        entry = {
             "closes": _ident(r)[:120],
-            "ts": _close_ts(r) or "(no ts)",
+            "ts": cts or "(no ts)",
             "state": _s_get(r, "state") or _s_get(r, "disposition") or "(none)",
             "kind": kind,
             "why": why,
             "justification": just[:200],
-        })
+        }
+        (pre_cutoff_advisory if _is_pre_cutoff(cts) else findings).append(entry)
 
     findings.sort(key=lambda d: (d["kind"] != "no-artifact", d["closes"]))
     return {
         "checked": checked,
         "findings": findings,
+        "pre_cutoff_advisory": pre_cutoff_advisory,
+        "block_since": block_since_raw if block_since is not None else "(none)",
         "window_d": window_d,
         "total_rows": total,
         "n_close_total": n_close_total,
@@ -386,18 +420,19 @@ def main() -> None:
         return
 
     checked = result["checked"]
-    findings = result["findings"]
+    findings = result["findings"]  # BLOCKING set (at/after the cutoff)
     window_d = result["window_d"]
+    n_pre = len(result.get("pre_cutoff_advisory", []))
+    pre_note = f" · {n_pre} pre-cutoff advisory (pre-{result['block_since']}, non-blocking)" if n_pre else ""
     if findings:
         names = ", ".join(f["closes"] for f in findings[:3])
         if len(findings) > 3:
             names += f" +{len(findings) - 3} more"
         detail = (f"{len(findings)} of {result['n_fixclaim']} fix-claiming closes (of {checked} "
-                  f"close rows, last {window_d}d) point at NOTHING checkable [advisory]: {names}")
+                  f"close rows, last {window_d}d) point at NOTHING checkable [BLOCKING]: {names}{pre_note}")
     else:
-        detail = (f"All {result['n_fixclaim']} fix-claiming closes of {checked} close rows "
-                  f"(last {window_d}d) are backed by a file/PR#/SHA "
-                  f"({result['n_exempt']} exempt, {result['n_backed']} backed)")
+        detail = (f"0 BLOCKING fix-claim-no-artifact closes of {checked} close rows (last {window_d}d) "
+                  f"({result['n_exempt']} exempt, {result['n_backed']} backed{pre_note})")
 
     lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
              detail=detail[:180], inputs=[path])
