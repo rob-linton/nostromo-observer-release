@@ -39,9 +39,15 @@ THE CHECK (mechanical, $0, OFFLINE — no network, no gh)
   sampleproject clone) cannot be resolved here, so such a close is (correctly) reported unbacked —
   it is unverifiable from this offline vantage, which for an ADVISORY surface is the honest read.
 
-ADVISORY, NOT CLOSE-OR-BLOCK. A non-zero exit here is SURFACED, never a block — only
-escalation-aging drives CLOSE-OR-BLOCK. This gate names prose-closes for human review; it does
-not gate the operator surface.
+PART OF CLOSE-OR-BLOCK (operator directive 2026-09-18, /blockers — promoted advisory->blocking).
+A fix-CLAIMING close with no checkable artifact that lands AT/AFTER the block-cutoff
+(2026-09-18T00:03:32+00:00) drives a non-zero exit and BLOCKS the operator surface exactly like
+escalation-aging, until it is re-closed with a real checkable artifact (an existing file / a
+`#<PR>` / a resolvable commit SHA) OR re-closed as an EXEMPT decision-close (advisory /
+operator-gated / superseded / stood-down). Pre-cutoff fix-claim closes are GRANDFATHERED — SURFACED
+for review, non-blocking (#682 forward-cutoff, so the promotion does not wall on history). So a
+non-zero exit is BLOCKING for post-cutoff findings and advisory for pre-cutoff ones — read the
+detail line's `blocking` vs `pre-cutoff advisory` split, never assume advisory.
 
 NON-VACUITY GUARDS (a green here must mean "measured and clean")
   * file missing / unreadable                 -> VACUOUS (exit 2), per the lib contract.
