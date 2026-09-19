@@ -135,7 +135,7 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout):
                   "detail": f"git ls-remote failed in {repo_dir} (rc={rc}) — DEGRADED, not clean"}], 0, "ls-remote-fail")
     branches = _parse_ls_remote(out, _ignored_branches())
     pr_args = ["gh", "pr", "list", "--state", "open", "--json",
-               "number,headRefName,mergeable,mergeStateStatus,createdAt,title"]
+               "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft"]
     if pr_author:
         pr_args += ["--author", pr_author]
     gh_ok, open_prs, gh_note = _gh_json(pr_args, cwd=repo_dir, timeout=timeout)
@@ -163,7 +163,7 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout):
     for pr in open_prs:
         if not isinstance(pr, dict):
             continue
-        green = (pr.get("mergeStateStatus") == "CLEAN") or (pr.get("mergeable") == "MERGEABLE")
+        green = ((pr.get("mergeStateStatus") == "CLEAN") or (pr.get("mergeable") == "MERGEABLE")) and not pr.get("isDraft")
         if not green:
             continue
         age = lib.age_minutes(pr.get("createdAt"))
@@ -237,7 +237,7 @@ def main() -> None:
     # --- 2. Open PRs ---------------------------------------------------------
     _pr_args = [
         "gh", "pr", "list", "--state", "open", "--json",
-        "number,headRefName,mergeable,mergeStateStatus,createdAt,title",
+        "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft",
     ]
     if pr_author:
         # Restrict to our fleet's PRs (e.g. "@me"); excludes dependabot/other contributors.
@@ -363,7 +363,7 @@ def main() -> None:
             continue
         state = pr.get("mergeStateStatus")
         mergeable = pr.get("mergeable")
-        green = (state == "CLEAN") or (mergeable == "MERGEABLE")
+        green = ((state == "CLEAN") or (mergeable == "MERGEABLE")) and not pr.get("isDraft")
         if not green:
             continue
         age = lib.age_minutes(pr.get("createdAt"))
