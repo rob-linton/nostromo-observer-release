@@ -326,13 +326,20 @@ def _suppression(text_lower: str, start: int, end: int):
 
 
 def _claimant_from_branch(branch):
-    """`w3/superset-routes-check` -> `w3`; `PR/...` -> `controller`; else None."""
+    """`w3/superset-routes-check` -> `w3`; `PR/...` -> `None` (ship-merge branch; cannot name the pane); else None."""
     if not isinstance(branch, str) or "/" not in branch:
         return None
     head = branch.split("/", 1)[0].strip()
     if not head:
         return None
-    return "controller" if head.upper() == "PR" else head
+    # `PR/...` does NOT identify the claimant in THIS fleet: workers ship via
+    # /commit-pull-push's ship-merge, which names branches `PR/<slug>` (measured:
+    # #7698 PR/vector-panel-seam was authored by a headless WORKER, not the
+    # controller). The branch genuinely cannot name the claiming pane, so return
+    # None (unknown) rather than the wrong "controller" — otherwise the controller,
+    # the designated independent re-runner (tick.md claim-vs-rerun rule), is
+    # self-rejected on every PR/ claim and the gate becomes un-dischargeable.
+    return None if head.upper() == "PR" else head
 
 
 def _same_actor(a, b) -> bool:
@@ -577,7 +584,7 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
         # WHO MADE THIS CLAIM. Every PR in this fleet is authored by the same GitHub
         # account (measured 2026-09-07: 12/12 = review-maintainer), so `author` cannot identify a
         # claimant and an independence rule built on it would be vacuous. The BRANCH PREFIX
-        # does identify the worker — `w3/...` -> w3, `PR/...` -> the controller.
+        # identifies a `w<N>/...` worker; `PR/...` (this fleet's ship-merge convention) cannot name the pane -> None.
         num = pr.get("number")
         if not num:
             continue
