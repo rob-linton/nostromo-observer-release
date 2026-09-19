@@ -27,17 +27,23 @@ THE CHECK (mechanical, $0, OFFLINE — no network, no gh)
       fixed, root-cause-fixed, corrected, commit, merged, added). Word-boundary matched on a
       normalised string so `stand_down`/`Stand-Down` etc. all reduce alike and a marker can't
       match a substring of a longer word (`unresolved` != `resolved`).
-   4. A fix-claiming row is BACKED iff at least ONE candidate artifact is verifiable offline:
+   4. A fix-claiming row is BACKED iff at least ONE candidate artifact is verifiable:
         * a named file path whose basename EXISTS on disk anywhere under the repo/reports tree, OR
-        * a referenced PR number `#<2-5 digits>` (a PR# is a checkable pointer; we do NOT call gh), OR
+        * a referenced PR number `#<2-5 digits>` that gh RESOLVES to a real PR in a FLEET repo
+          (this repo's origin + floor-config `also_audit_repos` + `ExampleOrg/{ExampleOrg-deployment,sampleproject}`).
+          A fabricated / non-existent number does NOT back (F1 fix, panel whrm62j6s: the old code
+          counted ANY `#n` unverified — the laundering hole in the anti-laundering gate). gh-verified
+          + cached; a test hook `NOSTROMO_I8_PR_ALLOW` (comma-sep) injects resolvable numbers so the
+          selftest stays hermetic; if gh is UNAVAILABLE the arm DEGRADES VISIBLY (counts `#n`,
+          stderr WARN) — never a silent fail-open, and strictly no worse than the pre-fix behaviour, OR
         * a commit SHA that `git cat-file -e <sha>^{commit}` resolves in THIS repo.
    5. FINDING (FAIL) — a fix-claiming close that is NOT backed:
-        * "no-artifact"      — references nothing checkable at all, OR
+        * "no-artifact"      — references nothing checkable at all (or only an unresolvable `#n`), OR
         * "names-absent-file"— names a file path whose basename does not exist on disk.
 
-  KNOWN SCOPE. Offline + this-repo only: a SHA or PR that belongs to ANOTHER repo (a worker's
-  sampleproject clone) cannot be resolved here, so such a close is (correctly) reported unbacked —
-  it is unverifiable from this offline vantage, which for an ADVISORY surface is the honest read.
+  SCOPE. SHAs resolve offline in THIS repo only (a worker-clone SHA won't resolve — cite the PR#).
+  PR numbers now resolve over gh across the FLEET repos, so a legit close citing a worker-repo PR
+  (e.g. a ExampleOrg-deployment #NN) is correctly BACKED while a fabricated number is correctly unbacked.
 
 PART OF CLOSE-OR-BLOCK (operator directive 2026-09-18, /blockers — promoted advisory->blocking).
 A fix-CLAIMING close with no checkable artifact that lands AT/AFTER the block-cutoff
@@ -73,6 +79,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 
 import datetime
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -310,6 +317,78 @@ def _sha_resolves(sha: str) -> bool:
     return ok
 
 
+# --- PR-number resolution (F1 fix, panel whrm62j6s) -------------------------------------------
+# The old PR-arm counted ANY `#<2-5 digits>` as a backing artifact with NO verification — a live
+# laundering path in this anti-laundering gate (a fix-claiming close citing a fabricated #99999
+# passed). We now RESOLVE the number over gh across the FLEET repos, mirroring the SHA arm's
+# "must actually resolve" philosophy. Cross-repo is the norm here (this plan's closes cite
+# ExampleOrg-deployment PRs), so the resolution set is the fleet, not just this repo.
+_PR_BACK_CACHE: dict = {}
+_FLEET_REPOS = None
+_GH_OK = None
+
+
+def _fleet_repos():
+    global _FLEET_REPOS
+    if _FLEET_REPOS is not None:
+        return _FLEET_REPOS
+    paths = []
+    try:
+        paths.append(str(lib.repo_root()))
+    except Exception:
+        pass
+    try:
+        cfg = json.loads((lib.reports_dir() / "floor-config.json").read_text())
+        paths += [str(p) for p in cfg.get("also_audit_repos", []) if p]
+    except Exception:
+        pass
+    paths += ["/home/reviewer/src/ExampleOrg-deployment", "/home/reviewer/src/sampleproject"]
+    repos, seen = [], set()
+    for p in paths:
+        rc, out, _err = lib.run(["git", "-C", p, "remote", "get-url", "origin"], timeout=6)
+        if rc == 0 and out.strip():
+            slug = re.sub(r"\.git$", "", re.sub(r".*github\.com[:/]", "", out.strip()))
+            if "/" in slug and slug not in seen:
+                seen.add(slug)
+                repos.append(slug)
+    _FLEET_REPOS = repos
+    return repos
+
+
+def _gh_available():
+    global _GH_OK
+    if _GH_OK is None:
+        rc, _o, _e = lib.run(["gh", "auth", "status"], timeout=8)
+        _GH_OK = rc == 0
+    return _GH_OK
+
+
+def _pr_backs(n: str) -> bool:
+    """A PR number backs a fix-claim ONLY if it resolves to a real PR in a FLEET repo.
+
+    Test hook: NOSTROMO_I8_PR_ALLOW (comma-sep numbers) is the offline resolvable set — keeps the
+    selftest hermetic. gh UNAVAILABLE → DEGRADE VISIBLY (count it + stderr WARN); never silent."""
+    if n in _PR_BACK_CACHE:
+        return _PR_BACK_CACHE[n]
+    allow = os.environ.get("NOSTROMO_I8_PR_ALLOW")
+    if allow is not None:
+        ok = n in {x.strip() for x in allow.split(",") if x.strip()}
+        _PR_BACK_CACHE[n] = ok
+        return ok
+    if not _gh_available():
+        sys.stderr.write(f"    WARN: I8 PR-arm degraded (gh unavailable) — #{n} counted UNVERIFIED\n")
+        _PR_BACK_CACHE[n] = True
+        return True
+    ok = False
+    for repo in _fleet_repos():
+        rc, _o, _e = lib.run(["gh", "pr", "view", n, "-R", repo, "--json", "state"], timeout=15)
+        if rc == 0:
+            ok = True
+            break
+    _PR_BACK_CACHE[n] = ok
+    return ok
+
+
 # --- close-row model ---------------------------------------------------------------------------
 def _is_close_row(row) -> bool:
     """A genuine CLOSURE/RESOLUTION record (not an open escalation).
@@ -442,13 +521,14 @@ def analyze(path: pathlib.Path):
         # git-corroborated basename), NOT mere basename-anywhere existence (#3). _file_present is
         # kept only to distinguish 'names an absent file' from 'names a present-but-not-git-backed one'.
         files = FILE_RE.findall(just)
-        prs = PR_RE.findall(just)
+        prs = list(dict.fromkeys(PR_RE.findall(just)))
         shas = list(dict.fromkeys(SHA_RE.findall(just)))
         backing_files = [f for f in files if _file_backs(f)]
         absent_files = [f for f in files if not _file_present(f)]
         name_only_files = [f for f in files if _file_present(f) and not _file_backs(f)]
         good_sha = next((s for s in shas if _sha_resolves(s)), None)
-        has_artifact = bool(backing_files or prs or good_sha)
+        good_prs = [p for p in prs if _pr_backs(p)]  # F1 fix: gh-resolve, not a bare match
+        has_artifact = bool(backing_files or good_prs or good_sha)
 
         # A WEAK stand-down-family close (advisory/stand-down/known-gap/transient) is a legitimate
         # close UNLESS it ALSO claims a fix AND references no checkable artifact — that combination is

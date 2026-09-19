@@ -102,10 +102,21 @@ check("GREEN-1: fix-claim naming an existing file is NOT flagged (backed)",
       "grn-a" not in finding_names(v) and rc == 0,
       f"rc={rc} status={v.get('status')} findings={finding_names(v)}")
 
-# --- GREEN: a fix-claiming close referencing a PR# is BACKED -> NOT flagged ---------------------
-rc, v, _ = run([esc("grn-b"), close("grn-b", "root cause fixed and merged in PR #1234, verified green")])
-check("GREEN-2: fix-claim citing a PR# is NOT flagged (backed)",
-      "grn-b" not in finding_names(v) and rc == 0)
+# --- GREEN: a fix-claiming close referencing a RESOLVABLE PR# is BACKED -> NOT flagged ----------
+# F1 fix (panel whrm62j6s): a PR# now backs ONLY if it gh-resolves in a fleet repo. The test hook
+# NOSTROMO_I8_PR_ALLOW injects the resolvable set so the selftest stays hermetic (no live gh).
+rc, v, _ = run([esc("grn-b"), close("grn-b", "root cause fixed and merged in PR #1234, verified green")],
+               extra_env={"NOSTROMO_I8_PR_ALLOW": "1234"})
+check("GREEN-2: fix-claim citing a RESOLVABLE PR# is NOT flagged (backed)",
+      "grn-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+
+# --- F1 RED: a fix-claim citing an UNRESOLVABLE (fabricated) PR# is NOT backed -> flagged --------
+# The laundering hole this fix closes: the old code counted ANY `#<n>` as backing. With an empty
+# allow-set (nothing resolves) a #99999-only fix-claim must now FLAG as no-artifact.
+rc, v, _ = run([esc("f1-red"), close("f1-red", "REAL FIX LANDED, merged in PR #99999")],
+               extra_env={"NOSTROMO_I8_PR_ALLOW": ""})
+check("F1-RED: fix-claim citing an UNRESOLVABLE PR# is flagged (no-artifact)",
+      "f1-red" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
 
 # --- EXEMPT: an operator-accepted / advisory close is NOT flagged even with a fix-ish word ------
 rc, v, _ = run([esc("exm-a"),
@@ -164,8 +175,9 @@ check("HARD1-RED: weak stand-down + fix-claim + no artifact is flagged (laundere
       f"rc={rc} kinds={finding_kinds(v)}")
 
 # --- #1 GREEN: a WEAK marker + fix-claim but BACKED by a PR# stays exempt (no over-flagging) ----
-rc, v, _ = run([esc("wl-b"), close("wl-b", "advisory: fixed and merged in PR #4321", state="resolved")])
-check("HARD1-GREEN-a: weak marker + fix-claim + a real PR# is NOT flagged (backed)",
+rc, v, _ = run([esc("wl-b"), close("wl-b", "advisory: fixed and merged in PR #4321", state="resolved")],
+               extra_env={"NOSTROMO_I8_PR_ALLOW": "4321"})
+check("HARD1-GREEN-a: weak marker + fix-claim + a RESOLVABLE PR# is NOT flagged (backed)",
       "wl-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
 # --- #1 GREEN (corpus pattern): a STRONG marker + fix-word + no artifact stays exempt -----------
