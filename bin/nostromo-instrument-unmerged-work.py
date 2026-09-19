@@ -109,7 +109,7 @@ def _gh_json(args: list, cwd, timeout: int):
         return False, None, f"unparseable gh JSON: {exc!r}"[:160]
 
 
-def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout):
+def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch_include=None):
     """Scan ONE additional plan repo for the two unmerged-work signals.
 
     Harness v2 (panel wlrycysvr, 2026-09-16): the gate's default subject is the
@@ -134,6 +134,13 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout):
         return ([{"kind": "extra_repo_unavailable", "repo": tag,
                   "detail": f"git ls-remote failed in {repo_dir} (rc={rc}) — DEGRADED, not clean"}], 0, "ls-remote-fail")
     branches = _parse_ls_remote(out, _ignored_branches())
+    # panel wz0tylq5d-F4 (2026-09-19): scope a SHARED also_audit repo (e.g. ExampleOrg/sampleproject)
+    # to THIS plan's branches via an optional headRefName allowlist, so prior-program orphans
+    # do not flood the floor. A LOW-NOISE dedicated repo passes branch_include=None (unfiltered).
+    import re as _re
+    _binc = _re.compile(branch_include) if branch_include else None
+    if _binc:
+        branches = [(b, s) for (b, s) in branches if _binc.search(b)]
     pr_args = ["gh", "pr", "list", "--state", "open", "--json",
                "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft"]
     if pr_author:
@@ -141,6 +148,9 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout):
     gh_ok, open_prs, gh_note = _gh_json(pr_args, cwd=repo_dir, timeout=timeout)
     if not isinstance(open_prs, list):
         open_prs = []
+    if _binc:
+        open_prs = [p for p in open_prs if isinstance(p, dict)
+                    and p.get("headRefName") and _binc.search(p["headRefName"])]
     if not gh_ok:
         return ([{"kind": "extra_repo_unavailable", "repo": tag,
                   "detail": f"gh unusable in {repo_dir} ({gh_note[:48]}) — {len(branches)} branches unresolved, DEGRADED"}],
@@ -397,8 +407,14 @@ def main() -> None:
         _extra_author = _cfg2.get("also_audit_pr_author") or "@me"
     except Exception:
         _extra, _extra_author = [], "@me"
-    for _rd in (_extra if isinstance(_extra, list) else []):
-        _ef, _ec, _en = _scan_extra_repo(_rd, _extra_author, stale_min, merged_max, timeout)
+    for _entry in (_extra if isinstance(_extra, list) else []):
+        if isinstance(_entry, dict):
+            _rd = _entry.get("dir"); _binc = _entry.get("branch_include")
+        else:
+            _rd, _binc = _entry, None
+        if not _rd:
+            continue
+        _ef, _ec, _en = _scan_extra_repo(_rd, _extra_author, stale_min, merged_max, timeout, _binc)
         findings.extend(_ef)
         extra_checked += _ec
         inputs.append(f"also_audit={os.path.basename(str(_rd).rstrip('/'))}:{_en}")
