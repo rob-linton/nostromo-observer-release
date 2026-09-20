@@ -42,6 +42,28 @@ DRY="${DRY_RUN:-0}"
 # reclaimable 24 GB sat right there. Keep this list == every ~/src/sampleproject* clone.
 CLONES=(sampleproject sampleproject2 sampleproject3 sampleproject4 sampleproject5 sampleproject6)
 
+# ACTIVE-CLONE PROTECTION (2026-09-20). Deleting an ACTIVE clone's target/ mid-compile
+# breaks the in-flight build (and its live dev stack): the largest-first sweep deleted
+# sampleproject/target (128 GB) WHILE laneA was running the vector suite there, killing the
+# run. A clone is "active" when it is the cwd of ANY running process (the headless worker,
+# cargo, rustc, the dev stack) — read cheaply + reliably from /proc/*/cwd (only our own
+# processes are readlink-able, which is exactly the set we care about). Augment/override
+# with RECLAIM_SKIP_DIRS (space/colon-separated clone dir PATHS or basenames), e.g. exported
+# by /tick from the live worker cwds. Active clones are SKIPPED — the guard reclaims only
+# idle/spun-down clones' target/, so a genuine build is never interrupted. If EVERY
+# reclaimable target/ belongs to an active clone, the guard reclaims nothing and says so
+# (spin down an idle clone or free space elsewhere) rather than breaking a live build.
+_ACTIVE_DIRS="$( { for _l in /proc/[0-9]*/cwd; do readlink "$_l" 2>/dev/null; done; } \
+  | grep -oE "$HOME/src/[^/]+" | sort -u )"
+_RSD="${RECLAIM_SKIP_DIRS:-}"           # set -u safe: RECLAIM_SKIP_DIRS is usually unset
+_SKIP_ENV=" ${_RSD//:/ } "
+clone_active() {  # $1 = clone dir path; true if active (skip) — active-cwd OR RECLAIM_SKIP_DIRS
+  local cdir="$1" base; base="$(basename "$cdir")"
+  printf '%s\n' "$_ACTIVE_DIRS" | grep -qxF "$cdir" && return 0
+  case "$_SKIP_ENV" in *" $cdir "*|*" $base "*) return 0;; esac
+  return 1
+}
+
 used_pct() { df -h "$HOME" | awk 'NR==2{gsub("%","",$5); print $5}'; }
 avail()    { df -h "$HOME" | awk 'NR==2{print $4}'; }
 
@@ -62,14 +84,25 @@ fi
 echo "reclaim-disk: RECOVER ${U}% used (avail $(avail)) >= ${RECOVER_PCT}% — reclaiming rust target/ (regeneratable; in-flight builds on cleaned clones re-run cold)"
 
 # Enumerate every clone's target dir with its size (KB) for largest-first order.
+# ACTIVE clones are skipped (see clone_active above) so a live build/stack is never wiped.
 ROWS=()
+skipped_active=""
 for d in "${CLONES[@]}"; do
+  if clone_active "$HOME/src/$d"; then skipped_active="$skipped_active $d"; continue; fi
   for t in "$HOME/src/$d/backend/target" "$HOME/src/$d/target"; do
     [ -d "$t" ] || continue
     kb=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
     [ -n "$kb" ] && ROWS+=("$kb|$t")
   done
 done
+[ -n "$skipped_active" ] && echo "reclaim-disk: skipping ACTIVE clones (live build/worker cwd):$skipped_active"
+
+if [ "${#ROWS[@]}" -eq 0 ] && [ -n "$skipped_active" ]; then
+  # Every reclaimable target/ belongs to an ACTIVE clone — do NOT delete a live build's
+  # target/ (that is the 2026-09-20 regression this guard now prevents). Surface it and stop.
+  echo "reclaim-disk: all reclaimable target/ dirs belong to ACTIVE clones ($skipped_active) — NOT reclaiming (would break a live build/stack). ${U}% used, avail $(avail). Free space elsewhere or spin down an idle clone."
+  exit 0
+fi
 
 if [ "${#ROWS[@]}" -eq 0 ]; then
   # No reclaimable target/ dirs — MEASURE the top non-target consumers so the operator
