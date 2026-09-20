@@ -114,8 +114,27 @@ SLUG = "claim-vs-rerun"
 # `gh pr list` with NO -R, so it read the CONTROLLER repo (this observer repo) — 0
 # relevant green claims -> VACUOUS every run (oracles-read-wrong-subject /
 # claim-vs-rerun-wrong-repo, adversary-panel-confirmed 2026-09-14). Point it at the
-# execution repo; override with NOSTROMO_EXECUTION_REPO.
-EXEC_REPO = os.environ.get("NOSTROMO_EXECUTION_REPO", "ExampleOrg/sampleproject")
+# execution repo. PRECEDENCE: env NOSTROMO_EXECUTION_REPO (test/override) FIRST, then
+# floor-config `execution_repo`, then the historical default. The floor-config path is
+# LOAD-BEARING (F1 fix 2026-09-20): the /tick FLOOR runs this gate as a BARE subprocess
+# with NO env set, so an env-only re-point silently reverts to the default there — that
+# was the F1 false-clean (the gate audited the PREVIOUS sampleproject program while the
+# active plan's work lives in ExampleOrg/ExampleOrg-deployment). Config re-points it durably.
+def _exec_repo() -> str:
+    v = os.environ.get("NOSTROMO_EXECUTION_REPO")
+    if v:
+        return v
+    try:
+        cfg = json.loads((lib.reports_dir() / "floor-config.json").read_text())
+        c = cfg.get("execution_repo")
+        if c:
+            return str(c)
+    except Exception:
+        pass
+    return "ExampleOrg/sampleproject"
+
+
+EXEC_REPO = _exec_repo()
 
 # PLAN-SUBJECT ATTRIBUTION (F2 fix 2026-09-17).
 # The execution repo (ExampleOrg/sampleproject) is SHARED by two live NOSTROMO programs — this
