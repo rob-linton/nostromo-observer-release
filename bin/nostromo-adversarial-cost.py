@@ -4,8 +4,15 @@
 The operator chose to run the adversarial pass (narrow self-check + deep panel)
 EVERY 15-min tick and to "evaluate the cost rather than guessing" (directive
 2026-09-09). This records the token/time cost of each pass so that decision can be
-judged on real numbers. It NEVER blocks a tick and NEVER fails one — it appends a
-sample or prints a rolling summary.
+judged on the recorded token figures. It NEVER blocks a tick and NEVER fails one — it
+appends a sample or prints a rolling summary.
+
+🚨 PROVENANCE (panel-wqdmp38zv-costmeter-honesty): the `--tokens` value is the Workflow
+task-notification's `subagent_tokens` — a REAL harness measurement, but TRANSCRIBED by
+the controller into the `record` command at fire time, NOT independently re-captured by
+this script. So a mis-transcription is possible and nothing here would catch it. Treat
+the figures as "controller-recorded (model-transcribed) harness measurements", never as
+this script's own independent capture. `report` echoes this in a `provenance` field.
 
 USAGE
   nostromo-adversarial-cost.py record --tokens N [--duration-ms M]
@@ -141,7 +148,13 @@ def cmd_report(args) -> int:
         "tokens": {"mean": mean_tok, "median": int(statistics.median(toks)),
                    "max": max(toks), "min": min(toks), "total": sum(toks)},
         "duration_ms": {"mean": int(statistics.mean(durs))} if durs else None,
-        "actual_measured": actual,
+        # panel-wqdmp38zv-costmeter-honesty: was mislabeled "actual_measured" — it is
+        # the span-based long-run average (smeared across idle gaps), NOT an independent
+        # measurement. Renamed so the key stops overclaiming; see `provenance` below.
+        "long_run_avg_smeared": actual,
+        "provenance": ("tokens are the Workflow task-notification's subagent_tokens, "
+                       "transcribed by the controller at record time — real harness "
+                       "measurements, model-entered, NOT independently re-captured here"),
         "active_day_burn": active_day,
         "ceiling_at_15min_cadence": {
             "tokens_per_hour": mean_tok * TICKS_PER_HOUR,
