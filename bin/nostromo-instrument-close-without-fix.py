@@ -339,7 +339,16 @@ def _fleet_repos():
         pass
     try:
         cfg = json.loads((lib.reports_dir() / "floor-config.json").read_text())
-        paths += [str(p) for p in cfg.get("also_audit_repos", []) if p]
+        # also_audit_repos entries may be a bare path STRING or a dict
+        # {"dir": <path>, "branch_include": <regex>} (unmerged-work scopes a shared
+        # upstream that way). Resolve the path from either shape — a bare str(dict)
+        # would feed a Python dict-repr to `git -C`, silently dropping the sampleproject
+        # path from the fleet-repo set so legit cross-repo PR-citing closes read as
+        # unbacked (panel wf_ff477fc7 F5).
+        for _p in cfg.get("also_audit_repos", []):
+            _pp = _p.get("dir") if isinstance(_p, dict) else _p
+            if _pp:
+                paths.append(str(_pp))
     except Exception:
         pass
     paths += ["/home/reviewer/src/ExampleOrg-deployment", "/home/reviewer/src/sampleproject"]
