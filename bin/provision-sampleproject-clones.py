@@ -226,6 +226,13 @@ def provision(clone: Path, name: str, values: dict[str, str], force: bool) -> li
         wid = values.get(ROW_WORKER_ID) or worker_id(name)
         text = set_env_key(text, "HAOS_WORKER_ID", wid)
 
+        # backend/startup.sh derives the catalog DB as
+        #   LAKEKEEPER_DB="${LAKEKEEPER_PG_DATABASE:-lakekeeper_dev${HAOS_WORKER_ID:+_$HAOS_WORKER_ID}}"
+        # but .env.dev.example PINS LAKEKEEPER_PG_DATABASE=lakekeeper_dev, so the worker-suffixed
+        # fallback can never fire and every clone shares one catalog database — which
+        # dev-iceberg-stack.sh drops and recreates. Set it explicitly per clone instead.
+        text = set_env_key(text, "LAKEKEEPER_PG_DATABASE", f"lakekeeper_dev_{wid}")
+
         # Both the backend (sampleproject-api/src/storaged_client) and the storaged fixture read
         # HAOS_STORAGED_SOCKET. Unset, the backend keeps the shared /run/haos-storaged path while
         # the fixture now derives a per-clone one — so they must be set together or they point at
