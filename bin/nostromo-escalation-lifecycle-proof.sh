@@ -126,23 +126,25 @@ hdr "PROOF 3b — a plausible VARIANT of the close vocabulary must be ACCEPTED"
 # "stand down" and {resolved, resolved_at, resolution}, so a good-faith close was
 # invisible over one underscore and two letters, and I10 aged it to 9 hours.
 # Each arm below FAILS if the variant is REJECTED.
+# Each stand-down carries a close_reason: since #752 a reason-less closure written after
+# LEGACY_CLOSE_CUTOFF closes nothing, and these arms test the VOCABULARY, not that rule.
 D="$(fixture v_underscore <<EOF
 {"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
-{"ts":"$RECENT","label":"w9","reason":"stand_down","resolves":"gate_measures_wrong_artifact (raised $AGED)","screen_excerpt":"STAND DOWN - already fixed on origin/main, verified not assumed."}
+{"ts":"$RECENT","label":"w9","reason":"stand_down","resolves":"gate_measures_wrong_artifact (raised $AGED)","screen_excerpt":"STAND DOWN - already fixed on origin/main, verified not assumed.","close_reason":"already fixed on origin/main, verified not assumed"}
 EOF
 )"
 run_i10 "reason=stand_down + resolves: (the w3 row, verbatim shape)" "$D" 0
 
 D="$(fixture v_hyphen <<EOF
 {"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
-{"ts":"$RECENT","label":"w9","reason":"stand-down","resolves":"gate_measures_wrong_artifact","screen_excerpt":"stand-down, fixed upstream"}
+{"ts":"$RECENT","label":"w9","reason":"stand-down","resolves":"gate_measures_wrong_artifact","screen_excerpt":"stand-down, fixed upstream","close_reason":"fixed upstream, verified on main"}
 EOF
 )"
 run_i10 "reason=stand-down (hyphen) is accepted" "$D" 0
 
 D="$(fixture v_spaced <<EOF
 {"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
-{"ts":"$RECENT","label":"w9","reason":"Stand Down","resolution":"gate_measures_wrong_artifact","screen_excerpt":"Stand Down, fixed upstream"}
+{"ts":"$RECENT","label":"w9","reason":"Stand Down","resolution":"gate_measures_wrong_artifact","screen_excerpt":"Stand Down, fixed upstream","close_reason":"fixed upstream, verified on main"}
 EOF
 )"
 run_i10 "reason='Stand Down' + resolution: field is accepted" "$D" 0

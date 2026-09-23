@@ -289,9 +289,56 @@ rc, v, _ = run([esc("dot-b"), close("dot-b", f"REAL FIX LANDED: edited ./{DOT_FI
 check("DOT-GREEN-2: a leading './' is still stripped (./.mcp.json resolves to .mcp.json)",
       "dot-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
 
+# --- C0b (adversary panel wf_c9afd330-240, reproduced live): "Fixed: … corrected, see
+# MASTER_PLAN.md". The ledger files always exist, are untracked and are rewritten every tick, so
+# they pass the exact-path arm AND the mtime-recency rule (C6). Planted fresh in the temp reports
+# root, where the exact-path arm finds them — the live shape.
+LEDGER = {"MASTER_PLAN.md": "# plan\n", "ORCHESTRATOR_STATUS.md": "# status\n"}
+rc, v, _ = run([esc("c0-mp"), close("c0-mp", "Fixed: the claim was corrected, see MASTER_PLAN.md")],
+               drop_files=LEDGER)
+check("C0b-RED-1: fix-claim naming only MASTER_PLAN.md is flagged (names-only-ledger-file)",
+      ("c0-mp", "names-only-ledger-file") in finding_kinds(v) and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, _ = run([esc("c0-os"), close("c0-os", "REAL FIX LANDED: corrected in ORCHESTRATOR_STATUS.md")],
+               drop_files=LEDGER)
+check("C0b-RED-2: fix-claim naming only ORCHESTRATOR_STATUS.md is flagged",
+      "c0-os" in finding_names(v) and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
+# GREEN control: a real, recent file cited beside the ledger file still backs (other files keep
+# their rules).
+rc, v, _ = run([esc("c0-real"), close("c0-real", "REAL FIX LANDED in fresh-evidence-c0.txt; see MASTER_PLAN.md")],
+               drop_files=dict(LEDGER, **{"fresh-evidence-c0.txt": "evidence\n"}))
+check("C0b-GREEN: a real recent file beside MASTER_PLAN.md still backs the close",
+      "c0-real" not in finding_names(v) and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+
+
+# --- C4: a malformed line is a close this gate cannot see -> VACUOUS(CANNOT-SEE), which the floor
+# BLOCKS on. It used to be skipped silently, so the gate PASSed over whatever happened to parse.
+def run_raw(text):
+    with tempfile.TemporaryDirectory() as d:
+        rep = pathlib.Path(d)
+        (rep / "escalations.jsonl").write_text(text)
+        env = dict(os.environ, NOSTROMO_REPORTS_DIR=str(rep),
+                   NOSTROMO_INSTRUMENTS_DIR=str(rep / "instruments"), **WIDE)
+        r = subprocess.run([sys.executable, str(GATE)], capture_output=True, text=True, env=env)
+        return r.returncode, r.stdout
+
+
+good = (json.dumps(esc("c4-ok")) + "\n"
+        + json.dumps(close("c4-ok", f"REAL FIX LANDED: edited {PRESENT_FILE}")) + "\n")
+bad_close = json.dumps(close("c4-bad", "FIXED it, trust me"))[:-1]   # missing its closing brace
+rc, out = run_raw(good + bad_close + "\n")
+check("C4-RED-1: a truncated close row makes the gate CANNOT-SEE (rc=2), naming the line",
+      rc == 2 and "VACUOUS(CANNOT-SEE)" in out and "line 3" in out, f"rc={rc} out={out[:160]}")
+rc, out = run_raw(good + "[1, 2, 3]\n")
+check("C4-RED-2: a non-object JSON line is CANNOT-SEE too", rc == 2 and "VACUOUS(CANNOT-SEE)" in out,
+      f"rc={rc} out={out[:160]}")
+rc, out = run_raw(good)
+check("C4-GREEN: the same log without the malformed line passes (rc=0)", rc == 0, f"rc={rc}")
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
     sys.exit(1)
 print("SELFTEST PASSED: RED + GREEN + exempt + supersession + non-vacuity + window "
-      "+ strong/weak-laundering (#1) + content-not-basename backing (#3) all hold")
+      "+ strong/weak-laundering (#1) + content-not-basename backing (#3) "
+      "+ no ledger-file backing (C0b) + malformed-line CANNOT-SEE (C4) all hold")

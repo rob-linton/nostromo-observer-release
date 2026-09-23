@@ -26,7 +26,18 @@ Rule (tick.md Step 0, CLOSE-OR-BLOCK):
 
 Exit: 1 when BLOCKED, else 0. `--json` prints one JSON object (for harness-summary attention.floor).
 `--gates-dir` points at a directory of gate scripts (tests); default: this script's directory.
-Read-only: runs gates, mutates nothing.
+
+Each gate's published `line` is its VERDICT line (`[I<n> <slug>] …`, what the shared instrument
+lib prints), falling back to the first output line only when there is none. Publishing the first
+line showed claim-vs-rerun's `suppressed […]` diagnostic in place of "13 green claims … 13 lack
+an independent re-run" (adversary panel wf_c9afd330-240 C2).
+
+HISTORY (panel wf_c9afd330-240 K4): every run APPENDS one row — ts, close_or_block, blocking,
+per-gate rc + verdict, and the observer repo's HEAD short SHA — to
+<instruments>/floor-history.jsonl (lib.instruments_dir(), so NOSTROMO_INSTRUMENTS_DIR /
+NOSTROMO_REPORTS_DIR redirect it). Without it the only record of what the forcing function said
+at time T was the XO's prose. A history write failure is reported but never changes the verdict.
+Otherwise read-only: runs gates, mutates nothing else.
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -34,8 +45,10 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 
 import argparse
 import datetime
+import importlib.util
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -44,6 +57,42 @@ INFO = ("controller-clone-fresh", "unmerged-work", "deploy-current", "category-v
 ORDER = ("controller-clone-fresh", "unmerged-work", "claim-vs-rerun", "deploy-current",
          "category-vocabulary", "escalation-aging", "close-without-fix")
 TIMEOUT_S = 120
+VERDICT_LINE = re.compile(r"^\[I\d+ ")   # lib.emit's verdict prefix: "[I7 claim-vs-rerun] …"
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
+def verdict_line(out: str) -> str:
+    """The gate's verdict line, else its first line. Diagnostics printed BEFORE lib.emit's
+    verdict (claim-vs-rerun's suppressed/orphan lines) must never stand in for the verdict."""
+    lines = out.splitlines()
+    for ln in lines:
+        if VERDICT_LINE.match(ln):
+            return ln
+    return lines[0] if lines else "(no output)"
+
+
+def append_history(record: dict) -> str:
+    """Append one row to <instruments>/floor-history.jsonl. -> '' on success, else the error."""
+    try:
+        p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
+        spec = importlib.util.spec_from_file_location("nostromo_instrument_lib", p)
+        lib = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lib)
+        path = lib.instruments_dir() / "floor-history.jsonl"
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+        return ""
+    except Exception as exc:  # noqa: BLE001 — history is a record, never a verdict input
+        return f"{type(exc).__name__}: {exc}"
+
+
+def observer_head() -> str:
+    try:
+        p = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+        return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
 
 
 def run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
@@ -58,8 +107,7 @@ def run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
     except Exception as exc:  # noqa: BLE001 — any launch failure is a gate error, never a pass
         return {"rc": None, "line": f"gate failed to launch: {type(exc).__name__}: {exc}"}
     out = (p.stdout or "").strip() or (p.stderr or "").strip()
-    first = out.splitlines()[0] if out else "(no output)"
-    return {"rc": p.returncode, "line": first[:300]}
+    return {"rc": p.returncode, "line": verdict_line(out)[:300]}
 
 
 def verdict_for(slug: str, rc, line: str = "") -> str:
@@ -96,9 +144,18 @@ def main() -> int:
 
     state = "BLOCKED" if blocking else "CLEAR"
     now = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+    hist_err = append_history({
+        "ts": now, "close_or_block": state, "blocking": blocking,
+        "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
+        "observer_head": observer_head(),
+    })
+    if hist_err:
+        sys.stderr.write(f"WARN: floor-history.jsonl NOT appended ({hist_err})\n")
     if args.json:
-        print(json.dumps({"ts": now, "close_or_block": state, "blocking": blocking,
-                          "gates": gates}, separators=(",", ":")))
+        doc = {"ts": now, "close_or_block": state, "blocking": blocking, "gates": gates}
+        if hist_err:
+            doc["history_error"] = hist_err[:200]
+        print(json.dumps(doc, separators=(",", ":")))
     else:
         for slug in ORDER:
             g = gates[slug]

@@ -29,6 +29,8 @@ THE CHECK (mechanical, $0, OFFLINE — no network, no gh)
       match a substring of a longer word (`unresolved` != `resolved`).
    4. A fix-claiming row is BACKED iff at least ONE candidate artifact is verifiable:
         * a named file path whose basename EXISTS on disk anywhere under the repo/reports tree, OR
+          (never MASTER_PLAN.md / ORCHESTRATOR_STATUS.md: they always exist and the loop edits them
+          itself, so naming one proves nothing landed — panel wf_c9afd330-240 C0), OR
         * a referenced PR number `#<2-5 digits>` that gh RESOLVES to a real PR in a FLEET repo
           (this repo's origin + floor-config `also_audit_repos` + `ExampleOrg/{ExampleOrg-deployment,sampleproject}`).
           A fabricated / non-existent number does NOT back (F1 fix, panel whrm62j6s: the old code
@@ -39,7 +41,8 @@ THE CHECK (mechanical, $0, OFFLINE — no network, no gh)
         * a commit SHA that `git cat-file -e <sha>^{commit}` resolves in THIS repo.
    5. FINDING (FAIL) — a fix-claiming close that is NOT backed:
         * "no-artifact"      — references nothing checkable at all (or only an unresolvable `#n`), OR
-        * "names-absent-file"— names a file path whose basename does not exist on disk.
+        * "names-absent-file"— names a file path whose basename does not exist on disk, OR
+        * "names-only-ledger-file" — cites only MASTER_PLAN.md / ORCHESTRATOR_STATUS.md.
 
   SCOPE. SHAs resolve offline in THIS repo only (a worker-clone SHA won't resolve — cite the PR#).
   PR numbers now resolve over gh across the FLEET repos, so a legit close citing a worker-repo PR
@@ -57,6 +60,8 @@ detail line's `blocking` vs `pre-cutoff advisory` split, never assume advisory.
 
 NON-VACUITY GUARDS (a green here must mean "measured and clean")
   * file missing / unreadable                 -> VACUOUS (exit 2), per the lib contract.
+  * any line that will not parse              -> VACUOUS(CANNOT-SEE) naming the line numbers
+    (panel wf_c9afd330-240 C4) — the floor reads that as a blind gate and BLOCKS.
   * file readable but zero rows               -> checked=0, lib forces VACUOUS.
   * rows present but ZERO close rows in window -> checked=0 -> VACUOUS, with the count of total
     rows and in/out-of-window closes stated in the detail. A scan that matched no close rows is
@@ -322,14 +327,27 @@ def _evidence_recent(abspath: str) -> bool:
         return False
 
 
+# Files that ALWAYS exist and that the loop rewrites itself every tick, so naming one proves
+# nothing landed: "Fixed: … corrected, see MASTER_PLAN.md" turned a live critical green through
+# the exact-path arm (adversary panel wf_c9afd330-240 C0, reproduced). Both are untracked and
+# edited every tick, so the recency rule (#755) cannot tell them from evidence. Matched on the
+# basename, so any path ending in one of them is covered.
+ALWAYS_PRESENT_BASENAMES = frozenset(("MASTER_PLAN.md", "ORCHESTRATOR_STATUS.md"))
+
+
+def _is_ledger_file(token: str) -> bool:
+    return os.path.basename(_strip_path_prefix(token)) in ALWAYS_PRESENT_BASENAMES
+
+
 def _file_backs(token: str) -> bool:
     """Does this file token BACK a fix-claim — i.e. is it real evidence a fix landed there?
     (harness hardening #3, operator GO 2026-09-18): a file existing SOMEWHERE with the right
     basename is NOT proof (the old basename-anywhere test let a coincidental same-name file count).
     Backing requires EITHER an exact relative-path match (the close named the actual path), OR a
-    basename match whose resolved file was actually MODIFIED in git within the window."""
+    basename match whose resolved file was actually MODIFIED in git within the window.
+    An always-present ledger file (ALWAYS_PRESENT_BASENAMES) never backs."""
     token = _strip_path_prefix(token)
-    if not token:
+    if not token or _is_ledger_file(token):
         return False
     exact, base, base_to_paths = _build_index()
     if token in exact:
@@ -559,9 +577,13 @@ def _artifacts(just: str):
 
 
 def analyze(path: pathlib.Path):
-    rows = lib.read_jsonl(path)
+    rows, dropped = lib.read_jsonl_counted(path, objects_only=True)
     if rows is None:
         return {"vacuous": f"{path} is missing or unreadable"}
+    if dropped:
+        # An unparseable line may be a close row this gate cannot scrutinise (panel
+        # wf_c9afd330-240 C4): CANNOT-SEE, never a pass over what happened to parse.
+        return {"vacuous": lib.dropped_lines_reason(path, dropped)}
 
     total = len(rows)
     if total == 0:
@@ -698,6 +720,11 @@ def analyze(path: pathlib.Path):
             kind = "names-absent-file"
             why = (f"claims a fix but the file(s) it names are ABSENT on disk: "
                    f"{', '.join(absent_files[:4])}; no PR# and no resolvable commit SHA")
+        elif name_only_files and all(_is_ledger_file(f) for f in name_only_files):
+            kind = "names-only-ledger-file"
+            why = (f"claims a fix but its only file citation is {', '.join(name_only_files[:4])}, "
+                   f"which always exists and is edited by the loop itself, so it proves nothing "
+                   f"landed; no merged PR# and no resolvable commit SHA")
         elif name_only_files:
             kind = "name-not-git-backed"
             why = (f"claims a fix and names present file(s) {', '.join(name_only_files[:4])}, but NONE "

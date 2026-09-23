@@ -104,9 +104,12 @@ check("H: a condition re-filed 10 min ago but first filed 48h ago still ages (st
 
 # I — a re-file AFTER a close reopens the condition (the stand-down pairing ignored ordering,
 #     so one old `resolved:<reason>` row silently closed every later re-file of that reason).
+# (The close carries a reason so the arm keeps testing ORDERING once its 49h-old ts falls after
+#  LEGACY_CLOSE_CUTOFF — a reason-less legacy close stops counting then, which is Q's subject.)
 rc, aged = run([esc_at("reopened", 50),
                 {"ts": (datetime.now(timezone.utc) - timedelta(hours=49)).isoformat(),
-                 "label": "resolution", "reason": "resolved:reopened"},
+                 "label": "resolution", "reason": "resolved:reopened",
+                 "close_reason": "fixed by PR #1 (abc1234), verified"},
                 esc_at("reopened", 30)])
 check("I: a re-file after its stand-down reopens and ages from the re-file", "reopened" in aged)
 
@@ -123,7 +126,8 @@ check("K: a young streak (first filed 18 min ago) is not aged", "young_streak" n
 # L — control: a streak CLOSED in between restarts from the re-file (only the post-close part counts).
 rc, aged = run([esc_at("closed_then_young", 50),
                 {"ts": (datetime.now(timezone.utc) - timedelta(hours=49)).isoformat(),
-                 "label": "resolution", "reason": "resolved:closed_then_young"},
+                 "label": "resolution", "reason": "resolved:closed_then_young",
+                 "close_reason": "fixed by PR #1 (abc1234), verified"},
                 esc_at("closed_then_young", 0.2)])
 check("L: a re-file 12 min after an old close is young (the closed streak does not count)",
       "closed_then_young" not in aged)
@@ -141,6 +145,9 @@ check("M: control - a 'med' open 3h is not aged", "med_3h" not in aged)
 # uses to describe the still-open problem.
 for tag, excerpt in (("benign_word", "port 443 still closed"),
                      ("negated", "still NOT resolved; lock not cleared"),
+                     # panel wf_c9afd330-240 C3's exact re-file text (the peer path is structured
+                     # since #748, so this arm pins it rather than reproducing a live defect)
+                     ("c3_panel", "still open, not resolved yet - waiting on E-1's comment PR"),
                      ("plain", "all panes still dead")):
     rc, aged = run([esc_at(f"refile_{tag}", 3, severity="critical", screen_excerpt=excerpt),
                     esc_at(f"refile_{tag}", 0.15, severity="critical", screen_excerpt=excerpt)])
@@ -214,6 +221,49 @@ old_open = {"ts": "2026-09-19T01:00:00+00:00", "label": "w1", "reason": "legacy_
 old_close = {"ts": "2026-09-19T02:00:00+00:00", "label": "resolution", "reason": "resolved:legacy_history"}
 rc, aged = run([old_open, old_close])
 check("Q: a pre-cutoff reason-less legacy close is still honoured (history kept)", "legacy_history" not in aged)
+
+# --- R: NEGATION in free text (adversary panel wf_c9afd330-240 C3). The one path where free text
+#     still decides a verdict is the closure-MARKER test: a row that carries a pointer field and a
+#     "resolved/cleared/closed" word is treated as a closure and never aged. `\b` guarded only
+#     `unresolved`, so a row saying "not resolved" was a closure marker and vanished.
+NOW_TS = datetime.now(timezone.utc).isoformat()
+for tag, excerpt in (("not_resolved", "still open, not resolved yet"),
+                     ("not_yet_resolved", "not yet resolved"),
+                     ("unresolved", "unresolved, waiting on E-1"),
+                     ("not_closed", "ticket not closed"),
+                     ("not_cleared", "lock not cleared"),
+                     ("not_yet_cleared", "not yet cleared"),
+                     ("no_longer", "no longer considered closed, it is open again")):
+    rc, aged = run([esc_at(f"neg_{tag}", 3, severity="critical", resolves="some-other-kind",
+                           screen_excerpt=excerpt)])
+    check(f"R: a pointer row saying {excerpt!r} is NOT a closure marker and ages (rc=1)",
+          f"neg_{tag}" in aged and rc == 1)
+# ...controls: an un-negated marker still makes the row a closure marker (never aged), including
+#    one after a negation in an EARLIER sub-clause.
+for tag, excerpt in (("plain", "resolved: fix merged in #7921"),
+                     ("after_clause", "not a blocker; resolved by #7921")):
+    rc, aged = run([esc_at(f"pos_{tag}", 3, severity="critical", resolves="some-other-kind",
+                           screen_excerpt=excerpt)])
+    check(f"R: control - a pointer row saying {excerpt!r} is still a closure marker", f"pos_{tag}" not in aged)
+
+# --- S: the say-WHY bar, layered on #752 (adversary panel wf_c9afd330-240 C0). After
+#     LEGACY_CLOSE_CUTOFF a reason must meet the close CLI's own bar (>= 10 chars), not merely be
+#     non-empty, and the peer path must apply the rule too.
+rc, aged = run([esc_at("legacy_short", 3, severity="critical"),
+                {"ts": NOW_TS, "label": "resolution", "reason": "resolved:legacy_short", "close_reason": "done"}])
+check("S: a post-cutoff legacy close with a 4-char reason closes nothing", "legacy_short" in aged and rc == 1)
+rc, aged = run([esc_at("explicit_short", 3, severity="critical"),
+                {"ts": NOW_TS, "label": "resolution", "reason": "resolved:explicit_short",
+                 "closes": "explicit_short", "state": "resolved", "close_reason": "ok"}])
+check("S: a post-cutoff explicit close with a 2-char reason closes nothing", "explicit_short" in aged and rc == 1)
+rc, aged = run([esc_at("peer_noreason", 3, severity="critical"),
+                esc_at("peer_noreason", 0.15, severity="critical", state="resolved")])
+check("S: a same-kind re-file with state=resolved and NO reason does not close the kind",
+      "peer_noreason" in aged and rc == 1)
+rc, aged = run([esc_at("peer_reason", 3, severity="critical"),
+                esc_at("peer_reason", 0.15, severity="critical", state="resolved",
+                       close_reason="fixed by #748, verified on main")])
+check("S: control - the same re-file WITH a reason closes the kind", "peer_reason" not in aged and rc == 0)
 
 print()
 if FAILS:

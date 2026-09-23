@@ -11,6 +11,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -23,9 +24,11 @@ ALL = ("controller-clone-fresh", "unmerged-work", "claim-vs-rerun", "deploy-curr
 FAILS = []
 
 
-def run(codes: dict, omit=(), lines: dict = None):
+def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: int = 1):
     """codes: slug -> exit code (default 0). omit: slugs whose script is not created.
-    lines: slug -> first stdout line the stub prints (default a neutral stub line)."""
+    lines: slug -> stdout the stub prints (default a neutral stub line; may be multi-line).
+    history: if a list, receives the parsed floor-history.jsonl rows after `runs` floor runs.
+    NOSTROMO_INSTRUMENTS_DIR points the floor's history at the temp dir, never a live one."""
     lines = lines or {}
     with tempfile.TemporaryDirectory() as d:
         for slug in ALL:
@@ -35,8 +38,15 @@ def run(codes: dict, omit=(), lines: dict = None):
             text = lines.get(slug, f"[stub {slug}] rc={rc}")
             p = pathlib.Path(d) / f"nostromo-instrument-{slug}.py"
             p.write_text(f"import sys\nprint({text!r})\nsys.exit({rc})\n")
-        r = subprocess.run([sys.executable, str(FLOOR), "--json", "--gates-dir", d],
-                           capture_output=True, text=True)
+        inst = pathlib.Path(d) / "instruments"
+        env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(inst))
+        for _ in range(runs):
+            r = subprocess.run([sys.executable, str(FLOOR), "--json", "--gates-dir", d],
+                               capture_output=True, text=True, env=env)
+        if history is not None:
+            hp = inst / "floor-history.jsonl"
+            if hp.is_file():
+                history.extend(json.loads(ln) for ln in hp.read_text().splitlines() if ln.strip())
         return r.returncode, json.loads(r.stdout)
 
 
@@ -93,6 +103,37 @@ check("L: an INFO gate's CANNOT-SEE stays non-blocking", rc == 0)
 rc, j = run({})
 check("I: non-vacuity — all 7 gates were actually run", len(j["gates"]) == 7
       and all(j["gates"][s]["rc"] == 0 for s in ALL))
+
+# C2 (adversary panel wf_c9afd330-240): claim-vs-rerun prints `suppressed […]` diagnostics BEFORE
+# lib.emit's verdict, and the floor published the FIRST line — so the operator saw a diagnostic
+# where "13 green claims … 13 lack an independent re-run" belonged.
+VERDICT = "[I7 claim-vs-rerun] FAIL checked=13 findings=13 :: 13 lack an independent re-run"
+rc, j = run({"claim-vs-rerun": 1},
+            lines={"claim-vs-rerun": "    suppressed [clippy-clean (quoted)] w5 :: x\n" + VERDICT})
+check("M: the published line is the gate's VERDICT line, not a diagnostic printed before it",
+      j["gates"]["claim-vs-rerun"]["line"] == VERDICT)
+# ...and the verdict line is what decides a blind gate: a diagnostic first must not hide CANNOT-SEE.
+rc, j = run({"claim-vs-rerun": 2},
+            lines={"claim-vs-rerun": "    PR claim source UNAVAILABLE: gh exited 1\n"
+                                     "[I7 claim-vs-rerun] VACUOUS(CANNOT-SEE) checked=0 findings=0"})
+check("M: a CANNOT-SEE verdict line after a diagnostic still -> GATE-ERROR -> BLOCKED",
+      rc == 1 and "claim-vs-rerun:GATE-ERROR" in j["blocking"])
+rc, j = run({"deploy-current": 0}, lines={"deploy-current": "deploy current: abc123 served\nmore"})
+check("M: a gate with no [I<n> …] verdict line falls back to its first line",
+      j["gates"]["deploy-current"]["line"] == "deploy current: abc123 served")
+
+# K4 (adversary panel wf_c9afd330-240): every run APPENDS one history row, so a floor verdict has
+# a record beyond the XO's prose.
+hist = []
+rc, j = run({"escalation-aging": 1}, history=hist, runs=2)
+check("N: two runs append two floor-history rows (append-only)", len(hist) == 2)
+check("N: a history row carries ts, close_or_block, blocking, per-gate rc and the observer HEAD",
+      bool(hist) and hist[-1]["close_or_block"] == "BLOCKED"
+      and hist[-1]["blocking"] == ["escalation-aging:FAIL"]
+      and set(hist[-1]["gates"]) == set(ALL)
+      and hist[-1]["gates"]["escalation-aging"]["rc"] == 1
+      and bool(hist[-1].get("observer_head")) and hist[-1]["observer_head"] != "unknown"
+      and bool(hist[-1].get("ts")))
 
 print()
 if FAILS:
