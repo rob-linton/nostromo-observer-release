@@ -104,6 +104,20 @@ check("VERDICT=FAIL is not a green claim", bool(vneg), False)
 check("empty rollup test-claim not corroborated", m._ci_corroborated([], "test"), False)
 check("empty rollup generic not corroborated", m._ci_corroborated([], "generic"), False)
 
+# 8. MEASURED-ONLY receipts (panel wf_aba10f2a-2e0 L2F1, 2026-09-23). A typed exit_code is
+#    not a measurement: the #7905 receipt said 0 while the real run was rc=1.
+WR = {"written_by": "bin/nostromo-rerun-receipt.sh"}
+check("hand-typed exit 0 is unmeasured", m._receipt_quality({"exit_code": 0}, 0), "unmeasured")
+check("hand-typed CORROBORATED verdict is unmeasured",
+      m._receipt_quality({"verdict": "CORROBORATED"}, None), "unmeasured")
+check("measured exit 0 is green", m._receipt_quality(dict(WR, exit_code=0), 0), "green")
+check("measured exit 1 is negative", m._receipt_quality(dict(WR, exit_code=1), 1), "negative")
+check("measured self-receipt is unusable",
+      m._receipt_quality(dict(WR, exit_code=0, independence="self"), 0), "unusable")
+check("measured oracle-mismatch is unusable",
+      m._receipt_quality(dict(WR, exit_code=0, oracle_mismatch=True), 0), "unusable")
+check("measured row with no exit_code is unusable", m._receipt_quality(dict(WR), None), "unusable")
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))

@@ -64,17 +64,20 @@ MECHANICAL DEFINITION (the choice this instrument makes)
     missing/unreadable CLAIM log, or zero claims parsed, is vacuous.
 
 THE RECEIPT LOG  (INPUT B) — <reports_dir>/instruments/reruns.jsonl
-    One JSON object per line, appended by whoever independently re-runs a gate
-    (a watchdog, a CI job, the operator). Fields:
+    One JSON object per line, WRITTEN BY bin/nostromo-rerun-receipt.sh (which runs
+    the command and measures its exit status itself). A hand-typed row -- one
+    without written_by == "bin/nostromo-rerun-receipt.sh" -- is reported as
+    'unmeasured' and NEVER corroborates (panel wf_aba10f2a-2e0 L2F1). Fields:
       ts         string  RFC3339 when the re-run FINISHED (e.g. "2026-09-06T22:40:00+10:00")
       claim_ref  string  what it re-ran for: a pane label ("w4"), a pane_id
                          (uuid), a git sha ("f1e5777"), or a PR ("#296")
       cmd        string  the exact command re-run ("cargo test --workspace")
       exit_code  int     the command's REAL exit status (0 == reproduced green)
       by         string  who ran it — must NOT be the pane that made the claim
+      written_by string  must be "bin/nostromo-rerun-receipt.sh"
     Example:
       {"ts":"2026-09-06T22:40:00+10:00","claim_ref":"#296","cmd":"cargo test --workspace",
-       "exit_code":0,"by":"watchdog"}
+       "exit_code":0,"by":"watchdog","written_by":"bin/nostromo-rerun-receipt.sh"}
 
 ENV KNOBS
     NOSTROMO_CLAIM_WINDOW_H   claim window in hours            (default 24)
@@ -403,56 +406,55 @@ def _matched_phrase(text_lower: str):
     return None, None
 
 
-_POS_VERDICT = ("corroborat", "reproduced", "confirmed", "verified", "pass", "green")
-# NOTE: scanned ONLY over the stated-verdict fields, never over `measured`.
-# A real receipt's `measured` reads "total 519, pass 517, hard_failures 3" — the
-# substring "fail" there is DATA, not a verdict, and scanning it flipped a
-# CORROBORATED receipt to "negative" (observed 2026-09-06). Bare "red" is
-# likewise excluded: it is a substring of "measured"/"required".
-_NEG_VERDICT = ("not corroborat", "uncorroborat", "refut", "contradict", "fail",
-                "could not", "unable", "did not reproduce")
+# The ONE writer whose exit codes this gate believes. It runs the command itself and
+# records `$?` measured DIRECTLY, plus the clone, HEAD, output hash and output tail.
+_MEASURED_BY = "bin/nostromo-rerun-receipt.sh"
 
 
 def _receipt_quality(r: dict, code) -> str:
-    """'green' | 'negative' | 'unusable'.
+    """'green' | 'negative' | 'unusable' | 'unmeasured'.
 
-    CONSERVATIVE: a receipt is green only on an EXPLICIT positive outcome. A
-    missing exit_code is never assumed to mean success — it must be backed by a
-    stated verdict. A receipt with neither is 'unusable' and is reported, not
-    silently dropped.
+    MEASURED-ONLY (adversary panel wf_aba10f2a-2e0 L2F1, critical, 2026-09-23). This gate
+    is BLOCKING, and the only thing that discharges it is a receipt. It used to take a
+    receipt's `exit_code` -- or, failing that, a `verdict` word -- exactly as TYPED into
+    reruns.jsonl, so the gate was only as honest as whoever typed the row. It went wrong on
+    the first use that mattered: the XO's re-run of #7905 printed `flutter test rc=1`
+    (the zero-leak governance test failed to load) and the hand-typed receipt said
+    `"exit_code": 0`, while its own prose said "1 failed-to-load". [S1.4] was then marked
+    done in MASTER_PLAN on the strength of it.
+
+    So a receipt now counts only when `bin/nostromo-rerun-receipt.sh` wrote it: that script
+    runs the command and records the exit status itself. A hand-typed row (no
+    `written_by`) is 'unmeasured': reported, never green -- whatever its exit_code or
+    verdict says. The verdict-prose fallback that used to read "CORROBORATED" as green is
+    gone for the same reason: a typed word is not a measurement.
+
+    Within a measured row: a self-receipt (independence == "self": the claimant re-ran
+    itself) and an oracle mismatch (the command run is not the command claimed, so its exit
+    code is no verdict on the claim as stated) are 'unusable'. Otherwise exit 0 is green and
+    any other exit is negative.
+
+    LIMIT, stated plainly: `written_by` is itself a field in a local file. This raises the
+    bar from "type a 0" to "forge a whole row, output hash and all"; it is not
+    cryptographic, the same trust boundary as the wrapper's own `by` field.
     """
+    if str(r.get("written_by", "")).strip() != _MEASURED_BY:
+        return "unmeasured"
+    if str(r.get("independence", "")).strip().lower() == "self" or r.get("oracle_mismatch") is True:
+        return "unusable"
     if code == 0:
         return "green"
     if code is not None:
         return "negative"
-    # THE STATED VERDICT IS AUTHORITATIVE WHEN PRESENT. It used to be blended with
-    # `result`/`outcome`/`status` prose and substring-scanned, which read the most
-    # natural way to report a success -- "140 passed; 0 failed" -- as a REFUTATION,
-    # because _NEG_VERDICT contains "fail". Measured 2026-09-07: 4 of 7 receipts
-    # carrying verdict:"confirmed" were classified negative on the word "failed"
-    # inside "0 failed", so correct re-runs could never corroborate anything and
-    # this instrument stayed red no matter how many were written. A check that
-    # cannot recognise the evidence it asks for is the same defect class it exists
-    # to catch, pointed at itself.
-    stated = str(r.get("verdict", "")).strip().lower()
-    if stated:
-        if any(n in stated for n in _NEG_VERDICT):
-            return "negative"
-        if any(p in stated for p in _POS_VERDICT):
-            return "green"
-    # No explicit verdict: fall back to the prose, but neutralise ZERO-COUNT
-    # phrases first so "0 failed" / "no failures" cannot masquerade as a failure.
-    blob = " ".join(
-        str(r.get(k, "")) for k in ("verdict", "result", "outcome", "status")
-    ).lower()
-    if not blob.strip():
-        return "unusable"
-    blob = re.sub(r"\b(0|no|zero)\s+(fail\w*|error\w*)", " ", blob)
-    if any(n in blob for n in _NEG_VERDICT):
-        return "negative"
-    if any(p in blob for p in _POS_VERDICT):
-        return "green"
     return "unusable"
+
+
+def _unusable_why(r: dict) -> str:
+    if str(r.get("independence", "")).strip().lower() == "self":
+        return "self-receipt: the claimant re-ran itself, which is not a second observation"
+    if r.get("oracle_mismatch") is True:
+        return "oracle mismatch: the command re-run is not the command claimed"
+    return "measured row with no exit_code"
 
 
 def _norm_ref(value) -> str:
@@ -806,11 +808,10 @@ def main() -> None:
                 "raw": r,
             }
         )
-    # A receipt counts as GREEN when it carries an explicit positive outcome —
-    # either exit_code 0 OR a stated verdict. Requiring exit_code alone rejected
-    # the fleet's REAL receipts (2026-09-06: the #343 re-run recorded
-    # independent/verdict/measured but no exit_code, so a receipt that existed
-    # could never link — "mechanism in place, not in the path").
+    # A receipt counts as GREEN only when bin/nostromo-rerun-receipt.sh measured exit 0
+    # (see _receipt_quality). History: a verdict-only receipt once counted too
+    # (2026-09-06, the #343 shape); that path trusted a typed word and was removed
+    # 2026-09-23 (panel wf_aba10f2a-2e0 L2F1).
     green = [r for r in receipts if r["quality"] == "green" and r["refs"]]
 
     # ---- the check ------------------------------------------------------
@@ -894,10 +895,16 @@ def main() -> None:
                         "kind": kind, "why": why,
                         "write_with": "bin/nostromo-rerun-receipt.sh"})
     unusable = [
-        {"claim_refs": r["refs"], "by": r["by"],
-         "why": "no exit_code and no stated verdict"}
+        {"claim_refs": r["refs"], "by": r["by"], "why": _unusable_why(r["raw"])}
         for r in receipts
         if r["quality"] == "unusable"
+    ]
+    # Hand-typed receipts are reported by name so a re-run that WAS done but typed in
+    # by hand is visible (and redone through the wrapper), not silently dropped.
+    unmeasured = [
+        {"claim_refs": r["refs"], "by": r["by"]}
+        for r in receipts
+        if r["quality"] == "unmeasured"
     ]
     # A green receipt that names NOTHING linkable is its own coverage gap: the
     # re-run happened but can never be attached to what it corroborated.
@@ -923,6 +930,9 @@ def main() -> None:
         extra += f"; {len(orphans)} orphan receipt(s) match no claim"
     if unusable:
         extra += f"; {len(unusable)} unusable receipt(s)"
+    if unmeasured:
+        extra += (f"; {len(unmeasured)} hand-typed receipt(s) ignored "
+                  f"(re-run via {_MEASURED_BY})")
     if self_receipts:
         extra += f"; {len(self_receipts)} SELF-receipt(s) rejected (claimant re-ran itself)"
     if ci_corroborated:
@@ -940,6 +950,9 @@ def main() -> None:
               f"[{o['kind']}] — {o['why']}")
     for u in unusable[:6]:
         print(f"    unusable receipt refs={u['claim_refs']} — {u['why']}")
+    for u in unmeasured[:6]:
+        print(f"    unmeasured receipt refs={u['claim_refs']} by={u['by']} — hand-typed, "
+              f"no written_by={_MEASURED_BY}; its exit code was typed, not measured")
     for sr in self_receipts[:6]:
         print(f"    SELF-RECEIPT REJECTED {sr['claim']} claimant={sr['claimant']} "
               f"by={sr['by']} — {sr['why']}")
