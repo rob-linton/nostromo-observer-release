@@ -206,6 +206,11 @@ _KIND_CHECK_RX = {
     "fmt": re.compile(r"\b(rustfmt|fmt|format)\b", re.I),
     "analyze": re.compile(r"analy", re.I),
     "shellcheck": re.compile(r"shellcheck", re.I),
+    # A gate-battery claim ("kernel 5/5 PASS", "[3 GATES] kernel **5/5 PASS**"): the claimed
+    # thing is the repo's own check scripts, not a unit-test suite. It was filed as 'test', so a
+    # re-run of exactly those five scripts cleared nothing (it names no test) while a flutter
+    # test re-run of a DIFFERENT subject would have cleared it (#7862, 2026-09-24).
+    "gates": re.compile(r"\b(?:local-?)?gates?\b|\bkernel\b", re.I),
 }
 
 
@@ -222,6 +227,10 @@ def _claim_kind(phrase) -> str:
         return "fmt"
     if "analy" in p:                      # "analyze clean" / "flutter analyze … clean"
         return "analyze"
+    # "kernel 5/5 pass" / "gates 12/12 pass": RX_RATIO carries the gate word into the phrase.
+    # The ratio is required so "all gate tests pass" stays a test claim.
+    if re.search(r"\b(?:kernel|gates?)\b", p) and re.search(r"\d+\s*/\s*\d+", p):
+        return "gates"
     if "ci green" in p:                   # a claim about CI itself
         return "generic"
     # test-shaped: "tests green", "all tests pass", "suite green", "N passed, 0 failed",
@@ -272,7 +281,10 @@ CLAIM_PHRASES = (
 # "12/12 pass", "7 / 7 green", "40/40 passing", "14/14 files pass" (#7915's form: a noun
 # between the ratio and the verdict). The two counts must be EQUAL (backreference): "3/5 pass"
 # is an honest partial-red report, not a green claim.
-RX_RATIO = re.compile(r"\b(\d+)\s*/\s*\1\s+(?:[a-z][\w-]*\s+)?(?:pass\w*|green)\b", re.I)
+# The optional prefix keeps a gate-battery context word ("kernel **5/5 PASS**") inside the
+# matched phrase, so _claim_kind can file it as 'gates' rather than 'test'.
+RX_RATIO = re.compile(r"(?:\b(?:kernel|gates?)\b[^\n.\d]{0,20}?)?"
+                      r"\b(\d+)\s*/\s*\1\s+(?:[a-z][\w-]*\s+)?(?:pass\w*|green)\b", re.I)
 # The form this fleet ACTUALLY writes in PR bodies: "179 passed, 0 failed" and
 # "116 passed / 0 failed" — comma OR slash (both measured in real bodies).
 # Measured 2026-09-07: only 1 of 12 merged PRs matched the phrase list above,
@@ -604,6 +616,10 @@ _RECEIPT_KIND_RX = dict(_KIND_CHECK_RX)
 _RECEIPT_KIND_RX["test"] = re.compile(
     r"\b(test|tests|check-?test|cargo\s*test|flutter\s*test|nextest|unit|integration|pytest)\b"
     r"|self-?test|test-[\w.-]+\.sh|_test\.(py|sh|dart)\b", re.I)
+# A gate re-run executes the repo's own `scripts/check-*` scripts. A selftest harness is a test
+# run, not a gate run, so it is excluded here.
+_RECEIPT_KIND_RX["gates"] = re.compile(
+    r"scripts/check-(?![\w.-]*self-?test)[\w.-]+\.(?:py|sh)\b", re.I)
 
 
 def _receipt_kinds(r: dict) -> set:

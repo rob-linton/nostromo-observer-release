@@ -314,6 +314,25 @@ check("C7 'VEC_EXIT=0' is a claim", bool(_ph("merge it: VEC_EXIT=0 on the rebase
 check("C7 'VEC_LIB_EXIT=0 API_EXIT=101' (mixed) is NOT a green claim",
       _ph("its log reports VEC_LIB_EXIT=0 API_EXIT=101 (an api suite red)"), None)
 
+# 17. Gate-battery claims (#7862, 2026-09-24): "kernel 5/5 PASS" is a claim about the repo's own
+#     check scripts, cleared by re-running those scripts, never by a test re-run, and vice versa.
+_KERNEL = ("python3 scripts/check-required-contexts-are-produced.py && "
+           "python3 scripts/check-local-gate-parity.py && bash scripts/check-rcc-m8-retired-symbols.sh")
+check("G1 'kernel **5/5 PASS**' keeps its gate word in the phrase",
+      "kernel" in (_ph("`[3 GATES]` kernel **5/5 PASS**; selected rows PASS") or ""), True)
+check("G1 'kernel **5/5 PASS**' is a gates claim",
+      m._claim_kind(_ph("`[3 GATES]` kernel **5/5 PASS**")), "gates")
+check("G1 a bare '5/5 pass' is still a test claim", m._claim_kind(_ph("unit suite 5/5 pass")), "test")
+check("G1 'all gate tests pass' (no ratio) is still a test claim",
+      m._claim_kind("all gate tests pass"), "test")
+check("G1 receipt kinds: a kernel-gate run is a gates run", m._receipt_kinds({"claimed_cmd": _KERNEL}), {"gates"})
+check("G1 receipt kinds: a selftest harness is NOT a gates run",
+      "gates" in m._receipt_kinds({"claimed_cmd": "bash scripts/check-x-selftest.sh"}), False)
+check("G1 a kernel-gate re-run clears a gates claim", _ok(_claim(["gates"]), [_rcpt(_KERNEL)]), True)
+check("G1 a flutter test re-run does NOT clear a gates claim",
+      _ok(_claim(["gates"]), [_rcpt("flutter test")]), False)
+check("G1 a kernel-gate re-run does NOT clear a test claim", _ok(_claim(["test"]), [_rcpt(_KERNEL)]), False)
+
 # 16. C3 (adversary panel wf_8b4b380d-fc0): the decision-log window is 24 h, not "since midnight".
 import time as _time
 with _tf.TemporaryDirectory() as _d:
