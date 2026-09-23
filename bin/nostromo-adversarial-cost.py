@@ -14,9 +14,17 @@ this script. So a mis-transcription is possible and nothing here would catch it.
 the figures as "controller-recorded (model-transcribed) harness measurements", never as
 this script's own independent capture. `report` echoes this in a `provenance` field.
 
+XO FAN-OUTS ARE METERED TOO (adversary panel wf_16fc904b-e18 K2, 2026-09-24). The XO's own
+multi-agent Workflows (the super-tick Step-5 plan-fidelity audit, research fan-outs) came right
+before both overnight whole-fleet cap kills, and none of them was recorded here: only the panel
+was, so "what is the XO spending on fan-outs?" had no number. Record every such Workflow with
+`--phase fanout`. `report` keeps the per-pass PANEL statistics panel-only (the >=2h gate reads
+them) and reports fan-outs on their own line, with the XO's total multi-agent spend over the
+last 24 h.
+
 USAGE
   nostromo-adversarial-cost.py record --tokens N [--duration-ms M]
-      [--phase narrow|deep|both] [--note "..."]
+      [--phase narrow|deep|both|fanout] [--note "..."]
   nostromo-adversarial-cost.py report            # rolling stats over the log
   nostromo-adversarial-cost.py report --json     # same, machine-readable
 
@@ -92,13 +100,36 @@ def _read_rows() -> list:
     return rows
 
 
+def _fanout_block(all_rows: list, fan: list) -> dict:
+    """XO fan-out spend (K2): count and tokens, plus the XO's total multi-agent tokens (panel +
+    fan-outs) over the last 24 h — the figure that answers "did the XO just spend the window?"."""
+    now = datetime.datetime.now().astimezone()
+    def _recent(r):
+        try:
+            t = datetime.datetime.fromisoformat(str(r.get("ts")))
+            if t.tzinfo is None:
+                t = t.astimezone()
+            return (now - t).total_seconds() <= 24 * 3600
+        except Exception:
+            return False
+    return {"samples": len(fan),
+            "tokens_total": sum(int(r["tokens"]) for r in fan),
+            "tokens_last_24h": sum(int(r["tokens"]) for r in fan if _recent(r)),
+            "all_xo_multi_agent_tokens_last_24h": sum(int(r["tokens"]) for r in all_rows if _recent(r))}
+
+
 def cmd_report(args) -> int:
-    rows = _read_rows()
+    all_rows = _read_rows()
+    fan = [r for r in all_rows if r.get("phase") == "fanout"]
+    rows = [r for r in all_rows if r.get("phase") != "fanout"]   # panel statistics stay panel-only
+    fan_block = _fanout_block(all_rows, fan)
+    fan_line = (f" · XO fan-outs: {fan_block['samples']} ({fan_block['tokens_total']:,} tok) · "
+                f"all XO multi-agent last 24h {fan_block['all_xo_multi_agent_tokens_last_24h']:,} tok")
     n = len(rows)
     if n == 0:
-        out = {"samples": 0, "note": "no adversarial-cost samples recorded yet"}
+        out = {"samples": 0, "note": "no adversarial-cost samples recorded yet", "xo_fanouts": fan_block}
         print(json.dumps(out, indent=2) if args.json else
-              "adversarial-cost: no samples recorded yet (the rewritten tick records one per pass)")
+              "adversarial-cost: no panel samples recorded yet" + fan_line)
         return 0
     toks = [int(r["tokens"]) for r in rows]
     durs = [int(r["duration_ms"]) for r in rows if isinstance(r.get("duration_ms"), (int, float))]
@@ -161,6 +192,7 @@ def cmd_report(args) -> int:
             "tokens_per_day": mean_tok * TICKS_PER_HOUR * 24,
         },
         "first": rows[0].get("ts"), "last": rows[-1].get("ts"),
+        "xo_fanouts": fan_block,
     }
     if args.json:
         print(json.dumps(out, indent=2))
@@ -174,6 +206,7 @@ def cmd_report(args) -> int:
             head += (f" · long-run avg ~{actual['tokens_per_day']:,} tok/day (smeared over {actual['span_hours']}h incl idle gaps — NOT active-day burn)")
         head += (f" · ceiling {out['ceiling_at_15min_cadence']['tokens_per_hour']:,} tok/h "
                  f"IF fired every tick (it is 2h-gated, so this is NOT the real rate)")
+        head += fan_line
         print(head)
     return 0
 
@@ -184,7 +217,7 @@ def main() -> int:
     r = sub.add_parser("record")
     r.add_argument("--tokens", required=True, type=int)
     r.add_argument("--duration-ms", type=int, default=None)
-    r.add_argument("--phase", default="both", choices=["narrow", "deep", "both"])
+    r.add_argument("--phase", default="both", choices=["narrow", "deep", "both", "fanout"])
     r.add_argument("--note", default="")
     rep = sub.add_parser("report")
     rep.add_argument("--json", action="store_true")

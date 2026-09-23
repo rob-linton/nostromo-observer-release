@@ -162,10 +162,40 @@ EXEC_REPO = _exec_repo()
 # PR-only. Default-DENY by design: a this-plan branch that stops matching escapes the gate,
 # which is why the excluded count is surfaced and the pattern is broad over this plan's
 # stable themes; the alternative (a peer denylist) leaks a new peer namespace in.
-_STATS = {"pr_excluded_other_plan": 0, "pr_unparsed_verdict": 0}
+_STATS = {"pr_excluded_other_plan": 0, "pr_unparsed_verdict": 0, "pr_admitted_by_title_cite": []}
 # A verdict-shaped token the named claim patterns did not match: a ratio ("23/23"), a pass/green
 # word, or "exit 0". Word-bounded so "passphrase" / "password" never match.
 RX_UNPARSED_VERDICT = re.compile(r"\b\d+\s*/\s*\d+\b|\b(?:pass(?:ed|es)?|green)\b|\bexit[ =:]?0\b", re.I)
+
+
+def _title_cite_rx():
+    """Compiled regex for THIS plan's own ids in a PR TITLE (e.g. its gap ids), or None.
+
+    A BRANCH-NAME ALLOWLIST CANNOT BE THE ONLY ATTRIBUTION TOKEN (adversary panel
+    wf_16fc904b-e18 C4, 2026-09-24). This plan's lanes push work on `prd-*` branches but ship
+    each PR from a `PR/<slug>` branch that /commit-pull-push names, so #7956 (G028, a P0
+    slice) merged on `PR/g028-csv-formula-neutralisation`, fell outside `^prd-`, and this
+    BLOCKING gate never saw its "74 passed, 0 failed" claim. Lanes never agreed to a branch
+    convention; they do put the plan's gap id in the title. So a PR the branch allowlist
+    excludes is ADMITTED when its title cites this plan (fail closed: a claim the gate can
+    see and must discharge beats one it silently drops), and every such admission is listed
+    so the allowlist can be widened. env NOSTROMO_I7_TITLE_CITE first, then floor-config's
+    `execution_title_cite`. Unset => no title admission (prior behaviour). Case-sensitive
+    unless the pattern says otherwise."""
+    pat = os.environ.get("NOSTROMO_I7_TITLE_CITE")
+    if pat is None:
+        try:
+            cfg = json.loads((lib.reports_dir() / "floor-config.json").read_text())
+            pat = cfg.get("execution_title_cite")
+        except Exception:
+            pat = None
+    if not pat:
+        return None
+    try:
+        return re.compile(pat)
+    except Exception as e:  # noqa: BLE001
+        print(f"    WARN: execution_title_cite is not a valid regex ({e}) — no title admission")
+        return None
 
 
 def _branch_include_rx():
@@ -565,7 +595,7 @@ _MEASURED_BY = "bin/nostromo-rerun-receipt.sh"
 
 
 def _receipt_quality(r: dict, code) -> str:
-    """'green' | 'negative' | 'unusable' | 'unmeasured'.
+    """'green' | 'negative' | 'red' | 'unusable' | 'unmeasured'.
 
     MEASURED-ONLY (adversary panel wf_aba10f2a-2e0 L2F1, critical, 2026-09-23). This gate
     is BLOCKING, and the only thing that discharges it is a receipt. It used to take a
@@ -602,6 +632,12 @@ def _receipt_quality(r: dict, code) -> str:
         return "unmeasured"
     if str(r.get("independence", "")).strip().lower() == "self" or _oracle_problem(r):
         return "unusable"
+    # A RED-HALF receipt (`--expect red`, panel wf_16fc904b-e18 K6) re-ran the test on the
+    # PRE-fix tree, where failing is the expected outcome. It is evidence about the claim's RED
+    # half, never a green re-run: it must not discharge a green claim, and its non-zero exit is
+    # not a negative verdict on one. It is counted and listed on its own line instead.
+    if str(r.get("expect", "")).strip().lower() == "red":
+        return "red"
     if code == 0:
         return "green"
     if code is not None:
@@ -877,6 +913,7 @@ def _pr_claims(now, window_h: float) -> tuple:
     # make "no claims" and "did not ask" identical again.
     _STATS["pr_excluded_other_plan"] = 0
     _STATS["pr_unparsed_verdict"] = 0
+    _STATS["pr_admitted_by_title_cite"] = []
     fixture = os.environ.get("NOSTROMO_I7_PR_JSON")
     if fixture:
         try:
@@ -976,6 +1013,7 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
     cutoff_min = window_h * 60.0
     if include_rx is False:          # the execution repo: its own allowlist
         include_rx = _branch_include_rx()
+    cite_rx = _title_cite_rx()
     for pr in prs:
         # WHO MADE THIS CLAIM. Every PR in this fleet is authored by the same GitHub
         # account (measured 2026-09-07: 12/12 = review-maintainer), so `author` cannot identify a
@@ -987,8 +1025,16 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
         # PLAN-SUBJECT filter (F2): on the shared execution repo, exclude a PR whose branch
         # is not this plan's. Counted + surfaced, never silently dropped.
         if include_rx is not None and not include_rx.search(str(pr.get("headRefName") or "")):
-            _STATS["pr_excluded_other_plan"] += 1
-            continue
+            if cite_rx is None or not cite_rx.search(str(pr.get("title") or "")):
+                _STATS["pr_excluded_other_plan"] += 1
+                continue
+            # ADMITTED BY TITLE CITE (C4): the branch is outside the allowlist, the title is this
+            # plan's. Listed when inside the window, so the allowlist gap is loud, not silent.
+            _t = _aware(lib.parse_ts(pr.get("mergedAt")))
+            if _t is None or abs((now - _t).total_seconds()) / 60.0 <= cutoff_min:
+                _STATS["pr_admitted_by_title_cite"].append(
+                    f"{repo_tag}#{num} ({pr.get('headRefName')})" if repo_tag
+                    else f"#{num} ({pr.get('headRefName')})")
         text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
         phrases = _all_claim_phrases(text.lower())
         if not phrases:
@@ -1284,6 +1330,14 @@ def main() -> None:
         orphans.append({"claim_refs": r["refs"], "by": r["by"], "quality": r["quality"],
                         "kind": kind, "why": why,
                         "write_with": "bin/nostromo-rerun-receipt.sh"})
+    # RED-half receipts (K6): listed and counted so "has anyone re-run a RED half?" is a number
+    # in every verdict, not a question an adversary has to ask.
+    red_half = [
+        {"claim_refs": r["refs"], "by": r["by"],
+         "reproduced": bool(r["exit_code"] not in (0, None))}
+        for r in receipts
+        if r["quality"] == "red"
+    ]
     unusable = [
         {"claim_refs": r["refs"], "by": r["by"], "why": _unusable_why(r["raw"])}
         for r in receipts
@@ -1330,10 +1384,20 @@ def main() -> None:
         extra += f"; {_STATS['pr_unparsed_verdict']} PR(s) held as an unparsed verdict (no named claim pattern matched)"
     if _STATS.get("pr_excluded_other_plan"):
         extra += f"; {_STATS['pr_excluded_other_plan']} PR(s) excluded as other-plan (execution_branch_include)"
+    if _STATS.get("pr_admitted_by_title_cite"):
+        extra += (f"; {len(_STATS['pr_admitted_by_title_cite'])} PR(s) admitted by a title cite "
+                  f"although the branch allowlist excludes them")
+        for a in _STATS["pr_admitted_by_title_cite"][:8]:
+            print(f"    ADMITTED BY TITLE CITE {a} — execution_branch_include missed this plan's PR; widen it")
     if suppressed:
         extra += f"; {len(suppressed)} quoted/negated hit(s) suppressed"
     if orphans:
         extra += f"; {len(orphans)} orphan receipt(s) match no claim"
+    if red_half:
+        extra += (f"; {len(red_half)} RED-half receipt(s), "
+                  f"{sum(1 for x in red_half if x['reproduced'])} reproduced")
+    else:
+        extra += "; 0 RED-half receipts"
     if unusable:
         extra += f"; {len(unusable)} unusable receipt(s)"
     if unmeasured:
@@ -1354,6 +1418,9 @@ def main() -> None:
     for o in orphans[:6]:
         print(f"    orphan receipt refs={o['claim_refs']} by={o['by']} "
               f"[{o['kind']}] — {o['why']}")
+    for x in red_half[:6]:
+        print(f"    RED-half receipt refs={x['claim_refs']} by={x['by']} "
+              f"{'RED reproduced' if x['reproduced'] else 'RED NOT reproduced: the pre-fix tree passed'}")
     for u in unusable[:6]:
         print(f"    unusable receipt refs={u['claim_refs']} — {u['why']}")
     for u in unmeasured[:6]:

@@ -58,7 +58,15 @@ fi
 # Usage:
 #   bin/nostromo-rerun-receipt.sh --claim-ref '#420' --by w3 --claimed-by w1 \
 #       --claimed-cmd '<the command the claim stated>' [--tree <tested checkout>] \
-#       [--oracle same|different] [--note '...'] -- <command> [args...]
+#       [--oracle same|different] [--expect green|red] [--note '...'] -- <command> [args...]
+#
+# --expect red RE-RUNS THE RED HALF (panel wf_16fc904b-e18 K6). A fix is proven by two runs:
+# the test FAILS on the pre-fix tree and passes on the fixed one. Every receipt before this
+# re-ran only the green half, so a claimed RED ("4 failed on base") was never re-measured,
+# and a test that cannot fail would have passed every receipt. With --expect red, point
+# --tree at the pre-fix checkout with the PR's test copied in; a NON-ZERO exit is the
+# expected outcome and this script exits 0 when the RED reproduces, 1 when the pre-fix tree
+# passes (the test did not detect the defect). I7 never counts a red receipt as green.
 #
 # Exit: the RE-RUN's own exit code (so the caller sees what the check did), except
 #       2 = usage error, 3 = refused (self-receipt: by == claimed-by).
@@ -66,7 +74,7 @@ set -uo pipefail
 
 ORCH="${NOSTROMO_REPORTS_DIR:-$HOME/src/nostromo-observer/reports/orchestrator}"
 LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
-CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="."
+CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="." EXPECT="green"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -77,6 +85,7 @@ while [ $# -gt 0 ]; do
     --note)       NOTE="${2:-}"; shift 2 ;;
     --claimed-cmd) CLAIMED_CMD="${2:-}"; shift 2 ;;
     --tree)       TREE="${2:-}"; shift 2 ;;
+    --expect)     EXPECT="${2:-}"; shift 2 ;;
     --log)        LOG="${2:-}"; shift 2 ;;
     --)           shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -87,6 +96,7 @@ done
 [ -n "$BY" ]        || { echo "--by is required (who ran it)" >&2; exit 2; }
 [ $# -gt 0 ]        || { echo "no command given after --" >&2; exit 2; }
 case "$ORACLE" in same|different) ;; *) echo "--oracle must be same|different" >&2; exit 2 ;; esac
+case "$EXPECT" in green|red) ;; *) echo "--expect must be green|red" >&2; exit 2 ;; esac
 [ -d "$TREE" ]      || { echo "--tree is not a directory: $TREE" >&2; exit 2; }
 # Made absolute BEFORE the command runs in --tree, so a relative --log still means the caller's cwd.
 case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
@@ -132,10 +142,10 @@ esac
 mkdir -p "$(dirname "$LOG")"
 python3 - "$LOG" "$CLAIM_REF" "$CMD_STR" "$EXIT_CODE" "$BY" "$CLAIMED_BY" \
              "$INDEPENDENCE" "$ORACLE" "$PROVES" "$NOTE" "$CLONE" "$HEAD_SHA" \
-             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$CLAIMED_CMD" <<'PY'
+             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$CLAIMED_CMD" "$EXPECT" <<'PY'
 import json, sys, datetime
 (log, ref, cmd, code, by, claimed_by, indep, oracle, proves, note,
- clone, head, t0, t1, out_sha, out_tail, claimed_cmd) = sys.argv[1:18]
+ clone, head, t0, t1, out_sha, out_tail, claimed_cmd, expect) = sys.argv[1:19]
 # The SAME test claim-vs-rerun's _oracle_problem applies: the command run must CONTAIN the
 # claimed command verbatim. An absent --claimed-cmd is "unstated", and I7 will not count it.
 unstated = not claimed_cmd.strip()
@@ -161,12 +171,19 @@ row = {
     "claimed_cmd": claimed_cmd or None,
     "oracle_mismatch": mismatch,
     "note": note or None,
+    "expect": expect,
+    # For a red receipt: did the pre-fix tree fail, as the claim's RED half says it should?
+    "red_reproduced": (int(code) != 0) if expect == "red" else None,
     "written_by": "bin/nostromo-rerun-receipt.sh",
 }
 with open(log, "a") as fh:
     fh.write(json.dumps(row) + "\n")
 mark = {"self": "REFUSED", "reproduced": "reproduced", "corroborated": "corroborated"}[indep]
-print(f"[receipt] {mark} claim={ref} by={by} exit={code} -> {log}")
+print(f"[receipt] {mark} claim={ref} by={by} exit={code} expect={expect} -> {log}")
+if expect == "red":
+    print("[receipt] RED reproduced: the pre-fix tree fails, as claimed." if int(code) != 0 else
+          "[receipt] RED NOT reproduced: the pre-fix tree PASSES, so this test did not detect "
+          "the defect it was written for.")
 if unstated:
     print("[receipt] ORACLE UNSTATED: no --claimed-cmd, so I7 will NOT count this receipt. "
           "Re-run with --claimed-cmd '<the command the claim stated>'.", file=sys.stderr)
@@ -179,4 +196,8 @@ if indep == "self":
 PY
 
 [ "$INDEPENDENCE" = "self" ] && exit 3
+if [ "$EXPECT" = "red" ]; then
+  [ "$EXIT_CODE" -ne 0 ] && exit 0
+  exit 1
+fi
 exit "$EXIT_CODE"

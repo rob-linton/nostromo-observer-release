@@ -410,6 +410,50 @@ _cl, _ = m._pr_claims_from([_mk(9003, _named)], _now, 24, include_rx=None)
 check("C0 a PR the named patterns DO parse is unchanged (no synthetic claim added)",
       any("unparsed verdict" in c["phrase"] for c in _cl), False)
 
+# 15. K6 (adversary panel wf_16fc904b-e18): a RED-HALF receipt (`--expect red`, the test re-run on
+#     the PRE-fix tree) is its own quality. It never discharges a green claim, and its expected
+#     non-zero exit is not a negative verdict on one.
+check("K6 a measured red receipt whose pre-fix tree failed is 'red'",
+      m._receipt_quality(dict(ORC, exit_code=1, expect="red"), 1), "red")
+check("K6 a red receipt whose pre-fix tree PASSED is still 'red', never green",
+      m._receipt_quality(dict(ORC, exit_code=0, expect="red"), 0), "red")
+check("K6 a self red receipt is unusable",
+      m._receipt_quality(dict(ORC, exit_code=1, expect="red", independence="self"), 1), "unusable")
+check("K6 a hand-typed red receipt is unmeasured",
+      m._receipt_quality({"exit_code": 1, "expect": "red"}, 1), "unmeasured")
+check("K6 an expect=green row is judged exactly as before",
+      m._receipt_quality(dict(ORC, exit_code=0, expect="green"), 0), "green")
+
+# 16. C4 (adversary panel wf_16fc904b-e18): #7956 (G028) merged on PR/g028-..., outside the ^prd-
+#     branch allowlist, and the gate silently dropped its claim. A PR whose TITLE cites this plan
+#     is admitted despite its branch, and listed; one that cites nothing stays excluded.
+import os as _os, re as _re2
+def _pr(num, branch, title, body="74 passed, 0 failed"):
+    return {"number": num, "headRefName": branch, "title": title, "body": body,
+            "mergedAt": _now.isoformat(), "mergeCommit": {"oid": "cc7db524b0000"}, "statusCheckRollup": []}
+_prd = _re2.compile("^prd-", _re2.I)
+_c4 = [_pr(7956, "PR/g028-csv-formula-neutralisation", "fix(chat,haos-mcp): G028 — neutralise CSV formula cells"),
+       _pr(7962, "PR/w-mcp-backend-timeouts", "fix(haos-mcp): bound every outbound call ([S1.3] / G-04)"),
+       _pr(7937, "PR/ice-l1-provider", "test(iceberg): install the FIPS provider (ICE-S0 FINDING C)")]
+_old = _os.environ.get("NOSTROMO_I7_TITLE_CITE")
+_os.environ["NOSTROMO_I7_TITLE_CITE"] = r"\bG0\d{2}[A-Za-z]?\b"
+try:
+    _cl, _ = m._pr_claims_from(_c4, _now, 24, include_rx=_prd)
+    check("C4 the G028 PR on a PR/ branch is ADMITTED by its title cite", [c["label"] for c in _cl], ["PR #7956"])
+    check("C4 ...and the admission is listed, never silent",
+          [a.split()[0] for a in m._STATS.get("pr_admitted_by_title_cite", [])], ["#7956"])
+    check("C4 a peer PR citing G-04 (a different id scheme) stays excluded",
+          any(c["label"] == "PR #7962" for c in _cl), False)
+    _os.environ["NOSTROMO_I7_TITLE_CITE"] = ""
+    m._STATS["pr_admitted_by_title_cite"] = []
+    _cl, _ = m._pr_claims_from(_c4, _now, 24, include_rx=_prd)
+    check("C4 with no title-cite pattern the branch allowlist alone decides (prior behaviour)", _cl, [])
+finally:
+    if _old is None:
+        _os.environ.pop("NOSTROMO_I7_TITLE_CITE", None)
+    else:
+        _os.environ["NOSTROMO_I7_TITLE_CITE"] = _old
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))
