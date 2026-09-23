@@ -43,6 +43,15 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              immediately previous snapshot.
     STALE_MIN         = 15   an account whose broker measurement (`updated_at_ms`) is older than
                              15 minutes is flagged STALE: the broker's number is not current.
+    WEEKLY RUNWAY     (adversary panel wf_8b4b380d-fc0 C8: the HOLD-AT-6 ruling rested on a one-off
+                             "~18-23 fleet-hours" figure that nothing ever re-measured; the real burn
+                             was 2.5-3x higher.) Every run computes `weekly_runway`: the weekly points
+                             left across every logged-in account (100 - weekly %), divided by the
+                             fleet's measured weekly burn, i.e. each account's weekly rise over the
+                             last RUNWAY_WINDOW_H = 3 h of snapshots (at least RUNWAY_MIN_SPAN_MIN =
+                             30 min of span, same weekly window). budget_pressure when that runway
+                             ends before the next weekly reset of any logged-in account: the fleet
+                             would run out of weekly quota with none coming back.
 
 EXIT  0 measured; 1 could not measure (one clear line, never a traceback). Never raises.
 """
@@ -64,6 +73,8 @@ WEEKLY_HIGH_PCT = 85.0
 HEADROOM_5H_MAX = 90.0
 MIN_BASELINE_MIN = 5.0
 STALE_MIN = 15.0
+RUNWAY_WINDOW_H = 3.0
+RUNWAY_MIN_SPAN_MIN = 30.0
 
 
 def _reports_dir() -> pathlib.Path:
@@ -176,6 +187,71 @@ def _same_window(a, b) -> bool:
         return False
 
 
+def _same_week(a, b) -> bool:
+    ra, rb = _num(a.get("d7_reset_ms")), _num(b.get("d7_reset_ms"))
+    if ra is None or rb is None:
+        return ra is None and rb is None
+    return abs(ra - rb) < 120_000
+
+
+def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
+    """Weekly points left across logged-in accounts, the fleet's measured weekly burn, and how
+    long the pool lasts at that burn. Accounts that need a login are not part of the pool."""
+    now_ms = now.timestamp() * 1000.0
+    pool, burn, spans, resets, measured = 0.0, 0.0, [], [], []
+    for a in snap["accounts"]:
+        if a.get("state") == "needs_login" or a.get("d7") is None:
+            continue
+        d7 = float(a["d7"])
+        pool += max(0.0, 100.0 - d7)
+        reset = _num(a.get("d7_reset_ms"))
+        if reset is not None and reset > now_ms:
+            resets.append((reset, a["email"]))
+        # Time is the broker's MEASUREMENT time (updated_at_ms), not the snapshot time: a
+        # snapshot taken while the poller was frozen repeats an old reading, and dating it by
+        # the snapshot would fake a steep burn (2026-09-24: /usage froze 04:29-07:07).
+        cur_ms = _num(a.get("updated_at_ms")) or now_ms
+        base = None
+        for ts, p in _prior(rows, a["email"]):      # keep the OLDEST measurement in the window
+            p_ms = _num(p.get("updated_at_ms")) or ts.timestamp() * 1000.0
+            age_min = (cur_ms - p_ms) / 60000.0
+            if age_min <= 0 or age_min > RUNWAY_WINDOW_H * 60.0:
+                continue
+            if p.get("d7") is not None and _same_week(a, p) and (base is None or age_min > base[0]):
+                base = (age_min, float(p["d7"]))
+        if base is None or base[0] < RUNWAY_MIN_SPAN_MIN:
+            continue
+        rise = d7 - base[1]
+        if rise < 0:
+            continue
+        burn += rise / (base[0] / 60.0)
+        spans.append(base[0])
+        measured.append(a["email"])
+    out = {"pool_left_pts": round(pool, 1), "burn_pts_per_h": None, "runway_h": None,
+           "runway_ends_local": None, "next_weekly_reset_local": None,
+           "next_weekly_reset_account": None, "hours_to_next_weekly_reset": None,
+           "accounts_measured": measured, "window_min": round(min(spans)) if spans else None}
+    if resets:
+        r_ms, r_acct = min(resets)
+        out["next_weekly_reset_local"] = datetime.fromtimestamp(r_ms / 1000.0).astimezone().strftime("%a %d %H:%M")
+        out["next_weekly_reset_account"] = r_acct
+        out["hours_to_next_weekly_reset"] = round((r_ms - now_ms) / 3_600_000.0, 1)
+    if not spans:
+        out["basis"] = (f"no account has {RUNWAY_MIN_SPAN_MIN:g}+ min of same-week history in the "
+                        f"last {RUNWAY_WINDOW_H:g} h; runway not claimed")
+        return out
+    out["burn_pts_per_h"] = round(burn, 1)
+    if burn <= 0:
+        out["basis"] = "no weekly rise measured in the window; runway not bounded by this data"
+        return out
+    runway_h = pool / burn
+    out["runway_h"] = round(runway_h, 1)
+    out["runway_ends_local"] = datetime.fromtimestamp((now_ms + runway_h * 3_600_000.0) / 1000.0).astimezone().strftime("%a %d %H:%M")
+    out["basis"] = (f"{pool:g} weekly pts left / {burn:.1f} pts/h measured over "
+                    f"{round(min(spans))}-{round(max(spans))} min on {len(spans)} account(s)")
+    return out
+
+
 def _analyse(snap: dict, rows: list, now: datetime) -> dict:
     now_ms = now.timestamp() * 1000.0
     out_accts, reasons = [], []
@@ -250,8 +326,16 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
     elif all(r["seven_day_pct"] is not None and r["seven_day_pct"] >= WEEKLY_HIGH_PCT for r in headroom):
         reasons.append("every account with 5h headroom has weekly >= %g%% (%s)" % (
             WEEKLY_HIGH_PCT, ", ".join(f"{r['email']} {r['seven_day_pct']:g}%" for r in headroom)))
+    runway = _weekly_runway(snap, rows, now)
+    if (runway["runway_h"] is not None and runway["hours_to_next_weekly_reset"] is not None
+            and runway["runway_h"] < runway["hours_to_next_weekly_reset"]):
+        reasons.append(f"weekly runway ~{runway['runway_h']:g} h ({runway['pool_left_pts']:g} pts at "
+                       f"{runway['burn_pts_per_h']:g} pts/h, ends {runway['runway_ends_local']}) runs out "
+                       f"before the next weekly reset in {runway['hours_to_next_weekly_reset']:g} h "
+                       f"({runway['next_weekly_reset_account']}, {runway['next_weekly_reset_local']})")
     return {
         "ts": snap["ts"],
+        "weekly_runway": runway,
         "accounts": out_accts,
         "active": active["email"] if active else None,
         "budget_pressure": bool(reasons),
@@ -294,6 +378,12 @@ def _human(res: dict, recorded) -> str:
         if flags:
             line += " | " + ", ".join(flags)
         lines.append(line)
+    wr = res.get("weekly_runway") or {}
+    if wr.get("runway_h") is not None:
+        lines.append(f"weekly runway: ~{wr['runway_h']:g} h (ends {wr['runway_ends_local']}; {wr['basis']}); "
+                     f"next weekly reset {wr.get('next_weekly_reset_local')} ({wr.get('next_weekly_reset_account')})")
+    else:
+        lines.append(f"weekly runway: not measured ({wr.get('basis', 'no data')}); pool {wr.get('pool_left_pts')} pts")
     bp = "YES — " + "; ".join(res["reasons"]) if res["budget_pressure"] else "no"
     lines.append(f"budget_pressure: {bp}")
     lines.append(f"snapshot: {recorded}" if recorded else "snapshot: not recorded (--no-record)")
