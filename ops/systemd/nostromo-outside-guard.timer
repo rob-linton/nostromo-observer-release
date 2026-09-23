@@ -1,0 +1,11 @@
+[Unit]
+ConditionEnvironment=NOSTROMO_LIVE_OPT_IN=1
+Description=Run the NOSTROMO outside-session guard every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

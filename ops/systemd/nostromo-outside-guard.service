@@ -1,0 +1,9 @@
+[Unit]
+ConditionEnvironment=NOSTROMO_LIVE_OPT_IN=1
+Description=NOSTROMO outside-session guard (disk reclaim + frozen-usage broker bounce)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash @REPO@/bin/nostromo-outside-guard.sh
+Nice=10
+TimeoutStartSec=600
