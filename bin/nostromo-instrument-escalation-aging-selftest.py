@@ -265,6 +265,40 @@ rc, aged = run([esc_at("peer_reason", 3, severity="critical"),
                        close_reason="fixed by #748, verified on main")])
 check("S: control - the same re-file WITH a reason closes the kind", "peer_reason" not in aged and rc == 0)
 
+# --- T: id-bearing escalations close only by their own id (adversary panel wf_bea2ab96-315 C7).
+#     Before the fix a close naming the shared reason "outage" retired every outage row of any
+#     label, and a close naming an id matched nothing. PRE is before ID_CLOSE_CUTOFF (history).
+PRE_TS = datetime(2026, 9, 23, 12, 0, 0, tzinfo=timezone.utc).isoformat()
+def id_close(target, ts=None, reason_text="fixed by #761, verified on origin/main"):
+    return {"ts": ts or NOW_TS, "label": "resolution", "reason": f"resolved:{target}",
+            "closes": target, "state": "resolved", "close_reason": reason_text}
+a = esc_at("outage", 3, label="fleet", severity="critical", id="out-a")
+b = esc_at("outage", 3, label="xo", severity="critical", id="out-b")
+rc, aged = run([a, b, id_close("out-a")])
+check("T1: closing one outage by its id leaves the other outage open", "out-b" in aged and "out-a" not in aged and rc == 1)
+rc, aged = run([a, b, id_close("out-a"), id_close("out-b")])
+check("T2: control - closing both by id clears the gate", not aged and rc == 0)
+rc, aged = run([a, b, id_close("outage")])
+check("T3: a post-cutoff close naming the shared reason closes NEITHER id-bearing row", {"out-a", "out-b"} <= aged and rc == 1)
+rc, aged = run([esc_at("outage", 30, label="fleet", severity="critical", id="old-a"), id_close("outage", ts=PRE_TS)])
+check("T4: history - a pre-cutoff reason close still closes an older id-bearing row", "old-a" not in aged)
+rc, aged = run([esc_at("xo_fault", 3, label="xo", severity="high", id="xf-1"),
+                esc_at("xo_fault", 0.1, label="xo", severity="high", id="xf-2", state="resolved",
+                       close_reason="fixed by #761, verified on origin/main")])
+check("T5: a structured re-file with a DIFFERENT id does not close a same-kind escalation", "xf-1" in aged and rc == 1)
+
+# T6 - the close CLI refuses a shared-reason match on id-bearing rows and accepts the id.
+CLOSE = HERE / "nostromo-escalation-close.py"
+with tempfile.TemporaryDirectory() as d:
+    p6 = pathlib.Path(d) / "escalations.jsonl"
+    p6.write_text(json.dumps(a) + "\n" + json.dumps(b) + "\n")
+    base = [sys.executable, str(CLOSE), "--state", "resolved", "--reason", "fixed by #761, verified", "--file", str(p6)]
+    r1 = subprocess.run(base + ["--match", "outage"], capture_output=True, text=True)
+    r2 = subprocess.run(base + ["--match", "out-a"], capture_output=True, text=True)
+    rows = [json.loads(x) for x in p6.read_text().splitlines() if x.strip()]
+    check("T6: close CLI refuses --match on a shared reason of id-bearing rows (exit 2)", r1.returncode == 2)
+    check("T6: close CLI closes exactly one row by id", r2.returncode == 0 and rows[-1].get("closes") == "out-a" and rows[-1].get("closes_n") == 1)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

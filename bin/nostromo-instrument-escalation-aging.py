@@ -306,7 +306,9 @@ def _ident(row) -> str:
     see. An alarm that fires with an unusable remedy is only marginally better than one
     that cannot fire.
     """
-    return (_s_get(row, "reason") or _s_get(row, "id") or "").strip()
+    # An id-bearing row is named by its id: the reason is a shared enum value ("outage"), and a
+    # remedy of `--match 'outage'` would close every row of that reason (panel wf_bea2ab96-315 C7).
+    return (_s_get(row, "id") or _s_get(row, "reason") or "").strip()
 
 
 def _key(row):
@@ -346,6 +348,12 @@ def _key(row):
 # cutoff still counts. One written after it must say why (close_reason/evidence/note/why),
 # and an undateable one fails closed - it cannot be proven to be history.
 LEGACY_CLOSE_CUTOFF = datetime(2026, 9, 23, 11, 19, 37, tzinfo=timezone.utc)  # 21:19:37 AEST, when C2 was filed
+# A close written at/after this instant closes an id-bearing escalation ONLY by naming its id
+# (adversary panel wf_bea2ab96-315 C7). Before it, a close naming the shared REASON ("outage",
+# "xo_fault") retired every id-bearing row of that reason filed before it, whatever its label,
+# so one close of one outage silently closed every other outage. History is kept: reason-named
+# closes written before the cutoff still count, so nothing already closed re-opens.
+ID_CLOSE_CUTOFF = datetime(2026, 9, 23, 16, 0, 0, tzinfo=timezone.utc)  # 02:00 AEST 2026-09-24
 # After the cutoff, "says why" means at least this many characters — the bar
 # bin/nostromo-escalation-close.py enforces on --reason — for every closure shape, so a one-word
 # or one-letter reason no longer satisfies it (adversary panel wf_c9afd330-240 C0).
@@ -500,7 +508,7 @@ def analyze(path: pathlib.Path):
         # the self-perpetuating close row. A structured close with NO earlier row of its kind
         # is still a born-resolved finding and ages (panel wyuo24d2m guard kept).
         if peer_close_ok(f) and any(
-            g["idx"] < f["idx"]
+            _same_escalation(f, g) and g["idx"] < f["idx"]
             and not (f["ts"] is not None and g["ts"] is not None and f["ts"] < g["ts"])
             for g in groups.get(f["key"], ())
         ):
@@ -533,6 +541,14 @@ def analyze(path: pathlib.Path):
             return len(why) >= MIN_CLOSE_REASON_CHARS
         reason = _s_get(row, "close_reason").strip()
         return bool(reason) if historical else len(reason) >= MIN_CLOSE_REASON_CHARS
+
+    def _same_escalation(a, b):
+        """Two rows of one (label, reason) kind are the SAME escalation unless both carry ids
+        and the ids differ (panel wf_bea2ab96-315 C7). Distinct ids are distinct incidents:
+        one must not supersede, peer-close or absorb the other."""
+        ia = _s_get(a.get("row") or {}, "id").strip().lower()
+        ib = _s_get(b.get("row") or {}, "id").strip().lower()
+        return not (ia and ib and ia != ib)
 
     def peer_close_ok(g):
         """A same-kind row closes its kind only by a STRUCTURED assertion (see _structured_close)
@@ -568,11 +584,18 @@ def analyze(path: pathlib.Path):
                 for field in row:
                     if _is_resolution_field(field) and _truthy(row.get(field)):
                         return "explicit:" + field
-        for later in closures_by_reason.get(f["key"][1], ()):
+        own_id = _s_get(row, "id").strip().lower() if isinstance(row, dict) else ""
+        candidates = [(c, "reason") for c in closures_by_reason.get(f["key"][1], ())]
+        if own_id and own_id != f["key"][1]:
+            candidates += [(c, "id") for c in closures_by_reason.get(own_id, ())]
+        for later, via in candidates:
             if later["idx"] <= f["idx"]:
                 continue
             if not closure_reason_ok(later):
                 continue        # a closure with no reason closes nothing
+            if (own_id and via == "reason" and later["ts"] is not None
+                    and later["ts"] >= ID_CLOSE_CUTOFF):
+                continue        # after the cutoff an id-bearing row closes only by its id
             if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
                 continue
             return "resolution-row"
@@ -591,6 +614,9 @@ def analyze(path: pathlib.Path):
             # A word in prose cannot tell a closure from a description of the problem, so a
             # same-kind peer now closes only by a STRUCTURED assertion: a truthy resolution
             # field, or a close-class `state`/`disposition` (the close CLI's shape).
+            later_id = _s_get(later.get("row") or {}, "id").strip().lower()
+            if own_id and later_id and later_id != own_id:
+                continue        # a different escalation that happens to share label+reason
             if peer_close_ok(later):
                 return "peer-structured"
             if _has_marker(later["text"], CLEAN_VERDICT_MARKERS):
@@ -646,7 +672,12 @@ def analyze(path: pathlib.Path):
         stamps = resolved_reasons.get(_s_get(g["row"], "reason").lower().strip())
         if not stamps:
             return False
-        return any(r_ts is None or g["ts"] is None or r_ts >= g["ts"] for r_ts in stamps)
+        # An id-bearing escalation is not closed by a stand-down that names only the shared
+        # reason once ID_CLOSE_CUTOFF has passed (panel wf_bea2ab96-315 C7).
+        has_id = bool(_s_get(g["row"], "id").strip())
+        return any((r_ts is None or g["ts"] is None or r_ts >= g["ts"])
+                   and not (has_id and r_ts is not None and r_ts >= ID_CLOSE_CUTOFF)
+                   for r_ts in stamps)
 
     findings, n_resolved, n_open_young, n_resolution_rows = [], 0, 0, 0
     n_superseded = 0
@@ -672,6 +703,7 @@ def analyze(path: pathlib.Path):
             g for g in groups.get(f["key"], ())
             if g["idx"] > f["idx"]
             and not (f["ts"] is not None and g["ts"] is not None and g["ts"] < f["ts"])
+            and _same_escalation(f, g)
         ]
         if later_same:
             n_superseded += 1

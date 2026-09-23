@@ -137,6 +137,18 @@ def main():
             print(f"  - {k}")
         sys.exit(1)
 
+    # A reason is a shared enum value ("outage", "xo_fault"): matching it would close every
+    # id-bearing row of that reason at once (adversary panel wf_bea2ab96-315 C7). Rows that carry
+    # an id must be closed one at a time by that id.
+    by_reason_with_id = [(i, r) for i, r in matches
+                         if str(r.get("id") or "").strip()
+                         and str(r.get("id")).strip().lower() != target]
+    if by_reason_with_id:
+        ids = sorted({str(r.get("id")).strip() for _, r in by_reason_with_id})
+        refuse(f"--match {args.match!r} is a shared reason that {len(by_reason_with_id)} "
+               f"id-bearing row(s) carry. Close each by its id instead: "
+               + ", ".join(ids[:20]))
+
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     closure = {
         "ts": now,
