@@ -168,7 +168,7 @@ def assert_data_face(url):
         served = False
         for b in srcs:
             for u in re.findall(r"url\(\s*['\"]?([^'\")]+)", b):
-                path = u if u.startswith("/") else "/" + u.lstrip("./")
+                path = u if u.startswith("/") else "/" + (u[2:] if u.startswith("./") else u)
                 if fetch(url, path) is not None:
                     served = True
         (shipped if served else unshipped).append(face)

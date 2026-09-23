@@ -240,11 +240,22 @@ def _build_index() -> tuple:
     return _INDEX_CACHE
 
 
+def _strip_path_prefix(token: str) -> str:
+    """Drop leading "./" and "/" prefixes only. The old `.lstrip("./")` removed EVERY leading
+    '.' and '/' character, so a dot-prefixed repo path lost its dot: `.mcp.json` became
+    `mcp.json` (absent everywhere) and `.nostromo-review-agent/commands/tick.md` became `claude/...`, and a
+    genuinely backed close read as names-absent-file (panel wf_81328085-274)."""
+    token = token.strip()
+    while token.startswith("./") or token.startswith("/"):
+        token = token[2:] if token.startswith("./") else token[1:]
+    return token
+
+
 def _file_present(token: str) -> bool:
     """Does a file with this token EXIST — by exact relative path, or by basename anywhere?
     Used only for MESSAGING (distinguishing 'names an absent file' from 'names a present file
     that is not git-backed'). Backing a fix-claim uses _file_backs, which is stricter (#3)."""
-    token = token.strip().lstrip("./")
+    token = _strip_path_prefix(token)
     if not token:
         return False
     exact, base, _paths = _build_index()
@@ -289,7 +300,7 @@ def _file_backs(token: str) -> bool:
     basename is NOT proof (the old basename-anywhere test let a coincidental same-name file count).
     Backing requires EITHER an exact relative-path match (the close named the actual path), OR a
     basename match whose resolved file was actually MODIFIED in git within the window."""
-    token = token.strip().lstrip("./")
+    token = _strip_path_prefix(token)
     if not token:
         return False
     exact, base, base_to_paths = _build_index()

@@ -202,7 +202,21 @@ def main() -> None:
         _cfg = json.load(
             open(os.path.join(root, "reports/orchestrator/floor-config.json"))
         )
-        _ed = _cfg.get("execution_repo_dir")
+        # Accept both spellings: handovers write `execution_repo_path`, while this gate
+        # originally read only `execution_repo_dir`, so the key never matched and the
+        # branch was dead (panel wf_81328085-274). A repo already listed in
+        # `also_audit_repos` is audited there with its own branch_include filter, so it
+        # is NOT also made the primary subject here, where no filter would apply and
+        # every contributor's branch in a shared repo would be reported.
+        _ed = _cfg.get("execution_repo_dir") or _cfg.get("execution_repo_path")
+        _also = {
+            os.path.realpath(str(a.get("path", "")))
+            for a in (_cfg.get("also_audit_repos") or [])
+            if isinstance(a, dict) and a.get("path")
+        }
+        if _ed and os.path.realpath(_ed) in _also:
+            audit_note = f"controller repo (default); execution repo {_ed} audited via also_audit_repos"
+            _ed = None
         if _ed and os.path.isdir(os.path.join(_ed, ".git")):
             audit_dir, audit_note = _ed, f"execution repo {_ed}"
             pr_author = _cfg.get("execution_pr_author") or None

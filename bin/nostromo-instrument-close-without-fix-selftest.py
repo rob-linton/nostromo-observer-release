@@ -241,6 +241,19 @@ rc, v, _ = run([esc("sup-d"), close("sup-d", "FIXED it, nothing cited", ts=EARLI
 check("SUP-GREEN: a LATER BACKED close on the same finding discharges the earlier unbacked one",
       "sup-d" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
+# --- DOT-PATH GREEN (panel wf_81328085-274, 1450-panel-findings-dropped): a close naming a
+# dot-prefixed repo file must resolve that EXACT file. The old `.lstrip("./")` stripped every
+# leading '.' and '/' character, so `.mcp.json` became `mcp.json` (absent everywhere) and a
+# genuinely backed close read as names-absent-file; `.nostromo-review-agent/...` became `claude/...`.
+DOT_FILE = ".mcp.json"
+assert (HERE.parent / DOT_FILE).is_file(), f"dot-path fixture {DOT_FILE} missing from the repo root"
+rc, v, _ = run([esc("dot-a"), close("dot-a", f"REAL FIX LANDED: edited {DOT_FILE} to close it")])
+check("DOT-GREEN-1: fix-claim naming a dot-prefixed existing file is NOT flagged (backed)",
+      "dot-a" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
+rc, v, _ = run([esc("dot-b"), close("dot-b", f"REAL FIX LANDED: edited ./{DOT_FILE} to close it")])
+check("DOT-GREEN-2: a leading './' is still stripped (./.mcp.json resolves to .mcp.json)",
+      "dot-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

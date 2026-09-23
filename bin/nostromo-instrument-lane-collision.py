@@ -263,7 +263,11 @@ def _norm_path(value) -> str:
     m = re.match(r"^/.*?/src/[^/]+/(.+)$", s)
     if m:
         s = m.group(1)
-    return s.lstrip("./") or s
+    # Strip leading "./" and "/" prefixes only. `.lstrip("./")` removed every leading '.'
+    # too, turning `.github/...` into `github/...` so dot-dir paths never compared equal.
+    while s.startswith("./") or s.startswith("/"):
+        s = s[2:] if s.startswith("./") else s[1:]
+    return s
 
 
 def collect_live(log_path, window_min):
