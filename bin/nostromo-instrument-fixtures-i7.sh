@@ -11,9 +11,15 @@ fi
 #      ("...so 'wait for CI green' is a vacuous instruction...")
 #   B  and does NOT fire on a genuine "tests green" claim
 #      (over-suppressing a real claim is worse than the odd false positive)
-#   C  a receipt with NO exit_code but an explicit CORROBORATED verdict LINKS
-#      (the real #343 receipt shape — requiring exit_code rejected it)
-#   D  a receipt whose stated verdict is REFUTED does NOT corroborate
+#   C  a HAND-TYPED receipt (no written_by) does NOT corroborate, whatever its
+#      exit_code or verdict says (panel wf_aba10f2a-2e0 L2F1, 2026-09-23: a typed
+#      exit_code 0 discharged #7905 while the real run was rc=1). This arm used to
+#      assert the opposite for the verdict-only #343 shape; that trust is removed.
+#   C2 a MEASURED receipt (written by bin/nostromo-rerun-receipt.sh, exit 0) LINKS
+#   D  a measured receipt with a non-zero exit does NOT corroborate
+#   G  the #7905 shape: typed exit_code 0 + prose "1 failed-to-load" -> FAIL
+#   H  measured but self / oracle-mismatch -> FAIL
+#   W  SEAM: the wrapper's REAL output is accepted (true -> PASS, false -> FAIL)
 #
 # Exits non-zero if any direction breaks. Run it, don't trust it.
 set -uo pipefail
@@ -68,21 +74,63 @@ d=json.load(open('$OUT/claim-vs-rerun.json'))
 print('yes' if any('tests green' in str(f.get('claim','')) for f in d.get('findings',[])) else 'no')")
 check "B genuine 'tests green' survived suppression" "$kept" "yes"
 
-# ---- C: receipt with NO exit_code + CORROBORATED verdict must LINK -----------
+# ---- C: a HAND-TYPED receipt must NOT corroborate (no written_by) -----------
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
 {"ts":"$LATER","claim_ref":"#999","rerun_by":"w1 (not the author)","independent":true,"verdict":"CORROBORATED AND EXCEEDED","measured":"total 519, pass 517, hard_failures 3"}
+{"ts":"$LATER","claim_ref":"#999","rerun_by":"w1","exit_code":0,"verdict":"CORROBORATED"}
 EOF
 rc=$(run_i7)
-check "C exit (receipt links -> PASS)"                 "$rc" "0"
-check "C findings == 0"                                "$(field finding_count)" "0"
+check "C exit (hand-typed receipts -> FAIL)"           "$rc" "1"
+check "C findings == 1"                                "$(field finding_count)" "1"
+grep -q "unmeasured receipt" "$OUT/run.log" \
+  && printf '  ok   %-52s %s\n' "C hand-typed receipts are REPORTED" "unmeasured" \
+  || { printf '  FAIL %-52s\n' "C hand-typed receipts were silently dropped"; fails=$((fails+1)); }
 
-# ---- D: a REFUTED verdict must NOT corroborate -------------------------------
+# ---- C2: a MEASURED receipt (the wrapper's shape) LINKS ----------------------
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"#999","rerun_by":"w1","independent":true,"verdict":"REFUTED — could not reproduce","measured":"total 519, pass 400"}
+{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test","exit_code":0,"by":"xo","claimed_by":"w9","independence":"reproduced","oracle_mismatch":false,"written_by":"bin/nostromo-rerun-receipt.sh"}
 EOF
 rc=$(run_i7)
-check "D exit (refuted receipt -> FAIL)"               "$rc" "1"
+check "C2 exit (measured receipt links -> PASS)"       "$rc" "0"
+check "C2 findings == 0"                               "$(field finding_count)" "0"
+
+# ---- D: a measured NON-ZERO exit must NOT corroborate -----------------------
+cat > "$WORK/instruments/reruns.jsonl" <<EOF
+{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test","exit_code":1,"by":"xo","claimed_by":"w9","independence":"reproduced","oracle_mismatch":false,"written_by":"bin/nostromo-rerun-receipt.sh"}
+EOF
+rc=$(run_i7)
+check "D exit (measured exit 1 -> FAIL)"               "$rc" "1"
 check "D findings == 1"                                "$(field finding_count)" "1"
+
+# ---- G: the #7905 shape — typed exit_code 0 over a run that was rc=1 ---------
+cat > "$WORK/instruments/reruns.jsonl" <<EOF
+{"ts":"$LATER","exit_code":0,"claim_ref":"#999 db8b6568d","rerun":"XO re-ran the 10 test files: 149 passed, 1 failed-to-load = three_act_zero_leak_mcp_test.dart. Claim corroborated."}
+EOF
+rc=$(run_i7)
+check "G exit (typed exit_code 0 over a red run -> FAIL)" "$rc" "1"
+
+# ---- H: measured, but self-receipt / oracle mismatch -> FAIL ----------------
+cat > "$WORK/instruments/reruns.jsonl" <<EOF
+{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test","exit_code":0,"by":"w9","claimed_by":"w9","independence":"self","oracle_mismatch":false,"written_by":"bin/nostromo-rerun-receipt.sh"}
+{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test -p x","exit_code":0,"by":"xo","claimed_by":"w9","independence":"reproduced","claimed_cmd":"cargo test --workspace","oracle_mismatch":true,"written_by":"bin/nostromo-rerun-receipt.sh"}
+EOF
+rc=$(run_i7)
+check "H exit (self + oracle-mismatch -> FAIL)"        "$rc" "1"
+
+# ---- W: SEAM — the wrapper's REAL output must be what the gate accepts -------
+# Every arm above hand-writes the wrapper's shape; only this one proves the two
+# files agree. Run the actual script against a passing and a failing command.
+: > "$WORK/instruments/reruns.jsonl"
+sleep 1
+NOSTROMO_RERUN_LOG="$WORK/instruments/reruns.jsonl" bash "$HERE/nostromo-rerun-receipt.sh" \
+  --claim-ref '#999' --by xo --claimed-by w9 -- true >/dev/null 2>&1
+rc=$(run_i7)
+check "W wrapper-written receipt, cmd exit 0 -> PASS"  "$rc" "0"
+: > "$WORK/instruments/reruns.jsonl"
+NOSTROMO_RERUN_LOG="$WORK/instruments/reruns.jsonl" bash "$HERE/nostromo-rerun-receipt.sh" \
+  --claim-ref '#999' --by xo --claimed-by w9 -- false >/dev/null 2>&1
+rc=$(run_i7)
+check "W wrapper-written receipt, cmd exit 1 -> FAIL"  "$rc" "1"
 
 echo
 
@@ -107,8 +155,8 @@ json.dump([pr(402, "19/19 pass"), pr(447, "13/13 green"), pr(453, "21 passed, 0 
 PYEOF
 : > "$WORK/orchestrator-2026-09-06.jsonl"
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"402 (1faab7c) — I1 and I3 given a subject they can fail on","rerun_by":"controller","verdict":"CORROBORATED","exit_code":0}
-{"ts":"$LATER","claim":"PR #447 — the whole docking path rehearses green, 13/13: mint -> browser decode -> dock","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0}
+{"ts":"$LATER","claim_ref":"402 (1faab7c) — I1 and I3 given a subject they can fail on","rerun_by":"controller","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh"}
+{"ts":"$LATER","claim":"PR #447 — the whole docking path rehearses green, 13/13: mint -> browser decode -> dock","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh"}
 EOF
 rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
 orph=$(grep -c "orphan receipt" "$OUT/run.log" || true)
@@ -121,7 +169,7 @@ check "E prose claim_ref ('402 (1faab7c) - ...') is NOT an orphan" "$orph" "0"
 # claim_ref carries a commit and no PR number is a real shape, and this is the
 # only arm that fails when the harvest is dropped.
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"sha abc0000000000000000000000000000000000447 — rebuilt at HEAD and re-ran","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0}
+{"ts":"$LATER","claim_ref":"sha abc0000000000000000000000000000000000447 — rebuilt at HEAD and re-ran","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh"}
 EOF
 rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
 gone=$("$PY" -c "
@@ -135,7 +183,7 @@ check "E2 a claim_ref naming only a SHA binds" "$gone" "yes"
 # were harvested this would discharge #447, which nobody re-ran. Measured on the
 # live corpus, harvesting commentary would have produced four such false binds.
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"453","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"note":"supersedes the approach in #447","verdict_detail":"see #447 for context"}
+{"ts":"$LATER","claim_ref":"453","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh","note":"supersedes the approach in #447","verdict_detail":"see #447 for context"}
 EOF
 rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
 still=$("$PY" -c "
@@ -144,5 +192,5 @@ d=json.load(open('$OUT/claim-vs-rerun.json'))
 print('yes' if any('447' in str(f.get('claim','')) for f in d.get('findings',[])) else 'no')")
 check "F #447 still lacks a re-run (a passing citation binds nothing)" "$still" "yes"
 
-if [ "$fails" -eq 0 ]; then echo "I7 FIXTURES PASSED (4 directions)"; exit 0; fi
+if [ "$fails" -eq 0 ]; then echo "I7 FIXTURES PASSED"; exit 0; fi
 echo "I7 FIXTURES FAILED: $fails"; exit 1
