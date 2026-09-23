@@ -490,9 +490,20 @@ def analyze(path: pathlib.Path):
             for g in facts
         )
         if paired:
-            resolved_reasons[target] = f["ts_raw"]
+            # Keep EVERY resolution's time, not just "this reason was once resolved". The old
+            # form (`resolved_reasons[target] = ts_raw`, then a bare `reason in resolved_reasons`)
+            # ignored ordering, so one old stand-down silently closed every LATER re-file of the
+            # same reason forever — a recurrence could never age (panel wf_2095d21d-bd5 C3).
+            resolved_reasons.setdefault(target, []).append(f["ts"])
         else:
             orphan_resolutions.append(target)
+
+    def resolved_by_standdown(g) -> bool:
+        """True iff a paired stand-down row for g's reason is NOT older than g itself."""
+        stamps = resolved_reasons.get(_s_get(g["row"], "reason").lower().strip())
+        if not stamps:
+            return False
+        return any(r_ts is None or g["ts"] is None or r_ts >= g["ts"] for r_ts in stamps)
 
     findings, n_resolved, n_open_young, n_resolution_rows = [], 0, 0, 0
     n_superseded = 0
@@ -502,7 +513,7 @@ def analyze(path: pathlib.Path):
         if is_closure_row(f):
             n_resolution_rows += 1
             continue  # never age a closure marker, whatever label it carries
-        if _s_get(f["row"], "reason").lower().strip() in resolved_reasons:
+        if resolved_by_standdown(f):
             n_resolved += 1
             continue
         if resolution_of(f) is not None:
@@ -523,15 +534,33 @@ def analyze(path: pathlib.Path):
             n_superseded += 1
             continue
 
-        age_h = f["age_h"]
-        if age_h is None:
-            continue  # undateable: cannot prove it is past threshold; counted below
+        # AGE THE OPEN STREAK, NOT THE LATEST RE-FILE. f is the newest open instance of its
+        # kind; every earlier instance that is still unresolved belongs to the SAME open
+        # condition. Ageing f from its own ts meant a condition re-filed each tick never
+        # aged at all — the forcing function reset itself (panel wf_2095d21d-bd5 C3). An
+        # instance closed in between is excluded, so a genuine re-occurrence after a close
+        # still starts a fresh clock.
+        streak = [
+            g for g in groups.get(f["key"], ())
+            if g["idx"] <= f["idx"]
+            and not is_closure_row(g)
+            and not resolved_by_standdown(g)
+            and resolution_of(g) is None
+        ] or [f]
+        streak_ages = [g["age_h"] for g in streak if g["age_h"] is not None]
+        age_h = max(streak_ages) if streak_ages else None
+        opened = min((g for g in streak if g["ts"] is not None), key=lambda g: g["ts"], default=f)
         thr_h = _sev_threshold(f["row"], hours)
-        if age_h <= thr_h:
+        if age_h is not None and age_h <= thr_h:
             n_open_young += 1
             continue
+        # age_h None = an OPEN escalation with no parseable ts anywhere in its streak. It
+        # cannot be proven young, so it is reported (fail closed) instead of being skipped
+        # as it was — an undateable row used to vanish under a PASS whenever other rows
+        # were dated (panel wf_2095d21d-bd5 C3).
         findings.append({
-            "ts": f["ts_raw"] or "(no ts)",
+            "ts": opened["ts_raw"] or f["ts_raw"] or "(no ts — undateable, reported fail-closed)",
+            "instances": len(streak),
             "severity": _severity(f["row"]) or "(none)",
             "threshold_h": round(thr_h, 2),
             # `id` for the finding shape, so the operator sees WHICH finding is aging
@@ -540,7 +569,7 @@ def analyze(path: pathlib.Path):
             # probes to decide whether the reader can key an id-shaped row at all.
             "label": _s_get(f["row"], "label") or _s_get(f["row"], "id") or "(no label)",
             "reason": _s_get(f["row"], "reason") or "(no reason)",
-            "age_h": round(age_h, 1),
+            "age_h": None if age_h is None else round(age_h, 1),
             "excerpt": _s_get(f["row"], "screen_excerpt")[:120],
             # The exact command, in the finding itself. A protocol that depends on
             # every author remembering a field name has the defect built in: the
@@ -554,7 +583,8 @@ def analyze(path: pathlib.Path):
             ),
         })
 
-    findings.sort(key=lambda d: d.get("age_h") or 0.0, reverse=True)
+    # Undateable findings first (unknown age is treated as the worst case), then oldest first.
+    findings.sort(key=lambda d: (d.get("age_h") is None, d.get("age_h") or 0.0), reverse=True)
     undated = len(facts) - len(dated)
     return {
         "checked": checked,
@@ -594,6 +624,7 @@ def main() -> None:
     tail = f"; {result['undated']} undateable" if result["undated"] else ""
     if findings:
         oldest = findings[0].get("age_h")
+        oldest = "undateable" if oldest is None else oldest
         uniq: list = []
         for f in findings:
             name = f"{f['label']}/{f['reason']}"

@@ -87,6 +87,47 @@ check("F: operator_gated disposition closes (on-record operator deferral)", "cor
 rc, aged = run([esc("grault"), resolution("grault", "resolved")])
 check("G: ref wins over the resolved_by authorship field", "grault" not in aged)
 
+# --- Re-file / undateable cases (adversary panel wf_2095d21d-bd5 C3, 2026-09-23) ------------
+# Only the NEWEST open row of a (label, reason) kind is aged; before this fix it was aged
+# from ITS OWN ts, so re-filing an unresolved condition every tick reset the clock forever.
+
+
+def esc_at(reason, hours_ago, label="w1", **extra):
+    ts = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
+    return {"ts": ts, "pane_id": "p", "label": label, "reason": reason, "screen_excerpt": "x", **extra}
+
+
+# H — re-filing does NOT reset the clock: first filed 48h ago, re-filed 10 min ago → still aged.
+rc, aged = run([esc_at("refiled", 48), esc_at("refiled", 0.17)])
+check("H: a condition re-filed 10 min ago but first filed 48h ago still ages (streak start)",
+      "refiled" in aged and rc == 1)
+
+# I — a re-file AFTER a close reopens the condition (the stand-down pairing ignored ordering,
+#     so one old `resolved:<reason>` row silently closed every later re-file of that reason).
+rc, aged = run([esc_at("reopened", 50),
+                {"ts": (datetime.now(timezone.utc) - timedelta(hours=49)).isoformat(),
+                 "label": "resolution", "reason": "resolved:reopened"},
+                esc_at("reopened", 30)])
+check("I: a re-file after its stand-down reopens and ages from the re-file", "reopened" in aged)
+
+# J — an OPEN row with no parseable ts cannot be proven young → it is a finding (fail closed),
+#     not silently skipped; a dated row is present so the file is not vacuous.
+rc, aged = run([esc_at("dated_young", 0.1),
+                {"pane_id": "p", "label": "w1", "reason": "undateable_open", "screen_excerpt": "x"}])
+check("J: an open undateable escalation is reported, never silently passed", "undateable_open" in aged)
+
+# K — control (the fix must not over-age): a streak whose FIRST instance is young stays young.
+rc, aged = run([esc_at("young_streak", 0.3), esc_at("young_streak", 0.05)])
+check("K: a young streak (first filed 18 min ago) is not aged", "young_streak" not in aged)
+
+# L — control: a streak CLOSED in between restarts from the re-file (only the post-close part counts).
+rc, aged = run([esc_at("closed_then_young", 50),
+                {"ts": (datetime.now(timezone.utc) - timedelta(hours=49)).isoformat(),
+                 "label": "resolution", "reason": "resolved:closed_then_young"},
+                esc_at("closed_then_young", 0.2)])
+check("L: a re-file 12 min after an old close is young (the closed streak does not count)",
+      "closed_then_young" not in aged)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
