@@ -137,6 +137,14 @@ def main() -> None:
         lib.vacuous(
             ident=IDENT, slug=SLUG, reason=f"{log.name} has no rows", inputs=inputs
         )
+    # The window is 24 h, not "since local midnight" (panel wf_8b4b380d-fc0 C3): the previous
+    # log's rows inside the window still count, so a violation does not vanish at midnight.
+    # The newest log alone still decides VACUOUS above.
+    _win_h = max(1, lib.env_int("NOSTROMO_CATVOCAB_WINDOW_H", 24))
+    _cut = datetime.now(timezone.utc).timestamp() - _win_h * 3600.0
+    for _older in sorted(p for p in reports.glob("orchestrator-*.jsonl")
+                         if p.is_file() and p != log and p.stat().st_mtime >= _cut):
+        rows = (lib.read_jsonl(_older) or []) + rows
 
     known, vocab_err = lib.tick_categories()  # ----------------------------- V3
     contract_vocabs, contract_fields, contract_err = lib.tick_row_contract()

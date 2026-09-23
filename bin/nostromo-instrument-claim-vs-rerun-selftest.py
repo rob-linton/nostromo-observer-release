@@ -302,6 +302,30 @@ check("C1 claimant unknown: a lane's own receipt does NOT count",
       _ok(_claim(["test"]), [_rcpt("bash scripts/check-x-selftest.sh", by="sampleproject6")]), False)
 check("C1 a generic claim is not cleared by a trivial command", _ok(_claim(["generic"]), [_rcpt("true")]), False)
 
+# 15. C7 (adversary panel wf_8b4b380d-fc0): the fleet's everyday green idioms register as claims,
+#     and their red counterparts do not.
+def _ph(t): return m._matched_phrase(t.lower())[0]
+check("C7 cargo's own summary 'test result: ok. 42 passed; 0 failed' is a claim",
+      bool(_ph("test result: ok. 42 passed; 0 failed; 0 ignored")), True)
+check("C7 '109 tests passed across 4 suites' is a claim", bool(_ph("109 tests passed across 4 suites")), True)
+check("C7 '5 tests passed, 2 failed' is NOT a green claim", _ph("5 tests passed, 2 failed"), None)
+check("C7 'both halves GREEN' is a claim", bool(_ph("the proof: both halves GREEN at HEAD")), True)
+check("C7 'VEC_EXIT=0' is a claim", bool(_ph("merge it: VEC_EXIT=0 on the rebased tree")), True)
+check("C7 'VEC_LIB_EXIT=0 API_EXIT=101' (mixed) is NOT a green claim",
+      _ph("its log reports VEC_LIB_EXIT=0 API_EXIT=101 (an api suite red)"), None)
+
+# 16. C3 (adversary panel wf_8b4b380d-fc0): the decision-log window is 24 h, not "since midnight".
+import time as _time
+with _tf.TemporaryDirectory() as _d:
+    _dp = __import__("pathlib").Path(_d)
+    _new = _dp / "orchestrator-2026-09-24.jsonl"; _new.write_text("{}\n")
+    _yday = _dp / "orchestrator-2026-09-23.jsonl"; _yday.write_text("{}\n")
+    _old = _dp / "orchestrator-2026-09-20.jsonl"; _old.write_text("{}\n")
+    _os.utime(_old, (_time.time() - 4 * 86400, _time.time() - 4 * 86400))
+    _got = [p.name for p in m._older_claim_logs(_dp, _new, 24)]
+check("C3 yesterday's log (touched inside the window) is read too; a 4-day-old one is not",
+      _got, ["orchestrator-2026-09-23.jsonl"])
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))

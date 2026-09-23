@@ -278,7 +278,7 @@ RX_RATIO = re.compile(r"\b(\d+)\s*/\s*\1\s+(?:[a-z][\w-]*\s+)?(?:pass\w*|green)\
 # Measured 2026-09-07: only 1 of 12 merged PRs matched the phrase list above,
 # while this shape appears throughout. A non-zero failed count is NOT a green
 # claim — it is an honest red report — so the zero is part of the pattern.
-RX_PASSFAIL = re.compile(r"\b(\d+)\s+passed\s*[,/]\s*0+\s+failed\b", re.I)
+RX_PASSFAIL = re.compile(r"\b(\d+)\s+passed\s*[,/;]\s*0+\s+failed\b", re.I)  # ';' is cargo's own separator (panel wf_8b4b380d-fc0 C7)
 # "`shellcheck -S warning` clean", "shellcheck clean" — the tool name and the
 # verdict separated by markup the phrase list cannot span.
 RX_TOOL_CLEAN = re.compile(r"\b(shellcheck|clippy|cargo fmt|flutter analyze)\b[^.\n]{0,40}\bclean\b", re.I)
@@ -303,9 +303,31 @@ RX_TESTS_ZERO_FAIL = re.compile(
 RX_FLUTTER_GREEN = re.compile(
     r"(?:\bgreen\b[\s:*_]{0,6}\+\d+|\+\d+(?:\s+~\d+)?\s*:\s*all\s+tests\s+passed)"
     r"(?:\s+~\d+)?(?!\d|\s+~?\d*\s*-[1-9])", re.I)
+# More idioms the fleet uses for a green result (adversary panel wf_8b4b380d-fc0 C7: only 2 of 131
+# decision rows on 2026-09-23 registered a claim; "109 tests passed across 4 suites" and a merge
+# authorised on "VEC_EXIT=0" registered none).
+#   "109 tests passed" — but not "5 tests passed, 2 failed", which is an honest red report.
+RX_N_TESTS_PASSED = re.compile(r"\b\d+\s+tests?\s+passed\b(?![^.\n]{0,30}\b[1-9]\d*\s+fail)", re.I)
+#   "both halves GREEN"
+RX_BOTH_HALVES = re.compile(r"\bboth[- ]halves\s+(?:are\s+|now\s+)?green\b", re.I)
+#   a harness's exit marker: "VEC_EXIT=0". Only when NO other exit marker in the same text is
+#   non-zero — "VEC_LIB_EXIT=0 API_EXIT=101" is a red report (see _exit_zero_is_mixed).
+RX_EXIT_ZERO = re.compile(r"\b[a-z][a-z0-9_]*_exit\s*=\s*0\b", re.I)
+_RX_EXIT_NONZERO = re.compile(r"\b[a-z][a-z0-9_]*_exit\s*=\s*[1-9]", re.I)
+
+
+def _exit_zero_is_mixed(rx, text_lower: str) -> bool:
+    return rx is RX_EXIT_ZERO and bool(_RX_EXIT_NONZERO.search(text_lower))
+
+
+_CLAIM_RXS = None  # set below, once every pattern is defined
+
+
 RX_SHA = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 RX_PR = re.compile(r"(?:#|\bpr\s*#?\s*)(\d{1,6})\b", re.I)
 RX_WS = re.compile(r"\s+")
+_CLAIM_RXS = (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS, RX_ALL_TESTS,
+              RX_TESTS_ZERO_FAIL, RX_FLUTTER_GREEN, RX_N_TESTS_PASSED, RX_BOTH_HALVES, RX_EXIT_ZERO)
 # A bare number in the FIRST position of `claim_ref` (see _receipt_refs).
 RX_LEAD_NUM = re.compile(r"^#?(\d{1,6})\b")
 
@@ -463,8 +485,9 @@ def _matched_phrase(text_lower: str):
                 return phrase, None          # a genuine, unquoted assertion
             suppressed = suppressed or (phrase, why)
             start = text_lower.find(needle, start + 1)
-    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS,
-               RX_ALL_TESTS, RX_TESTS_ZERO_FAIL, RX_FLUTTER_GREEN):
+    for rx in _CLAIM_RXS:
+        if _exit_zero_is_mixed(rx, text_lower):
+            continue
         for m in rx.finditer(text_lower):
             why = _suppression(text_lower, m.start(), m.end())
             if why is None:
@@ -495,8 +518,9 @@ def _all_claim_phrases(text_lower: str) -> list:
                     out.append((start, phrase))
                 break
             start = text_lower.find(phrase, start + 1)
-    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS,
-               RX_ALL_TESTS, RX_TESTS_ZERO_FAIL, RX_FLUTTER_GREEN):
+    for rx in _CLAIM_RXS:
+        if _exit_zero_is_mixed(rx, text_lower):
+            continue
         for m in rx.finditer(text_lower):
             if _suppression(text_lower, m.start(), m.end()) is None:
                 ph = m.group(0).strip()
@@ -1000,6 +1024,22 @@ def _newest_claim_log(reports: pathlib.Path):
     return sorted(cands, key=key)[-1]
 
 
+def _older_claim_logs(reports: pathlib.Path, newest, window_h: float) -> list:
+    """Every orchestrator-*.jsonl other than `newest` modified within the window, oldest first."""
+    cutoff = datetime.now(timezone.utc).timestamp() - window_h * 3600.0
+    out = []
+    try:
+        for p in reports.glob("orchestrator-*.jsonl"):
+            try:
+                if p.is_file() and p != newest and p.stat().st_mtime >= cutoff:
+                    out.append(p)
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return sorted(out, key=lambda p: p.name)
+
+
 def main() -> None:
     reports = lib.reports_dir()
     window_h = lib.env_int("NOSTROMO_CLAIM_WINDOW_H", 24)
@@ -1021,6 +1061,12 @@ def main() -> None:
         )
 
     rows = lib.read_jsonl(claim_log)
+    # The window is 24 h, not "since local midnight" (panel wf_8b4b380d-fc0 C3): also read every
+    # OLDER decision log touched inside the window, so yesterday's claims stay in view until
+    # they are really out of it. The ts cutoff below still decides which rows count.
+    if rows is not None:
+        for older in _older_claim_logs(reports, claim_log, window_h):
+            rows = (lib.read_jsonl(older) or []) + rows
     if rows is None:
         lib.vacuous(
             ident=IDENT,
