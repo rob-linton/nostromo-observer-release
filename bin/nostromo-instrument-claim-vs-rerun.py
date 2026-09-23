@@ -635,6 +635,49 @@ def _receipt_refs(r: dict) -> list:
     return out
 
 
+def _also_audit_repos() -> list:
+    """[(owner/name, short tag, compiled include)] for floor-config `also_audit_repos`.
+
+    The claim side used to query ONLY `execution_repo`, so a plan whose lanes ship to a second
+    repo (here Lane C's ExampleOrg/sampleproject) had every green claim on that repo unexamined
+    (adversary panel wf_38331e09-051 C4). unmerged-work already audits these repos, each with
+    its own `branch_include`; this reads the same list. An entry with NO `branch_include` is
+    skipped with a note: that repo is shared with other programmes, and unfiltered it would
+    flag PRs this plan can never action. `NOSTROMO_I7_ALSO_AUDIT=0` disables the extra repos."""
+    if os.environ.get("NOSTROMO_I7_ALSO_AUDIT", "1").strip() in ("0", "false", "no", "off"):
+        return []
+    try:
+        cfg = json.loads((lib.reports_dir() / "floor-config.json").read_text())
+    except Exception:
+        return []
+    out = []
+    for a in cfg.get("also_audit_repos") or []:
+        d = a.get("dir") if isinstance(a, dict) else a
+        pat = a.get("branch_include") if isinstance(a, dict) else None
+        if not d or not pat:
+            print(f"    NOTE: also_audit_repos entry {d!r} has no branch_include - not audited for claims")
+            continue
+        try:
+            url = subprocess.run(["git", "-C", str(d), "config", "--get", "remote.origin.url"],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+        except Exception:
+            url = ""
+        m = re.search(r"github\.com[:/]+([^/]+/[^/]+?)(?:\.git)?/?$", url)
+        if not m:
+            print(f"    NOTE: cannot resolve a GitHub repo for {d!r} - not audited for claims")
+            continue
+        slug = m.group(1)
+        if slug.lower() == str(EXEC_REPO).lower():
+            continue
+        try:
+            rx = re.compile(pat, re.I)
+        except Exception as e:  # noqa: BLE001
+            print(f"    WARN: branch_include for {slug} is not a valid regex ({e}) - not audited")
+            continue
+        out.append((slug, slug.split("/")[-1].lower(), rx))
+    return out
+
+
 def _pr_claims(now, window_h: float) -> tuple:
     """INPUT A2 — merged PRs whose body asserts green.
 
@@ -656,6 +699,7 @@ def _pr_claims(now, window_h: float) -> tuple:
     # like they were covered. An explicit empty array is a legitimate fixture
     # ("no PRs"), which is why this is a path and not a boolean: a boolean would
     # make "no claims" and "did not ask" identical again.
+    _STATS["pr_excluded_other_plan"] = 0
     fixture = os.environ.get("NOSTROMO_I7_PR_JSON")
     if fixture:
         try:
@@ -675,11 +719,28 @@ def _pr_claims(now, window_h: float) -> tuple:
         return [], f"gh output unparseable: {e}"
     # A result that FILLS the limit may be truncated: say so, never let a clipped window
     # read as "no more claims" (the old fixed --limit 80 silently covered ~21 h of 24).
+    notes = []
     if isinstance(prs, list) and len(prs) >= _PR_FETCH_LIMIT:
-        claims, _ = _pr_claims_from(prs, now, window_h)
-        return claims, (f"merged-PR fetch hit its {_PR_FETCH_LIMIT}-PR limit, so the "
-                        f"{window_h}h window may be TRUNCATED")
-    return _pr_claims_from(prs, now, window_h)
+        notes.append(f"merged-PR fetch hit its {_PR_FETCH_LIMIT}-PR limit, so the "
+                     f"{window_h}h window may be TRUNCATED")
+    claims, _ = _pr_claims_from(prs, now, window_h)
+    # The plan's OTHER repos (floor-config also_audit_repos), each with its own allowlist.
+    for slug, tag, rx in _also_audit_repos():
+        try:
+            o2 = subprocess.run(_pr_fetch_argv(now, window_h, slug), capture_output=True,
+                                text=True, timeout=120)
+            if o2.returncode != 0:
+                notes.append(f"{slug}: gh exited {o2.returncode}: {(o2.stderr or '').strip()[:120]}")
+                continue
+            prs2 = json.loads(o2.stdout or "[]")
+        except Exception as e:  # noqa: BLE001 - reported, never swallowed
+            notes.append(f"{slug}: PR fetch failed: {e}")
+            continue
+        if isinstance(prs2, list) and len(prs2) >= _PR_FETCH_LIMIT:
+            notes.append(f"{slug}: merged-PR fetch hit its {_PR_FETCH_LIMIT}-PR limit (TRUNCATED)")
+        more, _ = _pr_claims_from(prs2, now, window_h, include_rx=rx, repo_tag=tag)
+        claims.extend(more)
+    return claims, ("; ".join(notes) or None)
 
 
 # The merged-PR fetch must cover the WHOLE claim window. It used to be a fixed
@@ -691,16 +752,16 @@ def _pr_claims(now, window_h: float) -> tuple:
 _PR_FETCH_LIMIT = 1000
 
 
-def _pr_fetch_argv(now, window_h: float) -> list:
+def _pr_fetch_argv(now, window_h: float, repo: str = None) -> list:
     from datetime import timedelta
     start = (now.astimezone(timezone.utc) - timedelta(hours=float(window_h) + 1.0))
-    return ["gh", "pr", "list", "-R", EXEC_REPO, "--state", "merged",
+    return ["gh", "pr", "list", "-R", repo or EXEC_REPO, "--state", "merged",
             "--search", "merged:>=" + start.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "--limit", str(_PR_FETCH_LIMIT),
             "--json", "number,title,body,mergedAt,mergeCommit,headRefName,statusCheckRollup"]
 
 
-def _pr_claims_from(prs, now, window_h: float) -> tuple:
+def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str = "") -> tuple:
     """Build claims from an already-parsed merged-PR list.
 
     Split out so the network path and the fixture path share ONE
@@ -709,8 +770,8 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
     """
     claims = []
     cutoff_min = window_h * 60.0
-    include_rx = _branch_include_rx()
-    _STATS["pr_excluded_other_plan"] = 0
+    if include_rx is False:          # the execution repo: its own allowlist
+        include_rx = _branch_include_rx()
     for pr in prs:
         # WHO MADE THIS CLAIM. Every PR in this fleet is authored by the same GitHub
         # account (measured 2026-09-07: 12/12 = review-maintainer), so `author` cannot identify a
@@ -738,7 +799,9 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
             age = (now - ts).total_seconds() / 60.0
             if age > cutoff_min or age < -cutoff_min:
                 continue
-        refs = [_norm_ref(str(num))]
+        # A second audited repo tags its refs (e.g. "sampleproject#7917"): PR numbers are per
+        # repo, so a bare "159" could name a PR in either and one receipt would discharge both.
+        refs = [_norm_ref(f"{repo_tag}#{num}" if repo_tag else str(num))]
         sha = (pr.get("mergeCommit") or {}).get("oid") if isinstance(pr.get("mergeCommit"), dict) else None
         if isinstance(sha, str) and sha:
             refs.append(sha.lower())
@@ -746,7 +809,7 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
             {
                 "ts": pr.get("mergedAt") or "",
                 "ts_dt": ts,
-                "label": f"PR #{num}",
+                "label": f"PR {repo_tag}#{num}" if repo_tag else f"PR #{num}",
                 "claimant": _claimant_from_branch(pr.get("headRefName")),
                 "phrase": phrase,
                 "text": text[:400],

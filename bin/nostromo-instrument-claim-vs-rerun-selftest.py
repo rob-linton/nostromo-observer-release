@@ -176,6 +176,43 @@ check("L2F2 fetch uses a merged:>= window search",
       any(a.startswith("merged:>=2026-09-22T11:00:00Z") for a in argv), True)
 check("L2F2 fetch limit is not the old 80", int(argv[argv.index("--limit") + 1]) >= 1000, True)
 
+# --- C4 (adversary panel wf_38331e09-051): the plan's SECOND repo is audited, refs tagged ---
+import json as _json, os as _os, re as _re, subprocess as _sp, tempfile as _tf
+_prs = [{"number": 7917, "headRefName": "PR/sampleorg-dod2-evidence", "title": "evidence",
+         "body": "VERDICT=PASS", "mergedAt": "2026-09-23T11:30:00Z",
+         "mergeCommit": {"oid": "4cf45e396abc"}, "statusCheckRollup": []},
+        {"number": 7920, "headRefName": "01/peer-programme", "title": "peer",
+         "body": "VERDICT=PASS", "mergedAt": "2026-09-23T11:30:00Z",
+         "mergeCommit": {"oid": "aaaa1111"}, "statusCheckRollup": []}]
+_cl, _ = m._pr_claims_from(_prs, now, 24, include_rx=_re.compile("^PR/sampleorg-"), repo_tag="sampleproject")
+check("C4 second-repo claim found and its peer PR excluded", [c["label"] for c in _cl], ["PR sampleproject#7917"])
+check("C4 second-repo ref is repo-tagged (a bare '7917' cannot discharge it)", _cl[0]["refs"][0] if _cl else None, "sampleproject#7917")
+check("C4 a tagged receipt ref matches the tagged claim", m._ref_match(m._norm_ref("sampleproject#7917"), _cl[0]["refs"]) if _cl else False, True)
+check("C4 a bare-number receipt does NOT match the tagged claim", m._ref_match(m._norm_ref("7917"), _cl[0]["refs"][:1]) if _cl else True, False)
+with _tf.TemporaryDirectory() as _d:
+    _repo = _os.path.join(_d, "sd"); _os.makedirs(_repo)
+    _sp.run(["git", "init", "-q", _repo]); _sp.run(["git", "-C", _repo, "remote", "add", "origin", "https://github.com/ExampleOrg/sampleproject.git"])
+    _nofilter = _os.path.join(_d, "nf"); _os.makedirs(_nofilter)
+    _sp.run(["git", "init", "-q", _nofilter]); _sp.run(["git", "-C", _nofilter, "remote", "add", "origin", "member8dc7eb7@example.invalid:ExampleOrg/other.git"])
+    open(_os.path.join(_d, "floor-config.json"), "w").write(_json.dumps({"execution_repo": "ExampleOrg/ExampleOrg-deployment",
+        "also_audit_repos": [{"dir": _repo, "branch_include": "^PR/sampleorg-"}, {"dir": _nofilter}]}))
+    _old = _os.environ.get("NOSTROMO_REPORTS_DIR"); _os.environ["NOSTROMO_REPORTS_DIR"] = _d
+    m.lib._REPORTS_CACHE = None          # the reports dir is cached per process
+    _exec = m.EXEC_REPO
+    try:
+        m.EXEC_REPO = "ExampleOrg/ExampleOrg-deployment"
+        _aa = m._also_audit_repos()
+        m.EXEC_REPO = "ExampleOrg/sampleproject"     # the execution repo itself is never a second repo
+        _aa_dup = m._also_audit_repos()
+    finally:
+        m.EXEC_REPO = _exec
+        m.lib._REPORTS_CACHE = None
+        if _old is None: _os.environ.pop("NOSTROMO_REPORTS_DIR", None)
+        else: _os.environ["NOSTROMO_REPORTS_DIR"] = _old
+check("C4 also_audit_repos resolves the clone to its GitHub slug + tag", [(a[0], a[1]) for a in _aa], [("ExampleOrg/sampleproject", "sampleproject")])
+check("C4 an also_audit repo equal to the execution repo is not audited twice", _aa_dup, [])
+check("C4 fetch argv targets the named repo", m._pr_fetch_argv(now, 24, "ExampleOrg/sampleproject")[4], "ExampleOrg/sampleproject")
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))
