@@ -353,7 +353,10 @@ echo '{"cwd":"'"$HOME"'","model":{"display_name":"Opus 4.8"},"effort":{"level":"
 - **Effort = `xhigh`, set by the launch flag.** The persistent
   `effortLevel: "xhigh"` in settings.json (§6c) covers plain sessions; every pane
   the NOSTROMO term spawns (XO and Crew, pty or headless) is started as
-  `claude --effort <level>`, default `xhigh` — no `/effort` inject after the
+  `claude --effort <level> --settings '{"ultracode":false}'`, default `xhigh`
+  (the `--settings` override is needed because an `"ultracode": true` in ANY
+  settings file would otherwise start the pane in ultracode despite `--effort`)
+  — no `/effort` inject after the
   prompt is ready, no retry, no session-only mode (`/clear` keeps the launch
   level). Choose the level with
   `OBSERVER_TERM_EFFORT` in the repo-root `.env`: `low` / `medium` / `high` /

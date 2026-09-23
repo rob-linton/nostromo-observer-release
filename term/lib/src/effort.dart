@@ -9,6 +9,11 @@
 /// (`/clear` keeps the launch level — verified live on claude 2.1.280 — so the
 /// controller's context-overflow recovery does not re-assert it.)
 ///
+/// Every launch also carries `--settings '{"ultracode":false}'`
+/// (`kNoUltracodeArgs`, claude_args.dart), because an `"ultracode": true` in
+/// ANY settings source would otherwise start the pane in ultracode despite
+/// `--effort`.
+///
 /// One override sits outside this file: a `CLAUDE_CODE_EFFORT_LEVEL` in the
 /// term's environment reaches every pane (env.dart passes the `CLAUDE_` prefix)
 /// and claude lets it override `--effort`. Leave it unset.

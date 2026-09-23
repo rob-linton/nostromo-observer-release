@@ -10,11 +10,28 @@ library;
 List<String> effortArgs(String? level) =>
     (level == null || level.isEmpty) ? const [] : ['--effort', level];
 
+/// Inline flag-settings that force ultracode OFF, passed as `--settings`.
+///
+/// claude turns ultracode on at session start if ANY settings source holds
+/// `"ultracode": true` — and that beats `--effort xhigh`. Flag settings outrank
+/// user / project / local settings and merge with them (every other key the
+/// host sets still applies), so this keeps a pane at its `--effort` level even
+/// on a host whose settings.json carries a leftover `"ultracode": true`.
+/// Verified live on claude 2.1.280: `--effort xhigh` with a settings file
+/// holding `"ultracode": true` starts in ultracode; adding this flag starts it
+/// at xhigh with the custom status line intact. (Only managed/policy settings
+/// outrank it.) Operator directive 2026-09-23: xhigh, no ultracode.
+const String kNoUltracodeSettings = '{"ultracode":false}';
+
+/// `--settings {"ultracode":false}` — see [kNoUltracodeSettings].
+const List<String> kNoUltracodeArgs = ['--settings', kNoUltracodeSettings];
+
 /// Arguments for an interactive pty `claude` (the XO and any pty worker).
 /// Both roles retain the normal permission checks. [model] is the inherited `/model` arg
 /// for a broker-spawned worker; null/empty → no `--model` (account default).
 List<String> ptyClaudeArgs({String? effort, String? model}) => [
   ...effortArgs(effort),
+  ...kNoUltracodeArgs,
   if (model != null && model.isNotEmpty) ...['--model', model],
 ];
 
@@ -34,6 +51,7 @@ List<String> headlessClaudeArgs({
   'stream-json',
   '--verbose',
   ...effortArgs(effort),
+  ...kNoUltracodeArgs,
   if (model.isNotEmpty) ...['--model', model],
   if (partial) '--include-partial-messages',
 ];

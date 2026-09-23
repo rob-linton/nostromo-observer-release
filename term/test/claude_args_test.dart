@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:term/src/claude_args.dart';
 import 'package:term/src/effort.dart';
@@ -12,6 +14,14 @@ import 'package:term/src/effort.dart';
 String? valueOf(List<String> args, String flag) {
   final i = args.indexOf(flag);
   return (i < 0 || i + 1 >= args.length) ? null : args[i + 1];
+}
+
+/// True when [args] carries `--settings` whose JSON forces ultracode off.
+bool forcesUltracodeOff(List<String> args) {
+  final v = valueOf(args, '--settings');
+  if (v == null) return false;
+  final decoded = jsonDecode(v);
+  return decoded is Map && decoded['ultracode'] == false;
 }
 
 void main() {
@@ -35,7 +45,13 @@ void main() {
     });
     test('no effort level → no --effort flag at all', () {
       final a = ptyClaudeArgs(effort: null, model: null);
-      expect(a, ['--dangerously-skip-permissions']);
+      expect(a.contains('--effort'), isFalse);
+      expect(a, isNot(contains('--' 'dangerously-skip-permissions')));
+    });
+    test('always forces ultracode off (a settings-file ultracode:true '
+        'would otherwise beat --effort)', () {
+      expect(forcesUltracodeOff(ptyClaudeArgs(effort: 'xhigh')), isTrue);
+      expect(forcesUltracodeOff(ptyClaudeArgs(effort: null)), isTrue);
     });
     test('empty model → no --model flag', () {
       final a = ptyClaudeArgs(effort: 'high', model: '');
@@ -55,6 +71,16 @@ void main() {
       expect(valueOf(a, '--effort'), 'xhigh');
       expect(a.contains('--model'), isFalse);
       expect(a.contains('--include-partial-messages'), isFalse);
+    });
+    test('always forces ultracode off', () {
+      expect(
+        forcesUltracodeOff(headlessClaudeArgs(effort: 'xhigh', model: '')),
+        isTrue,
+      );
+      expect(
+        forcesUltracodeOff(headlessClaudeArgs(effort: '', model: '')),
+        isTrue,
+      );
     });
     test('empty effort → no --effort flag', () {
       expect(
@@ -86,10 +112,13 @@ void main() {
       expect(valueOf(pty({}), '--effort'), 'xhigh');
       expect(valueOf(headless({}), '--effort'), 'xhigh');
     });
-    test('OBSERVER_TERM_EFFORT=off → no --effort on either path', () {
+    test('OBSERVER_TERM_EFFORT=off → no --effort on either path, but '
+        'ultracode is still forced off', () {
       const env = {'OBSERVER_TERM_EFFORT': 'off'};
       expect(pty(env).contains('--effort'), isFalse);
       expect(headless(env).contains('--effort'), isFalse);
+      expect(forcesUltracodeOff(pty(env)), isTrue);
+      expect(forcesUltracodeOff(headless(env)), isTrue);
     });
     test('OBSERVER_TERM_EFFORT=high → --effort high', () {
       const env = {'OBSERVER_TERM_EFFORT': 'high'};
@@ -98,9 +127,13 @@ void main() {
     });
     test('ultracode never reaches the command line', () {
       const env = {'OBSERVER_TERM_EFFORT': 'ultracode'};
-      expect(pty(env).contains('ultracode'), isFalse);
-      expect(headless(env).contains('ultracode'), isFalse);
       expect(valueOf(pty(env), '--effort'), 'xhigh');
+      expect(valueOf(headless(env), '--effort'), 'xhigh');
+      // The only ultracode on the command line is the override turning it OFF.
+      for (final a in [pty(env), headless(env)]) {
+        expect(a.where((x) => x.contains('ultracode')), [kNoUltracodeSettings]);
+        expect(forcesUltracodeOff(a), isTrue);
+      }
     });
   });
 

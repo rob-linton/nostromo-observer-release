@@ -371,22 +371,28 @@ fi
 # --------------------------------------------------------------------------
 # Builds for the host platform and echoes the bundle dir (stdout) — build
 # chatter goes to stderr so it doesn't pollute the captured value.
+#
+# A FAILED build must abort the launch. `set -e` does not apply inside the
+# `$(…)` below, so without the explicit `return 1` a failed `flutter build`
+# fell through to the echo, the bundle-exists check passed on the PREVIOUS
+# build, and the stale app launched silently (e.g. a controller that still
+# injected the retired `/effort ultracode` after a pull).
 choose_app_bundle() {
+  local mode bundle
   case "$TERM_PROFILE" in
-    release)
-      echo "building term ($TERM_OS, release)…" >&2
-      flutter build "$TERM_FLUTTER_DEV" --release >/dev/null
-      echo "$TERM_BUNDLE_RELEASE"
-      ;;
-    debug|*)
-      echo "building term ($TERM_OS, debug)…" >&2
-      flutter build "$TERM_FLUTTER_DEV" --debug >/dev/null
-      echo "$TERM_BUNDLE_DEBUG"
-      ;;
+    release) mode=release; bundle="$TERM_BUNDLE_RELEASE" ;;
+    debug|*) mode=debug;   bundle="$TERM_BUNDLE_DEBUG"   ;;
   esac
+  echo "building term ($TERM_OS, $mode)…" >&2
+  if ! flutter build "$TERM_FLUTTER_DEV" "--$mode" >/dev/null; then
+    echo "term build FAILED ($mode) — not launching the previous build." >&2
+    echo "  re-run to see the error: (cd term && flutter build $TERM_FLUTTER_DEV --$mode)" >&2
+    return 1
+  fi
+  echo "$bundle"
 }
 
-APP_BUNDLE="$(choose_app_bundle)"
+APP_BUNDLE="$(choose_app_bundle)" || exit 1
 [ -d "$APP_BUNDLE" ] || { echo "term bundle not found at $APP_BUNDLE" >&2; exit 1; }
 
 # --------------------------------------------------------------------------
