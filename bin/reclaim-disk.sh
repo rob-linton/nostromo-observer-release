@@ -112,10 +112,22 @@ target_build_busy() {  # $1 = target dir, $2 = clone dir; true if a live compile
 }
 _RUNNING_EXES="$( for _l in /proc/[0-9]*/exe; do readlink "$_l" 2>/dev/null; done | sort -u )"
 
+# Every CHECKOUT of every clone: the clone itself plus each of its git worktrees (2026-09-24).
+# Lanes build in worktrees (sampleproject5-wt-g028, sampleproject6-g060, ~/.cache/nostromo-gap-wt/…),
+# and a worktree without a shared CARGO_TARGET_DIR grows its own 8-30 GB target/. The clone-only
+# loop never saw them: / reached 100% again at ~04:26 with ~57 GB of worktree targets the guard
+# could not reach, and the XO reclaimed by hand. A worktree is judged exactly like a clone: its
+# incremental/ and stale test binaries go only when no live compiler uses that target.
+_CHECKOUTS="$( for d in "${CLONES[@]}"; do
+    c="$HOME/src/$d"; [ -d "$c" ] || continue
+    echo "$c"
+    git -C "$c" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'
+  done | awk 'NF && !seen[$0]++' )"
+
 GENTLE=()
 busy_build=""
-for d in "${CLONES[@]}"; do
-  c="$HOME/src/$d"
+while IFS= read -r c; do
+  [ -z "$c" ] && continue
   for t in "$c/backend/target" "$c/target"; do
     [ -d "$t" ] || continue
     if target_build_busy "$t" "$c"; then busy_build="$busy_build ${t#$HOME/src/}"; continue; fi
@@ -125,7 +137,7 @@ for d in "${CLONES[@]}"; do
       [ -n "$kb" ] && GENTLE+=("$kb|$inc")
     done
   done
-done
+done <<< "$_CHECKOUTS"
 [ -n "$busy_build" ] && echo "reclaim-disk: gentle phase skips targets with a live compiler:$busy_build"
 
 gentle_cleaned=""
@@ -145,8 +157,8 @@ fi
 # Still over WARN: stale test binaries in the same idle-compiler targets.
 cur=$(used_pct)
 if [ "$DRY" = "1" ] || { [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ]; }; then
-  for d in "${CLONES[@]}"; do
-    c="$HOME/src/$d"
+  while IFS= read -r c; do
+    [ -z "$c" ] && continue
     for t in "$c/backend/target" "$c/target"; do
       [ -d "$t/debug/deps" ] || continue
       target_build_busy "$t" "$c" && continue
@@ -161,7 +173,7 @@ if [ "$DRY" = "1" ] || { [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ]; }; then
         fi
       done < <(find "$t/debug/deps" -maxdepth 1 -type f -perm -u+x -size +100M -mmin +120 2>/dev/null)
     done
-  done
+  done <<< "$_CHECKOUTS"
 fi
 
 if [ "$DRY" != "1" ]; then
