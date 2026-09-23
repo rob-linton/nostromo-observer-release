@@ -55,7 +55,11 @@ MEM_MB="${MEM_MB:-16384}"
 # cores = 50% of the host's logical CPUs (floor, min 1)
 HOSTCPUS="${HOSTCPUS:-$(nproc)}"
 CORES="${CORES:-$(( (HOSTCPUS/2) < 1 ? 1 : (HOSTCPUS/2) ))}"
-DISK_GB="${DISK_GB:-80}"
+# 200G, not 80G: local-lvm is LVM-thin, so the disk consumes only what is
+# actually written (a fresh box sits ~17 GB). Growing later is a manual
+# two-step (qm disk resize + growpart/resize2fs) and shrinking is impossible,
+# so oversizing is free and undersizing is the expensive mistake.
+DISK_GB="${DISK_GB:-200}"
 BRIDGE="${BRIDGE:-vmbr1}"
 DNS="${DNS:-1.1.1.1}"
 # std VGA, NOT virtio-gpu. virtio-gpu offers far larger modes (5120x2160) but

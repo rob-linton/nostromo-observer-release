@@ -25,6 +25,33 @@ apt-get "${APT_OPTS[@]}" install curl wget git ca-certificates gnupg jq \
   net-tools openssh-server qemu-guest-agent
 systemctl enable --now qemu-guest-agent || true
 
+# --- swap: at least as much as RAM ------------------------------------------
+# The Ubuntu cloud image ships with NO swap at all. Size from the allocated RAM
+# rounded UP to a whole GiB, not from MemTotal -- MemTotal is a little lower
+# than the allocation (kernel reserved), so sizing on it leaves swap marginally
+# SMALLER than RAM.
+SWAPFILE=/swap.img
+MEM_MIB=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)
+CUR_SWAP=$(awk '/SwapTotal/{printf "%d", $2/1024}' /proc/meminfo)
+if [ "$CUR_SWAP" -lt "$MEM_MIB" ]; then
+  SIZE_GIB=$(( (MEM_MIB + 1023) / 1024 ))
+  echo "  swap: ${CUR_SWAP} MiB -> ${SIZE_GIB} GiB (RAM ${MEM_MIB} MiB)"
+  swapoff "$SWAPFILE" 2>/dev/null || true
+  rm -f "$SWAPFILE"
+  fallocate -l "${SIZE_GIB}G" "$SWAPFILE" 2>/dev/null || \
+    dd if=/dev/zero of="$SWAPFILE" bs=1M count=$((SIZE_GIB*1024)) status=none
+  chmod 600 "$SWAPFILE"
+  if ! mkswap "$SWAPFILE" >/dev/null 2>&1; then
+    dd if=/dev/zero of="$SWAPFILE" bs=1M count=$((SIZE_GIB*1024)) status=none
+    chmod 600 "$SWAPFILE"; mkswap "$SWAPFILE" >/dev/null
+  fi
+  swapon "$SWAPFILE"
+  grep -qE "^${SWAPFILE}[[:space:]]" /etc/fstab || \
+    printf '%s none swap sw 0 0\n' "$SWAPFILE" >> /etc/fstab
+else
+  echo "  swap: already ${CUR_SWAP} MiB >= RAM ${MEM_MIB} MiB"
+fi
+
 ################################################################ 2. ssh password auth
 LOG_MARK "2/3 SSH password authentication"
 # sshd takes the FIRST value it sees, and the cloud image ships
