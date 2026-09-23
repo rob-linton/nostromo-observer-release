@@ -386,6 +386,30 @@ with _tf.TemporaryDirectory() as _d:
 check("C3 yesterday's log (touched inside the window) is read too; a 4-day-old one is not",
       _got, ["orchestrator-2026-09-23.jsonl"])
 
+# 17. C0 (adversary panel wf_5be893e7-3c5): a merged plan PR whose results use an idiom no named
+#     pattern knows must still owe a re-run. #7922's table ("23/23 ·") and #7952's "**355/355**"
+#     parsed to ZERO claims, so the gate reported PASS over two security PRs nobody had re-run.
+_now = datetime.now(timezone.utc)
+def _mk(num, body):
+    return {"number": num, "headRefName": "PR/sshprod-x", "title": "fix", "body": body,
+            "mergedAt": _now.isoformat(), "mergeCommit": {"oid": "bb7db524b0000"}, "statusCheckRollup": []}
+_tab = "| RED -> GREEN | CFN exposure 21 FAIL -> 23/23 · Azure exposure 26/26 |\n| drill | DRILL PASS |"
+check("C0 the #7922 table idiom matches no named claim pattern (the premise of the fallback)",
+      m._all_claim_phrases(_tab.lower()), [])
+_cl, _ = m._pr_claims_from([_mk(7922, _tab)], _now, 24, include_rx=None)
+check("C0 an unparsed verdict still yields ONE claim", len(_cl), 1)
+check("C0 that claim is test-kind, so a test re-run is owed", _cl[0]["kinds"] if _cl else None, ["test"])
+_cl, _ = m._pr_claims_from([_mk(7952, "the haos-ctl bin target **355/355** (344 + 11)")], _now, 24, include_rx=None)
+check("C0 a bold ratio with no pass word yields a claim", len(_cl), 1)
+_cl, _ = m._pr_claims_from([_mk(9001, "Docs only: rewords the passphrase and password sections.")], _now, 24, include_rx=None)
+check("C0 a body with no verdict token (passphrase/password are not 'pass') yields NO claim", len(_cl), 0)
+_cl, _ = m._pr_claims_from([_mk(9002, "## Tests\n`bash scripts/test-x.sh` exit 0")], _now, 24, include_rx=None)
+check("C0 'exit 0' alone yields a test-kind claim", [c["kinds"] for c in _cl], [["test"]])
+_named = "shellcheck clean; 12 passed, 0 failed"
+_cl, _ = m._pr_claims_from([_mk(9003, _named)], _now, 24, include_rx=None)
+check("C0 a PR the named patterns DO parse is unchanged (no synthetic claim added)",
+      any("unparsed verdict" in c["phrase"] for c in _cl), False)
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))

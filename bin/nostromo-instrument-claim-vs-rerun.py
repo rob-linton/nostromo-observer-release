@@ -162,7 +162,10 @@ EXEC_REPO = _exec_repo()
 # PR-only. Default-DENY by design: a this-plan branch that stops matching escapes the gate,
 # which is why the excluded count is surfaced and the pattern is broad over this plan's
 # stable themes; the alternative (a peer denylist) leaks a new peer namespace in.
-_STATS = {"pr_excluded_other_plan": 0}
+_STATS = {"pr_excluded_other_plan": 0, "pr_unparsed_verdict": 0}
+# A verdict-shaped token the named claim patterns did not match: a ratio ("23/23"), a pass/green
+# word, or "exit 0". Word-bounded so "passphrase" / "password" never match.
+RX_UNPARSED_VERDICT = re.compile(r"\b\d+\s*/\s*\d+\b|\b(?:pass(?:ed|es)?|green)\b|\bexit[ =:]?0\b", re.I)
 
 
 def _branch_include_rx():
@@ -873,6 +876,7 @@ def _pr_claims(now, window_h: float) -> tuple:
     # ("no PRs"), which is why this is a path and not a boolean: a boolean would
     # make "no claims" and "did not ask" identical again.
     _STATS["pr_excluded_other_plan"] = 0
+    _STATS["pr_unparsed_verdict"] = 0
     fixture = os.environ.get("NOSTROMO_I7_PR_JSON")
     if fixture:
         try:
@@ -988,7 +992,15 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
         text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
         phrases = _all_claim_phrases(text.lower())
         if not phrases:
-            continue
+            # UNPARSED-VERDICT FALLBACK (adversary panel wf_5be893e7-3c5 C0). A merged plan PR that states
+            # results in an idiom no pattern above knows ("23/23 ·", "**355/355**", "DRILL PASS", "exit 0")
+            # must not read as "no claim": that let #7922 and #7952 merge with no re-run while the gate
+            # said PASS. It becomes ONE test-kind claim, so the PR needs at least one measured test re-run.
+            mv = RX_UNPARSED_VERDICT.search(text)
+            if not mv:
+                continue
+            phrases = [f"unparsed verdict {mv.group(0).strip().lower()} (test)"]
+            _STATS["pr_unparsed_verdict"] += 1
         # CI corroborates the PR only if it ran a check of EVERY claimed kind; report the
         # first phrase CI did NOT cover (that is the one still owing a re-run).
         rollup = pr.get("statusCheckRollup")
@@ -1314,6 +1326,8 @@ def main() -> None:
     if pr_err:  # e.g. a truncated fetch: never let it hide behind a pass
         extra += f"; PR claim source UNAVAILABLE: {pr_err}"
         print(f"    PR claim source UNAVAILABLE: {pr_err}")
+    if _STATS.get("pr_unparsed_verdict"):
+        extra += f"; {_STATS['pr_unparsed_verdict']} PR(s) held as an unparsed verdict (no named claim pattern matched)"
     if _STATS.get("pr_excluded_other_plan"):
         extra += f"; {_STATS['pr_excluded_other_plan']} PR(s) excluded as other-plan (execution_branch_include)"
     if suppressed:
