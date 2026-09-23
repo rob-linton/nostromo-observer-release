@@ -273,10 +273,13 @@ def _claim_kind(phrase) -> str:
     if "verdict" in p and "checked=" in p:
         return "gates"
     # A dev-gate SKILL verdict ("PLAN-CHECK VERDICT=PASS", "CHECK_GAPS VERDICT=PASS"): a model's
-    # review, which no command can re-run. It is a process claim, so it counts as 'generic' (any
-    # real green re-run of the PR clears it) instead of demanding a test re-run a docs PR can't have.
+    # review, which no command can re-run. It is its own kind, 'review': like 'generic', any real
+    # measured re-run of the PR clears it (instead of demanding a test re-run a docs PR can't have),
+    # but UNLIKE 'generic' no CI check can clear it. Filed as 'generic', a green rustfmt check read as
+    # the second observation, so a PR whose only parsed claims were skill verdicts needed no re-run
+    # at all (#7964, 2026-09-24; escalation tick-xo-777-review-kind-ci-clears).
     if re.match(r"(?:plan-check|check[_-]gaps|check[_-]your[_-]work|security|ship-status)\b", p):
-        return "generic"
+        return "review"
     if "ci green" in p:                   # a claim about CI itself
         return "generic"
     # test-shaped: "tests green", "all tests pass", "suite green", "N passed, 0 failed",
@@ -287,6 +290,12 @@ def _claim_kind(phrase) -> str:
             or "pass" in p or re.search(r"\d+\s*/\s*\d+", p) or re.search(r"\+\d+", p)):
         return "test"
     return "generic"
+
+
+# Kinds that any real measured re-run clears (no specific check kind is owed): a plain process
+# claim, and a model's review verdict. They differ only in CI: 'generic' ('ci green') is
+# corroborated by any green check, 'review' by none.
+_ANY_RERUN_KINDS = frozenset({"generic", "review"})
 
 
 def _ci_corroborated(rollup, claim_kind="generic") -> bool:
@@ -308,6 +317,9 @@ def _ci_corroborated(rollup, claim_kind="generic") -> bool:
         names.append(str(c.get("name") or c.get("context") or ""))
         concls.append(str(c.get("conclusion") or c.get("state") or "").upper())
     if any(x in _CI_FAIL for x in concls):
+        return False
+    # A model's review verdict is never corroborated by CI: no CI check re-runs a review.
+    if claim_kind == "review":
         return False
     # A claim ABOUT ci itself ('ci green') is corroborated by any green check.
     rx = _KIND_CHECK_RX.get(claim_kind)
@@ -740,7 +752,7 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list):
             continue
         # KIND COVERAGE: this receipt clears only the kinds its re-run performed.
         covered |= _receipt_kinds(r["raw"])
-        want = need - {"generic"}
+        want = need - _ANY_RERUN_KINDS
         if (want and want <= covered) or (not want and covered):
             ok = True
             break
@@ -1288,7 +1300,7 @@ def main() -> None:
         need = _claim_kinds(c)
         if ok:
             continue
-        missing = sorted((need - {"generic"}) - covered) if covered else []
+        missing = sorted((need - _ANY_RERUN_KINDS) - covered) if covered else []
         snippet = c["text"][:140]
         refs = ", ".join(c["refs"][:6]) or "none"
         findings.append(

@@ -362,8 +362,8 @@ check("G2 '`local-gates.tsv` | 5/5 PASS' is a gates claim",
       m._claim_kind(_ph("| kernel rows of `scripts/local-gates.tsv` | 5/5 PASS |")), "gates")
 check("G2 a gate script's 'VERDICT=PASS checked=3673' is a gates claim",
       m._claim_kind(_ph("green after: VERDICT=PASS checked=3673 failed=0, rc 0")), "gates")
-check("G2 'PLAN-CHECK VERDICT=PASS' is a process (generic) claim",
-      m._claim_kind(_ph("PLAN-CHECK VERDICT=PASS crit=0 high=0")), "generic")
+check("G2 'PLAN-CHECK VERDICT=PASS' is a review claim",
+      m._claim_kind(_ph("PLAN-CHECK VERDICT=PASS crit=0 high=0")), "review")
 check("G2 a bare harness 'VERDICT=PASS arms_run=36' is still a test claim",
       m._claim_kind(_ph("HN VERDICT=PASS arms_run=36 pass=36")), "test")
 check("G2 'unit suite 6/6 pass' is still a test claim", m._claim_kind(_ph("unit suite 6/6 pass")), "test")
@@ -371,8 +371,28 @@ check("G2 receipt kinds: a validator run is a gates run", m._receipt_kinds({"cla
 check("G2 a validator re-run clears a gates claim", _ok(_claim(["gates"]), [_rcpt(_VAL)]), True)
 check("G2 a validator re-run does NOT clear a test claim", _ok(_claim(["test"]), [_rcpt(_VAL)]), False)
 check("G2 a skill-verdict-only claim is cleared by a real gate re-run",
-      _ok(_claim(["generic"]), [_rcpt(_KERNEL)]), True)
-check("G2 a skill-verdict-only claim is NOT cleared by `true`", _ok(_claim(["generic"]), [_rcpt("true")]), False)
+      _ok(_claim(["review"]), [_rcpt(_KERNEL)]), True)
+check("G2 a skill-verdict-only claim is NOT cleared by `true`", _ok(_claim(["review"]), [_rcpt("true")]), False)
+
+# 19. R1 (escalation tick-xo-777-review-kind-ci-clears, 2026-09-24): a dev-gate SKILL verdict is a
+#     'review' claim that CI can never clear. As 'generic' it was cleared by a green rustfmt check,
+#     so #7964 (whose test claims were quoted, hence suppressed) needed no re-run at all.
+check("R1 'CHECK_GAPS VERDICT=PASS' is a review claim",
+      m._claim_kind(_ph("CHECK_GAPS VERDICT=PASS tasks=35 complete=32 partial=0 notstarted=0")), "review")
+check("R1 'SECURITY VERDICT=PASS' is a review claim",
+      m._claim_kind(_ph("SECURITY VERDICT=PASS scanned=21 detectors_run=2 crit=0")), "review")
+check("R1 a review claim is NOT CI-corroborated by a green rustfmt-only rollup",
+      m._ci_corroborated(RUSTFMT_ONLY, "review"), False)
+check("R1 a review claim is NOT CI-corroborated even by a green test check",
+      m._ci_corroborated([{"__typename": "CheckRun", "name": "cargo test", "conclusion": "SUCCESS"}], "review"), False)
+check("R1 'ci green' stays generic and CI-corroborated (unchanged)",
+      (m._claim_kind(_ph("ci green")), m._ci_corroborated(RUSTFMT_ONLY, "generic")), ("generic", True))
+check("R1 review + test: a gates re-run alone does NOT clear it (the test kind is owed)",
+      _ok(_claim(["review", "test"]), [_rcpt(_KERNEL)]), False)
+check("R1 review + test: a test re-run clears it",
+      _ok(_claim(["review", "test"]), [_rcpt("bash scripts/check-x-selftest.sh")]), True)
+check("R1 a review claim is NOT cleared by the claimant's own re-run",
+      _ok(_claim(["review"], claimant="sampleproject5"), [_rcpt(_KERNEL, by="sampleproject5")]), False)
 
 # 16. C3 (adversary panel wf_8b4b380d-fc0): the decision-log window is 24 h, not "since midnight".
 import time as _time
