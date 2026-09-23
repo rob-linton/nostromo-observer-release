@@ -409,7 +409,7 @@ def main() -> None:
         _extra, _extra_author = [], "@me"
     for _entry in (_extra if isinstance(_extra, list) else []):
         if isinstance(_entry, dict):
-            _rd = _entry.get("dir"); _binc = _entry.get("branch_include")
+            _rd = _entry.get("dir") or _entry.get("path"); _binc = _entry.get("branch_include")
         else:
             _rd, _binc = _entry, None
         if not _rd:

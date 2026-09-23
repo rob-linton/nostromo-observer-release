@@ -16,7 +16,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import json, os, subprocess, sys, tempfile, pathlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
 GATE = HERE / "nostromo-instrument-close-without-fix.py"
@@ -214,9 +214,36 @@ rc, v, _ = run([esc("gb-c"), close("gb-c", f"REAL FIX LANDED: edited {PRESENT_FI
 check("HARD3-GREEN-b: fix-claim naming the EXACT repo path is NOT flagged (backed)",
       "gb-c" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
+# --- SUPERSESSION: an append-only ledger must have a DISCHARGE path -----------------------------
+# The ledger cannot be edited, so a citation corrected after the fact arrives only as a LATER row.
+# A fix-claiming close is discharged ONLY by a LATER close on the SAME finding that is ITSELF
+# backed. The three negative controls below are the load-bearing half: prose does not discharge,
+# and an EARLIER backed close does not discharge a later bad one (ordering is not decoration).
+EARLIER = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+LATER = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+
+rc, v, _ = run([esc("sup-a"), close("sup-a", "FIXED it, nothing cited", ts=EARLIER)])
+check("SUP-RED-1: a fix-claim with NO later close is still flagged",
+      "sup-a" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+
+rc, v, _ = run([esc("sup-b"), close("sup-b", "FIXED it, nothing cited", ts=EARLIER),
+                close("sup-b", "FIXED it again, still nothing cited", ts=LATER)])
+check("SUP-RED-2: a later close that is ALSO unbacked does NOT discharge (prose never discharges)",
+      "sup-b" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+
+rc, v, _ = run([esc("sup-c"), close("sup-c", f"REAL FIX LANDED: edited {PRESENT_FILE}", ts=EARLIER),
+                close("sup-c", "FIXED it, nothing cited", ts=LATER)])
+check("SUP-RED-3: an EARLIER backed close does NOT discharge a LATER unbacked one (ordering)",
+      "sup-c" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+
+rc, v, _ = run([esc("sup-d"), close("sup-d", "FIXED it, nothing cited", ts=EARLIER),
+                close("sup-d", f"REAL FIX LANDED: edited {PRESENT_FILE}", ts=LATER)])
+check("SUP-GREEN: a LATER BACKED close on the same finding discharges the earlier unbacked one",
+      "sup-d" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
     sys.exit(1)
-print("SELFTEST PASSED: RED + GREEN + exempt + non-vacuity + window "
+print("SELFTEST PASSED: RED + GREEN + exempt + supersession + non-vacuity + window "
       "+ strong/weak-laundering (#1) + content-not-basename backing (#3) all hold")

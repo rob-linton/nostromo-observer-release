@@ -446,6 +446,36 @@ def _close_ts(row) -> str:
     return _s_get(row, "closed_at") or _s_get(row, "ts")
 
 
+def _parse_close_ts(row):
+    """The close row's instant, or None when it has no parseable timestamp."""
+    raw = _close_ts(row)
+    if not raw:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return t.replace(tzinfo=datetime.timezone.utc) if t.tzinfo is None else t
+
+
+def _artifacts(just: str):
+    """The checkable artifacts a close's justification points at.
+
+    Factored out so the supersession index (below) and the per-row verdict apply the SAME bar —
+    a second copy of this arithmetic is exactly how a gate starts measuring two different things.
+    """
+    files = FILE_RE.findall(just)
+    prs = list(dict.fromkeys(PR_RE.findall(just)))
+    shas = list(dict.fromkeys(SHA_RE.findall(just)))
+    backing_files = [f for f in files if _file_backs(f)]
+    absent_files = [f for f in files if not _file_present(f)]
+    name_only_files = [f for f in files if _file_present(f) and not _file_backs(f)]
+    good_sha = next((s for s in shas if _sha_resolves(s)), None)
+    good_prs = [p for p in prs if _pr_backs(p)]  # F1 fix: gh-resolve, not a bare match
+    has_artifact = bool(backing_files or good_prs or good_sha)
+    return backing_files, absent_files, name_only_files, good_sha, good_prs, has_artifact
+
+
 def analyze(path: pathlib.Path):
     rows = lib.read_jsonl(path)
     if rows is None:
@@ -510,9 +540,30 @@ def analyze(path: pathlib.Path):
                       f"older than the {window_d}d window — none recent to scrutinise")
         return {"vacuous": reason}
 
+    # --- supersession index -------------------------------------------------------------------
+    # The ledger is APPEND-ONLY, so a citation corrected after the fact can only ever arrive as a
+    # LATER row. Without a discharge path, a first-draft close whose citation was inadequate blocks
+    # the operator surface for the whole window even after it has been re-closed properly — an
+    # always-red gate, which costs exactly what an always-green one does. So: a fix-claiming close
+    # is DISCHARGED when a LATER close row for the SAME finding is itself BACKED by a checkable
+    # artifact. This does NOT lower the bar — the superseding row must clear this gate's own
+    # artifact check — it just judges the CURRENT state of the record instead of a stale draft.
+    # (Mirrors the supersede rule the sibling escalation-aging gate already applies.)
+    backed_by_ident: dict = {}
+    for r in examined:
+        if not _artifacts(_justification(r))[5]:
+            continue
+        t = _parse_close_ts(r)
+        if t is None:
+            continue
+        k = _ident(r)
+        if k not in backed_by_ident or t > backed_by_ident[k]:
+            backed_by_ident[k] = t
+
     findings = []            # BLOCKING: fix-claiming, no artifact, at/after the cutoff
     pre_cutoff_advisory = []  # same shape but BEFORE the cutoff — surfaced, non-blocking
     n_exempt = n_fixclaim = n_backed = n_weak_laundered = 0
+    n_superseded = 0
     for r in examined:
         just = _justification(r)
         strong = _has_marker(just, STRONG_EXEMPT)
@@ -529,15 +580,8 @@ def analyze(path: pathlib.Path):
         # and a non-exempt fix-claim needs it to be backed. Backing is _file_backs (exact path OR a
         # git-corroborated basename), NOT mere basename-anywhere existence (#3). _file_present is
         # kept only to distinguish 'names an absent file' from 'names a present-but-not-git-backed one'.
-        files = FILE_RE.findall(just)
-        prs = list(dict.fromkeys(PR_RE.findall(just)))
-        shas = list(dict.fromkeys(SHA_RE.findall(just)))
-        backing_files = [f for f in files if _file_backs(f)]
-        absent_files = [f for f in files if not _file_present(f)]
-        name_only_files = [f for f in files if _file_present(f) and not _file_backs(f)]
-        good_sha = next((s for s in shas if _sha_resolves(s)), None)
-        good_prs = [p for p in prs if _pr_backs(p)]  # F1 fix: gh-resolve, not a bare match
-        has_artifact = bool(backing_files or good_prs or good_sha)
+        (backing_files, absent_files, name_only_files,
+         good_sha, good_prs, has_artifact) = _artifacts(just)
 
         # A WEAK stand-down-family close (advisory/stand-down/known-gap/transient) is a legitimate
         # close UNLESS it ALSO claims a fix AND references no checkable artifact — that combination is
@@ -554,6 +598,13 @@ def analyze(path: pathlib.Path):
 
         if has_artifact:
             n_backed += 1
+            continue
+
+        # Discharged by a LATER backed close on the same finding (see the supersession index).
+        _t = _parse_close_ts(r)
+        _later = backed_by_ident.get(_ident(r))
+        if _t is not None and _later is not None and _later > _t:
+            n_superseded += 1
             continue
 
         if weak:
@@ -598,6 +649,7 @@ def analyze(path: pathlib.Path):
         "n_fixclaim": n_fixclaim,
         "n_backed": n_backed,
         "n_weak_laundered": n_weak_laundered,
+        "n_superseded": n_superseded,
     }
 
 
@@ -633,8 +685,10 @@ def main() -> None:
         detail = (f"{len(findings)} of {result['n_fixclaim']} fix-claiming closes (of {checked} "
                   f"close rows, last {window_d}d) point at NOTHING checkable [BLOCKING]: {names}{pre_note}")
     else:
+        n_sup = result.get("n_superseded", 0)
+        sup_note = f", {n_sup} superseded by a later backed close" if n_sup else ""
         detail = (f"0 BLOCKING fix-claim-no-artifact closes of {checked} close rows (last {window_d}d) "
-                  f"({result['n_exempt']} exempt, {result['n_backed']} backed{pre_note})")
+                  f"({result['n_exempt']} exempt, {result['n_backed']} backed{sup_note}{pre_note})")
 
     lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
              detail=detail[:180], inputs=[path])
