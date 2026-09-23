@@ -170,6 +170,51 @@ rc, aged = run([esc_at("struct_open", 3, severity="critical"),
                 esc_at("struct_open", 0.15, severity="critical", resolution="unresolved")])
 check("O: resolution='unresolved' does not close the kind", "struct_open" in aged and rc == 1)
 
+
+# --- Malformed rows + reason-less legacy closes (adversary panel wf_38331e09-051 C2 F2/F4) ---
+def run_raw(text):
+    """Like run(), but writes RAW text so a malformed line can be planted."""
+    with tempfile.TemporaryDirectory() as d:
+        p = pathlib.Path(d) / "escalations.jsonl"
+        p.write_text(text)
+        env = dict(os.environ, NOSTROMO_REPORTS_DIR=d)
+        r = subprocess.run([sys.executable, str(I10)], capture_output=True, text=True, env=env)
+        return r.returncode, r.stdout
+
+
+crit3 = json.dumps(esc_at("malformed_neighbour", 3, severity="critical"))
+# P1 — the ONLY row is a truncated critical: it used to read VACUOUS (rc=2, never blocks).
+rc, out = run_raw(crit3[:-1] + "\n")
+check("P: a lone malformed critical row is reported fail-closed (rc=1), not VACUOUS",
+      rc == 1 and "malformed line 1" in out)
+# P2 — a malformed row among well-formed CLOSED rows used to vanish under a PASS.
+ok_open = esc_at("fine_row", 3, severity="critical")
+ok_close = {"ts": esc_at("x", 0.1)["ts"], "label": "resolution", "reason": "resolved:fine_row",
+            "close_reason": "fixed by PR #1 (abc123)"}
+rc, out = run_raw(json.dumps(ok_open) + "\n" + json.dumps(ok_close) + "\n" + crit3[:-1] + "\n")
+check("P: a malformed row among closed rows is reported (rc=1), not dropped", rc == 1 and "malformed line 3" in out)
+# P3 — a non-object JSON line (an array) is malformed too.
+rc, out = run_raw("[1, 2, 3]\n")
+check("P: a non-object JSON line is reported as malformed", rc == 1 and "malformed line 1" in out)
+# P4 — control: the same file WITHOUT the malformed line passes.
+rc, out = run_raw(json.dumps(ok_open) + "\n" + json.dumps(ok_close) + "\n")
+check("P: control - the same file without the malformed line passes (rc=0)", rc == 0)
+
+# Q1 — a NEW (post-cutoff) legacy close with no reason closes nothing.
+q_open = esc_at("legacy_noreason", 3, severity="critical")
+q_close = {"ts": esc_at("x", 0)["ts"], "label": "resolution", "reason": "resolved:legacy_noreason"}  # now: after the cutoff
+rc, aged = run([q_open, q_close])
+check("Q: a post-cutoff legacy resolved:<x> close with NO reason closes nothing", "legacy_noreason" in aged and rc == 1)
+# Q2 — the same legacy close WITH a reason closes it.
+rc, aged = run([esc_at("legacy_reasoned", 3, severity="critical"),
+                dict(q_close, reason="resolved:legacy_reasoned", close_reason="fixed by PR #1 (abc123)")])
+check("Q: a legacy close that says why still closes", "legacy_reasoned" not in aged)
+# Q3 — history is kept: a reason-less legacy close written BEFORE the cutoff still closes.
+old_open = {"ts": "2026-09-19T01:00:00+00:00", "label": "w1", "reason": "legacy_history", "severity": "critical"}
+old_close = {"ts": "2026-09-19T02:00:00+00:00", "label": "resolution", "reason": "resolved:legacy_history"}
+rc, aged = run([old_open, old_close])
+check("Q: a pre-cutoff reason-less legacy close is still honoured (history kept)", "legacy_history" not in aged)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

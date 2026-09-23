@@ -61,10 +61,11 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import importlib.util
+import json
 import pathlib
 import re
 import sys
-from datetime import timezone
+from datetime import datetime, timezone
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
 _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
@@ -322,13 +323,69 @@ def _key(row):
     return (label, reason)
 
 
+# A legacy `resolved:<x>` closure (no `state`/`closes` fields, written by hand before the
+# close CLI existed) used to close its escalation with NO reason at all (adversary panel
+# wf_38331e09-051 C2/F4). History is kept: a reason-less legacy closure written BEFORE this
+# cutoff still counts. One written after it must say why (close_reason/evidence/note/why),
+# and an undateable one fails closed - it cannot be proven to be history.
+LEGACY_CLOSE_CUTOFF = datetime(2026, 9, 23, 11, 19, 37, tzinfo=timezone.utc)  # 21:19:37 AEST, when C2 was filed
+
+
+def _malformed_lines(path: pathlib.Path) -> list:
+    """(line_no, snippet) for every non-empty line that is not a JSON object.
+
+    `lib.read_jsonl` skips such lines silently, so an escalation whose row was truncated or
+    corrupted vanished from the gate, which then read PASS - or VACUOUS when it was the only
+    row (adversary panel wf_38331e09-051 C2/F2). They are counted here, locally, so the shared
+    reader's behaviour for other gates is unchanged."""
+    bad = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for n, line in enumerate(fh, 1):
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except Exception:
+                    bad.append((n, text[:120]))
+                    continue
+                if not isinstance(obj, dict):
+                    bad.append((n, text[:120]))
+    except Exception:
+        return []
+    return bad
+
+
+def _malformed_finding(path: pathlib.Path, n: int, snippet: str) -> dict:
+    """A malformed line is an escalation whose severity, age and closure cannot be read, so it
+    is reported fail-closed (undateable, sorted first) instead of being dropped."""
+    return {
+        "ts": f"(malformed line {n} - undateable, reported fail-closed)",
+        "instances": 1,
+        "severity": "(unreadable)",
+        "threshold_h": 0.0,
+        "label": f"(malformed line {n})",
+        "reason": "unparseable escalations.jsonl row - its severity, age and closure cannot be read",
+        "age_h": None,
+        "excerpt": snippet,
+        "close_with": (f"repair line {n} of {path} into one valid JSON object (a gitignored runtime "
+                       "log), then close the escalation it holds with bin/nostromo-escalation-close.py"),
+    }
+
+
 def analyze(path: pathlib.Path):
     """Return a result dict. Raises nothing the caller does not expect."""
     rows = lib.read_jsonl(path)
     if rows is None:
         return {"vacuous": f"{path} is missing or unreadable"}
+    malformed = _malformed_lines(path)
+    malformed_findings = [_malformed_finding(path, n, snip) for n, snip in malformed]
 
-    checked = len(rows)  # real rows read — never padded
+    # Real lines examined — never padded. A malformed line WAS examined (and is a finding), so it
+    # counts: otherwise a file holding only a corrupted critical reads checked=0 and lib.emit
+    # forces it to VACUOUS, which never blocks.
+    checked = len(rows) + len(malformed)
     if checked == 0:
         return {"vacuous": f"{path} is readable but holds 0 escalation rows"}
 
@@ -352,7 +409,7 @@ def analyze(path: pathlib.Path):
         })
 
     dated = [f for f in facts if f["age_h"] is not None]
-    if not dated:
+    if not dated and not malformed:
         return {"vacuous": (f"{checked} rows read from {path.name} but none carries a "
                             "parseable 'ts' — nothing can be aged")}
 
@@ -444,7 +501,11 @@ def analyze(path: pathlib.Path):
         """
         row = f.get("row") or {}
         if "state" not in row and "closes" not in row:
-            return True                      # legacy closure; unchanged
+            # Legacy closure: honoured if it says why, or if it predates LEGACY_CLOSE_CUTOFF.
+            if any(_s_get(row, k).strip() for k in ("close_reason", "evidence", "note", "why")):
+                return True
+            ts = f.get("ts")
+            return ts is not None and ts < LEGACY_CLOSE_CUTOFF
         return bool(_s_get(row, "close_reason").strip())
 
     def resolution_of(f):
@@ -625,6 +686,7 @@ def analyze(path: pathlib.Path):
             ),
         })
 
+    findings.extend(malformed_findings)
     # Undateable findings first (unknown age is treated as the worst case), then oldest first.
     findings.sort(key=lambda d: (d.get("age_h") is None, d.get("age_h") or 0.0), reverse=True)
     undated = len(facts) - len(dated)
@@ -637,6 +699,7 @@ def analyze(path: pathlib.Path):
         "n_superseded": n_superseded,
         "n_unreasoned_closures": n_unreasoned_closures,
         "undated": undated,
+        "malformed": len(malformed),
     }
 
 
@@ -664,6 +727,8 @@ def main() -> None:
     findings = result["findings"]
     hours = result["hours"]
     tail = f"; {result['undated']} undateable" if result["undated"] else ""
+    if result.get("malformed"):
+        tail += f"; {result['malformed']} MALFORMED line(s) reported fail-closed"
     if findings:
         oldest = findings[0].get("age_h")
         oldest = "undateable" if oldest is None else oldest
