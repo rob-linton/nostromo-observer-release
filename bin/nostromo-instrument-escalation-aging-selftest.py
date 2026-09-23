@@ -299,6 +299,21 @@ with tempfile.TemporaryDirectory() as d:
     check("T6: close CLI refuses --match on a shared reason of id-bearing rows (exit 2)", r1.returncode == 2)
     check("T6: close CLI closes exactly one row by id", r2.returncode == 0 and rows[-1].get("closes") == "out-a" and rows[-1].get("closes_n") == 1)
 
+# C6 (adversary panel wf_8b4b380d-fc0): severity is normalised and never defaults to the 4 h tier.
+def aged_at(hours, **extra):
+    row = {"ts": (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(), "pane_id": "p",
+           "label": "w1", "id": f"sev-{hours}-{len(extra)}-{sorted(extra.items())}", "screen_excerpt": "x"}
+    row.update(extra)
+    return run([row])[0]
+check("C6: 'P0' is critical — open 1.5 h -> aged (FAIL)", aged_at(1.5, severity="P0", reason="r1") == 1)
+check("C6: 'CRITICAL!' is critical — open 1.5 h -> aged", aged_at(1.5, severity="CRITICAL!", reason="r2") == 1)
+check("C6: no field, prose 'severity=critical' -> critical — open 1.5 h -> aged",
+      aged_at(1.5, reason="panel says severity=critical here") == 1)
+check("C6: no severity at all -> HIGH (2 h), not med — open 3 h -> aged",
+      aged_at(3, reason="no severity stated") == 1)
+check("C6: no severity at all — open 1 h -> not yet aged", aged_at(1, reason="no severity stated") == 0)
+check("C6: explicit 'minor' keeps its 8 h grace — open 3 h -> not aged", aged_at(3, severity="minor", reason="r3") == 0)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

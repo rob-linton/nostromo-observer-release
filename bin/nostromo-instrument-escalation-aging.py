@@ -108,15 +108,51 @@ SEVERITY_BLOCK_MULT = {
 }
 
 
+# Priority / SEV vocabularies the fleet also writes, mapped onto the tiers above.
+_SEVERITY_ALIASES = {
+    "p0": "critical", "sev0": "critical", "sev1": "critical", "s0": "critical", "s1": "critical",
+    "p1": "high", "sev2": "high", "s2": "high",
+    "p2": "med", "sev3": "med", "s3": "med",
+    "p3": "minor", "p4": "minor", "sev4": "minor", "s4": "minor",
+}
+_PROSE_SEVERITY_RX = re.compile(r"\bseverity\s*[=:]\s*['\"]?([A-Za-z0-9]+)", re.I)
+
+
+def _canon_severity(value) -> str:
+    """'CRITICAL!' -> 'critical', 'P0' -> 'critical', ' Major ' -> 'major'; '' if unrecognised."""
+    word = re.sub(r"[^a-z0-9]", "", _norm(value).split()[0]) if _norm(value) else ""
+    word = _SEVERITY_ALIASES.get(word, word)
+    return word if word in SEVERITY_BLOCK_MULT else ""
+
+
 def _severity(row) -> str:
-    """Normalised severity of an escalation row; '' if none (→ base/med tier)."""
-    s = _norm(_s_get(row, "severity") or _s_get(row, "sev"))
-    return s.split()[0] if s else ""
+    """Normalised severity of an escalation row, or '' when none can be read.
+
+    Adversary panel wf_8b4b380d-fc0 C6: only the exact canonical words worked, so a
+    missing field, 'P0' or 'CRITICAL!' fell to the 4 h med tier, and the panel's own
+    filings (which state 'severity=critical' in prose) got four times a critical's grace.
+    Now the field is normalised (punctuation stripped, P0-P3 / SEV mapped), and a row
+    with no usable field is read for a 'severity=<word>' in its prose."""
+    got = _canon_severity(_s_get(row, "severity") or _s_get(row, "sev"))
+    if got:
+        return got
+    for key in ("reason", "finding", "claim", "screen_excerpt", "detail"):
+        m = _PROSE_SEVERITY_RX.search(str(_s_get(row, key) or ""))
+        if m:
+            got = _canon_severity(m.group(1))
+            if got:
+                return got
+    return ""
 
 
 def _sev_threshold(row, base_h) -> float:
-    """Age (hours) past which THIS row counts as unattended, scaled by severity."""
-    return base_h * SEVERITY_BLOCK_MULT.get(_severity(row), 1.0)
+    """Age (hours) past which THIS row counts as unattended, scaled by severity.
+
+    A row whose severity cannot be read at all is aged as HIGH (2 h at the default
+    base), not med: an unreadable severity must err toward escalating, never toward
+    a longer silence (panel wf_8b4b380d-fc0 C6)."""
+    sev = _severity(row)
+    return base_h * SEVERITY_BLOCK_MULT.get(sev, SEVERITY_BLOCK_MULT["high"])
 
 
 def _norm(text) -> str:
