@@ -454,6 +454,16 @@ finally:
     else:
         _os.environ["NOSTROMO_I7_TITLE_CITE"] = _old
 
+# 17. "passes" as a NOUN is not a verdict (ExampleOrg-deployment#157, 2026-09-24): a worklog PR saying
+#     "Earlier passes ran at b747204" became a blocking test claim. A verb use still counts.
+_cl, _ = m._pr_claims_from([_mk(9157, "Anchor rule: re-read at base aaacd84. Earlier passes ran at b747204 and 27f840d.")],
+                           _now, 24, include_rx=None)
+check("P1 'Earlier passes ran at <sha>' yields NO claim", len(_cl), 0)
+_cl, _ = m._pr_claims_from([_mk(9158, "Two passes were run; both passes of the audit agree.")], _now, 24, include_rx=None)
+check("P1 'passes were' / 'passes of' yield NO claim", len(_cl), 0)
+_cl, _ = m._pr_claims_from([_mk(9159, "The new suite passes on main.")], _now, 24, include_rx=None)
+check("P1 a verb use ('the suite passes on main') still yields a test claim", [c["kinds"] for c in _cl], [["test"]])
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))

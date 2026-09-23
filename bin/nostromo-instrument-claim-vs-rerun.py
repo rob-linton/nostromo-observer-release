@@ -164,8 +164,12 @@ EXEC_REPO = _exec_repo()
 # stable themes; the alternative (a peer denylist) leaks a new peer namespace in.
 _STATS = {"pr_excluded_other_plan": 0, "pr_unparsed_verdict": 0, "pr_admitted_by_title_cite": []}
 # A verdict-shaped token the named claim patterns did not match: a ratio ("23/23"), a pass/green
-# word, or "exit 0". Word-bounded so "passphrase" / "password" never match.
-RX_UNPARSED_VERDICT = re.compile(r"\b\d+\s*/\s*\d+\b|\b(?:pass(?:ed|es)?|green)\b|\bexit[ =:]?0\b", re.I)
+# word, or "exit 0". Word-bounded so "passphrase" / "password" never match. "passes" used as a
+# NOUN ("Earlier passes ran at b747204", "two passes were run", "both passes of the audit") is
+# not a verdict: ExampleOrg-deployment#157, a worklog PR with no test in it, became a blocking test
+# claim on exactly that sentence (2026-09-24). A verb use ("the suite passes on main") still counts.
+RX_UNPARSED_VERDICT = re.compile(
+    r"\b\d+\s*/\s*\d+\b|\b(?:pass(?:ed|es(?!\s+(?:ran|were|of)\b))?|green)\b|\bexit[ =:]?0\b", re.I)
 
 
 def _title_cite_rx():
