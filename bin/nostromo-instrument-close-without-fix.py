@@ -805,6 +805,18 @@ def _esc_key(row) -> str:
     return (_s_get(row, "id") or _s_get(row, "reason")).strip().lower()
 
 
+def _is_born(row) -> bool:
+    """A BORN-RESOLVED escalation: one row that is both the escalation and its own close (it
+    carries a resolution, its own `id`, and names no OTHER escalation via `closes` /
+    `resolved:<x>` / `ref`). It is an escalation for naming and windowing purposes, and a close
+    for fix-claim purposes. Without this, such a row never entered the id table: a later close
+    BY ITS ID resolved to nothing, and when several born rows shared one reason (the close CLI
+    then refuses the prose), no honest close could ever withdraw or back its claim (2026-09-24,
+    three ids sharing 'five_hour_cap_killed_four_lanes')."""
+    return (isinstance(row, dict) and _is_close_row(row) and bool(_s_get(row, "id").strip())
+            and not _target_candidates(row))
+
+
 def _target_candidates(row) -> list:
     """Every name a close row gives its escalation, in the order they are tried: `closes`, then the
     legacy `resolved:<x>` reason, then `ref`; each also without a trailing " (…)" note."""
@@ -828,7 +840,7 @@ def _esc_table(rows: list):
     if _RESOLVE["rows"] is not rows:
         by_id, by_reason = {}, {}
         for r in rows:
-            if not isinstance(r, dict) or _is_close_row(r):
+            if not isinstance(r, dict) or (_is_close_row(r) and not _is_born(r)):
                 continue
             k = _esc_key(r)
             if not k:
@@ -880,6 +892,8 @@ def _index_keys(rows: list, idx: int) -> tuple:
     on the same finding when they share any key."""
     keys = [("raw", _ident(rows[idx]))]
     k = resolve_escalation(rows, idx)
+    if not k and _is_born(rows[idx]):
+        k = _esc_key(rows[idx])   # a born-resolved row IS its escalation
     if k:
         keys.append(("esc", k))
     return tuple(keys)
@@ -899,7 +913,7 @@ def _named_rows(rows: list, idx: int) -> list:
     close_t = _parse_close_ts(close)
     out = []
     for i, r in enumerate(rows):
-        if i == idx or not isinstance(r, dict) or _is_close_row(r):
+        if i == idx or not isinstance(r, dict) or (_is_close_row(r) and not _is_born(r)):
             continue
         names = {x for x in (_s_get(r, "id").lower(), _s_get(r, "reason").lower()) if x}
         if not (names & forms) and not (k is not None and _esc_key(r) == k):
@@ -918,6 +932,8 @@ def _filed_at(rows: list, idx: int):
     filing, so a corrected re-close is judged against the same window as the draft it replaces.
     None when no such row (with a parseable ts) exists — the close then has no window."""
     close = rows[idx]
+    if _is_born(close):   # filed and closed in one row: its window opens at its own ts
+        return _parse(_s_get(close, "ts"))
     t = _target_of(close).lower()
     if not t:
         return None
