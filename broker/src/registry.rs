@@ -632,15 +632,25 @@ impl Registry {
             .collect()
     }
 
-    /// The active controller is the role=controller pane that registered
-    /// first. Primary sort: `started_at_ms`. Tiebreak: pane_id (UUIDv7, which
-    /// is itself monotonic at micros), so two controllers registered in the
-    /// same millisecond still produce a deterministic winner.
+    /// The active controller is the CONNECTED role=controller pane that
+    /// registered first. Primary sort: connected before disconnected, then
+    /// `started_at_ms`. Tiebreak: pane_id (UUIDv7, which is itself monotonic
+    /// at micros), so two controllers registered in the same millisecond still
+    /// produce a deterministic winner.
+    ///
+    /// Connected-first matters after a controller term restarts while the
+    /// broker stays up: the dead controller stays registered (disconnected)
+    /// until the 5-min purge, and while it sorted first every caller routed
+    /// to it — `spawn_worker` failed with "spawn: disconnected" and the live
+    /// controller's own sends were refused as `inactive-controller`. When no
+    /// controller is connected the oldest still wins, so behaviour with a
+    /// single controller, or during a full outage, is unchanged.
     pub fn active_controller(&self) -> Option<Arc<PaneState>> {
         let mut controllers: Vec<_> = self.iter().filter(|p| p.role == Role::Controller).collect();
         controllers.sort_by(|a, b| {
-            a.started_at_ms
-                .cmp(&b.started_at_ms)
+            b.is_connected()
+                .cmp(&a.is_connected())
+                .then_with(|| a.started_at_ms.cmp(&b.started_at_ms))
                 .then_with(|| a.pane_id.cmp(&b.pane_id))
         });
         controllers.into_iter().next()
@@ -762,6 +772,44 @@ mod tests {
         let active = r.active_controller().unwrap();
         assert_eq!(active.label, "c1", "active should be the oldest controller");
         assert!(c1.started_at_ms < c2.started_at_ms);
+    }
+
+    #[test]
+    fn active_controller_prefers_a_connected_controller_over_an_older_dead_one() {
+        let r = Registry::new();
+        let dead = mk_pane(Role::Controller, "dead");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let live = mk_pane(Role::Controller, "live");
+        r.insert(dead.clone());
+        r.insert(live.clone());
+        assert!(dead.started_at_ms < live.started_at_ms);
+
+        // Neither connected: the oldest wins (unchanged fallback).
+        assert_eq!(r.active_controller().unwrap().label, "dead");
+
+        // Only the newer one connected: it wins, so spawns and sends route
+        // to a term that can actually receive them.
+        let (_live_rx, _) = live.open_ws_channel();
+        assert!(live.is_connected() && !dead.is_connected());
+        assert_eq!(r.active_controller().unwrap().label, "live");
+        assert!(r
+            .active_controller()
+            .unwrap()
+            .try_send(ServerToTerm::Paused { paused: false })
+            .is_ok());
+
+        // The live controller is not refused as inactive-controller.
+        let w = mk_pane(Role::Worker, "w1");
+        r.insert(w.clone());
+        let res = check_send_guards(&r, &w, Some(live.pane_id), false, None);
+        assert!(
+            !matches!(res, Err(GuardRejection::InactiveController { .. })),
+            "the connected controller must not be refused as inactive: {res:?}"
+        );
+
+        // Both connected: the oldest wins again.
+        let (_dead_rx, _) = dead.open_ws_channel();
+        assert_eq!(r.active_controller().unwrap().label, "dead");
     }
 
     #[test]
