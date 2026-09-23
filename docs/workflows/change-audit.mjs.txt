@@ -68,6 +68,7 @@ const LENSES = [
   { key: 'evidence', q: "[agent prompt omitted]" },
 
   { key: 'omission', q: "[agent prompt omitted]" },
+  { key: 'xo', q: "[agent prompt omitted]" },
 ]
 
 const _args = (typeof args === 'string') ? (() => { try { return JSON.parse(args) } catch { return {} } })() : (args || {})

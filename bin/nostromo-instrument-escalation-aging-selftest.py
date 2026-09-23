@@ -128,6 +128,12 @@ rc, aged = run([esc_at("closed_then_young", 50),
 check("L: a re-file 12 min after an old close is young (the closed streak does not count)",
       "closed_then_young" not in aged)
 
+# M — severity 'blocker' is a critical (1h), not the 4h medium fallback (panel wf_38331e09-051 C2/F6):
+#     a blocker open 3h must be aged; the control 'med' row open 3h must not be.
+rc, aged = run([esc_at("blocker_3h", 3, severity="blocker"), esc_at("med_3h", 3, severity="med", label="w2")])
+check("M: a 'blocker' open 3h is aged like a critical", "blocker_3h" in aged)
+check("M: control - a 'med' open 3h is not aged", "med_3h" not in aged)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

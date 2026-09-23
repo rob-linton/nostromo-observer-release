@@ -90,6 +90,16 @@ check("generic 'ci green' kind", m._claim_kind(gphrase), "generic")
 check("generic vs rustfmt-only (any success) corroborated",
       m._ci_corroborated(RUSTFMT_ONLY, "generic"), True)
 
+# 6b. The fleet's own gate idiom IS a green claim (panel wf_38331e09-051 C4: #137/#140/#141 said
+#     "VERDICT=PASS" and produced no claim, so the three false greens of the plan never needed a re-run).
+for vsrc in ("test-release-chain.sh -> VERDICT=PASS (5 arms)", "AWS-TEARDOWN-AUDIT-COUNT VERDICT=PASS",
+             "verdict = pass"):
+    vphrase, _ = m._matched_phrase(vsrc.lower())
+    check(f"VERDICT=PASS idiom matched: {vsrc!r}", bool(vphrase), True)
+# ...and a red verdict is NOT a green claim.
+vneg, _ = m._matched_phrase("verdict=fail (2 arms red)".lower())
+check("VERDICT=FAIL is not a green claim", bool(vneg), False)
+
 # 7. An empty rollup is never corroboration, for any kind.
 check("empty rollup test-claim not corroborated", m._ci_corroborated([], "test"), False)
 check("empty rollup generic not corroborated", m._ci_corroborated([], "generic"), False)

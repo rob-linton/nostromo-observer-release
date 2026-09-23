@@ -97,7 +97,7 @@ CLEAN_VERDICT_MARKERS = ("violated 0", "0 violated", "ledger clean")
 # the mechanical half of the close-or-block forcing function — the rewritten tick
 # treats a non-zero exit here as a HARD BLOCK on the operator surface.
 SEVERITY_BLOCK_MULT = {
-    "critical": 0.25, "crit": 0.25,
+    "critical": 0.25, "crit": 0.25, "blocker": 0.25,  # panel wf_38331e09-051 C2/F6
     "high": 0.5, "major": 0.5,
     "med": 1.0, "medium": 1.0, "moderate": 1.0,
     "minor": 2.0, "low": 2.0, "info": 2.0,

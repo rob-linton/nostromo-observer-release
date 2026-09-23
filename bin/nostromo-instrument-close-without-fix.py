@@ -351,7 +351,11 @@ def _fleet_repos():
                 paths.append(str(_pp))
     except Exception:
         pass
-    paths += ["/home/reviewer/src/ExampleOrg-deployment", "/home/reviewer/src/sampleproject"]
+    # Sibling clones of THIS repo, resolved per ship (panel wf_38331e09-051 C6: the old hardcoded
+    # /home/reviewer paths do not exist on other ships, so this plan's own repo dropped out of
+    # the PR-resolution set and cross-repo "#NNN" backs were checked against the wrong repo).
+    _sib = pathlib.Path(__file__).resolve().parents[1].parent
+    paths += [str(_sib / "ExampleOrg-deployment"), str(_sib / "sampleproject")]
     repos, seen = [], set()
     for p in paths:
         rc, out, _err = lib.run(["git", "-C", p, "remote", "get-url", "origin"], timeout=6)

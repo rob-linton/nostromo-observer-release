@@ -272,6 +272,11 @@ RX_PASSFAIL = re.compile(r"\b(\d+)\s+passed\s*[,/]\s*0+\s+failed\b", re.I)
 # "`shellcheck -S warning` clean", "shellcheck clean" — the tool name and the
 # verdict separated by markup the phrase list cannot span.
 RX_TOOL_CLEAN = re.compile(r"\b(shellcheck|clippy|cargo fmt|flutter analyze)\b[^.\n]{0,40}\bclean\b", re.I)
+# The verdict line this fleet's own gate scripts print: "VERDICT=PASS (44 arms ran …)",
+# "AWS-TEARDOWN-AUDIT-COUNT VERDICT=PASS". Adversary panel wf_38331e09-051 C4 (2026-09-23): the
+# three merged false greens of this plan (#137, #140, #141) said exactly this and produced NO claim,
+# so none of them ever needed an independent re-run.
+RX_VERDICT_PASS = re.compile(r"\bverdict\s*=\s*pass\b", re.I)
 RX_SHA = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 RX_PR = re.compile(r"(?:#|\bpr\s*#?\s*)(\d{1,6})\b", re.I)
 RX_WS = re.compile(r"\s+")
@@ -387,7 +392,7 @@ def _matched_phrase(text_lower: str):
                 return phrase, None          # a genuine, unquoted assertion
             suppressed = suppressed or (phrase, why)
             start = text_lower.find(needle, start + 1)
-    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN):
+    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS):
         for m in rx.finditer(text_lower):
             why = _suppression(text_lower, m.start(), m.end())
             if why is None:
