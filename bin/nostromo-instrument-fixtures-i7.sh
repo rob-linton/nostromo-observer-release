@@ -20,6 +20,9 @@ fi
 #   G  the #7905 shape: typed exit_code 0 + prose "1 failed-to-load" -> FAIL
 #   H  measured but self / oracle-mismatch -> FAIL
 #   W  SEAM: the wrapper's REAL output is accepted (true -> PASS, false -> FAIL)
+#   L  THIS plan's PR idioms reach the gate end to end (panel wf_aba10f2a-2e0 L2F2):
+#      "`flutter analyze` — clean" + "All new tests pass" is a claim CI cannot cover,
+#      while a red report ("+1919 ~16 -17", VERDICT=FAIL, "not green") is no claim
 #
 # Exits non-zero if any direction breaks. Run it, don't trust it.
 set -uo pipefail
@@ -191,6 +194,43 @@ import json
 d=json.load(open('$OUT/claim-vs-rerun.json'))
 print('yes' if any('447' in str(f.get('claim','')) for f in d.get('findings',[])) else 'no')")
 check "F #447 still lacks a re-run (a passing citation binds nothing)" "$still" "yes"
+
+# ---- L: THIS PLAN'S IDIOMS reach the gate end to end (panel wf_aba10f2a-2e0 L2F2) ----
+# #7878's real body shape: "`flutter analyze` — clean" (CI runs Flutter analyze) PLUS
+# "All new tests pass" / "81 tests, …, 0 failures" (CI never runs tests). The old gate saw NO
+# claim here (quoted-suppressed + no test pattern), so it PASSED with checked=1 on live data.
+"$PY" - "$WORK/prs-l2f2.json" <<'PYEOF'
+import json, sys, datetime
+now = datetime.datetime.now().astimezone().isoformat()
+body = ("## Testing\nAll new tests pass, verified RED->GREEN by running.\n"
+        "Full sweep - 81 tests, 1 pre-existing intentional skip, 0 failures.\n"
+        "## Gates run\n- `flutter analyze` — clean, 0 issues\n- see `reports/mcp/w-chat.md`\n")
+rollup = [{"name": "Flutter analyze", "conclusion": "SUCCESS"}, {"name": "Rustfmt", "conclusion": "SKIPPED"}]
+red = ("- **GREEN:** +1919 ~16 -17 in the aggregate run\nVERDICT=FAIL (2 arms red)\n"
+       "tests not green yet; so 'wait for CI green' is a vacuous instruction\n")
+json.dump([{"number": 7878, "title": "fix(chat): bound the transport", "body": body, "mergedAt": now,
+            "mergeCommit": {"oid": "84d6a9f74028266273709e1d7b82a401f4a07d5a"},
+            "headRefName": "PR/w-chat-bound-mcp-transport", "statusCheckRollup": rollup},
+           {"number": 7999, "title": "docs: red report", "body": red, "mergedAt": now,
+            "mergeCommit": {"oid": "abcdef1234567890abcdef1234567890abcdef12"},
+            "headRefName": "PR/w-chat-red", "statusCheckRollup": rollup}],
+          open(sys.argv[1], "w"))
+PYEOF
+: > "$WORK/orchestrator-2026-09-06.jsonl"; : > "$WORK/instruments/reruns.jsonl"
+rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs-l2f2.json" run_i7)
+check "L #7878 shape -> claim seen, CI can't cover tests -> FAIL" "$rc" "1"
+check "L checked == 1 (the red-report PR is NOT a claim)"        "$(field checked)" "1"
+l_kind=$("$PY" -c "
+import json
+d=json.load(open('$OUT/claim-vs-rerun.json'))
+print('test' if any('all new tests pass' in str(f.get('claim','')) and '7878' in str(f.get('claim','')) for f in d.get('findings',[])) else 'other')")
+check "L finding names the UNCOVERED test claim + #7878"        "$l_kind" "test"
+# A measured re-run of #7878 discharges it (both halves: the claim is dischargeable).
+sleep 1   # the receipt must be LATER than the (sub-second) merge time
+NOSTROMO_RERUN_LOG="$WORK/instruments/reruns.jsonl" bash "$HERE/nostromo-rerun-receipt.sh" \
+  --claim-ref '#7878' --by xo --claimed-by w-chat -- true >/dev/null 2>&1
+rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs-l2f2.json" run_i7)
+check "L measured re-run of #7878 discharges it -> PASS"          "$rc" "0"
 
 if [ "$fails" -eq 0 ]; then echo "I7 FIXTURES PASSED"; exit 0; fi
 echo "I7 FIXTURES FAILED: $fails"; exit 1

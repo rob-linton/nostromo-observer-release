@@ -134,6 +134,42 @@ rc, aged = run([esc_at("blocker_3h", 3, severity="blocker"), esc_at("med_3h", 3,
 check("M: a 'blocker' open 3h is aged like a critical", "blocker_3h" in aged)
 check("M: control - a 'med' open 3h is not aged", "med_3h" not in aged)
 
+# --- Negated / descriptive marker words in a RE-FILE (adversary panel wf_aba10f2a-2e0 L2F3) -----
+# A later same-kind row's free text containing "resolved/cleared/closed" used to CLOSE the older
+# rows of its own open streak, so the streak restarted at the re-file. The panel's fixtures: a
+# critical first filed 3h ago, re-filed 9 min ago, must FAIL (rc=1) whatever words the re-file
+# uses to describe the still-open problem.
+for tag, excerpt in (("benign_word", "port 443 still closed"),
+                     ("negated", "still NOT resolved; lock not cleared"),
+                     ("plain", "all panes still dead")):
+    rc, aged = run([esc_at(f"refile_{tag}", 3, severity="critical", screen_excerpt=excerpt),
+                    esc_at(f"refile_{tag}", 0.15, severity="critical", screen_excerpt=excerpt)])
+    check(f"N: critical re-filed 9 min ago saying {excerpt!r} still ages from 3h (rc=1)",
+          f"refile_{tag}" in aged and rc == 1)
+
+# O — the other half: a later same-kind row that STRUCTURALLY closes (truthy resolution field,
+#     or the close CLI's `state`) still closes the kind — the fix must not make closure impossible.
+rc, aged = run([esc_at("struct_close_field", 3, severity="critical"),
+                esc_at("struct_close_field", 0.15, severity="critical",
+                       resolution="fixed by #748 (abc1234)")])
+check("O: a same-kind row with a truthy resolution field closes the kind", "struct_close_field" not in aged)
+rc, aged = run([esc_at("struct_close_state", 3, severity="critical"),
+                esc_at("struct_close_state", 0.15, severity="critical", state="resolved",
+                       close_reason="fixed by #748")])
+check("O: a same-kind row with state=resolved closes the kind", "struct_close_state" not in aged)
+# ...and the closing row does not then age as an open escalation of its own (it was filed 3h
+#     after the original, so as an open critical it would be past the 1h threshold).
+rc, aged = run([esc_at("struct_self", 6, severity="critical"),
+                esc_at("struct_self", 3, severity="critical", resolution="fixed by #748 (abc1234)")])
+check("O: the structured close row does not itself age as open", "struct_self" not in aged and rc == 0)
+# ...but a FIRST row born already-resolved still ages (panel wyuo24d2m born-resolved guard).
+rc, aged = run([esc_at("born_fixed_row", 3, severity="critical", resolution="fixed")])
+check("O: a born-resolved first row (no earlier row to close) still ages", "born_fixed_row" in aged)
+# ...and a structured field saying it is NOT resolved does not close it.
+rc, aged = run([esc_at("struct_open", 3, severity="critical"),
+                esc_at("struct_open", 0.15, severity="critical", resolution="unresolved")])
+check("O: resolution='unresolved' does not close the kind", "struct_open" in aged and rc == 1)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
