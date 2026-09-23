@@ -333,6 +333,28 @@ check("G1 a flutter test re-run does NOT clear a gates claim",
       _ok(_claim(["gates"]), [_rcpt("flutter test")]), False)
 check("G1 a kernel-gate re-run does NOT clear a test claim", _ok(_claim(["test"]), [_rcpt(_KERNEL)]), False)
 
+# 18. Gate claims written against a script PATH or as a gate's own verdict line, and dev-gate
+#     SKILL verdicts (2026-09-24, #7865/#7868/#7879/#7912/#7923/#7927): each was filed 'test', so
+#     the XO's measured re-run of exactly the named gate could never clear it.
+_VAL = "bash scripts/p4-mdbook-summary-validator.sh"
+check("G2 '`validator.sh` | 6/6 PASS' is a gates claim",
+      m._claim_kind(_ph("| `scripts/p4-mdbook-summary-validator.sh` | 6/6 PASS |")), "gates")
+check("G2 '`local-gates.tsv` | 5/5 PASS' is a gates claim",
+      m._claim_kind(_ph("| kernel rows of `scripts/local-gates.tsv` | 5/5 PASS |")), "gates")
+check("G2 a gate script's 'VERDICT=PASS checked=3673' is a gates claim",
+      m._claim_kind(_ph("green after: VERDICT=PASS checked=3673 failed=0, rc 0")), "gates")
+check("G2 'PLAN-CHECK VERDICT=PASS' is a process (generic) claim",
+      m._claim_kind(_ph("PLAN-CHECK VERDICT=PASS crit=0 high=0")), "generic")
+check("G2 a bare harness 'VERDICT=PASS arms_run=36' is still a test claim",
+      m._claim_kind(_ph("HN VERDICT=PASS arms_run=36 pass=36")), "test")
+check("G2 'unit suite 6/6 pass' is still a test claim", m._claim_kind(_ph("unit suite 6/6 pass")), "test")
+check("G2 receipt kinds: a validator run is a gates run", m._receipt_kinds({"claimed_cmd": _VAL}), {"gates"})
+check("G2 a validator re-run clears a gates claim", _ok(_claim(["gates"]), [_rcpt(_VAL)]), True)
+check("G2 a validator re-run does NOT clear a test claim", _ok(_claim(["test"]), [_rcpt(_VAL)]), False)
+check("G2 a skill-verdict-only claim is cleared by a real gate re-run",
+      _ok(_claim(["generic"]), [_rcpt(_KERNEL)]), True)
+check("G2 a skill-verdict-only claim is NOT cleared by `true`", _ok(_claim(["generic"]), [_rcpt("true")]), False)
+
 # 16. C3 (adversary panel wf_8b4b380d-fc0): the decision-log window is 24 h, not "since midnight".
 import time as _time
 with _tf.TemporaryDirectory() as _d:

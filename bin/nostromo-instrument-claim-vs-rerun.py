@@ -210,7 +210,7 @@ _KIND_CHECK_RX = {
     # thing is the repo's own check scripts, not a unit-test suite. It was filed as 'test', so a
     # re-run of exactly those five scripts cleared nothing (it names no test) while a flutter
     # test re-run of a DIFFERENT subject would have cleared it (#7862, 2026-09-24).
-    "gates": re.compile(r"\b(?:local-?)?gates?\b|\bkernel\b", re.I),
+    "gates": re.compile(r"\b(?:local-?)?gates?\b|\bkernel\b|validator", re.I),
 }
 
 
@@ -229,8 +229,17 @@ def _claim_kind(phrase) -> str:
         return "analyze"
     # "kernel 5/5 pass" / "gates 12/12 pass": RX_RATIO carries the gate word into the phrase.
     # The ratio is required so "all gate tests pass" stays a test claim.
-    if re.search(r"\b(?:kernel|gates?)\b", p) and re.search(r"\d+\s*/\s*\d+", p):
+    if re.search(r"\b(?:kernel|gates?|validator)\b", p) and re.search(r"\d+\s*/\s*\d+", p):
         return "gates"
+    # A gate SCRIPT's own verdict line ("VERDICT=PASS checked=3673 failed=0"): `checked=N` is the
+    # counter the repo's check-*.py gates print, so the claim is a gate run, not a test suite.
+    if "verdict" in p and "checked=" in p:
+        return "gates"
+    # A dev-gate SKILL verdict ("PLAN-CHECK VERDICT=PASS", "CHECK_GAPS VERDICT=PASS"): a model's
+    # review, which no command can re-run. It is a process claim, so it counts as 'generic' (any
+    # real green re-run of the PR clears it) instead of demanding a test re-run a docs PR can't have.
+    if re.match(r"(?:plan-check|check[_-]gaps|check[_-]your[_-]work|security|ship-status)\b", p):
+        return "generic"
     if "ci green" in p:                   # a claim about CI itself
         return "generic"
     # test-shaped: "tests green", "all tests pass", "suite green", "N passed, 0 failed",
@@ -283,7 +292,9 @@ CLAIM_PHRASES = (
 # is an honest partial-red report, not a green claim.
 # The optional prefix keeps a gate-battery context word ("kernel **5/5 PASS**") inside the
 # matched phrase, so _claim_kind can file it as 'gates' rather than 'test'.
-RX_RATIO = re.compile(r"(?:\b(?:kernel|gates?)\b[^\n.\d]{0,20}?)?"
+# `(?:\.\w+)?` lets a script path carry its gate word: "`local-gates.tsv` | 5/5 PASS",
+# "`p4-mdbook-summary-validator.sh` | 6/6 PASS".
+RX_RATIO = re.compile(r"(?:\b(?:kernel|gates?|validator)\b(?:\.\w+)?[^\n.\d]{0,20}?)?"
                       r"\b(\d+)\s*/\s*\1\s+(?:[a-z][\w-]*\s+)?(?:pass\w*|green)\b", re.I)
 # The form this fleet ACTUALLY writes in PR bodies: "179 passed, 0 failed" and
 # "116 passed / 0 failed" — comma OR slash (both measured in real bodies).
@@ -298,7 +309,9 @@ RX_TOOL_CLEAN = re.compile(r"\b(shellcheck|clippy|cargo fmt|flutter analyze)\b[^
 # "AWS-TEARDOWN-AUDIT-COUNT VERDICT=PASS". Adversary panel wf_38331e09-051 C4 (2026-09-23): the
 # three merged false greens of this plan (#137, #140, #141) said exactly this and produced NO claim,
 # so none of them ever needed an independent re-run.
-RX_VERDICT_PASS = re.compile(r"\bverdict\s*=\s*pass\b", re.I)
+RX_VERDICT_PASS = re.compile(
+    r"(?:\b(?:plan-check|check[_-]gaps|check[_-]your[_-]work|security|ship-status)\s+)?"
+    r"\bverdict\s*=\s*pass\b(?:\s+checked=\d+)?", re.I)
 # The idioms this plan's PRs ACTUALLY use (adversary panel wf_aba10f2a-2e0 L2F2, 2026-09-23):
 # #7878 said "All new tests pass" and "81 tests, 1 pre-existing intentional skip, 0 failures";
 # #7905 said "GREEN: +169" (flutter's own +N summary). None of the patterns above matched, so
@@ -619,7 +632,7 @@ _RECEIPT_KIND_RX["test"] = re.compile(
 # A gate re-run executes the repo's own `scripts/check-*` scripts. A selftest harness is a test
 # run, not a gate run, so it is excluded here.
 _RECEIPT_KIND_RX["gates"] = re.compile(
-    r"scripts/check-(?![\w.-]*self-?test)[\w.-]+\.(?:py|sh)\b", re.I)
+    r"scripts/(?:check-(?![\w.-]*self-?test)[\w.-]+|[\w.-]*validator[\w.-]*)\.(?:py|sh)\b", re.I)
 
 
 def _receipt_kinds(r: dict) -> set:
