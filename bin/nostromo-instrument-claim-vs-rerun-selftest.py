@@ -16,8 +16,16 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import importlib.util
+import os
 import pathlib
 import sys
+import tempfile
+
+# HERMETIC: the gate reads floor-config.json from the reports dir it resolves, and a real
+# controller's floor-config carries an execution_branch_include allowlist that filters this
+# file's fixture PRs out (the #7878 shape then yields no claim and the self-test crashes with
+# IndexError). Point it at an empty dir so the result depends on this file, not on the box.
+os.environ["NOSTROMO_REPORTS_DIR"] = tempfile.mkdtemp(prefix="cvr-selftest-")
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-claim-vs-rerun.py")
 _s = importlib.util.spec_from_file_location("cvr", _p)
