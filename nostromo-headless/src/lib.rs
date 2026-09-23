@@ -558,7 +558,9 @@ mod tests {
 
     #[test]
     fn state_matches_the_real_two_turn_worker_transcript() {
-        // /effort then /model, both complete → idle (the live sampleproject shape).
+        // Two completed $0 slash-command turns (an `/effort` confirm, then a
+        // `/model` confirm) → idle. Synthetic, modelled on the live sampleproject
+        // shape; the effort level is the launch default (xhigh).
         let mk = |m: &str| {
             vec![
                 line(json!({"type":"system","subtype":"init","session_id":"672f2ad0","model":"claude-opus-4-8"})),
@@ -567,7 +569,7 @@ mod tests {
             ]
         };
         let mut owned: Vec<String> = vec![];
-        owned.extend(mk("Set effort level to ultracode"));
+        owned.extend(mk("Set effort level to xhigh"));
         owned.extend(mk("Set model to Opus 4.8"));
         let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         assert_eq!(headless_state(&lines), "idle");

@@ -190,11 +190,11 @@ fi
 # fails in the term; `default` selects fine. The renderer is persisted in
 # settings.json and read at each `claude` launch, so making `default` the
 # guaranteed default here (a file edit, NOT a per-session `/tui default` inject —
-# which would restart+resume the session and wipe session-only `/effort
-# ultracode`) fixes copy for every pane this term spawns, and self-heals if
-# anything ever flips it back to fullscreen. Load/dump JSON so hooks/statusLine
-# and every other key survive; back up before changing; idempotent (only writes
-# when the value differs). Never fails startup. See CLAUDE.md "Terminal renderer".
+# a real renderer switch restarts+resumes the session) fixes copy for every pane
+# this term spawns, and self-heals if anything ever flips it back to
+# fullscreen. Load/dump JSON so hooks/statusLine and every other key survive;
+# back up before changing; idempotent (only writes when the value differs).
+# Never fails startup. See CLAUDE.md "Terminal renderer".
 # --------------------------------------------------------------------------
 ensure_tui_default() {
   command -v python3 >/dev/null 2>&1 || {

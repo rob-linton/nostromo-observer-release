@@ -61,7 +61,8 @@ pub async fn spawn_worker_impl(
 
     // Phase C: seed the new worker with the controller's CURRENT model so it
     // inherits it at spawn (empty = account default). Effort is not seeded — the
-    // worker term always sets ultracode itself on start.
+    // worker term fixes it itself with the launch `--effort <level>` flag
+    // (default xhigh; repo-root `.env` `OBSERVER_TERM_EFFORT`).
     let model = crate::model_relay::controller_model_display(state)
         .await
         .unwrap_or_default();

@@ -1407,7 +1407,14 @@ test('console home: MODEL + EFFORT are changeable from the console (PR-C, /model
   // the model display→arg map MIRRORS the fleet canonical map (/model claude-opus-4-8 is live-confirmed)
   assert.match(app, /\{ label: 'Opus 4\.8', arg: 'claude-opus-4-8' \}/, 'the canonical Opus 4.8 → claude-opus-4-8 mapping');
   assert.ok(/arg: 'default'/.test(app), 'a "default (account)" model option');
-  assert.match(app, /\{ label: 'ultracode', arg: 'ultracode' \}/, 'ultracode is an effort choice (the fleet default)');
+  // EFFORT: xhigh is the fleet default (set at launch via --effort, OBSERVER_TERM_EFFORT) — listed
+  // FIRST and labelled "(fleet default)"; ultracode is gone (operator: "no ultracode").
+  const effortBlock = (app.match(/const CONSOLE_EFFORT_CHOICES = \[([\s\S]*?)\];/) || [])[1];
+  assert.ok(effortBlock, 'non-vacuity: the CONSOLE_EFFORT_CHOICES array literal was found');
+  const effortArgs = [...effortBlock.matchAll(/arg: '([^']+)'/g)].map((m) => m[1]);
+  assert.deepEqual(effortArgs, ['xhigh', 'max', 'high', 'medium', 'low'], 'the effort choices: xhigh (fleet default) first, max still an explicit choice');
+  assert.match(effortBlock, /^\s*\{ label: 'xhigh \(fleet default\)', arg: 'xhigh' \}/, 'xhigh is the FIRST effort choice, marked as the fleet default');
+  assert.ok(!effortArgs.includes('ultracode') && !/ultracode/i.test(effortBlock), 'ultracode is NOT an effort choice (it must not silently return)');
   // the current model is surfaced as the MODEL placeholder (read from the pane, not invented)
   assert.match(pass, /z\.p && z\.p\.model/, 'the current model is read from the pane and shown');
 });

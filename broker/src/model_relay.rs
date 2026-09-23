@@ -2,7 +2,8 @@
 //!
 //! Operator directive: workers inherit whatever model the controller is set to,
 //! checked at spawn, and follow it if the controller's model changes. (Effort is
-//! separate — always ultracode, set by the worker term on start; only the model
+//! separate — fixed per pane by the term's launch `--effort <level>` flag,
+//! default xhigh via `OBSERVER_TERM_EFFORT`, and never relayed; only the model
 //! is sourced from the controller here.)
 //!
 //! The controller is a pty pane whose status line the broker already holds as
@@ -127,7 +128,7 @@ fn model_display(field: &str) -> Option<String> {
 /// user-active / paused / mid-work panes. A redundant `/model M` to a worker the
 /// spawn already seeded with M is a harmless $0 no-op confirm, and it closes the
 /// spawn-vs-change race where a worker could otherwise be stranded on a stale
-/// model. Effort is never touched here (always ultracode).
+/// model. Effort is never touched here (fixed at the launch `--effort` level).
 pub async fn run_model_relay(state: AppState) {
     let mut ticker = tokio::time::interval(Duration::from_secs(POLL_INTERVAL_SECS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

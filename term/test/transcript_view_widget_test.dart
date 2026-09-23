@@ -64,9 +64,9 @@ void main() {
     expect(find.text('↦ TURN'), findsOneWidget);
     expect(find.textContaining('land the green PR'), findsOneWidget);
     // …and the bootstrap injects show honestly too.
-    m.noteTurnSent('/effort ultracode');
+    m.noteTurnSent('/effort xhigh');
     await t.pump();
-    expect(find.textContaining('/effort ultracode'), findsOneWidget);
+    expect(find.textContaining('/effort xhigh'), findsOneWidget);
   });
 
   testWidgets('GAP 2: an empty prompt does not create a card', (t) async {

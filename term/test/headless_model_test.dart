@@ -2,10 +2,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:term/src/headless_worker.dart';
 
 // Model-inheritance core (Phase C, operator directive 2026-09-03): a worker
-// inherits the controller's model, and the model — unlike the always-ultracode
-// effort — may change live. `resolveModelArg` maps a controller status-line model
-// DISPLAY to a `/model`/`--model` arg; a null means "unknown → use the account
-// default", which is always safe.
+// inherits the controller's model, and the model — unlike the effort, which is
+// fixed at the launch `--effort` level — may change live. `resolveModelArg` maps
+// a controller status-line model DISPLAY to a `/model`/`--model` arg; a null
+// means "unknown → use the account default", which is always safe.
 void main() {
   group('resolveModelArg', () {
     test('passes a real claude-<family>- id through verbatim', () {

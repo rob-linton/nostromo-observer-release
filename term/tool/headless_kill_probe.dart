@@ -4,6 +4,7 @@
 //   dart run tool/headless_kill_probe.dart
 import 'dart:async';
 import 'dart:io';
+import 'package:term/src/effort.dart';
 import 'package:term/src/headless_worker.dart';
 
 Future<bool> _alive(int pid) async {
@@ -26,7 +27,8 @@ Future<List<String>> _groupMembers(int pgid) async {
 Future<void> main() async {
   if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) return;
   final cwd = Directory.systemTemp.createTempSync('hl-kill-probe').path;
-  final w = HeadlessWorker(cwd: cwd, marker: 'killprobe-$pid');
+  final w = HeadlessWorker(
+      cwd: cwd, marker: 'killprobe-$pid', effort: kDefaultSpawnEffort);
   stderr.writeln('spawn headless worker in $cwd');
   if (!await w.start(env: Map.of(Platform.environment))) {
     stderr.writeln('FAIL: could not start');

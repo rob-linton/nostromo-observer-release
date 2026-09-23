@@ -3479,8 +3479,16 @@ let consoleAcctOpen = false; // the ACCOUNTS drawer's open state (persists acros
 // MODEL + EFFORT choices for the console home (operator: "change the MODEL and the EFFORT from the
 // console"). Sent as `/model <arg>` / `/effort <arg>` slash-commands over the SAME passthrough — no
 // new seam. The model display→arg map MIRRORS the fleet's canonical one (term _knownModelIds /
-// broker model_relay): `/model claude-opus-4-8` is live-confirmed (headless_worker.dart). `/effort
-// ultracode` is the term's proven inject. A bare-family `/model` arg (opus/…) is always valid too.
+// broker model_relay): `/model claude-opus-4-8` is live-confirmed (headless_worker.dart). A
+// bare-family `/model` arg (opus/…) is always valid too. EFFORT: every pane (XO + crew) gets its
+// effort from the LAUNCH flag `--effort <level>` (repo-root .env OBSERVER_TERM_EFFORT, default
+// xhigh), NOT from an injected slash-command; the old session-only effort mode is no longer
+// offered (operator directive). So xhigh is listed FIRST, marked as the fleet default; picking a
+// level here still sends a live `/effort <level>` change to the shown XO — and, because the XO is an
+// interactive session, claude also saves that level as the login's default in settings.json. "fleet
+// default" is the harness default; a ship whose .env sets OBSERVER_TERM_EFFORT runs at that instead.
+// The <select> opens on
+// the disabled "EFFORT" placeholder (nothing pre-selected or auto-sent): list order is display-only.
 const CONSOLE_MODEL_CHOICES = [
   { label: 'Opus 4.8', arg: 'claude-opus-4-8' },
   { label: 'Opus 5', arg: 'claude-opus-5' },
@@ -3490,9 +3498,8 @@ const CONSOLE_MODEL_CHOICES = [
   { label: 'default (account)', arg: 'default' },
 ];
 const CONSOLE_EFFORT_CHOICES = [
-  { label: 'ultracode', arg: 'ultracode' },
+  { label: 'xhigh (fleet default)', arg: 'xhigh' },
   { label: 'max', arg: 'max' },
-  { label: 'xhigh', arg: 'xhigh' },
   { label: 'high', arg: 'high' },
   { label: 'medium', arg: 'medium' },
   { label: 'low', arg: 'low' },

@@ -107,7 +107,8 @@ class SpawnWorkerCmd extends BrokerInbound {
 /// Phase C: change THIS worker's model live to follow the controller's model.
 /// `model` is the controller's display (e.g. "Opus 4.8"); the term resolves and
 /// applies it (headless: a `/model` turn; pty: a `/model` inject). Effort is not
-/// carried this way — it is always ultracode.
+/// carried this way — it is fixed at each pane's launch `--effort` level
+/// (OBSERVER_TERM_EFFORT, default xhigh) and never relayed.
 class SetModelCmd extends BrokerInbound {
   final String model;
   SetModelCmd(this.model);

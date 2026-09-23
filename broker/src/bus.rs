@@ -65,7 +65,9 @@ pub const BUS_SWEEP_INTERVAL_SECS: u64 = 3;
 /// bus line. Long enough for the term to have written the text into the pty
 /// and for Claude Code's input box to register it as typed text; short enough
 /// that the line never visibly "sits". Mirrors the 150 ms text→Enter beat the
-/// term uses for the ultracode inject, with headroom for the WS hop.
+/// term uses for its own separated-keystroke injects (the controller-only
+/// `/tui default` inject and the `[bus]` line itself), with headroom for the WS
+/// hop.
 pub const BUS_ENTER_FLUSH_DELAY_MS: u64 = 300;
 
 /// One coordination event. `id` is broker-assigned and strictly monotonic so a
@@ -415,10 +417,11 @@ async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope)
 /// into the same pty write as a submit (autocomplete / multiline-paste
 /// swallowing — the same failure mode behind the orchestrator's
 /// `send_input` + `send_control(enter)` pairing and the term's 150 ms-separated
-/// ultracode inject), so a delivered-and-acked bus event could still sit parked
-/// in the input box ("BusAck ≠ consumed"). Guards are re-checked at fire time so
-/// we never type over an operator who grabbed the keyboard mid-beat; if blocked
-/// we skip silently (the parked line is harmless and a human Enter clears it).
+/// controller-only `/tui default` inject), so a delivered-and-acked bus event
+/// could still sit parked in the input box ("BusAck ≠ consumed"). Guards are
+/// re-checked at fire time so we never type over an operator who grabbed the
+/// keyboard mid-beat; if blocked we skip silently (the parked line is harmless
+/// and a human Enter clears it).
 /// Idempotent with the term-side fix (a separated CR of its own): a second bare
 /// Enter lands on an empty prompt and is a no-op. Not audited — the delivery
 /// already produced a `bus_deliver` row and this frame carries no payload.

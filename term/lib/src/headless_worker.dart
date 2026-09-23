@@ -27,6 +27,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'claude_args.dart';
+
 /// One parsed event from the NDJSON stdout stream. `raw` keeps the full object
 /// (the schema is undocumented and drifts — parse leniently). Mirrors the
 /// broker's Rust `HeadlessEvent` (broker/src/headless.rs).
@@ -219,11 +221,14 @@ class HeadlessWorker {
   /// D2: token-by-token deltas for the visible worker only.
   final bool partial;
 
-  /// Reasoning effort (parity with pty workers, which spawn at xhigh — the base
-  /// of ultracode). Passed as `--effort`. Empty = the session default.
+  /// Reasoning effort, passed as `--effort` (parity with pty panes, which spawn
+  /// with the same flag). The term passes the OBSERVER_TERM_EFFORT level
+  /// (default `xhigh`; see `resolveSpawnEffort` in effort.dart). Empty = no
+  /// `--effort` flag = the session/account default.
   ///
-  /// NOTE effort, unlike [model], is a FIXED startup property — always ultracode
-  /// (operator directive 2026-09-03). It is never changed live; only the model is.
+  /// NOTE effort, unlike [model], is a FIXED launch property: the launch flag
+  /// alone sets it, it is never relayed from the controller, and it is never
+  /// changed live; only the model is.
   final String effort;
 
   /// Model this worker inherits from the controller at spawn (a `/model` arg —
@@ -255,25 +260,21 @@ class HeadlessWorker {
     required this.cwd,
     required this.marker,
     this.partial = false,
-    this.effort = 'xhigh',
+    required this.effort,
     this.model = '',
   });
 
   /// Spawn the worker. `env` is the child environment (the marker is added).
   /// Returns false if the process couldn't start.
   Future<bool> start({required Map<String, String> env}) async {
-    final args = <String>[
-      // setsid: run claude in a NEW session so it's its own process-group leader
-      // (kill the GROUP to reap claude + its Bash-tool children). setsid exec's
-      // IN-PLACE here (the runner isn't a group leader), so _proc.pid IS claude.
-      'claude', '-p',
-      '--input-format', 'stream-json',
-      '--output-format', 'stream-json',
-      '--verbose',
-      if (effort.isNotEmpty) ...['--effort', effort],
-      if (model.isNotEmpty) ...['--model', model],
-      if (partial) '--include-partial-messages',
-        ];
+    // setsid: run claude in a NEW session so it's its own process-group leader
+    // (kill the GROUP to reap claude + its Bash-tool children). setsid exec's
+    // IN-PLACE here (the runner isn't a group leader), so _proc.pid IS claude.
+    final args = headlessClaudeArgs(
+      effort: effort,
+      model: model,
+      partial: partial,
+    );
     try {
       _proc = await Process.start(
         'setsid',

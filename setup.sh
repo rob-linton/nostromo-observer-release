@@ -339,7 +339,8 @@ NOSTROMO_INFORM_MIRROR=${NOSTROMO_INFORM_MIRROR:-full}
 # ---- Misc ----------------------------------------------------------------
 # OBSERVER_PROMPT_LOG_DIR=<repo>/logs/prompts   # in-clone; already per-session
 # OBSERVER_RUST_LOG=info,observerd=debug
-# OBSERVER_TERM_ULTRACODE=0                      # disable the /effort ultracode inject
+# OBSERVER_TERM_EFFORT=xhigh                     # spawn --effort: low|medium|high|xhigh|max (default xhigh); 0/off/none/default = no flag
+#                                                # (legacy OBSERVER_TERM_ULTRACODE=0 still honoured when this is unset)
 EOF
 }
 

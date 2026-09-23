@@ -8,6 +8,7 @@
 // never touched. Run:  dart run tool/headless_d3_creds_probe.dart
 import 'dart:async';
 import 'dart:io';
+import 'package:term/src/effort.dart';
 import 'package:term/src/headless_worker.dart';
 
 Future<HeadlessResult?> _driveTurn(HeadlessWorker w, String prompt,
@@ -32,7 +33,8 @@ Future<void> main() async {
 
   final env = <String, String>{'HOME': cfg.path, 'CLAUDE_CONFIG_DIR': cfg.path}
     ..['CLAUDE_SECURESTORAGE_CONFIG_DIR'] = cfg.path;
-  final w = HeadlessWorker(cwd: cwd, marker: 'd3probe-$pid');
+  final w = HeadlessWorker(
+      cwd: cwd, marker: 'd3probe-$pid', effort: kDefaultSpawnEffort);
   stderr.writeln('spawn worker with isolated creds at ${cfg.path}');
   if (!await w.start(env: env)) {
     stderr.writeln('FAIL: could not start');

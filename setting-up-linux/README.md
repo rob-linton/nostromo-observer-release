@@ -264,9 +264,10 @@ NOSTROMO panes). Reproduce verbatim (the `$HOME` expands to the new login's home
 [Operational commands omitted from the review edition.]
 
 Key-by-key (all non-default): `model` pins Opus 4.8; `effortLevel: "xhigh"` is the
-persistent half of the ultracode default (§6e); `tui: "default"` forces the
-default renderer (this settings.json key is now the sole thing that sets it — the
-NOSTROMO term no longer injects `/tui default`); `skipDangerousModePermissionPrompt: true` stops the
+persistent effort for plain (non-NOSTROMO) sessions — NOSTROMO panes also get it
+from their `--effort` launch flag (§6e); `tui: "default"` forces the
+default renderer (the persistent half; the NOSTROMO controller also re-asserts
+`/tui default` live at startup — §6e); `skipDangerousModePermissionPrompt: true` stops the
 `--dangerously-skip-permissions` modal from hanging looped sessions; `theme:
 "dark"`; `promptSuggestionEnabled: false` kills Claude Code's suggested-follow-up
 "phantom prompts" for every session (§6e); **`sandbox: { "enabled": false }`
@@ -347,24 +348,37 @@ echo '{"cwd":"'"$HOME"'","model":{"display_name":"Opus 4.8"},"effort":{"level":"
 # → a colored line ending in: · Opus 4.8 · xhigh · ctx 42%
 ```
 
-### 6e. Ultracode default, TUI, prompt suggestions
+### 6e. Effort (xhigh) default, TUI, prompt suggestions
 
-- **Ultracode (max effort)** has two layers: the persistent `effortLevel: "xhigh"`
-  in settings.json (§6c) applies to every session; on top, the NOSTROMO term
-  injects `/effort ultracode` into each spawned pane (session-only dynamic
-  workflow-orchestration layer — there is no persistent key for it). The inject
-  retries up to 3× (spaced ~4 s) until it lands, so a swallowed submit no longer
-  leaves a pane stuck at its launch effort. Disable it with
-  `OBSERVER_TERM_ULTRACODE=0` in the repo-root `.env`.
+- **Effort = `xhigh`, set by the launch flag.** The persistent
+  `effortLevel: "xhigh"` in settings.json (§6c) covers plain sessions; every pane
+  the NOSTROMO term spawns (XO and Crew, pty or headless) is started as
+  `claude --effort <level>`, default `xhigh` — no `/effort` inject after the
+  prompt is ready, no retry, no session-only mode (`/clear` keeps the launch
+  level). Choose the level with
+  `OBSERVER_TERM_EFFORT` in the repo-root `.env`: `low` / `medium` / `high` /
+  `xhigh` / `max`; `0` / `false` / `off` / `no` / `none` / `default` (or empty)
+  passes **no** `--effort` flag (session/account default); any other value
+  warns on stderr and falls back to `xhigh` — including `ultracode`, refused on
+  purpose (no ultracode), even though `claude` itself would accept it as an
+  unlisted `--effort` alias. The legacy `OBSERVER_TERM_ULTRACODE=0` is still
+  honoured when `OBSERVER_TERM_EFFORT` is unset (it drops the flag). A headless
+  worker's only `/effort` turn is the read-only `/effort current` it is sent at
+  spawn and on reconnect (a stream-json `claude` needs one stdin turn before it
+  emits `init`). Leave `CLAUDE_CODE_EFFORT_LEVEL` unset: the term passes
+  `CLAUDE_*` variables through to every pane, and that one overrides `--effort`.
 - **`tui: "default"`** — persistent (§6c) and **enforced on every launch by
   `term/startup.sh`** (its `ensure_tui_default` step forces `"tui": "default"`,
   backing up + preserving other keys, and self-heals if flipped to `fullscreen`).
   **`fullscreen` breaks mouse text-selection / copy in the term** (xterm.dart can't
-  select its output), so `default` is mandatory, not cosmetic. (The term used to
-  also inject `/tui default` once
-  on the controller, but that inject restarted+resumed the session and
-  intermittently wiped the session-only `/effort ultracode`, so it was removed —
-  the persistent key already covers it.)
+  select its output), so `default` is mandatory, not cosmetic. On top of the
+  persistent key, the term injects `/tui default` once on the **controller** at
+  startup as belt-and-braces (workers inherit the key; disable with
+  `OBSERVER_TERM_TUI_DEFAULT=0`). It was briefly removed because a real `/tui`
+  switch restarted+resumed the session and could wipe the old session-only effort
+  inject; effort is now a launch flag, so there is no inject to protect (whether
+  a real renderer-switch restart keeps the launch flag is unverified — check
+  with `/effort current` if one happens).
 - **Prompt suggestions OFF** — the NOSTROMO standing fix against "phantom prompts".
   Persisted in settings.json as `"promptSuggestionEnabled": false` (§6c), so every
   session — plain or NOSTROMO — starts with them off. (The term also re-asserts it

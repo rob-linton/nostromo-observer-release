@@ -161,8 +161,9 @@ pub enum ServerToTerm {
         /// "Opus 4.8"), extracted from the controller's status line at spawn so
         /// the new worker inherits it (`--model`, after the term resolves the
         /// display → arg). Empty = unknown → the worker uses the account default.
-        /// Effort is NOT carried here — it is always ultracode, set by the worker
-        /// term itself on start.
+        /// Effort is NOT carried here — the worker term fixes it itself at launch
+        /// with `--effort <level>` (default xhigh; repo-root `.env`
+        /// `OBSERVER_TERM_EFFORT`).
         #[serde(default)]
         model: String,
     },
@@ -183,7 +184,7 @@ pub enum ServerToTerm {
     /// via a (free) `/model` turn. NOT a pty injection semantically — for a
     /// headless worker it's a stdin turn; for a pty worker the term injects the
     /// `/model` slash command. Only the model changes this way; effort stays
-    /// fixed at ultracode.
+    /// fixed at the worker's launch `--effort` level (default xhigh).
     SetModel {
         model: String,
     },

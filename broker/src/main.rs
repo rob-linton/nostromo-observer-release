@@ -176,7 +176,8 @@ async fn async_main() -> anyhow::Result<()> {
     // Background task (Phase C): watch the controller's model and propagate a
     // change to every worker term (workers inherit at spawn; this follows a live
     // `/model` in the controller). Cheap — a string scan over the screen text the
-    // broker already holds. Effort is not propagated (always ultracode).
+    // broker already holds. Effort is not propagated — each pane's effort is
+    // fixed by the term's launch `--effort <level>` flag (default xhigh).
     let model_state = state.clone();
     tokio::spawn(async move {
         model_relay::run_model_relay(model_state).await;

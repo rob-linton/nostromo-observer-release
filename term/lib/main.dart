@@ -13,15 +13,16 @@ import 'package:xterm/xterm.dart';
 import 'src/ansi_sanitize.dart';
 import 'src/auth.dart';
 import 'src/broker_client.dart';
+import 'src/claude_args.dart';
 import 'src/docking.dart';
 import 'src/docking_broker.dart';
+import 'src/effort.dart';
 import 'src/env.dart';
 import 'src/headless_worker.dart';
 import 'src/ready_detector.dart';
 import 'src/recent_paths.dart';
 import 'src/screen_serializer.dart';
 import 'src/shortcuts.dart';
-import 'src/ultracode_detect.dart';
 import 'src/ui/activity_banner.dart';
 import 'src/ui/bus_sidebar.dart';
 import 'src/ui/fleet_slots_dialog.dart';
@@ -187,9 +188,24 @@ bool _spawnHidden() {
 /// interactive pty (unchanged).
 bool _headlessEnabled() {
   final v = Platform.environment['OBSERVER_TERM_HEADLESS']?.trim().toLowerCase();
-  if (v == null) return true; // default ON (mirrors _ultracodeEnabled)
+  if (v == null) return true; // default ON
   return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
 }
+
+/// The `--effort` level every `claude` this term spawns launches with — the XO
+/// (controller pty), pty workers and headless workers alike — or null to pass
+/// NO `--effort` flag (session/account default). Set by the repo-root `.env`
+/// lever `OBSERVER_TERM_EFFORT` (default `xhigh`; see [resolveSpawnEffort] in
+/// src/effort.dart for the accepted values and the legacy
+/// `OBSERVER_TERM_ULTRACODE=0` back-compat). Effort is a FIXED launch property:
+/// no session-mode effort is injected on top of it, and it is never relayed
+/// live (only the model follows the controller — broker `model_relay.rs`).
+///
+/// Resolved once per process (a top-level final is lazily initialised on first
+/// read): the env cannot change under a running process, and resolving once
+/// means an invalid value warns once rather than on every spawn / recovery.
+final String? _spawnEffortLevel = resolveSpawnEffort(Platform.environment);
+String? _spawnEffort() => _spawnEffortLevel;
 
 /// Swap the dock icon to a subtly different variant for controller windows.
 /// Called once on TerminalScreen init; the default app icon is the worker
@@ -1017,13 +1033,15 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // broker's event ring is empty (it isn't replayed), so a surviving idle
       // worker would read as ready=false + state=starting and /tick would leave it
       // alone forever (the "stuck after restart" bug). Re-emit markReady, and on a
-      // genuine reconnect regenerate the transcript with the idempotent, free
-      // `/effort ultracode` turn so the worker recovers to ready+idle.
+      // genuine reconnect regenerate the transcript with the free ($0),
+      // read-only [kHeadlessInitTurn] (`/effort current` — it reads the effort,
+      // never sets or persists it) so the worker recovers to ready+idle. Sent
+      // whatever effort level is configured, including none.
       if (connected && _headless != null && _headlessReady) {
         _broker?.markReady();
-        if (s == BrokerConnectionState.reconnected && _ultracodeEnabled()) {
-          _headless!.sendTurn('/effort ultracode');
-          _transcript?.noteTurnSent('/effort ultracode');
+        if (s == BrokerConnectionState.reconnected) {
+          _headless!.sendTurn(kHeadlessInitTurn);
+          _transcript?.noteTurnSent(kHeadlessInitTurn);
         }
       }
       // Sync initial paused state to the broker. Controllers default to
@@ -1073,17 +1091,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // (STARTING / "awaiting first turn") immediately.
     final model = TranscriptModel();
     if (mounted) setState(() => _transcript = model);
-    // EFFORT — always ultracode at session start (operator directive 2026-09-03:
-    // "effort should always be ultracode and is set on startup"; "always inject
-    // ultracode at the start of every session"). Effort is NOT inherited/changeable
-    // like the model — it is a fixed startup property. `--effort xhigh` is the
-    // spawn-flag base; a FREE `/effort ultracode` turn injected first (below)
-    // upgrades to the full mode (xhigh + dynamic workflow orchestration). Proven
-    // headless: honored as a slash command, billed $0 (not a model turn). Gated on
-    // the OBSERVER_TERM_ULTRACODE master lever (default on) so the disable
-    // escape-hatch still works.
-    final ultra = _ultracodeEnabled();
-    final effort = ultra ? 'xhigh' : '';
+    // EFFORT — a FIXED launch property, set ONLY by the `--effort <level>` spawn
+    // flag (the OBSERVER_TERM_EFFORT level, default xhigh — see _spawnEffort).
+    // Effort is NOT inherited/changeable like the model, and no session-mode
+    // effort is injected on top of it. null = pass no flag (session/account
+    // default), shown as "default" in the transcript header.
+    final effortLevel = _spawnEffort();
     // C3 header identity — the controller's status-line fields the term knows:
     // login@host · folder · effort (branch resolved async below).
     model.setHeaderInfo(
@@ -1092,7 +1105,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
           '',
       host: Platform.localHostname,
       folder: cwdLabel(widget.cwd),
-      effort: ultra ? 'ultracode' : 'default',
+      effort: effortLevel ?? 'default',
     );
     unawaited(_refreshWorkerBranch(model));
     // Marker: harness (broker-token prefix) + worker (paneId). Unique, and lets
@@ -1109,7 +1122,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       cwd: widget.cwd,
       marker: 'nostromo:$tokPrefix:$paneId',
       partial: _windowVisible, // D2: token-streaming only for the visible worker
-      effort: effort,
+      effort: effortLevel ?? '', // '' → no --effort flag
       model: inheritedModel,
     );
     _headless = hw;
@@ -1131,15 +1144,20 @@ class _TerminalScreenState extends State<TerminalScreen> {
       model.ingest(e);
       if (e is HeadlessResult) unawaited(_refreshWorkerBranch(model));
     });
-    // Inject `/effort ultracode` as the FIRST turn — before markReady, so it is
-    // first in claude's stdin FIFO ahead of any broker-driven turn, making every
-    // real turn run at ultracode. A slash command is CLI-layer, so it triggers
-    // init and is honored even as the opening turn (free: $0). (VERIFY live once
-    // the broker is back up: confirm it lands as the literal first turn.)
-    if (ultra) {
-      hw.sendTurn('/effort ultracode');
-      _transcript?.noteTurnSent('/effort ultracode');
-    }
+    // Opening turn: the free ($0), read-only [kHeadlessInitTurn]
+    // (`/effort current`). It does NOT set the effort (the --effort launch flag
+    // already did) — it exists because a stream-json `claude` emits
+    // `system/init` only AFTER its first stdin turn (term/tool/
+    // headless_kill_probe.dart). With no turn, the NDJSON ring stays empty, the
+    // broker reports headless_state=starting, and /tick leaves a `starting` pane
+    // alone — so a freshly spawned worker would never get its first briefing
+    // (the same stuck-at-starting class the reconnect handler above recovers
+    // from). A slash command is CLI-layer, so it triggers init and settles the
+    // worker at idle without a model turn. Sent before markReady so it is first
+    // in claude's stdin FIFO, ahead of any broker-driven turn — and ALWAYS, so a
+    // worker with no effort level configured still starts.
+    hw.sendTurn(kHeadlessInitTurn);
+    _transcript?.noteTurnSent(kHeadlessInitTurn);
     // A headless worker can accept a turn immediately; mark ready so /tick drives
     // it. (Turn/idle state is refined in C-T.)
     _headlessReady = true;
@@ -1159,7 +1177,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   void _startPty(String brokerToken) {
     final paneId = _paneId ?? 'unset';
     try {
-      final ultracode = _ultracodeEnabled();
+      final effortLevel = _spawnEffort();
       // Phase C: a broker-spawned WORKER inherits the controller's model at spawn
       // (widget.model, e.g. "Opus 4.8"), same as the headless path. Only added
       // for a resolvable display; empty/unresolvable → no --model = account
@@ -1171,16 +1189,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
         'claude',
         // Both workers and the controller spawn in bypass-permissions mode
         // so the orchestrator's /tick loop never stalls on a permission prompt.
-        // When ultracode is enabled (default), also spawn at xhigh reasoning —
-        // the base of ultracode — from the first token; _onReady then injects
-        // `/effort ultracode` to add the dynamic workflow-orchestration layer.
-        // (There is no launch flag for ultracode itself: `--effort` tops out at
-        // `max` and rejects `ultracode`, which is a session-only mode.)
-        arguments: [
-                  if (ultracode) ...['--effort', 'xhigh'],
-          if (inheritedModel != null && inheritedModel.isNotEmpty)
-            ...['--model', inheritedModel],
-        ],
+        // Effort is set ONLY here, by the launch flag: `--effort <level>` (the
+        // OBSERVER_TERM_EFFORT level, default xhigh) from the first token, with
+        // no session-mode effort injected afterwards. No level configured → no
+        // flag (session/account default).
+        arguments: ptyClaudeArgs(effort: effortLevel, model: inheritedModel),
         workingDirectory: widget.cwd,
         environment: buildEnvAllowlist(
           paneId: paneId,
@@ -1223,8 +1236,6 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // Watch the CONTROLLER pane for an unrecoverable context-overflow error
       // ("Prompt too long"); auto-recover with /clear + a re-orientation prompt.
       _watchControllerFatalError(decoded);
-      // Stop the ultracode retry chain once the confirmation actually shows.
-      _watchUltracodeConfirmed(decoded);
       // Frozen for reading: buffer output (bounded) instead of writing it to the
       // terminal, so the scrollback doesn't trim/shift under the user. The broker
       // still gets the raw bytes via _outputSub, so it stays current.
@@ -1261,9 +1272,6 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _terminal.onOutput = (data) {
       _pty?.write(Uint8List.fromList(utf8.encode(data)));
       _broker?.shipUserInputMarker();
-      // Record the keystroke time so an in-flight ultracode retry holds off
-      // rather than typing over the operator.
-      _lastUserKeystrokeMs = DateTime.now().millisecondsSinceEpoch;
       _captureLocalPrompt(data);
     };
 
@@ -1387,37 +1395,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _onReady() {
     _broker?.markReady();
-    // `/tui default` runs on the CONTROLLER ONLY. The renderer is ALSO pinned to
-    // `default` persistently in settings.json (term/startup.sh's
-    // ensure_tui_default), but the controller re-asserts it live because the
-    // `fullscreen` renderer breaks mouse-wheel scrolling / text selection in the
-    // Flutter term (root-caused: the scroll-wheel bug is fullscreen-only;
-    // `default` resolves it). Order matters: a renderer switch may restart+resume
-    // the session (Claude Code says so), wiping the session-only effort — so on
-    // the controller we set the renderer FIRST and start the ultracode inject
-    // after it settles. When settings.json already has `default`, `/tui default`
-    // is a no-op confirm with no restart, so ultracode is undisturbed in the
-    // common case; and the retrying ultracode inject (see _maybeInjectUltracode)
-    // absorbs a restart if one does happen. The ReadyDetector is one-shot
-    // (`_onReady` fires once), so a settle delay — not a second ready — is the
-    // mechanism. Worker panes (and a disabled toggle) fall straight through to
-    // the immediate ultracode inject.
-    if (_maybeInjectTuiDefault()) {
-      Future.delayed(const Duration(milliseconds: 2500), _maybeInjectUltracode);
-    } else {
-      _maybeInjectUltracode();
-    }
-  }
-
-  /// Whether spawned sessions should default to effort=ultracode. On by
-  /// default; set `OBSERVER_TERM_ULTRACODE=0` (in repo-root `.env`) to fall
-  /// back to the session's normal effort (and skip the `--effort xhigh` spawn
-  /// flag).
-  bool _ultracodeEnabled() {
-    final v =
-        Platform.environment['OBSERVER_TERM_ULTRACODE']?.trim().toLowerCase();
-    if (v == null) return true;
-    return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
+    // The only ready-time inject is the controller-only `/tui default` (see
+    // _maybeInjectTuiDefault). Effort is NOT injected here: it is set by the
+    // `--effort <level>` launch flag in _startPty, so there is no session-mode
+    // effort to (re)apply and nothing to order after the renderer switch.
+    _maybeInjectTuiDefault();
   }
 
   // ---- `/tui default` renderer inject (CONTROLLER only) -------------------
@@ -1434,21 +1416,22 @@ class _TerminalScreenState extends State<TerminalScreen> {
   }
 
   /// Run `/tui default` ONCE, on the CONTROLLER only. The renderer is also
-  /// pinned to `default` persistently in settings.json (term/startup.sh), but
-  /// the controller re-asserts it live as belt-and-braces because the
-  /// `fullscreen` renderer breaks mouse-wheel scrolling / text selection in the
-  /// Flutter term. Typed the same way an operator would (text, then a separate
-  /// Enter so slash-command autocomplete can't swallow the submitting CR).
-  /// Returns true iff it scheduled the inject this call — the caller then DEFERS
-  /// ultracode until the renderer switch settles, since a real switch may
-  /// restart+resume the session and wipe the session-only effort. (When the
-  /// renderer is already `default`, `/tui default` is a harmless no-op confirm
-  /// with no restart.)
-  bool _maybeInjectTuiDefault() {
+  /// pinned to `default` persistently in settings.json (term/startup.sh's
+  /// ensure_tui_default), but the controller re-asserts it live as
+  /// belt-and-braces because the `fullscreen` renderer breaks mouse-wheel
+  /// scrolling / text selection in the Flutter term (root-caused: the
+  /// scroll-wheel bug is fullscreen-only; `default` resolves it). Typed the same
+  /// way an operator would (text, then a separate Enter so slash-command
+  /// autocomplete can't swallow the submitting CR). When settings.json already
+  /// holds `default` — the normal case, since startup.sh guarantees the key —
+  /// `/tui default` is a harmless no-op confirm with no session restart. The
+  /// ReadyDetector is one-shot (`_onReady` fires once), and [_tuiInjected]
+  /// guards against a second call regardless.
+  void _maybeInjectTuiDefault() {
     if (_tuiInjected ||
         widget.role != Role.controller ||
         !_tuiDefaultEnabled()) {
-      return false;
+      return;
     }
     _tuiInjected = true;
     Future.delayed(const Duration(milliseconds: 600), () {
@@ -1457,113 +1440,6 @@ class _TerminalScreenState extends State<TerminalScreen> {
       Future.delayed(const Duration(milliseconds: 150), () {
         if (!mounted || _pty == null) return;
         _pty!.write(Uint8List.fromList(utf8.encode('\r')));
-      });
-    });
-    return true;
-  }
-
-  // ---- ultracode effort inject (robust, retrying) -------------------------
-  // ultracode (xhigh reasoning + the dynamic workflow-orchestration layer) is a
-  // session-only mode that cannot be set at launch (`--effort` accepts only up
-  // to `max` and rejects `ultracode`), so the term injects `/effort ultracode`
-  // the way an operator would type it, once the prompt is ready. Applies to
-  // BOTH the controller and worker panes.
-  //
-  // It used to fire exactly once, so any single hiccup left the session stuck
-  // at its launch effort with no recovery — the intermittent "ultracode didn't
-  // take" failure. The known triggers: the controller-only `/tui default` inject
-  // restarting+resuming the session out from under it (which is why the caller
-  // defers ultracode ~2.5 s after that inject, and why retrying matters); the
-  // slash-command autocomplete swallowing the submitting Enter (leaving the
-  // command sitting unsubmitted in the box); or the input box not yet being
-  // interactive when we typed. It now makes up to [_kUltracodeMaxAttempts]
-  // attempts spaced [_kUltracodeRetryGap] apart. Each attempt is idempotent and
-  // concatenation-safe: a redundant `/effort ultracode` on an already-ultracode
-  // idle prompt is a harmless no-op confirm, so re-injecting costs nothing when
-  // an earlier attempt already worked.
-  static const int _kUltracodeMaxAttempts = 3;
-  static const Duration _kUltracodeRetryGap = Duration(seconds: 4);
-  bool _ultracodeStarted = false;
-
-  /// Set once the pty shows `/effort ultracode` actually LANDED, so the retry
-  /// chain stops instead of re-confirming 3× on screen (operator note
-  /// 2026-09-04: don't run it three times when the first took). Fed from the pty
-  /// output chunk hook; a missed detection just degrades to the old fire-3×
-  /// behaviour (harmless — each is an idempotent no-op confirm).
-  bool _ultracodeConfirmed = false;
-  final StringBuffer _ultracodeTail = StringBuffer();
-
-  /// Watch pty output for the `/effort ultracode` CONFIRMATION (distinct text
-  /// from the typed echo `/effort ultracode`), so the retry chain can stop early.
-  void _watchUltracodeConfirmed(String decoded) {
-    if (_ultracodeConfirmed || !_ultracodeEnabled()) return;
-    _ultracodeTail.write(decoded);
-    if (_ultracodeTail.length > 2048) {
-      final s = _ultracodeTail.toString();
-      _ultracodeTail
-        ..clear()
-        ..write(s.substring(s.length - 2048));
-    }
-    // ANSI-stripped, confirmation-only match (unit-tested in ultracode_detect).
-    if (ultracodeConfirmationSeen(_ultracodeTail.toString())) {
-      _ultracodeConfirmed = true;
-      _ultracodeTail.clear();
-    }
-  }
-
-  /// Epoch-ms of the last operator keystroke into the pty (set in
-  /// `_terminal.onOutput`). Used to hold off an ultracode retry so it never
-  /// types over a human who is actively at the keyboard.
-  int _lastUserKeystrokeMs = 0;
-
-  void _maybeInjectUltracode() {
-    if (_ultracodeStarted || !_ultracodeEnabled()) return;
-    _ultracodeStarted = true;
-    // The ready detector already waits ~2.5 s after the prompt marker; a short
-    // extra beat ensures the input box is interactive before the first type.
-    Future.delayed(
-        const Duration(milliseconds: 600), () => _fireUltracodeAttempt(0));
-  }
-
-  void _fireUltracodeAttempt(int attempt) {
-    if (!mounted || _pty == null || attempt >= _kUltracodeMaxAttempts) return;
-    // Already landed (a prior attempt's confirmation showed on screen) → stop;
-    // no redundant re-confirm.
-    if (_ultracodeConfirmed) return;
-
-    void scheduleNext() {
-      if (attempt + 1 >= _kUltracodeMaxAttempts || _ultracodeConfirmed) return;
-      Future.delayed(
-          _kUltracodeRetryGap, () => _fireUltracodeAttempt(attempt + 1));
-    }
-
-    // Never type over the operator: if a human keystroke reached the pty within
-    // the last 3 s, skip THIS attempt's writes but keep the retry chain alive so
-    // ultracode still converges once they pause.
-    final quietForMs =
-        DateTime.now().millisecondsSinceEpoch - _lastUserKeystrokeMs;
-    if (quietForMs < 3000) {
-      scheduleNext();
-      return;
-    }
-
-    void write(String s) => _pty!.write(Uint8List.fromList(utf8.encode(s)));
-
-    // On a retry, a bare CR first submits any `/effort ultracode` that a
-    // swallowed Enter left sitting unsubmitted in the box (a no-op on an empty
-    // idle prompt) — so the fresh type below can never concatenate onto leftover
-    // text into `/effort ultracode/effort ultracode`.
-    if (attempt > 0) write('\r');
-    Future.delayed(Duration(milliseconds: attempt > 0 ? 200 : 0), () {
-      if (!mounted || _pty == null) return;
-      write('/effort ultracode');
-      // Submit as a SEPARATE keystroke after a beat — mirrors the broker's
-      // send_input + send_control(enter) pattern, which submits more reliably
-      // than a CR glued to the text (autocomplete can otherwise swallow it).
-      Future.delayed(const Duration(milliseconds: 150), () {
-        if (!mounted || _pty == null) return;
-        write('\r');
-        scheduleNext();
       });
     });
   }
@@ -1612,9 +1488,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
     Future.delayed(const Duration(seconds: 2), _recoverFromFatalContext);
   }
 
-  /// Recovery: /clear (drop the dead context) → re-assert effort=ultracode →
-  /// kickstarter re-orientation prompt. Each command's submitting Enter is a
-  /// separate keystroke (slash-command autocomplete can swallow a glued CR).
+  /// Recovery: /clear (drop the dead context) → kickstarter re-orientation
+  /// prompt. Each command's submitting Enter is a separate keystroke
+  /// (slash-command autocomplete can swallow a glued CR). Effort is NOT
+  /// re-asserted: `/clear` keeps the launch `--effort` level (verified live on
+  /// claude 2.1.280), and an interactive `/effort <level>` would also save that
+  /// level as the login's default in ~/.nostromo-review-agent/settings.json.
   void _recoverFromFatalContext() {
     if (!mounted || _pty == null) {
       _fatalRecovering = false;
@@ -1629,26 +1508,18 @@ class _TerminalScreenState extends State<TerminalScreen> {
     Future.delayed(const Duration(milliseconds: 200), () {
       if (!mounted || _pty == null) return;
       enter();
-      // 2. Re-assert ultracode (the controller should resume at max effort).
-      Future.delayed(const Duration(seconds: 3), () {
+      // 2. Kickstarter: once /clear has settled, re-orient the freshly-cleared
+      //    controller from disk.
+      Future.delayed(const Duration(seconds: 5), () {
         if (!mounted || _pty == null) return;
-        send('/effort ultracode');
-        Future.delayed(const Duration(milliseconds: 150), () {
+        send(_kickstarterPrompt());
+        Future.delayed(const Duration(milliseconds: 200), () {
           if (!mounted || _pty == null) return;
           enter();
-          // 3. Kickstarter: re-orient the freshly-cleared controller from disk.
-          Future.delayed(const Duration(seconds: 2), () {
-            if (!mounted || _pty == null) return;
-            send(_kickstarterPrompt());
-            Future.delayed(const Duration(milliseconds: 200), () {
-              if (!mounted || _pty == null) return;
-              enter();
-              // Cooldown before the watchdog can fire again (also long enough
-              // for the kickstarter's own echo to leave the 4 KB scan tail).
-              Future.delayed(const Duration(minutes: 2),
-                  () => _fatalRecovering = false);
-            });
-          });
+          // Cooldown before the watchdog can fire again (also long enough
+          // for the kickstarter's own echo to leave the 4 KB scan tail).
+          Future.delayed(const Duration(minutes: 2),
+              () => _fatalRecovering = false);
         });
       });
     });
@@ -2018,13 +1889,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
         final line = '[bus] ${msg.from}/${msg.kind}: ${msg.payload}';
         _pty!.write(Uint8List.fromList(utf8.encode(line)));
         // Submit as a SEPARATE keystroke after a beat — mirrors the
-        // _maybeInjectUltracode pattern and the orchestrator's send_input +
-        // send_control(enter) pairing. A CR glued into the same write is
-        // unreliably treated as a submit by Claude Code's input box
-        // (autocomplete / multiline-paste swallowing), which left delivered
-        // bus lines parked unsubmitted ("BusAck ≠ consumed"). The broker also
-        // sends a belt-and-braces Control{enter} ~300 ms after delivery; the
-        // duplicate Enter lands on an empty prompt and is a no-op.
+        // controller `/tui default` inject (_maybeInjectTuiDefault) and the
+        // orchestrator's send_input + send_control(enter) pairing. A CR glued
+        // into the same write is unreliably treated as a submit by Claude
+        // Code's input box (autocomplete / multiline-paste swallowing), which
+        // left delivered bus lines parked unsubmitted ("BusAck ≠ consumed").
+        // The broker also sends a belt-and-braces Control{enter} ~300 ms after
+        // delivery; the duplicate Enter lands on an empty prompt and is a no-op.
         Future.delayed(const Duration(milliseconds: 150), () {
           if (!mounted || _pty == null) return;
           _pty!.write(Uint8List.fromList(utf8.encode('\r')));
@@ -2054,7 +1925,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
       } else if (msg is SetModelCmd) {
         // Phase C: the controller changed model → follow it. Resolve the display
         // to a /model arg; an unresolvable display is ignored (keep current
-        // model) rather than guessed. Effort is untouched (always ultracode).
+        // model) rather than guessed. Effort is untouched: it is fixed at the
+        // launch --effort level (OBSERVER_TERM_EFFORT) and never relayed.
         final arg = resolveModelArg(msg.model);
         if (arg == null || arg.isEmpty) return;
         if (_headless != null) {
@@ -2066,7 +1938,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         if (_pty != null) {
           // Pty worker: inject the slash command, submitting Enter as a separate
           // keystroke (a glued CR is unreliably treated as submit — same pattern
-          // as the ultracode / bus injects).
+          // as the `/tui default` / bus injects).
           _pty!.write(Uint8List.fromList(utf8.encode('/model $arg')));
           Future.delayed(const Duration(milliseconds: 150), () {
             if (!mounted || _pty == null) return;

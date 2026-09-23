@@ -241,7 +241,10 @@ You should see `8782/8912/8922` as `operator2` and `8781/8911/8921` still up as
 ## 9. Spawn a controller (and optionally start the loop)
 
 The term opens to a launch screen. Click **Spawn controller** (bottom button) —
-it spawns `claude` in this repo, and the term auto-injects `/effort ultracode`.
+it spawns `claude --dangerously-skip-permissions --effort xhigh` in this repo
+(the level comes from `OBSERVER_TERM_EFFORT` in `.env`, default `xhigh`). No
+effort is injected afterwards; the only post-ready inject is the controller's
+`/tui default`.
 Within a couple of seconds the pane shows the NOSTROMO-LINK sidebar with
 `ROSTER · 1 NODE  ctrl RDY` and `LINK ● ONLINE`.
 
