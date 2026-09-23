@@ -83,6 +83,96 @@ fi
 
 echo "reclaim-disk: RECOVER ${U}% used (avail $(avail)) >= ${RECOVER_PCT}% — reclaiming rust target/ (regeneratable; in-flight builds on cleaned clones re-run cold)"
 
+# GENTLE PHASE FIRST (2026-09-24). With a worker pane in every clone, every clone is ACTIVE
+# (its worker's cwd), so the whole-target sweep below skips them all and the guard reclaimed
+# NOTHING: / hit 100% at 01:26 and 98% at 03:31 and both were reclaimed by hand. A live WORKER
+# is not a live BUILD, though, and most of the space is compiler cache that regenerates
+# without recompiling dependencies: target/{debug,release}/incremental (~40% of a target;
+# 58 GB across three clones at 03:34). So before the sweep, and for EVERY clone including
+# active ones, delete incremental/ in any target dir no live compiler is using, largest first,
+# stopping once back under WARN. Then, only if still over, stale test binaries (>100 MB,
+# untouched >2 h, not executing). The whole-target sweep of idle clones stays as the last resort.
+#
+# A target dir is BUILD-BUSY when a live cargo / rustc / clippy-driver / rustdoc has its cwd
+# under the clone, or names the target dir in CARGO_TARGET_DIR. (A rustc compiling a
+# dependency runs with its cwd in ~/.cargo/registry, so the parent cargo's cwd is what
+# identifies the clone.) Deleting incremental/ under a live compile could break it; under an
+# idle compiler it only makes the next build slower.
+_BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driver; pgrep -x rustdoc); do
+    readlink "/proc/$_p/cwd" 2>/dev/null
+    tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p'
+  done | sort -u )"
+target_build_busy() {  # $1 = target dir, $2 = clone dir; true if a live compiler uses it
+  local t="$1" c="$2" line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in "$c"|"$c"/*|"$t"|"$t"/*) return 0;; esac
+  done <<< "$_BUILD_BUSY"
+  return 1
+}
+_RUNNING_EXES="$( for _l in /proc/[0-9]*/exe; do readlink "$_l" 2>/dev/null; done | sort -u )"
+
+GENTLE=()
+busy_build=""
+for d in "${CLONES[@]}"; do
+  c="$HOME/src/$d"
+  for t in "$c/backend/target" "$c/target"; do
+    [ -d "$t" ] || continue
+    if target_build_busy "$t" "$c"; then busy_build="$busy_build ${t#$HOME/src/}"; continue; fi
+    for inc in "$t/debug/incremental" "$t/release/incremental"; do
+      [ -d "$inc" ] || continue
+      kb=$(du -sk "$inc" 2>/dev/null | awk '{print $1}')
+      [ -n "$kb" ] && GENTLE+=("$kb|$inc")
+    done
+  done
+done
+[ -n "$busy_build" ] && echo "reclaim-disk: gentle phase skips targets with a live compiler:$busy_build"
+
+gentle_cleaned=""
+if [ "${#GENTLE[@]}" -gt 0 ]; then
+  while IFS='|' read -r kb path; do
+    cur=$(used_pct)
+    [ "$DRY" != "1" ] && [ -n "$cur" ] && [ "$cur" -lt "$WARN_PCT" ] && break
+    h=$(du -sh "$path" 2>/dev/null | awk '{print $1}')
+    if [ "$DRY" = "1" ]; then
+      echo "  DRY would rm $path ($h)"
+    else
+      rm -rf "$path" 2>/dev/null && gentle_cleaned="$gentle_cleaned ${path#$HOME/src/}($h)"
+    fi
+  done < <(printf '%s\n' "${GENTLE[@]}" | sort -t'|' -k1,1 -rn)
+fi
+
+# Still over WARN: stale test binaries in the same idle-compiler targets.
+cur=$(used_pct)
+if [ "$DRY" = "1" ] || { [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ]; }; then
+  for d in "${CLONES[@]}"; do
+    c="$HOME/src/$d"
+    for t in "$c/backend/target" "$c/target"; do
+      [ -d "$t/debug/deps" ] || continue
+      target_build_busy "$t" "$c" && continue
+      while IFS= read -r bin; do
+        [ -z "$bin" ] && continue
+        printf '%s\n' "$_RUNNING_EXES" | grep -qxF "$bin" && continue   # executing now
+        if [ "$DRY" = "1" ]; then
+          echo "  DRY would rm $bin ($(du -sh "$bin" 2>/dev/null | awk '{print $1}'))"
+        else
+          cur=$(used_pct); [ -n "$cur" ] && [ "$cur" -lt "$WARN_PCT" ] && break 3
+          rm -f "$bin" 2>/dev/null && gentle_cleaned="$gentle_cleaned ${bin#$HOME/src/}"
+        fi
+      done < <(find "$t/debug/deps" -maxdepth 1 -type f -perm -u+x -size +100M -mmin +120 2>/dev/null)
+    done
+  done
+fi
+
+if [ "$DRY" != "1" ]; then
+  echo "reclaim-disk: gentle phase cleaned:${gentle_cleaned:- none}; now $(used_pct)% used (avail $(avail))"
+  cur=$(used_pct)
+  if [ -n "$cur" ] && [ "$cur" -lt "$WARN_PCT" ]; then
+    [ -n "$TRASH" ] && echo "reclaim-disk: NOTE ~/.Trash=${TRASH} — Finder → Empty Bin to reclaim more (NOT auto-emptied; user data)"
+    exit 0
+  fi
+fi
+
 # Enumerate every clone's target dir with its size (KB) for largest-first order.
 # ACTIVE clones are skipped (see clone_active above) so a live build/stack is never wiped.
 ROWS=()
@@ -100,7 +190,7 @@ done
 if [ "${#ROWS[@]}" -eq 0 ] && [ -n "$skipped_active" ]; then
   # Every reclaimable target/ belongs to an ACTIVE clone — do NOT delete a live build's
   # target/ (that is the 2026-09-20 regression this guard now prevents). Surface it and stop.
-  echo "reclaim-disk: all reclaimable target/ dirs belong to ACTIVE clones ($skipped_active) — NOT reclaiming (would break a live build/stack). ${U}% used, avail $(avail). Free space elsewhere or spin down an idle clone."
+  echo "reclaim-disk: all whole target/ dirs belong to ACTIVE clones ($skipped_active) — NOT removing them (would break a live build/stack); the gentle phase above freed what it could. $(used_pct)% used, avail $(avail). Free space elsewhere or spin down an idle clone."
   exit 0
 fi
 
