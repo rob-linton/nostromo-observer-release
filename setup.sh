@@ -318,11 +318,11 @@ NOSTROMO_FLEET_CHANNELS=${NOSTROMO_FLEET_CHANNELS:-0}
 # console, so the console is the live view and Slack stays terse).
 NOSTROMO_INFORM_MIRROR=${NOSTROMO_INFORM_MIRROR:-full}
 
-# ---- Build profiles (debug | release) ------------------------------------
-# OBSERVER_PROFILE=debug
-# BROKER_PROFILE=debug
-# TERM_PROFILE=debug
-# BRIDGE_PROFILE=debug
+# ---- Build profiles (release | debug; all default to release) ------------
+# OBSERVER_PROFILE=release
+# BROKER_PROFILE=release
+# TERM_PROFILE=release
+# BRIDGE_PROFILE=release
 
 # ---- Runtime directories -------------------------------------------------
 # DIFFERENT unix users are already isolated: each \$HOME gives its own

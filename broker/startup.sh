@@ -9,7 +9,7 @@ fi
 #
 #   * Kills any already-running broker instances.
 #   * Sources repo-root .env if present.
-#   * Builds the Rust binary (debug by default; release with BROKER_PROFILE=release).
+#   * Builds the Rust binary (release by default; debug with BROKER_PROFILE=debug).
 #   * Launches in the background; tails the log path on success.
 #
 # Re-running is safe; old instances are killed first.
@@ -60,7 +60,7 @@ load_env "$ENV_FILE"
 # --------------------------------------------------------------------------
 # Defaults.
 # --------------------------------------------------------------------------
-: "${BROKER_PROFILE:=debug}"
+: "${BROKER_PROFILE:=release}"
 : "${BROKER_BIND:=127.0.0.1:8910}"
 # NOSTROMO_REVIEW_OBSERVER_TERM_DIR holds the broker token, logs, bus + audit jsonl. Honored by
 # the broker binary (state.rs) AND the term (auth.dart / recent_paths.dart), so

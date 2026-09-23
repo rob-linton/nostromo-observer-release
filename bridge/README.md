@@ -102,6 +102,6 @@ on its own — no bridge restart needed.
 | `BRIDGE_USER` / `BRIDGE_PASS` | `captain` / `nostromo` | Login credentials. **Change these.** |
 | `BROKER_HTTP` / `BROKER_WS` | `http://127.0.0.1:8910` / `ws://…` | Where the live broker is. |
 | `BRIDGE_SECURE_COOKIE` | unset | `1` marks the session cookie `Secure` (use with TLS). |
-| `BRIDGE_PROFILE` | `debug` | `release` for an optimized build. |
+| `BRIDGE_PROFILE` | `release` | `debug` for a faster-to-build unoptimized binary. |
 
 Stop it: `pkill -x nostromo-bridge`.

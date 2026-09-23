@@ -106,6 +106,39 @@ class BusSidebarModel extends ChangeNotifier {
   /// trigger the typewriter reveal of the newest row.
   int eventSeq = 0;
 
+  /// Whether this window is currently shown. A hidden window (a B5 fleet worker
+  /// ordered out) skips sidebar rebuilds and the clock tick entirely, and
+  /// catches up in one rebuild when it is shown again.
+  bool windowVisible = true;
+
+  void setWindowVisible(bool v) {
+    if (v == windowVisible) return;
+    windowVisible = v;
+    notifyListeners();
+  }
+
+  /// Signature of everything the roster/uplink rows DISPLAY. The broker pushes a
+  /// roster-only feed every ~3 s even when nothing changed; comparing this lets
+  /// [ingestFeed] skip the rebuild (a full-sidebar repaint of blurred glow text)
+  /// when the visible output would be identical.
+  String _rosterSig = '';
+
+  /// The ROSTER row's idle label — seconds under 90 s, whole minutes above.
+  /// Shared by the row renderer and [_rosterSig] so the signature changes
+  /// exactly when the displayed text does.
+  static String idleLabel(int secs) =>
+      secs > 90 ? '${(secs / 60).floor()}m' : '${secs}s';
+
+  String _computeRosterSig() {
+    final b = StringBuffer()..write(eventsPerHour());
+    for (final e in roster) {
+      b.write('|${e.paneId},${e.label},${e.role},${e.ready},${e.paused},'
+          '${e.userActive},${e.connected},${e.visible},${e.lastBusAckId},'
+          '${e.busQueueLen},${idleLabel(e.idleForSecs)},${e.state},${e.topic}');
+    }
+    return b.toString();
+  }
+
   /// Ids whose own-event arrived before the GlobalBusFeed row existed — the
   /// flash is applied when the row is appended (BusEvent is delivered to the
   /// target before the fleet broadcast, so the row may not exist yet).
@@ -159,6 +192,7 @@ class BusSidebarModel extends ChangeNotifier {
   void ingestFeed(GlobalBusFeedCmd feed) {
     roster = feed.roster;
     final ev = feed.event;
+    var changed = false;
     // Dedup against the CURRENT log (not an unbounded seen-set): bounds memory
     // AND survives a broker restart, which resets the broker's monotonic id back
     // to 1 — an old seen-set would wrongly drop those fresh post-restart events.
@@ -186,9 +220,15 @@ class BusSidebarModel extends ChangeNotifier {
       if (_pendingFlash.remove(ev.id)) _flashRow(row);
       _eventTimes.add(DateTime.now().millisecondsSinceEpoch);
       eventSeq++;
+      changed = true;
     }
-    _recomputeTags();
-    notifyListeners();
+    if (_recomputeTags()) changed = true;
+    final sig = _computeRosterSig();
+    if (sig != _rosterSig) {
+      _rosterSig = sig;
+      changed = true;
+    }
+    if (changed) notifyListeners();
   }
 
   /// Ingest a per-account usage snapshot (controller ACCOUNTS panel). Display
@@ -236,7 +276,9 @@ class BusSidebarModel extends ChangeNotifier {
     });
   }
 
-  void _recomputeTags() {
+  /// Returns true when any row's tag changed (so the caller must repaint).
+  bool _recomputeTags() {
+    var changed = false;
     final ackByLabel = <String, int>{};
     for (final r in roster) {
       ackByLabel[r.label] = r.lastBusAckId;
@@ -245,9 +287,13 @@ class BusSidebarModel extends ChangeNotifier {
       if (row.tag == 'QUEUED' && row.queuedTargets.isNotEmpty) {
         final allCaught =
             row.queuedTargets.every((t) => (ackByLabel[t] ?? 0) >= row.id);
-        if (allCaught) row.tag = 'OK';
+        if (allCaught) {
+          row.tag = 'OK';
+          changed = true;
+        }
       }
     }
+    return changed;
   }
 
   /// Collapse whitespace/control chars to a single tidy line — bus payloads can
@@ -332,11 +378,10 @@ class _BusSidebarState extends State<BusSidebar>
     with TickerProviderStateMixin {
   late final AnimationController _type;
   late final AnimationController _boot;
-  Timer? _clock;
-  Timer? _cursorTimer;
-  bool _cursorOn = false;
+  Timer? _slowRefresh;
   int _typedSeq = -1;
   bool _bootStarted = false;
+  bool _staleWhileHidden = false;
 
   @override
   void initState() {
@@ -350,11 +395,15 @@ class _BusSidebarState extends State<BusSidebar>
     // pump alive permanently, continuously re-rasterizing the blurred phosphor
     // text on Metal — the term never idles and GPU/raster memory climbs over
     // time. Timers fire one frame each; the engine idles in between.
-    _cursorTimer = Timer.periodic(const Duration(milliseconds: 600), (_) {
-      if (mounted) setState(() => _cursorOn = !_cursorOn);
-    });
-    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
+    //
+    // The whole sidebar used to rebuild on a 600 ms cursor blink AND a 1 s
+    // clock — ~3 full repaints of glow text per second in EVERY window, hidden
+    // ones included. The clock + cursor now live in [_SidebarClock], a tiny
+    // widget behind its own RepaintBoundary, so a tick repaints one line. The
+    // only remaining whole-sidebar timer is this 30 s refresh for
+    // minute-resolution text (account reset countdowns, the events/hour decay).
+    _slowRefresh = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted && widget.model.windowVisible) setState(() {});
     });
     widget.model.addListener(_onModel);
   }
@@ -368,12 +417,23 @@ class _BusSidebarState extends State<BusSidebar>
 
   void _onModel() {
     if (!mounted) return;
-    _maybeBoot();
     final m = widget.model;
+    // A hidden window does no sidebar work; it catches up in one rebuild (no
+    // typewriter replay) when it is shown again.
+    if (!m.windowVisible) {
+      _staleWhileHidden = true;
+      return;
+    }
+    _maybeBoot();
     if (m.eventSeq != _typedSeq) {
       _typedSeq = m.eventSeq;
-      _type.forward(from: 0);
+      if (_staleWhileHidden) {
+        _type.value = 1.0;
+      } else {
+        _type.forward(from: 0);
+      }
     }
+    _staleWhileHidden = false;
     setState(() {});
   }
 
@@ -396,8 +456,7 @@ class _BusSidebarState extends State<BusSidebar>
   @override
   void dispose() {
     widget.model.removeListener(_onModel);
-    _clock?.cancel();
-    _cursorTimer?.cancel();
+    _slowRefresh?.cancel();
     _type.dispose();
     _boot.dispose();
     super.dispose();
@@ -420,10 +479,15 @@ class _BusSidebarState extends State<BusSidebar>
             // No per-frame flicker: that would force a 60fps repaint loop.
             // PR-1 (OP-4): gated on the skin's fxScanlines flag. crt = true, so
             // this renders exactly as before; lcars/light/dark omit it.
+            // Own RepaintBoundary: without it the overlay (one drawRect per
+            // 3 px) was re-recorded every time anything else in the sidebar
+            // repainted, despite shouldRepaint => false.
             if (_tk.fxScanlines)
               const Positioned.fill(
                 child: IgnorePointer(
-                  child: CustomPaint(painter: _CrtOverlayPainter()),
+                  child: RepaintBoundary(
+                    child: CustomPaint(painter: _CrtOverlayPainter()),
+                  ),
                 ),
               ),
           ],
@@ -451,7 +515,7 @@ class _BusSidebarState extends State<BusSidebar>
             const SizedBox(height: 6),
             for (int i = 0; i < shipN && i < kNostromoShip.length; i++)
               _line(kNostromoShip[i], color: _base, glow: 8),
-            _line(_cursorChar(), color: _bright),
+            _line(((t * 8).floor()).isEven ? '▮' : ' ', color: _bright),
           ],
         );
       },
@@ -494,7 +558,7 @@ class _BusSidebarState extends State<BusSidebar>
             child: _line(connected ? 'LINK ● ONLINE' : 'LINK ○ OFFLINE',
                 color: connected ? _bright : _red),
           ),
-          _line('${_clockStr()} ${_cursorChar()}', color: _base),
+          _SidebarClock(model: widget.model, style: _style(color: _base)),
         ]),
       ],
     );
@@ -736,12 +800,10 @@ class _BusSidebarState extends State<BusSidebar>
     final expanded = widget.expanded;
     // Full collapsed payload is stored on the row; the docked view truncates
     // here at render, fullscreen shows it all (and wraps).
-    var payload = expanded ? r.payload : BusSidebarModel.truncate(r.payload);
-    if (newest) {
-      // typewriter reveal of the newest row's payload
-      final n = (payload.length * _type.value).round();
-      payload = payload.substring(0, n.clamp(0, payload.length));
-    }
+    final payload = expanded ? r.payload : BusSidebarModel.truncate(r.payload);
+    Widget payloadLine(String p) => expanded
+        ? Text('└ $p', softWrap: true, style: _style(color: _dim, size: 10))
+        : _line('└ $p', color: _dim, size: 10);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -770,13 +832,20 @@ class _BusSidebarState extends State<BusSidebar>
           ),
         ),
         if (payload.isNotEmpty)
-          expanded
-              ? Text(
-                  '└ $payload',
-                  softWrap: true,
-                  style: _style(color: _dim, size: 10),
+          newest
+              // Typewriter reveal of the newest row's payload. Only this line
+              // listens to the 600 ms controller, behind its own boundary.
+              ? RepaintBoundary(
+                  child: AnimatedBuilder(
+                    animation: _type,
+                    builder: (_, _) {
+                      final n = (payload.length * _type.value).round();
+                      return payloadLine(
+                          payload.substring(0, n.clamp(0, payload.length)));
+                    },
+                  ),
                 )
-              : _line('└ $payload', color: _dim, size: 10),
+              : payloadLine(payload),
       ],
     );
   }
@@ -853,9 +922,7 @@ class _BusSidebarState extends State<BusSidebar>
           // The idle-vs-working status pill: WORK / IDLE / ERR for a headless
           // worker, RDY for a pty/controller pane, coloured per the CRT theme.
           final (stLabel, stColor) = _statusFor(e);
-          final idle = e.idleForSecs > 90
-              ? '${(e.idleForSecs / 60).floor()}m'
-              : '${e.idleForSecs}s';
+          final idle = BusSidebarModel.idleLabel(e.idleForSecs);
           // B5: on the controller, tapping a worker row toggles its window
           // visibility. Show the state on BOTH sides so it's clearly clickable:
           // ◉ = shown (click to hide), ∅ = hidden (click to show).
@@ -965,6 +1032,7 @@ class _BusSidebarState extends State<BusSidebar>
         content: Text(
           'Spawn crew in slot "$label"?\n${s.cwd}\n\n'
           'It runs claude in that directory and joins the fleet. '
+          'Its window starts hidden — tap its roster row to show it. '
           "You won't be asked again this session.",
           style: _style(color: _base, size: 12, glow: 0),
         ),
@@ -1012,13 +1080,6 @@ class _BusSidebarState extends State<BusSidebar>
   }
 
   // ---- text helpers --------------------------------------------------------
-  String _cursorChar() => _cursorOn ? '▮' : ' ';
-
-  String _clockStr() {
-    final now = DateTime.now();
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${two(now.hour)}:${two(now.minute)}:${two(now.second)}';
-  }
 
   String _hhmmss(int tsMs) {
     final d = DateTime.fromMillisecondsSinceEpoch(tsMs);
@@ -1094,6 +1155,12 @@ class _BusSidebarState extends State<BusSidebar>
   /// emblem; the flashing block cursor was dropped as too distracting). Scaled
   /// to the rail width via [FittedBox]; no animation, so nothing to leak.
   Widget _logo() {
+    // Own layer: 46 pt text with 14 + 30 px blur shadows is the most expensive
+    // thing in the sidebar and never changes between repaints.
+    return RepaintBoundary(child: _logoBody());
+  }
+
+  Widget _logoBody() {
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 6),
       child: FittedBox(
@@ -1174,6 +1241,56 @@ class _WordmarkScanlines extends CustomPainter {
 /// Scanlines + a faint flickering wash. Cheap: a few `drawRect`s + one alpha
 /// from the flicker controller. Painted (not an `Opacity` widget) so it never
 /// forces an offscreen layer or dims the phosphor text.
+/// The sidebar footer clock (`HH:MM:SS ▮`). Its own widget + RepaintBoundary so
+/// the 1 Hz tick repaints this one line, not the whole glow-text sidebar. The
+/// cursor blinks at the same 1 Hz (the old separate 600 ms blink timer cost an
+/// extra full-sidebar repaint 1.7×/s). Skips the tick while the window is
+/// hidden.
+class _SidebarClock extends StatefulWidget {
+  final BusSidebarModel model;
+  final TextStyle style;
+  const _SidebarClock({required this.model, required this.style});
+
+  @override
+  State<_SidebarClock> createState() => _SidebarClockState();
+}
+
+class _SidebarClockState extends State<_SidebarClock> {
+  Timer? _tick;
+  bool _cursorOn = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || !widget.model.windowVisible) return;
+      setState(() => _cursorOn = !_cursorOn);
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return RepaintBoundary(
+      child: Text(
+        '${two(now.hour)}:${two(now.minute)}:${two(now.second)} '
+        '${_cursorOn ? '▮' : ' '}',
+        maxLines: 1,
+        overflow: TextOverflow.clip,
+        softWrap: false,
+        style: widget.style,
+      ),
+    );
+  }
+}
+
 class _CrtOverlayPainter extends CustomPainter {
   const _CrtOverlayPainter();
 

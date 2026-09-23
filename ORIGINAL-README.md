@@ -148,12 +148,12 @@ safe localhost default, so a fresh clone needs no `.env` at all**.
 | `OBSERVER_BIND` | `127.0.0.1:8787` | observerd daemon bind (localhost only; no auth — don't widen it) |
 | `OBSERVER_DIR` | `$HOME/.observer` | daemon data dir (events.db, jsonl, logs) |
 | `OBSERVER_LOG` | `$OBSERVER_DIR/logs/daemon.log` | daemon combined log |
-| `OBSERVER_PROFILE` | `debug` | cargo profile for observerd (`debug`\|`release`) |
+| `OBSERVER_PROFILE` | `release` | cargo profile for observerd (`release`\|`debug`) |
 | `OBSERVER_PROMPT_LOG_DIR` | `<repo>/logs/prompts` | daily prompt-log mirror dir |
 | `OBSERVER_RUST_LOG` | `info,observerd=debug` | observerd tracing filter |
-| `BROKER_PROFILE` / `BROKER_BIND` / `BROKER_LOG` | `debug` / `127.0.0.1:8910` / `$HOME/.observer-term/broker.log` | broker |
-| `TERM_PROFILE` | `debug` | flutter build profile for the terminal |
-| `BRIDGE_PROFILE` / `BRIDGE_BIND` | `debug` / `0.0.0.0:8911` | bridge (see Security) |
+| `BROKER_PROFILE` / `BROKER_BIND` / `BROKER_LOG` | `release` / `127.0.0.1:8910` / `$HOME/.observer-term/broker.log` | broker |
+| `TERM_PROFILE` | `release` | flutter build profile for the terminal |
+| `BRIDGE_PROFILE` / `BRIDGE_BIND` | `release` / `0.0.0.0:8911` | bridge (see Security) |
 | `BRIDGE_USER` / `BRIDGE_PASS` | `captain` / `change-me` | bridge login (see Security) |
 | `BROKER_HTTP` / `BROKER_WS` | `http://127.0.0.1:8910` / `ws://127.0.0.1:8910` | where the bridge proxies |
 | `BRIDGE_SECURE_COOKIE` | unset | set `1` only if you front the bridge with HTTPS |

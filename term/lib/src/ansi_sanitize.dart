@@ -43,8 +43,12 @@ AnsiSanitizeResult sanitizeXtermAnsi(String input) {
   while (i < len) {
     final c = input.codeUnitAt(i);
     if (c != _esc) {
-      out.writeCharCode(c);
-      i++;
+      // Copy the whole run of plain text up to the next ESC in one write (this
+      // runs on every terminal flush; per-character writes dominated its cost).
+      final next = input.indexOf('\x1b', i);
+      final end = next < 0 ? len : next;
+      out.write(input.substring(i, end));
+      i = end;
       continue;
     }
 
@@ -116,9 +120,13 @@ AnsiSanitizeResult sanitizeXtermAnsi(String input) {
 /// Emit an SGR sequence, injecting `21` (bold-off) when `22` is present without
 /// it so xterm.dart's `case 22` (faint-off only) is completed to a real normal-
 /// intensity reset.
+final RegExp _sgrParamSep = RegExp(r'[;:]');
+
 String _fixIntensitySgr(String params) {
   if (params.isEmpty) return '\x1b[m'; // reset
-  final tokens = params.split(RegExp(r'[;:]'));
+  // Most SGRs carry no `22`; skip the split entirely for them.
+  if (!params.contains('22')) return '\x1b[${params}m';
+  final tokens = params.split(_sgrParamSep);
   if (tokens.contains('22') && !tokens.contains('21')) {
     return '\x1b[21;${params}m';
   }

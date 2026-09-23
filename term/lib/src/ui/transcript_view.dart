@@ -10,6 +10,8 @@
 /// review; the green CRT chrome stays on the frame/sidebar.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../headless_worker.dart';
@@ -53,6 +55,26 @@ class _ResultItem extends _Item {
 /// Accumulates HeadlessEvents into renderable items + derived status/meta.
 class TranscriptModel extends ChangeNotifier {
   final List<_Item> _items = [];
+
+  /// Token deltas arrive dozens of times a second while a visible worker
+  /// streams; each notification rebuilds the view and re-lays-out the growing
+  /// message. Deltas are coalesced to at most one notification per
+  /// [deltaNotifyInterval] (~15 Hz); any other event notifies at once.
+  static const Duration deltaNotifyInterval = Duration(milliseconds: 66);
+  Timer? _deltaNotify;
+
+  void _notifyNow() {
+    _deltaNotify?.cancel();
+    _deltaNotify = null;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _deltaNotify?.cancel();
+    super.dispose();
+  }
+
   WorkerState state = WorkerState.starting;
   String model = '';
   String sessionId = '';
@@ -94,6 +116,7 @@ class TranscriptModel extends ChangeNotifier {
   }
 
   void ingest(HeadlessEvent e) {
+    final prevState = state;
     switch (e) {
       case HeadlessInit(:final sessionId, :final model):
         this.sessionId = sessionId;
@@ -147,7 +170,21 @@ class TranscriptModel extends ChangeNotifier {
       case HeadlessOther():
         break;
     }
-    notifyListeners();
+    switch (e) {
+      case HeadlessDelta():
+        // A state flip (idle → working) shows at once; the text itself is
+        // coalesced.
+        if (state != prevState) {
+          _notifyNow();
+        } else {
+          _deltaNotify ??= Timer(deltaNotifyInterval, _notifyNow);
+        }
+      case HeadlessUser() || HeadlessRateLimit() || HeadlessOther():
+        // Nothing visible changed unless the state did.
+        if (state != prevState) _notifyNow();
+      default:
+        _notifyNow();
+    }
   }
 
   /// Append verbatim tool output (from the term, which sees tool_result payloads
@@ -200,11 +237,17 @@ class _TranscriptViewState extends State<TranscriptView> {
     super.dispose();
   }
 
+  bool _scrollQueued = false;
+
   void _onChange() {
     if (!mounted) return;
     setState(() {});
-    // Autoscroll to the newest item.
+    // Autoscroll to the newest item — one post-frame callback per frame, not
+    // one per notification.
+    if (_scrollQueued) return;
+    _scrollQueued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollQueued = false;
       if (_scroll.hasClients) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
       }
@@ -345,8 +388,14 @@ class _TranscriptViewState extends State<TranscriptView> {
               ],
             ]),
             const SizedBox(height: 4),
-            SelectableText(it.text.toString(),
-                style: const TextStyle(color: _ink, fontSize: 14, height: 1.5)),
+            // Plain Text while streaming (cheaper to re-lay-out every update);
+            // selectable once the message is final.
+            if (it.streaming)
+              Text(it.text.toString(),
+                  style: const TextStyle(color: _ink, fontSize: 14, height: 1.5))
+            else
+              SelectableText(it.text.toString(),
+                  style: const TextStyle(color: _ink, fontSize: 14, height: 1.5)),
           ]),
         );
       case _ToolItem():

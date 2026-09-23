@@ -668,10 +668,11 @@ class BrokerClient {
 
   /// Manually spawn a worker into a slot (the controller sidebar's greyed
   /// empty-slot click). POSTs to /spawn; the broker forwards a Spawn to the
-  /// resident controller term. `hidden` defaults false — a manual start is
-  /// visible. Returns the broker's `{ok,...}` map, or `{ok:false}` on failure.
+  /// resident controller term. `hidden` defaults true — every worker starts
+  /// hidden (a visible window costs render CPU); reveal it from the sidebar's
+  /// ◉/∅ toggle. Returns the broker's `{ok,...}` map, or `{ok:false}` on failure.
   Future<Map<String, dynamic>> spawnWorker(String cwd,
-      {bool hidden = false}) async {
+      {bool hidden = true}) async {
     try {
       final res = await http.post(
         Uri.parse('$baseUrl/spawn'),

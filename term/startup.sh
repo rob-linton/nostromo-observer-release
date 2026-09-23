@@ -26,7 +26,9 @@ fi
 #     press `r` to hot-reload, `R` to hot-restart (needed for const/logo
 #     changes), `q` to quit. This is the loop to use while iterating on the UI.
 #   * Sources repo-root .env if present.
-#   * Builds debug by default; TERM_PROFILE=release for the optimized build.
+#   * Builds RELEASE by default (TERM_PROFILE=debug for a debug build). A
+#     release term uses ~⅓ the memory and less CPU than a debug one; the build
+#     is ~1 min cold, ~15 s after an edit (M3 Pro, 2026-09-23).
 #     (--run is always debug — hot reload requires the debug runtime.)
 #   * Launches the .app binary directly (not via `open`) so it inherits this
 #     shell's PATH — required for `claude` to be found when spawned in the pty.
@@ -180,7 +182,7 @@ fi
 # --------------------------------------------------------------------------
 # Defaults.
 # --------------------------------------------------------------------------
-: "${TERM_PROFILE:=debug}"   # debug | release
+: "${TERM_PROFILE:=release}"   # release | debug
 
 # --------------------------------------------------------------------------
 # Claude Code terminal renderer — force `tui: "default"` in ~/.nostromo-review-agent/settings.json.

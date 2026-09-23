@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -156,7 +157,13 @@ Future<List<FleetSlot>> putSlots(String token, List<FleetSlot> slots) async {
   }
 }
 
+String? _lastWindowTitle;
+
 Future<void> setWindowTitle(String title) async {
+  // The OSC title ticks ~1/s (spinner, elapsed time) and often repeats; skip
+  // the platform-channel round trip when nothing changed.
+  if (title == _lastWindowTitle) return;
+  _lastWindowTitle = title;
   try {
     await _windowChannel.invokeMethod('setTitle', title);
   } catch (_) {}
@@ -849,7 +856,44 @@ class _TerminalScreenState extends State<TerminalScreen> {
   // Trailing incomplete CSI held back by sanitizeXtermAnsi across flushes.
   String _ansiCarry = '';
   Timer? _writeFlushTimer;
+  // Adaptive flush: output after a quiet gap (keystroke echo, a single status
+  // redraw) flushes on the next ~60 fps frame so typing stays snappy; SUSTAINED
+  // output (claude streaming) flushes at ~30 fps. Every flush repaints the
+  // whole visible terminal (xterm.dart redraws every cell), so halving the
+  // streaming flush rate roughly halves the terminal's streaming CPU.
   static const _writeFlushInterval = Duration(milliseconds: 16);
+  static const _writeFlushIntervalStreaming = Duration(milliseconds: 33);
+  static const _streamingGapMs = 100;
+  int _lastFlushMs = 0;
+
+  Duration _nextFlushDelay() {
+    final gap = DateTime.now().millisecondsSinceEpoch - _lastFlushMs;
+    return gap > _streamingGapMs
+        ? _writeFlushInterval
+        : _writeFlushIntervalStreaming;
+  }
+
+  // Raw pty bytes for the broker, coalesced so a burst ships as ONE WebSocket
+  // frame per ~16 ms instead of one base64+JSON frame per 1 KB pty read.
+  final BytesBuilder _shipBuf = BytesBuilder(copy: false);
+  Timer? _shipTimer;
+  static const _shipFlushBytes = 64 * 1024;
+
+  void _queueShipOutput(Uint8List bytes) {
+    _shipBuf.add(bytes);
+    if (_shipBuf.length >= _shipFlushBytes) {
+      _flushShipOutput();
+      return;
+    }
+    _shipTimer ??= Timer(_writeFlushInterval, _flushShipOutput);
+  }
+
+  void _flushShipOutput() {
+    _shipTimer?.cancel();
+    _shipTimer = null;
+    if (_shipBuf.isEmpty) return;
+    _broker?.shipOutput(_shipBuf.takeBytes());
+  }
   static const _writeFlushThresholdBytes = 16 * 1024;
   static const _maxSyncWriteBytes = 8 * 1024;
   bool _flushing = false;
@@ -927,6 +971,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       // the sidebar or with set_worker_visible.
       if (_spawnHidden()) {
         _windowVisible = false;
+        _busModel.setWindowVisible(false);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           Future.delayed(const Duration(milliseconds: 120),
               () => _applyWindowVisible(false));
@@ -1255,16 +1300,17 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _writeFlushTimer = null;
         _flushPendingWrite();
       } else {
-        _writeFlushTimer ??= Timer(_writeFlushInterval, _flushPendingWrite);
+        _writeFlushTimer ??= Timer(_nextFlushDelay(), _flushPendingWrite);
       }
       _scheduleShipScreen();
     }));
     _outputSub = _pty!.output.listen((bytes) {
-      // Broker gets the original byte stream untouched.
-      _broker?.shipOutput(bytes);
+      // Broker gets the original byte stream untouched (only re-chunked).
+      _queueShipOutput(bytes);
       // Terminal gets bytes through the stateful decoder.
       _utf8ByteSink!.add(bytes);
     }, onDone: () {
+      _flushShipOutput();
       _utf8ByteSink?.close();
     });
 
@@ -1299,21 +1345,74 @@ class _TerminalScreenState extends State<TerminalScreen> {
     });
   }
 
+  // Screen snapshots for the broker: a trailing debounce (ship 100 ms after
+  // output goes quiet) with a 1 s MAX WAIT. The old per-chunk cancel+re-arm had
+  // no max wait, so continuous streaming shipped nothing until output paused
+  // (a stale read_screen), and re-created a Timer per 1 KB chunk. Serializing
+  // 200 lines is the expensive part, so while output streams it happens at
+  // most once a second; a snapshot identical to the last one shipped is
+  // skipped (claude's idle redraws often repaint the same text). The 8 s
+  // heartbeat keeps the broker's liveness watchdog fed regardless.
+  static const int _screenQuietMs = 100;
+  static const int _screenMaxWaitMs = 1000;
+  int _screenLastOutputMs = 0;
+  int _screenPendingSinceMs = 0;
+  String? _lastShippedScreen;
+  int _lastShippedCols = -1;
+  int _lastShippedRows = -1;
+
   void _scheduleShipScreen() {
-    _screenDebounce?.cancel();
-    _screenDebounce = Timer(const Duration(milliseconds: 100), () {
-      if (!mounted || _broker == null) return;
-      try {
-        // Ship the viewport PLUS preceding scrollback (up to _kShipScreenLines),
-        // not just the on-screen rows: the terminal is pane-sized again (~30-50
-        // rows), so a viewport-only snapshot would starve the MCP `read_screen`
-        // scraper. With `tui: default` xterm.dart keeps real scrollback, so this
-        // gives the controller genuine history. cols/rows stay the live viewport
-        // dimensions.
-        final text = serializeRecent(_terminal, maxLines: _kShipScreenLines);
-        _broker!.shipScreen(text, _terminal.viewWidth, _terminal.viewHeight);
-      } catch (_) {}
-    });
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _screenLastOutputMs = now;
+    if (_screenDebounce != null) return; // a check is already pending
+    _screenPendingSinceMs = now;
+    _screenDebounce = Timer(
+        const Duration(milliseconds: _screenQuietMs), _screenDebounceFired);
+  }
+
+  void _screenDebounceFired() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final quietFor = now - _screenLastOutputMs;
+    if (quietFor < _screenQuietMs &&
+        now - _screenPendingSinceMs < _screenMaxWaitMs) {
+      // Output is still arriving and the max wait hasn't elapsed: check again
+      // when the quiet window would end (one timer per ~100 ms, not per chunk).
+      _screenDebounce = Timer(
+          Duration(milliseconds: _screenQuietMs - quietFor),
+          _screenDebounceFired);
+      return;
+    }
+    _screenDebounce = null;
+    _shipScreenNow();
+    if (quietFor < _screenQuietMs) {
+      // Shipped on the max wait mid-stream — keep watching for the next one.
+      _screenPendingSinceMs = now;
+      _screenDebounce = Timer(
+          const Duration(milliseconds: _screenQuietMs), _screenDebounceFired);
+    }
+  }
+
+  void _shipScreenNow() {
+    if (!mounted || _broker == null) return;
+    try {
+      // Ship the viewport PLUS preceding scrollback (up to _kShipScreenLines),
+      // not just the on-screen rows: the terminal is pane-sized again (~30-50
+      // rows), so a viewport-only snapshot would starve the MCP `read_screen`
+      // scraper. With `tui: default` xterm.dart keeps real scrollback, so this
+      // gives the controller genuine history. cols/rows stay the live viewport
+      // dimensions.
+      final text = serializeRecent(_terminal, maxLines: _kShipScreenLines);
+      final cols = _terminal.viewWidth;
+      final rows = _terminal.viewHeight;
+      if (text != _lastShippedScreen ||
+          cols != _lastShippedCols ||
+          rows != _lastShippedRows) {
+        _broker!.shipScreen(text, cols, rows);
+        _lastShippedScreen = text;
+        _lastShippedCols = cols;
+        _lastShippedRows = rows;
+      }
+    } catch (_) {}
   }
 
   /// Drain the accumulated decoded string into xterm.dart in one or more
@@ -1327,6 +1426,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   void _flushPendingWrite() {
     _writeFlushTimer = null;
     if (_pendingWrite.isEmpty) return;
+    _lastFlushMs = DateTime.now().millisecondsSinceEpoch;
     if (_flushing) {
       // Re-entrant call (caller fired the threshold path and cancelled the
       // pending timer, or the timer fired while we were inside an async
@@ -1467,20 +1567,49 @@ class _TerminalScreenState extends State<TerminalScreen> {
         l.contains('maximum');
   }
 
+  // Cheap pre-filter for the watcher: the full check needs a "too long" phrase
+  // somewhere in the 4 KB tail, so only run it while one was seen in the last
+  // 4 KB of output. Before, every 1 KB pty chunk copied the 4 KB tail,
+  // lower-cased it and scanned it up to six times.
+  static final RegExp _tooLongRe = RegExp(
+      r'prompt is too long|prompt too long|input is too long',
+      caseSensitive: false);
+  String _fatalOverlap = '';
+  int _charsSinceTooLong = 1 << 30;
+
   void _watchControllerFatalError(String decoded) {
     // Controller only (the kickstarter is orchestrator-specific), and never
     // re-enter while a recovery is already in flight / cooling down.
     if (widget.role != Role.controller || _fatalRecovering) return;
     _fatalTail.write(decoded);
-    if (_fatalTail.length > 4096) {
+    // Trim lazily (at 2× the window) so the copy happens once per ~4 KB of
+    // output rather than on every chunk.
+    if (_fatalTail.length > 8192) {
       final s = _fatalTail.toString();
       _fatalTail
         ..clear()
         ..write(s.substring(s.length - 4096));
     }
-    if (!_isFatalContextError(_fatalTail.toString())) return;
+    // Scan only the new chunk plus a short overlap (a phrase split across two
+    // chunks still matches).
+    final probe = _fatalOverlap + decoded;
+    _fatalOverlap =
+        probe.length > 32 ? probe.substring(probe.length - 32) : probe;
+    if (_tooLongRe.hasMatch(probe)) {
+      _charsSinceTooLong = 0;
+    } else {
+      _charsSinceTooLong += decoded.length;
+    }
+    if (_charsSinceTooLong > 4096) return;
+    final tail = _fatalTail.toString();
+    if (!_isFatalContextError(
+        tail.length > 4096 ? tail.substring(tail.length - 4096) : tail)) {
+      return;
+    }
     _fatalRecovering = true;
     _fatalTail.clear();
+    _fatalOverlap = '';
+    _charsSinceTooLong = 1 << 30;
     _terminal.write(
         '\r\n[term] PRIORITY ONE: context-overflow error detected — '
         'auto-recovering (/clear + re-orient)…\r\n');
@@ -1961,6 +2090,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   /// (the source of truth for the roster). Used for launch-hide and SetVisible.
   void _applyWindowVisible(bool visible) {
     _windowVisible = visible;
+    _busModel.setWindowVisible(visible);
     setWindowVisible(visible);
     _broker?.reportVisibility(visible);
   }
@@ -2079,6 +2209,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   void dispose() {
     _writeFlushTimer?.cancel();
     _screenDebounce?.cancel();
+    _shipTimer?.cancel();
     _outputSub?.cancel();
     _utf8ByteSink?.close();
     _inboundSub?.cancel();
@@ -2190,13 +2321,23 @@ class _TerminalScreenState extends State<TerminalScreen> {
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.all(2),
-                child: _paneTerminal(),
+                // Fullscreen sidebar covers the terminal: keep it laid out at
+                // its docked size (no pty resize) but skip painting it.
+                child: Offstage(
+                  offstage: _sidebarMode == _SidebarMode.fullscreen,
+                  child: _paneTerminal(),
+                ),
               ),
             ),
+            // The docked rail keeps its width in fullscreen (same terminal
+            // size) but renders nothing — the overlay below is the only live
+            // sidebar, instead of two sets of timers + repaints.
             if (_sidebarMode != _SidebarMode.hidden)
               SizedBox(
                 width: kSidebarDockedWidth,
-                child: _paneSidebar(expanded: false),
+                child: _sidebarMode == _SidebarMode.fullscreen
+                    ? null
+                    : _paneSidebar(expanded: false),
               ),
           ],
         ),
@@ -2410,7 +2551,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
                         Row(
                           children: [
                             Expanded(
-                              child: Padding(
+                              // Fullscreen sidebar covers the terminal: keep it
+                              // laid out at its docked size (no pty resize) but
+                              // skip painting it.
+                              child: Offstage(
+                               offstage:
+                                   _sidebarMode == _SidebarMode.fullscreen,
+                               child: Padding(
                                 padding: const EdgeInsets.all(2),
                                 // C3: a headless worker renders the hybrid
                                 // TranscriptView; everything else is the pty
@@ -2439,16 +2586,22 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                         )),
                                 ),
                               ),
+                             ),
                             ),
                             // Reserve the docked rail in docked AND fullscreen so
                             // the terminal width (and pty size) doesn't change
                             // when overlaying the expanded sidebar.
+                            // In fullscreen the reserved rail renders nothing:
+                            // the overlay is the only live sidebar (not two sets
+                            // of timers + repaints).
                             if (_sidebarMode != _SidebarMode.hidden)
                               SizedBox(
                                 width: kSidebarDockedWidth,
                                 // RepaintBoundary: isolate the sidebar's periodic
                                 // repaints from the terminal (see _paneTerminal).
-                                child: RepaintBoundary(
+                                child: _sidebarMode == _SidebarMode.fullscreen
+                                    ? null
+                                    : RepaintBoundary(
                                   child: BusSidebar(
                                     model: _busModel,
                                     role: widget.role,

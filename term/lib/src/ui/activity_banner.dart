@@ -159,13 +159,23 @@ class _ActivityBannerState extends State<ActivityBanner>
     super.dispose();
   }
 
+  // The marquee re-runs this every animation frame; the text is constant for
+  // the whole scroll sweep, so cache the last measurement. The painter is
+  // disposed (it was leaked once per frame before).
+  String? _measuredText;
+  double _measuredWidth = 0;
+
   double _measureWidth(String text, TextStyle style) {
+    if (text == _measuredText) return _measuredWidth;
     final tp = TextPainter(
       text: TextSpan(text: text, style: style),
       maxLines: 1,
       textDirection: TextDirection.ltr,
     )..layout();
-    return tp.width;
+    _measuredWidth = tp.width;
+    tp.dispose();
+    _measuredText = text;
+    return _measuredWidth;
   }
 
   @override

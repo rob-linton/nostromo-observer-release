@@ -21,7 +21,81 @@ PaneRosterEntry pane(String label, {int ack = 0, int qlen = 0}) =>
     PaneRosterEntry('id-$label', label, 'worker', true, false, false, true, ack,
         qlen, 0, '', true);
 
+PaneRosterEntry idlePane(String label, int idleSecs) => PaneRosterEntry(
+    'id-$label', label, 'worker', true, false, false, true, 0, 0, idleSecs, '',
+    true);
+
 void main() {
+  group('roster-only feeds repaint only when the DISPLAYED roster changes', () {
+    test('an identical roster push does not notify', () {
+      final m = BusSidebarModel();
+      var n = 0;
+      m.addListener(() => n++);
+      m.ingestFeed(feed(roster: [pane('w1'), pane('w2')]));
+      expect(n, 1);
+      m.ingestFeed(feed(roster: [pane('w1'), pane('w2')]));
+      m.ingestFeed(feed(roster: [pane('w1'), pane('w2')]));
+      expect(n, 1, reason: 'the broker re-pushes the roster every ~3 s');
+    });
+
+    test('an idle-seconds change past 90 s only notifies when the MINUTE '
+        'label changes', () {
+      final m = BusSidebarModel();
+      var n = 0;
+      m.addListener(() => n++);
+      m.ingestFeed(feed(roster: [idlePane('w1', 125)])); // "2m"
+      m.ingestFeed(feed(roster: [idlePane('w1', 128)])); // still "2m"
+      expect(n, 1);
+      m.ingestFeed(feed(roster: [idlePane('w1', 181)])); // "3m"
+      expect(n, 2);
+    });
+
+    test('under 90 s every displayed second is a change', () {
+      final m = BusSidebarModel();
+      var n = 0;
+      m.addListener(() => n++);
+      m.ingestFeed(feed(roster: [idlePane('w1', 10)]));
+      m.ingestFeed(feed(roster: [idlePane('w1', 13)]));
+      expect(n, 2);
+    });
+
+    test('a new event always notifies, and a QUEUED→OK flip notifies', () {
+      final m = BusSidebarModel();
+      var n = 0;
+      m.addListener(() => n++);
+      m.ingestFeed(feed(
+          event: ev(7, delivered: const [], queued: ['w1']),
+          roster: [pane('w1', ack: 0)]));
+      expect(n, 1);
+      m.ingestFeed(feed(roster: [pane('w1', ack: 0)])); // unchanged
+      expect(n, 1);
+      m.ingestFeed(feed(roster: [pane('w1', ack: 7)])); // catches up → OK
+      expect(n, 2);
+      expect(m.log.single.tag, 'OK');
+    });
+
+    test('idleLabel matches the roster row format', () {
+      expect(BusSidebarModel.idleLabel(0), '0s');
+      expect(BusSidebarModel.idleLabel(90), '90s');
+      expect(BusSidebarModel.idleLabel(91), '1m');
+      expect(BusSidebarModel.idleLabel(3600), '60m');
+    });
+  });
+
+  test('setWindowVisible notifies only on a real change', () {
+    final m = BusSidebarModel();
+    var n = 0;
+    m.addListener(() => n++);
+    m.setWindowVisible(true); // already visible
+    expect(n, 0);
+    m.setWindowVisible(false);
+    m.setWindowVisible(false);
+    expect(n, 1);
+    expect(m.windowVisible, isFalse);
+    m.setWindowVisible(true);
+    expect(n, 2);
+  });
+
   test('log is capped and deduped by event id', () {
     final m = BusSidebarModel();
     for (var i = 1; i <= 30; i++) {

@@ -3,6 +3,10 @@ import CoreGraphics
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
+  /// True while this window is ordered out by a B5 `setVisible(false)` — the
+  /// AppDelegate must not treat that as "last window closed" and quit.
+  var hiddenOnPurpose = false
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
@@ -49,9 +53,11 @@ class MainFlutterWindow: NSWindow {
         // the window list; makeKeyAndOrderFront brings it back.
         let visible = call.arguments as? Bool ?? true
         if visible {
+          self.hiddenOnPurpose = false
           NSApp.activate(ignoringOtherApps: true)
           self.makeKeyAndOrderFront(nil)
         } else {
+          self.hiddenOnPurpose = true
           self.orderOut(nil)
         }
         result(nil)

@@ -44,7 +44,9 @@ fi
 #     already be up.
 #
 # Component profiles come from repo-root .env (each sub-script re-reads it):
-#   OBSERVER_PROFILE / BROKER_PROFILE / TERM_PROFILE / BRIDGE_PROFILE = debug|release
+#   OBSERVER_PROFILE / BROKER_PROFILE / TERM_PROFILE / BRIDGE_PROFILE = release|debug
+#   (all default to release — lower CPU + memory; cold build ~4-5 min total the
+#   first time, seconds after an edit).
 #
 # Runs on macOS (Apple Silicon) and Linux (x86_64); the platform is detected
 # automatically and only affects how the Flutter `term` front-end is built,
@@ -172,7 +174,7 @@ load_env "$ENV_FILE"
 : "${OBSERVER_BIND:=127.0.0.1:8787}"
 : "${OBSERVER_DIR:=$HOME/.observer}"
 : "${OBSERVER_LOG:=$OBSERVER_DIR/logs/daemon.log}"
-: "${OBSERVER_PROFILE:=debug}"    # debug | release
+: "${OBSERVER_PROFILE:=release}"    # release | debug
 : "${OBSERVER_PROMPT_LOG_DIR:=$REPO_ROOT/logs/prompts}"
 # RUST_LOG for the daemon is applied INLINE on its command below, not exported,
 # so it can't leak into the broker/term/bridge sub-scripts (whose own defaults

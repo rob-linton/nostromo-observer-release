@@ -9,7 +9,7 @@ fi
 #
 #   * Kills any already-running bridge instance (single-instance daemon).
 #   * Sources repo-root .env if present.
-#   * Builds the Rust binary (debug by default; release with BRIDGE_PROFILE=release).
+#   * Builds the Rust binary (release by default; debug with BRIDGE_PROFILE=debug).
 #   * Launches in the background; waits for /healthz.
 #
 # SAFETY: this script ONLY touches `nostromo-bridge`. It never kills, bounces,
@@ -56,7 +56,7 @@ load_env() {
 load_env "$ENV_FILE"
 load_env "$BRIDGE_DIR/.env"
 
-: "${BRIDGE_PROFILE:=debug}"
+: "${BRIDGE_PROFILE:=release}"
 : "${BRIDGE_BIND:=127.0.0.1:8911}"  # loopback default; expose via a WG IP + BRIDGE_PASS
 : "${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:=$HOME/.observer-term}"
 : "${BRIDGE_LOG:=$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/bridge.log}"

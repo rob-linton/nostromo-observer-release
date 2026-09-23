@@ -1701,8 +1701,9 @@ async fn slots_set(
 //
 // Manual worker spawn from the controller sidebar (a click on a greyed empty
 // slot). Shares `spawn::spawn_worker_impl` with the spawn_worker MCP tool.
-// HTTP default is VISIBLE (a manual start), unlike the MCP default (hidden
-// fleet).
+// Default HIDDEN, same as the MCP tool (operator 2026-09-23: every worker
+// starts hidden — a visible window costs render CPU; reveal it from the XO
+// sidebar's ◉/∅ toggle or set_worker_visible). The XO is never spawned here.
 
 #[derive(Deserialize)]
 struct SpawnBody {
@@ -1721,7 +1722,7 @@ async fn pane_spawn(
         &state,
         &body.cwd,
         body.label.as_deref(),
-        body.hidden.unwrap_or(false),
+        body.hidden.unwrap_or(true),
     )
     .await
     {
