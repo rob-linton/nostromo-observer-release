@@ -268,6 +268,40 @@ check("C5 a full page that reaches past the window start is covered", m._coverag
 check("C5 a page below the limit is covered", m._coverage_error(young[:2], now, 24), "")
 m._PR_FETCH_LIMIT = saved_limit
 
+# 14. C1 (adversary panel wf_8b4b380d-fc0, critical): a receipt clears only the check KINDS its own
+#     re-run performed, a trivial command clears nothing, a multi-kind claim needs every kind, and
+#     when the branch names no claimant only an XO re-run counts. Before this, one `-- true` receipt
+#     (or a lint run) discharged every claim in a PR, and the claiming lane could discharge itself.
+import datetime as _dt
+_T0 = _dt.datetime(2026, 9, 24, 1, 0, tzinfo=_dt.timezone.utc)
+_T1 = _T0 + _dt.timedelta(minutes=30)
+def _rcpt(cmd, by="xo", ref="7936"):
+    raw = {"written_by": m._MEASURED_BY, "claimed_cmd": cmd, "cmd": cmd, "exit_code": 0, "by": by}
+    return {"refs": [ref], "ts": _T1, "by": by, "cmd": cmd, "quality": "green", "raw": raw}
+def _claim(kinds, claimant=None):
+    return {"label": "PR #7936", "refs": ["7936"], "ts_dt": _T0, "claimant": claimant,
+            "phrase": "36/36 pass", "text": "x", "kinds": kinds}
+def _ok(c, rs):
+    return m._discharge(c, rs, set(), [])[0]
+check("C1 receipt kinds: `true` performs no check", m._receipt_kinds({"claimed_cmd": "true"}), set())
+check("C1 receipt kinds: a shellcheck run is shellcheck only",
+      m._receipt_kinds({"claimed_cmd": "shellcheck -S warning scripts/x.sh"}), {"shellcheck"})
+check("C1 receipt kinds: a selftest harness is a test run",
+      m._receipt_kinds({"claimed_cmd": "bash scripts/check-vector-rag-provisioner-selftest.sh"}), {"test"})
+check("C1 a `true` receipt does NOT clear a test claim", _ok(_claim(["test"]), [_rcpt("true")]), False)
+check("C1 a shellcheck receipt does NOT clear a test claim",
+      _ok(_claim(["test"]), [_rcpt("shellcheck scripts/x.sh")]), False)
+check("C1 a test re-run clears a test claim",
+      _ok(_claim(["test"]), [_rcpt("bash scripts/check-x-selftest.sh")]), True)
+check("C1 a two-kind claim with only one kind re-run is NOT cleared",
+      _ok(_claim(["shellcheck", "test"]), [_rcpt("shellcheck scripts/x.sh")]), False)
+check("C1 a two-kind claim is cleared once BOTH kinds are re-run",
+      _ok(_claim(["shellcheck", "test"]),
+          [_rcpt("shellcheck scripts/x.sh"), _rcpt("bash scripts/check-x-selftest.sh")]), True)
+check("C1 claimant unknown: a lane's own receipt does NOT count",
+      _ok(_claim(["test"]), [_rcpt("bash scripts/check-x-selftest.sh", by="sampleproject6")]), False)
+check("C1 a generic claim is not cleared by a trivial command", _ok(_claim(["generic"]), [_rcpt("true")]), False)
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))

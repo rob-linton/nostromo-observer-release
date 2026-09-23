@@ -571,6 +571,82 @@ def _oracle_problem(r: dict) -> str:
     return ""
 
 
+# The check KINDS a receipt's re-run actually performed, read from the command it states it
+# re-ran (`claimed_cmd`, which _oracle_problem guarantees the run contains). A receipt clears only
+# the claim kinds it performed: a shellcheck re-run is no verdict on "36/36 arms PASS", and a
+# trivial command (`true`, `echo ok`) performs no check at all, so it clears nothing (adversary
+# panel wf_8b4b380d-fc0 C1: `--claimed-cmd true -- true` discharged a PR's test claims).
+_RECEIPT_KIND_RX = dict(_KIND_CHECK_RX)
+_RECEIPT_KIND_RX["test"] = re.compile(
+    r"\b(test|tests|check-?test|cargo\s*test|flutter\s*test|nextest|unit|integration|pytest)\b"
+    r"|self-?test|test-[\w.-]+\.sh|_test\.(py|sh|dart)\b", re.I)
+
+
+def _receipt_kinds(r: dict) -> set:
+    cmd = str(r.get("claimed_cmd") or "")
+    return {k for k, rx in _RECEIPT_KIND_RX.items() if rx.search(cmd)}
+
+
+def _claim_kinds(c: dict) -> set:
+    """The kinds a claim needs cleared. A PR claim lists every kind its body asserted; a
+    decision-log claim has one phrase."""
+    ks = set(c.get("kinds") or [_claim_kind(c.get("phrase", ""))])
+    return ks or {"generic"}
+
+
+# When the branch cannot name the claiming lane (this plan's `prd-*` branches), the only
+# re-runner that is independent by construction is the XO: a lane's own receipt would be the
+# claimant corroborating itself (panel wf_8b4b380d-fc0 C1).
+_INDEPENDENT_WHEN_CLAIMANT_UNKNOWN = {"xo", "controller"}
+
+
+def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list):
+    """Does the set of GREEN measured receipts clear claim `c`? -> (ok, kinds_covered).
+
+    A receipt counts when it names one of the claim's refs, post-dates the claim, is not the
+    claimant re-running itself (and, when the branch names no claimant, was run by the XO),
+    and it clears only the check kinds its own re-run command performed. The claim is cleared
+    once every kind it asserted is covered (panel wf_8b4b380d-fc0 C1)."""
+    ok = False
+    need = _claim_kinds(c)
+    covered = set()
+    for r in green:
+        hit = next((rr for rr in r["refs"] if _ref_match(rr, c["refs"])), None)
+        if hit is None:
+            continue
+        linked_refs.add(hit)
+        if c["ts_dt"] is not None:
+            if r["ts"] is None or r["ts"] < c["ts_dt"]:
+                continue  # re-run predates the claim: proves nothing
+        if c.get("claimant") is None and re.sub(r"[^a-z]", "", str(r.get("by") or "").lower()) \
+                not in _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN:
+            self_receipts.append({
+                "claim": c["label"], "claimant": None, "by": r.get("by"),
+                "why": "claimant unknown (branch names no lane), so only an XO re-run is "
+                       "independent by construction",
+            })
+            continue
+        # INDEPENDENCE, ENFORCED. This rule was documented in this file's own header
+        # ("by — who ran it; must NOT be the pane that made the claim") and no code
+        # applied it, so the claimant could corroborate itself and read as green. That
+        # is the same shape as a check that passes when pointed at itself. A re-run by
+        # the claimant proves the claimant can repeat itself; it is not a second
+        # observation, which is the entire point of this instrument.
+        if _same_actor(r.get("by"), c.get("claimant")):
+            self_receipts.append({
+                "claim": c["label"], "claimant": c.get("claimant"), "by": r.get("by"),
+                "why": "re-run by the claimant — not a second observation",
+            })
+            continue
+        # KIND COVERAGE: this receipt clears only the kinds its re-run performed.
+        covered |= _receipt_kinds(r["raw"])
+        want = need - {"generic"}
+        if (want and want <= covered) or (not want and covered):
+            ok = True
+            break
+    return ok, covered
+
+
 def _unusable_why(r: dict) -> str:
     if str(r.get("independence", "")).strip().lower() == "self":
         return "self-receipt: the claimant re-ran itself, which is not a second observation"
@@ -1067,38 +1143,20 @@ def main() -> None:
             # reruns.jsonl receipt below.
             ci_corroborated.append(c["label"])
             continue
-        ok = False
-        for r in green:
-            hit = next((rr for rr in r["refs"] if _ref_match(rr, c["refs"])), None)
-            if hit is None:
-                continue
-            linked_refs.add(hit)
-            if c["ts_dt"] is not None:
-                if r["ts"] is None or r["ts"] < c["ts_dt"]:
-                    continue  # re-run predates the claim: proves nothing
-            # INDEPENDENCE, ENFORCED. This rule was documented in this file's own header
-            # ("by — who ran it; must NOT be the pane that made the claim") and no code
-            # applied it, so the claimant could corroborate itself and read as green. That
-            # is the same shape as a check that passes when pointed at itself. A re-run by
-            # the claimant proves the claimant can repeat itself; it is not a second
-            # observation, which is the entire point of this instrument.
-            if _same_actor(r.get("by"), c.get("claimant")):
-                self_receipts.append({
-                    "claim": c["label"], "claimant": c.get("claimant"), "by": r.get("by"),
-                    "why": "re-run by the claimant — not a second observation",
-                })
-                continue
-            ok = True
-            break
+        ok, covered = _discharge(c, green, linked_refs, self_receipts)
+        need = _claim_kinds(c)
         if ok:
             continue
+        missing = sorted((need - {"generic"}) - covered) if covered else []
         snippet = c["text"][:140]
         refs = ", ".join(c["refs"][:6]) or "none"
         findings.append(
             {
                 "ts": c["ts"],
                 "label": c["label"],
-                "claim": f'"{c["phrase"]}" [refs: {refs}] :: {snippet}',
+                "claim": f'"{c["phrase"]}" [refs: {refs}]'
+                         + (f' [kinds still uncovered: {", ".join(missing)}]' if missing else "")
+                         + f' :: {snippet}',
                 "corroborated": False,
             }
         )
