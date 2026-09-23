@@ -197,7 +197,7 @@ def main() -> None:
     # and dependabot PRs that are NOT this fleet's work), restrict to OUR lane: PRs by our
     # author, dangling branches under our branch prefix. Without this filter the floor would
     # FAIL every tick on other contributors'/bots' open PRs — over-broad, not wrong-repo.
-    pr_author, branch_prefix, plan_since = None, None, None
+    pr_author, branch_prefix, plan_since, exec_include = None, None, None, None
     try:
         _cfg = json.load(
             open(os.path.join(root, "reports/orchestrator/floor-config.json"))
@@ -210,9 +210,11 @@ def main() -> None:
         # every contributor's branch in a shared repo would be reported.
         _ed = _cfg.get("execution_repo_dir") or _cfg.get("execution_repo_path")
         _also = {
-            os.path.realpath(str(a.get("path", "")))
+            # `dir` is the key floor-config actually writes (and what section 5 below reads);
+            # reading only `path` made this set always empty (panel wf_38331e09-051 C3).
+            os.path.realpath(str(a.get("dir") or a.get("path") or ""))
             for a in (_cfg.get("also_audit_repos") or [])
-            if isinstance(a, dict) and a.get("path")
+            if isinstance(a, dict) and (a.get("dir") or a.get("path"))
         }
         if _ed and os.path.realpath(_ed) in _also:
             audit_note = f"controller repo (default); execution repo {_ed} audited via also_audit_repos"
@@ -222,6 +224,14 @@ def main() -> None:
             pr_author = _cfg.get("execution_pr_author") or None
             branch_prefix = _cfg.get("execution_branch_prefix") or None
             plan_since = _cfg.get("execution_since") or None
+            _inc = _cfg.get("execution_branch_include") or None
+            if _inc:
+                try:
+                    import re as _re_inc
+                    exec_include = _re_inc.compile(_inc, _re_inc.I)
+                    audit_note += ", branch_include set"
+                except Exception:
+                    audit_note += ", branch_include INVALID (dangling-branch check off)"
             if pr_author:
                 audit_note += f", author={pr_author}"
             if branch_prefix:
@@ -327,12 +337,17 @@ def main() -> None:
     # --- 3. FINDING: pushed branch with no open PR and no merged PR ----------
     no_open = [(b, sha) for (b, sha) in branches if b not in open_heads]
     if audit_dir != root:
-        # SHARED execution repo: dangling-branch detection is noise here. Dozens of
-        # undeleted PR/ branches from PRIOR programs each cost a merged-check (budget
-        # exhaustion) and none is current-plan work — our workflow --delete-branch on
-        # merge, so a real dangling current-plan branch does not occur. The load-bearing
-        # current-plan signal is the green-idle-PR check below (author + since filtered).
-        no_open = []
+        # SHARED execution repo: undeleted branches from PRIOR programmes each cost a
+        # merged-check and none is this plan's work. This used to drop EVERY branch
+        # (`no_open = []`), which made a pushed-but-never-PR'd THIS-plan branch invisible:
+        # feat/revoke-125335 sat with no PR and the gate read clean (adversary panel
+        # wf_38331e09-051 C3). Scope the check with the plan's own allowlist instead —
+        # the same `execution_branch_include` claim-vs-rerun uses. With no allowlist the
+        # old behaviour stands (and the subject note says the check is off).
+        if exec_include is not None:
+            no_open = [(b, sha) for (b, sha) in no_open if exec_include.search(b)]
+        else:
+            no_open = []
     resolved = len(branches) - len(no_open)  # branches settled by the open list
     budget, skipped = merged_max, []
     deadline = time.monotonic() + max(60, timeout * 4)
