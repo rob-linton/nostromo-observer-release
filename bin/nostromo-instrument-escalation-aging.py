@@ -21,9 +21,12 @@ so resolution is DERIVED; this is the whole definition, nothing else counts)
        field. Truthy excludes: None, False, 0, empty list/dict, and the strings
        "", "false", "no", "0", "none", "null", "unresolved", "open", "pending"
        (case-insensitive). Future-proofing: today no row carries these fields.
-   (2) PEER MARKER — a LATER row with the SAME (label, reason) key whose text
-       (its `reason` + `screen_excerpt`, lowercased) contains any of:
-       "resolved", "cleared", "closed", "stand down", "stood down".
+   (2) PEER CLOSE — a LATER row with the SAME (label, reason) key that STRUCTURALLY
+       asserts closure: a truthy resolution field, or a close-class `state` /
+       `disposition` (see _structured_close). Free text NEVER closes: until
+       2026-09-23 a later row's text containing "resolved"/"cleared"/"closed" did,
+       so a RE-FILE saying "port 443 still closed" closed the older rows of its own
+       open streak and restarted the clock (panel wf_aba10f2a-2e0 L2F3).
    (3) CLEAN VERDICT — a LATER row with the same (label, reason) whose text
        reports a clean result: "violated 0", "0 violated", or "ledger clean"
        (the `intent-ledger/ledger_verdict` case, where a subsequent
@@ -218,6 +221,25 @@ def _resolution_ref_target(row) -> str:
     return target if target and _norm(target) not in FALSEY_STRINGS else ""
 
 
+def _structured_close(row) -> bool:
+    """Does this row STRUCTURALLY assert that its kind is closed? (Never free text.)
+
+    True for a truthy resolution field (`resolved` / `resolved_at` / `resolution` / … — the
+    pending-condition shapes `resolves_when`/`_if`/`_at` are excluded by _is_resolution_field)
+    or a close-class `state` / `disposition` (what bin/nostromo-escalation-close.py writes:
+    resolved | superseded | stood_down, plus cleared/closed/operator_gated)."""
+    if not isinstance(row, dict):
+        return False
+    for field in row:
+        if _is_resolution_field(field) and _truthy(row.get(field)):
+            return True
+    for field in ("state", "disposition"):
+        v = _s_get(row, field)
+        if v and _norm(v) in RESOLUTION_DISPOSITIONS:
+            return True
+    return False
+
+
 def _truthy(value) -> bool:
     """Is an explicit resolution field actually asserting resolution?"""
     if value is None or value is False:
@@ -394,6 +416,17 @@ def analyze(path: pathlib.Path):
         # be aged as though it were an open escalation.
         if _resolution_ref_target(row):
             return True
+        # A same-kind row that STRUCTURALLY closes an EARLIER open row of its kind (see
+        # resolution_of's peer rule) is the closure itself, not a new open instance. Without
+        # this it closed the earlier rows and then aged as an open escalation of its own —
+        # the self-perpetuating close row. A structured close with NO earlier row of its kind
+        # is still a born-resolved finding and ages (panel wyuo24d2m guard kept).
+        if _structured_close(row) and any(
+            g["idx"] < f["idx"]
+            and not (f["ts"] is not None and g["ts"] is not None and f["ts"] < g["ts"])
+            for g in groups.get(f["key"], ())
+        ):
+            return True
         # A row that names what it closes IS a closure, whatever it called the
         # field — and must never be aged as though it were an open escalation.
         return bool(_pointer_target(row)) and _has_marker(
@@ -447,10 +480,19 @@ def analyze(path: pathlib.Path):
                 continue
             if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
                 continue  # an out-of-order append is not "later"
-            text = later["text"]
-            if _has_marker(text, RESOLVED_MARKERS):
-                return "peer-marker"
-            if _has_marker(text, CLEAN_VERDICT_MARKERS):
+            # STRUCTURED peer closure only (adversary panel wf_aba10f2a-2e0 L2F3, 2026-09-23).
+            # This used to be `_has_marker(text, RESOLVED_MARKERS)`: ANY later same-kind row whose
+            # free text contained "resolved/cleared/closed" closed this one — including a RE-FILE
+            # saying "port 443 still closed" or "still NOT resolved; lock not cleared". Once #739
+            # made the gate age the OLDEST row of an open streak, that closure removed the old
+            # rows from the streak and restarted the clock at the re-file (measured: a critical
+            # first filed 3 h ago, re-filed 9 min ago with "port 443 still closed" -> PASS rc=0).
+            # A word in prose cannot tell a closure from a description of the problem, so a
+            # same-kind peer now closes only by a STRUCTURED assertion: a truthy resolution
+            # field, or a close-class `state`/`disposition` (the close CLI's shape).
+            if _structured_close(later.get("row")):
+                return "peer-structured"
+            if _has_marker(later["text"], CLEAN_VERDICT_MARKERS):
                 return "clean-verdict"
         return None
 

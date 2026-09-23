@@ -118,6 +118,64 @@ check("measured oracle-mismatch is unusable",
       m._receipt_quality(dict(WR, exit_code=0, oracle_mismatch=True), 0), "unusable")
 check("measured row with no exit_code is unusable", m._receipt_quality(dict(WR), None), "unusable")
 
+# 9. THIS PLAN'S IDIOMS (panel wf_aba10f2a-2e0 L2F2, 2026-09-23). #7878 and #7905 registered NO
+#    claim, so the gate reported PASS checked=1. Every string below is lifted from a real merged
+#    PR body; the trailing backtick span reproduces the full-body context that made the old
+#    suppressor call "`flutter analyze` — clean" quoted.
+for src, kind in (
+    ("All new tests pass, verified RED→GREEN by running (not asserted):", "test"),
+    ("16 consumer files — 81 tests, 1 pre-existing intentional skip, 0 failures.", "test"),
+    ("- **GREEN:** +169 on the targeted set", "test"),
+    ("00:12 +169: All tests passed!", "test"),
+    ("- `flutter analyze` — clean, 0 issues\n- see `reports/mcp/w-chat.md`", "analyze"),
+    ("- `flutter analyze` on `chat/`: clean.\n- `+1919 ~16 -17`", "analyze"),
+    ("- **GREEN**: 14/14 files pass (96 tests)", "test"),
+    ("it's done — tests green, don't merge yet", "test"),     # apostrophes are not quotes
+):
+    ph, why = m._matched_phrase(src.lower())
+    check(f"L2F2 claim seen: {src[:44]!r}", bool(ph), True)
+    check(f"L2F2 claim kind: {src[:44]!r}", m._claim_kind(ph), kind)
+# ...and the other direction: quotes, negations and red reports stay NON-claims.
+for src in (
+    "so 'wait for CI green' is a vacuous instruction I had been giving workers",   # fixture A
+    'the gate prints "tests green" only when every arm ran',
+    "the gate prints `flutter analyze clean` on success",   # whole match inside one code span
+    "tests not green yet",
+    "VERDICT=FAIL (2 arms red)",
+    "not all new tests pass",
+    "81 tests, 1 skip, 3 failures",
+    "Full `chat/` suite `+1919 ~16 -17`: 14 failed to load",
+    "- **GREEN:** +1919 ~16 -17 in the aggregate run",
+    "3/5 tests pass",
+):
+    ph, _ = m._matched_phrase(src.lower())
+    check(f"L2F2 non-claim stays non-claim: {src[:44]!r}", ph, None)
+
+# 10. A PR is CI-corroborated only if CI ran a check of EVERY kind it claims. #7878's first
+#     hit is an analyze claim (CI runs Flutter analyze) but it ALSO claims tests (CI does not).
+FLUTTER_ANALYZE_ONLY = [{"name": "Flutter analyze", "conclusion": "SUCCESS"},
+                        {"name": "Rustfmt", "conclusion": "SKIPPED"}]
+body = ("- `flutter analyze` — clean, 0 issues\nAll new tests pass.\n"
+        "81 tests, 1 skip, 0 failures\n`reports/x.md`").lower()
+kinds = {m._claim_kind(ph) for ph in m._all_claim_phrases(body)}
+check("L2F2 #7878 shape asserts both analyze AND test", kinds >= {"analyze", "test"}, True)
+from datetime import datetime, timezone
+claims, err = m._pr_claims_from(
+    [{"number": 7878, "title": "fix(chat)", "body": body, "mergedAt": datetime.now(timezone.utc).isoformat(),
+      "mergeCommit": {"oid": "84d6a9f74028266273709e1d7b82a401f4a07d5a"}, "headRefName": "PR/x",
+      "statusCheckRollup": FLUTTER_ANALYZE_ONLY}], datetime.now(timezone.utc), 24)
+check("L2F2 #7878 shape is NOT CI-corroborated (tests never ran in CI)",
+      [c["ci_ok"] for c in claims], [False])
+check("L2F2 #7878 reports the UNCOVERED phrase", m._claim_kind(claims[0]["phrase"]), "test")
+
+# 11. The merged-PR fetch covers the WHOLE window: a merged:>= search from the window start,
+#     not a fixed --limit 80 (which covered ~21 h of 24 on the shared repo).
+now = datetime(2026, 9, 23, 12, 0, 0, tzinfo=timezone.utc)
+argv = m._pr_fetch_argv(now, 24)
+check("L2F2 fetch uses a merged:>= window search",
+      any(a.startswith("merged:>=2026-09-22T11:00:00Z") for a in argv), True)
+check("L2F2 fetch limit is not the old 80", int(argv[argv.index("--limit") + 1]) >= 1000, True)
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))

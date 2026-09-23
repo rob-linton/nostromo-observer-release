@@ -223,8 +223,10 @@ def _claim_kind(phrase) -> str:
         return "generic"
     # test-shaped: "tests green", "all tests pass", "suite green", "N passed, 0 failed",
     # "12/12 pass", "40/40 passing"
+    # "green: +169" (flutter's +N counter) is a TEST claim too — without this it fell to
+    # 'generic', which ANY green check (e.g. rustfmt) would falsely corroborate.
     if ("test" in p or "suite" in p or "passed" in p or "passing" in p
-            or "pass" in p or re.search(r"\d+\s*/\s*\d+", p)):
+            or "pass" in p or re.search(r"\d+\s*/\s*\d+", p) or re.search(r"\+\d+", p)):
         return "test"
     return "generic"
 
@@ -264,8 +266,10 @@ CLAIM_PHRASES = (
     "suite green",
     "ci green",
 )
-# "12/12 pass", "7 / 7 green", "40/40 passing"
-RX_RATIO = re.compile(r"\b\d+\s*/\s*\d+\s+(?:tests?\s+)?(?:pass\w*|green)\b", re.I)
+# "12/12 pass", "7 / 7 green", "40/40 passing", "14/14 files pass" (#7915's form: a noun
+# between the ratio and the verdict). The two counts must be EQUAL (backreference): "3/5 pass"
+# is an honest partial-red report, not a green claim.
+RX_RATIO = re.compile(r"\b(\d+)\s*/\s*\1\s+(?:[a-z][\w-]*\s+)?(?:pass\w*|green)\b", re.I)
 # The form this fleet ACTUALLY writes in PR bodies: "179 passed, 0 failed" and
 # "116 passed / 0 failed" — comma OR slash (both measured in real bodies).
 # Measured 2026-09-07: only 1 of 12 merged PRs matched the phrase list above,
@@ -280,6 +284,22 @@ RX_TOOL_CLEAN = re.compile(r"\b(shellcheck|clippy|cargo fmt|flutter analyze)\b[^
 # three merged false greens of this plan (#137, #140, #141) said exactly this and produced NO claim,
 # so none of them ever needed an independent re-run.
 RX_VERDICT_PASS = re.compile(r"\bverdict\s*=\s*pass\b", re.I)
+# The idioms this plan's PRs ACTUALLY use (adversary panel wf_aba10f2a-2e0 L2F2, 2026-09-23):
+# #7878 said "All new tests pass" and "81 tests, 1 pre-existing intentional skip, 0 failures";
+# #7905 said "GREEN: +169" (flutter's own +N summary). None of the patterns above matched, so
+# the two code PRs of the plan registered NO claim and the gate reported PASS checked=1.
+#   "all new tests pass", "all 57 existing tests pass", "all tests passed" (flutter's summary)
+RX_ALL_TESTS = re.compile(
+    r"\ball\s+(?:[\w-]+\s+){0,3}?tests?\s+(?:pass(?:ed|es|ing)?|green)\b", re.I)
+#   "81 tests, 1 skip, 0 failures" / "12 tests … 0 failed" — the zero is part of the pattern:
+#   a non-zero failure count is an honest red report, not a green claim.
+RX_TESTS_ZERO_FAIL = re.compile(
+    r"\b\d+\s+tests?\b[^.\n]{0,60}?\b0+\s+(?:failures?|failed|failing)\b", re.I)
+#   flutter's summary counters: "GREEN: +169", "+169: All tests passed!". A "-N" failure
+#   counter after it ("+1919 ~16 -17") is a RED report and must NOT match.
+RX_FLUTTER_GREEN = re.compile(
+    r"(?:\bgreen\b[\s:*_]{0,6}\+\d+|\+\d+(?:\s+~\d+)?\s*:\s*all\s+tests\s+passed)"
+    r"(?:\s+~\d+)?(?!\d|\s+~?\d*\s*-[1-9])", re.I)
 RX_SHA = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 RX_PR = re.compile(r"(?:#|\bpr\s*#?\s*)(\d{1,6})\b", re.I)
 RX_WS = re.compile(r"\s+")
@@ -324,12 +344,44 @@ _NEG_AFTER = ("is a vacuous", "is vacuous", "is meaningless", "is a meaningless"
 _CLAUSE_BREAKS = ".;,\n"
 
 
+def _quote_spans(line: str, q: str) -> list:
+    """(open, close) index pairs of the q-quoted spans on ONE line.
+
+    A single quote BETWEEN two word characters is an apostrophe ("isn't", "PR's"), not a
+    quote mark: counting it paired a contraction with a real quote and swallowed genuine
+    claims between them."""
+    idx = []
+    for i, ch in enumerate(line):
+        if ch != q:
+            continue
+        if q == "'" and 0 < i < len(line) - 1 and line[i - 1].isalnum() and line[i + 1].isalnum():
+            continue
+        idx.append(i)
+    return [(idx[k], idx[k + 1]) for k in range(0, len(idx) - 1, 2)]
+
+
 def _is_quoted(text: str, start: int, end: int) -> bool:
-    """True when [start,end) sits inside a \"…\" / '…' / `…` span."""
+    """True when [start,end) sits ENTIRELY inside ONE \"…\" / '…' / `…` span on its line.
+
+    The old test was "an odd number of quote marks before the match on this line, and a quote
+    mark ANYWHERE after it" (not even on the same line). That read the markdown idiom
+        `flutter analyze` — clean
+    as quoted, because the match starts inside the inline-code span holding the COMMAND NAME,
+    although the VERDICT ('clean') sits outside it (adversary panel wf_aba10f2a-2e0 L2F2: #7878
+    and #7905 both said exactly this and registered no claim). A phrase is talked-about, not
+    asserted, only when the WHOLE match lies inside one quoted span — as in the real watchdog
+    row "so 'wait for CI green' is a vacuous instruction" (fixture A), which stays suppressed."""
+    line_start = text.rfind("\n", 0, start) + 1
+    nl = text.find("\n", start)
+    line_end = len(text) if nl == -1 else nl
+    if end > line_end:
+        return False                      # a match spanning lines is not inside one span
+    line = text[line_start:line_end]
+    s, e = start - line_start, end - line_start
     for q in ('"', "'", "`"):
-        line_start = text.rfind("\n", 0, start) + 1
-        if text.count(q, line_start, start) % 2 == 1 and text.find(q, end) != -1:
-            return True
+        for o, c in _quote_spans(line, q):
+            if o < s and e <= c:
+                return True
     return False
 
 
@@ -395,7 +447,8 @@ def _matched_phrase(text_lower: str):
                 return phrase, None          # a genuine, unquoted assertion
             suppressed = suppressed or (phrase, why)
             start = text_lower.find(needle, start + 1)
-    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS):
+    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS,
+               RX_ALL_TESTS, RX_TESTS_ZERO_FAIL, RX_FLUTTER_GREEN):
         for m in rx.finditer(text_lower):
             why = _suppression(text_lower, m.start(), m.end())
             if why is None:
@@ -404,6 +457,38 @@ def _matched_phrase(text_lower: str):
     if suppressed:
         return None, f"{suppressed[0]} ({suppressed[1]})"
     return None, None
+
+
+def _all_claim_phrases(text_lower: str) -> list:
+    """EVERY unsuppressed claim phrase in the text, one per claim KIND, in match order.
+
+    `_matched_phrase` stops at the first hit, and a merged PR's CI corroboration used to be
+    judged on that first hit's kind alone. #7878 shows why that is wrong: its first hit is
+    "`flutter analyze` — clean" (kind analyze, which the repo's CI DOES run), so CI marked the
+    whole PR corroborated — while the same body also claims "All new tests pass" and "81 tests,
+    … 0 failures", test claims no CI check ever ran. A PR is CI-corroborated only when CI ran a
+    check of EVERY kind it asserts (see _pr_claims_from)."""
+    out, kinds = [], set()
+    for phrase in CLAIM_PHRASES:
+        start = text_lower.find(phrase)
+        while start != -1:
+            if _suppression(text_lower, start, start + len(phrase)) is None:
+                k = _claim_kind(phrase)
+                if k not in kinds:
+                    kinds.add(k)
+                    out.append((start, phrase))
+                break
+            start = text_lower.find(phrase, start + 1)
+    for rx in (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS,
+               RX_ALL_TESTS, RX_TESTS_ZERO_FAIL, RX_FLUTTER_GREEN):
+        for m in rx.finditer(text_lower):
+            if _suppression(text_lower, m.start(), m.end()) is None:
+                ph = m.group(0).strip()
+                k = _claim_kind(ph)
+                if k not in kinds:
+                    kinds.add(k)
+                    out.append((m.start(), ph))
+    return [ph for _, ph in sorted(out)]
 
 
 # The ONE writer whose exit codes this gate believes. It runs the command itself and
@@ -577,12 +662,9 @@ def _pr_claims(now, window_h: float) -> tuple:
             return _pr_claims_from(json.loads(pathlib.Path(fixture).read_text()), now, window_h)
         except Exception as e:  # noqa: BLE001
             return [], f"NOSTROMO_I7_PR_JSON unreadable at {fixture}: {e}"
+    argv = _pr_fetch_argv(now, window_h)
     try:
-        out = subprocess.run(
-            ["gh", "pr", "list", "-R", EXEC_REPO, "--state", "merged", "--limit", "80",
-             "--json", "number,title,body,mergedAt,mergeCommit,headRefName,statusCheckRollup"],
-            capture_output=True, text=True, timeout=60,
-        )
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=120)
     except Exception as e:  # noqa: BLE001 — any failure is reported, never swallowed
         return [], f"gh unavailable: {e}"
     if out.returncode != 0:
@@ -591,8 +673,31 @@ def _pr_claims(now, window_h: float) -> tuple:
         prs = json.loads(out.stdout or "[]")
     except Exception as e:  # noqa: BLE001
         return [], f"gh output unparseable: {e}"
-
+    # A result that FILLS the limit may be truncated: say so, never let a clipped window
+    # read as "no more claims" (the old fixed --limit 80 silently covered ~21 h of 24).
+    if isinstance(prs, list) and len(prs) >= _PR_FETCH_LIMIT:
+        claims, _ = _pr_claims_from(prs, now, window_h)
+        return claims, (f"merged-PR fetch hit its {_PR_FETCH_LIMIT}-PR limit, so the "
+                        f"{window_h}h window may be TRUNCATED")
     return _pr_claims_from(prs, now, window_h)
+
+
+# The merged-PR fetch must cover the WHOLE claim window. It used to be a fixed
+# `--limit 80`, which on this shared execution repo covered about 21 h of the 24 h window
+# (adversary panel wf_aba10f2a-2e0 L2F2: 85 PRs fell in the window). It now asks GitHub
+# for exactly the PRs merged since the window start (a `merged:>=` search, UTC, with a
+# 1-hour margin that the local window filter trims), under a limit far above any realistic
+# 24 h volume; filling that limit is reported as possible truncation, never silence.
+_PR_FETCH_LIMIT = 1000
+
+
+def _pr_fetch_argv(now, window_h: float) -> list:
+    from datetime import timedelta
+    start = (now.astimezone(timezone.utc) - timedelta(hours=float(window_h) + 1.0))
+    return ["gh", "pr", "list", "-R", EXEC_REPO, "--state", "merged",
+            "--search", "merged:>=" + start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "--limit", str(_PR_FETCH_LIMIT),
+            "--json", "number,title,body,mergedAt,mergeCommit,headRefName,statusCheckRollup"]
 
 
 def _pr_claims_from(prs, now, window_h: float) -> tuple:
@@ -620,9 +725,14 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
             _STATS["pr_excluded_other_plan"] += 1
             continue
         text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
-        phrase, _why = _matched_phrase(text.lower())
-        if not phrase:
+        phrases = _all_claim_phrases(text.lower())
+        if not phrases:
             continue
+        # CI corroborates the PR only if it ran a check of EVERY claimed kind; report the
+        # first phrase CI did NOT cover (that is the one still owing a re-run).
+        rollup = pr.get("statusCheckRollup")
+        uncovered = [ph for ph in phrases if not _ci_corroborated(rollup, _claim_kind(ph))]
+        phrase = uncovered[0] if uncovered else phrases[0]
         ts = _aware(lib.parse_ts(pr.get("mergedAt")))
         if ts is not None:
             age = (now - ts).total_seconds() / 60.0
@@ -641,7 +751,8 @@ def _pr_claims_from(prs, now, window_h: float) -> tuple:
                 "phrase": phrase,
                 "text": text[:400],
                 "refs": refs,
-                "ci_ok": _ci_corroborated(pr.get("statusCheckRollup"), _claim_kind(phrase)),
+                "ci_ok": not uncovered,
+                "kinds": sorted({_claim_kind(ph) for ph in phrases}),
             }
         )
     return claims, None
@@ -922,6 +1033,9 @@ def main() -> None:
     else:
         why = f"{len(green)} usable receipt(s)"
     extra = ""
+    if pr_err:  # e.g. a truncated fetch: never let it hide behind a pass
+        extra += f"; PR source WARNING: {pr_err}"
+        print(f"    PR source WARNING: {pr_err}")
     if _STATS.get("pr_excluded_other_plan"):
         extra += f"; {_STATS['pr_excluded_other_plan']} PR(s) excluded as other-plan (execution_branch_include)"
     if suppressed:

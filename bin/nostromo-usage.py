@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""nostromo-usage — measure every Claude account's usage NOW, record it, and show the trend.
+
+A MEASUREMENT HELPER for the XO, not a floor gate (it is deliberately NOT wired into
+bin/nostromo-floor.py). It exists because of two adversary-panel findings (wf_aba10f2a-2e0,
+2026-09-23):
+
+  L1F3  The harness-summary's `attention.usage` was CARRIED between ticks instead of measured.
+        Five pushes (19:23-20:26) all said five_hour_pct=1 while nobody re-read /usage; the
+        first re-measure, one minute after the last push, read 41%.
+  L1F5  The failover RESERVE was presented as headroom while it was itself burning (operator1
+        5h went 4 -> 8 -> 16 -> 21 -> 30% in an hour, all while inactive), a third account at
+        weekly 100% was never called unusable, and the active account's weekly rise 59 -> 71%
+        never reached budget_pressure.
+
+So every run: GET the broker's /usage, print one line per account (active AND inactive
+reserves), append a snapshot to usage-trend.jsonl, and compare with earlier snapshots to give
+each account's delta and, where its 5h % is rising, a projected 5h-cap time.
+
+USAGE
+    bin/nostromo-usage.py              human lines (one per account) + trend
+    bin/nostromo-usage.py --json       JSON for harness-summary `attention.usage`:
+                                       {ts, accounts:[...], active, budget_pressure, reasons, ...}
+    bin/nostromo-usage.py --no-record  measure and print, but do not append a snapshot
+
+INPUTS
+    broker   $OBSERVER_TERM_BROKER_URL, else http://127.0.0.1:8910   (GET /usage)
+    token    $NOSTROMO_REVIEW_OBSERVER_TERM_DIR/token, else ~/.observer-term-review/token  (bearer)
+    trend    $NOSTROMO_REPORTS_DIR/usage-trend.jsonl, else <repo>/reports/orchestrator/usage-trend.jsonl
+
+THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
+    CAP_SOON_MIN      = 30   budget_pressure if the ACTIVE account's projected 5h cap is under
+                             30 minutes away (and before its 5h window resets).
+    WEEKLY_HIGH_PCT   = 85   budget_pressure if EVERY account with 5h headroom has weekly >= 85%
+                             (or no account has 5h headroom at all): failover has nowhere to go.
+    HEADROOM_5H_MAX   = 90   an account "has 5h headroom" when its 5h % is below 90 and its
+                             weekly % is below 100.
+    UNUSABLE          5h >= 100 or weekly >= 100 -> the account is marked UNUSABLE; an UNUSABLE
+                             ACTIVE account is budget_pressure on its own.
+    MIN_BASELINE_MIN  = 5    the projection's rate uses the newest earlier snapshot at least 5
+                             minutes old in the SAME 5h window (so two runs a second apart do not
+                             produce a rate from noise); the printed delta is always against the
+                             immediately previous snapshot.
+    STALE_MIN         = 15   an account whose broker measurement (`updated_at_ms`) is older than
+                             15 minutes is flagged STALE: the broker's number is not current.
+
+EXIT  0 measured; 1 could not measure (one clear line, never a traceback). Never raises.
+"""
+from __future__ import annotations
+
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import json
+import os
+import pathlib
+import sys
+import urllib.request
+from datetime import datetime, timezone
+
+CAP_SOON_MIN = 30
+WEEKLY_HIGH_PCT = 85.0
+HEADROOM_5H_MAX = 90.0
+MIN_BASELINE_MIN = 5.0
+STALE_MIN = 15.0
+
+
+def _reports_dir() -> pathlib.Path:
+    env = os.environ.get("NOSTROMO_REPORTS_DIR")
+    if env:
+        return pathlib.Path(env)
+    return pathlib.Path(__file__).resolve().parent.parent / "reports" / "orchestrator"
+
+
+def _token() -> str:
+    base = os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") or os.path.expanduser("~/.observer-term-review")
+    return pathlib.Path(base, "token").read_text().strip()
+
+
+def _fetch() -> dict:
+    url = (os.environ.get("OBSERVER_TERM_BROKER_URL") or "http://127.0.0.1:8910").rstrip("/") + "/usage"
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + _token()})
+    with urllib.request.urlopen(req, timeout=8) as r:  # noqa: S310 — loopback broker
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _num(v):
+    try:
+        return None if v is None or isinstance(v, bool) else float(v)
+    except Exception:
+        return None
+
+
+def _local(ms) -> str:
+    if not ms:
+        return "?"
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000.0).astimezone().strftime("%H:%M")
+    except Exception:
+        return "?"
+
+
+def _snapshot(usage: dict, now: datetime) -> dict:
+    accts = []
+    for a in usage.get("accounts") or []:
+        if not isinstance(a, dict):
+            continue
+        fh = a.get("five_hour") or {}
+        sd = a.get("seven_day") or {}
+        accts.append({
+            "email": a.get("email") or a.get("label") or a.get("account_key") or "?",
+            "active": bool(a.get("is_active")),
+            "h5": _num(fh.get("utilization")),
+            "h5_reset_ms": fh.get("resets_at_ms"),
+            "d7": _num(sd.get("utilization")),
+            "d7_reset_ms": sd.get("resets_at_ms"),
+            "state": a.get("state"),
+            "updated_at_ms": a.get("updated_at_ms"),
+        })
+    return {"ts": now.isoformat(timespec="seconds"), "source": "broker /usage",
+            "autoswap": usage.get("autoswap"), "accounts": accts}
+
+
+def _read_trend(path: pathlib.Path) -> list:
+    rows = []
+    try:
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(r, dict) and isinstance(r.get("accounts"), list):
+                rows.append(r)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+    return rows
+
+
+def _parse_ts(s):
+    try:
+        dt = datetime.fromisoformat(str(s))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _prior(rows: list, email: str):
+    """[(ts, account-dict)] for this account, newest first."""
+    out = []
+    for r in reversed(rows):
+        ts = _parse_ts(r.get("ts"))
+        if ts is None:
+            continue
+        for a in r.get("accounts") or []:
+            if isinstance(a, dict) and a.get("email") == email:
+                out.append((ts, a))
+                break
+    return out
+
+
+def _same_window(a, b) -> bool:
+    """Same 5h window when the reset stamps agree within 2 minutes (the broker's reset stamp
+    jitters by a few hundred ms between polls)."""
+    ra, rb = a.get("h5_reset_ms"), b.get("h5_reset_ms")
+    if not ra and not rb:
+        return True           # no 5h window open at either reading (an idle account)
+    try:
+        return abs(float(ra) - float(rb)) < 120_000
+    except Exception:
+        return False
+
+
+def _analyse(snap: dict, rows: list, now: datetime) -> dict:
+    now_ms = now.timestamp() * 1000.0
+    out_accts, reasons = [], []
+    for a in snap["accounts"]:
+        h5, d7 = a["h5"], a["d7"]
+        prior = _prior(rows, a["email"])
+        rec = {
+            "email": a["email"], "active": a["active"], "state": a["state"],
+            "five_hour_pct": h5, "five_hour_resets_local": _local(a["h5_reset_ms"]),
+            "seven_day_pct": d7, "seven_day_resets_local": _local(a["d7_reset_ms"]),
+            "unusable": bool((h5 is not None and h5 >= 100) or (d7 is not None and d7 >= 100)),
+            "measured_age_min": None, "stale": False,
+            "delta_5h_pct": None, "delta_7d_pct": None, "delta_min": None,
+            "rate_5h_pct_per_h": None, "projected_5h_cap_local": None,
+            "projected_5h_cap_in_min": None, "trend": "no earlier snapshot",
+        }
+        if a.get("updated_at_ms"):
+            try:
+                age = (now_ms - float(a["updated_at_ms"])) / 60000.0
+                rec["measured_age_min"] = round(age, 1)
+                rec["stale"] = age > STALE_MIN
+            except Exception:
+                pass
+        if prior:
+            pts, pa = prior[0]
+            dmin = (now - pts).total_seconds() / 60.0
+            rec["delta_min"] = round(dmin, 1)
+            if h5 is not None and pa.get("h5") is not None:
+                rec["delta_5h_pct"] = round(h5 - float(pa["h5"]), 1)
+            if d7 is not None and pa.get("d7") is not None:
+                rec["delta_7d_pct"] = round(d7 - float(pa["d7"]), 1)
+            rec["trend"] = ("5h window reset since last snapshot"
+                            if not _same_window(a, pa) else "measured")
+            # Rate: the newest earlier snapshot >= MIN_BASELINE_MIN old in the same window.
+            base = next(((t, p) for t, p in prior
+                         if (now - t).total_seconds() / 60.0 >= MIN_BASELINE_MIN
+                         and _same_window(a, p) and p.get("h5") is not None), None)
+            if base is None and _same_window(a, pa) and pa.get("h5") is not None and dmin > 0:
+                base = (pts, pa)
+            if base is not None and h5 is not None:
+                bmin = (now - base[0]).total_seconds() / 60.0
+                rise = h5 - float(base[1]["h5"])
+                if bmin > 0:
+                    rate_min = rise / bmin
+                    rec["rate_5h_pct_per_h"] = round(rate_min * 60.0, 1)
+                    if rate_min > 0 and h5 < 100:
+                        to_cap = (100.0 - h5) / rate_min
+                        cap_ms = now_ms + to_cap * 60000.0
+                        reset_ms = _num(a["h5_reset_ms"])
+                        if reset_ms is not None and cap_ms >= reset_ms:
+                            rec["trend"] = "rising, but the 5h window resets before the cap"
+                        else:
+                            rec["projected_5h_cap_in_min"] = round(to_cap)
+                            rec["projected_5h_cap_local"] = _local(cap_ms)
+        out_accts.append(rec)
+
+    active = next((r for r in out_accts if r["active"]), None)
+    if active is None:
+        reasons.append("no account is marked active in /usage")
+    elif active["unusable"]:
+        reasons.append(f"active {active['email']} is AT its cap (5h {_fmt(active['five_hour_pct'])}, "
+                       f"7d {_fmt(active['seven_day_pct'])})")
+    elif active["projected_5h_cap_in_min"] is not None and active["projected_5h_cap_in_min"] < CAP_SOON_MIN:
+        reasons.append(f"active {active['email']} projected to hit its 5h cap in "
+                       f"~{active['projected_5h_cap_in_min']} min (at {active['projected_5h_cap_local']}), "
+                       f"under the {CAP_SOON_MIN}-min threshold")
+    headroom = [r for r in out_accts
+                if r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
+                and not (r["seven_day_pct"] is not None and r["seven_day_pct"] >= 100)]
+    if not headroom:
+        reasons.append(f"no account has 5h headroom (every account 5h >= {HEADROOM_5H_MAX:g}% or weekly 100%)")
+    elif all(r["seven_day_pct"] is not None and r["seven_day_pct"] >= WEEKLY_HIGH_PCT for r in headroom):
+        reasons.append("every account with 5h headroom has weekly >= %g%% (%s)" % (
+            WEEKLY_HIGH_PCT, ", ".join(f"{r['email']} {r['seven_day_pct']:g}%" for r in headroom)))
+    return {
+        "ts": snap["ts"],
+        "accounts": out_accts,
+        "active": active["email"] if active else None,
+        "budget_pressure": bool(reasons),
+        "reasons": reasons,
+        "autoswap": snap.get("autoswap"),
+        "stale_accounts": [r["email"] for r in out_accts if r["stale"]],
+        "unusable_accounts": [r["email"] for r in out_accts if r["unusable"]],
+        "source": "bin/nostromo-usage.py (measured this run)",
+    }
+
+
+def _fmt(v, suffix="%"):
+    return "?" if v is None else f"{v:g}{suffix}"
+
+
+def _human(res: dict, recorded) -> str:
+    lines = []
+    for r in res["accounts"]:
+        mark = "ACTIVE " if r["active"] else "reserve"
+        flags = []
+        if r["unusable"]:
+            flags.append("UNUSABLE")
+        if r["stale"]:
+            flags.append(f"STALE broker reading {r['measured_age_min']:g}m old")
+        line = (f"{mark} {r['email']}: 5h {_fmt(r['five_hour_pct'])} (resets {r['five_hour_resets_local']}) "
+                f"| 7d {_fmt(r['seven_day_pct'])}")
+        if r["delta_min"] is not None:
+            d5 = r["delta_5h_pct"]
+            d7 = r["delta_7d_pct"]
+            line += (f" | since {r['delta_min']:g}m ago: 5h "
+                     f"{'?' if d5 is None else f'{d5:+g}'} 7d {'?' if d7 is None else f'{d7:+g}'}")
+        else:
+            line += " | no earlier snapshot"
+        if r["rate_5h_pct_per_h"] is not None:
+            line += f" | 5h rate {r['rate_5h_pct_per_h']:+g}%/h"
+        if r["projected_5h_cap_local"]:
+            line += f" | 5h CAP projected {r['projected_5h_cap_local']} (~{r['projected_5h_cap_in_min']}m)"
+        elif r["trend"] not in ("measured", "no earlier snapshot"):
+            line += f" | {r['trend']}"
+        if flags:
+            line += " | " + ", ".join(flags)
+        lines.append(line)
+    bp = "YES — " + "; ".join(res["reasons"]) if res["budget_pressure"] else "no"
+    lines.append(f"budget_pressure: {bp}")
+    lines.append(f"snapshot: {recorded}" if recorded else "snapshot: not recorded (--no-record)")
+    return "\n".join(lines)
+
+
+def main(argv) -> int:
+    as_json = "--json" in argv
+    record = "--no-record" not in argv
+    now = datetime.now(timezone.utc).astimezone()
+    try:
+        usage = _fetch()
+    except Exception as e:  # noqa: BLE001 — degrade to one clear line, never a traceback
+        msg = f"could not read broker /usage: {type(e).__name__}: {e}"
+        if as_json:
+            print(json.dumps({"ts": now.isoformat(timespec="seconds"), "error": msg, "accounts": [],
+                              "active": None, "budget_pressure": None,
+                              "reasons": ["usage UNMEASURED this tick: " + msg]}))
+        else:
+            print("nostromo-usage: ERROR " + msg)
+        return 1
+    try:
+        snap = _snapshot(usage, now)
+        trend = _reports_dir() / "usage-trend.jsonl"
+        rows = _read_trend(trend)
+        res = _analyse(snap, rows, now)
+        recorded = None
+        if record:
+            try:
+                trend.parent.mkdir(parents=True, exist_ok=True)
+                with trend.open("a") as fh:
+                    fh.write(json.dumps(snap) + "\n")
+                recorded = str(trend)
+            except Exception as e:  # noqa: BLE001
+                recorded = None
+                res["record_error"] = f"{type(e).__name__}: {e}"
+        res["snapshot_file"] = recorded
+        if as_json:
+            print(json.dumps(res))
+        else:
+            print(_human(res, recorded))
+            if res.get("record_error"):
+                print("nostromo-usage: WARNING snapshot not recorded: " + res["record_error"])
+        return 0
+    except Exception as e:  # noqa: BLE001
+        msg = f"usage analysis failed: {type(e).__name__}: {e}"
+        print(json.dumps({"error": msg}) if as_json else "nostromo-usage: ERROR " + msg)
+        return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 — the contract is: never raise
+        print(f"nostromo-usage: ERROR {type(e).__name__}: {e}")
+        sys.exit(1)
