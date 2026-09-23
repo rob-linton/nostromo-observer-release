@@ -296,6 +296,18 @@ def main() -> None:
             if isinstance(v, str) and not v.strip():
                 hits.append(("prov", fld, "empty", None))
 
+        # SCREEN-DELTA WITHOUT A SCREEN (adversary panel wf_82abaae7-689 V7, 2026-09-24).
+        # `screen_delta_from_last: true` claims the tick compared this pane's screen with the
+        # previous one, which needs a screen that was read and hashed. The panel measured the
+        # claim on 21/21 of a day's rows while `screen_hash` was absent from 37/37 (headless
+        # panes have no screen), so two fields on one row contradicted each other and this
+        # validator, which skips an absent `screen_hash`, could not see it. A headless row
+        # records `screen_read: false` and makes no screen-delta claim.
+        if row.get("screen_delta_from_last") is True:
+            sh = row.get("screen_hash")
+            if not (isinstance(sh, str) and sh.strip()):
+                hits.append(("prov", "screen_delta_from_last", "without_screen_hash", None))
+
         # GLUED FIELDS (the 2026-08-09 defect). A `set -- $row` loop in zsh glued
         # `pane_id`+`label` into one field across 135 rows, and the "schema
         # verified clean" check of the day looked only at the two fields just

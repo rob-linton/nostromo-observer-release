@@ -498,5 +498,23 @@ rc="$(run_i14)"
 if [ "$rc" = 2 ]; then ok "I14 rows with no category -> VACUOUS (exit 2), not a pass"
 else bad "I14 uncategorised log -> exit $rc (expected 2)"; fi
 
+# SCREEN-DELTA WITHOUT A SCREEN (panel wf_82abaae7-689 V7): a row claiming a screen delta
+# must carry the screen hash it compared. RED first, then two GREEN controls.
+write_rows '{"screen_delta_from_last":true,"screen_hash":null}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "provenance_without_screen_hash"'; then
+  ok "I14 screen_delta_from_last=true with NO screen_hash -> FAIL (provenance_without_screen_hash)"
+else bad "I14 missed a screen-delta claim with no screen hash -> exit $rc: $(v_detail)"; fi
+
+write_rows '{"screen_delta_from_last":true}'
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "I14 screen_delta_from_last=true WITH a screen_hash -> PASS"
+else bad "I14 flagged a screen-delta claim that carries its hash -> exit $rc: $(v_detail)"; fi
+
+write_rows '{"screen_delta_from_last":false,"screen_hash":null,"screen_read":false}'
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "I14 headless row (screen_read=false, no delta claim, no hash) -> PASS"
+else bad "I14 flagged an honest headless row -> exit $rc: $(v_detail)"; fi
+
 echo "---- pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]
