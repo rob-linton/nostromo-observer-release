@@ -13,6 +13,12 @@ fi
 #   D  a bounce inside the cooldown                -> "bounce SKIPPED"
 #   E  the helper reports an error                 -> "could not measure", no restart
 #   F  the guard exits 0 in every case
+#   R1 limit-stopped >= grace, active usable        -> "DRY would resume the controller"
+#   R2 active account still capped                  -> "resume WAITING", no resume
+#   R3 last record is a normal turn (not stopped)   -> no controller line at all
+#   R4 limit stop younger than the grace            -> no resume
+#   R5 a resume inside the cooldown                 -> "resume SKIPPED"
+#   R6 a trailing system record after the stop      -> still resumes (system records skipped)
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -49,6 +55,40 @@ run d "{\"accounts\":[$(acct x fresh 45)]}"
 check D d present "bounce SKIPPED"
 run e '{"error":"could not read broker /usage","accounts":[]}'
 check E e present "could not measure"
+
+# Controller resume (step 3). A usable active account, a limit-stopped transcript, a controller pane.
+tx() {  # $1 case dir, $2 minutes ago, $3 kind: limit|normal, $4 add a trailing system record (1/0)
+  mkdir -p "$F/$1"; ts="$(date -u -d "-$2 min" +%Y-%m-%dT%H:%M:%S.000Z)"
+  if [ "$3" = limit ]; then
+    printf '{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","timestamp":"%s","message":{"content":[{"type":"text","text":"You have hit your weekly limit"}]}}\n' "$ts" > "$F/$1/tx.jsonl"
+  else
+    printf '{"type":"assistant","timestamp":"%s","message":{"content":[{"type":"text","text":"tick done"}]}}\n' "$ts" > "$F/$1/tx.jsonl"
+  fi
+  [ "$4" = 1 ] && printf '{"type":"system","timestamp":"%s","content":"Automatic continue stopped"}\n' "$ts" >> "$F/$1/tx.jsonl"
+  printf '[{"pane_id":"ctl-1","role":"controller","connected":true},{"pane_id":"w-1","role":"worker","connected":true}]' > "$F/$1/panes.json"
+}
+runr() {  # $1 case dir, $2 active-account usable|capped
+  if [ "$2" = usable ]; then a='{"email":"u@x","state":"fresh","measured_age_min":1,"active":true,"five_hour_pct":2,"seven_day_pct":40}'
+  else a='{"email":"c@x","state":"fresh","measured_age_min":1,"active":true,"unusable":true,"five_hour_pct":0,"seven_day_pct":100}'; fi
+  printf '{"accounts":[%s]}' "$a" > "$F/$1/usage.json"
+  NOSTROMO_USAGE_JSON_FILE="$F/$1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/$1" \
+    NOSTROMO_CONTROLLER_TRANSCRIPT="$F/$1/tx.jsonl" NOSTROMO_PANES_JSON_FILE="$F/$1/panes.json" \
+    bash "$G" --dry-run >/dev/null 2>&1
+  echo $? > "$F/$1/rc"
+}
+tx r1 20 limit 0; runr r1 usable
+check R1 r1 present "DRY would resume the controller (ctl-1) with /tick"
+tx r2 20 limit 0; runr r2 capped
+check R2a r2 present "resume WAITING"
+check R2b r2 absent "would resume the controller"
+tx r3 20 normal 0; runr r3 usable
+check R3 r3 absent "controller:"
+tx r4 3 limit 0; runr r4 usable
+check R4 r4 absent "would resume the controller"
+tx r5 20 limit 0; date +%s > "$F/r5/.outside-guard-last-resume"; runr r5 usable
+check R5 r5 present "resume SKIPPED"
+tx r6 20 limit 1; runr r6 usable
+check R6 r6 present "DRY would resume the controller (ctl-1) with /tick"
 
 echo "selftest: $([ $fail = 0 ] && echo PASS || echo FAIL) ($n checks)"
 exit $fail

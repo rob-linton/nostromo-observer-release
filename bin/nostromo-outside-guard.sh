@@ -22,7 +22,9 @@ fi
 #   2. the frozen-usage check: if EVERY logged-in account's broker reading is older than
 #      FROZEN_MIN (30) minutes, restart the broker in place (bin/nostromo-broker-restart-nobuild.sh),
 #      at most once per BOUNCE_COOLDOWN_MIN (60) minutes;
-#   3. one log line per action to reports/orchestrator/outside-guard.log.
+#   3. resume a controller stopped by a usage limit once the broker's active account is usable
+#      (a rate_limit stop only; never a deliberate stop), at most once per 30 minutes;
+#   4. one log line per action to reports/orchestrator/outside-guard.log.
 # Each step has a timeout; the script always exits 0 so the timer never backs off.
 #
 # USAGE
@@ -116,5 +118,104 @@ case "$verdict" in
     fi ;;
   unmeasured)
     log "usage: could not measure (broker down or helper failed); no action" ;;
+esac
+
+# 3. Resume a controller that a usage limit stopped (outage 2026-09-24 05:32-09:25 local).
+# A limit hit on the controller's account ends its turn with a synthetic rate_limit message, and
+# when the reset is more than 24 h out Claude Code stops auto-continuing ("Automatic continue
+# stopped ... will not resume on its own"). That day the broker swapped to an account with
+# headroom at 06:21, yet no scheduled /tick ran until 09:25: the whole fleet sat idle ~3 h with
+# capacity available, because nothing outside the stopped session starts its next turn.
+# Resume ONLY that failure: the controller's newest conversational record is a rate_limit error
+# at least RESUME_GRACE_MIN old, the broker's ACTIVE account is usable now, and no resume was
+# sent in the last RESUME_COOLDOWN_MIN. A deliberate stop never matches (its last record is not
+# a rate_limit error), and the broker still refuses while someone is typing in the controller.
+RESUME_STAMP="$STATE_DIR/.outside-guard-last-resume"
+RESUME_GRACE_MIN="${NOSTROMO_GUARD_RESUME_GRACE_MIN:-10}"
+RESUME_COOLDOWN_MIN="${NOSTROMO_GUARD_RESUME_COOLDOWN_MIN:-30}"
+BROKER="${OBSERVER_TERM_BROKER_URL:-http://127.0.0.1:8910}"
+TOKF="${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-$HOME/.observer-term}/token"
+if [ -n "${NOSTROMO_CONTROLLER_TRANSCRIPT:-}" ]; then tx="$NOSTROMO_CONTROLLER_TRANSCRIPT"
+else tx="$(ls -t "$HOME/.nostromo-review-agent/projects/$(printf '%s' "$REPO" | sed 's#/#-#g')"/*.jsonl 2>/dev/null | head -1)"; fi
+stopped="$(TX="$tx" GRACE="$RESUME_GRACE_MIN" python3 -c '
+import datetime, json, os
+try:
+    lines = open(os.environ.get("TX") or "", errors="ignore").read().splitlines()[-400:]
+except Exception:
+    print("no-transcript"); raise SystemExit
+last = None
+for l in reversed(lines):
+    try:
+        r = json.loads(l)
+    except Exception:
+        continue
+    if r.get("isSidechain") or r.get("type") not in ("user", "assistant"):
+        continue
+    last = r
+    break
+if last is None:
+    print("no-record"); raise SystemExit
+if not (last.get("type") == "assistant" and last.get("isApiErrorMessage") and last.get("error") == "rate_limit"):
+    print("running"); raise SystemExit
+try:
+    t = datetime.datetime.fromisoformat(str(last.get("timestamp")).replace("Z", "+00:00"))
+except Exception:
+    print("no-record"); raise SystemExit
+age = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() / 60
+print(("limit-stopped %.0f" if age >= float(os.environ["GRACE"]) else "limit-fresh %.0f") % age)
+' 2>/dev/null)"
+case "${stopped:-no-record}" in
+  limit-stopped*)
+    acct="$(printf '%s' "$usage" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("unmeasured"); raise SystemExit
+a = [x for x in d.get("accounts") or [] if x.get("active")]
+if not a:
+    print("unmeasured")
+elif a[0].get("unusable") or (a[0].get("five_hour_pct") or 0) >= 100 or (a[0].get("seven_day_pct") or 0) >= 100:
+    print("capped %s" % a[0].get("email"))
+else:
+    print("usable %s" % a[0].get("email"))
+' 2>/dev/null)"
+    now=$(date +%s); last=0
+    [ -f "$RESUME_STAMP" ] && last=$(cat "$RESUME_STAMP" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    case "${acct:-unmeasured}" in
+      usable*)
+        if [ $(( (now - last) / 60 )) -lt "$RESUME_COOLDOWN_MIN" ]; then
+          log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; resume SKIPPED (last resume $(( (now - last) / 60 )) min ago, cooldown ${RESUME_COOLDOWN_MIN} min)"
+        else
+          if [ -n "${NOSTROMO_PANES_JSON_FILE:-}" ]; then panes="$(cat "$NOSTROMO_PANES_JSON_FILE" 2>/dev/null)"
+          else panes="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$TOKF" 2>/dev/null)" | timeout 10 curl -s --config - "$BROKER/panes" 2>/dev/null)"; fi
+          cid="$(printf '%s' "$panes" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit
+ps = d if isinstance(d, list) else d.get("panes") or []
+c = [p for p in ps if p.get("role") == "controller" and p.get("connected", True)]
+print(c[0]["pane_id"] if len(c) == 1 else "")
+' 2>/dev/null)"
+          if [ -z "$cid" ]; then
+            log "controller: limit-stopped but no single connected controller pane on the broker; no action"
+          elif [ "$DRY" = 1 ]; then
+            log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; DRY would resume the controller ($cid) with /tick"
+          else
+            echo "$now" > "$RESUME_STAMP"
+            code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(cat "$TOKF" 2>/dev/null)" \
+              | timeout 15 curl -s -o /dev/null -w '%{http_code}' --config - -X POST \
+                -d '{"text":"/tick","allow_controller":true,"submit":true}' "$BROKER/panes/$cid/input" 2>/dev/null)"
+            log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; resumed the controller ($cid) with /tick, http=${code:-none}"
+          fi
+        fi ;;
+      capped*)
+        log "controller: limit-stopped ${stopped#limit-stopped } min; active account ${acct#capped } still capped; resume WAITING for the broker to swap" ;;
+      *)
+        log "controller: limit-stopped but the active account could not be measured; no action" ;;
+    esac ;;
 esac
 exit 0
