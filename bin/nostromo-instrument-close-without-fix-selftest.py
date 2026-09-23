@@ -15,7 +15,7 @@ import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
-import json, os, subprocess, sys, tempfile, pathlib
+import json, os, subprocess, sys, tempfile, pathlib, time
 from datetime import datetime, timedelta, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -26,9 +26,13 @@ NOW = datetime.now(timezone.utc).isoformat()
 PRESENT_FILE = "bin/nostromo-instrument-lib.py"
 # A file that certainly does NOT exist anywhere, for the RED case.
 ABSENT_FILE = "bin/this-file-does-not-exist-xyz.py"
+# Arms that test PATH RESOLUTION (exact path, dot-prefix, supersession) name long-standing tracked
+# files; since C6 an exact path also has to be RECENT evidence, so those arms widen the evidence
+# window to isolate resolution from recency. Recency itself is tested by the C6-* arms.
+WIDE = {"NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D": "3650"}
 
 
-def run(rows, extra_env=None, drop_files=None):
+def run(rows, extra_env=None, drop_files=None, aged=None):
     """Write rows to a temp escalations.jsonl, run the gate, return (exit, verdict_dict, stdout).
 
     extra_env: extra env vars for the gate (e.g. a wider window).
@@ -42,6 +46,9 @@ def run(rows, extra_env=None, drop_files=None):
             fp = rep / rel
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(contents)
+        for rel, days in (aged or {}).items():  # back-date a dropped file's mtime (C6 arms)
+            t = time.time() - days * 86400
+            os.utime(rep / rel, (t, t))
         inst = rep / "instruments"
         env = dict(os.environ, NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_INSTRUMENTS_DIR=str(inst))
         if extra_env:
@@ -97,7 +104,10 @@ check("RED-2b: it is classified no-artifact",
       any(f["closes"] == "red-b" and f["kind"] == "no-artifact" for f in v.get("findings", [])))
 
 # --- GREEN: a fix-claiming close naming an EXISTING file is BACKED -> NOT flagged ---------------
-rc, v, _ = run([esc("grn-a"), close("grn-a", f"REAL FIX LANDED: edited {PRESENT_FILE} to close it")])
+# C6 (panel wf_38331e09-051): an exact path backs only RECENT evidence, so GREEN-1 names a freshly
+# produced runtime evidence file (untracked, mtime now) rather than a long-standing tracked file.
+rc, v, _ = run([esc("grn-a"), close("grn-a", "REAL FIX LANDED: proof in evidence/fix-proof.txt")],
+               drop_files={"evidence/fix-proof.txt": "proof"})
 check("GREEN-1: fix-claim naming an existing file is NOT flagged (backed)",
       "grn-a" not in finding_names(v) and rc == 0,
       f"rc={rc} status={v.get('status')} findings={finding_names(v)}")
@@ -117,6 +127,31 @@ rc, v, _ = run([esc("f1-red"), close("f1-red", "REAL FIX LANDED, merged in PR #9
                extra_env={"NOSTROMO_I8_PR_ALLOW": ""})
 check("F1-RED: fix-claim citing an UNRESOLVABLE PR# is flagged (no-artifact)",
       "f1-red" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+
+# --- C6 (panel wf_38331e09-051): backing must be RECENT evidence of THIS fix --------------------
+# A long-unchanged tracked file named by exact path no longer backs a fix-claim.
+rc, v, _ = run([esc("c6-stale-tracked"), close("c6-stale-tracked", "REAL FIX LANDED in backend/Cargo.toml")])
+check("C6-1: fix-claim naming a tracked file untouched for months is flagged",
+      "c6-stale-tracked" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+# An untracked runtime evidence file backs only if it was produced within the window.
+rc, v, _ = run([esc("c6-stale-runtime"), close("c6-stale-runtime", "REAL FIX LANDED: proof in evidence/old-proof.txt")],
+               drop_files={"evidence/old-proof.txt": "old"}, aged={"evidence/old-proof.txt": 30})
+check("C6-2: fix-claim naming a 30-day-old runtime evidence file is flagged",
+      "c6-stale-runtime" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+# A PR backs only if it MERGED within the window: open or long-ago PRs no longer launder a close.
+_now = datetime.now(timezone.utc)
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as _fx:
+    json.dump({"5555": {"state": "OPEN", "mergedAt": None},
+               "5556": {"state": "MERGED", "mergedAt": (_now - timedelta(days=30)).isoformat()},
+               "5557": {"state": "MERGED", "mergedAt": (_now - timedelta(hours=1)).isoformat()}}, _fx)
+_prj = {"NOSTROMO_I8_PR_JSON": _fx.name}
+rc, v, _ = run([esc("c6-pr-open"), close("c6-pr-open", "REAL FIX LANDED in PR #5555")], extra_env=_prj)
+check("C6-3: fix-claim citing an OPEN (unmerged) PR is flagged", "c6-pr-open" in finding_names(v) and rc == 1)
+rc, v, _ = run([esc("c6-pr-old"), close("c6-pr-old", "REAL FIX LANDED in PR #5556")], extra_env=_prj)
+check("C6-4: fix-claim citing a PR merged 30 days ago is flagged", "c6-pr-old" in finding_names(v) and rc == 1)
+rc, v, _ = run([esc("c6-pr-new"), close("c6-pr-new", "REAL FIX LANDED in PR #5557")], extra_env=_prj)
+check("C6-5: fix-claim citing a PR merged an hour ago is backed", "c6-pr-new" not in finding_names(v) and rc == 0)
+os.unlink(_fx.name)
 
 # --- EXEMPT: an operator-accepted / advisory close is NOT flagged even with a fix-ish word ------
 rc, v, _ = run([esc("exm-a"),
@@ -157,7 +192,7 @@ check("WINDOW-1: a close older than the window is not examined (VACUOUS, 0 recen
 rc, v, _ = run([
     esc("mix-good"), close("mix-good", f"REAL FIX LANDED in {PRESENT_FILE}"),
     esc("mix-bad"), close("mix-bad", "FIXED it, trust me"),
-])
+], extra_env=WIDE)
 check("MIXED-1: only the unbacked close is flagged",
       finding_names(v) == {"mix-bad"} and rc == 1, f"findings={finding_names(v)}")
 
@@ -210,7 +245,7 @@ check("HARD3-GREEN-a: fix-claim naming a git-tracked file by basename is NOT fla
       "gb-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
 # --- #3 GREEN: an EXACT relative-path match still backs (unchanged, belt-and-braces) ------------
-rc, v, _ = run([esc("gb-c"), close("gb-c", f"REAL FIX LANDED: edited {PRESENT_FILE}")])
+rc, v, _ = run([esc("gb-c"), close("gb-c", f"REAL FIX LANDED: edited {PRESENT_FILE}")], extra_env=WIDE)
 check("HARD3-GREEN-b: fix-claim naming the EXACT repo path is NOT flagged (backed)",
       "gb-c" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
@@ -237,7 +272,7 @@ check("SUP-RED-3: an EARLIER backed close does NOT discharge a LATER unbacked on
       "sup-c" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
 
 rc, v, _ = run([esc("sup-d"), close("sup-d", "FIXED it, nothing cited", ts=EARLIER),
-                close("sup-d", f"REAL FIX LANDED: edited {PRESENT_FILE}", ts=LATER)])
+                close("sup-d", f"REAL FIX LANDED: edited {PRESENT_FILE}", ts=LATER)], extra_env=WIDE)
 check("SUP-GREEN: a LATER BACKED close on the same finding discharges the earlier unbacked one",
       "sup-d" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
@@ -247,10 +282,10 @@ check("SUP-GREEN: a LATER BACKED close on the same finding discharges the earlie
 # genuinely backed close read as names-absent-file; `.nostromo-review-agent/...` became `claude/...`.
 DOT_FILE = ".mcp.json"
 assert (HERE.parent / DOT_FILE).is_file(), f"dot-path fixture {DOT_FILE} missing from the repo root"
-rc, v, _ = run([esc("dot-a"), close("dot-a", f"REAL FIX LANDED: edited {DOT_FILE} to close it")])
+rc, v, _ = run([esc("dot-a"), close("dot-a", f"REAL FIX LANDED: edited {DOT_FILE} to close it")], extra_env=WIDE)
 check("DOT-GREEN-1: fix-claim naming a dot-prefixed existing file is NOT flagged (backed)",
       "dot-a" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
-rc, v, _ = run([esc("dot-b"), close("dot-b", f"REAL FIX LANDED: edited ./{DOT_FILE} to close it")])
+rc, v, _ = run([esc("dot-b"), close("dot-b", f"REAL FIX LANDED: edited ./{DOT_FILE} to close it")], extra_env=WIDE)
 check("DOT-GREEN-2: a leading './' is still stripped (./.mcp.json resolves to .mcp.json)",
       "dot-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
 

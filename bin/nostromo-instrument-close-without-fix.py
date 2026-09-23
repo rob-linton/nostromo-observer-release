@@ -84,6 +84,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
 _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
@@ -294,6 +295,33 @@ def _path_touched_recently(abspath: str) -> bool:
     return ok
 
 
+def _evidence_recent(abspath: str) -> bool:
+    """Was this evidence file produced within the close window? (adversary panel wf_38331e09-051 C6)
+
+    Naming a file by its exact path used to back a fix-claim however old the file was, so any
+    long-standing file in the tree could "back" a close. A TRACKED file backs only if a commit
+    touched it within the window. An UNTRACKED file (gitignored runtime evidence such as
+    reports/orchestrator/instruments/reruns.jsonl, which has no git history) backs only if it
+    was modified within the window."""
+    if _path_touched_recently(abspath):
+        return True
+    try:
+        repo = lib.repo_root()
+        rel = os.path.relpath(abspath, str(repo))
+        if not rel.startswith(".."):
+            rc, _o, _e = lib.run(["git", "-C", str(repo), "ls-files", "--error-unmatch", "--", rel],
+                                 timeout=6)
+            if rc == 0:
+                return False  # tracked, but no commit touched it within the window: stale
+    except Exception:
+        pass
+    window_d = lib.env_int("NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D", 7)
+    try:
+        return (time.time() - os.path.getmtime(abspath)) <= window_d * 86400
+    except Exception:
+        return False
+
+
 def _file_backs(token: str) -> bool:
     """Does this file token BACK a fix-claim — i.e. is it real evidence a fix landed there?
     (harness hardening #3, operator GO 2026-09-18): a file existing SOMEWHERE with the right
@@ -305,7 +333,12 @@ def _file_backs(token: str) -> bool:
         return False
     exact, base, base_to_paths = _build_index()
     if token in exact:
-        return True
+        # The exact path must also be RECENT evidence, not merely an existing file (C6).
+        for root in _search_roots():
+            ap = os.path.join(str(root), token)
+            if os.path.isfile(ap) and _evidence_recent(ap):
+                return True
+        return False
     bn = os.path.basename(token)
     if bn not in base:
         return False
@@ -387,13 +420,40 @@ def _gh_available():
     return _GH_OK
 
 
+def _pr_merged_recently(view: dict) -> bool:
+    """A PR backs a fix only if it MERGED within the close window (adversary panel
+    wf_38331e09-051 C6): an open, closed-unmerged or long-ago PR is not evidence that THIS
+    fix landed, so an unrelated old PR in a fleet repo no longer launders a close."""
+    if not isinstance(view, dict) or str(view.get("state", "")).upper() != "MERGED":
+        return False
+    try:
+        m = datetime.datetime.fromisoformat(str(view.get("mergedAt", "")).replace("Z", "+00:00"))
+    except Exception:
+        return False
+    if m.tzinfo is None:
+        m = m.replace(tzinfo=datetime.timezone.utc)
+    window_d = lib.env_int("NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D", 7)
+    age = datetime.datetime.now(datetime.timezone.utc) - m
+    return datetime.timedelta(0) <= age <= datetime.timedelta(days=window_d)
+
+
 def _pr_backs(n: str) -> bool:
-    """A PR number backs a fix-claim ONLY if it resolves to a real PR in a FLEET repo.
+    """A PR number backs a fix-claim ONLY if it resolves to a PR in a FLEET repo that MERGED
+    within the close window (C6). Test hook: NOSTROMO_I8_PR_JSON = a JSON file mapping
+    "<number>" -> {"state":..., "mergedAt":...}, checked before NOSTROMO_I8_PR_ALLOW.
 
     Test hook: NOSTROMO_I8_PR_ALLOW (comma-sep numbers) is the offline resolvable set — keeps the
     selftest hermetic. gh UNAVAILABLE → DEGRADE VISIBLY (count it + stderr WARN); never silent."""
     if n in _PR_BACK_CACHE:
         return _PR_BACK_CACHE[n]
+    fx = os.environ.get("NOSTROMO_I8_PR_JSON")
+    if fx:
+        try:
+            ok = _pr_merged_recently(json.loads(pathlib.Path(fx).read_text()).get(n))
+        except Exception:
+            ok = False
+        _PR_BACK_CACHE[n] = ok
+        return ok
     allow = os.environ.get("NOSTROMO_I8_PR_ALLOW")
     if allow is not None:
         ok = n in {x.strip() for x in allow.split(",") if x.strip()}
@@ -405,8 +465,15 @@ def _pr_backs(n: str) -> bool:
         return True
     ok = False
     for repo in _fleet_repos():
-        rc, _o, _e = lib.run(["gh", "pr", "view", n, "-R", repo, "--json", "state"], timeout=15)
-        if rc == 0:
+        rc, out, _e = lib.run(["gh", "pr", "view", n, "-R", repo, "--json", "state,mergedAt"],
+                              timeout=15)
+        if rc != 0:
+            continue
+        try:
+            view = json.loads(out)
+        except Exception:
+            continue
+        if _pr_merged_recently(view):
             ok = True
             break
     _PR_BACK_CACHE[n] = ok
