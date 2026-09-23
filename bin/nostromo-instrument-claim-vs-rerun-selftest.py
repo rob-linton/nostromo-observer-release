@@ -107,16 +107,36 @@ check("empty rollup generic not corroborated", m._ci_corroborated([], "generic")
 # 8. MEASURED-ONLY receipts (panel wf_aba10f2a-2e0 L2F1, 2026-09-23). A typed exit_code is
 #    not a measurement: the #7905 receipt said 0 while the real run was rc=1.
 WR = {"written_by": "bin/nostromo-rerun-receipt.sh"}
+# A measured row that states its oracle (panel wf_c9afd330-240 C1: required since then).
+ORC = dict(WR, cmd="cargo test --workspace", claimed_cmd="cargo test --workspace")
 check("hand-typed exit 0 is unmeasured", m._receipt_quality({"exit_code": 0}, 0), "unmeasured")
 check("hand-typed CORROBORATED verdict is unmeasured",
       m._receipt_quality({"verdict": "CORROBORATED"}, None), "unmeasured")
-check("measured exit 0 is green", m._receipt_quality(dict(WR, exit_code=0), 0), "green")
-check("measured exit 1 is negative", m._receipt_quality(dict(WR, exit_code=1), 1), "negative")
+check("measured exit 0 is green", m._receipt_quality(dict(ORC, exit_code=0), 0), "green")
+check("measured exit 1 is negative", m._receipt_quality(dict(ORC, exit_code=1), 1), "negative")
 check("measured self-receipt is unusable",
-      m._receipt_quality(dict(WR, exit_code=0, independence="self"), 0), "unusable")
+      m._receipt_quality(dict(ORC, exit_code=0, independence="self"), 0), "unusable")
 check("measured oracle-mismatch is unusable",
-      m._receipt_quality(dict(WR, exit_code=0, oracle_mismatch=True), 0), "unusable")
-check("measured row with no exit_code is unusable", m._receipt_quality(dict(WR), None), "unusable")
+      m._receipt_quality(dict(ORC, exit_code=0, oracle_mismatch=True), 0), "unusable")
+check("measured row with no exit_code is unusable", m._receipt_quality(dict(ORC), None), "unusable")
+
+# 8b. THE ORACLE IS NOT OPTIONAL (panel wf_c9afd330-240 C1, reproduced live): `-- true` with no
+#     --claimed-cmd wrote a measured exit-0 receipt the gate counted green.
+check("C1 `-- true` with no claimed_cmd is unusable",
+      m._receipt_quality(dict(WR, exit_code=0, cmd="true", claimed_cmd=None), 0), "unusable")
+check("C1 ...and says why (oracle unstated)",
+      m._unusable_why(dict(WR, exit_code=0, cmd="true")), "oracle unstated: no --claimed-cmd")
+check("C1 a cmd that CONTAINS claimed_cmd verbatim (assertions wrapped around it) is green",
+      m._receipt_quality(dict(WR, exit_code=0, claimed_cmd="cargo test --workspace",
+                              cmd="bash -c cargo test --workspace 2>&1 | tee o; test -s o"), 0), "green")
+check("C1 a cmd that does NOT contain claimed_cmd is unusable",
+      m._receipt_quality(dict(WR, exit_code=0, cmd="true", claimed_cmd="cargo test --workspace"), 0),
+      "unusable")
+check("C1 ...and says why (oracle mismatch)",
+      m._unusable_why(dict(WR, exit_code=0, cmd="true", claimed_cmd="cargo test --workspace")),
+      "oracle mismatch: the command re-run does not contain the command claimed")
+check("C1 an OLD row's oracle_mismatch:true is still honoured (a row can only lose usability)",
+      m._receipt_quality(dict(ORC, exit_code=0, oracle_mismatch=True), 0), "unusable")
 
 # 9. THIS PLAN'S IDIOMS (panel wf_aba10f2a-2e0 L2F2, 2026-09-23). #7878 and #7905 registered NO
 #    claim, so the gate reported PASS checked=1. Every string below is lifted from a real merged
@@ -212,6 +232,41 @@ with _tf.TemporaryDirectory() as _d:
 check("C4 also_audit_repos resolves the clone to its GitHub slug + tag", [(a[0], a[1]) for a in _aa], [("ExampleOrg/sampleproject", "sampleproject")])
 check("C4 an also_audit repo equal to the execution repo is not audited twice", _aa_dup, [])
 check("C4 fetch argv targets the named repo", m._pr_fetch_argv(now, 24, "ExampleOrg/sampleproject")[4], "ExampleOrg/sampleproject")
+
+# 12. NEGATION within a few tokens (XO report, live row sampleproject5 2026-09-23T13:47:35): the
+#     sentence below says a clippy-clean extraction does NOT exist, and #748's idioms made it
+#     count as the green claim "clippy-clean", blocking the floor on a false positive.
+LIVE_NEG = ("Amended G-6 CONDITIONALLY - the parameter struct is forced by clippy's 17-arg "
+            "threshold under -D warnings, so no clippy-clean plain extraction exists, but the PR "
+            "must carry a field-b")
+ph, why = m._matched_phrase(LIVE_NEG.lower())
+check("NEG live 'so no clippy-clean plain extraction exists' is NOT a claim", ph, None)
+check("NEG ...it is reported as a negated suppression", bool(why and "negated" in why), True)
+ph, _ = m._matched_phrase("clippy-clean on sampleproject-api".lower())
+check("NEG control 'clippy-clean on sampleproject-api' IS a claim", m._claim_kind(ph), "clippy")
+for src in ("wasn't tests green on the first run", "never tests green on arm64",
+            "without all tests passing"):
+    ph, _ = m._matched_phrase(src.lower())
+    check(f"NEG negator before the phrase suppresses: {src!r}", ph, None)
+# ...and the unsafe direction: a negator in an EARLIER sub-clause, or three tokens back, must NOT
+#    hide a real claim (over-suppression hides the claim the gate exists to see).
+for src in ("no regressions and tests green", "no blockers, tests green",
+            "no regressions: all tests pass", "no flakes - tests green"):
+    ph, _ = m._matched_phrase(src.lower())
+    check(f"NEG a real claim after an unrelated 'no' still counts: {src!r}", bool(ph), True)
+
+# 13. COVERAGE, ASSERTED (panel wf_c9afd330-240 C5): a fetch that FILLS the limit is complete only
+#     if its oldest PR reaches back past the window start.
+now = datetime(2026, 9, 23, 12, 0, 0, tzinfo=timezone.utc)
+saved_limit = m._PR_FETCH_LIMIT
+m._PR_FETCH_LIMIT = 3
+young = [{"number": n, "mergedAt": f"2026-09-23T0{n}:00:00Z"} for n in (1, 2, 3)]      # all < 12h old
+reach = young[:2] + [{"number": 9, "mergedAt": "2026-09-22T10:00:00Z"}]                 # 26h old
+check("C5 a full page whose oldest PR is younger than the window start is TRUNCATED",
+      "TRUNCATED" in m._coverage_error(young, now, 24), True)
+check("C5 a full page that reaches past the window start is covered", m._coverage_error(reach, now, 24), "")
+check("C5 a page below the limit is covered", m._coverage_error(young[:2], now, 24), "")
+m._PR_FETCH_LIMIT = saved_limit
 
 if failures:
     print("\nSELFTEST FAILED:")

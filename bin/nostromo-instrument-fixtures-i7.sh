@@ -20,6 +20,10 @@ fi
 #   G  the #7905 shape: typed exit_code 0 + prose "1 failed-to-load" -> FAIL
 #   H  measured but self / oracle-mismatch -> FAIL
 #   W  SEAM: the wrapper's REAL output is accepted (true -> PASS, false -> FAIL)
+#   W2-W4 the oracle is required: no --claimed-cmd -> FAIL, cmd containing it -> PASS,
+#      cmd not containing it -> FAIL (panel wf_c9afd330-240 C1)
+#   W5 provenance comes from --tree and duration_ms is milliseconds (C1)
+#   V  a blind merged-PR source is CANNOT-SEE, never a pass on log claims alone (C5)
 #   L  THIS plan's PR idioms reach the gate end to end (panel wf_aba10f2a-2e0 L2F2):
 #      "`flutter analyze` — clean" + "All new tests pass" is a claim CI cannot cover,
 #      while a red report ("+1919 ~16 -17", VERDICT=FAIL, "not green") is no claim
@@ -91,7 +95,7 @@ grep -q "unmeasured receipt" "$OUT/run.log" \
 
 # ---- C2: a MEASURED receipt (the wrapper's shape) LINKS ----------------------
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test","exit_code":0,"by":"xo","claimed_by":"w9","independence":"reproduced","oracle_mismatch":false,"written_by":"bin/nostromo-rerun-receipt.sh"}
+{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test","claimed_cmd":"cargo test","exit_code":0,"by":"xo","claimed_by":"w9","independence":"reproduced","oracle_mismatch":false,"written_by":"bin/nostromo-rerun-receipt.sh"}
 EOF
 rc=$(run_i7)
 check "C2 exit (measured receipt links -> PASS)"       "$rc" "0"
@@ -99,7 +103,7 @@ check "C2 findings == 0"                               "$(field finding_count)" 
 
 # ---- D: a measured NON-ZERO exit must NOT corroborate -----------------------
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test","exit_code":1,"by":"xo","claimed_by":"w9","independence":"reproduced","oracle_mismatch":false,"written_by":"bin/nostromo-rerun-receipt.sh"}
+{"ts":"$LATER","claim_ref":"#999","cmd":"cargo test","claimed_cmd":"cargo test","exit_code":1,"by":"xo","claimed_by":"w9","independence":"reproduced","oracle_mismatch":false,"written_by":"bin/nostromo-rerun-receipt.sh"}
 EOF
 rc=$(run_i7)
 check "D exit (measured exit 1 -> FAIL)"               "$rc" "1"
@@ -126,14 +130,64 @@ check "H exit (self + oracle-mismatch -> FAIL)"        "$rc" "1"
 : > "$WORK/instruments/reruns.jsonl"
 sleep 1
 NOSTROMO_RERUN_LOG="$WORK/instruments/reruns.jsonl" bash "$HERE/nostromo-rerun-receipt.sh" \
-  --claim-ref '#999' --by xo --claimed-by w9 -- true >/dev/null 2>&1
+  --claim-ref '#999' --by xo --claimed-by w9 --claimed-cmd true -- true >/dev/null 2>&1
 rc=$(run_i7)
 check "W wrapper-written receipt, cmd exit 0 -> PASS"  "$rc" "0"
 : > "$WORK/instruments/reruns.jsonl"
 NOSTROMO_RERUN_LOG="$WORK/instruments/reruns.jsonl" bash "$HERE/nostromo-rerun-receipt.sh" \
-  --claim-ref '#999' --by xo --claimed-by w9 -- false >/dev/null 2>&1
+  --claim-ref '#999' --by xo --claimed-by w9 --claimed-cmd false -- false >/dev/null 2>&1
 rc=$(run_i7)
 check "W wrapper-written receipt, cmd exit 1 -> FAIL"  "$rc" "1"
+
+# ---- W2-W4: THE ORACLE IS NOT OPTIONAL (panel wf_c9afd330-240 C1, reproduced) -------
+# `-- true` with no --claimed-cmd wrote a measured exit-0 receipt that discharged the claim.
+wrap() { NOSTROMO_RERUN_LOG="$WORK/instruments/reruns.jsonl" bash "$HERE/nostromo-rerun-receipt.sh" \
+           --claim-ref '#999' --by xo --claimed-by w9 "$@" >/dev/null 2>&1; }
+: > "$WORK/instruments/reruns.jsonl"; wrap -- true; rc=$(run_i7)
+check "W2 '-- true' with NO --claimed-cmd -> FAIL (unusable)" "$rc" "1"
+grep -q "oracle unstated: no --claimed-cmd" "$OUT/run.log" \
+  && printf '  ok   %-52s %s\n' "W2 the gate says why (oracle unstated)" "unstated" \
+  || { printf '  FAIL %-52s\n' "W2 the unstated oracle was not reported"; fails=$((fails+1)); }
+: > "$WORK/instruments/reruns.jsonl"
+wrap --claimed-cmd 'echo claimed-ok' -- bash -c 'echo claimed-ok && test 1 -eq 1'; rc=$(run_i7)
+check "W3 cmd CONTAINS the claimed cmd (+ assertions) -> PASS" "$rc" "0"
+: > "$WORK/instruments/reruns.jsonl"
+wrap --claimed-cmd 'cargo test --workspace' -- true; rc=$(run_i7)
+check "W4 cmd does NOT contain the claimed cmd -> FAIL"     "$rc" "1"
+mism=$("$PY" -c "import json;print(json.loads(open('$WORK/instruments/reruns.jsonl').read().splitlines()[0])['oracle_mismatch'])")
+check "W4 the wrapper marks it oracle_mismatch"             "$mism" "True"
+
+# ---- W5: PROVENANCE + TIMING (panel wf_c9afd330-240 C1) ------------------------------
+# clone/head_sha must describe the tree that was TESTED (--tree), not the caller's cwd, and
+# duration_ms must be milliseconds (uutils `date +%s%3N` printed nanoseconds).
+REPO_ROOT="$(cd "$HERE/.." && pwd)"
+: > "$WORK/instruments/reruns.jsonl"
+( cd "$WORK" && wrap --tree "$REPO_ROOT" --claimed-cmd 'test -f bin/nostromo-rerun-receipt.sh' \
+    -- test -f bin/nostromo-rerun-receipt.sh ); w5rc=$?
+check "W5 the command ran INSIDE --tree (relative path found)" "$w5rc" "0"
+prov=$("$PY" - "$WORK/instruments/reruns.jsonl" "$REPO_ROOT" "$(git -C "$REPO_ROOT" rev-parse --short HEAD)" <<'PYEOF'
+import json, sys
+row = json.loads(open(sys.argv[1]).read().splitlines()[0])
+ok_clone = row["clone"] == sys.argv[2]
+ok_head = row["head_sha"] == sys.argv[3]
+ok_ms = 0 <= row["duration_ms"] < 60000
+print("ok" if (ok_clone and ok_head and ok_ms) else
+      f"clone={row['clone']} head={row['head_sha']} duration_ms={row['duration_ms']}")
+PYEOF
+)
+check "W5 clone/head_sha from --tree, duration_ms in ms" "$prov" "ok"
+
+# ---- V: BLIND PR SOURCE (panel wf_c9afd330-240 C5) -----------------------------------
+# The decision-log claim IS corroborated, but the merged-PR source is unavailable: the gate
+# must not PASS on the log alone — it is CANNOT-SEE (exit 2), which the floor BLOCKS on.
+: > "$WORK/instruments/reruns.jsonl"; wrap --claimed-cmd 'echo suite-ran' -- echo suite-ran
+rc=$(NOSTROMO_I7_PR_JSON="$WORK/does-not-exist.json" run_i7)
+check "V gh/PR source unavailable, log claims green -> CANNOT-SEE" "$rc" "2"
+grep -q "VACUOUS(CANNOT-SEE)" "$OUT/run.log" \
+  && printf '  ok   %-52s %s\n' "V the verdict line says CANNOT-SEE" "cannot-see" \
+  || { printf '  FAIL %-52s\n' "V the verdict line does not say CANNOT-SEE"; fails=$((fails+1)); }
+rc=$(run_i7)
+check "V control: same receipts, PR source readable -> PASS" "$rc" "0"
 
 echo
 
@@ -158,8 +212,8 @@ json.dump([pr(402, "19/19 pass"), pr(447, "13/13 green"), pr(453, "21 passed, 0 
 PYEOF
 : > "$WORK/orchestrator-2026-09-06.jsonl"
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"402 (1faab7c) — I1 and I3 given a subject they can fail on","rerun_by":"controller","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh"}
-{"ts":"$LATER","claim":"PR #447 — the whole docking path rehearses green, 13/13: mint -> browser decode -> dock","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh"}
+{"ts":"$LATER","claim_ref":"402 (1faab7c) — I1 and I3 given a subject they can fail on","rerun_by":"controller","verdict":"CORROBORATED","exit_code":0,"cmd":"bin/check 402","claimed_cmd":"bin/check 402","written_by":"bin/nostromo-rerun-receipt.sh"}
+{"ts":"$LATER","claim":"PR #447 — the whole docking path rehearses green, 13/13: mint -> browser decode -> dock","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"cmd":"bin/rehearse","claimed_cmd":"bin/rehearse","written_by":"bin/nostromo-rerun-receipt.sh"}
 EOF
 rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
 orph=$(grep -c "orphan receipt" "$OUT/run.log" || true)
@@ -172,7 +226,7 @@ check "E prose claim_ref ('402 (1faab7c) - ...') is NOT an orphan" "$orph" "0"
 # claim_ref carries a commit and no PR number is a real shape, and this is the
 # only arm that fails when the harvest is dropped.
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"sha abc0000000000000000000000000000000000447 — rebuilt at HEAD and re-ran","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh"}
+{"ts":"$LATER","claim_ref":"sha abc0000000000000000000000000000000000447 — rebuilt at HEAD and re-ran","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"cmd":"bin/rebuild","claimed_cmd":"bin/rebuild","written_by":"bin/nostromo-rerun-receipt.sh"}
 EOF
 rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
 gone=$("$PY" -c "
@@ -186,7 +240,7 @@ check "E2 a claim_ref naming only a SHA binds" "$gone" "yes"
 # were harvested this would discharge #447, which nobody re-ran. Measured on the
 # live corpus, harvesting commentary would have produced four such false binds.
 cat > "$WORK/instruments/reruns.jsonl" <<EOF
-{"ts":"$LATER","claim_ref":"453","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"written_by":"bin/nostromo-rerun-receipt.sh","note":"supersedes the approach in #447","verdict_detail":"see #447 for context"}
+{"ts":"$LATER","claim_ref":"453","rerun_by":"w1","verdict":"CORROBORATED","exit_code":0,"cmd":"cargo test","claimed_cmd":"cargo test","written_by":"bin/nostromo-rerun-receipt.sh","note":"supersedes the approach in #447","verdict_detail":"see #447 for context"}
 EOF
 rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs.json" run_i7)
 still=$("$PY" -c "
@@ -228,7 +282,7 @@ check "L finding names the UNCOVERED test claim + #7878"        "$l_kind" "test"
 # A measured re-run of #7878 discharges it (both halves: the claim is dischargeable).
 sleep 1   # the receipt must be LATER than the (sub-second) merge time
 NOSTROMO_RERUN_LOG="$WORK/instruments/reruns.jsonl" bash "$HERE/nostromo-rerun-receipt.sh" \
-  --claim-ref '#7878' --by xo --claimed-by w-chat -- true >/dev/null 2>&1
+  --claim-ref '#7878' --by xo --claimed-by w-chat --claimed-cmd true -- true >/dev/null 2>&1
 rc=$(NOSTROMO_I7_PR_JSON="$WORK/prs-l2f2.json" run_i7)
 check "L measured re-run of #7878 discharges it -> PASS"          "$rc" "0"
 

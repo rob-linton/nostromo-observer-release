@@ -136,16 +136,33 @@ def _norm(text) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[_\-]+", " ", str(text).lower())).strip()
 
 
+# A marker preceded, within its own sub-clause, by a negator (lib.negator_before) is NEGATED
+# ("still open, not resolved yet", "not yet cleared", "no longer considered closed") and does not
+# count. `\b` alone guarded only `unresolved`; "not resolved" matched `resolved` (adversary panel
+# wf_c9afd330-240 C3). Three tokens: over-reading negation here only keeps an escalation OPEN.
+_NEG_WINDOW = 3
+
+
+def _negated(n: str, start: int) -> bool:
+    """Is the marker at n[start:] negated within its own sub-clause? (n is _norm-ed text.)"""
+    return bool(lib.negator_before(n[:start], _NEG_WINDOW))
+
+
 def _has_marker(text, markers) -> bool:
-    """Word-boundary match against the normalised text.
+    """Word-boundary, negation-aware match against the normalised text.
 
     Boundaries matter as much as normalisation: a bare substring test reads
     `unresolved` as `resolved` and would close an escalation that says the exact
     opposite. `FALSEY_STRINGS` guards that for explicit FIELDS; nothing guarded it
-    for free text until now.
+    for free text until now. An occurrence negated in its sub-clause (see _negated)
+    does not count; a later un-negated occurrence still does.
     """
     n = _norm(text)
-    return any(re.search(r"\b" + re.escape(_norm(m)) + r"\b", n) for m in markers)
+    for m in markers:
+        for hit in re.finditer(r"\b" + re.escape(_norm(m)) + r"\b", n):
+            if not _negated(n, hit.start()):
+                return True
+    return False
 
 
 # A resol*-stem field can still name a PENDING CONDITION rather than assert resolution:
@@ -329,6 +346,10 @@ def _key(row):
 # cutoff still counts. One written after it must say why (close_reason/evidence/note/why),
 # and an undateable one fails closed - it cannot be proven to be history.
 LEGACY_CLOSE_CUTOFF = datetime(2026, 9, 23, 11, 19, 37, tzinfo=timezone.utc)  # 21:19:37 AEST, when C2 was filed
+# After the cutoff, "says why" means at least this many characters — the bar
+# bin/nostromo-escalation-close.py enforces on --reason — for every closure shape, so a one-word
+# or one-letter reason no longer satisfies it (adversary panel wf_c9afd330-240 C0).
+MIN_CLOSE_REASON_CHARS = 10
 
 
 def _malformed_lines(path: pathlib.Path) -> list:
@@ -478,7 +499,7 @@ def analyze(path: pathlib.Path):
         # this it closed the earlier rows and then aged as an open escalation of its own —
         # the self-perpetuating close row. A structured close with NO earlier row of its kind
         # is still a born-resolved finding and ages (panel wyuo24d2m guard kept).
-        if _structured_close(row) and any(
+        if peer_close_ok(f) and any(
             g["idx"] < f["idx"]
             and not (f["ts"] is not None and g["ts"] is not None and f["ts"] < g["ts"])
             for g in groups.get(f["key"], ())
@@ -493,20 +514,39 @@ def analyze(path: pathlib.Path):
     def closure_reason_ok(f):
         """A closure only counts if it says WHY.
 
-        Applies to the EXPLICIT shape only (`state`/`closes`, written by
-        nostromo-escalation-close.py). Legacy `resolved:<x>` rows predate the field and are
-        honoured as before, so this tightens the rule going forward without invalidating
-        history. A new-shape closure with an empty reason closes NOTHING — the escalation
-        stays open and keeps being reported, which is the point.
+        Before LEGACY_CLOSE_CUTOFF: the EXPLICIT shape (`state`/`closes`, written by
+        nostromo-escalation-close.py) needs a non-empty close_reason, and legacy `resolved:<x>`
+        rows are honoured as before, so history does not re-open. At or after it (or undateable):
+        every shape needs a reason of at least MIN_CLOSE_REASON_CHARS. A closure that fails this
+        closes NOTHING — the escalation stays open and keeps being reported, which is the point.
         """
         row = f.get("row") or {}
+        ts = f.get("ts")
+        historical = ts is not None and ts < LEGACY_CLOSE_CUTOFF
         if "state" not in row and "closes" not in row:
-            # Legacy closure: honoured if it says why, or if it predates LEGACY_CLOSE_CUTOFF.
-            if any(_s_get(row, k).strip() for k in ("close_reason", "evidence", "note", "why")):
+            # Legacy closure: honoured if it predates LEGACY_CLOSE_CUTOFF; after it, only if it
+            # says why to the close CLI's bar (close_reason/evidence/note/why).
+            if historical:
                 return True
-            ts = f.get("ts")
-            return ts is not None and ts < LEGACY_CLOSE_CUTOFF
-        return bool(_s_get(row, "close_reason").strip())
+            why = max((_s_get(row, k).strip() for k in ("close_reason", "evidence", "note", "why")),
+                      key=len)
+            return len(why) >= MIN_CLOSE_REASON_CHARS
+        reason = _s_get(row, "close_reason").strip()
+        return bool(reason) if historical else len(reason) >= MIN_CLOSE_REASON_CHARS
+
+    def peer_close_ok(g):
+        """A same-kind row closes its kind only by a STRUCTURED assertion (see _structured_close)
+        — and when that assertion is only a close-class `state`/`disposition`, it must also say
+        WHY (closure_reason_ok). Otherwise a re-file carrying `state: resolved` and nothing else
+        closed the kind, while the same close written with `closes` was refused (the say-WHY
+        rule held on one path only; panel wf_c9afd330-240 C0). A truthy resolution field's own
+        value is the assertion, as before."""
+        row = g.get("row") or {}
+        if not _structured_close(row):
+            return False
+        if any(_is_resolution_field(k) and _truthy(row.get(k)) for k in row):
+            return True
+        return closure_reason_ok(g)
 
     def resolution_of(f):
         """None if open, else a short string naming which rule closed it."""
@@ -551,7 +591,7 @@ def analyze(path: pathlib.Path):
             # A word in prose cannot tell a closure from a description of the problem, so a
             # same-kind peer now closes only by a STRUCTURED assertion: a truthy resolution
             # field, or a close-class `state`/`disposition` (the close CLI's shape).
-            if _structured_close(later.get("row")):
+            if peer_close_ok(later):
                 return "peer-structured"
             if _has_marker(later["text"], CLEAN_VERDICT_MARKERS):
                 return "clean-verdict"

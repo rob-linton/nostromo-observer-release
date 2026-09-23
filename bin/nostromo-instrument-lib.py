@@ -281,21 +281,43 @@ def read_jsonl(path: pathlib.Path) -> list | None:
 
     An unreadable file is None (→ VACUOUS); a readable-but-empty file is []
     (also → VACUOUS via checked==0, but distinguishable in `inputs`).
+
+    Unparseable lines are SKIPPED here. A caller whose verdict depends on seeing
+    EVERY row (a blocking gate) must use [read_jsonl_counted] instead and treat a
+    dropped line as CANNOT-SEE.
+    """
+    rows, _dropped = read_jsonl_counted(path)
+    return rows
+
+
+def read_jsonl_counted(path: pathlib.Path, objects_only: bool = False) -> tuple:
+    """-> (rows | None, dropped): like [read_jsonl], plus the 1-based line numbers
+    of every non-blank line that would not parse (and, with objects_only, every line
+    that parsed to something other than a JSON object — not added to rows).
+
+    Silently skipping a bad line let a critical escalation row with one missing
+    brace vanish from CLOSE-OR-BLOCK while `checked` still read as a healthy count
+    (adversary panel wf_c9afd330-240 C4). A reader that drops data must say so.
     """
     try:
-        rows = []
+        rows, dropped = [], []
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+            for lineno, line in enumerate(fh, 1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    obj = json.loads(line)
                 except Exception:
+                    dropped.append(lineno)
                     continue
-        return rows
+                if objects_only and not isinstance(obj, dict):
+                    dropped.append(lineno)
+                    continue
+                rows.append(obj)
+        return rows, dropped
     except Exception:
-        return None
+        return None, []
 
 
 def run(cmd: list[str], cwd: pathlib.Path | None = None, timeout: int = 30):
@@ -334,6 +356,46 @@ def age_minutes(value, ref: datetime | None = None) -> float | None:
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
     return (ref - ts).total_seconds() / 60.0
+
+
+# Negation, shared by the gates that read free text (escalation-aging's close markers,
+# claim-vs-rerun's green claims). A word boundary alone does not see negation: "still open,
+# not resolved yet" matched `resolved` (adversary panel wf_c9afd330-240 C3), and "so no
+# clippy-clean plain extraction exists" matched as a clippy-clean claim.
+NEGATOR_TOKENS = frozenset((
+    "not", "no", "never", "nor", "without", "cannot", "cant", "can't", "isnt", "isn't",
+    "wasnt", "wasn't", "arent", "aren't", "werent", "weren't", "hasnt", "hasn't", "havent",
+    "haven't", "hadnt", "hadn't", "doesnt", "doesn't", "dont", "don't", "didnt", "didn't",
+    "wont", "won't",
+))
+# Sub-clause boundaries: a negator in an EARLIER sub-clause does not reach the phrase
+# ("no blockers, tests green"; "no regressions: tests green"; "done — tests green").
+_SUBCLAUSE_SPLIT = re.compile(r"[.;,:!?()\[\]|\n—–]|\s-\s")
+
+
+def negator_before(prefix: str, window: int = 3) -> str:
+    """The negator among the last `window` tokens of `prefix`'s final sub-clause, or ''.
+
+    `prefix` is the text immediately before a matched phrase. "no longer X" and "not yet X"
+    are caught because "no"/"not" sit within the window; "yet to be X" is checked as a phrase.
+    """
+    tail = _SUBCLAUSE_SPLIT.split(prefix)[-1]
+    toks = [t.replace("’", "'").strip("'\"`*_~") for t in tail.lower().split()]
+    toks = toks[-window:]
+    for t in toks:
+        if t in NEGATOR_TOKENS:
+            return t
+    return "yet to be" if " ".join(toks).endswith("yet to be") else ""
+
+
+def dropped_lines_reason(path, dropped: list) -> str:
+    """The CANNOT-SEE reason for a log with unparseable lines (see [read_jsonl_counted]).
+    Carries the word "unparseable" so [classify_vacuity] files it as INPUT_MISSING
+    (CANNOT-SEE), which the floor treats as a blind BLOCKING gate, never as a pass."""
+    shown = ", ".join(str(n) for n in dropped[:10]) + (" …" if len(dropped) > 10 else "")
+    return (f"{path} has {len(dropped)} unparseable/non-object line(s) (line {shown}); a "
+            f"malformed row would vanish from the verdict, so the log cannot be seen whole. "
+            f"Repair the line(s)")
 
 
 def classify_vacuity(reason: str, inputs: list) -> tuple:

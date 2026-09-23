@@ -41,14 +41,24 @@ fi
 # which includes info-level SC2317) exited 1, and the receipt read as "the claim does not
 # reproduce" when w2's claim was true as stated. A receipt that runs a STRICTER command than
 # the one claimed falsely impugns a correct claim — the mirror image of a self-receipt
-# falsely supporting a wrong one. Pass --claimed-cmd to record what was claimed; when it
-# differs from what was run the row is marked `oracle_mismatch` so the exit code is never
-# read as a verdict on the claim as stated.
+# falsely supporting a wrong one. Pass --claimed-cmd to record what was claimed; when the
+# command run does not CONTAIN it verbatim the row is marked `oracle_mismatch` so the exit
+# code is never read as a verdict on the claim as stated.
+#
+# --claimed-cmd IS REQUIRED FOR A RECEIPT TO COUNT (panel wf_c9afd330-240 C1, reproduced).
+# Without it `-- true` wrote a measured exit-0 receipt that discharged a claim it never re-ran.
+# I7 now treats a row with no claimed_cmd as unusable ("oracle unstated"), and one whose `cmd`
+# does not contain claimed_cmd verbatim as unusable ("oracle mismatch"). Wrapping the claimed
+# command in extra assertions is fine; replacing it is not.
+#
+# --tree <path> is the tree the claim is about. The command RUNS there, and `clone` /
+# `head_sha` are read from it (they used to record the caller's cwd, so a re-run of a worker
+# worktree was stamped with the observer repo's HEAD). Default: the current directory.
 #
 # Usage:
 #   bin/nostromo-rerun-receipt.sh --claim-ref '#420' --by w3 --claimed-by w1 \
-#       [--oracle same|different] [--claimed-cmd '<the command the claim stated>'] \
-#       [--note '...'] -- <command> [args...]
+#       --claimed-cmd '<the command the claim stated>' [--tree <tested checkout>] \
+#       [--oracle same|different] [--note '...'] -- <command> [args...]
 #
 # Exit: the RE-RUN's own exit code (so the caller sees what the check did), except
 #       2 = usage error, 3 = refused (self-receipt: by == claimed-by).
@@ -56,7 +66,7 @@ set -uo pipefail
 
 ORCH="${NOSTROMO_REPORTS_DIR:-$HOME/src/nostromo-observer/reports/orchestrator}"
 LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
-CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD=""
+CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="."
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -66,6 +76,7 @@ while [ $# -gt 0 ]; do
     --oracle)     ORACLE="${2:-}"; shift 2 ;;
     --note)       NOTE="${2:-}"; shift 2 ;;
     --claimed-cmd) CLAIMED_CMD="${2:-}"; shift 2 ;;
+    --tree)       TREE="${2:-}"; shift 2 ;;
     --log)        LOG="${2:-}"; shift 2 ;;
     --)           shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -76,6 +87,11 @@ done
 [ -n "$BY" ]        || { echo "--by is required (who ran it)" >&2; exit 2; }
 [ $# -gt 0 ]        || { echo "no command given after --" >&2; exit 2; }
 case "$ORACLE" in same|different) ;; *) echo "--oracle must be same|different" >&2; exit 2 ;; esac
+[ -d "$TREE" ]      || { echo "--tree is not a directory: $TREE" >&2; exit 2; }
+# Made absolute BEFORE the command runs in --tree, so a relative --log still means the caller's cwd.
+case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
+TREE="$(cd "$TREE" && pwd)"
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
 norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
 
@@ -88,17 +104,21 @@ elif [ "$ORACLE" = "different" ]; then
 fi
 
 CMD_STR="$*"
-CLONE="$(pwd)"
-HEAD_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-START_MS=$(date +%s%3N)
+# Provenance of the TESTED tree (panel wf_c9afd330-240 C1), not of the caller's cwd.
+CLONE="$TREE"
+HEAD_SHA="$(git -C "$TREE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# Milliseconds from python3: `date +%s%3N` is not portable — uutils coreutils (this box)
+# ignores %3N and prints nanoseconds, so duration_ms read ~1e6 too high.
+START_MS=$(now_ms)
 OUT_FILE="$(mktemp)"
 
 # Measure the exit status DIRECTLY. Reading it through a pipe reports the LAST command's
 # status — that mistake reported a dirty rustfmt as clean in this repo on 2026-09-06.
-"$@" >"$OUT_FILE" 2>&1
+# The subshell's `cd` confines the directory change to the command itself.
+( cd "$TREE" && "$@" ) >"$OUT_FILE" 2>&1
 EXIT_CODE=$?
 
-END_MS=$(date +%s%3N)
+END_MS=$(now_ms)
 OUT_SHA="$(sha256sum <"$OUT_FILE" | cut -c1-16)"
 OUT_TAIL="$(tail -c 400 "$OUT_FILE")"
 rm -f "$OUT_FILE"
@@ -116,7 +136,10 @@ python3 - "$LOG" "$CLAIM_REF" "$CMD_STR" "$EXIT_CODE" "$BY" "$CLAIMED_BY" \
 import json, sys, datetime
 (log, ref, cmd, code, by, claimed_by, indep, oracle, proves, note,
  clone, head, t0, t1, out_sha, out_tail, claimed_cmd) = sys.argv[1:18]
-mismatch = bool(claimed_cmd) and claimed_cmd.strip() != cmd.strip()
+# The SAME test claim-vs-rerun's _oracle_problem applies: the command run must CONTAIN the
+# claimed command verbatim. An absent --claimed-cmd is "unstated", and I7 will not count it.
+unstated = not claimed_cmd.strip()
+mismatch = (not unstated) and claimed_cmd.strip() not in cmd
 row = {
     "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
     "claim_ref": ref,
@@ -144,9 +167,12 @@ with open(log, "a") as fh:
     fh.write(json.dumps(row) + "\n")
 mark = {"self": "REFUSED", "reproduced": "reproduced", "corroborated": "corroborated"}[indep]
 print(f"[receipt] {mark} claim={ref} by={by} exit={code} -> {log}")
+if unstated:
+    print("[receipt] ORACLE UNSTATED: no --claimed-cmd, so I7 will NOT count this receipt. "
+          "Re-run with --claimed-cmd '<the command the claim stated>'.", file=sys.stderr)
 if mismatch:
-    print(f"[receipt] ORACLE MISMATCH: claimed {claimed_cmd!r} but ran {cmd!r}. This exit "
-          f"code is NOT a verdict on the claim as stated.", file=sys.stderr)
+    print(f"[receipt] ORACLE MISMATCH: claimed {claimed_cmd!r} but ran {cmd!r}, which does not "
+          f"contain it. This exit code is NOT a verdict on the claim as stated.", file=sys.stderr)
 if indep == "self":
     print("[receipt] by == claimed-by. This does NOT corroborate anything and I7 will not "
           "count it. Have someone who did not make the claim re-run it.", file=sys.stderr)

@@ -75,9 +75,12 @@ THE RECEIPT LOG  (INPUT B) — <reports_dir>/instruments/reruns.jsonl
       exit_code  int     the command's REAL exit status (0 == reproduced green)
       by         string  who ran it — must NOT be the pane that made the claim
       written_by string  must be "bin/nostromo-rerun-receipt.sh"
+      claimed_cmd string the command the CLAIM stated (--claimed-cmd). REQUIRED: `cmd` must
+                         CONTAIN it verbatim, or the row is 'unusable' (panel wf_c9afd330-240 C1)
     Example:
       {"ts":"2026-09-06T22:40:00+10:00","claim_ref":"#296","cmd":"cargo test --workspace",
-       "exit_code":0,"by":"watchdog","written_by":"bin/nostromo-rerun-receipt.sh"}
+       "claimed_cmd":"cargo test --workspace","exit_code":0,"by":"watchdog",
+       "written_by":"bin/nostromo-rerun-receipt.sh"}
 
 ENV KNOBS
     NOSTROMO_CLAIM_WINDOW_H   claim window in hours            (default 24)
@@ -390,14 +393,27 @@ def _clause_start(text: str, idx: int) -> int:
     return b + 1 if b >= 0 else 0
 
 
+# Negator within this many tokens before the phrase, in its own sub-clause (lib.negator_before).
+# Two, not three: here over-reading negation HIDES a real claim, the unsafe direction, so
+# "no regressions and tests green" must still count while "so no clippy-clean plain extraction
+# exists" (live row sampleproject5 2026-09-23T13:47:35, surfaced by #748's idioms) must not.
+_NEG_TOKEN_WINDOW = 2
+
+
 def _suppression(text_lower: str, start: int, end: int):
     """Reason this occurrence should not count as a claim, or None."""
+    # TODO(panel wf_c9afd330-240 C5(b)): pasted tool output in quotes ("00:02 +4: All tests
+    # passed!") is suppressed as quoted, so a claim written in the fleet's evidence style needs
+    # no re-run; left as is by instruction, pending a rule that tells a quoted claim from a quote.
     if _is_quoted(text_lower, start, end):
         return "quoted"
     pre = text_lower[_clause_start(text_lower, start):start]
     for n in _NEG_BEFORE:
         if n in pre:
             return "negated-before:" + n.strip()
+    neg = lib.negator_before(pre, _NEG_TOKEN_WINDOW)
+    if neg:
+        return "negated-before:" + neg
     for n in _NEG_AFTER:
         if n in text_lower[end:end + 40]:
             return "negated-after:" + n
@@ -522,10 +538,17 @@ def _receipt_quality(r: dict, code) -> str:
     LIMIT, stated plainly: `written_by` is itself a field in a local file. This raises the
     bar from "type a 0" to "forge a whole row, output hash and all"; it is not
     cryptographic, the same trust boundary as the wrapper's own `by` field.
+
+    THE ORACLE IS NOT OPTIONAL (panel wf_c9afd330-240 C1, reproduced). The wrapper only
+    checked the oracle when `--claimed-cmd` was volunteered, so `-- true` with no
+    `--claimed-cmd` wrote a measured, exit-0 receipt that discharged a claim it never
+    re-ran. A measured row is now usable only when it states the claimed command AND the
+    command it actually ran CONTAINS that claimed command verbatim (a wrapper that adds
+    assertions around the claimed command is fine; `true` is not). See _oracle_problem.
     """
     if str(r.get("written_by", "")).strip() != _MEASURED_BY:
         return "unmeasured"
-    if str(r.get("independence", "")).strip().lower() == "self" or r.get("oracle_mismatch") is True:
+    if str(r.get("independence", "")).strip().lower() == "self" or _oracle_problem(r):
         return "unusable"
     if code == 0:
         return "green"
@@ -534,11 +557,28 @@ def _receipt_quality(r: dict, code) -> str:
     return "unusable"
 
 
+def _oracle_problem(r: dict) -> str:
+    """'' when the receipt's re-run provably ran the claimed command, else why not.
+
+    Old rows parse unchanged: a row with no `claimed_cmd` is 'unstated'. The row's own
+    `oracle_mismatch: true` is still honoured (the writer saw a mismatch), so a row can only
+    lose usability here, never gain it."""
+    claimed = str(r.get("claimed_cmd") or "").strip()
+    if not claimed:
+        return "unstated"
+    if claimed not in str(r.get("cmd") or "") or r.get("oracle_mismatch") is True:
+        return "mismatch"
+    return ""
+
+
 def _unusable_why(r: dict) -> str:
     if str(r.get("independence", "")).strip().lower() == "self":
         return "self-receipt: the claimant re-ran itself, which is not a second observation"
-    if r.get("oracle_mismatch") is True:
-        return "oracle mismatch: the command re-run is not the command claimed"
+    problem = _oracle_problem(r)
+    if problem == "unstated":
+        return "oracle unstated: no --claimed-cmd"
+    if problem == "mismatch":
+        return "oracle mismatch: the command re-run does not contain the command claimed"
     return "measured row with no exit_code"
 
 
@@ -703,9 +743,11 @@ def _pr_claims(now, window_h: float) -> tuple:
     fixture = os.environ.get("NOSTROMO_I7_PR_JSON")
     if fixture:
         try:
-            return _pr_claims_from(json.loads(pathlib.Path(fixture).read_text()), now, window_h)
+            prs = json.loads(pathlib.Path(fixture).read_text())
         except Exception as e:  # noqa: BLE001
             return [], f"NOSTROMO_I7_PR_JSON unreadable at {fixture}: {e}"
+        claims, _ = _pr_claims_from(prs, now, window_h)
+        return claims, (_coverage_error(prs, now, window_h) or None)
     argv = _pr_fetch_argv(now, window_h)
     try:
         out = subprocess.run(argv, capture_output=True, text=True, timeout=120)
@@ -717,12 +759,13 @@ def _pr_claims(now, window_h: float) -> tuple:
         prs = json.loads(out.stdout or "[]")
     except Exception as e:  # noqa: BLE001
         return [], f"gh output unparseable: {e}"
-    # A result that FILLS the limit may be truncated: say so, never let a clipped window
-    # read as "no more claims" (the old fixed --limit 80 silently covered ~21 h of 24).
+    # A result that FILLS the limit without reaching back past the window start is TRUNCATED:
+    # say so, never let a clipped window read as "no more claims" (_coverage_error).
     notes = []
-    if isinstance(prs, list) and len(prs) >= _PR_FETCH_LIMIT:
-        notes.append(f"merged-PR fetch hit its {_PR_FETCH_LIMIT}-PR limit, so the "
-                     f"{window_h}h window may be TRUNCATED")
+    if not isinstance(prs, list):
+        return [], f"merged-PR source is not a PR list ({type(prs).__name__})"
+    if _coverage_error(prs, now, window_h):
+        notes.append(_coverage_error(prs, now, window_h))
     claims, _ = _pr_claims_from(prs, now, window_h)
     # The plan's OTHER repos (floor-config also_audit_repos), each with its own allowlist.
     for slug, tag, rx in _also_audit_repos():
@@ -736,11 +779,35 @@ def _pr_claims(now, window_h: float) -> tuple:
         except Exception as e:  # noqa: BLE001 - reported, never swallowed
             notes.append(f"{slug}: PR fetch failed: {e}")
             continue
-        if isinstance(prs2, list) and len(prs2) >= _PR_FETCH_LIMIT:
-            notes.append(f"{slug}: merged-PR fetch hit its {_PR_FETCH_LIMIT}-PR limit (TRUNCATED)")
+        if not isinstance(prs2, list):
+            notes.append(f"{slug}: merged-PR source is not a PR list")
+            continue
+        if _coverage_error(prs2, now, window_h):
+            notes.append(f"{slug}: {_coverage_error(prs2, now, window_h)}")
         more, _ = _pr_claims_from(prs2, now, window_h, include_rx=rx, repo_tag=tag)
         claims.extend(more)
     return claims, ("; ".join(notes) or None)
+
+
+def _coverage_error(prs: list, now, window_h: float) -> str:
+    """'' when the merged-PR list provably covers the window, else why not.
+
+    COVERAGE, ASSERTED (panel wf_c9afd330-240 C5): a result that FILLS the fetch limit is only
+    complete if it reaches back past the window start. If the oldest PR returned is still younger
+    than the window start, the window was clipped, and main() reports CANNOT-SEE instead of a
+    verdict over part of it (the old fixed --limit 80 covered ~13 h of the 24 h window)."""
+    if len(prs) < _PR_FETCH_LIMIT:
+        return ""
+    from datetime import timedelta
+    window_start = now - timedelta(hours=float(window_h))
+    merged = [_aware(lib.parse_ts(p.get("mergedAt"))) for p in prs if isinstance(p, dict)]
+    merged = [t for t in merged if t is not None]
+    oldest = min(merged) if merged else None
+    if oldest is not None and oldest <= window_start:
+        return ""
+    return (f"merged-PR fetch hit its {_PR_FETCH_LIMIT}-PR limit and its oldest PR "
+            f"({oldest.isoformat() if oldest else 'undated'}) is younger than the {window_h}h "
+            f"window start ({window_start.isoformat()}): the window is TRUNCATED")
 
 
 # The merged-PR fetch must cover the WHOLE claim window. It used to be a fixed
@@ -1095,10 +1162,21 @@ def main() -> None:
         why = f"{len(receipts)} receipts, 0 usable"
     else:
         why = f"{len(green)} usable receipt(s)"
+    if pr_err and not findings:
+        # BLIND ON ONE OF THE SOURCES (panel wf_c9afd330-240 C5): a gh fetch failed or a merged-PR
+        # window was truncated, so the claims it could see cannot make this a PASS. With findings
+        # it stays FAIL (already blocking, with the note in its detail).
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=(f"PR claim source UNAVAILABLE ({pr_err}); the {checked} claim(s) it could "
+                    f"see were corroborated, but the merged-PR claims cannot all be seen")[:200],
+            inputs=[claim_log, "gh pr list (merged PRs)"],
+        )
     extra = ""
     if pr_err:  # e.g. a truncated fetch: never let it hide behind a pass
-        extra += f"; PR source WARNING: {pr_err}"
-        print(f"    PR source WARNING: {pr_err}")
+        extra += f"; PR claim source UNAVAILABLE: {pr_err}"
+        print(f"    PR claim source UNAVAILABLE: {pr_err}")
     if _STATS.get("pr_excluded_other_plan"):
         extra += f"; {_STATS['pr_excluded_other_plan']} PR(s) excluded as other-plan (execution_branch_include)"
     if suppressed:
