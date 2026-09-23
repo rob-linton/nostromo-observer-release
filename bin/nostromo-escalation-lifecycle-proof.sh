@@ -127,7 +127,8 @@ hdr "PROOF 3b — a plausible VARIANT of the close vocabulary must be ACCEPTED"
 # invisible over one underscore and two letters, and I10 aged it to 9 hours.
 # Each arm below FAILS if the variant is REJECTED.
 # Each stand-down carries a close_reason: since #752 a reason-less closure written after
-# LEGACY_CLOSE_CUTOFF closes nothing, and these arms test the VOCABULARY, not that rule.
+# LEGACY_CLOSE_CUTOFF closes nothing, and since C5 a stand-down (a decision close) must say why
+# in >= 40 characters. These arms test the VOCABULARY, not those rules.
 D="$(fixture v_underscore <<EOF
 {"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
 {"ts":"$RECENT","label":"w9","reason":"stand_down","resolves":"gate_measures_wrong_artifact (raised $AGED)","screen_excerpt":"STAND DOWN - already fixed on origin/main, verified not assumed.","close_reason":"already fixed on origin/main, verified not assumed"}
@@ -137,14 +138,14 @@ run_i10 "reason=stand_down + resolves: (the w3 row, verbatim shape)" "$D" 0
 
 D="$(fixture v_hyphen <<EOF
 {"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
-{"ts":"$RECENT","label":"w9","reason":"stand-down","resolves":"gate_measures_wrong_artifact","screen_excerpt":"stand-down, fixed upstream","close_reason":"fixed upstream, verified on main"}
+{"ts":"$RECENT","label":"w9","reason":"stand-down","resolves":"gate_measures_wrong_artifact","screen_excerpt":"stand-down, fixed upstream","close_reason":"fixed upstream in the gate's own repo, verified on main"}
 EOF
 )"
 run_i10 "reason=stand-down (hyphen) is accepted" "$D" 0
 
 D="$(fixture v_spaced <<EOF
 {"ts":"$AGED","label":"w9","reason":"gate_measures_wrong_artifact","screen_excerpt":"the gate measures the wrong artifact"}
-{"ts":"$RECENT","label":"w9","reason":"Stand Down","resolution":"gate_measures_wrong_artifact","screen_excerpt":"Stand Down, fixed upstream","close_reason":"fixed upstream, verified on main"}
+{"ts":"$RECENT","label":"w9","reason":"Stand Down","resolution":"gate_measures_wrong_artifact","screen_excerpt":"Stand Down, fixed upstream","close_reason":"fixed upstream in the gate's own repo, verified on main"}
 EOF
 )"
 run_i10 "reason='Stand Down' + resolution: field is accepted" "$D" 0
@@ -155,7 +156,7 @@ run_i10 "reason='Stand Down' + resolution: field is accepted" "$D" 0
 # rows were aged as open escalations. Visible only because the finding count went 1 -> 4.
 D="$(fixture v_resolution_field <<EOF
 {"ts":"$AGED","label":"w9","reason":"5h_usage_cap","screen_excerpt":"the cap was hit"}
-{"ts":"$RECENT","label":"w9","reason":"5h_usage_cap","resolution":"stood_down","screen_excerpt":"STOOD DOWN: the window reset."}
+{"ts":"$RECENT","label":"w9","reason":"5h_usage_cap","resolution":"stood_down","screen_excerpt":"STOOD DOWN: the window reset.","close_reason":"the 5h window reset and every lane resumed on its own"}
 EOF
 )"
 run_i10 "field 'resolution' still closes (the resolv/resolu stem trap)" "$D" 0
@@ -198,9 +199,12 @@ run_i10 "no escalations log at all" "$TMP/missing" 2 ""
 hdr "PROOF 5 — a CLOSURE MARKER is never aged as an escalation (the live false positive)"
 # The exact shape found in the live log: a closure written under the WORKER's label, which
 # the old exclusion (label=="resolution" only) missed, so it was aged as an open row.
+# It carries a close_reason: without one this arm has failed since #752 (a reason-less closure
+# after LEGACY_CLOSE_CUTOFF closes nothing), which hid the arm's real subject; since C5 a
+# stand-down's reason must also be >= 40 characters.
 D="$(fixture closuremarker <<EOF
 {"ts":"$(old_ts 10)","pane_id":"p1","label":"w3","reason":"lost_bridge_functionality","screen_excerpt":"grid missing"}
-{"ts":"$AGED","pane_id":"p1","label":"w3","reason":"resolved:lost_bridge_functionality","screen_excerpt":"STOOD DOWN on w3's verdict"}
+{"ts":"$AGED","pane_id":"p1","label":"w3","reason":"resolved:lost_bridge_functionality","screen_excerpt":"STOOD DOWN on w3's verdict","close_reason":"w3 showed the grid was never lost, only collapsed by the fit-to-window pass"}
 {"ts":"$RECENT","pane_id":"p1","label":"w9","reason":"unrelated_recent","screen_excerpt":"fresh"}
 EOF
 )"
@@ -304,7 +308,10 @@ EOF
 NOSTROMO_REPORTS_DIR="$PROBE" NOSTROMO_INSTRUMENTS_DIR="$PROBE/instruments" \
   python3 "$I10" > "$TMP/probe.txt" 2>&1
 probe_rc=$?
-if [ "$probe_rc" -eq 1 ] && [ "$(grep -cF '"label": "ship_never_docked"' "$TMP/probe.txt")" -ge 1 ]; then
+# Read the VERDICT FILE, not stdout: the shared lib prints each finding cut to 220 chars, which
+# ends inside `close_with`, before `label` — so a stdout grep skipped this arm on every tree,
+# and the arm it gated is the one that would have caught an id-keyed row no close could reach.
+if [ "$probe_rc" -eq 1 ] && [ "$(grep -cF '"label": "ship_never_docked"' "$PROBE/instruments/escalation-aging.json")" -ge 1 ]; then
   D9C="$TMP/newshapeclosed"; mkdir -p "$D9C/instruments"; cp "$TMP/newshape.jsonl" "$D9C/escalations.jsonl"
   run_i10 "I10 honours the CLI's close of an id-shaped row" "$D9C" 0 ""
 else

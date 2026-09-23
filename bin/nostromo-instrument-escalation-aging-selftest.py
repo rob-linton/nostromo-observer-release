@@ -15,38 +15,79 @@ documents at length — a fix recorded in a vocabulary the reader rejects is inv
 The test drives the REAL instrument as a subprocess against synthetic escalations logs in a
 temp NOSTROMO_REPORTS_DIR, and asserts BOTH halves: a genuine disposition CLOSES its target
 (so the check does not cry wolf) AND a genuinely-open row STILL ages (so the check has not
-gone vacuous). Run: python3 bin/nostromo-instrument-escalation-aging-selftest.py  (0 = pass).
+gone vacuous). Every NOSTROMO_* knob it (and close-without-fix, which it imports) reads is
+scrubbed; the observer repo is a throwaway git repo and PR views come from a fixture file.
+
+Run: python3 bin/nostromo-instrument-escalation-aging-selftest.py [--gate PATH]  (0 = pass).
+  --gate PATH  run the arms against another copy of I10 (e.g. origin/main's, saved beside a
+               copy of nostromo-instrument-lib.py) for a same-bytes before/after. The C5 arms
+               are the ones that must FAIL there.
+  --close PATH the same for nostromo-escalation-close.py (the T6-T10 arms).
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
-import json, os, subprocess, sys, tempfile, pathlib, re
+import atexit, json, os, shutil, subprocess, sys, tempfile, pathlib, re
 from datetime import datetime, timezone, timedelta
 
 HERE = pathlib.Path(__file__).resolve().parent
-I10 = HERE / "nostromo-instrument-escalation-aging.py"
+I10 = (pathlib.Path(sys.argv[sys.argv.index("--gate") + 1]).resolve() if "--gate" in sys.argv
+       else HERE / "nostromo-instrument-escalation-aging.py")
 OLD = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()   # well past the 4h base
+SCRUB = ("NOSTROMO_EXECUTION_REPO", "NOSTROMO_I7_BRANCH_INCLUDE", "NOSTROMO_I7_ALSO_AUDIT",
+         "NOSTROMO_MASTER_PLAN", "NOSTROMO_REPO_ROOT", "NOSTROMO_I8_PR_JSON", "NOSTROMO_I8_PR_ALLOW",
+         "NOSTROMO_REPORTS_DIR", "NOSTROMO_INSTRUMENTS_DIR", "NOSTROMO_CONTROLLER_REPORTS",
+         "NOSTROMO_ESCALATION_AGE_H")
+
+# A throwaway observer repo: close-without-fix (which I10 asks whether a same-write `resolved`
+# close is backed, C5c) reads its origin to tell an observer PR from a peer programme's.
+FIXDIR = pathlib.Path(tempfile.mkdtemp(prefix=f"i10-selftest-{os.environ.get('USER', 'u')}-"))
+atexit.register(shutil.rmtree, str(FIXDIR), True)
+OBS = FIXDIR / "observer"
+OBS.mkdir()
+for _args in (["init", "-q"], ["remote", "add", "origin", "https://github.com/test/observer.git"]):
+    subprocess.run(["git", "-C", str(OBS), *_args], check=True, capture_output=True)
+PRS = {}   # PR-view fixture (NOSTROMO_I8_PR_JSON); filled by the C5c arms
+PLAN = FIXDIR / "MASTER_PLAN.md"   # the OD-<n> ids an operator_gated close may cite
+PLAN.write_text("# MASTER_PLAN (fixture)\n- OD-07: defer the soak to the next plan.\n")
 
 
-def run(rows):
-    """Write rows to a temp escalations.jsonl, run I10 against it, return (exit, aged_reasons)."""
+def run(rows, verdict=None):
+    """Write rows to a temp escalations.jsonl, run I10 against it, return (exit, aged_names).
+    aged_names is lowercased: a finding's `--match` keeps the row's own case, and comparing a
+    lowercase name against it made arm B pass whether or not its row was closed.
+    verdict: if a dict, receives {"stdout": ..., "json": <verdict file>}."""
     with tempfile.TemporaryDirectory() as d:
         p = pathlib.Path(d) / "escalations.jsonl"
         p.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        env = dict(os.environ, NOSTROMO_REPORTS_DIR=d)
+        prj = pathlib.Path(d) / "prs.json"
+        prj.write_text(json.dumps(PRS))
+        env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+        env.update(NOSTROMO_REPORTS_DIR=d, NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_I8_PR_JSON=str(prj),
+                   NOSTROMO_MASTER_PLAN=str(PLAN))
         r = subprocess.run([sys.executable, str(I10)], capture_output=True, text=True, env=env)
-        aged = set(re.findall(r"--match '([^']*)' --state", r.stdout))
+        LAST.update(rc=r.returncode, out=r.stdout, err=r.stderr)
+        aged = {a.lower() for a in re.findall(r"--match '([^']*)' --state", r.stdout)}
+        if verdict is not None:
+            verdict["stdout"] = r.stdout
+            try:
+                verdict["json"] = json.loads((pathlib.Path(d) / "instruments" / "escalation-aging.json").read_text())
+            except Exception:
+                verdict["json"] = {}
         return r.returncode, aged
 
 
 FAILS = []
+LAST: dict = {}   # the most recent gate run, printed with any FAIL so a failure is diagnosable
 
 
 def check(name, cond):
     print(("PASS " if cond else "FAIL ") + name)
     if not cond:
         FAILS.append(name)
+        print(f"     last gate run: rc={LAST.get('rc')} stdout={str(LAST.get('out', ''))[:300]!r} "
+              f"stderr={str(LAST.get('err', ''))[-400:]!r}")
 
 
 def esc(reason, label="w1"):
@@ -63,8 +104,12 @@ rc, aged = run([esc("foo"), resolution("foo")])
 check("A: kind:resolution/ref/disposition closes a lowercase-ref escalation", "foo" not in aged)
 
 # B — an UPPERCASE ref closes too (the case-mismatch regression: _key lowercases, ref did not).
-rc, aged = run([esc("BAR_UPPER"), resolution("BAR_UPPER", "superseded")])
-check("B: an uppercase ref is closed (case-insensitive index vs lowercased key)", "bar_upper" not in aged)
+#     Since C5 a superseded close names the escalation that replaces it, so B's fixture carries one.
+rc, aged = run([esc("BAR_UPPER"), esc("bar_other", label="w2"),
+                resolution("BAR_UPPER", "superseded",
+                           evidence="superseded by bar_other, which carries the same defect with fresher evidence")])
+check("B: an uppercase ref is closed (case-insensitive index vs lowercased key)",
+      "bar_upper" not in aged and "bar_other" in aged)
 
 # C — non-vacuity: a genuinely-open row with NO disposition STILL ages (the check can still fail).
 rc, aged = run([esc("baz")])
@@ -79,8 +124,17 @@ rc, aged = run([esc("quux"), resolution("quux", "noted")])
 check("E: a non-close disposition ('noted') does not close its ref", "quux" in aged)
 
 # F — operator_gated IS honoured (an on-record operator deferral = close-or-block's deferral branch).
-rc, aged = run([esc("corge"), resolution("corge", "operator_gated")])
+#     It is a DECISION close, so since C5 its evidence must say why in >= 40 characters, and it
+#     must cite the operator decision (an OD-<n> MASTER_PLAN.md carries) it leans on.
+rc, aged = run([esc("corge"), resolution("corge", "operator_gated",
+                                         evidence="operator deferred this to the next plan (OD-07) in /blockers")])
 check("F: operator_gated disposition closes (on-record operator deferral)", "corge" not in aged)
+rc, aged = run([esc("corge2"), resolution("corge2", "operator_gated",
+                                          evidence="operator deferred this to the next plan in /blockers today")])
+check("F2: an operator_gated disposition citing no OD-<n> on record does NOT close", "corge2" in aged and rc == 1)
+rc, aged = run([esc("corge3"), resolution("corge3", "operator_gated",
+                                          evidence="operator deferred this to the next plan (OD-99) in /blockers")])
+check("F3: an operator_gated disposition citing an OD id MASTER_PLAN lacks does NOT close", "corge3" in aged and rc == 1)
 
 # G — `resolved_by` must NOT be mistaken for the pointer (it starts 'resol'): a disposition
 #     whose ref is present must close by REF, never by the author value.
@@ -287,8 +341,15 @@ rc, aged = run([esc_at("xo_fault", 3, label="xo", severity="high", id="xf-1"),
                        close_reason="fixed by #761, verified on origin/main")])
 check("T5: a structured re-file with a DIFFERENT id does not close a same-kind escalation", "xf-1" in aged and rc == 1)
 
+# T7 - a row whose id IS its reason: a close naming that string names the id, so it closes the row.
+#      Before, ID_CLOSE_CUTOFF filed that close as a shared-reason close, and nothing (not even the
+#      finding's own `--match <id>` remedy) could ever close such a row.
+rc, aged = run([esc_at("same-id", 3, severity="critical", id="same-id"), id_close("same-id")])
+check("T7: a close naming the id of a row whose id equals its reason closes it", "same-id" not in aged and rc == 0)
+
 # T6 - the close CLI refuses a shared-reason match on id-bearing rows and accepts the id.
-CLOSE = HERE / "nostromo-escalation-close.py"
+CLOSE = (pathlib.Path(sys.argv[sys.argv.index("--close") + 1]).resolve() if "--close" in sys.argv
+         else HERE / "nostromo-escalation-close.py")   # --close PATH: another copy of the CLI
 with tempfile.TemporaryDirectory() as d:
     p6 = pathlib.Path(d) / "escalations.jsonl"
     p6.write_text(json.dumps(a) + "\n" + json.dumps(b) + "\n")
@@ -298,6 +359,31 @@ with tempfile.TemporaryDirectory() as d:
     rows = [json.loads(x) for x in p6.read_text().splitlines() if x.strip()]
     check("T6: close CLI refuses --match on a shared reason of id-bearing rows (exit 2)", r1.returncode == 2)
     check("T6: close CLI closes exactly one row by id", r2.returncode == 0 and rows[-1].get("closes") == "out-a" and rows[-1].get("closes_n") == 1)
+
+# T8-T10 - the close CLI refuses a decision close escalation-aging would not honour (C5), so the
+#          writer learns it at write time; and it still writes the ones the gate honours.
+with tempfile.TemporaryDirectory() as d:
+    p8 = pathlib.Path(d) / "escalations.jsonl"
+    fresh = esc_at("outage", 1 / 60, label="xo", severity="critical", id="out-fresh")   # filed 1 min ago
+    p8.write_text("".join(json.dumps(r) + "\n" for r in (a, b, fresh)))
+
+    def cli(match, state, why):
+        before = p8.read_text()
+        r = subprocess.run([sys.executable, str(CLOSE), "--file", str(p8), "--match", match,
+                            "--state", state, "--reason", why], capture_output=True, text=True)
+        return r.returncode, p8.read_text() != before, r.stdout
+
+    rc8, wrote, _ = cli("out-a", "stood_down", "stood down, not ours")
+    check("T8: close CLI refuses a stood_down reason under 40 chars (exit 2, nothing written)", rc8 == 2 and not wrote)
+    rc8, wrote, _ = cli("out-a", "superseded", "superseded: a newer finding covers all of this one")
+    check("T9: close CLI refuses a superseded close that names no other escalation", rc8 == 2 and not wrote)
+    rc8, wrote, _ = cli("out-a", "superseded", "superseded by out-b, which carries the same outage with fresher evidence")
+    check("T9: close CLI writes a superseded close that names another existing escalation", rc8 == 0 and wrote)
+    rc8, wrote, _ = cli("out-fresh", "stood_down", "the lane owner confirmed it duplicated the cap stall on record")
+    check("T10: close CLI refuses a stood_down close 1 min after filing (a same-write)", rc8 == 2 and not wrote)
+    rc8, wrote, out8 = cli("out-fresh", "resolved", "fixed in #7001, merged before this was filed")
+    check("T10: a resolved close that soon is written, with a NOTE that it must be backed",
+          rc8 == 0 and wrote and "NOTE:" in out8)
 
 # C6 (adversary panel wf_8b4b380d-fc0): severity is normalised and never defaults to the 4 h tier.
 def aged_at(hours, **extra):
@@ -313,6 +399,92 @@ check("C6: no severity at all -> HIGH (2 h), not med — open 3 h -> aged",
       aged_at(3, reason="no severity stated") == 1)
 check("C6: no severity at all — open 1 h -> not yet aged", aged_at(1, reason="no severity stated") == 0)
 check("C6: explicit 'minor' keeps its 8 h grace — open 3 h -> not aged", aged_at(3, severity="minor", reason="r3") == 0)
+
+# ============================================================================================
+# C5 (adversary panel wf_8b4b380d-fc0): the escalation path could be satisfied by one sentence.
+# Every RED arm is a close origin/main HONOURED — so each FAILS against origin/main's I10.
+# ============================================================================================
+def c5_close(target, why, state, hours_ago=None):
+    """The close CLI's own shape, stamped `hours_ago` (default: now)."""
+    ts = NOW_TS if hours_ago is None else (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
+    return {"ts": ts, "label": "resolution", "reason": f"resolved:{target}", "closes": target,
+            "state": state, "close_reason": why}
+
+
+WHY40 = "the lane owner confirmed it duplicated the cap stall already on record"   # >= 40 chars
+MIN1 = 3 - 1 / 60      # one minute after a row filed 3 h ago
+MIN10 = 3 - 10 / 60    # ten minutes after it
+
+# C5a — a decision close says why in >= 40 characters (>= 10 is enough only for `resolved`).
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-short"),
+                c5_close("c5-short", "stood down, not ours", "stood_down")])
+check("C5a-RED-1: a stood_down close whose reason is 20 chars (>= 10, < 40) is NOT honoured",
+      "c5-short" in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-long"),
+                c5_close("c5-long", WHY40, "stood_down")])
+check("C5a-GREEN-1: the same stood_down close with a 40+ char reason closes it", "c5-long" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-res10"),
+                c5_close("c5-res10", "fixed in #1 on main", "resolved")])
+check("C5a-GREEN-2: control - a RESOLVED close still needs only 10 chars", "c5-res10" not in aged and rc == 0)
+
+# C5a — a superseded close names ANOTHER escalation that exists in this log.
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sup-none"),
+                c5_close("c5-sup-none", "superseded: the newer finding covers this, see the panel thread", "superseded")])
+check("C5a-RED-2: a superseded close that names no escalation is NOT honoured", "c5-sup-none" in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sup-ghost"),
+                c5_close("c5-sup-ghost", "superseded by c5-no-such-escalation, which covers the same defect", "superseded")])
+check("C5a-RED-3: a superseded close naming an id that is NOT in the log is NOT honoured",
+      "c5-sup-ghost" in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sup-self"),
+                c5_close("c5-sup-self", "superseded by c5-sup-self; this reason is long enough for forty", "superseded")])
+check("C5a-RED-4: a superseded close naming only ITSELF is NOT honoured", "c5-sup-self" in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sup-old"),
+                esc_at("over_claim", 0.2, severity="minor", id="c5-sup-new"),
+                c5_close("c5-sup-old", "superseded by c5-sup-new, which re-files the defect with current evidence",
+                         "superseded")])
+check("C5a-GREEN-3: a superseded close naming another existing escalation id closes it",
+      "c5-sup-old" not in aged and rc == 0)
+
+# C5c — filing and closing in one write: the gate never saw the escalation open.
+v = {}
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sw"),
+                c5_close("c5-sw", WHY40, "stood_down", hours_ago=MIN1)], verdict=v)
+check("C5c-RED-1: a stood_down close stamped 1 min after filing is NOT honoured", "c5-sw" in aged and rc == 1)
+fnd = [f for f in v.get("json", {}).get("findings", []) if "'c5-sw'" in f.get("close_with", "")]
+check("C5c-REPORT-1: the finding names the un-honoured close and the rule it failed",
+      bool(fnd) and any(u.get("rule") == "same-write-decision-close" for u in fnd[0].get("unhonoured_closes", [])))
+check("C5c-REPORT-2: stdout prints NOT HONOURED and the verdict line counts it",
+      "NOT HONOURED [same-write-decision-close]" in v.get("stdout", "")
+      and "close(s) NOT honoured" in v.get("stdout", ""))
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sw10"),
+                c5_close("c5-sw10", WHY40, "stood_down", hours_ago=MIN10)])
+check("C5c-GREEN-1: the same stood_down close stamped 10 min after filing closes it",
+      "c5-sw10" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-swr"),
+                c5_close("c5-swr", "fixed it by hand on the box, verified live", "resolved", hours_ago=MIN1)])
+check("C5c-RED-2: a RESOLVED close 1 min after filing with nothing backing it is NOT honoured",
+      "c5-swr" in aged and rc == 1)
+PRS["7001"] = {"state": "MERGED", "headRefName": "prd-fix",
+               "mergedAt": (datetime.now(timezone.utc) - timedelta(hours=3, minutes=2)).isoformat()}
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-swb"),
+                c5_close("c5-swb", "fixed in #7001, merged just before this was filed", "resolved", hours_ago=MIN1)])
+check("C5c-GREEN-2: a RESOLVED close 1 min after filing that close-without-fix finds BACKED closes it",
+      "c5-swb" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-peer"),
+                esc_at("over_claim", MIN1, severity="critical", id="c5-peer", state="stood_down", close_reason=WHY40)])
+check("C5c-RED-3: a same-kind re-file carrying state=stood_down 1 min after filing is NOT honoured",
+      "c5-peer" in aged and rc == 1)
+
+# operator_gated is a decision close too: 40 chars, like stood_down / superseded.
+rc, aged = run([esc("c5-opg"), resolution("c5-opg", "operator_gated")])   # evidence is 23 chars
+check("C5-OPG-RED: an operator_gated disposition with a 23-char reason is NOT honoured", "c5-opg" in aged and rc == 1)
+
+# History is kept: a close written before LEGACY_CLOSE_CUTOFF is judged by the rules of its day.
+rc, aged = run([{"ts": "2026-09-19T01:00:00+00:00", "label": "w1", "reason": "c5-hist", "severity": "critical"},
+                {"ts": "2026-09-19T01:01:00+00:00", "label": "resolution", "reason": "resolved:c5-hist",
+                 "closes": "c5-hist", "state": "stood_down", "close_reason": "dup"}])
+check("C5-HIST: a pre-cutoff stood_down same-write close with a short reason is still honoured",
+      "c5-hist" not in aged and rc == 0)
 
 print()
 if FAILS:

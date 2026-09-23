@@ -50,6 +50,22 @@ MECHANICAL DEFINITIONS
     checked      = rows in scope. A row with no `category` key is not a violation
                    (some rows are notes); it is counted separately and reported.
 
+CORRECTION ROWS (adversary panel wf_41fb94dc-5f6 critic #10)
+    The decision log is APPEND-ONLY: a bad row is never rewritten. Without a way to discharge
+    one, two known-bad rows (2026-09-23T13:57:53, screen_hash "") held this check red for a
+    whole 24 h window, so a NEW violation could not change its exit status — an always-red
+    check hides new failures exactly as an always-green one does. A LATER row
+        {"row_type":"correction","corrects":{"ts":"<the bad row's ts>","pane_id":"<its pane_id>"},
+         "reason":"<why, >= 20 chars>"}
+    discharges every violation on the row it names. It must come after that row in the log,
+    name it exactly (`ts` equal, or equal to the second; `pane_id` equal to its pane_id or
+    label), and give a reason of >= 20 characters. The shape the controller already appends —
+    `corrects_row_ts` + the correction row's own `pane_id`, the why in `reasoning_summary` — is
+    accepted too (see corrections()). A correction that fails any of these
+    discharges nothing and is counted on the verdict line. Discharged rows are counted there
+    too, in PASS and FAIL alike, so a correction is never silent. Uncorrected and new
+    violations still FAIL.
+
 NON-VACUITY GUARDS
     V1  no orchestrator-*.jsonl in the reports dir          → VACUOUS
     V2  newest log unreadable or has no rows                → VACUOUS
@@ -115,6 +131,58 @@ def _clip(text, n=120):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+MIN_CORRECTION_REASON_CHARS = 20
+
+
+def _ts_same(named: str, row_ts: str) -> bool:
+    """Does a correction's `corrects.ts` name this row's ts? Equal strings, equal to the second
+    (a correction written without the offset or fraction), or the same instant."""
+    named, row_ts = named.strip(), row_ts.strip()
+    if not named or not row_ts:
+        return False
+    if named == row_ts or (len(named) == 19 and row_ts[:19] == named):
+        return True
+    a, b = lib.parse_ts(named), lib.parse_ts(row_ts)
+    if a is None or b is None or (a.tzinfo is None) != (b.tzinfo is None):
+        return False
+    return a == b
+
+
+def corrections(rows: list) -> tuple:
+    """-> (valid, rejected): valid is [(position, ts, pane)] of well-formed correction rows;
+    rejected counts correction rows that can discharge nothing (no ts / pane_id, or a reason
+    under MIN_CORRECTION_REASON_CHARS).
+
+    Two shapes, because both are written: {"corrects":{"ts","pane_id"},"reason"} (tick.md's), and
+    the one the controller already appends in the live log — a full decision row carrying
+    `row_type:"correction"`, `corrects_row_ts`, its OWN `pane_id` (the pane whose row it corrects)
+    and the why in `reasoning_summary`. Rejecting a shape writers already use would make their
+    corrections silent, which is the defect this rule exists to remove."""
+    valid, rejected = [], 0
+    for pos, row in enumerate(rows):
+        if not isinstance(row, dict) or str(row.get("row_type") or "").strip() != "correction":
+            continue
+        c = row.get("corrects") if isinstance(row.get("corrects"), dict) else {}
+        ts = str(c.get("ts") or row.get("corrects_row_ts") or "").strip()
+        pane = str(c.get("pane_id") or row.get("pane_id") or row.get("label") or "").strip()
+        reason = str(row.get("reason") or row.get("reasoning_summary") or "").strip()
+        if not ts or not pane or len(reason) < MIN_CORRECTION_REASON_CHARS:
+            rejected += 1
+            continue
+        valid.append((pos, ts, pane))
+    return valid, rejected
+
+
+def corrected_by(pos: int, row: dict, valid: list):
+    """The position of a LATER valid correction naming this row, else None."""
+    row_ts = str(row.get("ts") or "")
+    names = {str(row.get(k)).strip() for k in ("pane_id", "label") if row.get(k)}
+    for cpos, ts, pane in valid:
+        if cpos > pos and pane in names and _ts_same(ts, row_ts):
+            return cpos
+    return None
+
+
 def main() -> None:
     reports = lib.reports_dir()
     log = newest_log(reports)
@@ -176,8 +244,10 @@ def main() -> None:
     prov = collections.Counter()
     prov_panes = collections.defaultdict(set)
     glued = collections.Counter()
+    valid_corrections, n_bad_corrections = corrections(rows)
+    n_corrected_rows = n_corrected_violations = 0
 
-    for row in rows:
+    for pos, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         age = lib.age_minutes(row.get("ts"), ref=now)
@@ -192,6 +262,10 @@ def main() -> None:
         checked += 1
         seen[cat] += 1
 
+        # Every violation on this row is collected FIRST, then either discharged as a whole by a
+        # later correction row (see CORRECTION ROWS) or recorded — one set of predicates for both.
+        hits = []
+
         # EVERY OTHER closed vocabulary the contract declares — `action` and
         # `tick_bias_applied` today. Kept as separate finding kinds so a reader
         # can tell WHICH field broke: on 2026-09-07 one tick violated three
@@ -200,20 +274,8 @@ def main() -> None:
         for fld, allowed in sorted(contract_vocabs.items()):
             raw_v = row.get(fld)
             val = str(raw_v).strip() if raw_v is not None else ""
-            if not val or val in allowed:
-                continue
-            rec = bad[f"{fld}={val}"]
-            rec["count"] += 1
-            rec["field"] = fld
-            rec["value"] = val
-            rec["allowed"] = sorted(allowed)
-            who_v = row.get("label") or row.get("pane_id")
-            if isinstance(who_v, str) and who_v.strip():
-                rec["panes"].add(who_v.strip())
-            ts_v = str(row.get("ts") or "")
-            if ts_v:
-                rec["first_ts"] = min(rec["first_ts"], ts_v) if rec["first_ts"] else ts_v
-                rec["last_ts"] = max(rec["last_ts"], ts_v)
+            if val and val not in allowed:
+                hits.append(("vocab", fld, val, allowed))
 
         # PROVENANCE. `master_plan_sha` is MANDATORY on every row (tick.md: "every
         # row carries master_plan_sha ... the mechanical proof the plan was
@@ -228,13 +290,11 @@ def main() -> None:
         for fld, mandatory in (("master_plan_sha", True), ("screen_hash", False)):
             if fld not in row:
                 if mandatory:
-                    prov[(fld, "absent")] += 1
-                    prov_panes[(fld, "absent")].add(str(row.get("label") or "?"))
+                    hits.append(("prov", fld, "absent", None))
                 continue
             v = row.get(fld)
             if isinstance(v, str) and not v.strip():
-                prov[(fld, "empty")] += 1
-                prov_panes[(fld, "empty")].add(str(row.get("label") or "?"))
+                hits.append(("prov", fld, "empty", None))
 
         # GLUED FIELDS (the 2026-08-09 defect). A `set -- $row` loop in zsh glued
         # `pane_id`+`label` into one field across 135 rows, and the "schema
@@ -249,21 +309,41 @@ def main() -> None:
             if not isinstance(v, str) or not v.strip():
                 continue
             if UUID_IN.search(v) and not UUID_EXACT.match(v.strip()):
-                glued[(fld, v.strip()[:60])] += 1
+                hits.append(("glued", fld, v.strip()[:60], None))
 
-        if cat in known:
+        if cat not in known:
+            hits.append(("category", "category", cat, None))
+
+        if not hits:
             continue
-        rec = bad[cat]
-        rec["count"] += 1
+        if corrected_by(pos, row, valid_corrections) is not None:
+            n_corrected_rows += 1
+            n_corrected_violations += len(hits)
+            continue
+
         who = row.get("label") or row.get("pane_id")
-        if isinstance(who, str) and who.strip():
-            rec["panes"].add(who.strip())
         ts = str(row.get("ts") or "")
-        if ts:
-            rec["first_ts"] = min(rec["first_ts"], ts) if rec["first_ts"] else ts
-            rec["last_ts"] = max(rec["last_ts"], ts)
-        if not rec["eg"]:
-            rec["eg"] = _clip(row.get("reasoning_summary") or "", 100)
+        for kind, fld, val, allowed in hits:
+            if kind == "prov":
+                prov[(fld, val)] += 1
+                prov_panes[(fld, val)].add(str(row.get("label") or "?"))
+                continue
+            if kind == "glued":
+                glued[(fld, val)] += 1
+                continue
+            rec = bad[f"{fld}={val}"] if kind == "vocab" else bad[val]
+            rec["count"] += 1
+            if kind == "vocab":
+                rec["field"] = fld
+                rec["value"] = val
+                rec["allowed"] = sorted(allowed)
+            if isinstance(who, str) and who.strip():
+                rec["panes"].add(who.strip())
+            if ts:
+                rec["first_ts"] = min(rec["first_ts"], ts) if rec["first_ts"] else ts
+                rec["last_ts"] = max(rec["last_ts"], ts)
+            if kind == "category" and not rec["eg"]:
+                rec["eg"] = _clip(row.get("reasoning_summary") or "", 100)
 
     if checked == 0:  # ----------------------------------------------------- V4
         lib.vacuous(
@@ -350,6 +430,16 @@ def main() -> None:
 
     vocab_hits = [f for f in findings if f["kind"].startswith("off_vocabulary_")]
     prov_hits = [f for f in findings if f["kind"].startswith("provenance_")]
+    # Corrections are counted on the verdict line in PASS and FAIL alike, and placed BEFORE any
+    # clipped list, so a discharged row (or a correction that discharged nothing) is never silent.
+    corr = []
+    if n_corrected_rows:
+        corr.append(f"{n_corrected_rows} row(s) / {n_corrected_violations} violation(s) "
+                    f"discharged by correction rows")
+    if n_bad_corrections:
+        corr.append(f"{n_bad_corrections} correction row(s) not honoured "
+                    f"(no ts/pane_id or reason < {MIN_CORRECTION_REASON_CHARS} chars)")
+    corr_note = f" [{'; '.join(corr)}]" if corr else ""
     if findings:
         bits = []
         if vocab_hits:
@@ -362,16 +452,16 @@ def main() -> None:
             )
         detail = _clip(
             f"{len(findings)} row-contract violation(s) in {checked} rows "
-            f"({window_h}h): " + "; ".join(bits),
-            190,
+            f"({window_h}h){corr_note}: " + "; ".join(bits),
+            260,
         )
     else:
         detail = _clip(
-            f"all {checked} rows in {window_h}h satisfy the tick row contract: "
+            f"all {checked} rows in {window_h}h{corr_note} satisfy the tick row contract: "
             f"category + {len(contract_vocabs)} closed vocabular(y/ies) "
             f"({', '.join(sorted(contract_vocabs))}) and provenance "
             f"(master_plan_sha, screen_hash) all valid",
-            190,
+            260,
         )
 
     lib.emit(

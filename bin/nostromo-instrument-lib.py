@@ -256,6 +256,35 @@ def master_plan_path() -> pathlib.Path:
     return repo_root() / "MASTER_PLAN.md"
 
 
+_OD_RE = re.compile(r"(?<![A-Za-z0-9])OD-\d{1,5}(?![0-9])", re.I)
+_PLAN_TEXT: dict = {}
+
+
+def od_verified(text: str) -> tuple:
+    """-> (True, "OD-<n>") when `text` cites an operator-decision id that MASTER_PLAN.md carries,
+    else (False, why). The ONE check for operator authority a close may lean on (adversary panel
+    wf_8b4b380d-fc0 C5b): "operator ruled" is a sentence anyone can type; an OD id on record in
+    the plan is not. close-without-fix and escalation-aging both call this, so they cannot
+    disagree about what a verified ruling is. A missing / unreadable plan verifies nothing."""
+    ods = list(dict.fromkeys(m.upper() for m in _OD_RE.findall(str(text or ""))))
+    plan = master_plan_path()
+    if not ods:
+        return False, f"cites no OD-<n> from {plan}"
+    key = str(plan)
+    if key not in _PLAN_TEXT:
+        try:
+            _PLAN_TEXT[key] = pathlib.Path(plan).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            _PLAN_TEXT[key] = ""
+    body = _PLAN_TEXT[key]
+    if not body:
+        return False, f"cites {', '.join(ods)}, but {plan} is missing or unreadable"
+    for od in ods:
+        if re.search(r"(?<![A-Za-z0-9])" + re.escape(od) + r"(?![0-9])", body, re.I):
+            return True, od
+    return False, f"cites {', '.join(ods)}, none of which appears in {plan}"
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 

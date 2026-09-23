@@ -36,7 +36,15 @@ the `stand_down`/`resolves` miss it was written to prevent — and the same less
 identifiers writers actually use, and pin it with a test that FAILS when one is rejected
 (PROOF 9 in bin/nostromo-escalation-lifecycle-proof.sh).
 
-EXIT  0 wrote a closure · 1 nothing matched · 2 refused (bad usage, empty reason)
+DECISION CLOSES (C5, adversary panel wf_8b4b380d-fc0). escalation-aging does not honour a
+`stood_down` or `superseded` close whose reason is under 40 characters, a `superseded` close
+that does not name ANOTHER escalation in this log, or either one stamped within 5 minutes of the
+escalation being filed. This CLI refuses to write such a close, so the writer finds out now, not
+when the escalation it believes closed turns up aged. A `resolved` close within those 5 minutes
+is written with a NOTE: the gate honours it only if close-without-fix finds it backed.
+
+EXIT  0 wrote a closure · 1 nothing matched · 2 refused (bad usage, empty reason, a decision
+close the gate would not honour)
 
 Read-only on everything except the escalations log it appends to.
 """
@@ -46,12 +54,24 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import sys
 
 DEFAULT_LOG = os.path.expanduser(
     "~/src/nostromo-observer/reports/orchestrator/escalations.jsonl"
 )
 STATES = ("resolved", "superseded", "stood_down")
+DECISION_STATES = ("superseded", "stood_down")   # mirror escalation-aging (C5)
+MIN_DECISION_REASON_CHARS = 40
+SAME_WRITE_MIN = 5.0
+
+
+def parse_ts(value):
+    try:
+        t = datetime.datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
 
 
 def refuse(msg):
@@ -148,6 +168,35 @@ def main():
         refuse(f"--match {args.match!r} is a shared reason that {len(by_reason_with_id)} "
                f"id-bearing row(s) carry. Close each by its id instead: "
                + ", ".join(ids[:20]))
+
+    # C5: refuse a decision close escalation-aging would not honour, rather than write it.
+    reason = args.reason.strip()
+    if args.state in DECISION_STATES and len(reason) < MIN_DECISION_REASON_CHARS:
+        refuse(f"--state {args.state} is a decision close: say why in >= {MIN_DECISION_REASON_CHARS} "
+               f"characters (this is {len(reason)}). escalation-aging will not honour a shorter one.")
+    if args.state == "superseded":
+        # The same names, and the same delimiter-anchored match, escalation-aging uses — a bare
+        # substring test would accept "c4" inside "c4b" and write a close the gate then refuses.
+        own = {x.lower() for _, r in matches for x in identifiers(r)}
+        others = {str(r.get("id") or r.get("reason") or "").strip().lower() for _, r in rows
+                  if not is_closure(r) and "state" not in r and "closes" not in r
+                  and str(r.get("kind") or "").lower() != "resolution"} - {""}
+        named = next((o for o in sorted(others) if o not in own and len(o) >= 3 and re.search(
+            r"(?<![a-z0-9_\-:.])" + re.escape(o) + r"(?![a-z0-9_\-])", reason.lower())), "")
+        if not named:
+            refuse("--state superseded must name, in --reason, ANOTHER escalation id that exists in "
+                   f"{path} (the one that replaces this). escalation-aging will not honour it otherwise.")
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    filed = [t for t in (parse_ts(r.get("ts")) for _, r in matches) if t is not None]
+    gap_min = (now_dt - max(filed)).total_seconds() / 60.0 if filed else None
+    if gap_min is not None and gap_min < SAME_WRITE_MIN:
+        if args.state in DECISION_STATES:
+            refuse(f"the escalation was filed {gap_min:.1f} min ago. A {args.state} close within "
+                   f"{SAME_WRITE_MIN:g} minutes of filing is not honoured (the escalation must be seen "
+                   f"open): close it on a later tick.")
+        print(f"NOTE: filed {gap_min:.1f} min ago - a resolved close this soon is honoured only if "
+              f"close-without-fix finds it backed by a tracked file, a merged PR or a commit made "
+              f"inside the escalation's window. Cite one in --reason.")
 
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     closure = {

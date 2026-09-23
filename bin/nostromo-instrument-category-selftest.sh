@@ -132,7 +132,10 @@ run_i1() {
 }
 detail() { "$PY" -c "import json;print(json.load(open('$ROOT/out/idle-vs-open-work.json'))['detail'])" 2>/dev/null; }
 kinds()  { "$PY" -c "import json;print(','.join(f.get('kind','?') for f in json.load(open('$ROOT/out/idle-vs-open-work.json'))['findings']))" 2>/dev/null; }
-blob()   { cat "$ROOT/out/idle-vs-open-work.json" 2>/dev/null; }
+# grep the verdict FILE, never `cat file | grep -q`: under pipefail that pipe fails whenever grep -q
+# exits on its first match while cat is still writing (cat then dies of SIGPIPE, 141). On this box's
+# uutils cat it did so 38 times in 300 on a 2.8 KB verdict, which failed a random "named" arm.
+blob_has() { grep -q "$@" "$ROOT/out/idle-vs-open-work.json" 2>/dev/null; }
 
 NEW="$REPO/bin/nostromo-instrument-idle-vs-open-work.py"
 
@@ -169,7 +172,7 @@ d="$(detail)"; k="$(kinds)"
 if [ "$rc" = 1 ] && printf '%s' "$k" | grep -q unknown_category; then
   ok "junk category -> FAIL (exit 1), finding kinds: $k"
 else bad "junk category -> exit $rc kinds='$k' detail='$d'"; fi
-if blob | grep -qF 'cap_killed_turn'; then
+if blob_has -F 'cap_killed_turn'; then
   ok "the invented category is NAMED in the verdict"
 else bad "verdict does not name the invented category"; fi
 if printf '%s' "$d" | grep -q 'off-vocabulary'; then
@@ -190,7 +193,7 @@ d="$(detail)"; k="$(kinds)"
 if [ "$rc" = 1 ] && printf '%s' "$k" | grep -q idle_with_open_work; then
   ok "dead pane stamped 'error' -> FAIL (exit 1), kinds: $k"
 else bad "dead 'error' pane -> exit $rc kinds='$k' detail='$d'"; fi
-if blob | grep -q '"idle_min": 228'; then
+if blob_has '"idle_min": 228'; then
   ok "the finding carries the broker's real idleness (228 min)"
 else bad "finding lacks the measured idle time"; fi
 if [ -n "$OLD" ]; then
@@ -240,7 +243,10 @@ then ok "vocabulary override did not leak into later cases"
 else bad "TICK_SKILL_OVERRIDE leaked"; fi
 
 # ================================================== I14: the vocabulary guard
-I14="$REPO/bin/nostromo-instrument-category-vocabulary.py"
+# NOSTROMO_I14_UNDER_TEST points the I14 arms at another copy of the instrument (e.g. the
+# origin/main one, saved beside a copy of nostromo-instrument-lib.py) for a same-bytes
+# before/after. Default: this tree's.
+I14="${NOSTROMO_I14_UNDER_TEST:-$REPO/bin/nostromo-instrument-category-vocabulary.py}"
 LOGDIR="$ROOT/vocab"; mkdir -p "$LOGDIR"
 NOW="$($PY -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).isoformat())')"
 
@@ -395,6 +401,93 @@ write_rows '{"action":"hold"}'
 rc="$(TICK_SKILL_OVERRIDE="$ROOT/no-such-tick.md" run_i14)"
 if [ "$rc" = 2 ]; then ok "unreadable row contract -> VACUOUS (exit 2)"
 else bad "unreadable contract -> exit $rc (expected 2)"; fi
+
+# ---- CORRECTION ROWS (adversary panel wf_41fb94dc-5f6 critic #10) ------------
+# The decision log is append-only, so a known-bad row can only be discharged by a
+# LATER correction row naming it. Without that, two live bad rows held I14 red for
+# 24 h and a NEW violation could not change its exit status. Each arm below states
+# the exit it expects; the discharge arms FAIL against an I14 without the rule.
+append_raw() {  # $1 = one JSON line, appended verbatim (no merge over a valid row)
+  printf '%s\n' "$1" >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
+}
+corr() {  # $1 ts named, $2 pane named, $3 reason
+  "$PY" -c "
+import json,sys
+print(json.dumps({'row_type':'correction','ts':'$NOW','corrects':{'ts':sys.argv[1],'pane_id':sys.argv[2]},
+                  'reason':sys.argv[3]}))" "$1" "$2" "$3"
+}
+GOODR="screen_hash was blank because this tick read no screen for that pane"
+
+write_rows '{"screen_hash":""}'
+append_raw "$(corr "$NOW" p1 "$GOODR")"
+rc="$(run_i14)"
+if [ "$rc" = 0 ] && v_detail | grep -q 'discharged by correction rows'; then
+  ok "CORR: a later correction row discharges the bad row -> PASS, counted: $(v_detail)"
+else bad "CORR: correction did not discharge -> exit $rc: $(v_detail)"; fi
+
+write_rows '{"screen_hash":""}'
+append_raw "$(corr "$NOW" p1 "blank hash")"
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && v_detail | grep -q 'correction row(s) not honoured'; then
+  ok "CORR-NV: a correction with a reason under 20 chars discharges nothing -> FAIL, and says so"
+else bad "CORR-NV: short-reason correction -> exit $rc: $(v_detail)"; fi
+
+write_rows '{"screen_hash":""}'
+append_raw "$(corr "$NOW" p2 "$GOODR")"
+rc="$(run_i14)"
+if [ "$rc" = 1 ]; then ok "CORR-NV: a correction naming ANOTHER pane discharges nothing -> FAIL"
+else bad "CORR-NV: wrong-pane correction -> exit $rc: $(v_detail)"; fi
+
+: > "$LOGDIR/orchestrator-2026-09-07.jsonl"
+append_raw "$(corr "$NOW" p1 "$GOODR")"
+"$PY" -c "
+import json;print(json.dumps({'ts':'$NOW','tick':'t1','pane_id':'p1','label':'w9','category':'idle_prompt',
+  'action':'none','tick_bias_applied':'none','master_plan_sha':'0123456789ab','screen_hash':'',
+  'reasoning_summary':'fixture'}))" >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
+rc="$(run_i14)"
+if [ "$rc" = 1 ]; then ok "CORR-NV: a correction written BEFORE the row it names discharges nothing -> FAIL"
+else bad "CORR-NV: earlier correction -> exit $rc: $(v_detail)"; fi
+
+# The point of the rule: a corrected old row must no longer mask a NEW violation.
+write_rows '{"screen_hash":""}' '{"pane_id":"p2","label":"w8","action":"hold"}'
+append_raw "$(corr "$NOW" p1 "$GOODR")"
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "off_vocabulary_action"' && ! i14_has '"kind": "provenance_empty"' \
+   && v_detail | grep -q 'discharged by correction rows'; then
+  ok "CORR: corrected row discharged, the NEW violation still FAILs on its own: $(v_detail)"
+else bad "CORR: new violation beside a corrected row -> exit $rc: $(v_detail)"; fi
+
+# A correction written to the second, without the offset, still names the row.
+write_rows '{"screen_hash":""}'
+append_raw "$(corr "${NOW:0:19}" w9 "$GOODR")"
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "CORR: a seconds-precision ts naming the row by label discharges it"
+else bad "CORR: seconds-precision correction -> exit $rc: $(v_detail)"; fi
+
+# The shape the controller already appends in the live log: a full decision row with
+# row_type=correction, corrects_row_ts, its OWN pane_id, and the why in reasoning_summary.
+write_rows '{"screen_hash":""}'
+"$PY" -c "
+import json;print(json.dumps({'ts':'$NOW','tick':'t2','pane_id':'p1','label':'w9','category':'idle_prompt',
+  'action':'none','tick_bias_applied':'none','master_plan_sha':'0123456789ab','screen_read':False,
+  'row_type':'correction','corrects_row_ts':'$NOW',
+  'reasoning_summary':'Correction, appended rather than edited: that row read no screen'}))" \
+  >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
+rc="$(run_i14)"
+if [ "$rc" = 0 ] && v_detail | grep -q 'discharged by correction rows'; then
+  ok "CORR: the controller's existing correction shape (corrects_row_ts + own pane_id) is honoured"
+else bad "CORR: live correction shape -> exit $rc: $(v_detail)"; fi
+
+# The live shape: two panes' rows at one ts. One correction discharges only its own row.
+write_rows '{"screen_hash":""}' '{"pane_id":"p2","label":"w8","screen_hash":""}'
+append_raw "$(corr "$NOW" p1 "$GOODR")"
+rc="$(run_i14)"
+if [ "$rc" = 1 ]; then ok "CORR-NV: two bad rows, one correction -> still FAIL (the other row is uncorrected)"
+else bad "CORR-NV: one of two corrected -> exit $rc: $(v_detail)"; fi
+append_raw "$(corr "$NOW" p2 "$GOODR")"
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "CORR: both rows corrected -> PASS: $(v_detail)"
+else bad "CORR: both corrected -> exit $rc: $(v_detail)"; fi
 
 # rows present but none categorised: unmeasurable, must be VACUOUS not green
 : > "$LOGDIR/orchestrator-2026-09-07.jsonl"

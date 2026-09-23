@@ -38,6 +38,24 @@ so resolution is DERIVED; this is the whole definition, nothing else counts)
   A resolution is per (label, reason) — a later row of a DIFFERENT kind never
   resolves this one. Deliberately conservative: an unresolvable row stays open.
 
+WHEN A CLOSE IS HONOURED (C5, adversary panel wf_8b4b380d-fc0 — the escalation path could be
+satisfied by one sentence). Every closure above must also pass these, per escalation it closes:
+   * it says why: a reason of >= 10 characters (MIN_CLOSE_REASON_CHARS; history before
+     LEGACY_CLOSE_CUTOFF is kept);
+   * a DECISION close — stood_down, superseded, operator_gated — says why in >= 40 characters
+     (MIN_DECISION_REASON_CHARS): it is the one that closes without a code delta;
+   * an OPERATOR_GATED close cites an OD-<n> that MASTER_PLAN.md carries (lib.od_verified, the
+     check close-without-fix applies to an "operator ruled" exemption);
+   * a SUPERSEDED close names, in its reason or `closes`, ANOTHER escalation id that exists in
+     this log (the one that replaces it);
+   * it is not a SAME WRITE: a decision close stamped < 5 minutes after the escalation it closes
+     was filed is not honoured (filing and closing at once meant this gate never saw it open),
+     and a resolved close that quick is honoured only if close-without-fix (I8) finds it backed
+     by an artifact made inside the escalation's window (close_backed()).
+  A close that fails one of these closes NOTHING: the escalation stays open, and the finding
+  lists each un-honoured close with the rule it failed (`unhonoured_closes`), so the operator can
+  see why an escalation they believe closed is still open. The detail line counts them.
+
 NON-VACUITY GUARDS (the deliverable — a green here must mean "measured and clean")
   * file missing / unreadable            -> VACUOUS (exit 2), per spec.
   * file readable but zero rows          -> checked=0, lib.emit forces VACUOUS.
@@ -294,6 +312,76 @@ def _structured_close(row) -> bool:
     return False
 
 
+def _close_shaped(row) -> bool:
+    """A row written as a close (any shape), as opposed to an escalation: never a name a
+    superseded close can point at."""
+    if not isinstance(row, dict):
+        return False
+    return (_s_get(row, "label").lower() == "resolution"
+            or _s_get(row, "reason").lower().startswith("resolved:")
+            or "closes" in row or "state" in row
+            or _norm(_s_get(row, "kind")) == "resolution")
+
+
+def _close_state(row) -> str:
+    """The terminal state a close asserts, _norm()-ed: its `state` / `disposition`, else a
+    resolution-field VALUE that names a state (`resolution: "stood_down"`), else a stand-down /
+    supersede marker in its reason or excerpt (the legacy `{reason: "stand_down", resolves: …}`
+    shape), else "resolved". Over-reading a decision state only raises the bar a close must clear
+    (C5), so the text fallback is safe in the direction that matters."""
+    for field in ("state", "disposition"):
+        v = _norm(_s_get(row, field))
+        if v in RESOLUTION_DISPOSITIONS:
+            return v
+    for field in row:
+        if _is_resolution_field(field):
+            v = _norm(_s_get(row, field))
+            if v in RESOLUTION_DISPOSITIONS:
+                return v
+    text = _row_text(row)
+    if _has_marker(text, ("superseded",)):
+        return "superseded"
+    if _has_marker(text, ("stand down", "stood down")):
+        return "stood down"
+    return "resolved"
+
+
+def _why_text(row, field_asserted: bool = False) -> str:
+    """The reason a close gives, as closure_reason_ok reads it: `close_reason` for the explicit
+    (`state`/`closes`) shape, else the longest of close_reason / evidence / note / why — plus, for
+    a close asserted by a resolution FIELD, that field's own value."""
+    if not field_asserted and ("state" in row or "closes" in row):
+        return _s_get(row, "close_reason").strip()
+    parts = [_s_get(row, k).strip() for k in ("close_reason", "evidence", "note", "why")]
+    if field_asserted:
+        # The field's value is the reason ("resolution": "fixed by #748 (abc1234)") — but never an
+        # author (`resolved_by`, which the resol* stem also matches) or a time (`resolved_at`):
+        # neither says why, and either could otherwise pad a reason past the length bar.
+        parts += [_s_get(row, k).strip() for k in row if _is_resolution_field(k)
+                  and not _norm(k).replace(" ", "").endswith(("by", "at"))]
+    return max(parts, key=len)
+
+
+_I8 = None
+_I8_ERR = ""
+
+
+def _i8():
+    """close-without-fix (I8), imported for close_backed(): whether a close is backed by an
+    artifact made inside its escalation's window is decided by ONE implementation for both gates."""
+    global _I8, _I8_ERR
+    if _I8 is None and not _I8_ERR:
+        try:
+            p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-close-without-fix.py")
+            spec = importlib.util.spec_from_file_location("nostromo_i8_for_i10", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _I8 = mod
+        except Exception as exc:  # noqa: BLE001
+            _I8_ERR = f"{type(exc).__name__}: {exc}"
+    return _I8
+
+
 def _truthy(value) -> bool:
     """Is an explicit resolution field actually asserting resolution?"""
     if value is None or value is False:
@@ -394,6 +482,135 @@ ID_CLOSE_CUTOFF = datetime(2026, 9, 23, 16, 0, 0, tzinfo=timezone.utc)  # 02:00 
 # bin/nostromo-escalation-close.py enforces on --reason — for every closure shape, so a one-word
 # or one-letter reason no longer satisfies it (adversary panel wf_c9afd330-240 C0).
 MIN_CLOSE_REASON_CHARS = 10
+# C5 (adversary panel wf_8b4b380d-fc0): a DECISION close — no code delta, just a judgement — must
+# carry a reason a reader can check, not a sentence fragment; ten characters let "stood down, ok"
+# retire a critical. The close CLI enforces the same bar for these states.
+DECISION_STATES = {"stood down", "superseded", "operator gated"}   # _norm()-ed
+MIN_DECISION_REASON_CHARS = 40
+# A decision close stamped this soon after its escalation is a same-write: the row was filed and
+# closed in one go, so no reader (and no gate) ever saw it open.
+SAME_WRITE_MIN = 5.0
+
+
+# --- the honour predicate, shared with close-without-fix (its retraction path) ------------------
+def closure_reason_ok_row(row, ts) -> bool:
+    """A closure only counts if it says WHY.
+
+    Before LEGACY_CLOSE_CUTOFF: the EXPLICIT shape (`state`/`closes`, written by
+    nostromo-escalation-close.py) needs a non-empty close_reason, and legacy `resolved:<x>`
+    rows are honoured as before, so history does not re-open. At or after it (or undateable):
+    every shape needs a reason of at least MIN_CLOSE_REASON_CHARS. A closure that fails this
+    closes NOTHING — the escalation stays open and keeps being reported, which is the point.
+    """
+    row = row or {}
+    historical = ts is not None and ts < LEGACY_CLOSE_CUTOFF
+    if "state" not in row and "closes" not in row:
+        # Legacy closure: honoured if it predates LEGACY_CLOSE_CUTOFF; after it, only if it
+        # says why to the close CLI's bar (close_reason/evidence/note/why).
+        if historical:
+            return True
+        why = max((_s_get(row, k).strip() for k in ("close_reason", "evidence", "note", "why")),
+                  key=len)
+        return len(why) >= MIN_CLOSE_REASON_CHARS
+    reason = _s_get(row, "close_reason").strip()
+    return bool(reason) if historical else len(reason) >= MIN_CLOSE_REASON_CHARS
+
+
+def escalation_names(rows) -> set:
+    """The names a superseded close may point at: every escalation's `id`, or the `reason` of an
+    id-less (legacy) escalation row. Closure rows never count — a close cannot be superseded by
+    another close."""
+    names = set()
+    for r in rows or ():
+        if not isinstance(r, dict) or _close_shaped(r):
+            continue
+        name = (_s_get(r, "id") or _s_get(r, "reason")).strip().lower()
+        if len(name) >= 3:
+            names.add(name)
+    return names
+
+
+def _close_text(row) -> str:
+    """Every field a close may state its reason or its pointers in, for the name / OD searches."""
+    return " ".join(_s_get(row, k) for k in (
+        "close_reason", "evidence", "note", "why", "reason", "closes", "ref", "screen_excerpt"
+    ))
+
+
+def names_other_escalation(close_row, esc_row, esc_names) -> str:
+    """The first OTHER existing escalation the close names (delimiter-anchored), or ''."""
+    own = {x.strip().lower() for x in (_s_get(esc_row, "id"), _s_get(esc_row, "reason")) if x}
+    text = _close_text(close_row).lower()
+    for name in sorted(set(esc_names) - own):
+        if re.search(r"(?<![a-z0-9_\-:.])" + re.escape(name) + r"(?![a-z0-9_\-])", text):
+            return name
+    return ""
+
+
+def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
+                       field_asserted=False, backed_fn=None):
+    """None when `close_row` (stamped close_ts) is an HONOURED close of the escalation `esc_row`
+    (filed esc_ts), else (rule, why). THE honour predicate: this gate uses it for every close, and
+    close-without-fix uses it to decide whether a later decision close RETRACTS an unbacked fix
+    claim — so the two gates cannot disagree about what "honoured" means.
+
+    The say-why rule applies to every close (history before LEGACY_CLOSE_CUTOFF kept, as before);
+    the C5 rules apply to closes at/after that cutoff (or undateable), the same boundary:
+      decision close (stood_down / superseded / operator_gated) says why in >= 40 chars;
+      operator_gated cites an OD-<n> that MASTER_PLAN.md carries (lib.od_verified, the same check
+        close-without-fix applies to an "operator ruled" exemption);
+      superseded names ANOTHER escalation that exists in the log;
+      not a same-write: a decision close < 5 min after filing is refused, a resolved one stands
+        only if backed_fn (default: close-without-fix's close_backed) finds it backed."""
+    close_row, esc_row = close_row or {}, esc_row or {}
+    state = _close_state(close_row)
+    why = _why_text(close_row, field_asserted)
+    historical = close_ts is not None and close_ts < LEGACY_CLOSE_CUTOFF
+    gap = (None if close_ts is None or esc_ts is None
+           else (close_ts - esc_ts).total_seconds() / 60.0)
+    when = ("its filing-to-close gap cannot be measured (a ts is missing)" if gap is None
+            else f"stamped {gap:.1f} min after the escalation was filed")
+    if not field_asserted and not closure_reason_ok_row(close_row, close_ts):
+        return ("reason-missing-or-short",
+                f"its reason is {len(why)} chars; a close must say why in >= {MIN_CLOSE_REASON_CHARS}")
+    if historical:
+        return None
+    if state in DECISION_STATES and len(why) < MIN_DECISION_REASON_CHARS:
+        return ("decision-reason-under-40",
+                f"a {state} close says why in {len(why)} chars; a decision close needs "
+                f">= {MIN_DECISION_REASON_CHARS}")
+    if state == "operator gated":
+        od_ok, od_why = lib.od_verified(_close_text(close_row))
+        if not od_ok:
+            return ("operator-gated-no-od",
+                    f"an operator_gated close must cite an OD-<n> on record: it {od_why}")
+    if state == "superseded" and not names_other_escalation(close_row, esc_row, esc_names):
+        return ("superseded-names-no-escalation",
+                "a superseded close must name, in its reason or `closes`, ANOTHER escalation "
+                "id that exists in this log")
+    if (gap is None or gap < SAME_WRITE_MIN) and state in DECISION_STATES:
+        return ("same-write-decision-close",
+                f"a {state} close {when}; a decision close must come >= {SAME_WRITE_MIN:g} min "
+                f"after filing, or the escalation was never seen open")
+    if gap is None or gap < SAME_WRITE_MIN:
+        if backed_fn is None:
+            i8 = _i8()
+            if i8 is None:
+                return ("same-write-unverifiable",
+                        f"a resolved close {when}, and close-without-fix could not be loaded to "
+                        f"check its backing ({_I8_ERR})")
+            backed_fn = i8.close_backed
+        try:
+            backed, a = backed_fn(close_row, esc_ts, close_ts)
+        except Exception as exc:  # noqa: BLE001 — an unverifiable close is not honoured
+            backed, a = False, {"rejections": [("error", f"{type(exc).__name__}: {exc}")]}
+        if not backed:
+            rej = "; ".join(w for _k, w in (a.get("rejections") or [])[:2])
+            return ("same-write-unbacked-resolved",
+                    f"a resolved close {when} stands only if close-without-fix finds it backed "
+                    f"by an artifact made inside the escalation's window: "
+                    f"{rej or 'it cites no checkable artifact'}")
+    return None
 
 
 def _malformed_lines(path: pathlib.Path) -> list:
@@ -542,10 +759,12 @@ def analyze(path: pathlib.Path):
         # resolution_of's peer rule) is the closure itself, not a new open instance. Without
         # this it closed the earlier rows and then aged as an open escalation of its own —
         # the self-perpetuating close row. A structured close with NO earlier row of its kind
-        # is still a born-resolved finding and ages (panel wyuo24d2m guard kept).
-        if peer_close_ok(f) and any(
+        # is still a born-resolved finding and ages (panel wyuo24d2m guard kept). It is a
+        # closure only if it is HONOURED for at least one earlier row (C5).
+        if _structured_close(row) and any(
             _same_escalation(f, g) and g["idx"] < f["idx"]
             and not (f["ts"] is not None and g["ts"] is not None and f["ts"] < g["ts"])
+            and peer_close_problem(f, g) is None
             for g in groups.get(f["key"], ())
         ):
             return True
@@ -556,27 +775,8 @@ def analyze(path: pathlib.Path):
         )
 
     def closure_reason_ok(f):
-        """A closure only counts if it says WHY.
-
-        Before LEGACY_CLOSE_CUTOFF: the EXPLICIT shape (`state`/`closes`, written by
-        nostromo-escalation-close.py) needs a non-empty close_reason, and legacy `resolved:<x>`
-        rows are honoured as before, so history does not re-open. At or after it (or undateable):
-        every shape needs a reason of at least MIN_CLOSE_REASON_CHARS. A closure that fails this
-        closes NOTHING — the escalation stays open and keeps being reported, which is the point.
-        """
-        row = f.get("row") or {}
-        ts = f.get("ts")
-        historical = ts is not None and ts < LEGACY_CLOSE_CUTOFF
-        if "state" not in row and "closes" not in row:
-            # Legacy closure: honoured if it predates LEGACY_CLOSE_CUTOFF; after it, only if it
-            # says why to the close CLI's bar (close_reason/evidence/note/why).
-            if historical:
-                return True
-            why = max((_s_get(row, k).strip() for k in ("close_reason", "evidence", "note", "why")),
-                      key=len)
-            return len(why) >= MIN_CLOSE_REASON_CHARS
-        reason = _s_get(row, "close_reason").strip()
-        return bool(reason) if historical else len(reason) >= MIN_CLOSE_REASON_CHARS
+        """A closure only counts if it says WHY — see closure_reason_ok_row()."""
+        return closure_reason_ok_row(f.get("row") or {}, f.get("ts"))
 
     def _same_escalation(a, b):
         """Two rows of one (label, reason) kind are the SAME escalation unless both carry ids
@@ -586,22 +786,57 @@ def analyze(path: pathlib.Path):
         ib = _s_get(b.get("row") or {}, "id").strip().lower()
         return not (ia and ib and ia != ib)
 
-    def peer_close_ok(g):
+    # --- C5: is THIS close honoured for THIS escalation? ---------------------------------------
+    # One predicate, close_problem_rows(), module-level so close-without-fix calls the same one
+    # for its retraction path. These wrappers only cache it and feed it this log's facts.
+    esc_names = escalation_names([g["row"] for g in facts if g["ok"]])
+    _problems: dict = {}
+    unhonoured: dict = {}    # escalation idx -> {(close idx, rule): record}
+
+    def close_problem(later, f, field_asserted=False):
+        """None when `later` is an HONOURED close of escalation `f`, else (rule, why)."""
+        key = (later["idx"], f["idx"], field_asserted)
+        if key not in _problems:
+            _problems[key] = close_problem_rows(later.get("row") or {}, later["ts"],
+                                                f.get("row") or {}, f["ts"], esc_names,
+                                                field_asserted=field_asserted)
+        return _problems[key]
+
+    def note_unhonoured(f, later, p):
+        if p is None:
+            return
+        rec = unhonoured.setdefault(f["idx"], {})
+        rec.setdefault((later["idx"], p[0]), {
+            "close_ts": later["ts_raw"] or "(no ts)",
+            "state": _close_state(later.get("row") or {}).replace(" ", "_"),
+            "rule": p[0],
+            "why": p[1][:300],
+        })
+
+    def peer_close_problem(g, f):
         """A same-kind row closes its kind only by a STRUCTURED assertion (see _structured_close)
         — and when that assertion is only a close-class `state`/`disposition`, it must also say
         WHY (closure_reason_ok). Otherwise a re-file carrying `state: resolved` and nothing else
         closed the kind, while the same close written with `closes` was refused (the say-WHY
         rule held on one path only; panel wf_c9afd330-240 C0). A truthy resolution field's own
-        value is the assertion, as before."""
+        value is the assertion, as before — but every close, however asserted, must pass the C5
+        rules for the escalation it closes. -> None when honoured, else (rule, why)."""
         row = g.get("row") or {}
         if not _structured_close(row):
-            return False
-        if any(_is_resolution_field(k) and _truthy(row.get(k)) for k in row):
-            return True
-        return closure_reason_ok(g)
+            return ("not-a-close", "")
+        field_asserted = any(_is_resolution_field(k) and _truthy(row.get(k)) for k in row)
+        return close_problem(g, f, field_asserted)
+
+    _resolution_cache: dict = {}
 
     def resolution_of(f):
-        """None if open, else a short string naming which rule closed it."""
+        """None if open, else a short string naming which rule closed it. Memoised: it records
+        every un-honoured close it meets, so it must run once per escalation row."""
+        if f["idx"] not in _resolution_cache:
+            _resolution_cache[f["idx"]] = _resolution_of(f)
+        return _resolution_cache[f["idx"]]
+
+    def _resolution_of(f):
         row = f.get("row")
         if isinstance(row, dict):
             # Rule 1 (inline explicit-field self-close) applies ONLY to a genuine
@@ -621,19 +856,29 @@ def analyze(path: pathlib.Path):
                     if _is_resolution_field(field) and _truthy(row.get(field)):
                         return "explicit:" + field
         own_id = _s_get(row, "id").strip().lower() if isinstance(row, dict) else ""
-        candidates = [(c, "reason") for c in closures_by_reason.get(f["key"][1], ())]
+        # A row whose id IS its reason is named by its id when a close names that string: it
+        # was labelled "reason" here, so after ID_CLOSE_CUTOFF no close could ever reach it —
+        # not even the `--match <id>` command the finding itself prints.
+        by_key = "id" if own_id and own_id == f["key"][1] else "reason"
+        candidates = [(c, by_key) for c in closures_by_reason.get(f["key"][1], ())]
         if own_id and own_id != f["key"][1]:
             candidates += [(c, "id") for c in closures_by_reason.get(own_id, ())]
         for later, via in candidates:
             if later["idx"] <= f["idx"]:
                 continue
-            if not closure_reason_ok(later):
-                continue        # a closure with no reason closes nothing
+            if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
+                continue        # an out-of-order append is not "later"
             if (own_id and via == "reason" and later["ts"] is not None
                     and later["ts"] >= ID_CLOSE_CUTOFF):
+                note_unhonoured(f, later, (
+                    "id-row-closed-by-shared-reason",
+                    f"it names the shared reason {f['key'][1]!r}; after ID_CLOSE_CUTOFF an "
+                    f"id-bearing escalation closes only by its id ({own_id!r})"))
                 continue        # after the cutoff an id-bearing row closes only by its id
-            if f["ts"] is not None and later["ts"] is not None and later["ts"] < f["ts"]:
-                continue
+            p = close_problem(later, f)
+            if p is not None:
+                note_unhonoured(f, later, p)
+                continue        # a close that fails a rule closes nothing
             return "resolution-row"
         for later in groups.get(f["key"], ()):
             if later["idx"] <= f["idx"]:
@@ -653,8 +898,11 @@ def analyze(path: pathlib.Path):
             later_id = _s_get(later.get("row") or {}, "id").strip().lower()
             if own_id and later_id and later_id != own_id:
                 continue        # a different escalation that happens to share label+reason
-            if peer_close_ok(later):
+            p = peer_close_problem(later, f)
+            if p is None:
                 return "peer-structured"
+            if p[0] != "not-a-close":
+                note_unhonoured(f, later, p)
             if _has_marker(later["text"], CLEAN_VERDICT_MARKERS):
                 return "clean-verdict"
         return None
@@ -695,28 +943,44 @@ def analyze(path: pathlib.Path):
             for g in facts
         )
         if paired:
-            # Keep EVERY resolution's time, not just "this reason was once resolved". The old
-            # form (`resolved_reasons[target] = ts_raw`, then a bare `reason in resolved_reasons`)
+            # Keep EVERY resolution, not just "this reason was once resolved". The old form
+            # (`resolved_reasons[target] = ts_raw`, then a bare `reason in resolved_reasons`)
             # ignored ordering, so one old stand-down silently closed every LATER re-file of the
             # same reason forever — a recurrence could never age (panel wf_2095d21d-bd5 C3).
-            resolved_reasons.setdefault(target, []).append(f["ts"])
+            # The whole fact is kept (not just its ts) so the C5 rules can judge it per row.
+            resolved_reasons.setdefault(target, []).append(f)
         else:
             orphan_resolutions.append(target)
 
     def resolved_by_standdown(g) -> bool:
-        """True iff a paired stand-down row for g's reason is NOT older than g itself."""
-        stamps = resolved_reasons.get(_s_get(g["row"], "reason").lower().strip())
-        if not stamps:
+        """True iff a paired stand-down row for g's reason is NOT older than g itself, and is
+        honoured for g (close_problem — the C5 rules are pair-wise: same-write is measured
+        against THIS row's filing)."""
+        closers = resolved_reasons.get(_s_get(g["row"], "reason").lower().strip())
+        if not closers:
             return False
         # An id-bearing escalation is not closed by a stand-down that names only the shared
-        # reason once ID_CLOSE_CUTOFF has passed (panel wf_bea2ab96-315 C7).
-        has_id = bool(_s_get(g["row"], "id").strip())
-        return any((r_ts is None or g["ts"] is None or r_ts >= g["ts"])
-                   and not (has_id and r_ts is not None and r_ts >= ID_CLOSE_CUTOFF)
-                   for r_ts in stamps)
+        # reason once ID_CLOSE_CUTOFF has passed (panel wf_bea2ab96-315 C7) — unless its id IS
+        # that reason, in which case the stand-down names the id.
+        gid = _s_get(g["row"], "id").strip().lower()
+        has_id = bool(gid) and gid != _s_get(g["row"], "reason").strip().lower()
+        ok = False
+        for c in closers:
+            r_ts = c["ts"]
+            if not (r_ts is None or g["ts"] is None or r_ts >= g["ts"]):
+                continue
+            if has_id and r_ts is not None and r_ts >= ID_CLOSE_CUTOFF:
+                continue
+            p = close_problem(c, g)
+            if p is None:
+                ok = True
+            else:
+                note_unhonoured(g, c, p)
+        return ok
 
     findings, n_resolved, n_open_young, n_resolution_rows = [], 0, 0, 0
     n_superseded = 0
+    open_idx = set()   # escalation rows that stay OPEN — the ones an un-honoured close matters to
     for f in facts:
         if not f["ok"]:
             continue
@@ -729,17 +993,22 @@ def analyze(path: pathlib.Path):
         if resolution_of(f) is not None:
             n_resolved += 1
             continue
+        open_idx.add(f["idx"])
         # SUPERSEDED BY A LATER INSTANCE. A recurring machine escalation — the
         # intent-ledger writes one every tick its verdict is non-zero — describes a
         # CONDITION, not an incident. Ageing every past instance turns one live condition
         # into N aged rows and makes the alarm unreadable, which is how it became
         # background noise. Only the LATEST open instance of a kind is unattended; the
         # earlier ones have been re-measured. Counted and reported, never hidden.
+        # A later CLOSE of the kind is not a later instance: a structured close that failed a
+        # C5 rule for this row must leave this row open, not absorb it (is_closure_row is True
+        # only for a close honoured for some earlier row).
         later_same = [
             g for g in groups.get(f["key"], ())
             if g["idx"] > f["idx"]
             and not (f["ts"] is not None and g["ts"] is not None and g["ts"] < f["ts"])
             and _same_escalation(f, g)
+            and not is_closure_row(g)
         ]
         if later_same:
             n_superseded += 1
@@ -769,7 +1038,12 @@ def analyze(path: pathlib.Path):
         # cannot be proven young, so it is reported (fail closed) instead of being skipped
         # as it was — an undateable row used to vanish under a PASS whenever other rows
         # were dated (panel wf_2095d21d-bd5 C3).
-        findings.append({
+        # Every close that was written for this escalation but NOT honoured, with the rule it
+        # failed (C5): an operator who believes it is closed can see exactly why it is not.
+        why_open = []
+        for g in streak:
+            why_open += list(unhonoured.get(g["idx"], {}).values())
+        finding = {
             "ts": opened["ts_raw"] or f["ts_raw"] or "(no ts — undateable, reported fail-closed)",
             "instances": len(streak),
             "severity": _severity(f["row"]) or "(none)",
@@ -792,12 +1066,22 @@ def analyze(path: pathlib.Path):
                 "--state resolved|superseded|stood_down --reason '<why, with evidence>'"
                 % (_ident(f["row"]),)
             ),
-        })
+        }
+        if why_open:
+            finding["unhonoured_closes"] = why_open[:5]
+        findings.append(finding)
 
     findings.extend(malformed_findings)
     # Undateable findings first (unknown age is treated as the worst case), then oldest first.
     findings.sort(key=lambda d: (d.get("age_h") is None, d.get("age_h") or 0.0), reverse=True)
     undated = len(facts) - len(dated)
+    # Un-honoured closes of escalations that are still OPEN (aged or not yet). A close that failed
+    # a rule for a row some OTHER close went on to close does not keep anything open, so it is not
+    # counted.
+    open_unhonoured = []
+    for i in sorted(open_idx):
+        for rec in unhonoured.get(i, {}).values():
+            open_unhonoured.append(dict(rec, escalation=_ident(rows[i]) or "(unnamed)"))
     return {
         "checked": checked,
         "findings": findings,
@@ -808,6 +1092,7 @@ def analyze(path: pathlib.Path):
         "n_unreasoned_closures": n_unreasoned_closures,
         "undated": undated,
         "malformed": len(malformed),
+        "unhonoured": open_unhonoured,
     }
 
 
@@ -837,6 +1122,18 @@ def main() -> None:
     tail = f"; {result['undated']} undateable" if result["undated"] else ""
     if result.get("malformed"):
         tail += f"; {result['malformed']} MALFORMED line(s) reported fail-closed"
+    unh = result.get("unhonoured") or []
+    if unh:
+        # Printed BEFORE the verdict (the floor publishes the verdict line, not these), and
+        # counted ON the verdict line, so an un-honoured close is never silent (C5).
+        by_rule: dict = {}
+        for u in unh:
+            by_rule[u["rule"]] = by_rule.get(u["rule"], 0) + 1
+            if sum(by_rule.values()) <= 10:
+                print(f"    NOT HONOURED [{u['rule']}] {u['state']} close {u['close_ts']} of "
+                      f"{u['escalation'][:60]!r}: {u['why'][:160]}")
+        tail += "; %d close(s) NOT honoured (%s)" % (
+            len(unh), ", ".join(f"{k}x{v}" for k, v in sorted(by_rule.items())))
     if findings:
         oldest = findings[0].get("age_h")
         oldest = "undateable" if oldest is None else oldest
@@ -846,14 +1143,17 @@ def main() -> None:
             if name not in uniq:
                 uniq.append(name)
         names = ", ".join(uniq[:3]) + (f" +{len(uniq) - 3} more" if len(uniq) > 3 else "")
+        # The counts (`tail`) come BEFORE the names: the detail is capped, and a cap that cuts
+        # the "N close(s) NOT honoured" count off the verdict line would make it silent again.
         detail = (f"{len(findings)} of {checked} escalations past their severity age threshold "
-                  f"(base {hours}h; crit~{hours*0.25:g}h/high~{hours*0.5:g}h; oldest {oldest}h): {names}{tail}")
+                  f"(base {hours}h; crit~{hours*0.25:g}h/high~{hours*0.5:g}h; oldest {oldest}h"
+                  f"{tail}): {names}")
     else:
         detail = (f"All {checked} escalation rows are resolved or newer than {hours}h "
                   f"({result['n_resolved']} resolved, {result['n_open_young']} open but recent{tail})")
 
     lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
-             detail=detail[:140], inputs=[path])
+             detail=detail[:280], inputs=[path])
 
 
 if __name__ == "__main__":

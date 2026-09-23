@@ -7,53 +7,163 @@ reviewer's. It also pins the EXEMPT vocabulary (an operator-accepted/advisory/su
 is a legitimate close, not a finding) and the NON-VACUITY guard (0 close rows is VACUOUS, never
 a confident PASS).
 
-Drives the REAL instrument as a subprocess against synthetic escalations logs in a temp
-NOSTROMO_REPORTS_DIR (verdicts to a temp NOSTROMO_INSTRUMENTS_DIR), NEVER the live log.
-Run: python3 bin/nostromo-instrument-close-without-fix-selftest.py   (0 = pass).
+HERMETIC. Every arm drives the REAL instrument as a subprocess against:
+  * throwaway git repos standing in for the observer repo (NOSTROMO_REPO_ROOT), the execution
+    repo (floor-config `execution_repo_dir`) and an also-audit repo, each with commits made at
+    chosen times — so "was this file committed inside the escalation's window" is decided by
+    fixture history, never by the live repo's;
+  * a PR-view fixture (NOSTROMO_I8_PR_JSON) instead of gh, and a MASTER_PLAN fixture
+    (NOSTROMO_MASTER_PLAN) for the OD-<n> check;
+  * a temp NOSTROMO_REPORTS_DIR laid out as <checkout>/reports/orchestrator, NEVER the live log,
+with every NOSTROMO_* knob the gate reads scrubbed from the inherited environment.
+
+Run: python3 bin/nostromo-instrument-close-without-fix-selftest.py [--gate PATH]   (0 = pass)
+  --gate PATH   run the same arms against another copy of the gate — e.g. origin/main's, saved
+                beside copies of nostromo-instrument-lib.py and
+                nostromo-instrument-claim-vs-rerun.py — for a same-bytes before/after. The C4 /
+                C5b arms are the ones that must FAIL there.
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
-import json, os, subprocess, sys, tempfile, pathlib, time
+import atexit, json, os, shutil, subprocess, sys, tempfile, pathlib, time
 from datetime import datetime, timedelta, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
-GATE = HERE / "nostromo-instrument-close-without-fix.py"
-NOW = datetime.now(timezone.utc).isoformat()
-
-# A file that certainly exists in this repo (the shared lib), for the BACKED control.
-PRESENT_FILE = "bin/nostromo-instrument-lib.py"
-# A file that certainly does NOT exist anywhere, for the RED case.
-ABSENT_FILE = "bin/this-file-does-not-exist-xyz.py"
-# Arms that test PATH RESOLUTION (exact path, dot-prefix, supersession) name long-standing tracked
-# files; since C6 an exact path also has to be RECENT evidence, so those arms widen the evidence
-# window to isolate resolution from recency. Recency itself is tested by the C6-* arms.
-WIDE = {"NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D": "3650"}
+GATE = (pathlib.Path(sys.argv[sys.argv.index("--gate") + 1]).resolve() if "--gate" in sys.argv
+        else HERE / "nostromo-instrument-close-without-fix.py")
+NOW_DT = datetime.now(timezone.utc)
+NOW = NOW_DT.isoformat()
 
 
-def run(rows, extra_env=None, drop_files=None, aged=None):
+def ago(**kw) -> str:
+    return (NOW_DT - timedelta(**kw)).isoformat()
+
+
+# Knobs the gate (or claim-vs-rerun, which it imports) reads — never inherited from the caller.
+SCRUB = ("NOSTROMO_EXECUTION_REPO", "NOSTROMO_I7_BRANCH_INCLUDE", "NOSTROMO_I7_ALSO_AUDIT",
+         "NOSTROMO_MASTER_PLAN", "NOSTROMO_REPO_ROOT", "NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D",
+         "NOSTROMO_CLOSE_WITHOUT_FIX_BLOCK_SINCE", "NOSTROMO_I8_PR_JSON", "NOSTROMO_I8_PR_ALLOW",
+         "NOSTROMO_REPORTS_DIR", "NOSTROMO_INSTRUMENTS_DIR", "NOSTROMO_CONTROLLER_REPORTS")
+
+# --- fixture repos, built once -------------------------------------------------------------------
+FIX = pathlib.Path(tempfile.mkdtemp(prefix=f"i8-selftest-{os.environ.get('USER', 'u')}-"))
+atexit.register(shutil.rmtree, str(FIX), True)
+T_FIX = ago(hours=1)                 # inside the default window [filed − 6 h, close + 10 min]
+T_EARLY = ago(hours=3, minutes=30)   # inside the SUP arms' earlier window
+D3 = ago(days=3)                     # inside the OLD 7-day recency rule, outside any window here
+OLD = ago(days=60)
+
+
+def _git(repo, *args, date=None) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_NOSYSTEM="1", HOME=str(FIX))
+    if date:
+        env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                          text=True, env=env).stdout.strip()
+
+
+def make_repo(name, slug, files) -> tuple:
+    """files: [(relpath, commit time)], each committed on its own at that time. -> (path, {rel: sha})."""
+    r = FIX / name
+    r.mkdir()
+    _git(r, "init", "-q")
+    _git(r, "remote", "add", "origin", f"https://github.com/{slug}.git")
+    shas = {}
+    for rel, when in sorted(files, key=lambda f: f[1]):
+        p = r / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{rel} @ {when}\n")
+        _git(r, "add", "-f", rel)
+        _git(r, "commit", "-q", "-m", f"add {rel}", date=when)
+        shas[rel] = _git(r, "rev-parse", "HEAD")
+    return r, shas
+
+
+OBS, OBS_SHA = make_repo("observer", "test/observer", [
+    ("backend/Cargo.toml", OLD),
+    ("bin/three-days-old.py", D3),
+    ("bin/early-fix.py", T_EARLY),
+    ("bin/fix-landed.py", T_FIX),
+    (".mcp.json", T_FIX),
+    # Tracked by mistake under the runtime dir: C4c must refuse it anyway (belt and braces).
+    ("reports/orchestrator/evidence/tracked-proof.txt", T_FIX),
+])
+EXEC, _ = make_repo("exec", "test/exec", [("src/stale.rs", D3), ("src/engine.rs", T_FIX)])
+AA, _ = make_repo("also-audit", "test/aa", [("README.md", OLD)])
+
+PRESENT_FILE = "bin/fix-landed.py"                    # tracked, committed inside the window
+ABSENT_FILE = "bin/this-file-does-not-exist-xyz.py"   # exists nowhere
+CFG = {"execution_repo": "test/exec", "execution_branch_include": "^prd-",
+       "execution_repo_dir": str(EXEC), "also_audit_repos": [{"dir": str(AA), "branch_include": "^prd-"}]}
+PLAN = "# MASTER_PLAN (fixture)\n\n## Operator decisions\n- OD-07: hold the fleet at six lanes.\n- OD-12: defer the soak.\n"
+
+
+def pr(repo=None, state="MERGED", merged=T_FIX, head="prd-lane-fix"):
+    v = {"state": state, "mergedAt": merged, "headRefName": head}
+    if repo:
+        v["repo"] = repo
+    return v
+
+
+PRS = {
+    "1234": pr(), "4321": pr(),                                           # observer, in window
+    "5555": pr(state="OPEN", merged=None), "5556": pr(merged=ago(days=30)), "5557": pr(),
+    # C4a — the escalation window, not "merged in the last 7 days"
+    "7935": pr("test/exec", merged=ago(days=2), head="prd-rag-1-embed"),  # this plan, 2 days old
+    "7941": pr(merged=ago(hours=5, minutes=30)),                          # inside the -6 h slack
+    "7942": pr(merged=ago(hours=6, minutes=30)),                          # just outside it
+    "7943": pr(merged=ago(hours=1)),                                      # 1 h after an older close
+    "7944": pr(merged=ago(hours=1, minutes=55)),                          # 5 min after that close
+    "7945": pr(merged=ago(hours=9)),                                      # streak arms
+    "7946": pr(merged=ago(hours=29, minutes=30)),
+    # C4b — attribution
+    "7936": pr("test/exec", head="classify-refactor"),                    # peer programme
+    "7937": pr("test/exec", head="prd-rag-2-fix"),                        # this plan
+    "7938": pr("test/aa", head="feature-x"),                              # also-audit, peer
+    "7939": pr("test/aa", head="prd-aa-fix"),                             # also-audit, this plan
+    "7940": pr("someone/else", head="prd-lookalike"),                     # repo not configured
+    # RES — a close resolved to the escalation it names
+    "7947": pr(merged=ago(hours=3, minutes=30)),                          # in RES-b's window
+    "7948": pr(merged=ago(hours=12)),                                     # before RES-g's re-file
+}
+
+
+def run(rows, extra_env=None, drop_files=None, aged=None, cfg=CFG, plan=PLAN, prs=None):
     """Write rows to a temp escalations.jsonl, run the gate, return (exit, verdict_dict, stdout).
 
-    extra_env: extra env vars for the gate (e.g. a wider window).
-    drop_files: {relpath: contents} of extra files to create UNDER the temp reports dir before the
-    run — used to construct a file that EXISTS (basename indexed) but lives OUTSIDE any git tree, so
-    it is present-but-not-git-backed (the #3 name-not-git-backed case)."""
+    drop_files: {relpath: contents} created UNDER the temp reports dir (<checkout>/reports/
+    orchestrator) — untracked runtime files, the C4c subject. aged: {relpath: days} back-dates one.
+    cfg: floor-config.json (None = none). plan: MASTER_PLAN.md text (None = file absent)."""
     with tempfile.TemporaryDirectory() as d:
-        rep = pathlib.Path(d)
+        rep = pathlib.Path(d) / "checkout" / "reports" / "orchestrator"
+        rep.mkdir(parents=True)
         (rep / "escalations.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        if cfg is not None:
+            (rep / "floor-config.json").write_text(json.dumps(cfg))
         for rel, contents in (drop_files or {}).items():
             fp = rep / rel
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(contents)
-        for rel, days in (aged or {}).items():  # back-date a dropped file's mtime (C6 arms)
+        for rel, days in (aged or {}).items():
             t = time.time() - days * 86400
             os.utime(rep / rel, (t, t))
+        plan_p = pathlib.Path(d) / "MASTER_PLAN.md"
+        if plan is not None:
+            plan_p.write_text(plan)
+        prj = pathlib.Path(d) / "prs.json"
+        prj.write_text(json.dumps(PRS if prs is None else prs))
         inst = rep / "instruments"
-        env = dict(os.environ, NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_INSTRUMENTS_DIR=str(inst))
-        if extra_env:
-            env.update(extra_env)
+        env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+        env.update(NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_INSTRUMENTS_DIR=str(inst),
+                   NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_MASTER_PLAN=str(plan_p),
+                   NOSTROMO_I8_PR_JSON=str(prj))
+        env.update(extra_env or {})
         r = subprocess.run([sys.executable, str(GATE)], capture_output=True, text=True, env=env)
+        LAST.update(rc=r.returncode, out=r.stdout, err=r.stderr)
         verdict = {}
         vf = inst / "close-without-fix.json"
         if vf.exists():
@@ -69,12 +179,15 @@ def finding_kinds(v):
 
 
 FAILS = []
+LAST: dict = {}   # the most recent gate run, printed with any FAIL so a failure is diagnosable
 
 
 def check(name, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + name + (f"   [{extra}]" if extra and not cond else ""))
     if not cond:
         FAILS.append(name)
+        print(f"     last gate run: rc={LAST.get('rc')} stdout={str(LAST.get('out', ''))[:300]!r} "
+              f"stderr={str(LAST.get('err', ''))[-400:]!r}")
 
 
 def finding_names(v):
@@ -90,6 +203,16 @@ def close(closes, close_reason, state="resolved", ts=None):
             "reason": f"resolved:{closes}", "close_reason": close_reason, "closed_at": ts or NOW}
 
 
+def flagged(tag, rows, **kw):
+    rc, v, _ = run(rows, **kw)
+    return tag in finding_names(v) and rc == 1, rc, v
+
+
+def backed(tag, rows, **kw):
+    rc, v, _ = run(rows, **kw)
+    return tag not in finding_names(v) and rc == 0, rc, v
+
+
 # --- RED: a fix-claiming close naming a file that does not exist MUST be flagged ----------------
 rc, v, _ = run([esc("red-a"), close("red-a", f"REAL FIX LANDED: {ABSENT_FILE} now holds the fix")])
 check("RED-1: fix-claim naming an absent file is flagged", "red-a" in finding_names(v) and rc == 1,
@@ -103,63 +226,131 @@ check("RED-2: fix-claim with no artifact is flagged", "red-b" in finding_names(v
 check("RED-2b: it is classified no-artifact",
       any(f["closes"] == "red-b" and f["kind"] == "no-artifact" for f in v.get("findings", [])))
 
-# --- GREEN: a fix-claiming close naming an EXISTING file is BACKED -> NOT flagged ---------------
-# C6 (panel wf_38331e09-051): an exact path backs only RECENT evidence, so GREEN-1 names a freshly
-# produced runtime evidence file (untracked, mtime now) rather than a long-standing tracked file.
-rc, v, _ = run([esc("grn-a"), close("grn-a", "REAL FIX LANDED: proof in evidence/fix-proof.txt")],
-               drop_files={"evidence/fix-proof.txt": "proof"})
-check("GREEN-1: fix-claim naming an existing file is NOT flagged (backed)",
-      "grn-a" not in finding_names(v) and rc == 0,
-      f"rc={rc} status={v.get('status')} findings={finding_names(v)}")
+# --- GREEN: a fix-claiming close naming a TRACKED file committed inside the window is BACKED -----
+ok, rc, v = backed("grn-a", [esc("grn-a"), close("grn-a", f"REAL FIX LANDED: see {PRESENT_FILE}")])
+check("GREEN-1: fix-claim naming a tracked file committed in the window is NOT flagged",
+      ok, f"rc={rc} kinds={finding_kinds(v)}")
 
-# --- GREEN: a fix-claiming close referencing a RESOLVABLE PR# is BACKED -> NOT flagged ----------
-# F1 fix (panel whrm62j6s): a PR# now backs ONLY if it gh-resolves in a fleet repo. The test hook
-# NOSTROMO_I8_PR_ALLOW injects the resolvable set so the selftest stays hermetic (no live gh).
-rc, v, _ = run([esc("grn-b"), close("grn-b", "root cause fixed and merged in PR #1234, verified green")],
-               extra_env={"NOSTROMO_I8_PR_ALLOW": "1234"})
-check("GREEN-2: fix-claim citing a RESOLVABLE PR# is NOT flagged (backed)",
-      "grn-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+# --- GREEN: a fix-claiming close citing a PR merged inside the window is BACKED ------------------
+ok, rc, v = backed("grn-b", [esc("grn-b"), close("grn-b", "root cause fixed and merged in PR #1234, verified green")])
+check("GREEN-2: fix-claim citing a PR merged in the window is NOT flagged", ok, f"rc={rc} kinds={finding_kinds(v)}")
 
 # --- F1 RED: a fix-claim citing an UNRESOLVABLE (fabricated) PR# is NOT backed -> flagged --------
-# The laundering hole this fix closes: the old code counted ANY `#<n>` as backing. With an empty
-# allow-set (nothing resolves) a #99999-only fix-claim must now FLAG as no-artifact.
-rc, v, _ = run([esc("f1-red"), close("f1-red", "REAL FIX LANDED, merged in PR #99999")],
-               extra_env={"NOSTROMO_I8_PR_ALLOW": ""})
+ok, rc, v = flagged("f1-red", [esc("f1-red"), close("f1-red", "REAL FIX LANDED, merged in PR #99999")])
 check("F1-RED: fix-claim citing an UNRESOLVABLE PR# is flagged (no-artifact)",
-      "f1-red" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+      ok and ("f1-red", "no-artifact") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
 
 # --- C6 (panel wf_38331e09-051): backing must be RECENT evidence of THIS fix --------------------
-# A long-unchanged tracked file named by exact path no longer backs a fix-claim.
-rc, v, _ = run([esc("c6-stale-tracked"), close("c6-stale-tracked", "REAL FIX LANDED in backend/Cargo.toml")])
-check("C6-1: fix-claim naming a tracked file untouched for months is flagged",
-      "c6-stale-tracked" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
-# An untracked runtime evidence file backs only if it was produced within the window.
-rc, v, _ = run([esc("c6-stale-runtime"), close("c6-stale-runtime", "REAL FIX LANDED: proof in evidence/old-proof.txt")],
-               drop_files={"evidence/old-proof.txt": "old"}, aged={"evidence/old-proof.txt": 30})
-check("C6-2: fix-claim naming a 30-day-old runtime evidence file is flagged",
-      "c6-stale-runtime" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
-# A PR backs only if it MERGED within the window: open or long-ago PRs no longer launder a close.
-_now = datetime.now(timezone.utc)
-with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as _fx:
-    json.dump({"5555": {"state": "OPEN", "mergedAt": None},
-               "5556": {"state": "MERGED", "mergedAt": (_now - timedelta(days=30)).isoformat()},
-               "5557": {"state": "MERGED", "mergedAt": (_now - timedelta(hours=1)).isoformat()}}, _fx)
-_prj = {"NOSTROMO_I8_PR_JSON": _fx.name}
-rc, v, _ = run([esc("c6-pr-open"), close("c6-pr-open", "REAL FIX LANDED in PR #5555")], extra_env=_prj)
-check("C6-3: fix-claim citing an OPEN (unmerged) PR is flagged", "c6-pr-open" in finding_names(v) and rc == 1)
-rc, v, _ = run([esc("c6-pr-old"), close("c6-pr-old", "REAL FIX LANDED in PR #5556")], extra_env=_prj)
-check("C6-4: fix-claim citing a PR merged 30 days ago is flagged", "c6-pr-old" in finding_names(v) and rc == 1)
-rc, v, _ = run([esc("c6-pr-new"), close("c6-pr-new", "REAL FIX LANDED in PR #5557")], extra_env=_prj)
-check("C6-5: fix-claim citing a PR merged an hour ago is backed", "c6-pr-new" not in finding_names(v) and rc == 0)
-os.unlink(_fx.name)
+ok, rc, v = flagged("c6-stale-tracked", [esc("c6-stale-tracked"), close("c6-stale-tracked", "REAL FIX LANDED in backend/Cargo.toml")])
+check("C6-1: fix-claim naming a tracked file untouched for months is flagged", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c6-stale-runtime", [esc("c6-stale-runtime"), close("c6-stale-runtime", "REAL FIX LANDED: proof in evidence/old-proof.txt")],
+                    drop_files={"evidence/old-proof.txt": "old"}, aged={"evidence/old-proof.txt": 30})
+check("C6-2: fix-claim naming a 30-day-old runtime evidence file is flagged", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, _, _ = flagged("c6-pr-open", [esc("c6-pr-open"), close("c6-pr-open", "REAL FIX LANDED in PR #5555")])
+check("C6-3: fix-claim citing an OPEN (unmerged) PR is flagged", ok)
+ok, _, _ = flagged("c6-pr-old", [esc("c6-pr-old"), close("c6-pr-old", "REAL FIX LANDED in PR #5556")])
+check("C6-4: fix-claim citing a PR merged 30 days ago is flagged", ok)
+ok, _, _ = backed("c6-pr-new", [esc("c6-pr-new"), close("c6-pr-new", "REAL FIX LANDED in PR #5557")])
+check("C6-5: fix-claim citing a PR merged an hour ago (inside the window) is backed", ok)
+
+# ============================================================================================
+# C4 (adversary panel wf_8b4b380d-fc0): an artifact backs a close only if it is evidence of THIS
+# fix. Each RED arm below is a close the pre-C4 gate BACKED — so it FAILS against origin/main.
+# ============================================================================================
+
+# --- C4a: a PR backs only if it merged inside [filed − 6 h, close + 10 min] ---------------------
+ok, rc, v = flagged("c4a-2d", [esc("c4a-2d"), close("c4a-2d", "Fixed by #7935 (merged)", ts=NOW)])
+check("C4a-RED-1: a this-plan PR merged 2 days before the escalation does NOT back it (pr-out-of-window)",
+      ok and ("c4a-2d", "pr-out-of-window") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c4a-slack", [esc("c4a-slack"), close("c4a-slack", "Fixed by #7941, verified")])
+check("C4a-GREEN-1: a PR merged 5.5 h BEFORE the filing is inside the -6 h slack (backed)", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4a-slack-out", [esc("c4a-slack-out"), close("c4a-slack-out", "Fixed by #7942, verified")])
+check("C4a-RED-2: a PR merged 6.5 h before the filing is outside the slack (flagged)", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4a-after", [esc("c4a-after", ts=ago(hours=3)), close("c4a-after", "Fixed by #7943", ts=ago(hours=2))])
+check("C4a-RED-3: a PR merged 1 h AFTER the close cannot be the fix it recorded (flagged)", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c4a-after-ok", [esc("c4a-after-ok", ts=ago(hours=3)), close("c4a-after-ok", "Fixed by #7944", ts=ago(hours=2))])
+check("C4a-GREEN-2: a PR merged 5 min after the close is inside the +10 min slack (backed)", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c4a-streak", [esc("c4a-streak", ts=ago(hours=10)), esc("c4a-streak", ts=ago(hours=1)),
+                                  close("c4a-streak", "Fixed by #7945 before the re-file")])
+check("C4a-GREEN-3: the window starts at the FIRST filing of an open streak, not the latest re-file",
+      ok, f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, _ = run([esc("c4a-rf", ts=ago(hours=30)), close("c4a-rf", "Fixed by #7946", ts=ago(hours=29)),
+                esc("c4a-rf", ts=ago(hours=1)), close("c4a-rf", "Fixed by #7946 again", ts=NOW)])
+check("C4a-RED-4: after a close, a RE-FILE starts a new window: the old fix's PR does not back the new close",
+      rc == 1 and len([f for f in v.get("findings", []) if f["closes"] == "c4a-rf"]) == 1,
+      f"rc={rc} findings={v.get('findings')}")
+ok, rc, v = flagged("ghost-esc", [esc("real-one"), close("ghost-esc", "Fixed by #7937 (merged)")])
+check("C4a-RED-5: a close naming no escalation in the log has no window, so nothing backs it (unwindowable)",
+      ok and ("ghost-esc", "unwindowable") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+
+# --- C4b: a PR in a shared repo must be THIS plan's -------------------------------------------
+ok, rc, v = flagged("c4b-peer", [esc("c4b-peer"), close("c4b-peer", "Fixed by #7936 (merged)")])
+check("C4b-RED-1: an execution-repo PR on a peer branch does NOT back a close (pr-peer-programme)",
+      ok and ("c4b-peer", "pr-peer-programme") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c4b-mine", [esc("c4b-mine"), close("c4b-mine", "Fixed by #7937 (merged)")])
+check("C4b-GREEN-1: an execution-repo PR on a branch matching execution_branch_include backs it", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4b-aa-peer", [esc("c4b-aa-peer"), close("c4b-aa-peer", "Fixed by #7938 (merged)")])
+check("C4b-RED-2: an also-audit PR outside that repo's branch_include does NOT back it", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c4b-aa-mine", [esc("c4b-aa-mine"), close("c4b-aa-mine", "Fixed by #7939 (merged)")])
+check("C4b-GREEN-2: an also-audit PR inside its branch_include backs it", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4b-other", [esc("c4b-other"), close("c4b-other", "Fixed by #7940 (merged)")])
+check("C4b-RED-3: a PR in a repo that is neither observer, execution nor also-audit never backs",
+      ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4b-noinc", [esc("c4b-noinc"), close("c4b-noinc", "Fixed by #7937 (merged)")],
+                    cfg={k: x for k, x in CFG.items() if k != "execution_branch_include"})
+check("C4b-RED-4: with no execution_branch_include, an execution-repo PR cannot be attributed (fail closed)",
+      ok, f"rc={rc} kinds={finding_kinds(v)}")
+
+# --- C4c: runtime state is never evidence; a file must be git-TRACKED -------------------------
+ok, rc, v = flagged("c4c-evid", [esc("c4c-evid"), close("c4c-evid", "REAL FIX LANDED: proof in reports/orchestrator/evidence/fix-proof.txt")],
+                    drop_files={"evidence/fix-proof.txt": "proof"})
+check("C4c-RED-1: a fresh file under reports/orchestrator/ does NOT back a close (names-runtime-file)",
+      ok and ("c4c-evid", "names-runtime-file") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+for tag, fname in (("c4c-esc", "escalations.jsonl"), ("c4c-pane", "pane-state.json"),
+                   ("c4c-hs", "harness-summary.json"), ("c4c-orch", "orchestrator-2026-09-24.jsonl")):
+    ok, rc, v = flagged(tag, [esc(tag), close(tag, f"Fixed: the loop recorded it, see {fname}")],
+                        drop_files={fname: "{}\n"} if fname != "escalations.jsonl" else None)
+    check(f"C4c-RED: the loop-written {fname} (rewritten every tick) does NOT back a close",
+          ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4c-tracked-rt", [esc("c4c-tracked-rt"), close("c4c-tracked-rt", "REAL FIX LANDED: reports/orchestrator/evidence/tracked-proof.txt")])
+check("C4c-RED-2: even a TRACKED file under reports/orchestrator/ does not back a close", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c4c-exec", [esc("c4c-exec"), close("c4c-exec", "Fixed in src/engine.rs (committed in the execution repo)")])
+check("C4c-GREEN-1: a file TRACKED in the execution repo, committed in the window, backs it", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4c-exec-old", [esc("c4c-exec-old"), close("c4c-exec-old", "Fixed in src/stale.rs")])
+check("C4c-RED-3: an execution-repo file last committed 3 days ago does not back it", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4c-3d", [esc("c4c-3d"), close("c4c-3d", "REAL FIX LANDED in bin/three-days-old.py")])
+check("C4c-RED-4: an observer file committed 3 days before the escalation does not back it (file-out-of-window)",
+      ok and ("c4c-3d", "file-out-of-window") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c4-sha-old", [esc("c4-sha-old"), close("c4-sha-old", f"Fixed by commit {OBS_SHA['bin/three-days-old.py'][:10]}")])
+check("C4-SHA-RED: a commit from 3 days before the escalation does not back it (sha-out-of-window)",
+      ok and ("c4-sha-old", "sha-out-of-window") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c4-sha-new", [esc("c4-sha-new"), close("c4-sha-new", f"Fixed by commit {OBS_SHA['bin/fix-landed.py'][:10]}")])
+check("C4-SHA-GREEN: a commit inside the window backs it", ok, f"rc={rc} kinds={finding_kinds(v)}")
+
+# ============================================================================================
+# C5b (adversary panel wf_8b4b380d-fc0): "operator ruled" exempts only with an OD-<n> on record.
+# ============================================================================================
+ok, rc, v = flagged("c5b-bare", [esc("c5b-bare"), close("c5b-bare", "Operator ruled: fixed, nothing more to do here")])
+check("C5b-RED-1: a bare 'operator ruled' fix-claim with no artifact is flagged (unverified-operator-ruling)",
+      ok and ("c5b-bare", "unverified-operator-ruling") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c5b-od99", [esc("c5b-od99"), close("c5b-od99", "Operator ruled (OD-99): fixed by the lane")])
+check("C5b-RED-2: an OD id MASTER_PLAN.md does not carry does not exempt", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("c5b-noplan", [esc("c5b-noplan"), close("c5b-noplan", "Operator ruled (OD-07): fixed by the lane")], plan=None)
+check("C5b-RED-3: with MASTER_PLAN.md missing, no OD id can be verified (fail closed)", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c5b-od07", [esc("c5b-od07"), close("c5b-od07", "Operator ruled (OD-07): fixed by the lane")])
+check("C5b-GREEN-1: an OD id that MASTER_PLAN.md carries exempts the close", ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c5b-backed", [esc("c5b-backed"), close("c5b-backed", "Operator ruled; fixed in #1234")])
+check("C5b-GREEN-2: an unverified operator claim that IS backed by an artifact passes on the artifact",
+      ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("c5b-nofix", [esc("c5b-nofix"), close("c5b-nofix", "Operator gated pending their budget review", state="stood_down")])
+check("C5b-GREEN-3: an operator-gated close that claims no fix is not this gate's concern", ok, f"rc={rc} kinds={finding_kinds(v)}")
 
 # --- EXEMPT: an operator-accepted / advisory close is NOT flagged even with a fix-ish word ------
 rc, v, _ = run([esc("exm-a"),
                 close("exm-a", "OPERATOR-ACCEPTED ADVISORY: known accepted limitation, will NOT be fixed",
                       state="stood_down")])
-check("EXEMPT-1: operator-accepted advisory close is NOT flagged",
-      "exm-a" not in finding_names(v) and rc == 0,
-      f"rc={rc} findings={finding_names(v)}")
+check("EXEMPT-1: a known-accepted-limitation close is NOT flagged",
+      "exm-a" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
 # --- EXEMPT: a superseded close is NOT flagged -------------------------------------------------
 rc, v, _ = run([esc("exm-b"),
@@ -183,8 +374,8 @@ rc, v, _ = run([])
 check("VACUOUS-2: an empty log is VACUOUS", rc == 2 and v.get("status") == "vacuous", f"rc={rc}")
 
 # --- WINDOW: a fix-claiming absent-file close OUTSIDE the window is not examined (not flagged) --
-OLD = "2020-01-01T00:00:00+00:00"
-rc, v, _ = run([esc("win-old"), close("win-old", f"REAL FIX LANDED: {ABSENT_FILE}", ts=OLD)])
+OLDTS = "2020-01-01T00:00:00+00:00"
+rc, v, _ = run([esc("win-old", ts=OLDTS), close("win-old", f"REAL FIX LANDED: {ABSENT_FILE}", ts=OLDTS)])
 check("WINDOW-1: a close older than the window is not examined (VACUOUS, 0 recent closes)",
       rc == 2 and v.get("status") == "vacuous", f"rc={rc} status={v.get('status')}")
 
@@ -192,107 +383,256 @@ check("WINDOW-1: a close older than the window is not examined (VACUOUS, 0 recen
 rc, v, _ = run([
     esc("mix-good"), close("mix-good", f"REAL FIX LANDED in {PRESENT_FILE}"),
     esc("mix-bad"), close("mix-bad", "FIXED it, trust me"),
-], extra_env=WIDE)
+])
 check("MIXED-1: only the unbacked close is flagged",
-      finding_names(v) == {"mix-bad"} and rc == 1, f"findings={finding_names(v)}")
+      finding_names(v) == {"mix-bad"} and rc == 1, f"findings={finding_kinds(v)}")
 
 # ============================================================================================
 # HARDENING (operator GO 2026-09-18 /blockers "targeted hardening pass"):
 #   #1 the STRONG/WEAK exempt split — a bare stand-down + fix-claim + no artifact is laundering
-#   #3 file backing by CONTENT (exact path or git-corroborated basename), not basename-anywhere
+#   #3 file backing by CONTENT (a tracked, in-window file), not basename-anywhere
 # ============================================================================================
 
-# --- #1 RED: a WEAK stand-down marker + a fix-claim + NO artifact is LAUNDERING -> flagged ------
 rc, v, _ = run([esc("wl-a"),
                 close("wl-a", "STOOD DOWN: fixed the thing, no longer an issue", state="stood_down")])
 check("HARD1-RED: weak stand-down + fix-claim + no artifact is flagged (laundered-standdown)",
       ("wl-a", "laundered-standdown") in finding_kinds(v) and rc == 1,
       f"rc={rc} kinds={finding_kinds(v)}")
 
-# --- #1 GREEN: a WEAK marker + fix-claim but BACKED by a PR# stays exempt (no over-flagging) ----
-rc, v, _ = run([esc("wl-b"), close("wl-b", "advisory: fixed and merged in PR #4321", state="resolved")],
-               extra_env={"NOSTROMO_I8_PR_ALLOW": "4321"})
-check("HARD1-GREEN-a: weak marker + fix-claim + a RESOLVABLE PR# is NOT flagged (backed)",
-      "wl-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+rc, v, _ = run([esc("wl-b"), close("wl-b", "advisory: fixed and merged in PR #4321", state="resolved")])
+check("HARD1-GREEN-a: weak marker + fix-claim + a PR merged in the window is NOT flagged (backed)",
+      "wl-b" not in finding_names(v) and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
 
-# --- #1 GREEN (corpus pattern): a STRONG marker + fix-word + no artifact stays exempt -----------
-# This is the shape of EVERY real exempt fix-claiming close on the live log (operator gate/ruled,
-# superseded + "corrected"): a genuine decision/supersession close must NOT flip to a finding.
 rc, v, _ = run([esc("wl-c"),
                 close("wl-c", "superseded: corrected the record this session per the ruling",
                       state="superseded")])
 check("HARD1-GREEN-b: strong marker + fix-word + no artifact stays EXEMPT (corpus-safe)",
       "wl-c" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
 
-# --- #3 RED: a fix-claim naming a PRESENT file that is NOT git-backed (coincidental name) --------
-# The dropped file exists (basename indexed) but lives OUTSIDE any git tree, so it cannot be
-# git-corroborated — the old basename-anywhere test would have called it BACKED; it must not.
+# --- #3 RED: a fix-claim naming a PRESENT file that is NOT git-tracked (coincidental name) -------
 UNIQ = "redd-zzz-unique-9k7.py"
 rc, v, _ = run([esc("gb-a"),
                 close("gb-a", f"REAL FIX LANDED in {UNIQ}, all done")],
                drop_files={f"sub/{UNIQ}": "# coincidental same-name file, never committed\n"})
-check("HARD3-RED: fix-claim naming a present-but-not-git-backed file is flagged (name-not-git-backed)",
+check("HARD3-RED: fix-claim naming a present-but-untracked file is flagged (name-not-git-backed)",
       ("gb-a", "name-not-git-backed") in finding_kinds(v) and rc == 1,
       f"rc={rc} kinds={finding_kinds(v)}")
 
-# --- #3 GREEN: a fix-claim naming a repo file by BASENAME that IS in git history stays BACKED ----
-# (the real super-tick.md case: named by basename, actually modified in git). A wide window makes
-# this robust to time — any file with ANY commit history backs, exactly the legitimate case.
-BN = os.path.basename(PRESENT_FILE)  # a real repo file, referenced by basename only
-rc, v, _ = run([esc("gb-b"), close("gb-b", f"REAL FIX LANDED in {BN} this session")],
-               extra_env={"NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D": "99999"})
-check("HARD3-GREEN-a: fix-claim naming a git-tracked file by basename is NOT flagged (git-backed)",
-      "gb-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+BN = os.path.basename(PRESENT_FILE)
+rc, v, _ = run([esc("gb-b"), close("gb-b", f"REAL FIX LANDED in {BN} this session")])
+check("HARD3-GREEN-a: fix-claim naming a tracked in-window file by BASENAME is NOT flagged",
+      "gb-b" not in finding_names(v) and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
 
-# --- #3 GREEN: an EXACT relative-path match still backs (unchanged, belt-and-braces) ------------
-rc, v, _ = run([esc("gb-c"), close("gb-c", f"REAL FIX LANDED: edited {PRESENT_FILE}")], extra_env=WIDE)
-check("HARD3-GREEN-b: fix-claim naming the EXACT repo path is NOT flagged (backed)",
-      "gb-c" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+rc, v, _ = run([esc("gb-c"), close("gb-c", f"REAL FIX LANDED: edited {PRESENT_FILE}")])
+check("HARD3-GREEN-b: fix-claim naming the EXACT tracked path is NOT flagged (backed)",
+      "gb-c" not in finding_names(v) and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
 
 # --- SUPERSESSION: an append-only ledger must have a DISCHARGE path -----------------------------
-# The ledger cannot be edited, so a citation corrected after the fact arrives only as a LATER row.
 # A fix-claiming close is discharged ONLY by a LATER close on the SAME finding that is ITSELF
-# backed. The three negative controls below are the load-bearing half: prose does not discharge,
-# and an EARLIER backed close does not discharge a later bad one (ordering is not decoration).
-EARLIER = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
-LATER = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+# backed. The negative controls are the load-bearing half: prose does not discharge, and an
+# EARLIER backed close does not discharge a later bad one (ordering is not decoration).
+FILED = ago(hours=4)
+EARLIER = ago(hours=3)
+LATER = ago(hours=1)
 
-rc, v, _ = run([esc("sup-a"), close("sup-a", "FIXED it, nothing cited", ts=EARLIER)])
+rc, v, _ = run([esc("sup-a", ts=FILED), close("sup-a", "FIXED it, nothing cited", ts=EARLIER)])
 check("SUP-RED-1: a fix-claim with NO later close is still flagged",
       "sup-a" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
 
-rc, v, _ = run([esc("sup-b"), close("sup-b", "FIXED it, nothing cited", ts=EARLIER),
+rc, v, _ = run([esc("sup-b", ts=FILED), close("sup-b", "FIXED it, nothing cited", ts=EARLIER),
                 close("sup-b", "FIXED it again, still nothing cited", ts=LATER)])
 check("SUP-RED-2: a later close that is ALSO unbacked does NOT discharge (prose never discharges)",
       "sup-b" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
 
-rc, v, _ = run([esc("sup-c"), close("sup-c", f"REAL FIX LANDED: edited {PRESENT_FILE}", ts=EARLIER),
+rc, v, _ = run([esc("sup-c", ts=FILED), close("sup-c", "REAL FIX LANDED: edited bin/early-fix.py", ts=EARLIER),
                 close("sup-c", "FIXED it, nothing cited", ts=LATER)])
 check("SUP-RED-3: an EARLIER backed close does NOT discharge a LATER unbacked one (ordering)",
-      "sup-c" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_names(v)}")
+      "sup-c" in finding_names(v) and rc == 1, f"rc={rc} findings={finding_kinds(v)}")
+check("SUP-RED-3b: ...and that earlier close IS backed (the control is not vacuous)",
+      len([f for f in v.get("findings", []) if f["closes"] == "sup-c"]) == 1, f"findings={v.get('findings')}")
 
-rc, v, _ = run([esc("sup-d"), close("sup-d", "FIXED it, nothing cited", ts=EARLIER),
-                close("sup-d", f"REAL FIX LANDED: edited {PRESENT_FILE}", ts=LATER)], extra_env=WIDE)
+rc, v, _ = run([esc("sup-d", ts=FILED), close("sup-d", "FIXED it, nothing cited", ts=EARLIER),
+                close("sup-d", f"REAL FIX LANDED: edited {PRESENT_FILE}", ts=LATER)])
 check("SUP-GREEN: a LATER BACKED close on the same finding discharges the earlier unbacked one",
-      "sup-d" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_names(v)}")
+      "sup-d" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
 
-# --- DOT-PATH GREEN (panel wf_81328085-274, 1450-panel-findings-dropped): a close naming a
-# dot-prefixed repo file must resolve that EXACT file. The old `.lstrip("./")` stripped every
-# leading '.' and '/' character, so `.mcp.json` became `mcp.json` (absent everywhere) and a
-# genuinely backed close read as names-absent-file; `.nostromo-review-agent/...` became `claude/...`.
-DOT_FILE = ".mcp.json"
-assert (HERE.parent / DOT_FILE).is_file(), f"dot-path fixture {DOT_FILE} missing from the repo root"
-rc, v, _ = run([esc("dot-a"), close("dot-a", f"REAL FIX LANDED: edited {DOT_FILE} to close it")], extra_env=WIDE)
-check("DOT-GREEN-1: fix-claim naming a dot-prefixed existing file is NOT flagged (backed)",
+# --- RETRACTION: a fix claim WITHDRAWN by a later honoured decision close ----------------------
+# Some real fixes live only in gitignored runtime state (a floor-config value, a MASTER_PLAN record
+# correction), so no artifact can ever back them; the honest re-disposition is a decision close
+# that withdraws the claim. It discharges the earlier claim only when escalation-aging would
+# HONOUR it (the same predicate) and it carries no fix marker. Arms (a) (f) (h) are the ones that
+# FAIL without the retraction path; the rest are its controls.
+R_FILED = ago(hours=4)
+R_CLAIM = ago(hours=3)
+R_RETRACT = ago(hours=2, minutes=50)   # 10 min after the claim, 70 min after the filing
+R_CLAIM_TEXT = "FIXED: the floor-config value is corrected now, see floor-config.json"
+WITHDRAW = ("Withdrawing the fix claim: the change was a gitignored floor-config value with no "
+            "tracked artifact behind it")
+
+
+def claim_then(tag, later, extra_rows=(), **kw):
+    rc, v, out = run([esc(tag, ts=R_FILED), *extra_rows,
+                      close(tag, R_CLAIM_TEXT, ts=R_CLAIM), *later], **kw)
+    claim_open = any(f["closes"] == tag and f["ts"] == R_CLAIM for f in v.get("findings", []))
+    return rc, v, out, claim_open
+
+
+rc, v, out, open_ = claim_then("ret-a", [close("ret-a", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("RET-a: an honoured stood_down with no fix words, 10 min after the claim, RETRACTS it (rc 0)",
+      not open_ and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+check("RET-a2: the retraction is counted and named on the verdict line, apart from superseded",
+      "1 retracted by a later honoured decision close: ret-a" in out and "RETRACTED 'ret-a'" in out,
+      f"out={out[:300]}")
+# (b) needs its own timeline: the claim must still come BEFORE the stand-down.
+rc, v, out = run([esc("ret-b", ts=R_FILED), close("ret-b", R_CLAIM_TEXT, ts=ago(hours=3, minutes=59)),
+                  close("ret-b", WITHDRAW, state="stood_down", ts=ago(hours=3, minutes=57))])
+check("RET-b: a stand-down stamped < 5 min after the ESCALATION was filed does NOT retract",
+      "ret-b" in finding_names(v) and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-c", [close("ret-c", "Withdrawn: runtime-only value", state="stood_down",
+                                               ts=R_RETRACT)])
+check("RET-c: a stand-down whose reason is under 40 chars does NOT retract", open_ and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-d", [close("ret-d", "Stood down: fixed as far as it goes, the value now "
+                                               "holds on every ship", state="stood_down", ts=R_RETRACT)])
+check("RET-d: a later close that still says 'fixed', with no backing, does NOT retract", open_ and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-e", [close("ret-e-other", WITHDRAW, state="stood_down", ts=R_RETRACT)],
+                               extra_rows=[esc("ret-e-other", ts=R_FILED)])
+check("RET-e: an honoured stand-down of a DIFFERENT finding does NOT retract this one", open_ and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-f", [close("ret-f", "Operator gated per OD-07: " + WITHDRAW,
+                                               state="operator_gated", ts=R_RETRACT)])
+check("RET-f: an operator_gated close citing an OD-<n> MASTER_PLAN carries retracts it", not open_ and rc == 0,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-g", [close("ret-g", "Operator gated: " + WITHDRAW, state="operator_gated",
+                                               ts=R_RETRACT)])
+check("RET-g: an operator_gated close citing no OD-<n> does NOT retract", open_ and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-h", [close("ret-h", "Superseded by ret-h-new, which re-files the same "
+                                               "defect with its real cause", state="superseded", ts=R_RETRACT)],
+                               extra_rows=[esc("ret-h-new", ts=R_FILED)])
+check("RET-h: a superseded close naming another existing escalation retracts it", not open_ and rc == 0,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-h2", [close("ret-h2", "Superseded by a newer finding that re-files the "
+                                                "same defect with its real cause", state="superseded",
+                                                ts=R_RETRACT)])
+check("RET-h2: a superseded close naming no existing escalation does NOT retract", open_ and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+
+# --- RESOLVED NAMES: a close is keyed by the escalation it names, not by the string it wrote ----
+# Before #767 the close CLI wrote the escalation's REASON PROSE in `closes`; since #767 it writes
+# the escalation's `id`. Keyed by the raw string, a later id-keyed close could never discharge an
+# earlier prose-keyed claim on the SAME escalation (and vice versa). Arms (a) (b) (d) (f) (g) are
+# the ones that FAIL without the resolver; (c) and (e) are its controls.
+RES_A = "res-a: the gate reported green on a stale tree"
+
+
+def id_esc(eid, reason, ts=R_FILED):
+    return {**esc(reason, ts=ts), "id": eid}
+
+
+def res_run(rows, claim_ts=R_CLAIM, **kw):
+    rc, v, out = run(rows, **kw)
+    return rc, v, out, any(f.get("ts") == claim_ts for f in v.get("findings", []))
+
+
+PROSE_CLAIM = close(RES_A, R_CLAIM_TEXT, ts=R_CLAIM)            # pre-#767: closes = reason prose
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), PROSE_CLAIM,
+                             close("res-a-id", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("RES-a: a prose-keyed fix claim is RETRACTED by a later honoured stand-down naming the "
+      "escalation's ID", not open_ and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+check("RES-a2: the retraction is counted, and its line names the id-keyed close that withdrew it",
+      "1 retracted by a later honoured decision close" in out and "naming 'res-a-id'" in out,
+      f"out={out[:300]}")
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), PROSE_CLAIM,
+                             close("res-a-id", "REAL FIX LANDED in #7947, which re-runs the gate on the "
+                                   "served tree", ts=R_RETRACT)])
+check("RES-b: a prose-keyed fix claim is SUPERSEDED by a later BACKED close naming the escalation's "
+      "ID (an in-window observer PR)", not open_ and rc == 0 and "1 superseded by a later backed close" in out,
+      f"rc={rc} kinds={finding_kinds(v)} out={out[:200]}")
+check("RES-b2: the superseded claim is named on its own line",
+      f"SUPERSEDED {RES_A!r}" in out, f"out={out[:300]}")
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), id_esc("res-c-id", "res-c: a different finding"),
+                             PROSE_CLAIM, close("res-c-id", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("RES-c: an honoured stand-down naming a DIFFERENT escalation's id does NOT discharge it",
+      open_ and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
+LEGACY_CLAIM = {"ts": R_CLAIM, "label": "resolution", "state": "resolved", "reason": f"resolved:{RES_A}",
+                "close_reason": R_CLAIM_TEXT, "closed_at": R_CLAIM}   # legacy: no `closes` field
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), LEGACY_CLAIM,
+                             close("res-a-id", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("RES-d: a legacy `resolved:<reason>` fix claim resolves too, and the id-keyed stand-down "
+      "retracts it", not open_ and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = res_run([id_esc("res-e-1", RES_A), id_esc("res-e-2", RES_A), PROSE_CLAIM,
+                             close("res-e-1", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("RES-e: prose shared by two escalations is not resolved; a stand-down of ONE of them does "
+      "NOT discharge the claim", open_ and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
+# (f)(f2)(j) the reverse direction, and escalation-aging's id-only rule: after ID_CLOSE_CUTOFF
+# (2026-09-23T16:00Z) an id-bearing escalation closes only by its id, so a stand-down that reaches
+# it by its prose is not honoured there, and must retract nothing here. Before the cutoff it does.
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), close("res-a-id", R_CLAIM_TEXT, ts=R_CLAIM),
+                             close(RES_A, WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("RES-f: after the cutoff, a prose-keyed stand-down does NOT retract an id-keyed claim on an "
+      "id-bearing escalation (escalation-aging would not honour it)", open_ and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+PRE = datetime(2026, 9, 23, 16, 0, tzinfo=timezone.utc)   # ID_CLOSE_CUTOFF
+PRE_CLAIM = (PRE - timedelta(hours=3)).isoformat()
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A, ts=(PRE - timedelta(hours=4)).isoformat()),
+                             close("res-a-id", R_CLAIM_TEXT, ts=PRE_CLAIM),
+                             close(RES_A, WITHDRAW, state="stood_down",
+                                   ts=(PRE - timedelta(hours=2, minutes=50)).isoformat())],
+                            claim_ts=PRE_CLAIM, extra_env={"NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D": "3650"})
+check("RES-f2: before the cutoff, the same prose-keyed stand-down RETRACTS the id-keyed claim",
+      not open_ and rc == 0 and "1 retracted by a later honoured decision close" in out,
+      f"rc={rc} kinds={finding_kinds(v)} out={out[:200]}")
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), PROSE_CLAIM,
+                             close(RES_A, WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("RES-j: after the cutoff, a prose-keyed stand-down does NOT retract a prose-keyed claim on an "
+      "id-bearing escalation either (same string, still not honoured)", open_ and rc == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+# (g) the streak window. The escalation is closed by id, then re-filed under the same id with new
+# prose; a claim written with the OLD prose closes the re-filed streak, so its window starts at the
+# re-file. The cited PR merged before that window (12 h ago; the re-file was 3 h ago, slack 6 h).
+G_CLAIM = ago(hours=2)
+rc, v, out, open_ = res_run([id_esc("res-g-id", "res-g: the deploy lane lapsed", ts=ago(hours=20)),
+                             close("res-g-id", WITHDRAW, state="stood_down", ts=ago(hours=19)),
+                             id_esc("res-g-id", "res-g: the deploy lane lapsed again after the fix",
+                                    ts=ago(hours=3)),
+                             close("res-g: the deploy lane lapsed", "REAL FIX LANDED in #7948", ts=G_CLAIM)],
+                            claim_ts=G_CLAIM)
+check("RES-g: an id-keyed close ends the streak for a prose-keyed claim too, so a PR merged before "
+      "the re-file does NOT back it", open_ and rc == 1
+      and ("res-g: the deploy lane lapsed", "pr-out-of-window") in finding_kinds(v),
+      f"rc={rc} kinds={finding_kinds(v)}")
+# (h)(i) the label. The LATEST discharging close names how the claim was discharged; a single
+# stand-down that withdraws the claim AND cites a tracked in-window file is a retraction, not a
+# proven fix (the live log has exactly this shape).
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), PROSE_CLAIM,
+                             close("res-a-id", WITHDRAW + ". The standing rule is kept in bin/early-fix.py",
+                                   state="stood_down", ts=R_RETRACT)])
+check("RES-h: one stand-down that withdraws the claim and cites a tracked file is reported as a "
+      "RETRACTION, not as a backed supersession", not open_ and rc == 0
+      and "1 retracted by a later honoured decision close" in out and "SUPERSEDED" not in out,
+      f"rc={rc} out={out[:300]}")
+rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), PROSE_CLAIM,
+                             close("res-a-id", WITHDRAW, state="stood_down", ts=R_RETRACT),
+                             close("res-a-id", "REAL FIX LANDED in #7947, which re-runs the gate on the "
+                                   "served tree", ts=ago(hours=2, minutes=40))])
+check("RES-i: a withdrawal later superseded by a BACKED close is reported as superseded (the latest "
+      "close is the current record)", not open_ and rc == 0
+      and "1 superseded by a later backed close" in out and "RETRACTED" not in out,
+      f"rc={rc} out={out[:300]}")
+
+# --- DOT-PATH GREEN (panel wf_81328085-274): a close naming a dot-prefixed tracked file must
+# resolve that EXACT file. The old `.lstrip("./")` turned `.mcp.json` into `mcp.json`.
+rc, v, _ = run([esc("dot-a"), close("dot-a", "REAL FIX LANDED: edited .mcp.json to close it")])
+check("DOT-GREEN-1: fix-claim naming a dot-prefixed tracked file is NOT flagged (backed)",
       "dot-a" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
-rc, v, _ = run([esc("dot-b"), close("dot-b", f"REAL FIX LANDED: edited ./{DOT_FILE} to close it")], extra_env=WIDE)
+rc, v, _ = run([esc("dot-b"), close("dot-b", "REAL FIX LANDED: edited ./.mcp.json to close it")])
 check("DOT-GREEN-2: a leading './' is still stripped (./.mcp.json resolves to .mcp.json)",
       "dot-b" not in finding_names(v) and rc == 0, f"rc={rc} findings={finding_kinds(v)}")
 
-# --- C0b (adversary panel wf_c9afd330-240, reproduced live): "Fixed: … corrected, see
-# MASTER_PLAN.md". The ledger files always exist, are untracked and are rewritten every tick, so
-# they pass the exact-path arm AND the mtime-recency rule (C6). Planted fresh in the temp reports
-# root, where the exact-path arm finds them — the live shape.
+# --- C0b (adversary panel wf_c9afd330-240): "Fixed: … corrected, see MASTER_PLAN.md". The ledger
+# files always exist and are rewritten every tick.
 LEDGER = {"MASTER_PLAN.md": "# plan\n", "ORCHESTRATOR_STATUS.md": "# status\n"}
 rc, v, _ = run([esc("c0-mp"), close("c0-mp", "Fixed: the claim was corrected, see MASTER_PLAN.md")],
                drop_files=LEDGER)
@@ -303,22 +643,23 @@ rc, v, _ = run([esc("c0-os"), close("c0-os", "REAL FIX LANDED: corrected in ORCH
                drop_files=LEDGER)
 check("C0b-RED-2: fix-claim naming only ORCHESTRATOR_STATUS.md is flagged",
       "c0-os" in finding_names(v) and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
-# GREEN control: a real, recent file cited beside the ledger file still backs (other files keep
-# their rules).
-rc, v, _ = run([esc("c0-real"), close("c0-real", "REAL FIX LANDED in fresh-evidence-c0.txt; see MASTER_PLAN.md")],
-               drop_files=dict(LEDGER, **{"fresh-evidence-c0.txt": "evidence\n"}))
-check("C0b-GREEN: a real recent file beside MASTER_PLAN.md still backs the close",
+rc, v, _ = run([esc("c0-real"), close("c0-real", f"REAL FIX LANDED in {PRESENT_FILE}; see MASTER_PLAN.md")],
+               drop_files=LEDGER)
+check("C0b-GREEN: a real tracked in-window file beside MASTER_PLAN.md still backs the close",
       "c0-real" not in finding_names(v) and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
 
 
-# --- C4: a malformed line is a close this gate cannot see -> VACUOUS(CANNOT-SEE), which the floor
-# BLOCKS on. It used to be skipped silently, so the gate PASSed over whatever happened to parse.
+# --- C4 (panel wf_c9afd330-240): a malformed line is a close this gate cannot see ->
+# VACUOUS(CANNOT-SEE), which the floor BLOCKS on.
 def run_raw(text):
     with tempfile.TemporaryDirectory() as d:
-        rep = pathlib.Path(d)
+        rep = pathlib.Path(d) / "checkout" / "reports" / "orchestrator"
+        rep.mkdir(parents=True)
         (rep / "escalations.jsonl").write_text(text)
-        env = dict(os.environ, NOSTROMO_REPORTS_DIR=str(rep),
-                   NOSTROMO_INSTRUMENTS_DIR=str(rep / "instruments"), **WIDE)
+        (rep / "floor-config.json").write_text(json.dumps(CFG))
+        env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+        env.update(NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_INSTRUMENTS_DIR=str(rep / "instruments"),
+                   NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_I8_PR_JSON=os.devnull)
         r = subprocess.run([sys.executable, str(GATE)], capture_output=True, text=True, env=env)
         return r.returncode, r.stdout
 
@@ -333,12 +674,14 @@ rc, out = run_raw(good + "[1, 2, 3]\n")
 check("C4-RED-2: a non-object JSON line is CANNOT-SEE too", rc == 2 and "VACUOUS(CANNOT-SEE)" in out,
       f"rc={rc} out={out[:160]}")
 rc, out = run_raw(good)
-check("C4-GREEN: the same log without the malformed line passes (rc=0)", rc == 0, f"rc={rc}")
+check("C4-GREEN: the same log without the malformed line passes (rc=0)", rc == 0, f"rc={rc} out={out[:200]}")
 
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
     sys.exit(1)
 print("SELFTEST PASSED: RED + GREEN + exempt + supersession + non-vacuity + window "
-      "+ strong/weak-laundering (#1) + content-not-basename backing (#3) "
-      "+ no ledger-file backing (C0b) + malformed-line CANNOT-SEE (C4) all hold")
+      "+ strong/weak-laundering (#1) + tracked-not-basename backing (#3) "
+      "+ no ledger-file backing (C0b) + malformed-line CANNOT-SEE "
+      "+ escalation-window / plan-attribution / no-runtime-evidence backing (C4) "
+      "+ OD-verified operator exemption (C5b) + retraction + id/prose-resolved close names all hold")
