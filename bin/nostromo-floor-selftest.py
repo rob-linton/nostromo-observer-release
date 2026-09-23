@@ -68,10 +68,24 @@ check("C: close-without-fix rc1 -> BLOCKED", rc == 1 and j["close_or_block"] == 
 rc, j = run({"claim-vs-rerun": 1})
 check("D: claim-vs-rerun rc1 -> BLOCKED", rc == 1 and j["close_or_block"] == "BLOCKED")
 
-rc, j = run({"escalation-aging": 2, "close-without-fix": 2, "claim-vs-rerun": 2})
-check("E: all blocking gates VACUOUS (rc2) -> CLEAR, but each reported VACUOUS (never PASS)",
+DRY = {s: f"[I0 {s}] VACUOUS(DRIED-UP) checked=0 findings=0"
+       for s in ("escalation-aging", "close-without-fix", "claim-vs-rerun")}
+rc, j = run({"escalation-aging": 2, "close-without-fix": 2, "claim-vs-rerun": 2}, lines=DRY)
+check("E: all blocking gates VACUOUS(DRIED-UP) (rc2) -> CLEAR, but each reported VACUOUS (never PASS)",
       rc == 0 and all(j["gates"][s]["verdict"] == "VACUOUS"
                       for s in ("escalation-aging", "close-without-fix", "claim-vs-rerun")))
+
+# C0 (adversary panel wf_8b4b380d-fc0): each blocking gate's last-resort crash handler prints a BARE
+# "VACUOUS checked=0 … instrument failed to report" (no marker) and exits 2. That is a crashed
+# forcing function, not a quiet ledger, so it must fail closed.
+for s in ("escalation-aging", "close-without-fix", "claim-vs-rerun"):
+    rc, j = run({s: 2}, lines={s: f"[I0 {s}] VACUOUS checked=0 findings=0 :: instrument failed "
+                                  f"to report: PermissionError"})
+    check(f"E2: {s} crash handler (bare VACUOUS, rc2) -> GATE-ERROR -> BLOCKED",
+          rc == 1 and f"{s}:GATE-ERROR" in j["blocking"])
+rc, j = run({"escalation-aging": 2}, lines={"escalation-aging": "[I10 escalation-aging] rc=2"})
+check("E3: a blocking gate's rc2 with NO vacuity marker at all -> GATE-ERROR -> BLOCKED",
+      rc == 1 and "escalation-aging:GATE-ERROR" in j["blocking"])
 
 rc, j = run({"close-without-fix": 3})
 check("F: a crashed blocking gate (rc3) -> GATE-ERROR -> BLOCKED (fail closed)",

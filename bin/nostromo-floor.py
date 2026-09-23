@@ -120,7 +120,13 @@ def verdict_for(slug: str, rc, line: str = "") -> str:
         # DRIED-UP = the input is present and simply empty (a quiet ledger — legitimately not a
         # block); WIRING / CANNOT-SEE = the gate could not READ its input at all. A BLOCKING gate
         # that cannot see its subject is a blind forcing function, so that half fails closed.
-        if slug in BLOCKING and ("VACUOUS(WIRING)" in line or "VACUOUS(CANNOT-SEE)" in line):
+        #
+        # A BLOCKING gate is VACUOUS only when its verdict line says so POSITIVELY, with the
+        # DRIED-UP marker. Any other exit-2 line fails closed: the gates' last-resort crash
+        # handlers print a bare "VACUOUS checked=0 … instrument failed to report" and exit 2,
+        # so reading an unmarked VACUOUS as a quiet pass let a crashed forcing function (a full
+        # disk, a quota, an unwritable verdict dir) read CLEAR (adversary panel wf_8b4b380d-fc0 C0).
+        if slug in BLOCKING and "VACUOUS(DRIED-UP)" not in line:
             return "GATE-ERROR"
         return "VACUOUS"
     return "GATE-ERROR"
