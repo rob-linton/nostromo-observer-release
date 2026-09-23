@@ -628,7 +628,11 @@ def _oracle_problem(r: dict) -> str:
 _RECEIPT_KIND_RX = dict(_KIND_CHECK_RX)
 _RECEIPT_KIND_RX["test"] = re.compile(
     r"\b(test|tests|check-?test|cargo\s*test|flutter\s*test|nextest|unit|integration|pytest)\b"
-    r"|self-?test|test-[\w.-]+\.sh|_test\.(py|sh|dart)\b", re.I)
+    r"|self-?test|test-[\w.-]+\.sh|_test\.(py|sh|dart)\b"
+    # EXECUTING a script under a *harness* directory is a test run: "bash reports/w-aws/rehearsal-harness/run.sh
+    # --all" asserts every scenario outcome ("13/13 PASS"). Only an execution counts (bash/sh prefix or ./), so
+    # `shellcheck .../rehearsal-harness/run.sh` stays a lint and never clears a test claim (panel wf_8b4b380d-fc0 C1).
+    r"|(?:\b(?:bash|sh)\s+|\./)[\w./-]*harness[\w.-]*/[\w.-]+\.sh\b", re.I)
 # A gate re-run executes the repo's own `scripts/check-*` scripts. A selftest harness is a test
 # run, not a gate run, so it is excluded here.
 _RECEIPT_KIND_RX["gates"] = re.compile(

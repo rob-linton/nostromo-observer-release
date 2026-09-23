@@ -341,6 +341,17 @@ check("G1 a flutter test re-run does NOT clear a gates claim",
       _ok(_claim(["gates"]), [_rcpt("flutter test")]), False)
 check("G1 a kernel-gate re-run does NOT clear a test claim", _ok(_claim(["test"]), [_rcpt(_KERNEL)]), False)
 
+# 18. Harness runs (ExampleOrg-deployment #153, 2026-09-24): "Harness `run.sh --all`: 13/13 PASS" is a test
+#     claim, and EXECUTING the harness is its re-run. Linting the harness script is not.
+_HARNESS = "bash reports/w-aws/rehearsal-harness/run.sh --all"
+check("H1 receipt kinds: executing a harness run.sh is a test run", "test" in m._receipt_kinds({"claimed_cmd": _HARNESS}), True)
+check("H1 receipt kinds: ./ execution of a harness script is a test run",
+      "test" in m._receipt_kinds({"claimed_cmd": "./tools/e2e-harness/run.sh"}), True)
+check("H1 receipt kinds: shellcheck of a harness script is NOT a test run",
+      "test" in m._receipt_kinds({"claimed_cmd": "shellcheck -S warning reports/w-aws/rehearsal-harness/run.sh"}), False)
+check("H1 a harness re-run clears a test claim", _ok(_claim(["test"]), [_rcpt(_HARNESS)]), True)
+check("H1 a harness re-run does NOT clear a gates claim", _ok(_claim(["gates"]), [_rcpt(_HARNESS)]), False)
+
 # 18. Gate claims written against a script PATH or as a gate's own verdict line, and dev-gate
 #     SKILL verdicts (2026-09-24, #7865/#7868/#7879/#7912/#7923/#7927): each was filed 'test', so
 #     the XO's measured re-run of exactly the named gate could never clear it.
