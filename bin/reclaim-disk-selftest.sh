@@ -15,7 +15,8 @@ fi
 #   A2  a ~/src worktree's incremental/
 #   A3  an out-of-~/src worktree's incremental/
 #   A4  a worktree's stale test binary (>100 MB, untouched >2 h)
-#   A5  NOT a fresh test binary (<2 h old)
+#   A5  NOT a fresh test binary (just built)
+#   A7  a test binary untouched for 30 min (the 10-min default, not the old 2 h floor)
 #   A6  the guard exits 0 with a worktree whose directory is gone
 #
 # RED on the pre-fix guard (A2-A4 fail: it iterated the six clone names only), GREEN on the fix.
@@ -53,8 +54,10 @@ for d in "$C/backend/target/debug/incremental" "$W1/backend/target/debug/increme
 done
 STALE="$W1/backend/target/debug/deps/stale_test-abc"
 FRESH="$W1/backend/target/debug/deps/fresh_test-def"
-truncate -s 150M "$STALE" "$FRESH" && chmod +x "$STALE" "$FRESH" || exit 2
+HALFHOUR="$W1/backend/target/debug/deps/halfhour_test-ghi"
+truncate -s 150M "$STALE" "$FRESH" "$HALFHOUR" && chmod +x "$STALE" "$FRESH" "$HALFHOUR" || exit 2
 touch -d '3 hours ago' "$STALE" || exit 2
+touch -d '30 minutes ago' "$HALFHOUR" || exit 2
 
 # A copy outside any repo, so no .env can override the forced thresholds.
 cp "$SUT" "$F/bin/reclaim-disk.sh" || exit 2
@@ -72,6 +75,7 @@ check A2 present "DRY would rm $W1/backend/target/debug/incremental"
 check A3 present "DRY would rm $W2/target/release/incremental"
 check A4 present "DRY would rm $STALE"
 check A5 absent  "$FRESH"
+check A7 present "DRY would rm $HALFHOUR"
 if [ "$RC" -eq 0 ]; then echo "PASS A6 (exit 0 with a missing worktree dir)"
 else echo "FAIL A6 (exit $RC)"; fail=1; fi
 
@@ -79,5 +83,5 @@ if [ "$fail" -ne 0 ]; then
   echo "--- guard output ---"; printf '%s\n' "$OUT" | sed "s#$F#<fixture>#g"
   echo "selftest: FAIL"; exit 1
 fi
-echo "selftest: PASS (6/6)"
+echo "selftest: PASS (7/7)"
 exit 0

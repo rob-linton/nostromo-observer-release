@@ -91,7 +91,16 @@ echo "reclaim-disk: RECOVER ${U}% used (avail $(avail)) >= ${RECOVER_PCT}% — r
 # 58 GB across three clones at 03:34). So before the sweep, and for EVERY clone including
 # active ones, delete incremental/ in any target dir no live compiler is using, largest first,
 # stopping once back under WARN. Then, only if still over, stale test binaries (>100 MB,
-# untouched >2 h, not executing). The whole-target sweep of idle clones stays as the last resort.
+# untouched for STALE_BIN_MIN minutes, not executing). The whole-target sweep of idle clones
+# stays as the last resort.
+#
+# STALE_BIN_MIN defaults to 10 (was a fixed 120). A debug integration-test binary here is
+# 1-2 GB, and on 2026-09-24 three active targets held ~100 GB of them. A 2 h age floor spared
+# nearly all of them while the disk climbed ~3 GB/min, so the guard could not keep up. The age
+# floor is not what protects a live run: target_build_busy() skips any target a live
+# cargo/rustc is using, which covers a `cargo test` between building and running its
+# binaries, and an executing binary is skipped by name. A deleted test binary costs a relink on
+# its next run, not a recompile.
 #
 # A target dir is BUILD-BUSY when a live cargo / rustc / clippy-driver / rustdoc has its cwd
 # under the clone, or names the target dir in CARGO_TARGET_DIR. (A rustc compiling a
@@ -171,7 +180,7 @@ if [ "$DRY" = "1" ] || { [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ]; }; then
           cur=$(used_pct); [ -n "$cur" ] && [ "$cur" -lt "$WARN_PCT" ] && break 3
           rm -f "$bin" 2>/dev/null && gentle_cleaned="$gentle_cleaned ${bin#$HOME/src/}"
         fi
-      done < <(find "$t/debug/deps" -maxdepth 1 -type f -perm -u+x -size +100M -mmin +120 2>/dev/null)
+      done < <(find "$t/debug/deps" -maxdepth 1 -type f -perm -u+x -size +100M -mmin +"${STALE_BIN_MIN:-10}" 2>/dev/null)
     done
   done <<< "$_CHECKOUTS"
 fi
