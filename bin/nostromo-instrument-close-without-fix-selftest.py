@@ -676,6 +676,54 @@ check("C4-RED-2: a non-object JSON line is CANNOT-SEE too", rc == 2 and "VACUOUS
 rc, out = run_raw(good)
 check("C4-GREEN: the same log without the malformed line passes (rc=0)", rc == 0, f"rc={rc} out={out[:200]}")
 
+# --- BORN-RESOLVED ID ROWS (2026-09-24): an escalation row that carries its OWN resolution is a
+# close row, so it never enters the id table, and its only key was its reason prose. When two such
+# rows share a reason (three ids shared 'five_hour_cap_killed_four_lanes' on 2026-09-23), the close
+# CLI refuses the prose (--match must name one id) and a later stand-down BY ID keyed only its id,
+# so no honest close could ever withdraw the claim. Arms (b) and (e) FAIL without the ("id", …) key;
+# (a) (c) (d) are its controls.
+BORN_REASON = "born: the lanes died on the usage cap"
+
+
+def born(eid, ts=R_CLAIM):
+    return {"ts": ts, "pane_id": "fleet", "label": "fleet", "severity": "high", "id": eid,
+            "reason": BORN_REASON, "resolution": R_CLAIM_TEXT, "resolved_at": ts}
+
+
+def born_open(v, eid):
+    return any(f.get("ts") == R_CLAIM and f.get("closes") in (BORN_REASON, eid)
+               for f in v.get("findings", []))
+
+
+rc, v, _ = run([born("born-a"), born("born-b")])
+check("BORN-a: two born-resolved fix claims sharing a reason ARE flagged (the control is not vacuous)",
+      rc == 1 and len([f for f in v.get("findings", []) if f.get("ts") == R_CLAIM]) == 2,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out = run([born("born-a"), born("born-b"),
+                  close("born-a", WITHDRAW, state="stood_down", ts=R_RETRACT),
+                  close("born-b", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("BORN-b: a later honoured stand-down BY EACH ID retracts both born-resolved claims (rc 0)",
+      rc == 0 and "2 retracted by a later honoured decision close" in out,
+      f"rc={rc} kinds={finding_kinds(v)} out={out[:300]}")
+rc, v, _ = run([born("born-a"), born("born-b"),
+                close("born-a", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("BORN-c: a stand-down naming ONE id leaves the other born-resolved claim flagged (no over-linking)",
+      rc == 1 and len([f for f in v.get("findings", []) if f.get("ts") == R_CLAIM]) == 1,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, _ = run([born("born-a"), born("born-b"),
+                close("born-z", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("BORN-d: a stand-down naming an id that is neither born row retracts nothing",
+      rc == 1 and len([f for f in v.get("findings", []) if f.get("ts") == R_CLAIM]) == 2,
+      f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out = run([born("born-a"), born("born-b"),
+                  close("born-a", "REAL FIX LANDED in #7947, which re-runs the gate on the served tree",
+                        ts=R_RETRACT),
+                  close("born-b", "REAL FIX LANDED in #7947, which re-runs the gate on the served tree",
+                        ts=R_RETRACT)])
+check("BORN-e: a later BACKED close by each id supersedes both born-resolved claims (rc 0)",
+      rc == 0 and "2 superseded by a later backed close" in out,
+      f"rc={rc} kinds={finding_kinds(v)} out={out[:300]}")
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
