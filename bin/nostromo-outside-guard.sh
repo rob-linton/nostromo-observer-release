@@ -133,6 +133,7 @@ esac
 RESUME_STAMP="$STATE_DIR/.outside-guard-last-resume"
 RESUME_GRACE_MIN="${NOSTROMO_GUARD_RESUME_GRACE_MIN:-10}"
 RESUME_COOLDOWN_MIN="${NOSTROMO_GUARD_RESUME_COOLDOWN_MIN:-30}"
+RESUME_VERIFY_MIN="${NOSTROMO_GUARD_RESUME_VERIFY_MIN:-4}"
 BROKER="${OBSERVER_TERM_BROKER_URL:-http://127.0.0.1:8910}"
 TOKF="${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-$HOME/.observer-term}/token"
 if [ -n "${NOSTROMO_CONTROLLER_TRANSCRIPT:-}" ]; then tx="$NOSTROMO_CONTROLLER_TRANSCRIPT"
@@ -187,6 +188,23 @@ else:
       usable*)
         if [ $(( (now - last) / 60 )) -lt "$RESUME_COOLDOWN_MIN" ]; then
           log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; resume SKIPPED (last resume $(( (now - last) / 60 )) min ago, cooldown ${RESUME_COOLDOWN_MIN} min)"
+          # Verify the resume took (adversary panel wf_a9db463b-67b C0, 2026-09-24): a resume only
+          # proves bytes reached the pty. If the newest record is STILL the rate_limit error
+          # RESUME_VERIFY_MIN after the resume, no turn started. Say so loudly, once per resume:
+          # log it and file a critical escalation, so a failed resume can never pass as a fix.
+          if [ "$last" -gt 0 ] && [ $(( (now - last) / 60 )) -ge "$RESUME_VERIFY_MIN" ] \
+             && [ "$(cat "$RESUME_STAMP.reported" 2>/dev/null)" != "$last" ]; then
+            echo "$last" > "$RESUME_STAMP.reported"
+            log "controller: RESUME FAILED: /tick sent $(( (now - last) / 60 )) min ago started no turn (newest record is still the rate_limit error)"
+            ESC="${NOSTROMO_GUARD_ESCALATIONS:-$STATE_DIR/escalations.jsonl}"
+            LAST="$last" python3 -c '
+import datetime, json, os
+ts = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+print(json.dumps({"ts": ts, "pane_id": "ctrl", "label": "ctrl", "severity": "critical", "state": "open",
+  "id": "outside-guard:resume-failed-" + os.environ["LAST"],
+  "reason": "outage: the outside guard resumed the usage-limit-stopped controller with /tick, but no turn started (the newest transcript record is still the rate_limit error). The controller stays dark until someone submits a turn by hand."}))
+' >> "$ESC" 2>/dev/null
+          fi
         else
           if [ -n "${NOSTROMO_PANES_JSON_FILE:-}" ]; then panes="$(cat "$NOSTROMO_PANES_JSON_FILE" 2>/dev/null)"
           else panes="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$TOKF" 2>/dev/null)" | timeout 10 curl -s --config - "$BROKER/panes" 2>/dev/null)"; fi
