@@ -79,6 +79,9 @@ WEEKLY_HIGH_PCT = 85.0
 HEADROOM_5H_MAX = 90.0
 MIN_BASELINE_MIN = 5.0
 STALE_MIN = 15.0
+RESERVE_DRAIN_PTS = 10.0       # an INACTIVE account whose 5h % rose this much ...
+RESERVE_DRAIN_MIN = 15.0       # ... over at least this many minutes, in one 5h window, is being
+                               # spent by another consumer (panelwf7eb:K6)
 RUNWAY_WINDOW_H = 3.0
 RUNWAY_MIN_SPAN_MIN = 30.0
 WEEKLY_RESET_DROP_PTS = 20.0   # a weekly % fall this large between readings is a reset
@@ -348,6 +351,7 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
             if base is not None and h5 is not None:
                 bmin = (now - base[0]).total_seconds() / 60.0
                 rise = h5 - float(base[1]["h5"])
+
                 if bmin > 0:
                     rate_min = rise / bmin
                     rec["rate_5h_pct_per_h"] = round(rate_min * 60.0, 1)
@@ -360,6 +364,21 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                         else:
                             rec["projected_5h_cap_in_min"] = round(to_cap)
                             rec["projected_5h_cap_local"] = _local(cap_ms)
+        # Reserve drain (panelwf7eb:K6): inactive now and in EVERY earlier reading of this 5h
+        # window, yet its 5h % rose: another ship or login is spending it. Measured from the
+        # oldest reading of the window, not the rate baseline.
+        if prior and not a["active"] and h5 is not None:
+            span = []
+            for t, p in prior:  # newest first
+                if not _same_window(a, p) or p.get("h5") is None:
+                    break
+                span.append((t, p))
+            if span and not any(p.get("active") for _, p in span):
+                t0, p0 = span[-1]
+                over = (now - t0).total_seconds() / 60.0
+                rise0 = h5 - float(p0["h5"])
+                if over >= RESERVE_DRAIN_MIN and rise0 >= RESERVE_DRAIN_PTS:
+                    rec["reserve_drain"] = {"rise_pts": round(rise0, 1), "over_min": round(over)}
         out_accts.append(rec)
 
     active = next((r for r in out_accts if r["active"]), None)
@@ -380,6 +399,12 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
     elif all(r["seven_day_pct"] is not None and r["seven_day_pct"] >= WEEKLY_HIGH_PCT for r in headroom):
         reasons.append("every account with 5h headroom has weekly >= %g%% (%s)" % (
             WEEKLY_HIGH_PCT, ", ".join(f"{r['email']} {r['seven_day_pct']:g}%" for r in headroom)))
+    for r in out_accts:
+        d = r.get("reserve_drain")
+        if d:
+            reasons.append(f"reserve {r['email']} is being spent while inactive on this ship "
+                           f"(5h +{d['rise_pts']:g} pts in {d['over_min']} min, now {_fmt(r['five_hour_pct'])}): "
+                           "another ship or login uses it, so failover headroom is smaller than it reads")
     runway = _weekly_runway(snap, rows, now)
     if (runway["runway_h"] is not None and runway["hours_to_next_weekly_reset"] is not None
             and runway["runway_h"] < runway["hours_to_next_weekly_reset"]):
@@ -397,6 +422,7 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         "autoswap": snap.get("autoswap"),
         "stale_accounts": [r["email"] for r in out_accts if r["stale"]],
         "unusable_accounts": [r["email"] for r in out_accts if r["unusable"]],
+        "reserve_drain_accounts": [r["email"] for r in out_accts if r.get("reserve_drain")],
         "source": "bin/nostromo-usage.py (measured this run)",
     }
 
@@ -412,6 +438,8 @@ def _human(res: dict, recorded) -> str:
         flags = []
         if r["unusable"]:
             flags.append("UNUSABLE")
+        if r.get("reserve_drain"):
+            flags.append(f"RESERVE DRAIN +{r['reserve_drain']['rise_pts']:g}/{r['reserve_drain']['over_min']}m while inactive")
         if r["stale"]:
             flags.append(f"STALE broker reading {r['measured_age_min']:g}m old")
         line = (f"{mark} {r['email']}: 5h {_fmt(r['five_hour_pct'])} (resets {r['five_hour_resets_local']}) "
