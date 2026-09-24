@@ -760,6 +760,13 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list):
             continue
         # KIND COVERAGE: this receipt clears only the kinds its re-run performed.
         covered |= _receipt_kinds(r["raw"])
+        # An unparsed verdict names the command that produced it on its own line: an XO re-run whose
+        # claimed_cmd IS that quoted command covers every kind the fallback assigned. Exact match only,
+        # and only from the XO, so a lane cannot quote `true` next to "13/13" and clear itself.
+        _vc = c.get("verdict_cmds") or []
+        if _vc and str(r["raw"].get("claimed_cmd") or "").strip() in _vc \
+                and re.sub(r"[^a-z]", "", str(r.get("by") or "").lower()) in _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN:
+            covered |= need
         want = need - _ANY_RERUN_KINDS
         if (want and want <= covered) or (not want and covered):
             ok = True
@@ -1071,6 +1078,16 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
                 continue
             phrases = [f"unparsed verdict {mv.group(0).strip().lower()} (test)"]
             _STATS["pr_unparsed_verdict"] += 1
+            # The command the verdict line itself quotes (`jq -c .` gives 13/13): re-running THAT
+            # command, measured by the XO, is the second observation this fallback owes, whatever
+            # its kind (panel wf_867a5b27-365: #203's JSON-validity count could only be cleared by
+            # a test run no one had claimed, so the floor stayed BLOCKED after a faithful re-run).
+            _ls = text.rfind("\n", 0, mv.start()) + 1
+            _le = text.find("\n", mv.end())
+            quoted_cmds = [q.strip() for q in re.findall(r"`([^`\n]+)`", text[_ls:_le if _le >= 0 else len(text)])
+                           if q.strip()]
+        else:
+            quoted_cmds = []
         # CI corroborates the PR only if it ran a check of EVERY claimed kind; report the
         # first phrase CI did NOT cover (that is the one still owing a re-run).
         rollup = pr.get("statusCheckRollup")
@@ -1098,6 +1115,7 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
                 "refs": refs,
                 "ci_ok": not uncovered,
                 "kinds": sorted({_claim_kind(ph) for ph in phrases}),
+                "verdict_cmds": quoted_cmds,
             }
         )
     return claims, None

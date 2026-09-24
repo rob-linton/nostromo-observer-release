@@ -506,6 +506,22 @@ check("K1 a re-run of the five kernel gates clears #8008's claim", _ok(_claim(["
 check("K1 a flutter analyze re-run does NOT clear it (it performs no gate)",
       _ok(_claim(["gates"]), [_rcpt("flutter analyze")]), False)
 
+# 18. panel wf_867a5b27-365: an unparsed verdict whose own line quotes the command that produced it
+#     ("`jq -c .` gives 13/13", #203) is cleared by an XO re-run of exactly that command. Nothing else
+#     changes: a different command, a lane's own re-run, or a verdict line with no quoted command
+#     still needs a real test re-run.
+_cl, _ = m._pr_claims_from([_mk(203, "- Every `ledger.jsonl` row is valid JSON: `jq -c .` gives 13/13, 7/7 and 5/5.")], _now, 24, include_rx=None)
+check("V1 #203's line yields one unparsed test claim carrying its quoted commands",
+      [(c["kinds"], c.get("verdict_cmds")) for c in _cl], [(["test"], ["ledger.jsonl", "jq -c ."])])
+_v = dict(_cl[0]); _v["ts_dt"] = _T0; _v["refs"] = ["7936"]
+check("V1 an XO re-run of the quoted command clears it", _ok(_v, [_rcpt("jq -c .")]), True)
+check("V1 an XO re-run of a DIFFERENT command does not", _ok(_v, [_rcpt("jq .")]), False)
+check("V1 the lane's own re-run of the quoted command does not", _ok(dict(_v, claimant="ExampleOrg-deployment"), [_rcpt("jq -c .", by="ExampleOrg-deployment")]), False)
+_cl2, _ = m._pr_claims_from([_mk(204, "ledger rows 13/13 valid")], _now, 24, include_rx=None)
+_v2 = dict(_cl2[0]); _v2["ts_dt"] = _T0; _v2["refs"] = ["7936"]
+check("V1 a verdict line with no quoted command still needs a test re-run", _ok(_v2, [_rcpt("jq -c .")]), False)
+check("V1 ... and a test re-run still clears it", _ok(_v2, [_rcpt("bash scripts/test-x.sh")]), True)
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))
