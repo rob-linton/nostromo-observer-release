@@ -35,8 +35,26 @@ List<String> ptyClaudeArgs({String? effort, String? model}) => [
   if (model != null && model.isNotEmpty) ...['--model', model],
 ];
 
+/// perl one-liner equivalent of util-linux `setsid`: start a new session (so
+/// the process leads its own process group) and exec the command IN PLACE (so
+/// the spawned pid IS claude). macOS has no `setsid` binary but ships perl —
+/// without this every headless worker on a Mac failed to start and sat at
+/// `starting` forever. Verified 2026-09-24: pid == pgid == spawned pid.
+const String kPerlSetsid =
+    r'use POSIX qw(setsid); setsid(); exec { $ARGV[0] } @ARGV '
+    r'or die "exec $ARGV[0]: $!\n";';
+
+/// The session-leader launcher for a headless worker: `setsid <args>` where it
+/// exists (Linux), else `/usr/bin/perl -e <kPerlSetsid> <args>` (macOS).
+(String, List<String>) sessionLeaderCommand(
+  List<String> args, {
+  required bool hasSetsid,
+}) => hasSetsid
+    ? ('setsid', args)
+    : ('/usr/bin/perl', ['-e', kPerlSetsid, ...args]);
+
 /// Arguments for a headless stream-json worker `claude` (everything after the
-/// `setsid` wrapper). [effort] / [model] empty → the flag is omitted.
+/// session-leader wrapper — see [sessionLeaderCommand]). [effort] / [model] empty → the flag is omitted.
 /// [partial] turns on token-by-token deltas (the visible worker only).
 List<String> headlessClaudeArgs({
   required String effort,

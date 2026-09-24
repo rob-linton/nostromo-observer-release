@@ -226,9 +226,9 @@ class HeadlessWorker {
   /// (default `xhigh`; see `resolveSpawnEffort` in effort.dart). Empty = no
   /// `--effort` flag = the session/account default.
   ///
-  /// NOTE effort, unlike [model], is a FIXED launch property: the launch flag
-  /// alone sets it, it is never relayed from the controller, and it is never
-  /// changed live; only the model is.
+  /// This is the LAUNCH level; the worker then follows the XO's effort live via
+  /// `/effort <level>` turns relayed by the broker (`effort_relay.rs`), the same
+  /// way [model] follows the XO's model.
   final String effort;
 
   /// Model this worker inherits from the controller at spawn (a `/model` arg —
@@ -270,14 +270,14 @@ class HeadlessWorker {
     // setsid: run claude in a NEW session so it's its own process-group leader
     // (kill the GROUP to reap claude + its Bash-tool children). setsid exec's
     // IN-PLACE here (the runner isn't a group leader), so _proc.pid IS claude.
-    final args = headlessClaudeArgs(
-      effort: effort,
-      model: model,
-      partial: partial,
+    // macOS has no setsid binary → perl's POSIX::setsid does the same.
+    final (exe, args) = sessionLeaderCommand(
+      headlessClaudeArgs(effort: effort, model: model, partial: partial),
+      hasSetsid: !Platform.isMacOS,
     );
     try {
       _proc = await Process.start(
-        'setsid',
+        exe,
         args,
         workingDirectory: cwd,
         includeParentEnvironment: false,

@@ -137,6 +137,23 @@ void main() {
     });
   });
 
+  group('sessionLeaderCommand', () {
+    test('Linux: setsid wraps the claude args unchanged', () {
+      final (exe, args) =
+          sessionLeaderCommand(['claude', '-p'], hasSetsid: true);
+      expect(exe, 'setsid');
+      expect(args, ['claude', '-p']);
+    });
+    test('macOS: perl POSIX::setsid then exec, claude args last', () {
+      final (exe, args) =
+          sessionLeaderCommand(['claude', '-p', '--verbose'], hasSetsid: false);
+      expect(exe, '/usr/bin/perl');
+      expect(args.first, '-e');
+      expect(args[1], kPerlSetsid);
+      expect(args.sublist(2), ['claude', '-p', '--verbose']);
+    });
+  });
+
   test('the headless opening turn only reads the effort', () {
     expect(kHeadlessInitTurn, '/effort current');
   });

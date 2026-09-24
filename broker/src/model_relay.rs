@@ -1,10 +1,8 @@
 //! Phase C (2026-09-04): controller → worker MODEL inheritance + live propagation.
 //!
 //! Operator directive: workers inherit whatever model the controller is set to,
-//! checked at spawn, and follow it if the controller's model changes. (Effort is
-//! separate — fixed per pane by the term's launch `--effort <level>` flag,
-//! default xhigh via `OBSERVER_TERM_EFFORT`, and never relayed; only the model
-//! is sourced from the controller here.)
+//! checked at spawn, and follow it if the controller's model changes. (Effort
+//! follows the controller the same way, in [`crate::effort_relay`].)
 //!
 //! The controller is a pty pane whose status line the broker already holds as
 //! plain text (`PaneState::screen_text`). Its live model appears there as a
@@ -73,7 +71,7 @@ pub fn extract_model_from_screen(screen: &str) -> Option<String> {
 /// ("Opus 4.8" / "claude-opus-4-8"); else `None`. Strict WHOLE-field match so the
 /// banner's embedded "…Opus 4.8 with xhigh effort" and a `/model` confirmation's
 /// "Set model to `Opus 4.8`" (neither a standalone ` · ` field) never match.
-fn model_display(field: &str) -> Option<String> {
+pub(crate) fn model_display(field: &str) -> Option<String> {
     // Model-id form: `claude-<family>-…`. Require a KNOWN family after the prefix
     // — NOT any `claude-*` token — so a ` · `-delimited field that merely starts
     // with "claude-" (a git branch like `claude-fix-x`, or a bare cwd basename
@@ -128,7 +126,7 @@ fn model_display(field: &str) -> Option<String> {
 /// user-active / paused / mid-work panes. A redundant `/model M` to a worker the
 /// spawn already seeded with M is a harmless $0 no-op confirm, and it closes the
 /// spawn-vs-change race where a worker could otherwise be stranded on a stale
-/// model. Effort is never touched here (fixed at the launch `--effort` level).
+/// model. Effort is relayed separately (`effort_relay`).
 pub async fn run_model_relay(state: AppState) {
     let mut ticker = tokio::time::interval(Duration::from_secs(POLL_INTERVAL_SECS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

@@ -204,9 +204,9 @@ bool _headlessEnabled() {
 /// NO `--effort` flag (session/account default). Set by the repo-root `.env`
 /// lever `OBSERVER_TERM_EFFORT` (default `xhigh`; see [resolveSpawnEffort] in
 /// src/effort.dart for the accepted values and the legacy
-/// `OBSERVER_TERM_ULTRACODE=0` back-compat). Effort is a FIXED launch property:
-/// no session-mode effort is injected on top of it, and it is never relayed
-/// live (only the model follows the controller — broker `model_relay.rs`).
+/// `OBSERVER_TERM_ULTRACODE=0` back-compat), or — for a broker-spawned worker —
+/// the XO's level seeded at spawn. A worker then follows later XO changes via
+/// SetEffortCmd (broker `effort_relay.rs`).
 ///
 /// Resolved once per process (a top-level final is lazily initialised on first
 /// read): the env cannot change under a running process, and resolving once
@@ -309,7 +309,8 @@ Future<void> spawnAnotherTerm(
     String? cwd,
     String? label,
     bool hidden = false,
-    String? model}) async {
+    String? model,
+    String? effort}) async {
   try {
     // Always start from a clean copy of the env with the routing flags stripped
     // (`environment` merges over the parent by default, so we must pass the full
@@ -322,7 +323,8 @@ Future<void> spawnAnotherTerm(
       ..remove('OBSERVER_TERM_SPAWN_CWD')
       ..remove('OBSERVER_TERM_SPAWN_LABEL')
       ..remove('OBSERVER_TERM_SPAWN_HIDDEN')
-      ..remove('OBSERVER_TERM_SPAWN_MODEL');
+      ..remove('OBSERVER_TERM_SPAWN_MODEL')
+      ..remove(kSpawnSeedEffortEnvVar);
     // B3: a broker-commanded spawn seeds the child to boot straight into the
     // requested pane (bypassing the launch screen). B5: hidden starts it with
     // its window ordered out.
@@ -338,6 +340,11 @@ Future<void> spawnAnotherTerm(
       // Phase C: pass the controller's model down so the new worker inherits it.
       if (model != null && model.trim().isNotEmpty) {
         env['OBSERVER_TERM_SPAWN_MODEL'] = model;
+      }
+      // …and the controller's current effort level, so it launches at it
+      // (resolveSpawnEffort prefers a valid seed over OBSERVER_TERM_EFFORT).
+      if (effort != null && effort.trim().isNotEmpty) {
+        env[kSpawnSeedEffortEnvVar] = effort.trim();
       }
     }
     await Process.start(
@@ -1046,6 +1053,16 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _busModel.setSelfPaneId(broker.paneId);
     _initDockingApi(token);
     _busModel.setLink(broker.currentState);
+    // B5: report this worker's window visibility NOW. register() opens the WS
+    // and emits its first `connected` event before the state listener below is
+    // attached (a broadcast stream drops it), so the on-connect re-assert never
+    // runs for the FIRST connection — and the launch-hide report fired from the
+    // first frame is dropped whenever registration hadn't finished yet. That left
+    // hidden workers listed as visible in the roster, intermittently. The WS sink
+    // buffers this until the socket is open.
+    if (widget.role == Role.worker) {
+      broker.reportVisibility(_windowVisible);
+    }
     // Controller: poll the slot table so the sidebar shows empty slots greyed
     // (a low-frequency Timer, not a repaint-driving AnimationController — per the
     // NOSTROMO-LINK render-leak rule).
@@ -1136,11 +1153,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // (STARTING / "awaiting first turn") immediately.
     final model = TranscriptModel();
     if (mounted) setState(() => _transcript = model);
-    // EFFORT — a FIXED launch property, set ONLY by the `--effort <level>` spawn
-    // flag (the OBSERVER_TERM_EFFORT level, default xhigh — see _spawnEffort).
-    // Effort is NOT inherited/changeable like the model, and no session-mode
-    // effort is injected on top of it. null = pass no flag (session/account
-    // default), shown as "default" in the transcript header.
+    // EFFORT — launched with `--effort <level>` (the XO's level seeded at spawn,
+    // else OBSERVER_TERM_EFFORT, default xhigh — see _spawnEffort), then kept in
+    // step with the XO by SetEffortCmd. null = pass no flag (session/account
+    // default), shown as "default" in the transcript header until the opening
+    // `/effort current` reply reports the real level.
     final effortLevel = _spawnEffort();
     // C3 header identity — the controller's status-line fields the term knows:
     // login@host · folder · effort (branch resolved async below).
@@ -2047,15 +2064,15 @@ class _TerminalScreenState extends State<TerminalScreen> {
             cwd: msg.cwd,
             label: msg.label,
             hidden: msg.hidden,
-            model: msg.model);
+            model: msg.model,
+            effort: msg.effort);
       } else if (msg is SetVisibleCmd) {
         // B5: hide/show this window on broker command (pty stays alive).
         _applyWindowVisible(msg.visible);
       } else if (msg is SetModelCmd) {
         // Phase C: the controller changed model → follow it. Resolve the display
         // to a /model arg; an unresolvable display is ignored (keep current
-        // model) rather than guessed. Effort is untouched: it is fixed at the
-        // launch --effort level (OBSERVER_TERM_EFFORT) and never relayed.
+        // model) rather than guessed. (Effort follows via SetEffortCmd.)
         final arg = resolveModelArg(msg.model);
         if (arg == null || arg.isEmpty) return;
         if (_headless != null) {
@@ -2069,6 +2086,30 @@ class _TerminalScreenState extends State<TerminalScreen> {
           // keystroke (a glued CR is unreliably treated as submit — same pattern
           // as the `/tui default` / bus injects).
           _pty!.write(Uint8List.fromList(utf8.encode('/model $arg')));
+          Future.delayed(const Duration(milliseconds: 150), () {
+            if (!mounted || _pty == null) return;
+            _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+          });
+        }
+      } else if (msg is SetEffortCmd) {
+        // The controller's effort changed → follow it (operator 2026-09-24).
+        // Workers only: the XO is the source, never a target. Only a standard
+        // --effort level is applied (the broker never relays ultracode).
+        if (widget.role == Role.controller) return;
+        final level = msg.effort.trim().toLowerCase();
+        if (!kValidSpawnEfforts.contains(level)) return;
+        if (_headless != null) {
+          // Headless: a free `/effort` stdin turn — session-only in stream-json
+          // mode (verified on claude 2.1.280: no settings.json write). Its reply
+          // ("Set effort level to …") updates the transcript header.
+          _headless!.sendTurn('/effort $level');
+          _transcript?.noteTurnSent('/effort $level');
+          return;
+        }
+        if (_pty != null) {
+          // Pty worker: inject the slash command, Enter as a separate keystroke
+          // (same pattern as /model). Claude's own status line shows the change.
+          _pty!.write(Uint8List.fromList(utf8.encode('/effort $level')));
           Future.delayed(const Duration(milliseconds: 150), () {
             if (!mounted || _pty == null) return;
             _pty!.write(Uint8List.fromList(utf8.encode('\r')));

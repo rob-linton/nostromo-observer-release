@@ -187,4 +187,57 @@ void main() {
       expect(r.level, isNull);
     });
   });
+
+  group('spawn seed (the XO\'s effort handed to a broker-spawned worker)', () {
+    test('a valid seed wins over OBSERVER_TERM_EFFORT', () {
+      final r = resolve(const {
+        'OBSERVER_TERM_SPAWN_EFFORT': 'medium',
+        'OBSERVER_TERM_EFFORT': 'high',
+      });
+      expect(r.level, 'medium');
+      expect(r.warnings, isEmpty);
+    });
+    test('every standard level is accepted as a seed', () {
+      for (final l in ['low', 'medium', 'high', 'xhigh', 'max']) {
+        expect(resolve({'OBSERVER_TERM_SPAWN_EFFORT': l}).level, l);
+      }
+      expect(resolve(const {'OBSERVER_TERM_SPAWN_EFFORT': ' MAX '}).level,
+          'max');
+    });
+    test('an invalid seed is ignored (ultracode, garbage, empty, off)', () {
+      for (final bad in ['ultracode', 'bogus', '', 'off']) {
+        final r = resolve({
+          'OBSERVER_TERM_SPAWN_EFFORT': bad,
+          'OBSERVER_TERM_EFFORT': 'high',
+        });
+        expect(r.level, 'high', reason: 'seed "$bad" must fall through');
+      }
+      // …and with no OBSERVER_TERM_EFFORT, falls to the default.
+      expect(resolve(const {'OBSERVER_TERM_SPAWN_EFFORT': 'ultracode'}).level,
+          kDefaultSpawnEffort);
+    });
+  });
+
+  group('effortFromResultText', () {
+    test('reads both of claude\'s /effort replies (real 2.1.280 text)', () {
+      expect(
+          effortFromResultText('Current effort level: xhigh (Deeper reasoning '
+              'than high, just below maximum (Fable 5, Opus 4.7+, Sonnet 5))'),
+          'xhigh');
+      expect(
+          effortFromResultText('Set effort level to high (this session only): '
+              'Comprehensive implementation'),
+          'high');
+      expect(
+          effortFromResultText('Set effort level to ultracode (this session '
+              'only): xhigh + dynamic workflow orchestration'),
+          'ultracode');
+    });
+    test('anything else is null', () {
+      expect(effortFromResultText('Set model to Opus 4.8'), isNull);
+      expect(effortFromResultText('Set effort level to bogus'), isNull);
+      expect(effortFromResultText('the effort level to high is fine'), isNull);
+      expect(effortFromResultText(''), isNull);
+    });
+  });
 }

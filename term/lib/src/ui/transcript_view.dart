@@ -14,6 +14,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../effort.dart';
 import '../headless_worker.dart';
 import 'mono_font.dart';
 
@@ -152,6 +153,11 @@ class TranscriptModel extends ChangeNotifier {
         }
         turns += 1;
         totalCostUsd += costUsd;
+        // The header's effort tracks the worker's REAL level: the reply to the
+        // opening `/effort current` turn, and to every `/effort <level>` the
+        // controller relays ("Set effort level to …").
+        final reported = result == null ? null : effortFromResultText(result);
+        if (reported != null) effort = reported;
         state = isError ? WorkerState.error : WorkerState.idle;
         // Context ≈ the last turn's input tokens (incl. cached), which is the
         // whole conversation fed to the model.

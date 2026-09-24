@@ -939,7 +939,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Spawn a worker on demand into an allocated slot: the broker asks the resident controller term to fork a new detached worker window that boots straight into `cwd` with `label`. The new worker inherits the controller's CURRENT model at spawn; its effort is fixed at the term's launch `--effort` level (default xhigh, repo-root .env OBSERVER_TERM_EFFORT) and is never relayed; when headless mode is enabled it comes up as a Phase C stream-json worker. `cwd` MUST be an allocated slot (list_slots) when slots are configured. Refuses if no controller term is running (the launcher) or a live worker already occupies that slot. Returns {ok, cwd, label} or {ok:false, error}."
+        description = "Spawn a worker on demand into an allocated slot: the broker asks the resident controller term to fork a new detached worker window that boots straight into `cwd` with `label`. The new worker inherits the controller's CURRENT model and effort level at spawn, and follows later changes to either (effort: any standard level; ultracode is not relayed); when headless mode is enabled it comes up as a Phase C stream-json worker. `cwd` MUST be an allocated slot (list_slots) when slots are configured. Refuses if no controller term is running (the launcher) or a live worker already occupies that slot. Returns {ok, cwd, label} or {ok:false, error}."
     )]
     async fn spawn_worker(
         &self,
@@ -1114,9 +1114,9 @@ impl ServerHandler for TermBroker {
                  by scraping read_screen (which returns its rendered event transcript); \
                  send_input is a stdin TURN that auto-submits (no send_control(enter)); \
                  send_control C-c is SIGINT (interrupt turn, keep session). A headless \
-                 worker inherits the controller's model at spawn and follows a live \
-                 model change; its effort is fixed at the launch `--effort` level \
-                 (default xhigh, OBSERVER_TERM_EFFORT) and is never relayed.",
+                 worker inherits the controller's model and effort at spawn and \
+                 follows a live change to either (effort: the standard levels; \
+                 ultracode is not relayed).",
             )
     }
 }

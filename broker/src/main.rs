@@ -15,6 +15,7 @@ mod identity;
 mod inbox;
 mod layout;
 mod mcp;
+mod effort_relay;
 mod model_relay;
 mod pairing;
 mod questions;
@@ -176,11 +177,16 @@ async fn async_main() -> anyhow::Result<()> {
     // Background task (Phase C): watch the controller's model and propagate a
     // change to every worker term (workers inherit at spawn; this follows a live
     // `/model` in the controller). Cheap — a string scan over the screen text the
-    // broker already holds. Effort is not propagated — each pane's effort is
-    // fixed by the term's launch `--effort <level>` flag (default xhigh).
+    // broker already holds.
     let model_state = state.clone();
     tokio::spawn(async move {
         model_relay::run_model_relay(model_state).await;
+    });
+    // Background task: the same for the controller's EFFORT level — a live
+    // `/effort` in the XO propagates to every worker (ultracode excepted).
+    let effort_state = state.clone();
+    tokio::spawn(async move {
+        effort_relay::run_effort_relay(effort_state).await;
     });
 
     // Background task (H16): the 20 s Fleet-Inbox Slack timer — posts asks/acks,

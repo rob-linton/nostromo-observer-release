@@ -161,11 +161,14 @@ pub enum ServerToTerm {
         /// "Opus 4.8"), extracted from the controller's status line at spawn so
         /// the new worker inherits it (`--model`, after the term resolves the
         /// display → arg). Empty = unknown → the worker uses the account default.
-        /// Effort is NOT carried here — the worker term fixes it itself at launch
-        /// with `--effort <level>` (default xhigh; repo-root `.env`
-        /// `OBSERVER_TERM_EFFORT`).
         #[serde(default)]
         model: String,
+        /// The controller's current EFFORT level (e.g. "xhigh"), read from its
+        /// screen at spawn so the new worker launches at it (`--effort`). Empty =
+        /// unknown or not relayable (ultracode) → the worker term uses its own
+        /// default (`OBSERVER_TERM_EFFORT`, default xhigh).
+        #[serde(default)]
+        effort: String,
     },
     /// B3: ask THIS pane's term to shut itself down (graceful close of its pty +
     /// window). Sent down the TARGET pane's OWN channel. NOT a pty injection —
@@ -183,10 +186,17 @@ pub enum ServerToTerm {
     /// "Opus 4.8"); the worker term resolves it to a `/model` arg and applies it
     /// via a (free) `/model` turn. NOT a pty injection semantically — for a
     /// headless worker it's a stdin turn; for a pty worker the term injects the
-    /// `/model` slash command. Only the model changes this way; effort stays
-    /// fixed at the worker's launch `--effort` level (default xhigh).
+    /// `/model` slash command. (Effort follows via [`ServerToTerm::SetEffort`].)
     SetModel {
         model: String,
+    },
+    /// Change THIS worker's reasoning effort LIVE to follow the controller's
+    /// (operator directive 2026-09-24). Sent down the target worker's own
+    /// channel by `effort_relay`. `effort` is a standard `--effort` level
+    /// (low|medium|high|xhigh|max — never ultracode); the term applies it with a
+    /// free `/effort <level>` turn (headless) or inject (pty).
+    SetEffort {
+        effort: String,
     },
 }
 

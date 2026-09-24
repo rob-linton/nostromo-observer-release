@@ -12,7 +12,8 @@
 // the derived views + the session type); re-exporting it here would be an unused
 // import in this bin crate.
 pub use nostromo_headless::{
-    headless_model, headless_state, render_transcript, HeadlessEvent, HeadlessSession,
+    headless_effort, headless_model, headless_state, render_transcript, HeadlessEvent,
+    HeadlessSession,
 };
 
 /// C2b: build the read_screen transcript for a headless pane — gather the raw
@@ -41,6 +42,21 @@ pub async fn headless_model_from_pane(
     let text = String::from_utf8_lossy(&joined);
     let lines: Vec<&str> = text.split('\n').collect();
     headless_model(&lines)
+}
+
+/// The EFFORT a headless pane last reported (its newest `/effort` result — the
+/// opening `/effort current` turn reports the launch level). `None` until one
+/// has completed.
+pub async fn headless_effort_from_pane(
+    pane: &std::sync::Arc<crate::registry::PaneState>,
+) -> Option<String> {
+    let joined: Vec<u8> = {
+        let ring = pane.ring_raw.lock().await;
+        ring.iter().flat_map(|b| b.as_ref().iter().copied()).collect()
+    };
+    let text = String::from_utf8_lossy(&joined);
+    let lines: Vec<&str> = text.split('\n').collect();
+    headless_effort(&lines)
 }
 
 /// C-T: the [`headless_state`] of a pane, read from the NDJSON ring the term

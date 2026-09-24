@@ -101,17 +101,29 @@ class SpawnWorkerCmd extends BrokerInbound {
   /// worker with — inherited at spawn. Empty = account default. The receiving
   /// term resolves the display to a `/model` arg (`resolveModelArg`).
   final String model;
-  SpawnWorkerCmd(this.role, this.cwd, this.label, this.hidden, this.model);
+
+  /// The controller's current EFFORT level (e.g. "xhigh") to launch the new
+  /// worker at. Empty = unknown / not relayable → the worker's own default.
+  final String effort;
+  SpawnWorkerCmd(this.role, this.cwd, this.label, this.hidden, this.model,
+      [this.effort = '']);
 }
 
 /// Phase C: change THIS worker's model live to follow the controller's model.
 /// `model` is the controller's display (e.g. "Opus 4.8"); the term resolves and
-/// applies it (headless: a `/model` turn; pty: a `/model` inject). Effort is not
-/// carried this way — it is fixed at each pane's launch `--effort` level
-/// (OBSERVER_TERM_EFFORT, default xhigh) and never relayed.
+/// applies it (headless: a `/model` turn; pty: a `/model` inject).
 class SetModelCmd extends BrokerInbound {
   final String model;
   SetModelCmd(this.model);
+}
+
+/// Change THIS worker's reasoning effort live to follow the controller's
+/// (operator 2026-09-24). `effort` is a standard `--effort` level; the term
+/// applies it with a free `/effort <level>` (headless: a stdin turn; pty: an
+/// inject). Ultracode is never sent (the broker doesn't relay it).
+class SetEffortCmd extends BrokerInbound {
+  final String effort;
+  SetEffortCmd(this.effort);
 }
 
 /// B3: the broker asks THIS pane's term to shut itself down (pty + window).
@@ -552,6 +564,7 @@ class BrokerClient {
             (msg['label'] as String?) ?? '',
             (msg['hidden'] as bool?) ?? false,
             (msg['model'] as String?) ?? '',
+            (msg['effort'] as String?) ?? '',
           ));
           break;
         case 'kill':
@@ -562,6 +575,9 @@ class BrokerClient {
           break;
         case 'set_model':
           _inbound.add(SetModelCmd((msg['model'] as String?) ?? ''));
+          break;
+        case 'set_effort':
+          _inbound.add(SetEffortCmd((msg['effort'] as String?) ?? ''));
           break;
         case 'query_geometry':
           _inbound.add(QueryGeometryCmd((msg['req_id'] as num?)?.toInt() ?? 0));

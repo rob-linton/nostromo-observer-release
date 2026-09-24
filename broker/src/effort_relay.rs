@@ -1,0 +1,433 @@
+//! Controller → worker EFFORT propagation (operator directive 2026-09-24):
+//! "pass the effort level set in the XO through to the worker terms
+//! automatically — if it changes in the XO it changes in the workers to match".
+//!
+//! The effort twin of [`crate::model_relay`], with one difference: it compares
+//! against each worker's OBSERVED effort, so a worker already at the XO's level
+//! (every pane launches at `--effort xhigh`) is never sent a redundant turn.
+//!
+//! Where the XO's effort is read from: its plain-text screen, which the broker
+//! already holds. Claude Code shows the level in four places, none reliable on
+//! its own — a mode-line badge (`◉ xhigh · /effort`, fades within seconds), the
+//! session banner (`… with max effort · Claude Max`, live but scrolls out), the
+//! `/effort` reply (`⎿  Set effort level to max …`, lingers in scrollback) and,
+//! on some setups, a custom status-line field. [`EffortTracker`] adopts a level
+//! only when one of these CHANGES between polls, and remembers it, so a faded
+//! badge or a stale line never flips the reading. See [`EffortSignals`].
+//!
+//! Where a worker's effort is read from: a headless worker's newest `/effort`
+//! result in its NDJSON (its opening `/effort current` turn reports the launch
+//! level); a pty worker's screen, parsed like the XO's.
+//!
+//! Only the five `--effort` levels are relayed. `ultracode` on the XO is NOT
+//! propagated (the fleet runs without ultracode, operator 2026-09-23 — every
+//! pane launches with `--settings '{"ultracode":false}'`); workers keep their
+//! current level while the XO is in ultracode.
+//!
+//! Two delivery paths, sharing this one source (as for the model):
+//!   - spawn-time seed: `spawn.rs` puts [`controller_effort`] in
+//!     `ServerToTerm::Spawn { effort }`, so a new worker launches at the XO's
+//!     level (`--effort`);
+//!   - live propagation: [`run_effort_relay`] polls every few seconds and sends
+//!     `ServerToTerm::SetEffort { effort }` to each worker not yet at it.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};
+use crate::state::AppState;
+
+/// Same cadence as the model relay: a cheap scan over text already held.
+const POLL_INTERVAL_SECS: u64 = 5;
+
+/// The levels that are propagated to workers (and seeded at spawn).
+const RELAYABLE: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Every level claude can report, `ultracode` included (recognised on screen so
+/// the XO's real state is read correctly, then deliberately not relayed).
+fn is_level(word: &str) -> bool {
+    nostromo_headless::EFFORT_LEVELS.contains(&word)
+}
+
+/// Whether `level` may be sent to a worker (a standard `--effort` level).
+pub fn relayable(level: &str) -> bool {
+    RELAYABLE.contains(&level)
+}
+
+/// The effort signals a Claude Code pty screen can carry, each read
+/// independently (newest occurrence for the ones that repeat). All strictly
+/// shaped so prose, tool output and typed commands never match:
+///   - `badge`: the mode-line callout `<glyph> <level> · /effort`
+///     (`◉ xhigh · /effort`). Shown at startup and right after a change, then
+///     it fades within seconds.
+///   - `banner`: the session header `<Model> with <level> effort · …`
+///     (`Opus 5.5 (1M context) with max effort · Claude Max`). Re-renders with
+///     the CURRENT level, but scrolls out of the shipped window eventually.
+///   - `confirm`: claude's reply to an `/effort` command —
+///     `⎿  Set effort level to <level> (…)` or `⎿  Current effort level: <level>`
+///     — accepted only directly under the typed `❯ /effort …` echo line.
+///   - `status`: a custom status line printing the effort as the field right
+///     after the model (`… · Opus 4.8 · xhigh /rc`).
+///
+/// (Formats captured live from claude 2.1.280 on 2026-09-24.)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EffortSignals {
+    pub badge: Option<String>,
+    pub banner: Option<String>,
+    pub confirm: Option<String>,
+    pub status: Option<String>,
+}
+
+fn level_word(s: &str) -> Option<String> {
+    let w: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    is_level(&w).then_some(w)
+}
+
+fn badge_on(line: &str) -> Option<String> {
+    let idx = line.find(" · /effort")?;
+    let word = line[..idx].split_whitespace().last()?;
+    is_level(word).then(|| word.to_string())
+}
+
+fn banner_on(line: &str) -> Option<String> {
+    let i = line.find(" effort · ")?;
+    let prefix = &line[..i];
+    let j = prefix.rfind(" with ")?;
+    let level = level_word(&prefix[j + 6..])?;
+    if level.len() != prefix[j + 6..].len() {
+        return None; // extra text between "with" and "effort"
+    }
+    // The text before " with " must END in a model display ("Opus 4.8" or
+    // "Opus 5.5 (1M context)"), after any banner art.
+    let toks: Vec<&str> = prefix[..j].split_whitespace().collect();
+    let ends_in_model = [2usize, 4].iter().any(|&n| {
+        toks.len() >= n
+            && crate::model_relay::model_display(&toks[toks.len() - n..].join(" ")).is_some()
+    });
+    ends_in_model.then_some(level)
+}
+
+fn confirm_on(line: &str, prev_nonempty: Option<&str>) -> Option<String> {
+    let t = line.trim_start();
+    let rest = t.strip_prefix('⎿')?.trim_start();
+    let rest = rest
+        .strip_prefix("Set effort level to ")
+        .or_else(|| rest.strip_prefix("Current effort level: "))?;
+    let level = level_word(rest)?;
+    // Must be the reply to a typed `/effort` — the line above is its echo.
+    let echo = prev_nonempty?.trim_start().strip_prefix('❯')?.trim_start();
+    echo.starts_with("/effort").then_some(level)
+}
+
+fn status_on(line: &str) -> Option<String> {
+    if !line.contains(" · ") {
+        return None;
+    }
+    let fields: Vec<&str> = line.split(" · ").collect();
+    fields.windows(2).find_map(|pair| {
+        crate::model_relay::model_display(pair[0].trim())?;
+        let word = pair[1].split_whitespace().next()?;
+        is_level(word).then(|| word.to_string())
+    })
+}
+
+/// Read every effort signal on a screen (see [`EffortSignals`]).
+pub fn effort_signals(screen: &str) -> EffortSignals {
+    let lines: Vec<&str> = screen.lines().collect();
+    let mut s = EffortSignals::default();
+    // Bottom-up: the newest occurrence of each signal wins.
+    for (i, line) in lines.iter().enumerate().rev() {
+        if s.badge.is_none() {
+            s.badge = badge_on(line);
+        }
+        if s.banner.is_none() {
+            s.banner = banner_on(line);
+        }
+        if s.confirm.is_none() {
+            let prev = lines[..i]
+                .iter()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .copied();
+            s.confirm = confirm_on(line, prev);
+        }
+        if s.status.is_none() {
+            s.status = status_on(line);
+        }
+    }
+    s
+}
+
+/// A one-shot best reading of a screen's effort (badge > banner > confirm >
+/// status). Used for pty WORKERS; the controller goes through
+/// [`EffortTracker`], which also handles stale lines.
+pub fn extract_effort_from_screen(screen: &str) -> Option<String> {
+    let s = effort_signals(screen);
+    s.badge.or(s.banner).or(s.confirm).or(s.status)
+}
+
+/// Tracks the CONTROLLER's effort across polls. A signal is adopted only when it
+/// CHANGES (appears, or shows a different level) — so a confirmation line that
+/// lingers in scrollback can never override a newer change seen on the badge or
+/// banner, and a fading badge or a banner scrolling out changes nothing. The
+/// last adopted level is kept while no signal changes. When several change in
+/// one poll the priority is badge > banner > confirm > status.
+#[derive(Debug, Default)]
+pub struct EffortTracker {
+    prev: EffortSignals,
+    current: Option<String>,
+}
+
+impl EffortTracker {
+    pub fn observe(&mut self, screen: &str) -> Option<String> {
+        let s = effort_signals(screen);
+        let pairs = [
+            (&s.badge, &self.prev.badge),
+            (&s.banner, &self.prev.banner),
+            (&s.confirm, &self.prev.confirm),
+            (&s.status, &self.prev.status),
+        ];
+        if let Some((new, _)) = pairs.iter().find(|(new, old)| new.is_some() && new != old) {
+            self.current = (*new).clone();
+        }
+        self.prev = s;
+        self.current.clone()
+    }
+}
+
+/// The controller's effort as last adopted by the relay's [`EffortTracker`]
+/// (shared with the spawn seed). `None` until the relay has read one.
+static CONTROLLER_EFFORT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_controller_effort(v: Option<String>) {
+    if let Ok(mut g) = CONTROLLER_EFFORT.lock() {
+        *g = v;
+    }
+}
+
+/// The ACTIVE controller's current effort: the relay's tracked value, else a
+/// one-shot read of its screen. `None` if neither shows one yet.
+pub async fn controller_effort(state: &AppState) -> Option<String> {
+    if let Some(v) = CONTROLLER_EFFORT.lock().ok().and_then(|g| g.clone()) {
+        return Some(v);
+    }
+    let ctrl = state.registry.active_controller()?;
+    let screen = ctrl.screen_text.lock().await.clone();
+    extract_effort_from_screen(&screen)
+}
+
+/// The controller's effort IF it may be seeded into a new worker at spawn
+/// (a standard level; not ultracode). Empty string otherwise.
+pub async fn controller_effort_for_spawn(state: &AppState) -> String {
+    controller_effort(state)
+        .await
+        .filter(|e| relayable(e))
+        .unwrap_or_default()
+}
+
+/// A worker's effort as observed by the broker (see module doc).
+enum Observed {
+    /// The worker reports this level.
+    Level(String),
+    /// No level visible, and the worker is settled — safe to send one.
+    Unknown,
+    /// A headless worker whose opening `/effort current` hasn't replied yet (or
+    /// that is mid-turn with no level on record): wait for it rather than send
+    /// a redundant `/effort` that would only queue behind the running turn.
+    NotYet,
+}
+
+async fn worker_effort(pane: &Arc<PaneState>) -> Observed {
+    if pane.headless.load(Ordering::Relaxed) {
+        if let Some(l) = crate::headless::headless_effort_from_pane(pane).await {
+            return Observed::Level(l);
+        }
+        match crate::headless::headless_state_from_pane(pane)
+            .await
+            .as_str()
+        {
+            "starting" | "working" => Observed::NotYet,
+            _ => Observed::Unknown,
+        }
+    } else {
+        let screen = pane.screen_text.lock().await.clone();
+        extract_effort_from_screen(&screen).map_or(Observed::Unknown, Observed::Level)
+    }
+}
+
+/// Background task: keep every worker's effort RECONCILED with the XO's. Each
+/// tick, for the XO's current level E (a relayable one): skip a worker already
+/// sent E, record-and-skip one already OBSERVED at E, and otherwise send
+/// `SetEffort(E)` through the same send-guards as every other injection (a
+/// paused / user-active / not-ready worker is retried on a later tick). Like
+/// the model relay, E is sent once per worker per change: a worker whose
+/// operator later sets its effort by hand keeps that until the XO changes again.
+pub async fn run_effort_relay(state: AppState) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(POLL_INTERVAL_SECS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first fire.
+    ticker.tick().await;
+    // pane_id → the effort we've sent to (or observed on) that worker.
+    let mut synced: HashMap<PaneId, String> = HashMap::new();
+    let mut tracker = EffortTracker::default();
+    let mut tracked_ctrl: Option<PaneId> = None;
+    loop {
+        ticker.tick().await;
+        let Some(ctrl) = state.registry.active_controller() else {
+            continue;
+        };
+        if tracked_ctrl != Some(ctrl.pane_id) {
+            // A different controller: start tracking it from scratch.
+            tracker = EffortTracker::default();
+            tracked_ctrl = Some(ctrl.pane_id);
+            set_controller_effort(None);
+        }
+        let screen = ctrl.screen_text.lock().await.clone();
+        let observed = tracker.observe(&screen);
+        set_controller_effort(observed.clone());
+        // No readable XO effort, or ultracode (not relayed) → leave workers as-is.
+        let Some(target) = observed else {
+            continue;
+        };
+        if !relayable(&target) {
+            continue;
+        }
+        let workers = state.registry.list_with_role(Some(Role::Worker));
+        let live: HashSet<PaneId> = workers.iter().map(|w| w.pane_id).collect();
+        synced.retain(|id, _| live.contains(id));
+        for w in workers {
+            if synced.get(&w.pane_id).map(String::as_str) == Some(target.as_str()) {
+                continue;
+            }
+            match worker_effort(&w).await {
+                Observed::Level(l) if l == target => {
+                    synced.insert(w.pane_id, target.clone());
+                    continue; // already there (e.g. its launch --effort) — no turn
+                }
+                Observed::NotYet => continue, // re-check next tick
+                _ => {}
+            }
+            if check_send_guards(&state.registry, &w, None, false, None).is_err() {
+                continue; // retried next tick
+            }
+            if w.try_send(ServerToTerm::SetEffort {
+                effort: target.clone(),
+            })
+            .is_ok()
+            {
+                synced.insert(w.pane_id, target.clone());
+                tracing::info!(
+                    "effort-relay: set worker {} to controller effort '{target}'",
+                    w.pane_id
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Real screen lines captured from claude 2.1.280 on 2026-09-23/24.
+    const BADGE_XHIGH: &str =
+        "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent      ◉ xhigh · /effort";
+    const BADGE_MAX: &str = "                                                   ◈ max · /effort";
+    const BANNER_MAX: &str = "           Opus 5.5 (1M context) with max effort · Claude Max";
+    const BANNER_OLD: &str = "▝▜██████▀  Opus 4.8 with xhigh effort · Claude Max";
+    const STATUS: &str = "  operator2@reviewnode:~/src/nostromo-observer · nostromo-v3-phase-c · Opus 4.8 · xhigh /rc";
+    const MODE_NO_BADGE: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle)       /rc";
+
+    fn confirm(level: &str) -> String {
+        format!("❯ /effort {level}\n  ⎿  Set effort level to {level} (this session only): …")
+    }
+
+    #[test]
+    fn reads_each_signal_shape() {
+        assert_eq!(effort_signals(BADGE_XHIGH).badge.as_deref(), Some("xhigh"));
+        assert_eq!(effort_signals(BADGE_MAX).badge.as_deref(), Some("max"));
+        assert_eq!(effort_signals(BANNER_MAX).banner.as_deref(), Some("max"));
+        assert_eq!(effort_signals(BANNER_OLD).banner.as_deref(), Some("xhigh"));
+        assert_eq!(effort_signals(STATUS).status.as_deref(), Some("xhigh"));
+        assert_eq!(
+            effort_signals(&confirm("high")).confirm.as_deref(),
+            Some("high")
+        );
+        let current = "❯ /effort current\n  ⎿  Current effort level: medium (…)";
+        assert_eq!(effort_signals(current).confirm.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn prose_tool_output_and_typed_text_never_match() {
+        for s in [
+            "❯ /effort high",                                           // typed, not confirmed
+            "  ⎿  Set effort level to high (this session only)",        // no /effort echo above
+            "❯ grep -rn effort docs\n  ⎿  Set effort level to max (…)", // tool output
+            "⏺ I'll proceed with high effort · then report back",       // prose
+            "the effort was high · but not a badge",
+            "branch · high · Opus 4.8", // level BEFORE the model, not after
+            MODE_NO_BADGE,
+        ] {
+            assert_eq!(effort_signals(s), EffortSignals::default(), "matched: {s}");
+        }
+    }
+
+    #[test]
+    fn one_shot_reading_prefers_badge_then_banner_then_confirm_then_status() {
+        let s = format!("{BANNER_OLD}\n{}\n{STATUS}\n{BADGE_MAX}", confirm("low"));
+        assert_eq!(extract_effort_from_screen(&s).as_deref(), Some("max"));
+        let s = format!("{BANNER_MAX}\n{}\n{MODE_NO_BADGE}", confirm("low"));
+        assert_eq!(extract_effort_from_screen(&s).as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn tracker_follows_a_change_and_keeps_it_after_the_badge_fades() {
+        let mut t = EffortTracker::default();
+        // Startup: badge + banner at xhigh.
+        let s1 = format!("{BANNER_OLD}\n{BADGE_XHIGH}");
+        assert_eq!(t.observe(&s1).as_deref(), Some("xhigh"));
+        // Badge fades: still xhigh.
+        assert_eq!(t.observe(BANNER_OLD).as_deref(), Some("xhigh"));
+        // Operator runs /effort max: banner re-renders, reply + badge appear.
+        let s3 = format!("{BANNER_MAX}\n{}\n{BADGE_MAX}", confirm("max"));
+        assert_eq!(t.observe(&s3).as_deref(), Some("max"));
+        // Badge fades and the banner scrolls away: still max (remembered).
+        assert_eq!(t.observe(&confirm("max")).as_deref(), Some("max"));
+        assert_eq!(t.observe("").as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn a_stale_confirmation_never_overrides_a_newer_badge() {
+        let mut t = EffortTracker::default();
+        // /effort max earlier → reply lingers in scrollback.
+        assert_eq!(t.observe(&confirm("max")).as_deref(), Some("max"));
+        // Effort changed another way (e.g. the /model picker): badge shows high.
+        let s = format!("{}\n{MODE_NO_BADGE}\n  ● high · /effort", confirm("max"));
+        assert_eq!(t.observe(&s).as_deref(), Some("high"));
+        // Badge fades; the old max reply is still on screen but unchanged → high.
+        let s = format!("{}\n{MODE_NO_BADGE}", confirm("max"));
+        assert_eq!(t.observe(&s).as_deref(), Some("high"));
+        // A NEW /effort reply (different level) is adopted.
+        let s = format!("{}\n{}", confirm("max"), confirm("low"));
+        assert_eq!(t.observe(&s).as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn nothing_read_yet_is_none() {
+        let mut t = EffortTracker::default();
+        assert_eq!(t.observe(MODE_NO_BADGE), None);
+        assert_eq!(t.observe(""), None);
+    }
+
+    #[test]
+    fn ultracode_is_read_but_not_relayable() {
+        let s = "  ⏵⏵ bypass permissions on   ◉ ultracode · /effort";
+        assert_eq!(extract_effort_from_screen(s).as_deref(), Some("ultracode"));
+        assert!(!relayable("ultracode"));
+        for l in ["low", "medium", "high", "xhigh", "max"] {
+            assert!(relayable(l), "{l}");
+        }
+    }
+}

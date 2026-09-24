@@ -180,6 +180,41 @@ pub fn headless_model(ndjson_lines: &[&str]) -> Option<String> {
         })
 }
 
+/// The reasoning-effort levels claude reports for `/effort` (the five
+/// `--effort` values plus the session-only `ultracode` mode).
+pub const EFFORT_LEVELS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultracode"];
+
+/// The effort level named in the result text of an `/effort` slash-command
+/// turn: `Set effort level to xhigh (this session only): …` (a change) or
+/// `Current effort level: xhigh (…)` (the read-only `/effort current` the term
+/// sends as every headless worker's opening turn). `None` for any other text.
+pub fn effort_from_result_text(text: &str) -> Option<String> {
+    let t = text.trim_start();
+    let rest = t
+        .strip_prefix("Set effort level to ")
+        .or_else(|| t.strip_prefix("Current effort level: "))?;
+    let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    EFFORT_LEVELS.contains(&word.as_str()).then_some(word)
+}
+
+/// The effort level a headless session is running at, from the NEWEST `/effort`
+/// result in its NDJSON (see [`effort_from_result_text`]); ordinary model turns
+/// are skipped. `None` until an `/effort` turn has completed (or once it has
+/// scrolled out of a bounded ring).
+pub fn headless_effort(ndjson_lines: &[&str]) -> Option<String> {
+    ndjson_lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|v| parse_event(&v))
+        .find_map(|e| match e {
+            HeadlessEvent::Result { result: Some(r), .. } => effort_from_result_text(&r),
+            _ => None,
+        })
+}
+
 pub fn headless_state(ndjson_lines: &[&str]) -> &'static str {
     let events: Vec<HeadlessEvent> = ndjson_lines
         .iter()
@@ -573,6 +608,50 @@ mod tests {
         owned.extend(mk("Set model to Opus 4.8"));
         let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         assert_eq!(headless_state(&lines), "idle");
+    }
+
+    #[test]
+    fn effort_from_result_text_reads_both_effort_replies() {
+        // Real 2.1.280 result texts (captured 2026-09-23/24).
+        assert_eq!(
+            effort_from_result_text(
+                "Current effort level: xhigh (Deeper reasoning than high, just below maximum (Fable 5, Opus 4.7+, Sonnet 5))"
+            ),
+            Some("xhigh".into())
+        );
+        assert_eq!(
+            effort_from_result_text(
+                "Set effort level to high (this session only): Comprehensive implementation"
+            ),
+            Some("high".into())
+        );
+        assert_eq!(
+            effort_from_result_text(
+                "Set effort level to ultracode (this session only): xhigh + dynamic workflow orchestration"
+            ),
+            Some("ultracode".into())
+        );
+        assert_eq!(effort_from_result_text("Set model to Opus 4.8"), None);
+        assert_eq!(effort_from_result_text("Set effort level to bogus"), None);
+        assert_eq!(effort_from_result_text("done"), None);
+    }
+
+    #[test]
+    fn headless_effort_is_the_newest_effort_result_skipping_model_turns() {
+        let res = |m: &str| {
+            line(json!({"type":"result","is_error":false,"total_cost_usd":0.0,"result":m}))
+        };
+        let a = res("Current effort level: xhigh (…)");
+        let b = res("Set effort level to medium (this session only): …");
+        let c = res("here is the answer to your question");
+        assert_eq!(headless_effort(&[a.as_str()]), Some("xhigh".into()));
+        // newest effort result wins; a later ordinary model turn is skipped
+        assert_eq!(
+            headless_effort(&[a.as_str(), b.as_str(), c.as_str()]),
+            Some("medium".into())
+        );
+        assert_eq!(headless_effort(&[c.as_str()]), None);
+        assert_eq!(headless_effort(&[]), None);
     }
 
     // Golden captures from a REAL claude 2.1.259 turn (Phase C PoC), so the

@@ -60,12 +60,13 @@ pub async fn spawn_worker_impl(
         .unwrap_or(slot_label);
 
     // Phase C: seed the new worker with the controller's CURRENT model so it
-    // inherits it at spawn (empty = account default). Effort is not seeded — the
-    // worker term fixes it itself with the launch `--effort <level>` flag
-    // (default xhigh; repo-root `.env` `OBSERVER_TERM_EFFORT`).
+    // inherits it at spawn (empty = account default), and with its current
+    // EFFORT so it launches at the XO's level (empty = unknown/ultracode → the
+    // worker term's own default, `OBSERVER_TERM_EFFORT`, default xhigh).
     let model = crate::model_relay::controller_model_display(state)
         .await
         .unwrap_or_default();
+    let effort = crate::effort_relay::controller_effort_for_spawn(state).await;
 
     // The resident controller term is the launcher.
     let ctrl = state
@@ -78,6 +79,7 @@ pub async fn spawn_worker_impl(
         label: label.clone(),
         hidden,
         model,
+        effort,
     })
     .map_err(|e| format!("spawn: {e}"))?;
 
