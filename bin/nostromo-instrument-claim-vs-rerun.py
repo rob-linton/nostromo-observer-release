@@ -54,6 +54,27 @@ MECHANICAL DEFINITION (the choice this instrument makes)
                   link to anything)
               where norm() lowercases and strips a leading '#'/'pr'; two hex
               tokens match when one is a >=7-char prefix of the other.
+              AND (C3, adversary panel wf_0139ed28-138) when the claim text states a
+                  pass count ("22/22", "74 passed") and the receipt's recorded
+                  `output_tail` states one, the two share at least one value — a re-run
+                  that printed "21/21 passed" does not corroborate "census 22/22"
+                  (reported as COUNT-MISMATCH). Absent counts on either side, as before.
+    EXPIRED (C2, adversary panel wf_0139ed28-138) — claims are read over a bounded
+              LOOK-BACK (NOSTROMO_CLAIM_LOOKBACK_D, default 7 days), not only the
+              live window. A claim older than the window that is still uncorroborated
+              stays a FINDING, marked EXPIRED-UNCORROBORATED: before this an
+              uncorroborated claim cleared the block by ageing out. It leaves the
+              findings only when a measured receipt discharges it or a WAIVER covers it:
+              a row written by `nostromo-rerun-receipt.sh --waive --reason '<>= 40
+              chars>'` (waived: true), naming one of the claim's refs, stamped after it,
+              and not written by the claimant (by the XO / operator when the claimant is
+              unknown). A waiver is never a re-run; each one is printed on its own
+              WAIVED line and counted in the detail. When every claim is EXPIRED and
+              settled, the verdict stays VACUOUS (DRIED-UP), as at rest before C2.
+              The PRs of the look-back beyond the live window are read over REST
+              (`gh api repos/<o>/<r>/pulls`), never GraphQL, whose budget is shared
+              fleet-wide; an unresolved look-back PR claim has its CI read over REST
+              too (check runs + statuses on its head commit) before it is reported.
     FINDING — {ts, label, claim, corroborated: false} for every claim that is
               not corroborated.
     checked — the number of CLAIMS parsed (never rows scanned, never 1
@@ -84,6 +105,7 @@ THE RECEIPT LOG  (INPUT B) — <reports_dir>/instruments/reruns.jsonl
 
 ENV KNOBS
     NOSTROMO_CLAIM_WINDOW_H   claim window in hours            (default 24)
+    NOSTROMO_CLAIM_LOOKBACK_D look-back in days for EXPIRED claims (default 7, C2)
     NOSTROMO_RERUN_LOG        override the receipt log path    (default
                               <reports_dir>/instruments/reruns.jsonl)
     NOSTROMO_REPORTS_DIR      runtime dir holding the logs     (lib)
@@ -106,7 +128,7 @@ import subprocess
 import pathlib
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
 _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
@@ -654,6 +676,11 @@ def _receipt_quality(r: dict, code) -> str:
     """
     if str(r.get("written_by", "")).strip() != _MEASURED_BY:
         return "unmeasured"
+    # A WAIVER (C2, panel wf_0139ed28-138) is an explicit decision not to re-run a claim, written
+    # by `nostromo-rerun-receipt.sh --waive`. It is never a re-run and never green: it only stops
+    # an expired, uncorroborated claim from being reported, and is listed on its own line.
+    if r.get("waived") is True:
+        return "waived"
     if str(r.get("independence", "")).strip().lower() == "self" or _oracle_problem(r):
         return "unusable"
     # A RED-HALF receipt (`--expect red`, panel wf_16fc904b-e18 K6) re-ran the test on the
@@ -719,8 +746,46 @@ def _claim_kinds(c: dict) -> set:
 # claimant corroborating itself (panel wf_8b4b380d-fc0 C1).
 _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN = {"xo", "controller"}
 
+# --- C3 (adversary panel wf_0139ed28-138): a re-run must reproduce the COUNT the claim stated ----
+# ExampleOrg-deployment#209's body claimed "census 22/22"; the XO's measured re-run printed
+# "21/21 passed" with exit 0, and the gate discharged the claim, because exit 0 was the whole
+# verdict. A re-run that contradicts the claim's own numbers is not corroboration. So when the
+# claim text carries a pass count and the receipt's recorded output tail carries one, the two
+# must share at least one value; otherwise the receipt is reported as a count-mismatch and does
+# not discharge. Absent counts on either side, a receipt is judged as before.
+# A ratio N/M (N <= M, not part of a date or path) counts N passed; "N passed" / "N tests pass"
+# counts N. Any overlap between the two sets is agreement, so a PR body listing several suites
+# is not contradicted by a re-run of one of them.
+_RX_COUNT_RATIO = re.compile(r"(?<![\d/.:])(\d{1,6})\s*/\s*(\d{1,6})(?![\d/.:])")
+_RX_COUNT_PASSED = re.compile(
+    r"\b(\d{1,6})\s+(?:(?:unit|integration|e2e)\s+)?(?:tests?\s+|arms?\s+|checks?\s+|cases?\s+|gates?\s+)?"
+    r"pass(?:ed|es|ing)?\b", re.I)
 
-def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list):
+
+def _pass_counts(text) -> set:
+    """The pass counts a text states: N from each N/M ratio (N <= M, M > 0) and each 'N passed'."""
+    out = set()
+    s = str(text or "")
+    for m in _RX_COUNT_RATIO.finditer(s):
+        n, tot = int(m.group(1)), int(m.group(2))
+        if 0 < tot and n <= tot:
+            out.add(n)
+    for m in _RX_COUNT_PASSED.finditer(s):
+        out.add(int(m.group(1)))
+    return out
+
+
+def _count_mismatch(c: dict, r: dict):
+    """None when the claim and the receipt agree on a pass count (or either states none), else
+    (claimed counts, re-run counts)."""
+    claimed = _pass_counts(c.get("count_text") or c.get("text"))
+    rerun = _pass_counts((r.get("raw") or {}).get("output_tail"))
+    if claimed and rerun and not (claimed & rerun):
+        return sorted(claimed), sorted(rerun)
+    return None
+
+
+def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, count_mismatches=None):
     """Does the set of GREEN measured receipts clear claim `c`? -> (ok, kinds_covered).
 
     A receipt counts when it names one of the claim's refs, post-dates the claim, is not the
@@ -758,6 +823,14 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list):
                 "why": "re-run by the claimant — not a second observation",
             })
             continue
+        # C3: a re-run whose output states a different pass count than the claim did is no
+        # corroboration of it (claimed 22/22, re-run printed 21/21).
+        mm = _count_mismatch(c, r)
+        if mm is not None:
+            if count_mismatches is not None:
+                count_mismatches.append({"claim": c["label"], "claimed": mm[0], "rerun": mm[1],
+                                         "by": r.get("by"), "ts": (r.get("raw") or {}).get("ts")})
+            continue
         # KIND COVERAGE: this receipt clears only the kinds its re-run performed.
         covered |= _receipt_kinds(r["raw"])
         # An unparsed verdict names the command that produced it on its own line: an XO re-run whose
@@ -772,6 +845,31 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list):
             ok = True
             break
     return ok, covered
+
+
+MIN_WAIVER_REASON_CHARS = 40
+_WAIVER_WRITERS_WHEN_CLAIMANT_UNKNOWN = _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN | {"operator"}
+
+
+def _waiver_for(c: dict, waivers: list):
+    """The waiver row that covers claim `c`, or None. A waiver counts when it names one of the
+    claim's refs, post-dates the claim, gives a reason of >= MIN_WAIVER_REASON_CHARS, and is not
+    the claimant waiving itself (when the claimant is unknown, only the XO / operator may waive)."""
+    for w in waivers:
+        if not any(_ref_match(rr, c["refs"]) for rr in w["refs"]):
+            continue
+        if c["ts_dt"] is not None and (w["ts"] is None or w["ts"] < c["ts_dt"]):
+            continue
+        if len(str(w["raw"].get("reason") or "").strip()) < MIN_WAIVER_REASON_CHARS:
+            continue
+        by = w.get("by")
+        if c.get("claimant") is None:
+            if re.sub(r"[^a-z]", "", str(by or "").lower()) not in _WAIVER_WRITERS_WHEN_CLAIMANT_UNKNOWN:
+                continue
+        elif _same_actor(by, c.get("claimant")):
+            continue
+        return w
+    return None
 
 
 def _unusable_why(r: dict) -> str:
@@ -921,7 +1019,105 @@ def _also_audit_repos() -> list:
     return out
 
 
-def _pr_claims(now, window_h: float) -> tuple:
+def _fetch_prs(repo, now, window_h: float):
+    """-> (prs, error-or-None) for PRs merged in the live window (GraphQL, every field)."""
+    argv = _pr_fetch_argv(now, window_h, repo)
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    except Exception as e:  # noqa: BLE001 — any failure is reported, never swallowed
+        return None, f"gh unavailable: {e}"
+    if out.returncode != 0:
+        return None, f"gh exited {out.returncode}: {(out.stderr or '').strip()[:160]}"
+    try:
+        prs = json.loads(out.stdout or "[]")
+    except Exception as e:  # noqa: BLE001
+        return None, f"gh output unparseable: {e}"
+    if not isinstance(prs, list):
+        return None, f"merged-PR source is not a PR list ({type(prs).__name__})"
+    return prs, None
+
+
+# The C2 LOOK-BACK beyond the live window is read over REST, never GraphQL: the GraphQL budget is
+# shared fleet-wide and ran out on 2026-09-24 (a 7-day `gh pr list` with statusCheckRollup is a
+# costly GraphQL query), while the look-back needs only the PR list itself. REST lists closed PRs
+# by most recently updated; a PR merged inside the look-back was updated no earlier than its merge,
+# so paging stops at the first page whose last PR was updated before the look-back start.
+_REST_MAX_PAGES = 30
+
+
+def _gh_api_json(path: str, timeout: int = 60):
+    """-> (json, None) or (None, error) for one REST GET through `gh api`."""
+    try:
+        out = subprocess.run(["gh", "api", "-X", "GET", path], capture_output=True, text=True,
+                             timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        return None, f"gh unavailable: {e}"
+    if out.returncode != 0:
+        return None, f"gh api exited {out.returncode}: {(out.stderr or '').strip()[:160]}"
+    try:
+        return json.loads(out.stdout or "null"), None
+    except Exception as e:  # noqa: BLE001
+        return None, f"gh api output unparseable: {e}"
+
+
+def _fetch_prs_rest(slug: str, since, until):
+    """PRs of `slug` merged in [since, until), over REST, shaped like `gh pr list --json` rows
+    (no statusCheckRollup). -> (prs, error-or-None); a page cap reached before the look-back
+    start is reported as truncation."""
+    prs, last_updated = [], None
+    for page in range(1, _REST_MAX_PAGES + 1):
+        got, err = _gh_api_json(f"repos/{slug}/pulls?state=closed&sort=updated&direction=desc"
+                                f"&per_page=100&page={page}")
+        if err:
+            return None, err
+        if not isinstance(got, list):
+            return None, f"REST pulls list for {slug} is not a list"
+        if not got:
+            return prs, None
+        for p in got:
+            if not isinstance(p, dict):
+                continue
+            m = _aware(lib.parse_ts(p.get("merged_at")))
+            if m is None or not (since <= m < until):
+                continue
+            prs.append({"number": p.get("number"), "title": p.get("title") or "",
+                        "body": p.get("body") or "", "mergedAt": p.get("merged_at"),
+                        "mergeCommit": {"oid": p.get("merge_commit_sha") or ""},
+                        "headRefName": (p.get("head") or {}).get("ref") or "",
+                        "_head_sha": (p.get("head") or {}).get("sha") or ""})
+        last_updated = _aware(lib.parse_ts(got[-1].get("updated_at"))) if isinstance(got[-1], dict) else None
+        if last_updated is not None and last_updated < since:
+            return prs, None
+    return prs, (f"REST look-back for {slug} stopped at its {_REST_MAX_PAGES}-page cap before "
+                 f"reaching {since.isoformat()}: the look-back is TRUNCATED")
+
+
+def _late_ci_ok(c: dict):
+    """C2: a look-back PR claim is fetched without its CI rollup. Before such a claim is reported,
+    read that one PR's CI over REST (check runs + commit statuses on its head commit) and apply the
+    same kind-aware CI test as a live claim. -> True / False, or None when it cannot be read."""
+    if not c.get("rollup_unknown") or not c.get("repo") or not c.get("number"):
+        return None
+    if os.environ.get("NOSTROMO_I7_PR_JSON"):
+        return None   # hermetic fixture run: never reach the network
+    sha = c.get("head_sha")
+    if not sha:
+        pr, err = _gh_api_json(f"repos/{c['repo']}/pulls/{c['number']}")
+        sha = ((pr or {}).get("head") or {}).get("sha") if not err else None
+    if not sha:
+        return None
+    runs, err1 = _gh_api_json(f"repos/{c['repo']}/commits/{sha}/check-runs?per_page=100")
+    stat, err2 = _gh_api_json(f"repos/{c['repo']}/commits/{sha}/status")
+    if err1 or err2:
+        return None   # unknown CI is not CI-corroborated (fail closed)
+    rollup = [{"name": r.get("name"), "conclusion": str(r.get("conclusion") or r.get("status") or "").upper()}
+              for r in (runs or {}).get("check_runs") or [] if isinstance(r, dict)]
+    rollup += [{"context": s.get("context"), "state": str(s.get("state") or "").upper()}
+               for s in (stat or {}).get("statuses") or [] if isinstance(s, dict)]
+    return all(_ci_corroborated(rollup, _claim_kind(ph)) for ph in c.get("phrases") or [c["phrase"]])
+
+
+def _pr_claims(now, window_h: float, lookback_h=None) -> tuple:
     """INPUT A2 — merged PRs whose body asserts green.
 
     The decision log is an ORCHESTRATION record ("#371 merged", "left alone"): it
@@ -945,51 +1141,44 @@ def _pr_claims(now, window_h: float) -> tuple:
     _STATS["pr_excluded_other_plan"] = 0
     _STATS["pr_unparsed_verdict"] = 0
     _STATS["pr_admitted_by_title_cite"] = []
+    lookback_h = max(float(window_h), float(lookback_h or window_h))
     fixture = os.environ.get("NOSTROMO_I7_PR_JSON")
     if fixture:
         try:
             prs = json.loads(pathlib.Path(fixture).read_text())
         except Exception as e:  # noqa: BLE001
             return [], f"NOSTROMO_I7_PR_JSON unreadable at {fixture}: {e}"
-        claims, _ = _pr_claims_from(prs, now, window_h)
-        return claims, (_coverage_error(prs, now, window_h) or None)
-    argv = _pr_fetch_argv(now, window_h)
-    try:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-    except Exception as e:  # noqa: BLE001 — any failure is reported, never swallowed
-        return [], f"gh unavailable: {e}"
-    if out.returncode != 0:
-        return [], f"gh exited {out.returncode}: {(out.stderr or '').strip()[:160]}"
-    try:
-        prs = json.loads(out.stdout or "[]")
-    except Exception as e:  # noqa: BLE001
-        return [], f"gh output unparseable: {e}"
-    # A result that FILLS the limit without reaching back past the window start is TRUNCATED:
-    # say so, never let a clipped window read as "no more claims" (_coverage_error).
-    notes = []
-    if not isinstance(prs, list):
-        return [], f"merged-PR source is not a PR list ({type(prs).__name__})"
-    if _coverage_error(prs, now, window_h):
-        notes.append(_coverage_error(prs, now, window_h))
-    claims, _ = _pr_claims_from(prs, now, window_h)
-    # The plan's OTHER repos (floor-config also_audit_repos), each with its own allowlist.
-    for slug, tag, rx in _also_audit_repos():
-        try:
-            o2 = subprocess.run(_pr_fetch_argv(now, window_h, slug), capture_output=True,
-                                text=True, timeout=120)
-            if o2.returncode != 0:
-                notes.append(f"{slug}: gh exited {o2.returncode}: {(o2.stderr or '').strip()[:120]}")
-                continue
-            prs2 = json.loads(o2.stdout or "[]")
-        except Exception as e:  # noqa: BLE001 - reported, never swallowed
-            notes.append(f"{slug}: PR fetch failed: {e}")
+        claims, _ = _pr_claims_from(prs, now, lookback_h)
+        return claims, (_coverage_error(prs, now, lookback_h) or None)
+    # Two fetches per repo. The LIVE window over GraphQL with every field, exactly as before. The
+    # rest of the C2 LOOK-BACK over REST (_fetch_prs_rest), without CI: the GraphQL budget is shared
+    # fleet-wide and a 7-day statusCheckRollup query exhausted it on 2026-09-24; an expired claim
+    # needs its CI only if it is still unresolved, when _late_ci_ok reads that one PR's CI over REST.
+    # A clipped result in either range is reported as truncation, never read as "no more claims".
+    notes, claims = [], []
+    repos = [(EXEC_REPO, "", False)] + [(slug, tag, rx) for slug, tag, rx in _also_audit_repos()]
+    for slug, tag, rx in repos:
+        pre = f"{slug}: " if tag else ""
+        prs, err = _fetch_prs(slug, now, window_h)
+        if err:
+            if not tag:
+                return [], err          # the execution repo is the primary source: blind = error
+            notes.append(pre + err)
             continue
-        if not isinstance(prs2, list):
-            notes.append(f"{slug}: merged-PR source is not a PR list")
-            continue
-        if _coverage_error(prs2, now, window_h):
-            notes.append(f"{slug}: {_coverage_error(prs2, now, window_h)}")
-        more, _ = _pr_claims_from(prs2, now, window_h, include_rx=rx, repo_tag=tag)
+        if _coverage_error(prs, now, window_h):
+            notes.append(pre + _coverage_error(prs, now, window_h))
+        seen = {p.get("number") for p in prs if isinstance(p, dict)}
+        if lookback_h > window_h:
+            older, err = _fetch_prs_rest(slug, now - timedelta(hours=lookback_h),
+                                         now - timedelta(hours=window_h))
+            if err and older is None:
+                notes.append(f"{pre}look-back fetch: {err}")
+            else:
+                if err:
+                    notes.append(f"{pre}{err}")
+                prs = prs + [p for p in older if isinstance(p, dict) and p.get("number") not in seen]
+        more, _ = _pr_claims_from(prs, now, lookback_h, include_rx=(rx if tag else False),
+                                  repo_tag=tag, repo_slug=slug)
         claims.extend(more)
     return claims, ("; ".join(notes) or None)
 
@@ -1025,7 +1214,6 @@ _PR_FETCH_LIMIT = 1000
 
 
 def _pr_fetch_argv(now, window_h: float, repo: str = None) -> list:
-    from datetime import timedelta
     start = (now.astimezone(timezone.utc) - timedelta(hours=float(window_h) + 1.0))
     return ["gh", "pr", "list", "-R", repo or EXEC_REPO, "--state", "merged",
             "--search", "merged:>=" + start.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1033,7 +1221,8 @@ def _pr_fetch_argv(now, window_h: float, repo: str = None) -> list:
             "--json", "number,title,body,mergedAt,mergeCommit,headRefName,statusCheckRollup"]
 
 
-def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str = "") -> tuple:
+def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str = "",
+                    repo_slug: str = "") -> tuple:
     """Build claims from an already-parsed merged-PR list.
 
     Split out so the network path and the fixture path share ONE
@@ -1112,10 +1301,18 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
                 "claimant": _claimant_from_branch(pr.get("headRefName")),
                 "phrase": phrase,
                 "text": text[:400],
+                "count_text": text,   # the whole title + body, for the C3 count comparison
                 "refs": refs,
                 "ci_ok": not uncovered,
                 "kinds": sorted({_claim_kind(ph) for ph in phrases}),
                 "verdict_cmds": quoted_cmds,
+                # C2: a look-back PR was fetched without its rollup; _late_ci_ok fetches it only if
+                # the claim is otherwise still unresolved.
+                "rollup_unknown": "statusCheckRollup" not in pr,
+                "phrases": phrases,
+                "number": num,
+                "repo": repo_slug,
+                "head_sha": pr.get("_head_sha") or "",
             }
         )
     return claims, None
@@ -1178,6 +1375,15 @@ def main() -> None:
     window_h = lib.env_int("NOSTROMO_CLAIM_WINDOW_H", 24)
     if window_h <= 0:
         window_h = 24
+    # C2 (adversary panel wf_0139ed28-138, critical): a claim nobody re-ran used to leave the
+    # 24 h window and stop blocking, so the cheapest discharge was to wait. Claims are now read
+    # over a bounded LOOK-BACK (default 7 days); one older than the window that is still
+    # uncorroborated stays a finding (EXPIRED-UNCORROBORATED) until a measured receipt discharges
+    # it or an explicit waiver (`nostromo-rerun-receipt.sh --waive`) covers it.
+    lookback_d = lib.env_int("NOSTROMO_CLAIM_LOOKBACK_D", 7)
+    if lookback_d <= 0:
+        lookback_d = 7
+    lookback_h = max(float(window_h), lookback_d * 24.0)
 
     rerun_env = os.environ.get("NOSTROMO_RERUN_LOG")
     rerun_path = (
@@ -1198,7 +1404,7 @@ def main() -> None:
     # OLDER decision log touched inside the window, so yesterday's claims stay in view until
     # they are really out of it. The ts cutoff below still decides which rows count.
     if rows is not None:
-        for older in _older_claim_logs(reports, claim_log, window_h):
+        for older in _older_claim_logs(reports, claim_log, lookback_h):
             rows = (lib.read_jsonl(older) or []) + rows
     if rows is None:
         lib.vacuous(
@@ -1209,7 +1415,8 @@ def main() -> None:
         )
 
     now = datetime.now(timezone.utc)
-    cutoff_min = window_h * 60.0
+    cutoff_min = lookback_h * 60.0   # claims are READ over the look-back (C2)
+    live_min = window_h * 60.0       # ... and are LIVE inside the window; older ones are expired
 
     # ---- INPUT A: parse the claims -------------------------------------
     claims = []
@@ -1255,9 +1462,13 @@ def main() -> None:
             }
         )
 
-    # INPUT A2 — merged PRs that assert green (where this fleet's claims live).
-    pr_claims, pr_err = _pr_claims(now, window_h)
+    # INPUT A2 — merged PRs that assert green (where this fleet's claims live), over the look-back.
+    pr_claims, pr_err = _pr_claims(now, window_h, lookback_h)
     claims.extend(pr_claims)
+    # EXPIRED = older than the live window (C2). An undateable claim cannot be proven old: live.
+    for c in claims:
+        t = c.get("ts_dt")
+        c["expired"] = t is not None and (now - t).total_seconds() / 60.0 > live_min
 
     # A gh failure must NEVER read as "no claims" — that is the very confusion this
     # instrument exists to stop. Surface it in the reason.
@@ -1275,8 +1486,8 @@ def main() -> None:
             ident=IDENT,
             slug=SLUG,
             reason=(
-                f"0 green claims in the last {window_h}h of {claim_log.name} "
-                f"or in merged PRs{pr_note} "
+                f"0 green claims in the last {window_h}h (or older within the {lookback_d}d "
+                f"look-back) of {claim_log.name} or in merged PRs{pr_note} "
                 f"({len(rows)} rows scanned){excl_note} — nothing to corroborate"
             ),
             inputs=[claim_log, rerun_path],
@@ -1309,12 +1520,16 @@ def main() -> None:
     # (2026-09-06, the #343 shape); that path trusted a typed word and was removed
     # 2026-09-23 (panel wf_aba10f2a-2e0 L2F1).
     green = [r for r in receipts if r["quality"] == "green" and r["refs"]]
+    waivers = [r for r in receipts if r["quality"] == "waived" and r["refs"]]
 
     # ---- the check ------------------------------------------------------
     findings = []
     linked_refs = set()
     self_receipts = []
     ci_corroborated = []
+    count_mismatches = []   # C3: receipts whose re-run printed a different pass count
+    waived = []             # C2: claims an explicit waiver covers (never a re-run)
+    n_expired_findings = 0
     for c in claims:
         if c.get("ci_ok"):
             # CI is the independent re-runner: GitHub Actions ran the gating checks and
@@ -1322,22 +1537,65 @@ def main() -> None:
             # reruns.jsonl receipt below.
             ci_corroborated.append(c["label"])
             continue
-        ok, covered = _discharge(c, green, linked_refs, self_receipts)
+        n_mm = len(count_mismatches)
+        ok, covered = _discharge(c, green, linked_refs, self_receipts, count_mismatches)
         need = _claim_kinds(c)
         if ok:
+            continue
+        w = _waiver_for(c, waivers)
+        if w is not None:
+            waived.append({"claim": c["label"], "claim_ts": c["ts"], "by": w.get("by"),
+                           "waived_at": w["raw"].get("ts"), "expired": c["expired"],
+                           "reason": str(w["raw"].get("reason") or "")[:160]})
+            continue
+        if c.get("rollup_unknown") and _late_ci_ok(c):
+            ci_corroborated.append(c["label"])   # a look-back PR whose CI did run every claimed kind
             continue
         missing = sorted((need - _ANY_RERUN_KINDS) - covered) if covered else []
         snippet = c["text"][:140]
         refs = ", ".join(c["refs"][:6]) or "none"
+        mm_note = "".join(
+            f' [count-mismatch: claimed {"/".join(map(str, m["claimed"]))} passed, re-run by '
+            f'{m["by"]} printed {"/".join(map(str, m["rerun"]))}]'
+            for m in count_mismatches[n_mm:][:2])
+        if c["expired"]:
+            n_expired_findings += 1
         findings.append(
             {
                 "ts": c["ts"],
                 "label": c["label"],
-                "claim": f'"{c["phrase"]}" [refs: {refs}]'
+                "claim": ("[EXPIRED-UNCORROBORATED: older than the live window, never re-run] "
+                          if c["expired"] else "")
+                         + f'"{c["phrase"]}" [refs: {refs}]'
                          + (f' [kinds still uncovered: {", ".join(missing)}]' if missing else "")
+                         + mm_note
                          + f' :: {snippet}',
                 "corroborated": False,
             }
+        )
+
+    # WAIVERS and COUNT MISMATCHES each get their own line, printed before ANY verdict (the rest
+    # verdict below included), so a claim that was waived rather than re-run, or a re-run that
+    # contradicted the claim's own count, is never hidden behind the verdict.
+    for x in waived:
+        print(f"    WAIVED {x['claim']} (claimed {x['claim_ts']}{', expired' if x['expired'] else ''}) "
+              f"by={x['by']} at {x['waived_at']} — NOT re-run :: {x['reason']}")
+    for mm in count_mismatches[:8]:
+        print(f"    COUNT-MISMATCH {mm['claim']}: claimed {mm['claimed']} passed, re-run by {mm['by']} "
+              f"at {mm['ts']} printed {mm['rerun']} — the receipt does not corroborate the claim")
+
+    # C2: only EXPIRED claims, every one corroborated / waived / CI-covered = the fleet is at rest.
+    # Keep the pre-C2 verdict for that state (VACUOUS DRIED-UP, which does not block) instead of
+    # turning an old, settled claim into a PASS.
+    n_live = sum(1 for c in claims if not c["expired"])
+    if n_live == 0 and not findings and not pr_err:
+        lib.vacuous(
+            ident=IDENT,
+            slug=SLUG,
+            reason=(f"0 green claims in the last {window_h}h of {claim_log.name} or in merged PRs; "
+                    f"{len(claims)} older claim(s) in the {lookback_d}d look-back are all corroborated, "
+                    f"waived ({len(waived)}) or CI-covered — nothing to corroborate")[:200],
+            inputs=[claim_log, rerun_path],
         )
 
     # ORPHAN receipts: a re-run was recorded, is usable, but matches NO claim in
@@ -1449,9 +1707,18 @@ def main() -> None:
         extra += f"; {len(self_receipts)} SELF-receipt(s) rejected (claimant re-ran itself)"
     if ci_corroborated:
         extra += f"; {len(ci_corroborated)} claim(s) CI-corroborated (merged-PR checks passed)"
+    # C2/C3 counts lead the detail (it is clipped at 200 chars), so they can never be pushed off it.
+    c2c3 = ""
+    if n_expired_findings:
+        c2c3 += f", {n_expired_findings} EXPIRED-UNCORROBORATED"
+    if waived:
+        c2c3 += f"; {len(waived)} WAIVED (not re-run)"
+    if count_mismatches:
+        c2c3 += f"; {len(count_mismatches)} receipt(s) count-mismatch"
     detail = (
-        f"{checked} green claims in {window_h}h of {claim_log.name}; "
-        f"{len(findings)} lack an independent re-run ({why}){extra}."
+        f"{checked} green claims ({n_live} in {window_h}h, {checked - n_live} older in the "
+        f"{lookback_d}d look-back); {len(findings)} lack an independent re-run{c2c3} "
+        f"({why}){extra}."
     )
     # Log the suppressions and the orphans on stdout so they are never invisible:
     # the operator must be able to see what the suppressor swallowed and why.

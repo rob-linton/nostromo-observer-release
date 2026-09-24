@@ -64,7 +64,13 @@ print((datetime.datetime.now().astimezone()-datetime.timedelta(hours=float(sys.a
 run_i10() {
   local label="$1" dir="$2" want="$3" needle="${4:-}" out rc
   out="$TMP/out.txt"
+  # These proofs pin the close VOCABULARY and lifecycle, whose `resolved` fixtures cite a PR #999
+  # that does not exist. Since C0/C1 (adversary panel wf_0139ed28-138) a resolved close stamped
+  # after the cutoffs needs a real, linked artifact, so the proofs run with both cutoffs in the far
+  # future (the rules a pre-cutoff close is judged by). The C0/C1 rules have their own RED/GREEN
+  # arms in the escalation-aging and close-without-fix selftests.
   NOSTROMO_REPORTS_DIR="$dir" NOSTROMO_INSTRUMENTS_DIR="$dir/instruments" \
+  NOSTROMO_I10_BACKING_SINCE=2999-01-01T00:00:00Z NOSTROMO_I8_LINK_SINCE=2999-01-01T00:00:00Z \
     python3 "$I10" > "$out" 2>&1
   rc=$?                                    # measured DIRECTLY
   if [ "$rc" -ne "$want" ]; then

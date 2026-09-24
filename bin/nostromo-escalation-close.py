@@ -40,8 +40,10 @@ DECISION CLOSES (C5, adversary panel wf_8b4b380d-fc0). escalation-aging does not
 `stood_down` or `superseded` close whose reason is under 40 characters, a `superseded` close
 that does not name ANOTHER escalation in this log, or either one stamped within 5 minutes of the
 escalation being filed. This CLI refuses to write such a close, so the writer finds out now, not
-when the escalation it believes closed turns up aged. A `resolved` close within those 5 minutes
-is written with a NOTE: the gate honours it only if close-without-fix finds it backed.
+when the escalation it believes closed turns up aged. A `resolved` close is written with a NOTE:
+since C0/C1 (adversary panel wf_0139ed28-138) the gate honours it, whatever the gap, only if
+close-without-fix finds it backed by an artifact inside the escalation's window that NAMES the
+escalation (the PR title/body or commit message carries its id).
 
 EXIT  0 wrote a closure · 1 nothing matched · 2 refused (bad usage, empty reason, a decision
 close the gate would not honour)
@@ -194,9 +196,14 @@ def main():
             refuse(f"the escalation was filed {gap_min:.1f} min ago. A {args.state} close within "
                    f"{SAME_WRITE_MIN:g} minutes of filing is not honoured (the escalation must be seen "
                    f"open): close it on a later tick.")
-        print(f"NOTE: filed {gap_min:.1f} min ago - a resolved close this soon is honoured only if "
-              f"close-without-fix finds it backed by a tracked file, a merged PR or a commit made "
-              f"inside the escalation's window. Cite one in --reason.")
+    if args.state == "resolved":
+        # C0/C1 (adversary panel wf_0139ed28-138): every resolved close, whatever the gap, is
+        # honoured only when close-without-fix finds it backed by an artifact that is inside the
+        # escalation's window AND names the escalation.
+        print(f"NOTE: a resolved close is honoured only if close-without-fix finds it backed by a "
+              f"tracked file, a merged PR or a commit made inside the escalation's window whose "
+              f"commit message / PR title or body names the escalation ({args.match.strip()!r}). "
+              f"Cite one in --reason. A close that fixed nothing is --state stood_down.")
 
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     closure = {

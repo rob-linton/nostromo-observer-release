@@ -38,7 +38,12 @@ OLD = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()   # well pa
 SCRUB = ("NOSTROMO_EXECUTION_REPO", "NOSTROMO_I7_BRANCH_INCLUDE", "NOSTROMO_I7_ALSO_AUDIT",
          "NOSTROMO_MASTER_PLAN", "NOSTROMO_REPO_ROOT", "NOSTROMO_I8_PR_JSON", "NOSTROMO_I8_PR_ALLOW",
          "NOSTROMO_REPORTS_DIR", "NOSTROMO_INSTRUMENTS_DIR", "NOSTROMO_CONTROLLER_REPORTS",
-         "NOSTROMO_ESCALATION_AGE_H")
+         "NOSTROMO_ESCALATION_AGE_H", "NOSTROMO_I10_BACKING_SINCE", "NOSTROMO_I8_LINK_SINCE")
+# The arms written before C0/C1 (adversary panel wf_0139ed28-138) pin the rules a close stamped
+# BEFORE those cutoffs is judged by. Their closes are stamped "now", so they run with both cutoffs
+# moved into the far future (LEGACY). The C0 arms run with NO override: the gate's real defaults.
+LEGACY = {"NOSTROMO_I10_BACKING_SINCE": "2999-01-01T00:00:00+00:00",
+          "NOSTROMO_I8_LINK_SINCE": "2999-01-01T00:00:00+00:00"}
 
 # A throwaway observer repo: close-without-fix (which I10 asks whether a same-write `resolved`
 # close is backed, C5c) reads its origin to tell an observer PR from a peer programme's.
@@ -53,7 +58,7 @@ PLAN = FIXDIR / "MASTER_PLAN.md"   # the OD-<n> ids an operator_gated close may 
 PLAN.write_text("# MASTER_PLAN (fixture)\n- OD-07: defer the soak to the next plan.\n")
 
 
-def run(rows, verdict=None):
+def run(rows, verdict=None, legacy=True):
     """Write rows to a temp escalations.jsonl, run I10 against it, return (exit, aged_names).
     aged_names is lowercased: a finding's `--match` keeps the row's own case, and comparing a
     lowercase name against it made arm B pass whether or not its row was closed.
@@ -66,6 +71,8 @@ def run(rows, verdict=None):
         env = {k: v for k, v in os.environ.items() if k not in SCRUB}
         env.update(NOSTROMO_REPORTS_DIR=d, NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_I8_PR_JSON=str(prj),
                    NOSTROMO_MASTER_PLAN=str(PLAN))
+        if legacy:
+            env.update(LEGACY)
         r = subprocess.run([sys.executable, str(I10)], capture_output=True, text=True, env=env)
         LAST.update(rc=r.returncode, out=r.stdout, err=r.stderr)
         aged = {a.lower() for a in re.findall(r"--match '([^']*)' --state", r.stdout)}
@@ -238,7 +245,7 @@ def run_raw(text):
     with tempfile.TemporaryDirectory() as d:
         p = pathlib.Path(d) / "escalations.jsonl"
         p.write_text(text)
-        env = dict(os.environ, NOSTROMO_REPORTS_DIR=d)
+        env = dict(os.environ, NOSTROMO_REPORTS_DIR=d, **LEGACY)
         r = subprocess.run([sys.executable, str(I10)], capture_output=True, text=True, env=env)
         return r.returncode, r.stdout
 
@@ -485,6 +492,53 @@ rc, aged = run([{"ts": "2026-09-19T01:00:00+00:00", "label": "w1", "reason": "c5
                  "closes": "c5-hist", "state": "stood_down", "close_reason": "dup"}])
 check("C5-HIST: a pre-cutoff stood_down same-write close with a short reason is still honoured",
       "c5-hist" not in aged and rc == 0)
+
+# ============================================================================================
+# C0 (adversary panel wf_0139ed28-138, critical): a `resolved` close 5+ minutes after filing
+# needed only a 10-character reason, so any aged block cleared by waiting 5 minutes and writing
+# one sentence. These arms run with the gate's REAL cutoffs (legacy=False). Every RED arm is a
+# close origin/main HONOURED, so each FAILS against origin/main's I10.
+# ============================================================================================
+def _ago(hours):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+
+# The panel's own reproduction: a prose close that cites nothing, written 3 h after filing.
+v = {}
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-prose"),
+                c5_close("c0-prose", "Re-homed to a lane and tracked in the plan; restarted.", "resolved")],
+               verdict=v, legacy=False)
+check("C0-RED-1: a resolved close citing nothing, 3 h after filing, is NOT honoured",
+      "c0-prose" in aged and rc == 1)
+check("C0-RED-1b: it is reported as resolved-unbacked",
+      "NOT HONOURED [resolved-unbacked]" in v.get("stdout", ""))
+# A real PR merged inside the window that does NOT name the escalation (the "FIXED by #804" shape).
+PRS["7101"] = {"state": "MERGED", "headRefName": "docs-promote", "mergedAt": _ago(1),
+               "title": "docs(claude): promote two memory learnings", "body": "doc-only"}
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-unlinked"),
+                c5_close("c0-unlinked", "FIXED by #7101, merged on main", "resolved")], legacy=False)
+check("C0-RED-2: a resolved close citing an in-window PR that does not name the escalation is NOT honoured",
+      "c0-unlinked" in aged and rc == 1)
+# GREEN: the same shape, but the PR names the escalation id in its title.
+PRS["7102"] = {"state": "MERGED", "headRefName": "fix-gate", "mergedAt": _ago(1),
+               "title": "fix(harness): refuse the prose close (c0-linked)", "body": "adds the rule"}
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-linked"),
+                c5_close("c0-linked", "fixed by #7102, merged on main", "resolved")], legacy=False)
+check("C0-GREEN-1: a resolved close citing an in-window PR that names the escalation id closes it",
+      "c0-linked" not in aged and rc == 0)
+# Decision closes keep their own rules: a 40+ char stand-down 10 min after filing still closes.
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-stood"),
+                c5_close("c0-stood", WHY40, "stood_down", hours_ago=MIN10)], legacy=False)
+check("C0-GREEN-2: a stood_down decision close (40+ chars, 10 min after filing) still closes",
+      "c0-stood" not in aged and rc == 0)
+# History: a resolved close stamped BEFORE BACKING_REQUIRED_SINCE is judged by the old rule.
+rc, aged = run([{"ts": "2026-09-23T20:00:00+00:00", "label": "xo", "id": "c0-hist",
+                 "reason": "over_claim", "severity": "critical"},
+                {"ts": "2026-09-23T21:00:00+00:00", "label": "resolution", "reason": "resolved:c0-hist",
+                 "closes": "c0-hist", "state": "resolved", "close_reason": "handled in the lane, restarted"}],
+               legacy=False)
+check("C0-HIST: a resolved close stamped before the C0 cutoff (10+ chars, 1 h after filing) still closes",
+      "c0-hist" not in aged and rc == 0)
 
 print()
 if FAILS:

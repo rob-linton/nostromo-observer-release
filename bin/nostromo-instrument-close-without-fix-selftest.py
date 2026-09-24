@@ -27,7 +27,7 @@ import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
-import atexit, json, os, shutil, subprocess, sys, tempfile, pathlib, time
+import atexit, importlib.util, json, os, shutil, subprocess, sys, tempfile, pathlib, time
 from datetime import datetime, timedelta, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -45,7 +45,13 @@ def ago(**kw) -> str:
 SCRUB = ("NOSTROMO_EXECUTION_REPO", "NOSTROMO_I7_BRANCH_INCLUDE", "NOSTROMO_I7_ALSO_AUDIT",
          "NOSTROMO_MASTER_PLAN", "NOSTROMO_REPO_ROOT", "NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D",
          "NOSTROMO_CLOSE_WITHOUT_FIX_BLOCK_SINCE", "NOSTROMO_I8_PR_JSON", "NOSTROMO_I8_PR_ALLOW",
-         "NOSTROMO_REPORTS_DIR", "NOSTROMO_INSTRUMENTS_DIR", "NOSTROMO_CONTROLLER_REPORTS")
+         "NOSTROMO_REPORTS_DIR", "NOSTROMO_INSTRUMENTS_DIR", "NOSTROMO_CONTROLLER_REPORTS",
+         "NOSTROMO_I8_LINK_SINCE", "NOSTROMO_I10_BACKING_SINCE")
+# The arms written before C1 (adversary panel wf_0139ed28-138) pin the window/attribution rules a
+# close stamped BEFORE LINK_REQUIRED_SINCE is judged by. Their closes are stamped "now", so they
+# run with the link cutoff moved into the far future (LEGACY). The C1 arms run with NO override.
+LEGACY = {"NOSTROMO_I8_LINK_SINCE": "2999-01-01T00:00:00+00:00",
+          "NOSTROMO_I10_BACKING_SINCE": "2999-01-01T00:00:00+00:00"}
 
 # --- fixture repos, built once -------------------------------------------------------------------
 FIX = pathlib.Path(tempfile.mkdtemp(prefix=f"i8-selftest-{os.environ.get('USER', 'u')}-"))
@@ -132,7 +138,7 @@ PRS = {
 }
 
 
-def run(rows, extra_env=None, drop_files=None, aged=None, cfg=CFG, plan=PLAN, prs=None):
+def run(rows, extra_env=None, drop_files=None, aged=None, cfg=CFG, plan=PLAN, prs=None, legacy=True):
     """Write rows to a temp escalations.jsonl, run the gate, return (exit, verdict_dict, stdout).
 
     drop_files: {relpath: contents} created UNDER the temp reports dir (<checkout>/reports/
@@ -161,6 +167,8 @@ def run(rows, extra_env=None, drop_files=None, aged=None, cfg=CFG, plan=PLAN, pr
         env.update(NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_INSTRUMENTS_DIR=str(inst),
                    NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_MASTER_PLAN=str(plan_p),
                    NOSTROMO_I8_PR_JSON=str(prj))
+        if legacy:
+            env.update(LEGACY)
         env.update(extra_env or {})
         r = subprocess.run([sys.executable, str(GATE)], capture_output=True, text=True, env=env)
         LAST.update(rc=r.returncode, out=r.stdout, err=r.stderr)
@@ -659,7 +667,7 @@ def run_raw(text):
         (rep / "floor-config.json").write_text(json.dumps(CFG))
         env = {k: v for k, v in os.environ.items() if k not in SCRUB}
         env.update(NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_INSTRUMENTS_DIR=str(rep / "instruments"),
-                   NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_I8_PR_JSON=os.devnull)
+                   NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_I8_PR_JSON=os.devnull, **LEGACY)
         r = subprocess.run([sys.executable, str(GATE)], capture_output=True, text=True, env=env)
         return r.returncode, r.stdout
 
@@ -723,6 +731,136 @@ rc, v, out = run([born("born-a"), born("born-b"),
 check("BORN-e: a later BACKED close by each id supersedes both born-resolved claims (rc 0)",
       rc == 0 and "2 superseded by a later backed close" in out,
       f"rc={rc} kinds={finding_kinds(v)} out={out[:300]}")
+
+# ============================================================================================
+# C1 (adversary panel wf_0139ed28-138, critical): an artifact backed a close by being inside the
+# window alone, so "corrected in CLAUDE.md" (touched almost hourly) or "FIXED by #804" (an
+# unrelated docs PR) backed any close. These arms run with the gate's REAL link cutoff
+# (legacy=False). Every RED arm is a close origin/main BACKED, so each FAILS against origin/main.
+# ============================================================================================
+def _commit(rel, msg, when=T_FIX):
+    p = OBS / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"{rel}: {msg}\n")
+    _git(OBS, "add", "-f", rel)
+    _git(OBS, "commit", "-q", "-m", msg, date=when)
+    return _git(OBS, "rev-parse", "HEAD")
+
+
+SHA_UNLINKED = _commit("bin/c1-unlinked-fix.py", "docs: tidy the header comments")
+SHA_LINKED = _commit("bin/c1-linked-fix.py", "fix(harness): refuse the prose close (c1-file-link)")
+SHA_REASON = _commit("bin/c1-reason-fix.py",
+                     "fix: the deploy lane stopped watching origin main after one turn; re-arm it")
+C1_PRS = dict(PRS)
+C1_PRS.update({
+    "7801": dict(pr(), title="docs(claude): promote two memory learnings", body="doc-only change"),
+    "7802": dict(pr(), title="fix(harness): link closes to escalations (c1-pr-link)", body="adds the rule"),
+    "7803": dict(pr(), title="fix(harness): tighten the window", body="Closes escalation c1-pr-body."),
+    "7804": dict(pr(merged="2026-09-23T20:30:00+00:00"), title="unrelated", body="unrelated"),
+})
+
+
+def esc_id(eid, ts=None, reason="over_claim"):
+    return {"ts": ts or NOW, "pane_id": "p", "label": "xo", "id": eid, "reason": reason,
+            "severity": "critical"}
+
+
+def c1(tag, rows, **kw):
+    """-> (flagged, rc, verdict) with the REAL link cutoff and the C1 PR views."""
+    rc, v, _ = run(rows, prs=C1_PRS, legacy=False, **kw)
+    return tag in finding_names(v) and rc == 1, rc, v
+
+
+# Files: the commit that touched the cited file must name the escalation.
+ok, rc, v = c1("c1-docfile", [esc_id("c1-docfile"),
+                              close("c1-docfile", "corrected in bin/c1-unlinked-fix.py")])
+check("C1-RED-1: a tracked file committed in the window by a commit that does not name the "
+      "escalation does NOT back it (file-unlinked)",
+      ok and ("c1-docfile", "file-unlinked") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-file-link", [esc_id("c1-file-link"),
+                                close("c1-file-link", "fixed in bin/c1-linked-fix.py")])
+check("C1-GREEN-1: a file whose in-window commit names the escalation id backs it",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+# PRs: the title or body must name the escalation.
+ok, rc, v = c1("c1-pr", [esc_id("c1-pr"), close("c1-pr", "FIXED by #7801, merged on main")])
+check("C1-RED-2: an in-window PR whose title and body do not name the escalation does NOT back it "
+      "(pr-unlinked)", ok and ("c1-pr", "pr-unlinked") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-pr-link", [esc_id("c1-pr-link"), close("c1-pr-link", "fixed by #7802, merged on main")])
+check("C1-GREEN-2: an in-window PR whose TITLE names the escalation id backs it",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-pr-body", [esc_id("c1-pr-body"), close("c1-pr-body", "fixed by #7803, merged on main")])
+check("C1-GREEN-3: an in-window PR whose BODY names the escalation id backs it",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+# SHAs: the commit's own message must name the escalation.
+ok, rc, v = c1("c1-sha", [esc_id("c1-sha"), close("c1-sha", f"fixed in commit {SHA_UNLINKED[:10]}")])
+check("C1-RED-3: an in-window commit whose message does not name the escalation does NOT back it "
+      "(sha-unlinked)", ok and ("c1-sha", "sha-unlinked") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-file-link", [esc_id("c1-file-link"),
+                                close("c1-file-link", f"fixed in commit {SHA_LINKED[:10]}")])
+check("C1-GREEN-4: an in-window commit whose message names the escalation id backs it",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+# Id-less legacy escalations link by a distinctive reason prefix; a short enum cannot link at all.
+REASON = "the deploy lane stopped watching origin main after one turn"
+ok, rc, v = c1(REASON, [esc(REASON), close(REASON, "fixed in bin/c1-reason-fix.py")])
+check("C1-GREEN-5: an id-less escalation links by a distinctive prefix of its reason",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("short", [esc("short"), close("short", "fixed by #7802, merged on main")])
+check("C1-RED-4: an id-less escalation whose reason is too short to be distinctive cannot be linked "
+      "(unlinkable)", ok and ("short", "unlinkable") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+# History: a close stamped before LINK_REQUIRED_SINCE is judged by the window alone.
+ok, rc, v = c1("c1-hist", [esc_id("c1-hist", ts="2026-09-23T20:00:00+00:00"),
+                           close("c1-hist", "FIXED by #7804, merged on main", ts="2026-09-23T21:00:00+00:00")],
+               extra_env={"NOSTROMO_CLOSE_WITHOUT_FIX_WINDOW_D": "36500"})
+check("C1-HIST: a pre-cutoff close backed by an in-window PR that names nothing is still backed",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+
+# --- LOOKUP FAILURE is CANNOT-SEE, not absence (live 2026-09-24 12:20: with the GraphQL budget
+# exhausted, `gh pr view 739` failed and the real merged #739 was reported "not a PR") ----------
+LF_PRS = dict(PRS)
+LF_PRS["7995"] = {"lookup_failed": True}
+rc, v, _ = run([esc("lf-a"), close("lf-a", "REAL FIX LANDED in PR #7995")], prs=LF_PRS)
+check("LOOKUP-RED: a PR whose lookup failed is reported pr-lookup-failed (CANNOT-SEE), not no-artifact",
+      ("lf-a", "pr-lookup-failed") in finding_kinds(v) and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
+check("LOOKUP-RED-b: ...and its why says CANNOT-SEE, never 'is not a PR'",
+      any("CANNOT-SEE" in f.get("why", "") and "is not a PR" not in f.get("why", "")
+          for f in v.get("findings", []) if f.get("closes") == "lf-a"), f"findings={v.get('findings')}")
+
+# _lookup_pr, driven directly with a stubbed `gh`: REST first, GraphQL second, and a failure of both
+# is a failed lookup, never absence.
+_spec = importlib.util.spec_from_file_location("i8_under_test", str(GATE))
+_i8 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_i8)
+if hasattr(_i8, "_lookup_pr"):
+    REST_OK = json.dumps({"state": "closed", "merged_at": "2026-09-23T10:57:00Z",
+                          "head": {"ref": "fix-x"}, "title": "t", "body": "b"})
+    GQL_OK = json.dumps({"state": "MERGED", "mergedAt": "2026-09-23T10:57:00Z",
+                         "headRefName": "fix-x", "title": "t", "body": "b"})
+    RATE = "gh: API rate limit already exceeded for user ID 457335. (HTTP 403)"
+
+    def _stub(rest, gql):
+        def fake_run(argv, timeout=None):
+            return rest if argv[:2] == ["gh", "api"] else gql
+        _i8.lib.run = fake_run
+
+    _stub((0, REST_OK, ""), (1, "", "should not be called"))
+    got = _i8._lookup_pr("o/r", "739")
+    check("LOOKUP-REST: a REST answer is used (merged PR -> MERGED view)",
+          isinstance(got, dict) and got.get("state") == "MERGED" and got.get("headRefName") == "fix-x", f"{got}")
+    _stub((1, "", RATE), (0, GQL_OK, ""))
+    got = _i8._lookup_pr("o/r", "739")
+    check("LOOKUP-FALLBACK: REST rate-limited -> the GraphQL answer is used",
+          isinstance(got, dict) and got.get("state") == "MERGED", f"{got}")
+    _stub((1, "", "gh: Not Found (HTTP 404)"), (1, "", "should not be called"))
+    check("LOOKUP-ABSENT: REST 404 is absence (None)", _i8._lookup_pr("o/r", "99999") is None)
+    _stub((1, "", RATE), (1, "", "GraphQL: API rate limit already exceeded for user ID 457335."))
+    got = _i8._lookup_pr("o/r", "739")
+    check("LOOKUP-FAILED: REST and GraphQL both failing is a failed lookup, not absence",
+          isinstance(got, dict) and "_lookup_failed" in got, f"{got}")
+    _stub((1, "", RATE), (1, "", "GraphQL: Could not resolve to a PullRequest with the number of 99999."))
+    check("LOOKUP-ABSENT-GQL: REST failing + GraphQL 'Could not resolve' is absence (None)",
+          _i8._lookup_pr("o/r", "99999") is None)
+else:
+    check("LOOKUP-REST: the gate has a REST-first _lookup_pr", False, "no _lookup_pr (pre-change gate)")
 
 print()
 if FAILS:
