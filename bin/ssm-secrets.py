@@ -478,10 +478,11 @@ def cmd_push(ctx: Ctx, a) -> int:
         except (Refused, AwsError) as e:
             failures += 1
             print("  FAILED     %s — %s" % (n, redact(str(e))), file=sys.stderr)
-    for n, why in skipped:
-        print("  skipped    %s — %s" % (n, why))
+    if not a.names:  # with explicit NAMEs the rest of the directory is irrelevant (and may be private)
+        for n, why in skipped:
+            print("  skipped    %s — %s" % (n, why))
     ssm_only = sorted(set(remote) - set(local))
-    if ssm_only:
+    if ssm_only and not a.names:
         print("  (in SSM but not local, left alone: %s)" % ", ".join(ssm_only))
     return EXIT_ERR if failures else EXIT_OK
 
