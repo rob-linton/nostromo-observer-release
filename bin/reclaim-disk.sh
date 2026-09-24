@@ -42,24 +42,21 @@ DRY="${DRY_RUN:-0}"
 # reclaimable 24 GB sat right there. Keep this list == every ~/src/sampleproject* clone.
 CLONES=(sampleproject sampleproject2 sampleproject3 sampleproject4 sampleproject5 sampleproject6)
 
-# ACTIVE-CLONE PROTECTION (2026-09-20). Deleting an ACTIVE clone's target/ mid-compile
-# breaks the in-flight build (and its live dev stack): the largest-first sweep deleted
-# sampleproject/target (128 GB) WHILE laneA was running the vector suite there, killing the
-# run. A clone is "active" when it is the cwd of ANY running process (the headless worker,
-# cargo, rustc, the dev stack) — read cheaply + reliably from /proc/*/cwd (only our own
-# processes are readlink-able, which is exactly the set we care about). Augment/override
-# with RECLAIM_SKIP_DIRS (space/colon-separated clone dir PATHS or basenames), e.g. exported
-# by /tick from the live worker cwds. Active clones are SKIPPED — the guard reclaims only
-# idle/spun-down clones' target/, so a genuine build is never interrupted. If EVERY
-# reclaimable target/ belongs to an active clone, the guard reclaims nothing and says so
-# (spin down an idle clone or free space elsewhere) rather than breaking a live build.
-_ACTIVE_DIRS="$( { for _l in /proc/[0-9]*/cwd; do readlink "$_l" 2>/dev/null; done; } \
-  | grep -oE "$HOME/src/[^/]+" | sort -u )"
+# SKIP LIST. RECLAIM_SKIP_DIRS (space- or colon-separated clone names or paths) protects a
+# checkout from the whole-target sweep below, e.g. a clone mid-rehearsal whose build must not
+# go cold.
+#
+# The sweep used to skip every clone that was the cwd of ANY process (ACTIVE-CLONE PROTECTION,
+# 2026-09-20). With a headless worker in every clone that meant every clone, so the sweep could
+# never act: on 2026-09-24 / reached 97% while two 22-26 GB clone targets had no compiler using
+# them, and the XO removed them by hand. A live worker is not a live build, so the sweep now
+# skips a target only when a live compiler uses it (target_build_busy, below), an executable
+# under it is running, or its checkout is skip-listed. Removing an idle target costs a cold
+# rebuild, never lost work, and it only happens at >= RECOVER_PCT after the gentle phase.
 _RSD="${RECLAIM_SKIP_DIRS:-}"           # set -u safe: RECLAIM_SKIP_DIRS is usually unset
 _SKIP_ENV=" ${_RSD//:/ } "
-clone_active() {  # $1 = clone dir path; true if active (skip) — active-cwd OR RECLAIM_SKIP_DIRS
+skip_listed() {  # $1 = checkout path; true if RECLAIM_SKIP_DIRS names it (by path or basename)
   local cdir="$1" base; base="$(basename "$cdir")"
-  printf '%s\n' "$_ACTIVE_DIRS" | grep -qxF "$cdir" && return 0
   case "$_SKIP_ENV" in *" $cdir "*|*" $base "*) return 0;; esac
   return 1
 }
@@ -102,14 +99,16 @@ echo "reclaim-disk: RECOVER ${U}% used (avail $(avail)) >= ${RECOVER_PCT}% — r
 # binaries, and an executing binary is skipped by name. A deleted test binary costs a relink on
 # its next run, not a recompile.
 #
-# A target dir is BUILD-BUSY when a live cargo / rustc / clippy-driver / rustdoc has its cwd
-# under the clone, or names the target dir in CARGO_TARGET_DIR. (A rustc compiling a
+# A target dir is BUILD-BUSY when a live cargo / rustc / clippy-driver / rustdoc names it in
+# CARGO_TARGET_DIR, or has no CARGO_TARGET_DIR and its cwd under the clone. (A rustc compiling a
 # dependency runs with its cwd in ~/.cargo/registry, so the parent cargo's cwd is what
 # identifies the clone.) Deleting incremental/ under a live compile could break it; under an
 # idle compiler it only makes the next build slower.
 _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driver; pgrep -x rustdoc); do
-    readlink "/proc/$_p/cwd" 2>/dev/null
-    tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p'
+    # CARGO_TARGET_DIR wins over cwd: a cargo started in a clone with CARGO_TARGET_DIR set to a
+    # proof target elsewhere (~/.cache, /var/tmp) never writes the clone's own target.
+    _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
+    if [ -n "$_ctd" ]; then printf '%s\n' "$_ctd"; else readlink "/proc/$_p/cwd" 2>/dev/null; fi
   done | sort -u )"
 target_build_busy() {  # $1 = target dir, $2 = clone dir; true if a live compiler uses it
   local t="$1" c="$2" line
@@ -194,24 +193,27 @@ if [ "$DRY" != "1" ]; then
   fi
 fi
 
-# Enumerate every clone's target dir with its size (KB) for largest-first order.
-# ACTIVE clones are skipped (see clone_active above) so a live build/stack is never wiped.
+# Enumerate every checkout's target dir (the clones and their worktrees) with its size (KB), for
+# largest-first order. A target is skipped when a live compiler uses it, when an executable under
+# it is running, or when its checkout is skip-listed (see SKIP LIST above).
 ROWS=()
-skipped_active=""
-for d in "${CLONES[@]}"; do
-  if clone_active "$HOME/src/$d"; then skipped_active="$skipped_active $d"; continue; fi
-  for t in "$HOME/src/$d/backend/target" "$HOME/src/$d/target"; do
+skipped=""
+while IFS= read -r c; do
+  [ -z "$c" ] && continue
+  if skip_listed "$c"; then skipped="$skipped ${c#$HOME/src/}(skip-listed)"; continue; fi
+  for t in "$c/backend/target" "$c/target"; do
     [ -d "$t" ] || continue
+    if target_build_busy "$t" "$c"; then skipped="$skipped ${t#$HOME/src/}(live compiler)"; continue; fi
+    if printf '%s\n' "$_RUNNING_EXES" | grep -qF "$t/"; then skipped="$skipped ${t#$HOME/src/}(running binary)"; continue; fi
     kb=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
     [ -n "$kb" ] && ROWS+=("$kb|$t")
   done
-done
-[ -n "$skipped_active" ] && echo "reclaim-disk: skipping ACTIVE clones (live build/worker cwd):$skipped_active"
+done <<< "$_CHECKOUTS"
+[ -n "$skipped" ] && echo "reclaim-disk: whole-target sweep skips:$skipped"
 
-if [ "${#ROWS[@]}" -eq 0 ] && [ -n "$skipped_active" ]; then
-  # Every reclaimable target/ belongs to an ACTIVE clone — do NOT delete a live build's
-  # target/ (that is the 2026-09-20 regression this guard now prevents). Surface it and stop.
-  echo "reclaim-disk: all whole target/ dirs belong to ACTIVE clones ($skipped_active) — NOT removing them (would break a live build/stack); the gentle phase above freed what it could. $(used_pct)% used, avail $(avail). Free space elsewhere or spin down an idle clone."
+if [ "${#ROWS[@]}" -eq 0 ] && [ -n "$skipped" ]; then
+  # Every target/ is in use or skip-listed: never delete a live build's target/.
+  echo "reclaim-disk: every target/ is in use or skip-listed; NOT removing any. The gentle phase above freed what it could. $(used_pct)% used, avail $(avail). Free space elsewhere or spin down an idle clone."
   exit 0
 fi
 
