@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""nostromo-summary-build.py — compose the Mission summary from MEASURED sources (escalation panelabae:C2).
+
+The summary used to be hand-maintained between ticks. That carried a 22:52 usage reading into a 01:26
+push, left `loops.tick.last_fire` at a tick 30 min old, reported the watchdog as `unknown` with a
+record on disk, counted 1 escalation in an hour that had 4, and quoted a hand-written floor string.
+This builder reads each field from the record that measures it, every run:
+
+  attention.usage      bin/nostromo-usage.py --json, run now (never an older reading)
+  attention.floor      the newest row of instruments/floor-history.jsonl, verbatim, with a `stale` flag
+                       when escalations.jsonl was written after it
+  loops.*.last_fire    tick: newest decision row or floor run; super_tick: newest super-tick digest;
+                       watchdog: newest memwatch sample ("unknown" only when there is none)
+  escalations_1h       escalation rows filed (not close rows) in the hour before generated_at
+  operator_items       every open entry of slack-open-questions.json, plus `xo_note` if given
+  plan.*               MASTER_PLAN.md: sha256[:12], PLAN_STATE line, DoD boxes ([x] vs [ ] **DoD-)
+  plan.summary         carried from the previous file (super-tick refreshes it hourly)
+  workers              the broker's /panes (non-controller), state fields only
+
+Usage: bin/nostromo-summary-build.py [--xo-note TEXT] [--push-out FILE]
+Writes reports/orchestrator/harness-summary.json atomically. With --push-out, also writes a trimmed
+payload (<= ~2.5 KB, ASCII) for set_harness_summary. Exit 0 on success; a source that cannot be read
+is published as unmeasured, never replaced by an older value.
+"""
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import datetime, glob, hashlib, json, os, re, subprocess, sys, urllib.request
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OR = os.path.join(REPO, "reports", "orchestrator")
+NOW = datetime.datetime.now().astimezone().replace(microsecond=0)
+
+
+def _iso(dt):
+    return dt.isoformat() if dt else "unknown"
+
+
+def _parse(ts):
+    try:
+        d = datetime.datetime.fromisoformat(str(ts).replace("+1000", "+10:00"))
+        return d if d.tzinfo else d.astimezone()
+    except Exception:
+        return None
+
+
+def _last_json_line(path):
+    try:
+        for line in reversed(open(path, errors="ignore").read().splitlines()):
+            if line.strip():
+                return json.loads(line)
+    except Exception:
+        return None
+
+
+def usage():
+    try:
+        out = subprocess.run([sys.executable, os.path.join(REPO, "bin", "nostromo-usage.py"), "--json"],
+                             capture_output=True, text=True, timeout=60)
+        return json.loads(out.stdout)
+    except Exception as e:
+        return {"budget_pressure": None, "reasons": [f"usage UNMEASURED this tick: {e}"]}
+
+
+def floor():
+    row = _last_json_line(os.path.join(OR, "instruments", "floor-history.jsonl")) or {}
+    ts = _parse(row.get("ts"))
+    esc = os.path.join(OR, "escalations.jsonl")
+    stale = bool(ts and os.path.exists(esc) and os.path.getmtime(esc) > ts.timestamp())
+    return {"close_or_block": row.get("close_or_block", "UNKNOWN"), "blocking": row.get("blocking", []),
+            "at": _iso(ts), "stale_vs_escalations": stale}
+
+
+def loops():
+    dec = sorted(glob.glob(os.path.join(OR, "orchestrator-*.jsonl")))[-1:]
+    cands = [_parse((_last_json_line(p) or {}).get("ts")) for p in dec]
+    cands.append(_parse((_last_json_line(os.path.join(OR, "instruments", "floor-history.jsonl")) or {}).get("ts")))
+    tick = max([c for c in cands if c], default=None)
+    digests = sorted(glob.glob(os.path.join(OR, "super-tick-*.md")), key=os.path.getmtime)
+    st = datetime.datetime.fromtimestamp(os.path.getmtime(digests[-1])).astimezone() if digests else None
+    wd = _parse((_last_json_line(os.path.join(OR, "nostromo-memwatch.jsonl")) or {}).get("ts"))
+    return {"tick": {"cadence_s": 900, "last_fire": _iso(tick)}, "super_tick": {"last_fire": _iso(st)},
+            "watchdog": {"last_fire": _iso(wd)}}
+
+
+def escalations_1h():
+    n = 0
+    try:
+        for line in open(os.path.join(OR, "escalations.jsonl"), errors="ignore"):
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("closes") or r.get("label") == "resolution":
+                continue
+            t = _parse(r.get("ts"))
+            if t and 0 <= (NOW - t).total_seconds() <= 3600:
+                n += 1
+    except OSError:
+        return None
+    return n
+
+
+def plan():
+    p = os.path.join(REPO, "MASTER_PLAN.md")
+    try:
+        text = open(p, errors="ignore").read()
+    except OSError:
+        return {"loaded": False}
+    name = next((l.lstrip("# ").strip() for l in text.splitlines() if l.startswith("# ")), "")
+    state = (re.search(r"^PLAN_STATE:\s*(\S+)", text, re.M) or [None, "UNKNOWN"])[1]
+    done = len(re.findall(r"^- \[x\] \*\*DoD-", text, re.M | re.I))
+    todo = len(re.findall(r"^- \[ \] \*\*DoD-", text, re.M))
+    return {"loaded": True, "name": name, "state": state,
+            "master_plan_sha": hashlib.sha256(text.encode()).hexdigest()[:12],
+            "master_plan_sha_tool": "sha256", "dod": {"total": done + todo, "done": done}}
+
+
+def operator_items():
+    try:
+        d = json.load(open(os.path.join(OR, "slack-open-questions.json")))
+    except Exception:
+        return ["open questions UNREAD"]
+    qs = d["questions"] if isinstance(d, dict) else d
+    return [f"{q.get('id')}: {str(q.get('question', ''))[:90]}" for q in qs
+            if str(q.get("status", "open")).lower() in ("open", "reopened", "")]
+
+
+def workers():
+    try:
+        tok = open(os.path.expanduser(os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", "~/.observer-term-review") + "/token")).read().strip()
+        url = os.environ.get("OBSERVER_TERM_BROKER_URL", "http://127.0.0.1:8910") + "/panes"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+        panes = json.load(urllib.request.urlopen(req, timeout=5))
+    except Exception as e:
+        return [{"error": f"panes UNREAD: {e}"}]
+    return [{k: p.get(k) for k in ("label", "pane_id", "cwd", "headless", "headless_state", "idle_for_secs")}
+            for p in panes if p.get("role") != "controller"]
+
+
+def main():
+    args = sys.argv[1:]
+    note = args[args.index("--xo-note") + 1] if "--xo-note" in args else ""
+    push_out = args[args.index("--push-out") + 1] if "--push-out" in args else ""
+    path = os.path.join(OR, "harness-summary.json")
+    try:
+        prev = json.load(open(path))
+    except Exception:
+        prev = {}
+    pl = plan()
+    pl["summary"] = (prev.get("plan") or {}).get("summary", "")
+    u = usage()
+    doc = {"schema": "nostromo.harness-summary/1", "generated_at": _iso(NOW), "generator": "tick",
+           "loops": loops(), "plan": pl, "workers": workers(),
+           "attention": {"floor": floor(), "operator_items": operator_items(),
+                         "escalations_1h": escalations_1h(), "usage": u, "xo_note": note},
+           "recent": prev.get("recent", {})}
+    tmp = path + ".tmp"
+    json.dump(doc, open(tmp, "w"), indent=1)
+    os.replace(tmp, path)
+    if push_out:
+        accts = [f"{str(a.get('email', ''))[:18]} act={int(bool(a.get('active')))} 5h={a.get('five_hour_pct')} "
+                 f"wk={a.get('seven_day_pct')} {a.get('state')}" for a in (u.get("accounts") or [])]
+        push = {k: doc[k] for k in ("schema", "generated_at", "generator", "loops", "workers")}
+        push["plan"] = {k: pl[k] for k in ("loaded", "name", "state", "master_plan_sha", "dod") if k in pl}
+        push["attention"] = {"floor": doc["attention"]["floor"], "escalations_1h": doc["attention"]["escalations_1h"],
+                             "operator_items": [i[:60] for i in doc["attention"]["operator_items"]],  # never truncate the list
+                             "usage": {"budget_pressure": u.get("budget_pressure"), "accounts": accts},
+                             "xo_note": note[:300]}
+        s = json.dumps(push, ensure_ascii=True)
+        open(push_out, "w").write(s)
+        print(f"push payload {len(s)} bytes -> {push_out}")
+    print(f"summary written: floor={doc['attention']['floor']['close_or_block']} "
+          f"tick={doc['loops']['tick']['last_fire']} esc_1h={doc['attention']['escalations_1h']} "
+          f"usage_pressure={u.get('budget_pressure')}")
+
+
+if __name__ == "__main__":
+    main()
