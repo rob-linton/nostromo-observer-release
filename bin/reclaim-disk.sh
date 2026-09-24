@@ -100,7 +100,8 @@ echo "reclaim-disk: RECOVER ${U}% used (avail $(avail)) >= ${RECOVER_PCT}% — r
 # its next run, not a recompile.
 #
 # A target dir is BUILD-BUSY when a live cargo / rustc / clippy-driver / rustdoc names it in
-# CARGO_TARGET_DIR, or has no CARGO_TARGET_DIR and its cwd under the clone. (A rustc compiling a
+# CARGO_TARGET_DIR, or has no CARGO_TARGET_DIR and its cwd under the clone; or when a process
+# holding or waiting on the fleet cargo lock has its cwd under the clone (see below). (A rustc compiling a
 # dependency runs with its cwd in ~/.cargo/registry, so the parent cargo's cwd is what
 # identifies the clone.) Deleting incremental/ under a live compile could break it; under an
 # idle compiler it only makes the next build slower.
@@ -109,6 +110,18 @@ _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driv
     # proof target elsewhere (~/.cache, /var/tmp) never writes the clone's own target.
     _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
     if [ -n "$_ctd" ]; then printf '%s\n' "$_ctd"; else readlink "/proc/$_p/cwd" 2>/dev/null; fi
+  done
+  # A lane script that HOLDS or WAITS ON the fleet cargo lock is mid-build even while no
+  # compiler runs: it builds between steps, and a later step may use the default target. Each
+  # process with the lock file open counts like a compiler (its CARGO_TARGET_DIR, else its cwd).
+  # 2026-09-24: /tmp/g042-final.sh held the lock between cargo steps; its target was removed as
+  # idle, and its final clippy rebuilt 712 crates cold while six lane jobs waited on the lock.
+  for _fd in /proc/[0-9]*/fd/*; do
+    case "$(readlink "$_fd" 2>/dev/null)" in "${NOSTROMO_CARGO_LOCK:-/tmp/nostromo-cargo.lock}") ;; *) continue;; esac
+    _p="${_fd#/proc/}"; _p="${_p%%/*}"
+    _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
+    readlink "/proc/$_p/cwd" 2>/dev/null
+    [ -n "$_ctd" ] && printf '%s\n' "$_ctd"
   done | sort -u )"
 target_build_busy() {  # $1 = target dir, $2 = clone dir; true if a live compiler uses it
   local t="$1" c="$2" line
