@@ -604,9 +604,10 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
       operator_gated cites an OD-<n> that MASTER_PLAN.md carries (lib.od_verified, the same check
         close-without-fix applies to an "operator ruled" exemption);
       superseded names ANOTHER escalation that exists in the log, and, when the caller passes
-        open_fn (escalation-aging does), one that is still OPEN (panel5b3c:C0 / panelfad1:C8:
-        a supersede into an umbrella that is itself already closed carried the condition into
-        nothing, so it stopped blocking without being fixed);
+        open_fn (escalation-aging does), one that was still OPEN when the close was written
+        (panel5b3c:C0 / panelfad1:C8: a supersede into an umbrella that was itself already
+        closed carried the condition into nothing, so it stopped blocking without being fixed;
+        an umbrella closed only AFTER the supersede keeps the supersede honoured);
       not a same-write: a decision close < 5 min after filing is refused, a resolved one stands
         only if backed_fn (default: close-without-fix's close_backed) finds it backed."""
     close_row, esc_row = close_row or {}, esc_row or {}
@@ -651,11 +652,11 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
                 "id that exists in this log")
     if state == "superseded" and open_fn is not None:
         named = names_other_escalations(close_row, esc_row, esc_names)
-        if not any(open_fn(n) for n in named):
+        if not any(open_fn(n, close_ts) for n in named):
             return ("superseded-into-closed-escalation",
-                    f"a superseded close must name an escalation that is still OPEN; every one "
-                    f"it names ({', '.join(named)}) is already closed, so the condition would be "
-                    f"carried into nothing")
+                    f"a superseded close must name an escalation that was still OPEN when the close "
+                    f"was written; every one it names ({', '.join(named)}) was already closed, so "
+                    f"the condition was carried into nothing")
     if (gap is None or gap < SAME_WRITE_MIN) and state in DECISION_STATES:
         return ("same-write-decision-close",
                 f"a {state} close {when}; a decision close must come >= {SAME_WRITE_MIN:g} min "
@@ -873,19 +874,26 @@ def analyze(path: pathlib.Path):
                 facts_by_name.setdefault(nm, []).append(g)
     _open_in_progress: set = set()
 
-    def escalation_open(name):
-        """True when some escalation row that `name` stands for is still open. A row whose
-        openness is being worked out further up this call chain (a supersede cycle) counts as
-        closed, so a cycle of supersedes closes nothing."""
+    def escalation_open(name, as_of=None):
+        """True when some escalation row that `name` stands for was open at `as_of` (the
+        superseded close's own time; None = now). A supersede into an umbrella that was open
+        when it was written carried the condition there, and it stays honoured when the umbrella
+        is later closed: judging openness "now" instead reopened every child the moment its
+        umbrella was resolved (the correct supersede-then-fix sequence). A row whose openness is
+        being worked out further up this call chain (a supersede cycle) counts as closed, so a
+        cycle of supersedes closes nothing."""
         for g in facts_by_name.get(name, ()):
-            if g["idx"] in _open_in_progress:
-                continue
+            if g["idx"] in _open_in_progress or g["idx"] in _resolving:
+                continue        # its own closure is still being decided: counts as closed
             if is_closure_row(g):
                 continue
             _open_in_progress.add(g["idx"])
             try:
                 if resolution_of(g) is None:
                     return True
+                closed_at = _resolved_at.get(g["idx"])
+                if as_of is not None and closed_at is not None and closed_at > as_of:
+                    return True     # closed only after the supersede that named it
             finally:
                 _open_in_progress.discard(g["idx"])
         return False
@@ -929,12 +937,19 @@ def analyze(path: pathlib.Path):
         return close_problem(g, f, field_asserted)
 
     _resolution_cache: dict = {}
+    _resolved_at: dict = {}  # escalation idx -> ts of the close that closed it (None = unknown)
+
+    _resolving: set = set()  # escalation idxs whose resolution_of is on the call stack
 
     def resolution_of(f):
         """None if open, else a short string naming which rule closed it. Memoised: it records
         every un-honoured close it meets, so it must run once per escalation row."""
         if f["idx"] not in _resolution_cache:
-            _resolution_cache[f["idx"]] = _resolution_of(f)
+            _resolving.add(f["idx"])
+            try:
+                _resolution_cache[f["idx"]] = _resolution_of(f)
+            finally:
+                _resolving.discard(f["idx"])
         return _resolution_cache[f["idx"]]
 
     def _resolution_of(f):
@@ -955,6 +970,7 @@ def analyze(path: pathlib.Path):
             if _is_closure_record:
                 for field in row:
                     if _is_resolution_field(field) and _truthy(row.get(field)):
+                        _resolved_at[f["idx"]] = f["ts"]
                         return "explicit:" + field
         own_id = _s_get(row, "id").strip().lower() if isinstance(row, dict) else ""
         # A row whose id IS its reason is named by its id when a close names that string: it
@@ -980,6 +996,7 @@ def analyze(path: pathlib.Path):
             if p is not None:
                 note_unhonoured(f, later, p)
                 continue        # a close that fails a rule closes nothing
+            _resolved_at[f["idx"]] = later["ts"]
             return "resolution-row"
         for later in groups.get(f["key"], ()):
             if later["idx"] <= f["idx"]:
@@ -1001,10 +1018,12 @@ def analyze(path: pathlib.Path):
                 continue        # a different escalation that happens to share label+reason
             p = peer_close_problem(later, f)
             if p is None:
+                _resolved_at[f["idx"]] = later["ts"]
                 return "peer-structured"
             if p[0] != "not-a-close":
                 note_unhonoured(f, later, p)
             if _has_marker(later["text"], CLEAN_VERDICT_MARKERS):
+                _resolved_at[f["idx"]] = later["ts"]
                 return "clean-verdict"
         return None
 

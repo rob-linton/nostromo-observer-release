@@ -476,6 +476,24 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0s-a"),
                          "superseded", hours_ago=MIN10)])
 check("C0S-RED-2: two escalations superseding each other do not both close", rc == 1 and ("c0s-a" in aged or "c0s-b" in aged))
 
+# The umbrella's openness is judged at the time of the superseded close, not now. Before this, the
+# correct sequence (supersede a child into an open umbrella, then fix the umbrella) reopened the
+# child the moment the umbrella was resolved.
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0t-child"),
+                esc_at("over_claim", 3, severity="high", id="c0t-umb"),
+                c5_close("c0t-child", "superseded by c0t-umb, which carries the same defect with fresher evidence",
+                         "superseded", hours_ago=2),
+                c5_close("c0t-umb", WHY40, "stood_down", hours_ago=1)])
+check("C0S-GREEN-2: a supersede into an umbrella that was open then and closed LATER stays honoured",
+      "c0t-child" not in aged and "c0t-umb" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0t-child2"),
+                esc_at("over_claim", 3, severity="high", id="c0t-umb2"),
+                c5_close("c0t-umb2", WHY40, "stood_down", hours_ago=2),
+                c5_close("c0t-child2", "superseded by c0t-umb2, which carries the same defect with fresher evidence",
+                         "superseded", hours_ago=1)])
+check("C0S-RED-3: a supersede written after its umbrella was already closed is NOT honoured",
+      "c0t-child2" in aged and rc == 1)
+
 # C5c — filing and closing in one write: the gate never saw the escalation open.
 v = {}
 rc, aged = run([esc_at("over_claim", 3, severity="high", id="c5-sw"),
