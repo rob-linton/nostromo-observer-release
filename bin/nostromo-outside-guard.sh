@@ -224,10 +224,18 @@ print(c[0]["pane_id"] if len(c) == 1 else "")
             log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; DRY would resume the controller ($cid) with /tick"
           else
             echo "$now" > "$RESUME_STAMP"
-            code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(cat "$TOKF" 2>/dev/null)" \
-              | timeout 15 curl -s -o /dev/null -w '%{http_code}' --config - -X POST \
-                -d '{"text":"/tick","allow_controller":true,"submit":true}' "$BROKER/panes/$cid/input" 2>/dev/null)"
-            log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; resumed the controller ($cid) with /tick, http=${code:-none}"
+            # Text, then its Enter as a SEPARATE /control call (adversary panel wf_a9db463b-67b C0,
+            # 2026-09-24). `submit:true` did not submit on a controller: the broker's delayed Enter
+            # re-checked guards without allow_controller, so the role guard dropped it while the
+            # audit said submitted:true, and the 11:12 resume started no turn. /control carries
+            # allow_controller itself, so this works on any broker, fixed or not.
+            hdr="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(cat "$TOKF" 2>/dev/null)")"
+            code="$(printf '%s\n' "$hdr" | timeout 15 curl -s -o /dev/null -w '%{http_code}' --config - -X POST \
+                -d '{"text":"/tick","allow_controller":true,"press_enter":false}' "$BROKER/panes/$cid/input" 2>/dev/null)"
+            sleep 1
+            ecode="$(printf '%s\n' "$hdr" | timeout 15 curl -s -o /dev/null -w '%{http_code}' --config - -X POST \
+                -d '{"key":"enter","allow_controller":true}' "$BROKER/panes/$cid/control" 2>/dev/null)"
+            log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; resumed the controller ($cid) with /tick, http=${code:-none} enter_http=${ecode:-none}"
           fi
         fi ;;
       capped*)
