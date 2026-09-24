@@ -105,6 +105,16 @@ echo "reclaim-disk: RECOVER ${U}% used (avail $(avail)) >= ${RECOVER_PCT}% — r
 # dependency runs with its cwd in ~/.cargo/registry, so the parent cargo's cwd is what
 # identifies the clone.) Deleting incremental/ under a live compile could break it; under an
 # idle compiler it only makes the next build slower.
+#
+# A lane that is only WAITING for the lock is not building (escalation
+# tick-disk-guard-blind-under-lock-queue, 2026-09-24): with ~10 jobs queued, every target counted as
+# busy and at 91% the guard freed nothing, while one lane compiled. So the lock's WAITERS (the "->"
+# lines for its inode in /proc/locks) go to _LOCK_QUEUED instead: the gentle phase may clear their
+# incremental/ and stale test binaries (the next build relinks or recompiles only the crate), and
+# the whole-target sweep still skips them. The HOLDER and its children stay build-busy.
+_LOCK_FILE="${NOSTROMO_CARGO_LOCK:-/tmp/nostromo-cargo.lock}"
+_LOCK_INO="$(stat -c %i "$_LOCK_FILE" 2>/dev/null)"
+_LOCK_WAITERS=" $( [ -n "$_LOCK_INO" ] && awk -v ino="$_LOCK_INO" '$2=="->" { for (i=3;i<=NF;i++) { n=split($i,a,":"); if (n==3 && a[3]==ino) { print $(i-1); break } } }' /proc/locks 2>/dev/null | tr '\n' ' ') "
 _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driver; pgrep -x rustdoc); do
     # CARGO_TARGET_DIR wins over cwd: a cargo started in a clone with CARGO_TARGET_DIR set to a
     # proof target elsewhere (~/.cache, /var/tmp) never writes the clone's own target.
@@ -117,12 +127,26 @@ _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driv
   # 2026-09-24: /tmp/g042-final.sh held the lock between cargo steps; its target was removed as
   # idle, and its final clippy rebuilt 712 crates cold while six lane jobs waited on the lock.
   for _fd in /proc/[0-9]*/fd/*; do
-    case "$(readlink "$_fd" 2>/dev/null)" in "${NOSTROMO_CARGO_LOCK:-/tmp/nostromo-cargo.lock}") ;; *) continue;; esac
+    case "$(readlink "$_fd" 2>/dev/null)" in "$_LOCK_FILE") ;; *) continue;; esac
     _p="${_fd#/proc/}"; _p="${_p%%/*}"
+    case "$_LOCK_WAITERS" in *" $_p "*) continue;; esac   # waiting, not building: see _LOCK_QUEUED
     _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
     readlink "/proc/$_p/cwd" 2>/dev/null
     [ -n "$_ctd" ] && printf '%s\n' "$_ctd"
   done | sort -u )"
+_LOCK_QUEUED="$( for _p in $_LOCK_WAITERS; do
+    _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
+    readlink "/proc/$_p/cwd" 2>/dev/null
+    [ -n "$_ctd" ] && printf '%s\n' "$_ctd"
+  done | sort -u )"
+target_queued() {  # $1 = target dir, $2 = clone dir; true if a lane waiting on the cargo lock uses it
+  local t="$1" c="$2" line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in "$c"|"$c"/*|"$t"|"$t"/*) return 0;; esac
+  done <<< "$_LOCK_QUEUED"
+  return 1
+}
 target_build_busy() {  # $1 = target dir, $2 = clone dir; true if a live compiler uses it
   local t="$1" c="$2" line
   while IFS= read -r line; do
@@ -217,6 +241,7 @@ while IFS= read -r c; do
   for t in "$c/backend/target" "$c/target"; do
     [ -d "$t" ] || continue
     if target_build_busy "$t" "$c"; then skipped="$skipped ${t#$HOME/src/}(live compiler)"; continue; fi
+    if target_queued "$t" "$c"; then skipped="$skipped ${t#$HOME/src/}(queued on the cargo lock)"; continue; fi
     if printf '%s\n' "$_RUNNING_EXES" | grep -qF "$t/"; then skipped="$skipped ${t#$HOME/src/}(running binary)"; continue; fi
     kb=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
     [ -n "$kb" ] && ROWS+=("$kb|$t")

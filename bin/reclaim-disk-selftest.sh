@@ -18,6 +18,9 @@ fi
 #   A5  NOT a fresh test binary (just built)
 #   A7  a test binary untouched for 30 min (the 10-min default, not the old 2 h floor)
 #   A6  the guard exits 0 with a worktree whose directory is gone
+#   B1  a clone whose only user WAITS on the cargo lock is not build-busy: its incremental/ goes
+#   B2  a clone whose user HOLDS the cargo lock stays build-busy: its incremental/ is kept
+#   (B1 is RED on the pre-fix guard, which counted every lock waiter as a live build.)
 #
 # RED on the pre-fix guard (A2-A4 fail: it iterated the six clone names only), GREEN on the fix.
 #   bash bin/reclaim-disk-selftest.sh [path/to/reclaim-disk.sh]
@@ -79,9 +82,29 @@ check A7 present "DRY would rm $HALFHOUR"
 if [ "$RC" -eq 0 ]; then echo "PASS A6 (exit 0 with a missing worktree dir)"
 else echo "FAIL A6 (exit $RC)"; fail=1; fi
 
+# B1/B2: a fixture cargo lock with one holder and one waiter (tick-disk-guard-blind-under-lock-queue).
+LOCK="$F/cargo.lock"; : > "$LOCK"
+PIDS=()
+cleanup_locks() {  # kill each flock AND its sleep child: the child inherits the lock fd
+  for p in "${PIDS[@]}"; do pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; done
+}
+trap 'cleanup_locks; rm -rf "$F"' EXIT
+(cd "$F" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # holder, cwd outside any clone
+sleep 0.5
+(cd "$C" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # waiter, cwd in the clone
+sleep 0.5
+OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check B1 present "DRY would rm $C/backend/target/debug/incremental"
+cleanup_locks; PIDS=(); sleep 0.3
+(cd "$C" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # holder, cwd in the clone
+sleep 0.5
+OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check B2 absent "DRY would rm $C/backend/target/debug/incremental"
+cleanup_locks
+
 if [ "$fail" -ne 0 ]; then
   echo "--- guard output ---"; printf '%s\n' "$OUT" | sed "s#$F#<fixture>#g"
   echo "selftest: FAIL"; exit 1
 fi
-echo "selftest: PASS (7/7)"
+echo "selftest: PASS (9/9)"
 exit 0
