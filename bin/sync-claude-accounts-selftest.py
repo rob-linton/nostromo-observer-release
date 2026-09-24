@@ -49,6 +49,7 @@ H = 3600 * 1000
 FAILS = []
 IDENT = {}   # access token -> (account_key, email): what Anthropic's profile endpoint would say
 UTIL = {}    # access token -> (5h %, 7d %)
+RATE429 = set()   # access tokens whose direct usage read answers 429 (rate limited)
 SECRETS = []
 POLL_S = 1.0  # the fake broker's poll interval (the tool is told the same via NOSTROMO_SYNC_POLL_SECS)
 
@@ -102,6 +103,8 @@ class FakeBroker:
             def do_GET(self):
                 auth = self.headers.get("Authorization", "")[len("Bearer "):]
                 if self.path == "/api/oauth/usage":
+                    if auth in RATE429:
+                        return self.send(429, {"error": {"type": "rate_limit_error"}})
                     if auth not in UTIL:
                         return self.send(401, {"error": "invalid token"})
                     u5, u7 = UTIL[auth]
@@ -419,9 +422,15 @@ def main() -> int:
     got = sorted(k for k, e in vault("e").items() if e.get("email") and k != "acct-e1")
     check(len(got) == 1 and "1 email(s) recorded" in r.stdout,
           "e: sync records one missing email per run (%s)" % ", ".join(got))
+    # The direct usage read is rate limited (429) for both borrowed accounts; the broker already
+    # polls them, so repair must use the broker's figure and still record their emails.
+    RATE429.update({a1r["accessToken"], b1["accessToken"]})
     r = run("e", "repair")
     check(r.returncode == 0 and vault("e")["acct-a1"].get("email") == "a1@x"
-          and vault("e")["acct-b1"].get("email") == "b1@x", "e: repair records the rest")
+          and vault("e")["acct-b1"].get("email") == "b1@x" and "429" not in r.stdout
+          and "could not read its usage" not in r.stdout,
+          "e: repair records the rest, using the broker's usage while the direct read is rate limited")
+    RATE429.clear()
     check(json.dumps(live("e"), sort_keys=True) == e_live_before,
           "e: credentials file restored exactly (its refresh token and MCP key intact)")
     check(set(swaps("e")) == {"acct-e1"} and all("refreshToken" not in vault("e")[k]["raw_oauth"]

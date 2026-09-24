@@ -784,11 +784,21 @@ def borrow(host: str, offered: dict, choice, notes: list, max_captures=CAPTURES_
         else:
             for k in todo:
                 o = want[k]
-                try:
-                    u = account_util(o["claudeAiOauth"]["accessToken"], windows)
-                except (urllib.error.URLError, OSError, ValueError) as e:
-                    notes.append("%s: could not read its usage (%s); not added" % (o.get("email"), type(e).__name__))
-                    continue
+                # An account the broker already polls: use the broker's figure. Asking Anthropic
+                # again from here adds one more reader of an account that several hosts may be
+                # running on, and that endpoint answers 429 under load, which left accounts
+                # without their email for good (2026-09-24: both such accounts, valid tokens).
+                brow = broker_row(usage, k)
+                if brow is not None and any((brow.get(w) or {}).get("utilization") is not None
+                                            for w in windows):
+                    u = util_of(brow, windows)
+                else:
+                    try:
+                        u = account_util(o["claudeAiOauth"]["accessToken"], windows)
+                    except (urllib.error.URLError, OSError, ValueError) as e:
+                        notes.append("%s: could not read its usage (%s); not added"
+                                     % (o.get("email"), type(e).__name__))
+                        continue
                 over = u >= thr
                 if over and not include_full():
                     notes.append("%s is at %.0f%%; not added until it has headroom" % (o.get("email"), u))
