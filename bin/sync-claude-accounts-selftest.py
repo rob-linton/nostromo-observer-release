@@ -330,6 +330,18 @@ def main() -> int:
     run("d", "sync")
     check("acct-c1" in vault("d"), "d: c1 added once it has headroom")
 
+    print("choose --include-full adds a capped account, and the setting survives a re-choose")
+    UTIL[c1["accessToken"]] = (95.0, 10.0)
+    choice_b = hosts["b"][0] / "claude-account-sync.json"
+    check(run("b", "choose", "--include-full").returncode == 0, "b: choose --include-full on its own")
+    r = run("b", "sync")
+    check("acct-c1" in vault("b") and "95%" not in r.stdout, "b: c1 at 95% added with --include-full")
+    run("b", "choose", "a1@x", "a3@x", "b1@x", "c1@x")
+    check(json.loads(choice_b.read_text()).get("include_full") is True, "b: re-choosing keeps include_full")
+    check(run("b", "choose", "--no-include-full").returncode == 0, "b: choose --no-include-full")
+    check(json.loads(choice_b.read_text()).get("include_full") is False, "b: --no-include-full clears it")
+    UTIL[c1["accessToken"]] = (10.0, 10.0)
+
     print("renew: the owner refreshes a2, which d is running on")
     a2r = rotate("a", "acct-a2", "a2@x", "a2r")
     run("a", "sync")

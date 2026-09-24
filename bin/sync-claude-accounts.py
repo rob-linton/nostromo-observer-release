@@ -191,6 +191,14 @@ def load_choice():
     return bool(c.get("all")), {str(e).lower() for e in c.get("emails") or []}
 
 
+def include_full() -> bool:
+    """True when the operator chose to add borrowed accounts even at or over the failover threshold
+    (`choose --include-full`). The broker still never fails over TO an account over its threshold,
+    so this only puts the account in the broker's list, ready for when it gets headroom."""
+    c = read_json(choice_path(), None)
+    return isinstance(c, dict) and bool(c.get("include_full"))
+
+
 def chosen(email, choice) -> bool:
     if choice is None or not email:
         return False
@@ -672,7 +680,7 @@ def borrow(host: str, offered: dict, choice, notes: list) -> dict:
                 except (urllib.error.URLError, OSError, ValueError) as e:
                     notes.append("%s: could not read its usage (%s); not added" % (o.get("email"), type(e).__name__))
                     continue
-                if u >= thr:
+                if u >= thr and not include_full():
                     notes.append("%s is at %.0f%%; not added until it has headroom" % (o.get("email"), u))
                     continue
                 try:
@@ -734,6 +742,18 @@ def cmd_list(a) -> int:
 
 
 def cmd_choose(a) -> int:
+    prev = read_json(choice_path(), None)
+    prev = prev if isinstance(prev, dict) else None
+    full = a.include_full if a.include_full is not None else bool(prev and prev.get("include_full"))
+    if a.include_full is not None and not (a.all or a.none or a.emails):
+        if prev is None:
+            print("choose: choose accounts first (EMAIL... or --all) before --include-full", file=sys.stderr)
+            return 2
+        prev["include_full"] = full
+        write_private(choice_path(), prev)
+        print("choose: %s" % ("borrowed accounts are added even when at or over the failover threshold"
+                              if full else "borrowed accounts over the failover threshold wait for headroom"))
+        return 0
     if a.all and (a.none or a.emails) or a.none and a.emails or not (a.all or a.none or a.emails):
         print("choose: give EMAIL... or --all or --none", file=sys.stderr)
         return 2
@@ -742,7 +762,8 @@ def cmd_choose(a) -> int:
     if bad:
         print("choose: not an email: %s" % ", ".join(bad), file=sys.stderr)
         return 2
-    write_private(choice_path(), {"v": 1, "all": bool(a.all), "emails": emails, "chosen_ms": now_ms()})
+    write_private(choice_path(), {"v": 1, "all": bool(a.all), "emails": emails, "chosen_ms": now_ms(),
+                                  "include_full": full})
     print("choose: %s" % ("ALL accounts, including ones added later" if a.all else
                           "none (this host stops lending at the next sync; borrowed accounts stay "
                           "in the broker until their tokens run out)" if a.none else
@@ -828,6 +849,10 @@ def main(argv=None) -> int:
     c.add_argument("emails", nargs="*")
     c.add_argument("--all", action="store_true")
     c.add_argument("--none", action="store_true")
+    c.add_argument("--include-full", dest="include_full", action="store_true", default=None,
+                   help="add borrowed accounts even when at or over the failover threshold (saved)")
+    c.add_argument("--no-include-full", dest="include_full", action="store_false",
+                   help="borrowed accounts over the threshold wait for headroom (the default)")
     for name in ("sync", "status", "selftest"):
         sub.add_parser(name)
     a = ap.parse_args(argv)
