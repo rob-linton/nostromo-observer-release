@@ -423,6 +423,13 @@ def run(tmp: pathlib.Path) -> int:
     rc, o, e = tool("status", "--check", *D)
     check(rc == 0, "describing it clears status --check")
 
+    print("readme")
+    n_before = len(log.read_text().splitlines())
+    rc, o, e = tool("readme")
+    check(rc == 0 and o.startswith("# Secrets in AWS SSM") and "## 3. Adding a secret" in o,
+          "readme prints the human guide")
+    check(len(log.read_text().splitlines()) == n_before, "readme makes no AWS call")
+
     print("history")
     rc, o, e = tool("history", "ssh-box.txt", *D)
     check(rc == 0 and "v1" in o and "v2" in o and "AQICAH" not in o, "history lists versions, no values")

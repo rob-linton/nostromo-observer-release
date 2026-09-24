@@ -19,6 +19,7 @@ Subcommands (run `bin/ssm-secrets.py <cmd> -h` for flags):
     history  NAME                      version metadata (never values)
     delete   NAME... [--yes]           delete parameters (refuses without --yes)
     harden                             chmod 700 the dir, 600 every file (local only)
+    readme                             print the human guide (Documentation/ssm-secrets.md)
 
 Secret-handling invariants (the selftest pins every one of them):
   * A value is NEVER placed on a command line — put-parameter reads a 0600 JSON request from
@@ -581,6 +582,17 @@ def cmd_delete(ctx: Ctx, a) -> int:
     return EXIT_ERR if res.get("InvalidParameters") else EXIT_OK
 
 
+README = REPO_ROOT / "Documentation" / "ssm-secrets.md"
+
+
+def cmd_readme(ctx, a) -> int:
+    try:
+        sys.stdout.write(README.read_text(encoding="utf-8"))
+    except OSError:
+        raise Refused("README not found at %s" % README)
+    return EXIT_OK
+
+
 def cmd_harden(ctx: Ctx, a) -> int:
     if not ctx.dir.is_dir():
         raise Refused("%s does not exist" % ctx.dir)
@@ -605,7 +617,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     common.add_argument("--root", help="search/list scope (default /nottracked — every repo)")
 
-    ap = argparse.ArgumentParser(prog="ssm-secrets.py", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="ssm-secrets.py", description=__doc__.split("\n")[0],
+                                 epilog="How to add keys and use them: `ssm-secrets.py readme` (Documentation/ssm-secrets.md).")
     sub = ap.add_subparsers(dest="cmd")
     s = sub.add_parser("search", parents=[common], help="find secrets by words in name/description")
     s.add_argument("terms", nargs="+")
@@ -640,11 +653,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("names", nargs="+")
     s.add_argument("--yes", action="store_true")
     sub.add_parser("harden", parents=[common], help="chmod 700 dir / 600 files")
+    sub.add_parser("readme", help="print the human guide: adding keys + everyday use")
     return ap
 
 
 COMMANDS = {"search": cmd_search, "list": cmd_list, "describe": cmd_describe, "status": cmd_status, "push": cmd_push, "pull": cmd_pull, "get": cmd_get,
-            "history": cmd_history, "delete": cmd_delete, "harden": cmd_harden}
+            "history": cmd_history, "delete": cmd_delete, "harden": cmd_harden, "readme": cmd_readme}
 
 
 def main(argv=None) -> int:
@@ -654,7 +668,7 @@ def main(argv=None) -> int:
         ap.print_help()
         return EXIT_REFUSED
     try:
-        return COMMANDS[a.cmd](Ctx(a), a)
+        return COMMANDS[a.cmd](None if a.cmd == "readme" else Ctx(a), a)
     except Refused as e:
         print("refused: %s" % redact(str(e)), file=sys.stderr)
         return EXIT_REFUSED
