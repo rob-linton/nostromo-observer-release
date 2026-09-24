@@ -1082,6 +1082,7 @@ def analyze(path: pathlib.Path):
         streak = [
             g for g in groups.get(f["key"], ())
             if g["idx"] <= f["idx"]
+            and _same_escalation(f, g)  # distinct ids are distinct incidents (panelabae:C8)
             and not is_closure_row(g)
             and not resolved_by_standdown(g)
             and resolution_of(g) is None

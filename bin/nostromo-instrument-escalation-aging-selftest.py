@@ -482,6 +482,17 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-peer"),
 check("C5c-RED-3: a same-kind re-file carrying state=stood_down 1 min after filing is NOT honoured",
       "c5-peer" in aged and rc == 1)
 
+# panelabae:C8 - an escalation's open streak holds only rows of the SAME escalation. A new id of a
+# shared (label, reason) kind must not inherit an older, different escalation's age.
+rc, aged = run([esc_at("xo_fault", 5, severity="minor", id="c8-old-minor"),
+                esc_at("xo_fault", 0.1, severity="high", id="c8-new-high")])
+check("C8-abae-GREEN: a new high id 6 min old is not aged by an older minor of another id",
+      "c8-new-high" not in aged and "c8-old-minor" not in aged and rc == 0)
+rc, aged = run([esc_at("xo_fault", 5, severity="high", id="c8-same"),
+                esc_at("xo_fault", 0.1, severity="high", id="c8-same")])
+check("C8-abae-RED: the same id re-filed 6 min ago still ages from its first filing 5 h ago",
+      "c8-same" in aged and rc == 1)
+
 # panel266a:C0/C8 — stood_down cannot retire a critical, nor an open operator question (opq:).
 rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-crit"),
                 c5_close("c0-crit", WHY40, "stood_down")])
