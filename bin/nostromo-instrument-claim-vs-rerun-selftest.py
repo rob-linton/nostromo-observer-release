@@ -686,8 +686,14 @@ if hasattr(m, "_pass_counts"):
     check("C3 counts: 'test result: ok. 42 passed; 0 failed'", m._pass_counts("test result: ok. 42 passed; 0 failed"), {42})
     check("C3 counts: a date or path is not a ratio", m._pass_counts("see 2026/09/24 and a/b/1/2/3"), set())
     check("C3 counts: 'census 22/22' and '5 tests passed'", m._pass_counts("census 22/22; 5 tests passed"), {22, 5})
+    check("I7 parser: a number ending one line and PASS starting the next is not a count", m._pass_counts("runner exit 1 => lane exit 1\n  PASS  next arm"), set())
+    check("I7 parser: '8 arms passed' on one line still counts", m._pass_counts("8 arms passed"), {8})
 else:
     failures.append("  FAIL C3 counts: the gate has no _pass_counts (pre-C3 gate)")
+if hasattr(m, "RX_UNPARSED_VERDICT"):
+    check("I7 parser: a CIDR is not an unparsed verdict", m.RX_UNPARSED_VERDICT.findall("address (`169.254/16`, 192.0.2.47/8)"), [])
+    check("I7 parser: a real ratio is still an unparsed verdict", m.RX_UNPARSED_VERDICT.findall("suite 23/23 ok"), ["23/23"])
+
 
 if failures:
     print("\nSELFTEST FAILED:")
