@@ -109,7 +109,7 @@ def plan():
     except OSError:
         return {"loaded": False}
     name = next((l.lstrip("# ").strip() for l in text.splitlines() if l.startswith("# ")), "")
-    state = (re.search(r"^PLAN_STATE:\s*(\S+)", text, re.M) or [None, "UNKNOWN"])[1]
+    state = (re.search(r"^`?PLAN_STATE:\s*([A-Za-z_]+)", text, re.M) or [None, "UNKNOWN"])[1]
     done = len(re.findall(r"^- \[x\] \*\*DoD-", text, re.M | re.I))
     todo = len(re.findall(r"^- \[ \] \*\*DoD-", text, re.M))
     return {"loaded": True, "name": name, "state": state,
