@@ -272,4 +272,56 @@ print(c[0]["pane_id"] if len(c) == 1 else "")
         log "controller: limit-stopped but the active account could not be measured; no action" ;;
     esac ;;
 esac
+
+# 4. A silent controller (escalation panel35f5:K1). Nothing detected fleet death: on 2026-09-24 the
+# controller was gone 20:51-22:39 and no record of the gap existed until a human noticed. When the
+# newest controller decision row (reports/orchestrator/orchestrator-*.jsonl) is SILENT_MIN or more
+# old, file ONE high escalation per outage (keyed on that newest row's ts), so the gap is on the
+# record for the next tick and the operator surface. This cannot alarm anyone while the whole user
+# session is down: with Linger=no this timer dies with it (the linger + alarm-destination half of
+# K1 is the operator's decision). It covers the controller dying or stopping while the user
+# manager lives (a crash, an OOM kill, a usage stop that never auto-continues).
+SILENT_MIN="${NOSTROMO_GUARD_SILENT_MIN:-60}"
+SILENT_STAMP="$STATE_DIR/.outside-guard-last-silent"
+DEC_DIR="${NOSTROMO_GUARD_DECISION_DIR:-$STATE_DIR}"
+silent="$(DEC_DIR="$DEC_DIR" SILENT_MIN="$SILENT_MIN" python3 -c '
+import datetime, glob, json, os
+newest = None
+for f in sorted(glob.glob(os.path.join(os.environ["DEC_DIR"], "orchestrator-*.jsonl")))[-2:]:
+    try:
+        lines = [l for l in open(f, errors="ignore") if l.strip()]
+    except OSError:
+        continue
+    for l in reversed(lines):
+        try:
+            ts = datetime.datetime.fromisoformat(json.loads(l)["ts"])
+        except Exception:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.astimezone()
+        newest = ts if newest is None or ts > newest else newest
+        break
+if newest is None:
+    print("unmeasured")
+else:
+    age = (datetime.datetime.now(datetime.timezone.utc) - newest).total_seconds() / 60
+    print(("silent %.0f %s" if age >= float(os.environ["SILENT_MIN"]) else "live %.0f %s") % (age, newest.isoformat()))
+' 2>/dev/null)"
+case "$silent" in
+  silent*)
+    set -- $silent; age="$2"; newest="$3"
+    if [ "$(cat "$SILENT_STAMP" 2>/dev/null)" != "$newest" ]; then
+      echo "$newest" > "$SILENT_STAMP"
+      log "controller: SILENT, no decision row for $age min (newest $newest); filed a high escalation"
+      ESC="${NOSTROMO_GUARD_ESCALATIONS:-$STATE_DIR/escalations.jsonl}"
+      AGE="$age" NEWEST="$newest" python3 -c '
+import datetime, json, os
+ts = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+n = os.environ["NEWEST"]
+print(json.dumps({"ts": ts, "pane_id": "ctrl", "label": "ctrl", "severity": "high", "state": "open",
+  "id": "outside-guard:xo-silent-" + n,
+  "reason": "outage: no controller decision row for %s min (newest row %s). The controller is dead, stopped or wedged; the fleet is unsupervised until a turn runs. On return, record the gap with its cause from the journal, then close this row." % (os.environ["AGE"], n)}))
+' >> "$ESC" 2>/dev/null
+    fi ;;
+esac
 exit 0

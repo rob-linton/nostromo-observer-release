@@ -22,6 +22,10 @@ fi
 #   R7 a resume >= 4 min old, still limit-stopped   -> "RESUME FAILED" + a critical escalation, once per resume
 #   R8 a resume < 4 min old                        -> no failure report yet
 #   R9 transcript chosen by newest record, not mtime -> resumes from the controller's file
+#   S1 newest decision row >= 60 min old            -> "SILENT" + one high escalation
+#   S2 the same outage on the next run              -> no second escalation
+#   S3 newest decision row fresh                     -> no SILENT line
+#   S4 no decision log at all                        -> no SILENT line
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -116,6 +120,27 @@ NOSTROMO_USAGE_JSON_FILE="$F/r9/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/r9" \
   bash "$G" --dry-run >/dev/null 2>&1
 echo $? > "$F/r9/rc"
 check R9 r9 present "DRY would resume the controller (ctl-1) with /tick"
+
+# S1-S4 (panel35f5:K1): a silent controller is filed once per outage, keyed on the newest row.
+sil() {  # $1 case dir, $2 minutes ago of the newest decision row ("" = no log)
+  mkdir -p "$F/$1"; printf '{"accounts":[]}' > "$F/$1/usage.json"
+  if [ -n "$2" ]; then
+    printf '{"ts":"%s","pane_id":"x"}\n{"ts":"%s","pane_id":"x"}\n' "$(date -d "-$(( $2 + 30 )) min" --iso-8601=seconds)" \
+      "$(date -d "-$2 min" --iso-8601=seconds)" > "$F/$1/orchestrator-$(date +%Y-%m-%d).jsonl"
+  fi
+  NOSTROMO_USAGE_JSON_FILE="$F/$1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/$1" \
+    NOSTROMO_CONTROLLER_PROJECT_DIR="$F/$1/none" bash "$G" --dry-run >/dev/null 2>&1
+  echo $? > "$F/$1/rc"
+}
+sil s1 90
+check S1 s1 present "controller: SILENT, no decision row for 90 min"
+n=$((n+1)); c=$(grep -c '"severity": "high"' "$F/s1/escalations.jsonl" 2>/dev/null); if [ "$c" = 1 ]; then echo "PASS S1e (one high escalation)"; else echo "FAIL S1e ($c escalations)"; fail=1; fi
+NOSTROMO_USAGE_JSON_FILE="$F/s1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/s1" NOSTROMO_CONTROLLER_PROJECT_DIR="$F/s1/none" bash "$G" --dry-run >/dev/null 2>&1
+n=$((n+1)); c=$(grep -c 'xo-silent' "$F/s1/escalations.jsonl"); if [ "$c" = 1 ]; then echo "PASS S2 (filed once per outage)"; else echo "FAIL S2 (filed $c times)"; fail=1; fi
+sil s3 10
+check S3 s3 absent "SILENT"
+sil s4 ""
+check S4 s4 absent "SILENT"
 
 echo "selftest: $([ $fail = 0 ] && echo PASS || echo FAIL) ($n checks)"
 exit $fail
