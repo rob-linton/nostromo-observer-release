@@ -20,6 +20,7 @@ TERMINAL STATES — derived from the conventions already in the log, not invente
               a reason, because it is the one that looks like tidying away. Refused for a
               critical escalation and for an operator question (`opq:` id), as escalation-aging
               refuses them (#846, panel266a:C0/C8).
+              A critical cannot be closed operator_gated either (panel5dfb:C5/C9).
   operator_gated  the escalation waits on an operator decision recorded as an OD-<n> in
               MASTER_PLAN.md. The reason must cite that OD; this is the only decision close an
               operator question accepts (escalation tick-1905:close-cli-no-operator-gated).
@@ -204,6 +205,10 @@ def main():
         if opq:
             refuse("an operator question (opq: id) cannot be stood down: only the operator can answer "
                    "it. Use --state operator_gated with the OD-<n> in MASTER_PLAN.md that records it.")
+    if args.state == "operator_gated" and any(str(r.get("severity") or "").strip().lower() == "critical" for _, r in matches):
+        refuse("a critical escalation cannot be closed operator_gated (escalation-aging will not honour it, "
+               "panel5dfb:C5/C9): it keeps blocking until it is resolved with a backing artifact or superseded "
+               "by a named escalation.")
     if args.state == "operator_gated":
         ok, why = _od_verified(reason)
         if not ok:

@@ -409,8 +409,27 @@ rc=$?
 [ "$rc" -eq 0 ] && c_ok "operator_gated citing a recorded OD -> exit $rc (written)" || { c_bad "operator_gated with OD-99 gave exit $rc"; sed 's/^/        │ /' "$TMP/c11e.txt" | head -4; }
 NOSTROMO_MASTER_PLAN="$PLAN11" python3 "$CLOSE" --file "$TMP/opq.jsonl" --match crit_outage --state operator_gated \
   --reason "waiting on the operator: OD-99 in the plan records the decision this outage waits on" --by proof > "$TMP/c11f.txt" 2>&1
+rc=$?
+[ "$rc" -eq 2 ] && c_ok "operator_gated on a CRITICAL -> exit $rc (refused, panel5dfb:C5/C9)" || c_bad "operator_gated on a critical gave exit $rc, expected 2"
 D11c="$TMP/opqclosed"; mkdir -p "$D11c/instruments"; cp "$TMP/opq.jsonl" "$D11c/escalations.jsonl"
-NOSTROMO_MASTER_PLAN="$PLAN11" run_i10 "I10 honours both operator_gated closes" "$D11c" 0 ""
+NOSTROMO_MASTER_PLAN="$PLAN11" run_i10 "I10 honours the high operator question's operator_gated close; the critical stays open" "$D11c" 1 "crit_outage"
+# A hand-written operator_gated close of the critical, past the cutoff, must NOT be honoured by I10 itself.
+D11d="$TMP/critgated"; mkdir -p "$D11d/instruments"; cp "$TMP/opq.jsonl" "$D11d/escalations.jsonl"
+NOWTS="$(old_ts 0)"
+printf '%s\n' "{\"ts\": \"$NOWTS\", \"label\": \"resolution\", \"reason\": \"resolved:crit_outage\", \"closes\": \"crit_outage\", \"state\": \"operator_gated\", \"close_reason\": \"waiting on the operator: OD-99 in the plan records the decision this outage waits on\", \"by\": \"proof\", \"closed_at\": \"$NOWTS\", \"closes_n\": 1}" >> "$D11d/escalations.jsonl"
+NOSTROMO_MASTER_PLAN="$PLAN11" run_i10 "I10 does not honour a hand-written operator_gated close of a critical" "$D11d" 1 "crit_outage"
+
+hdr "PROOF 12 — an operator question re-filed as -rN ages from its FIRST filing"
+# Re-filing Q under opq:Q-r2 after standing the first one down reset the clock (panel5dfb:C4/C6).
+OLD12="$(old_ts 5)"; NEW12="$(old_ts 0.2)"
+D12="$(fixture refile <<EOF
+{"ts": "$OLD12", "id": "opq:Q77-decide", "severity": "high", "label": "operator", "reason": "OD-77: decide the thing"}
+{"ts": "$OLD12", "label": "resolution", "reason": "resolved:opq:Q77-decide", "closes": "opq:Q77-decide", "state": "stood_down", "close_reason": "surfaced to the operator in the terminal and listed as an operator item; awaiting the operator", "by": "proof", "closed_at": "$OLD12", "closes_n": 1}
+{"ts": "$NEW12", "id": "opq:Q77-decide-r2", "severity": "high", "label": "operator", "reason": "OD-77: decide the thing (re-filed)"}
+EOF
+)"
+run_i10 "a -r2 re-file of a 5 h old high operator question is aged from the first filing" "$D12" 1 "opq:Q77-decide-r2"
+
 
 hdr "LIVE LOG UNTOUCHED"
 now="$(sha256sum "$LIVE" 2>/dev/null | awk '{print $1}')"

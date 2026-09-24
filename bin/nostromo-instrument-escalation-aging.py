@@ -517,6 +517,13 @@ BACKING_REQUIRED_SINCE = datetime(2026, 9, 24, 2, 0, 0, tzinfo=timezone.utc)  # 
 # operator question (`opq:` id), which is closed only by operator_gated on the OD that records it
 # or by a resolved close backed by the answer. History before the instant is kept.
 STAND_DOWN_RULES_SINCE = datetime(2026, 9, 24, 7, 50, 0, tzinfo=timezone.utc)  # 17:50 AEST
+# A critical escalation cannot be closed operator_gated either (panel5dfb:C5/C9): the operator's
+# 2026-09-23 ruling was that CLOSE-OR-BLOCK must force an ANSWER, and an operator_gated close of an
+# unanswered critical question turned the surface CLEAR while the question (OD-22, a leaked
+# admin-scoped token) stayed unanswered. A critical closes only by a backed resolve or a named
+# supersede. Operator questions re-filed under a new -rN id also age from their FIRST filing
+# (panel5dfb:C4/C6): a re-file reset the clock, so an unanswered question never reached its threshold.
+CRITICAL_GATED_RULES_SINCE = datetime(2026, 9, 24, 9, 0, 0, tzinfo=timezone.utc)  # 19:00 AEST
 
 
 def backing_required_since():
@@ -616,11 +623,16 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
         if _severity(esc_row) == "critical":
             return ("critical-stand-down",
                     "a critical escalation cannot be stood down: resolve it with a backing "
-                    "artifact, supersede it with a named escalation, or operator_gate it on an OD")
+                    "artifact or supersede it with a named escalation")
         if _s_get(esc_row, "id").strip().lower().startswith("opq:"):
             return ("operator-question-stand-down",
                     "an open operator question cannot be stood down: only the operator can "
                     "answer it, so close it operator_gated on the OD that records it")
+    if (state == "operator gated" and _severity(esc_row) == "critical"
+            and (close_ts is None or close_ts >= CRITICAL_GATED_RULES_SINCE)):
+        return ("critical-operator-gated",
+                "a critical escalation cannot be closed operator_gated: it keeps blocking until "
+                "it is resolved with a backing artifact or superseded by a named escalation")
     if state == "operator gated":
         od_ok, od_why = lib.od_verified(_close_text(close_row))
         if not od_ok:
@@ -1077,6 +1089,17 @@ def analyze(path: pathlib.Path):
         streak_ages = [g["age_h"] for g in streak if g["age_h"] is not None]
         age_h = max(streak_ages) if streak_ages else None
         opened = min((g for g in streak if g["ts"] is not None), key=lambda g: g["ts"], default=f)
+        # An operator question re-filed as <id>-r2, -r3 ... is the same unanswered question:
+        # age it from the first filing of its base id (panel5dfb:C4/C6).
+        _fid = _s_get(f["row"], "id").strip().lower()
+        if _fid.startswith("opq:"):
+            _base = re.sub(r"-r[0-9]+$", "", _fid)
+            _kin = [g for g in facts if g["age_h"] is not None
+                    and re.sub(r"-r[0-9]+$", "", _s_get(g["row"], "id").strip().lower()) == _base]
+            if _kin:
+                _first = max(_kin, key=lambda g: g["age_h"])
+                if age_h is None or _first["age_h"] > age_h:
+                    age_h, opened = _first["age_h"], _first
         thr_h = _sev_threshold(f["row"], hours)
         if age_h is not None and age_h <= thr_h:
             n_open_young += 1
