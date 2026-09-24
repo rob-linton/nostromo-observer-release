@@ -52,6 +52,12 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              30 min of span, same weekly window). budget_pressure when that runway
                              ends before the next weekly reset of any logged-in account: the fleet
                              would run out of weekly quota with none coming back.
+                             A weekly reset inside the window (the reset stamp moving, OR the weekly %
+                             falling by >= WEEKLY_RESET_DROP_PTS = 20 points, or from >= 30% to <= 5%)
+                             starts a new week: the rise is summed over consecutive readings on each
+                             side of it, never across it (panel wf_0139ed28-138 C8 — at the
+                             2026-09-24 11:19 reset the stamp moved < 1 s, the active account was
+                             dropped from the burn, and the runway read 72.9 h instead of ~40 h).
 
 EXIT  0 measured; 1 could not measure (one clear line, never a traceback). Never raises.
 """
@@ -75,6 +81,9 @@ MIN_BASELINE_MIN = 5.0
 STALE_MIN = 15.0
 RUNWAY_WINDOW_H = 3.0
 RUNWAY_MIN_SPAN_MIN = 30.0
+WEEKLY_RESET_DROP_PTS = 20.0   # a weekly % fall this large between readings is a reset
+WEEKLY_RESET_FROM_PCT = 30.0   # ... as is a fall from at least this ...
+WEEKLY_RESET_TO_PCT = 5.0      # ... to at most this
 
 
 def _reports_dir() -> pathlib.Path:
@@ -194,11 +203,37 @@ def _same_week(a, b) -> bool:
     return abs(ra - rb) < 120_000
 
 
+def _week_boundary(newer, older) -> bool:
+    """Does a weekly reset lie between two consecutive readings of one account?
+
+    The reset stamp moving (`not _same_week`) is one sign. It is not enough (adversary panel
+    wf_0139ed28-138 C8, panelwf0139:C8): at the 2026-09-24 11:19 reset every account's weekly %
+    fell to 0 while its `d7_reset_ms` moved by under a second, well inside _same_week's 120 s
+    tolerance, so pre- and post-reset readings were taken as one week. The rise across them was
+    negative, the account was dropped from the burn (even the ACTIVE one) while its full 100
+    points joined the pool, and the runway jumped from 11.4 h to 72.9 h. So a sharp fall in the
+    weekly % is a boundary too: a drop of WEEKLY_RESET_DROP_PTS or more, or from at least
+    WEEKLY_RESET_FROM_PCT down to WEEKLY_RESET_TO_PCT or below. Usage only rises within a week."""
+    if not _same_week(newer, older):
+        return True
+    n, o = _num(newer.get("d7")), _num(older.get("d7"))
+    if n is None or o is None:
+        return False
+    return (o - n) >= WEEKLY_RESET_DROP_PTS or (o >= WEEKLY_RESET_FROM_PCT and n <= WEEKLY_RESET_TO_PCT)
+
+
 def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
     """Weekly points left across logged-in accounts, the fleet's measured weekly burn, and how
-    long the pool lasts at that burn. Accounts that need a login are not part of the pool."""
+    long the pool lasts at that burn. Accounts that need a login are not part of the pool.
+
+    An account's burn is the sum of its weekly rises between CONSECUTIVE readings in the last
+    RUNWAY_WINDOW_H, over the summed time between them, skipping every pair that straddles a
+    weekly reset (_week_boundary). So a reset inside the window ends the pre-reset week there
+    and starts a new one, instead of either faking a negative rise that drops the account (the
+    panelwf0139:C8 defect) or discarding the account's measured burn on either side of it."""
     now_ms = now.timestamp() * 1000.0
     pool, burn, spans, resets, measured = 0.0, 0.0, [], [], []
+    reset_in_window, unmeasured = [], []
     for a in snap["accounts"]:
         if a.get("state") == "needs_login" or a.get("d7") is None:
             continue
@@ -211,26 +246,40 @@ def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
         # snapshot taken while the poller was frozen repeats an old reading, and dating it by
         # the snapshot would fake a steep burn (2026-09-24: /usage froze 04:29-07:07).
         cur_ms = _num(a.get("updated_at_ms")) or now_ms
-        base = None
-        for ts, p in _prior(rows, a["email"]):      # keep the OLDEST measurement in the window
+        readings = {cur_ms: a}
+        for ts, p in _prior(rows, a["email"]):
             p_ms = _num(p.get("updated_at_ms")) or ts.timestamp() * 1000.0
             age_min = (cur_ms - p_ms) / 60000.0
-            if age_min <= 0 or age_min > RUNWAY_WINDOW_H * 60.0:
+            if age_min <= 0 or age_min > RUNWAY_WINDOW_H * 60.0 or p.get("d7") is None:
                 continue
-            if p.get("d7") is not None and _same_week(a, p) and (base is None or age_min > base[0]):
-                base = (age_min, float(p["d7"]))
-        if base is None or base[0] < RUNWAY_MIN_SPAN_MIN:
+            readings.setdefault(p_ms, p)             # one reading per measurement time
+        seq = [readings[k] for k in sorted(readings)]
+        stamps = sorted(readings)
+        rise, span, crossed = 0.0, 0.0, False
+        for i in range(1, len(seq)):
+            older, newer = seq[i - 1], seq[i]
+            if _week_boundary(newer, older):
+                crossed = True
+                continue
+            rise += float(newer["d7"]) - float(older["d7"])
+            span += (stamps[i] - stamps[i - 1]) / 60000.0
+        if crossed:
+            reset_in_window.append(a["email"])
+        if span < RUNWAY_MIN_SPAN_MIN:
+            unmeasured.append(a["email"])
             continue
-        rise = d7 - base[1]
         if rise < 0:
+            unmeasured.append(a["email"])
             continue
-        burn += rise / (base[0] / 60.0)
-        spans.append(base[0])
+        burn += rise / (span / 60.0)
+        spans.append(span)
         measured.append(a["email"])
     out = {"pool_left_pts": round(pool, 1), "burn_pts_per_h": None, "runway_h": None,
            "runway_ends_local": None, "next_weekly_reset_local": None,
            "next_weekly_reset_account": None, "hours_to_next_weekly_reset": None,
-           "accounts_measured": measured, "window_min": round(min(spans)) if spans else None}
+           "accounts_measured": measured, "accounts_unmeasured": unmeasured,
+           "accounts_weekly_reset_in_window": reset_in_window,
+           "window_min": round(min(spans)) if spans else None}
     if resets:
         r_ms, r_acct = min(resets)
         out["next_weekly_reset_local"] = datetime.fromtimestamp(r_ms / 1000.0).astimezone().strftime("%a %d %H:%M")
@@ -249,6 +298,11 @@ def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
     out["runway_ends_local"] = datetime.fromtimestamp((now_ms + runway_h * 3_600_000.0) / 1000.0).astimezone().strftime("%a %d %H:%M")
     out["basis"] = (f"{pool:g} weekly pts left / {burn:.1f} pts/h measured over "
                     f"{round(min(spans))}-{round(max(spans))} min on {len(spans)} account(s)")
+    if reset_in_window:
+        out["basis"] += (f"; weekly reset inside the window for {len(reset_in_window)} account(s), "
+                         "readings across it excluded")
+    if unmeasured:
+        out["basis"] += f"; {len(unmeasured)} account(s) unmeasured (burn is a floor)"
     return out
 
 

@@ -249,6 +249,11 @@ else bad "TICK_SKILL_OVERRIDE leaked"; fi
 I14="${NOSTROMO_I14_UNDER_TEST:-$REPO/bin/nostromo-instrument-category-vocabulary.py}"
 LOGDIR="$ROOT/vocab"; mkdir -p "$LOGDIR"
 NOW="$($PY -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).isoformat())')"
+# panelwf0139:C6 — master_plan_sha must be the digest of a REAL plan version, so fixture rows
+# carry the sha256[:12] of a fixture plan the instrument is pointed at (NOSTROMO_MASTER_PLAN).
+mkdir -p "$ROOT/plan"
+printf '# fixture MASTER_PLAN\n- [ ] one step\n' > "$ROOT/plan/MASTER_PLAN.md"
+PLANSHA="$($PY -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest()[:12])" "$ROOT/plan/MASTER_PLAN.md")"
 
 # A fixture row must be a VALID row, or every arm built on it reports the fixture's
 # own defects. `master_plan_sha` is mandatory per tick.md, so it belongs here: when
@@ -261,7 +266,7 @@ write_log() {  # $@ = category values, one row each
 import json,sys
 print(json.dumps({'ts':'$NOW','tick':'t1','pane_id':'p1','label':'w9',
                   'category':sys.argv[1],'action':'none',
-                  'master_plan_sha':'0123456789ab','screen_hash':'abcdef0123456789',
+                  'master_plan_sha':'$PLANSHA','screen_hash':'abcdef0123456789',
                   'reasoning_summary':'fixture'}))" "$c" >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
   done
 }
@@ -273,7 +278,7 @@ write_rows() {
     "$PY" -c "
 import json,sys
 row={'ts':'$NOW','tick':'t1','pane_id':'p1','label':'w9','category':'idle_prompt',
-     'action':'none','tick_bias_applied':'none','master_plan_sha':'0123456789ab',
+     'action':'none','tick_bias_applied':'none','master_plan_sha':'$PLANSHA',
      'screen_hash':'abcdef0123456789','reasoning_summary':'fixture'}
 patch=json.loads(sys.argv[1])
 for k,v in patch.items():
@@ -286,6 +291,9 @@ i14_has() { grep -qF "$1" "$ROOT/out/category-vocabulary.json" 2>/dev/null; }
 run_i14() {
   rm -f "$ROOT/out/category-vocabulary.json"
   env NOSTROMO_REPORTS_DIR="$LOGDIR" NOSTROMO_INSTRUMENTS_DIR="$ROOT/out" \
+      NOSTROMO_MASTER_PLAN="${PLAN_OVERRIDE:-$ROOT/plan/MASTER_PLAN.md}" \
+      NOSTROMO_PLAN_SHA_CHECK_FROM="${PLAN_SHA_FROM:-}" \
+      NOSTROMO_REPO_ROOT="${REPO_ROOT_OVERRIDE:-$REPO}" \
       NOSTROMO_TICK_SKILL="${TICK_SKILL_OVERRIDE:-$REPO/.nostromo-review-agent/commands/tick.md}" \
       "$PY" "$I14" >"$ROOT/out/i14.log" 2>&1
   echo "$?"
@@ -442,7 +450,7 @@ else bad "CORR-NV: wrong-pane correction -> exit $rc: $(v_detail)"; fi
 append_raw "$(corr "$NOW" p1 "$GOODR")"
 "$PY" -c "
 import json;print(json.dumps({'ts':'$NOW','tick':'t1','pane_id':'p1','label':'w9','category':'idle_prompt',
-  'action':'none','tick_bias_applied':'none','master_plan_sha':'0123456789ab','screen_hash':'',
+  'action':'none','tick_bias_applied':'none','master_plan_sha':'$PLANSHA','screen_hash':'',
   'reasoning_summary':'fixture'}))" >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
 rc="$(run_i14)"
 if [ "$rc" = 1 ]; then ok "CORR-NV: a correction written BEFORE the row it names discharges nothing -> FAIL"
@@ -469,7 +477,7 @@ else bad "CORR: seconds-precision correction -> exit $rc: $(v_detail)"; fi
 write_rows '{"screen_hash":""}'
 "$PY" -c "
 import json;print(json.dumps({'ts':'$NOW','tick':'t2','pane_id':'p1','label':'w9','category':'idle_prompt',
-  'action':'none','tick_bias_applied':'none','master_plan_sha':'0123456789ab','screen_read':False,
+  'action':'none','tick_bias_applied':'none','master_plan_sha':'$PLANSHA','screen_read':False,
   'row_type':'correction','corrects_row_ts':'$NOW',
   'reasoning_summary':'Correction, appended rather than edited: that row read no screen'}))" \
   >> "$LOGDIR/orchestrator-2026-09-07.jsonl"
@@ -515,6 +523,69 @@ write_rows '{"screen_delta_from_last":false,"screen_hash":null,"screen_read":fal
 rc="$(run_i14)"
 if [ "$rc" = 0 ]; then ok "I14 headless row (screen_read=false, no delta claim, no hash) -> PASS"
 else bad "I14 flagged an honest headless row -> exit $rc: $(v_detail)"; fi
+
+# ---- PLAN-SHA VALUE (panel wf_0139ed28-138 C6, panelwf0139:C6) ---------------
+# Presence alone let 18 rows carry a hand-typed 6bdd648390a8 that hashes no plan version.
+# RED arms first, then GREEN controls, then the correction discharge and the legacy cutoff.
+write_rows '{"master_plan_sha":"6bdd648390a8"}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "provenance_unknown_plan_sha"' && i14_has '6bdd648390a8'; then
+  ok "C6 RED: a well-formed master_plan_sha that hashes no kept plan -> FAIL, value named"
+else bad "C6: a hand-typed plan sha passed -> exit $rc: $(v_detail)"; fi
+
+write_rows '{"master_plan_sha":"not-a-sha!!"}' '{"master_plan_sha":"12ab"}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "provenance_malformed"'; then
+  ok "C6 RED: a master_plan_sha that is not 12+ hex chars -> FAIL (provenance_malformed)"
+else bad "C6: malformed plan sha passed -> exit $rc: $(v_detail)"; fi
+
+# a SNAPSHOT of an earlier plan version, kept under the reports dir, is a valid digest
+mkdir -p "$LOGDIR/park-x"
+printf '# an earlier plan version\n' > "$LOGDIR/park-x/MASTER_PLAN.pre-0900.md"
+SNAPSHA="$($PY -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest()[:12])" "$LOGDIR/park-x/MASTER_PLAN.pre-0900.md")"
+write_rows "{\"master_plan_sha\":\"$SNAPSHA\"}" '{}'
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "C6 GREEN: the sha of a kept snapshot and of the current plan both PASS"
+else bad "C6: a real snapshot sha was flagged -> exit $rc: $(v_detail)"; fi
+rm -rf "$LOGDIR/park-x"
+write_rows "{\"master_plan_sha\":\"$SNAPSHA\"}"
+rc="$(run_i14)"
+if [ "$rc" = 1 ]; then ok "C6 RED: the same sha FAILS once its snapshot is gone (the check reads the files)"
+else bad "C6: a sha with no backing file passed -> exit $rc: $(v_detail)"; fi
+
+# a full-length sha256 is accepted as well as the 12-char prefix
+FULL="$($PY -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$ROOT/plan/MASTER_PLAN.md")"
+write_rows "{\"master_plan_sha\":\"$FULL\"}"
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "C6 GREEN: a full 64-hex sha256 of the plan PASSes"
+else bad "C6: full-length sha flagged -> exit $rc: $(v_detail)"; fi
+
+# the existing correction mechanism discharges a known bad plan sha
+write_rows '{"master_plan_sha":"6bdd648390a8"}'
+append_raw "$(corr "$NOW" p1 "plan sha was hand-typed; the plan in force hashed e5ffb04f0c51")"
+rc="$(run_i14)"
+if [ "$rc" = 0 ] && v_detail | grep -q 'discharged by correction rows'; then
+  ok "C6: a correction row discharges a known bad plan sha: $(v_detail)"
+else bad "C6: correction did not discharge the bad plan sha -> exit $rc: $(v_detail)"; fi
+
+# legacy rows before the cutoff are exempt from the VALUE check, not from presence
+OLDTS="$($PY -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=2)).isoformat())')"
+write_rows "{\"ts\":\"$OLDTS\",\"master_plan_sha\":\"6bdd648390a8\"}"
+rc="$(PLAN_SHA_FROM="$NOW" run_i14)"
+if [ "$rc" = 0 ]; then ok "C6 GREEN: a row written before NOSTROMO_PLAN_SHA_CHECK_FROM is exempt from the value check"
+else bad "C6: a pre-cutoff legacy row was value-checked -> exit $rc: $(v_detail)"; fi
+write_rows "{\"ts\":\"$OLDTS\",\"master_plan_sha\":\"\"}"
+rc="$(PLAN_SHA_FROM="$NOW" run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "provenance_empty"'; then
+  ok "C6: a pre-cutoff row is still checked for an EMPTY master_plan_sha"
+else bad "C6: pre-cutoff empty sha passed -> exit $rc: $(v_detail)"; fi
+
+# no plan file at all: every value is unverifiable, which is a finding, not a pass
+write_rows '{}'
+rc="$(PLAN_OVERRIDE="$ROOT/no-such-plan.md" REPO_ROOT_OVERRIDE="$ROOT/plan-less" run_i14)"
+if [ "$rc" = 1 ] && i14_has 'unverifiable_no_plan_snapshots'; then
+  ok "C6 fail-closed: with no plan file readable the sha is unverifiable -> FAIL"
+else bad "C6: no plan readable but passed -> exit $rc: $(v_detail)"; fi
 
 echo "---- pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]

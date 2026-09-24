@@ -9,6 +9,10 @@ Drives `_analyse()` directly with synthetic snapshots (no broker, no trend file)
   D  a baseline from a different weekly window (the account reset in between) is not used
   E  a slow burn whose runway outlasts the next reset -> runway reported, no pressure
   F  non-vacuity: under 30 min of history -> runway not claimed, no pressure
+  G  a weekly reset whose reset stamp barely moves but whose weekly % falls is a new week, and
+     the account is still measured on both sides of it (panelwf0139:C8)
+  H  the real 2026-09-24 10:03-11:36 trend rows: the active account is measured across the
+     11:19 reset and the runway raises budget_pressure (panelwf0139:C8)
 
     python3 bin/nostromo-usage-selftest.py [path/to/nostromo-usage.py]
 Exit 0 = all pass, 1 = a check failed, 2 = the module could not be loaded.
@@ -113,6 +117,79 @@ res = run(rows, cur)
 wr = res.get("weekly_runway") or {}
 check("F under 30 min: not claimed", wr.get("runway_h") is None and not runway_reason(res),
       f"basis={wr.get('basis')}")
+
+# G (panelwf0139:C8): a weekly reset whose reset STAMP barely moves (inside _same_week's 120 s
+# tolerance) but whose weekly % falls 64 -> 0. The pre-reset readings must not be used as this
+# week's baseline, and the account must still be measured from its readings on each side.
+st = NOW + 72 * H
+
+
+def acct2(email, d7, measured, active=False, reset_ms=MS(st)):
+    return {"email": email, "active": active, "h5": 10.0, "h5_reset_ms": MS(NOW + 3 * H),
+            "d7": d7, "d7_reset_ms": reset_ms, "state": "fresh", "updated_at_ms": MS(measured)}
+
+
+M = timedelta(minutes=1)
+rows = [snap(NOW - 150 * M, [acct2("x", 60.0, NOW - 150 * M, active=True)]),
+        snap(NOW - 100 * M, [acct2("x", 64.0, NOW - 100 * M, active=True)]),
+        snap(NOW - 60 * M, [acct2("x", 0.0, NOW - 60 * M, active=True, reset_ms=MS(st) + 500)])]
+cur = snap(NOW, [acct2("x", 6.0, NOW, active=True, reset_ms=MS(st) + 300)])
+res = run(rows, cur)
+wr = res.get("weekly_runway") or {}
+check("G weekly reset with an unmoved stamp is detected",
+      "x" in (wr.get("accounts_weekly_reset_in_window") or []),
+      f"reset_in_window={wr.get('accounts_weekly_reset_in_window')} basis={wr.get('basis')}")
+# pre-reset 60->64 over 50 min + post-reset 0->6 over 60 min = 10 pts / 110 min = 5.5 pts/h
+check("G the reset account is still MEASURED, on both sides, never across the reset",
+      "x" in (wr.get("accounts_measured") or []) and wr.get("burn_pts_per_h") == 5.5,
+      f"measured={wr.get('accounts_measured')} burn={wr.get('burn_pts_per_h')}")
+wb = getattr(m, "_week_boundary", None)
+check("G _week_boundary: a fall of >= 20 pts or from >= 30% to <= 5% is a boundary, a 2-pt dip is not",
+      wb is not None
+      and wb({"d7": 40.0, "d7_reset_ms": 1}, {"d7": 64.0, "d7_reset_ms": 1})
+      and not wb({"d7": 62.0, "d7_reset_ms": 1}, {"d7": 64.0, "d7_reset_ms": 1})
+      and wb({"d7": 4.0, "d7_reset_ms": 1}, {"d7": 31.0, "d7_reset_ms": 1}),
+      "drop>=20 / 30%->5% rules" if wb else "no _week_boundary in the module")
+
+# H (panelwf0139:C8, REAL rows): reports/orchestrator/usage-trend.jsonl 2026-09-24 10:03-11:36
+# (account names anonymised). At the 11:19 reset every account but dev1 fell to 0-3% weekly with
+# its reset stamp unchanged to the second. Before the fix the active account (acct-lrob), acct-sov
+# and acct-sen were silently dropped from the burn, the runway read ~73 h on dev1 alone and
+# budget_pressure was false; measured on both sides of the reset the fleet runs out before it.
+REAL = [
+    ["2026-09-24T10:03:59+10:00",[["acct-dev1",1,60.0,1790223599982,48.0,1790369999982,"fresh",1790208112148],["acct-lrob",0,96.0,1790213999721,63.0,1790747999721,"fresh",1790208110872],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,90.0,1790571600295,"fresh",1790208110464],["acct-sen",0,0.0,None,97.0,1790402399645,"fresh",1790208111806]]],
+    ["2026-09-24T10:19:53+10:00",[["acct-dev1",1,73.0,1790223600043,50.0,1790370000043,"fresh",1790209192221],["acct-lrob",0,100.0,1790213999692,64.0,1790747999692,"fresh",1790209190822],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,90.0,1790571600294,"fresh",1790209190440],["acct-sen",0,0.0,None,97.0,1790402399671,"fresh",1790209191853]]],
+    ["2026-09-24T10:29:08+10:00",[["acct-dev1",1,79.0,1790223600150,51.0,1790370000150,"fresh",1790209732334],["acct-lrob",0,100.0,1790213999753,64.0,1790747999753,"fresh",1790209730913],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,90.0,1790571600324,"fresh",1790209730494],["acct-sen",0,0.0,None,97.0,1790402399783,"fresh",1790209731949]]],
+    ["2026-09-24T10:35:11+10:00",[["acct-dev1",1,82.0,1790223600032,52.0,1790370000032,"fresh",1790210092174],["acct-lrob",0,100.0,1790213999806,64.0,1790747999806,"fresh",1790210090954],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,90.0,1790571600316,"fresh",1790210090495],["acct-sen",0,0.0,None,97.0,1790402399718,"fresh",1790210091863]]],
+    ["2026-09-24T10:49:02+10:00",[["acct-dev1",1,87.0,1790223600071,52.0,1790370000071,"fresh",1790210812217],["acct-lrob",0,100.0,1790213999747,64.0,1790747999747,"fresh",1790210810911],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,90.0,1790571600307,"fresh",1790210810471],["acct-sen",0,0.0,None,97.0,1790402399759,"fresh",1790210811903]]],
+    ["2026-09-24T11:19:16+10:00",[["acct-lrob",1,0.0,None,0.0,1790748000000,"fresh",1790212612579],["acct-dev1",0,100.0,1790223599533,54.0,1790369999533,"fresh",1790212614693],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,0.0,1790571600000,"fresh",1790212612094],["acct-sen",0,0.0,None,0.0,1790402400000,"fresh",1790212614029]]],
+    ["2026-09-24T11:26:51+10:00",[["acct-lrob",1,8.0,1790230199737,2.0,1790747999737,"fresh",1790213150871],["acct-dev1",0,100.0,1790223600174,54.0,1790370000174,"fresh",1790213152337],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,0.0,1790571600000,"fresh",1790213150537],["acct-sen",0,0.0,None,0.0,1790402400000,"fresh",1790213151910]]],
+    ["2026-09-24T11:28:37+10:00",[["acct-lrob",1,8.0,1790230199737,2.0,1790747999737,"fresh",1790213150871],["acct-dev1",0,100.0,1790223600174,54.0,1790370000174,"fresh",1790213152337],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,0.0,None,0.0,1790571600000,"fresh",1790213150537],["acct-sen",0,0.0,None,0.0,1790402400000,"fresh",1790213151910]]],
+    ["2026-09-24T11:32:54+10:00",[["acct-lrob",1,12.0,1790230199972,3.0,1790747999972,"fresh",1790213511278],["acct-dev1",0,100.0,1790223599908,54.0,1790369999909,"fresh",1790213513397],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,8.0,1790230799636,2.0,1790571599636,"fresh",1790213510793],["acct-sen",0,5.0,1790230800470,1.0,1790402400470,"fresh",1790213512614]]],
+    ["2026-09-24T11:36:25+10:00",[["acct-lrob",1,14.0,1790230199764,3.0,1790747999764,"fresh",1790213690912],["acct-dev1",0,100.0,1790223600328,54.0,1790370000328,"fresh",1790213692472],["acct-mac",0,0.0,None,0.0,None,"needs_login",1790044107834],["acct-sov",0,9.0,1790230800381,2.0,1790571600381,"fresh",1790213690561],["acct-sen",0,10.0,1790230799764,2.0,1790402399764,"fresh",1790213691955]]]
+]
+
+
+def real_snap(ts, accts):
+    return {"ts": ts, "source": "usage-trend.jsonl", "autoswap": True,
+            "accounts": [{"email": e, "active": bool(act), "h5": h5, "h5_reset_ms": h5r, "d7": d7,
+                          "d7_reset_ms": d7r, "state": state, "updated_at_ms": up}
+                         for e, act, h5, h5r, d7, d7r, state, up in accts]}
+
+
+real = [real_snap(ts, a) for ts, a in REAL]
+now_real = datetime.fromisoformat(REAL[-1][0])
+res = m._analyse(real[-1], real[:-1], now_real)
+wr = res.get("weekly_runway") or {}
+check("H real rows: the ACTIVE account is measured across the 11:19 reset",
+      "acct-lrob" in (wr.get("accounts_measured") or []),
+      f"measured={wr.get('accounts_measured')} unmeasured={wr.get('accounts_unmeasured')}")
+check("H real rows: the reset is reported for the three accounts that reset",
+      {"acct-lrob", "acct-sov", "acct-sen"} <= set(wr.get("accounts_weekly_reset_in_window") or []),
+      f"reset_in_window={wr.get('accounts_weekly_reset_in_window')}")
+check("H real rows: runway ends before the next weekly reset -> budget_pressure",
+      res["budget_pressure"] and runway_reason(res) and (wr.get("runway_h") or 999) < 45,
+      f"runway_h={wr.get('runway_h')} burn={wr.get('burn_pts_per_h')} basis={wr.get('basis')}")
 
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)
