@@ -1309,7 +1309,12 @@ async fn pane_input(
     // this same row as `submitted`. The holder id lets the flush's guard re-check
     // recognise the console as the lease holder rather than refuse itself.
     let submitted = if body.submit {
-        crate::bus::schedule_submit_enter(&state, &pane, caller_console.clone());
+        crate::bus::schedule_submit_enter(
+            &state,
+            &pane,
+            caller_console.clone(),
+            body.allow_controller,
+        );
         Some(true)
     } else {
         None

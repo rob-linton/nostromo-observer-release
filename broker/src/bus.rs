@@ -463,7 +463,18 @@ fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
 /// withhold on the human-keystroke window. It still re-checks the guards at fire
 /// time — passing the lease `holder` so the console's own submit is recognised as
 /// the lease holder rather than refused `console-active` by its own lease.
-pub fn schedule_submit_enter(state: &AppState, pane: &Arc<PaneState>, holder: Option<String>) {
+/// `allow_controller` is the SAME opt-in the request that wrote the text passed
+/// (raw-HTTP `/panes/:id/input` only). The fire-time guard re-check must honour
+/// it: without it a controller target always fails the role guard here, so the
+/// text lands but its Enter is silently dropped while the audit row still says
+/// `submitted:true` (adversary panel wf_a9db463b-67b C0, 2026-09-24: the outside
+/// guard's `/tick` resume of a usage-limit-stopped controller started no turn).
+pub fn schedule_submit_enter(
+    state: &AppState,
+    pane: &Arc<PaneState>,
+    holder: Option<String>,
+    allow_controller: bool,
+) {
     let state = state.clone();
     let pane = pane.clone();
     tokio::spawn(async move {
@@ -479,7 +490,15 @@ pub fn schedule_submit_enter(state: &AppState, pane: &Arc<PaneState>, holder: Op
                 "submit-enter withheld: non-human submit within human-keystroke window");
             return;
         }
-        if check_send_guards(&state.registry, &pane, None, false, holder.as_deref()).is_err() {
+        if check_send_guards(
+            &state.registry,
+            &pane,
+            None,
+            allow_controller,
+            holder.as_deref(),
+        )
+        .is_err()
+        {
             tracing::debug!(pane_id = %pane.pane_id, label = %pane.label,
                 "submit-enter skipped: guard blocked at fire time");
             return;
@@ -942,7 +961,7 @@ mod tests {
         w.ready.store(true, Ordering::Relaxed);
         let (mut rx, _n) = w.open_ws_channel();
         w.mark_human_keystroke(); // a human has a possibly-dormant buffer
-        schedule_submit_enter(&state, &w, None); // agent / origin-less submit
+        schedule_submit_enter(&state, &w, None, false); // agent / origin-less submit
         tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
         tokio::task::yield_now().await;
         assert!(
@@ -957,7 +976,7 @@ mod tests {
         let w = mk_worker(&state, "w1");
         w.ready.store(true, Ordering::Relaxed);
         let (mut rx, _n) = w.open_ws_channel();
-        schedule_submit_enter(&state, &w, Some("console-A".into()));
+        schedule_submit_enter(&state, &w, Some("console-A".into()), false);
         tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
         tokio::task::yield_now().await;
         assert!(
@@ -974,7 +993,7 @@ mod tests {
         w.ready.store(true, Ordering::Relaxed);
         let (mut rx, _n) = w.open_ws_channel();
         // No human keystroke → no dormant buffer → the submit proceeds…
-        schedule_submit_enter(&state, &w, None);
+        schedule_submit_enter(&state, &w, None, false);
         tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
         tokio::task::yield_now().await;
         assert!(drain(&mut rx).iter().any(is_enter), "sends Enter when no human buffer exists");
@@ -982,6 +1001,56 @@ mod tests {
         assert!(
             !w.in_human_keystroke_window(),
             "a non-human submit must not falsely stamp a human keystroke"
+        );
+    }
+
+    // Adversary panel wf_a9db463b-67b C0 (2026-09-24): the outside guard resumes a
+    // usage-limit-stopped CONTROLLER over raw HTTP with allow_controller:true +
+    // submit:true. The fire-time re-check used to hard-code allow_controller=false,
+    // so the controller's Enter was always dropped and no turn started.
+    #[tokio::test(start_paused = true)]
+    async fn submit_enter_controller_with_allow_controller_sends_enter() {
+        let state = test_state();
+        let c = PaneState::new(
+            Role::Controller,
+            "ctl".into(),
+            "/tmp".into(),
+            80,
+            24,
+            "tok".into(),
+        );
+        state.registry.insert(c.clone());
+        c.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = c.open_ws_channel();
+        schedule_submit_enter(&state, &c, None, true);
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            drain(&mut rx).iter().any(is_enter),
+            "an allow_controller submit must send its Enter to the controller"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_enter_controller_without_allow_controller_withheld() {
+        let state = test_state();
+        let c = PaneState::new(
+            Role::Controller,
+            "ctl".into(),
+            "/tmp".into(),
+            80,
+            24,
+            "tok".into(),
+        );
+        state.registry.insert(c.clone());
+        c.ready.store(true, Ordering::Relaxed);
+        let (mut rx, _n) = c.open_ws_channel();
+        schedule_submit_enter(&state, &c, None, false);
+        tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !drain(&mut rx).iter().any(is_enter),
+            "without the opt-in the role guard still refuses a controller Enter"
         );
     }
 
