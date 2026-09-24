@@ -112,11 +112,25 @@ sleep 0.5
 OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 check B3 present "sampleproject/backend/target(queued on the cargo lock)"
 check B3b absent "DRY would rm $C/backend/target ("
+cleanup_locks; PIDS=(); sleep 0.3
+# B4: a HOLDER whose script sets CARGO_TARGET_DIR through a variable AFTER it starts (the build
+# train's run-train.sh, the XO's re-run batches) and whose cwd is outside any clone. /proc/environ
+# never shows that export, so only reading the script finds the target. 2026-09-24 18:45 the gentle
+# phase removed a live build's incremental/ this way (st1845_high:reclaim-disk-live-build).
+# It waits with the read builtin on a FIFO, so no child process carries the exported variable.
+mkfifo "$F/holder.fifo"
+printf 'T=%s/backend/target\nexport CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=$T\nread -r -t 60 _ <> %s/holder.fifo\n' "$C" "$F" > "$F/holder.sh"
+LOCK4="$F/cargo4.lock"; : > "$LOCK4"   # its own lock: nothing left over from B1-B3 can hold it
+(cd "$F" && exec flock "$LOCK4" bash "$F/holder.sh") >/dev/null 2>&1 & PIDS+=($!)   # holder, cwd outside any clone
+sleep 0.5
+OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK4" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check B4 absent "DRY would rm $C/backend/target/debug/incremental"
+check B4b absent "sampleproject/backend/target(queued on the cargo lock)"   # holding, not waiting: the arm tests a HOLDER
 cleanup_locks
 
 if [ "$fail" -ne 0 ]; then
   echo "--- guard output ---"; printf '%s\n' "$OUT" | sed "s#$F#<fixture>#g"
   echo "selftest: FAIL"; exit 1
 fi
-echo "selftest: PASS (11/11)"
+echo "selftest: PASS (13/13)"
 exit 0
