@@ -427,7 +427,7 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-short"),
                 c5_close("c5-short", "stood down, not ours", "stood_down")])
 check("C5a-RED-1: a stood_down close whose reason is 20 chars (>= 10, < 40) is NOT honoured",
       "c5-short" in aged and rc == 1)
-rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-long"),
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c5-long"),
                 c5_close("c5-long", WHY40, "stood_down")])
 check("C5a-GREEN-1: the same stood_down close with a 40+ char reason closes it", "c5-long" not in aged and rc == 0)
 rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-res10"),
@@ -463,7 +463,7 @@ check("C5c-REPORT-1: the finding names the un-honoured close and the rule it fai
 check("C5c-REPORT-2: stdout prints NOT HONOURED and the verdict line counts it",
       "NOT HONOURED [same-write-decision-close]" in v.get("stdout", "")
       and "close(s) NOT honoured" in v.get("stdout", ""))
-rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sw10"),
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c5-sw10"),
                 c5_close("c5-sw10", WHY40, "stood_down", hours_ago=MIN10)])
 check("C5c-GREEN-1: the same stood_down close stamped 10 min after filing closes it",
       "c5-sw10" not in aged and rc == 0)
@@ -481,6 +481,29 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-peer"),
                 esc_at("over_claim", MIN1, severity="critical", id="c5-peer", state="stood_down", close_reason=WHY40)])
 check("C5c-RED-3: a same-kind re-file carrying state=stood_down 1 min after filing is NOT honoured",
       "c5-peer" in aged and rc == 1)
+
+# panel266a:C0/C8 — stood_down cannot retire a critical, nor an open operator question (opq:).
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-crit"),
+                c5_close("c0-crit", WHY40, "stood_down")])
+check("C0-266a-RED-1: a stood_down close of a CRITICAL (40+ chars, 3 h after filing) is NOT honoured",
+      "c0-crit" in aged and rc == 1)
+rc, aged = run([esc_at("xo_fault", 3, severity="high", id="opq:Q9-test"),
+                c5_close("opq:Q9-test", WHY40, "stood_down")])
+check("C0-266a-RED-2: a stood_down close of an operator question (opq:) is NOT honoured",
+      "opq:q9-test" in {a.lower() for a in aged} and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c0-high"),
+                c5_close("c0-high", WHY40, "stood_down")])
+check("C0-266a-GREEN-1: control - a stood_down close of a HIGH non-question still closes it",
+      "c0-high" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-sup-old"),
+                esc_at("over_claim", 0.2, severity="minor", id="c0-sup-new"),
+                c5_close("c0-sup-old", "superseded by c0-sup-new, which re-files the defect with current evidence",
+                         "superseded", hours_ago=MIN10)])
+check("C0-266a-GREEN-2: a critical can still be SUPERSEDED by a named escalation", "c0-sup-old" not in aged and rc == 0)
+rc, aged = run([{"ts": "2026-09-24T06:00:00+00:00", "label": "w1", "id": "c0-hist", "reason": "r", "severity": "critical"},
+                {"ts": "2026-09-24T06:30:00+00:00", "label": "resolution", "reason": "resolved:c0-hist", "closes": "c0-hist",
+                 "state": "stood_down", "close_reason": WHY40}])
+check("C0-266a-HIST: a critical stood down BEFORE the rule's instant is still honoured", "c0-hist" not in aged and rc == 0)
 
 # operator_gated is a decision close too: 40 chars, like stood_down / superseded.
 rc, aged = run([esc("c5-opg"), resolution("c5-opg", "operator_gated")])   # evidence is 23 chars

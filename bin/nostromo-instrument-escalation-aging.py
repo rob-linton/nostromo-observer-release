@@ -509,6 +509,16 @@ SAME_WRITE_MIN = 5.0
 BACKING_REQUIRED_SINCE = datetime(2026, 9, 24, 2, 0, 0, tzinfo=timezone.utc)  # 12:00 AEST
 
 
+# panel266a:C0/C8 (adversary panel wf_266afc1c-94f, critical): a stood_down close retired ANY
+# escalation, critical included, with 40 characters of prose and no evidence, and it retired open
+# OPERATOR QUESTIONS (id `opq:...`) that only the operator can answer. From this instant a
+# stood_down close is NOT honoured for (a) a critical escalation, which must be resolved with a
+# backing artifact, superseded by a named escalation, or operator_gated on an OD; nor (b) an
+# operator question (`opq:` id), which is closed only by operator_gated on the OD that records it
+# or by a resolved close backed by the answer. History before the instant is kept.
+STAND_DOWN_RULES_SINCE = datetime(2026, 9, 24, 7, 50, 0, tzinfo=timezone.utc)  # 17:50 AEST
+
+
 def backing_required_since():
     raw = os.environ.get("NOSTROMO_I10_BACKING_SINCE", "").strip()
     t = _aware(lib.parse_ts(raw)) if raw else None
@@ -602,6 +612,15 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
         return ("decision-reason-under-40",
                 f"a {state} close says why in {len(why)} chars; a decision close needs "
                 f">= {MIN_DECISION_REASON_CHARS}")
+    if state == "stood down" and (close_ts is None or close_ts >= STAND_DOWN_RULES_SINCE):
+        if _severity(esc_row) == "critical":
+            return ("critical-stand-down",
+                    "a critical escalation cannot be stood down: resolve it with a backing "
+                    "artifact, supersede it with a named escalation, or operator_gate it on an OD")
+        if _s_get(esc_row, "id").strip().lower().startswith("opq:"):
+            return ("operator-question-stand-down",
+                    "an open operator question cannot be stood down: only the operator can "
+                    "answer it, so close it operator_gated on the OD that records it")
     if state == "operator gated":
         od_ok, od_why = lib.od_verified(_close_text(close_row))
         if not od_ok:
