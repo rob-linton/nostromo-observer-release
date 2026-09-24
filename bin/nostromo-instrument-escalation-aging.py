@@ -577,18 +577,22 @@ def _close_text(row) -> str:
     ))
 
 
-def names_other_escalation(close_row, esc_row, esc_names) -> str:
-    """The first OTHER existing escalation the close names (delimiter-anchored), or ''."""
+def names_other_escalations(close_row, esc_row, esc_names) -> list:
+    """Every OTHER existing escalation the close names (delimiter-anchored), sorted."""
     own = {x.strip().lower() for x in (_s_get(esc_row, "id"), _s_get(esc_row, "reason")) if x}
     text = _close_text(close_row).lower()
-    for name in sorted(set(esc_names) - own):
-        if re.search(r"(?<![a-z0-9_\-:.])" + re.escape(name) + r"(?![a-z0-9_\-])", text):
-            return name
-    return ""
+    return [name for name in sorted(set(esc_names) - own)
+            if re.search(r"(?<![a-z0-9_\-:.])" + re.escape(name) + r"(?![a-z0-9_\-])", text)]
+
+
+def names_other_escalation(close_row, esc_row, esc_names) -> str:
+    """The first OTHER existing escalation the close names (delimiter-anchored), or ''."""
+    names = names_other_escalations(close_row, esc_row, esc_names)
+    return names[0] if names else ""
 
 
 def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
-                       field_asserted=False, backed_fn=None):
+                       field_asserted=False, backed_fn=None, open_fn=None):
     """None when `close_row` (stamped close_ts) is an HONOURED close of the escalation `esc_row`
     (filed esc_ts), else (rule, why). THE honour predicate: this gate uses it for every close, and
     close-without-fix uses it to decide whether a later decision close RETRACTS an unbacked fix
@@ -599,7 +603,10 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
       decision close (stood_down / superseded / operator_gated) says why in >= 40 chars;
       operator_gated cites an OD-<n> that MASTER_PLAN.md carries (lib.od_verified, the same check
         close-without-fix applies to an "operator ruled" exemption);
-      superseded names ANOTHER escalation that exists in the log;
+      superseded names ANOTHER escalation that exists in the log, and, when the caller passes
+        open_fn (escalation-aging does), one that is still OPEN (panel5b3c:C0 / panelfad1:C8:
+        a supersede into an umbrella that is itself already closed carried the condition into
+        nothing, so it stopped blocking without being fixed);
       not a same-write: a decision close < 5 min after filing is refused, a resolved one stands
         only if backed_fn (default: close-without-fix's close_backed) finds it backed."""
     close_row, esc_row = close_row or {}, esc_row or {}
@@ -642,6 +649,13 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
         return ("superseded-names-no-escalation",
                 "a superseded close must name, in its reason or `closes`, ANOTHER escalation "
                 "id that exists in this log")
+    if state == "superseded" and open_fn is not None:
+        named = names_other_escalations(close_row, esc_row, esc_names)
+        if not any(open_fn(n) for n in named):
+            return ("superseded-into-closed-escalation",
+                    f"a superseded close must name an escalation that is still OPEN; every one "
+                    f"it names ({', '.join(named)}) is already closed, so the condition would be "
+                    f"carried into nothing")
     if (gap is None or gap < SAME_WRITE_MIN) and state in DECISION_STATES:
         return ("same-write-decision-close",
                 f"a {state} close {when}; a decision close must come >= {SAME_WRITE_MIN:g} min "
@@ -849,6 +863,33 @@ def analyze(path: pathlib.Path):
     # One predicate, close_problem_rows(), module-level so close-without-fix calls the same one
     # for its retraction path. These wrappers only cache it and feed it this log's facts.
     esc_names = escalation_names([g["row"] for g in facts if g["ok"]])
+    # panel5b3c:C0: the escalation rows each name stands for, so a superseded close can be
+    # honoured only when what it names is still open.
+    facts_by_name: dict = {}
+    for g in facts:
+        if g["ok"] and not _close_shaped(g.get("row") or {}):
+            nm = (_s_get(g["row"], "id") or _s_get(g["row"], "reason")).strip().lower()
+            if len(nm) >= 3:
+                facts_by_name.setdefault(nm, []).append(g)
+    _open_in_progress: set = set()
+
+    def escalation_open(name):
+        """True when some escalation row that `name` stands for is still open. A row whose
+        openness is being worked out further up this call chain (a supersede cycle) counts as
+        closed, so a cycle of supersedes closes nothing."""
+        for g in facts_by_name.get(name, ()):
+            if g["idx"] in _open_in_progress:
+                continue
+            if is_closure_row(g):
+                continue
+            _open_in_progress.add(g["idx"])
+            try:
+                if resolution_of(g) is None:
+                    return True
+            finally:
+                _open_in_progress.discard(g["idx"])
+        return False
+
     _problems: dict = {}
     unhonoured: dict = {}    # escalation idx -> {(close idx, rule): record}
 
@@ -858,7 +899,8 @@ def analyze(path: pathlib.Path):
         if key not in _problems:
             _problems[key] = close_problem_rows(later.get("row") or {}, later["ts"],
                                                 f.get("row") or {}, f["ts"], esc_names,
-                                                field_asserted=field_asserted)
+                                                field_asserted=field_asserted,
+                                                open_fn=escalation_open)
         return _problems[key]
 
     def note_unhonoured(f, later, p):

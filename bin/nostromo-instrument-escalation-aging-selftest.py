@@ -452,6 +452,30 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sup-old"),
 check("C5a-GREEN-3: a superseded close naming another existing escalation id closes it",
       "c5-sup-old" not in aged and rc == 0)
 
+# panel5b3c:C0 / panelfad1:C8 — a superseded close must name an escalation that is still OPEN.
+# Before the fix, superseding into an umbrella that was itself already closed was honoured, so the
+# condition stopped blocking with nothing left carrying it.
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0s-old"),
+                esc_at("over_claim", 3, severity="high", id="c0s-umb"),
+                c5_close("c0s-umb", WHY40, "stood_down", hours_ago=MIN10),
+                c5_close("c0s-old", "superseded by c0s-umb, which carries the same defect with fresher evidence",
+                         "superseded", hours_ago=MIN10)])
+check("C0S-RED-1: a superseded close naming an escalation that is already CLOSED is NOT honoured",
+      "c0s-old" in aged and "c0s-umb" not in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0s-old2"),
+                esc_at("over_claim", 0.2, severity="minor", id="c0s-umb2"),
+                c5_close("c0s-old2", "superseded by c0s-umb2, which carries the same defect with fresher evidence",
+                         "superseded", hours_ago=MIN10)])
+check("C0S-GREEN-1: the same close naming an escalation that is still OPEN closes it",
+      "c0s-old2" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0s-a"),
+                esc_at("over_claim", 3, severity="critical", id="c0s-b"),
+                c5_close("c0s-a", "superseded by c0s-b, which carries the same defect with fresher evidence",
+                         "superseded", hours_ago=MIN10),
+                c5_close("c0s-b", "superseded by c0s-a, which carries the same defect with fresher evidence",
+                         "superseded", hours_ago=MIN10)])
+check("C0S-RED-2: two escalations superseding each other do not both close", rc == 1 and ("c0s-a" in aged or "c0s-b" in aged))
+
 # C5c — filing and closing in one write: the gate never saw the escalation open.
 v = {}
 rc, aged = run([esc_at("over_claim", 3, severity="high", id="c5-sw"),
