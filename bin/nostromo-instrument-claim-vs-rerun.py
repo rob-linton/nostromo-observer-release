@@ -1015,8 +1015,13 @@ _WAIVER_WRITERS_WHEN_CLAIMANT_UNKNOWN = _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN | {"o
 def _waiver_for(c: dict, waivers: list):
     """The waiver row that covers claim `c`, or None. A waiver counts when it names one of the
     claim's refs, post-dates the claim, gives a reason of >= MIN_WAIVER_REASON_CHARS, and is not
-    the claimant waiving itself (when the claimant is unknown, only the XO / operator may waive)."""
-    for w in waivers:
+    the claimant waiving itself (when the claimant is unknown, only the XO / operator may waive).
+    The NEWEST covering waiver wins, so a later waiver replaces a void one instead of hiding behind
+    it (escalation panel35f5:C4: a 14:43 waiver the XO had declared void kept being printed as the
+    reason a claim was discharged, after the claim had been re-run)."""
+    _order = sorted(enumerate(waivers), reverse=True,
+                    key=lambda iw: (iw[1]["ts"] is not None, iw[1]["ts"] or 0, iw[0]))
+    for _, w in _order:
         if not any(_ref_match(rr, c["refs"]) for rr in w["refs"]):
             continue
         if c["ts_dt"] is not None and (w["ts"] is None or w["ts"] < c["ts_dt"]):

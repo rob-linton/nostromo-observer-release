@@ -627,6 +627,12 @@ with tempfile.TemporaryDirectory() as _d:
           [(True, None, "bin/nostromo-rerun-receipt.sh")])
 
 
+# panel35f5:C4 — the NEWEST covering waiver is the one reported, so a void waiver can be replaced.
+_OLDW = "OLD-VOID waiver reason, written first and later declared void by the XO itself"
+_NEWW = "NEW waiver reason, written second, citing the re-run that replaced the void one"
+rc, out, fnd = _gate(_P30, [], waive=[("7501", "xo", _OLDW), ("7501", "xo", _NEWW)])
+check("C4-35f5 the newest of two waivers is the one printed", ("NEW waiver reason" in out, "OLD-VOID" in out), (True, False))
+
 # panel41f9:C5 — a waiver over a claim whose measured re-run FAILED is labelled REFUTED.
 _neg = _receipt("7501", "error: 3 failed", code=1, ts=_ago(hours=2))
 rc, out, fnd = _gate(_P30, [_neg], waive=[("7501", "xo", _WHY)])
