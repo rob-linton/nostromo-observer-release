@@ -138,6 +138,14 @@ _LOCK_QUEUED="$( for _p in $_LOCK_WAITERS; do
     _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
     readlink "/proc/$_p/cwd" 2>/dev/null
     [ -n "$_ctd" ] && printf '%s\n' "$_ctd"
+    # A waiter's script may set CARGO_TARGET_DIR only after it gets the lock, so neither its cwd nor
+    # its environment names the target it will build into. Its arguments usually do (panelwf7eb:C8:
+    # `flock <lock> /var/tmp/opsb/gated-build.sh libs /home/reviewer/src/sampleproject4/backend test`
+    # waited with cwd /var/tmp/opsb, and the sweep deleted sampleproject4's target under it). Every
+    # existing directory named in its command line counts too.
+    tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | tr ' ' '\n' | tr -d "\"';" | while IFS= read -r _a; do
+      case "$_a" in /?*) [ -d "$_a" ] && printf '%s\n' "${_a%/}";; esac
+    done
   done | sort -u )"
 target_queued() {  # $1 = target dir, $2 = clone dir; true if a lane waiting on the cargo lock uses it
   local t="$1" c="$2" line

@@ -20,7 +20,9 @@ fi
 #   A6  the guard exits 0 with a worktree whose directory is gone
 #   B1  a clone whose only user WAITS on the cargo lock is not build-busy: its incremental/ goes
 #   B2  a clone whose user HOLDS the cargo lock stays build-busy: its incremental/ is kept
-#   (B1 is RED on the pre-fix guard, which counted every lock waiter as a live build.)
+#   B3  a waiter whose cwd is elsewhere but whose ARGUMENTS name the clone: its target is not swept
+#   (B1 is RED on the pre-fix guard, which counted every lock waiter as a live build; B3 is RED
+#   on the guard that read only the waiter's cwd and environment.)
 #
 # RED on the pre-fix guard (A2-A4 fail: it iterated the six clone names only), GREEN on the fix.
 #   bash bin/reclaim-disk-selftest.sh [path/to/reclaim-disk.sh]
@@ -100,11 +102,21 @@ cleanup_locks; PIDS=(); sleep 0.3
 sleep 0.5
 OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 check B2 absent "DRY would rm $C/backend/target/debug/incremental"
+cleanup_locks; PIDS=(); sleep 0.3
+# B3: a waiter whose cwd is outside the clone but whose command line names the clone keeps its
+# target out of the whole-target sweep (panelwf7eb:C8).
+(cd "$F" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # holder, outside any clone
+sleep 0.5
+(cd "$F" && exec flock "$LOCK" bash -c 'sleep 60' _ "$C/backend") >/dev/null 2>&1 & PIDS+=($!)  # waiter
+sleep 0.5
+OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check B3 present "sampleproject/backend/target(queued on the cargo lock)"
+check B3b absent "DRY would rm $C/backend/target ("
 cleanup_locks
 
 if [ "$fail" -ne 0 ]; then
   echo "--- guard output ---"; printf '%s\n' "$OUT" | sed "s#$F#<fixture>#g"
   echo "selftest: FAIL"; exit 1
 fi
-echo "selftest: PASS (9/9)"
+echo "selftest: PASS (11/11)"
 exit 0
