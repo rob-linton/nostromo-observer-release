@@ -63,13 +63,60 @@ def usage():
         return {"budget_pressure": None, "reasons": [f"usage UNMEASURED this tick: {e}"]}
 
 
+def aged_set():
+    """The CLOSE-OR-BLOCK set as the escalation-aging gate measured it (panelfad1:C7: a status and a
+    digest called the set "5, all operator-owned" while the gate reported 19, 14 of them XO-owned).
+    Read from the gate's own verdict file, never counted by hand: the count, a split by severity and by
+    owner (label "operator" = the operator's; everything else is the XO's to close), and the ids.
+    A verdict file older than the last escalation write is flagged stale."""
+    vpath = os.path.join(OR, "instruments", "escalation-aging.json")
+    esc = os.path.join(OR, "escalations.jsonl")
+    try:
+        v = json.load(open(vpath))
+    except Exception as e:
+        return {"count": None, "error": f"escalation-aging verdict unreadable: {e}"}
+    sev, label = {}, {}
+    try:
+        for line in open(esc, errors="ignore"):
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            i = str(r.get("id") or "").strip().lower()
+            if i and "closes" not in r and "state" not in r:
+                sev[i] = str(r.get("severity") or "?").lower()
+                label[i] = str(r.get("label") or "").lower()
+    except Exception:
+        pass
+    ids, by_sev, by_owner = [], {}, {"operator": 0, "xo": 0}
+    for f in v.get("findings") or []:
+        m = re.search(r"--match '([^']+)'", str(f.get("close_with") or ""))
+        i = m.group(1) if m else str(f.get("label") or "?")
+        ids.append(i)
+        s_ = sev.get(i.lower(), "?")
+        by_sev[s_] = by_sev.get(s_, 0) + 1
+        owner = "operator" if (label.get(i.lower()) == "operator" or i.lower().startswith("opq:")) else "xo"
+        by_owner[owner] += 1
+    stale = bool(os.path.exists(esc) and os.path.getmtime(esc) > os.path.getmtime(vpath))
+    return {"count": len(ids), "by_severity": by_sev, "by_owner": by_owner, "ids": ids,
+            "stale_vs_escalations": stale}
+
+
+def aged_line(a):
+    if a.get("count") is None:
+        return f"CLOSE-OR-BLOCK set: UNKNOWN ({a.get('error')})"
+    sev = ", ".join(f"{k} {n}" for k, n in sorted(a["by_severity"].items()))
+    return (f"CLOSE-OR-BLOCK set: {a['count']} aged ({sev}); XO-owned {a['by_owner']['xo']}, "
+            f"operator-owned {a['by_owner']['operator']}" + (" [STALE: re-run the floor]" if a["stale_vs_escalations"] else ""))
+
+
 def floor():
     row = _last_json_line(os.path.join(OR, "instruments", "floor-history.jsonl")) or {}
     ts = _parse(row.get("ts"))
     esc = os.path.join(OR, "escalations.jsonl")
     stale = bool(ts and os.path.exists(esc) and os.path.getmtime(esc) > ts.timestamp())
     return {"close_or_block": row.get("close_or_block", "UNKNOWN"), "blocking": row.get("blocking", []),
-            "at": _iso(ts), "stale_vs_escalations": stale}
+            "at": _iso(ts), "stale_vs_escalations": stale, "aged": aged_set()}
 
 
 def loops():
@@ -164,13 +211,18 @@ def main():
                  f"wk={a.get('seven_day_pct')} {a.get('state')}" for a in (u.get("accounts") or [])]
         push = {k: doc[k] for k in ("schema", "generated_at", "generator", "loops", "workers")}
         push["plan"] = {k: pl[k] for k in ("loaded", "name", "state", "master_plan_sha", "dod") if k in pl}
-        push["attention"] = {"floor": doc["attention"]["floor"], "escalations_1h": doc["attention"]["escalations_1h"],
+        fl = dict(doc["attention"]["floor"])
+        ag = dict(fl.get("aged") or {})
+        ag.pop("ids", None)   # the push is size-capped (~2 KB); the full id list stays in harness-summary.json
+        fl["aged"] = ag
+        push["attention"] = {"floor": fl, "escalations_1h": doc["attention"]["escalations_1h"],
                              "operator_items": [i[:60] for i in doc["attention"]["operator_items"]],  # never truncate the list
                              "usage": {"budget_pressure": u.get("budget_pressure"), "accounts": accts},
                              "xo_note": note[:300]}
         s = json.dumps(push, ensure_ascii=True)
         open(push_out, "w").write(s)
         print(f"push payload {len(s)} bytes -> {push_out}")
+    print(aged_line(doc["attention"]["floor"]["aged"]))
     print(f"summary written: floor={doc['attention']['floor']['close_or_block']} "
           f"tick={doc['loops']['tick']['last_fire']} esc_1h={doc['attention']['escalations_1h']} "
           f"usage_pressure={u.get('budget_pressure')}")
