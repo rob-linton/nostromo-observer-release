@@ -186,6 +186,26 @@ with tempfile.TemporaryDirectory() as d:
     check("C5 control: with no allowlist the prefix still scopes branches (no PR/g finding)",
           "PR/g005a-rest-withhold" not in rep5)
 
+    # --- K3 (panelwf7eb:K3): unpushed local work, clones derived when unconfigured -----
+    # floor-config here has no worker_clone_paths, so before the fix step 4b never ran.
+    ex = tmp / "exec"
+    git(ex, "checkout", "-q", "-b", "PR/prd-local-unpushed", "origin/main")
+    (ex / "local.txt").write_text("local only\n")
+    git(ex, "add", "local.txt")
+    old_env = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00", GIT_COMMITTER_DATE="2020-01-01T00:00:00")
+    subprocess.run(["git", *GIT_ID, "commit", "-q", "-m", "never pushed"], cwd=ex, env=old_env, check=True)
+    git(ex, "checkout", "-q", "-b", "scratch/outside-plan")
+    git(ex, "checkout", "-q", "main")
+    rc6, out6, rep6 = run(tmp, r"^(?:prd-|PR/g[01]\d\d[a-z]?-)", open_prs=[])
+    doc6 = json.loads((tmp / "inst" / "unmerged-work.json").read_text())
+    ins6 = " ".join(str(x) for x in doc6.get("inputs", []))
+    check("K3 RED: with no worker_clone_paths the clones are derived and the scan runs",
+          "(derived)" in ins6 and "scan NOT run" not in ins6)
+    check("K3 RED: an unpushed PR/prd-… local branch (allowlist matched without 'PR/') is reported",
+          "PR/prd-local-unpushed" in rep6)
+    check("K3 GREEN: an unpushed branch outside the plan allowlist is NOT reported",
+          "scratch/outside-plan" not in rep6)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)}: {FAILS}")
