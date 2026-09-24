@@ -7,8 +7,13 @@ byte-identical file). Default mapping:
     <repo>/NOTTRACKED/<file>   <->   /nottracked/<repo-basename>/<file>
 
 Subcommands (run `bin/ssm-secrets.py <cmd> -h` for flags):
+    search   WORD... [--json]          find a secret by name/description, across EVERY repo's
+                                       prefix under /nottracked (metadata only, no decryption)
+    list     [--json] [--mine]         every secret under /nottracked with its description
+    describe NAME "TEXT"               set/replace a secret's plain-English description
     status   [--check]                 local vs SSM, by content hash — never prints a value
-    push     [NAME...] [--dry-run]     upload new/changed local files (create or overwrite)
+    push     [NAME...] [--description TEXT] [--dry-run]   upload new/changed local files;
+                                       a NEW secret must carry a description
     pull     [NAME...] [--dry-run] [--force]   restore files from SSM (0600, atomic)
     get      NAME --out FILE|- [--line N]      one value to a 0600 file, or stdout for piping
     history  NAME                      version metadata (never values)
@@ -24,12 +29,17 @@ Secret-handling invariants (the selftest pins every one of them):
   * `pull` refuses to write into a directory git does not ignore, and never overwrites a
     differing local file without --force (which keeps a 0600 .bak-<UTC> copy first).
   * Every put is read back and hash-compared, so a mangled round trip fails loudly.
+  * Every secret carries a searchable description (what it is, where it is used, its line
+    layout). A description that contains the secret itself is refused.
+  * NAME may be a file name (resolved under the prefix) or, for get/describe/history/delete,
+    a full parameter name starting with "/" as printed by search/list.
 
 Config: --dir / SSM_SECRETS_DIR (default <repo>/NOTTRACKED) · --prefix / SSM_SECRETS_PREFIX
-(default /nottracked/<basename of the dir's parent>) · --kms-key / SSM_SECRETS_KMS_KEY
+(default /nottracked/<basename of the dir's parent>) · --root / SSM_SECRETS_ROOT (search/list
+scope, default /nottracked) · --kms-key / SSM_SECRETS_KMS_KEY
 (default: the AWS-managed alias/aws/ssm) · --profile / --region (else the AWS CLI defaults).
 SSM_SECRETS_AWS overrides the `aws` binary (the selftest points it at a fake).
-Exit codes: 0 ok · 1 error · 2 refused/usage · 3 drift (status --check).
+Exit codes: 0 ok · 1 error · 2 refused/usage · 3 drift (status --check) · 4 no match (search).
 """
 from __future__ import annotations
 
@@ -57,8 +67,12 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 SKIP_RE = re.compile(r"(^\.|\.bak-\d{8}T\d{6}Z$|~$|\.swp$)")
 PREFIX_RE = re.compile(r"^(/[A-Za-z0-9_.-]+)+$")
 MANAGED_BY = "ssm-secrets"
+DEFAULT_ROOT = "/nottracked"
+DESC_MIN, DESC_MAX = 20, 1024
+# Descriptions written by the first version of this tool only named the source file.
+LEGACY_DESC_MARK = "managed by bin/ssm-secrets.py"
 
-EXIT_OK, EXIT_ERR, EXIT_REFUSED, EXIT_DRIFT = 0, 1, 2, 3
+EXIT_OK, EXIT_ERR, EXIT_REFUSED, EXIT_DRIFT, EXIT_NOMATCH = 0, 1, 2, 3, 4
 
 
 class Refused(Exception):
@@ -92,6 +106,23 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def needs_description(desc) -> bool:
+    return not desc or LEGACY_DESC_MARK in desc
+
+
+def check_description(text: str) -> str:
+    """Validate a human description; it must never contain secret material."""
+    text = (text or "").strip()
+    if not DESC_MIN <= len(text) <= DESC_MAX:
+        raise Refused("description must be %d-%d characters — say what the secret is, where it is "
+                      "used, and its line layout" % (DESC_MIN, DESC_MAX))
+    if LEGACY_DESC_MARK in text:
+        raise Refused("description must describe the secret, not just its source file")
+    if redact(text) != text:
+        raise Refused("description contains the secret value (or a line of it) — refusing")
+    return text
+
+
 # ----------------------------------------------------------------------------- config
 class Ctx:
     def __init__(self, a: argparse.Namespace):
@@ -101,6 +132,9 @@ class Ctx:
         self.prefix = (a.prefix or os.environ.get("SSM_SECRETS_PREFIX") or default_prefix).rstrip("/")
         if not PREFIX_RE.match(self.prefix):
             raise Refused("invalid prefix %r (want /seg[/seg...], chars A-Za-z0-9_.-)" % self.prefix)
+        self.root = (getattr(a, "root", None) or os.environ.get("SSM_SECRETS_ROOT") or DEFAULT_ROOT).rstrip("/")
+        if not PREFIX_RE.match(self.root):
+            raise Refused("invalid root %r" % self.root)
         self.kms_key = a.kms_key or os.environ.get("SSM_SECRETS_KMS_KEY") or None
         self.aws_bin = os.environ.get("SSM_SECRETS_AWS") or "aws"
         self.aws_flags = []
@@ -111,7 +145,8 @@ class Ctx:
         self.source_root = "%s/%s" % (self.dir.parent.name, self.dir.name)
 
     def pname(self, name: str) -> str:
-        return "%s/%s" % (self.prefix, name)
+        """A file name -> <prefix>/<name>; a full parameter name ("/...") is used as-is."""
+        return name if name.startswith("/") else "%s/%s" % (self.prefix, name)
 
     # -- AWS -----------------------------------------------------------------
     def aws(self, args, request=None):
@@ -155,6 +190,32 @@ class Ctx:
                 remember(p.get("Value", ""))
             found[name] = p
         return found
+
+    def meta(self, path: str, recursive: bool) -> dict:
+        """Metadata (Description, Version, Tier, KeyId, ...) for parameters under `path` —
+        describe-parameters never returns values, so this needs no decryption."""
+        flt = "Key=Path,Option=%s,Values=%s" % ("Recursive" if recursive else "OneLevel", path)
+        return {p["Name"]: p for p in self.aws(["ssm", "describe-parameters", "--parameter-filters", flt])
+                .get("Parameters", [])}
+
+    def meta_one(self, full_name: str) -> dict:
+        found = self.aws(["ssm", "describe-parameters", "--parameter-filters",
+                          "Key=Name,Option=Equals,Values=%s" % full_name]).get("Parameters", [])
+        if not found:
+            raise AwsError("ParameterNotFound: %s" % full_name)
+        return found[0]
+
+    def put(self, full_name: str, value: str, description: str, tier: str, key_id, overwrite: bool,
+            source: str) -> dict:
+        req = {"Name": full_name, "Value": value, "Type": "SecureString", "Description": description,
+               "Tier": tier, "DataType": "text"}
+        if key_id:
+            req["KeyId"] = key_id
+        if overwrite:
+            req["Overwrite"] = True  # SSM rejects Tags together with Overwrite
+        else:
+            req["Tags"] = [{"Key": "managed-by", "Value": MANAGED_BY}, {"Key": "source", "Value": source}]
+        return self.aws(["ssm", "put-parameter"], request=req)
 
     def get_one(self, name: str) -> dict:
         p = self.aws(["ssm", "get-parameter", "--name", self.pname(name), "--with-decryption"])["Parameter"]
@@ -248,6 +309,7 @@ def short_date(p: dict) -> str:
 def cmd_status(ctx: Ctx, a) -> int:
     local, skipped = scan_local(ctx.dir)
     remote = ctx.remote(with_values=True)
+    meta = ctx.meta(ctx.prefix, recursive=False)
     print("dir    %s" % ctx.dir)
     print("prefix %s   (%s)" % (ctx.prefix, ctx.whoami()))
     names = sorted(set(local) | set(remote))
@@ -255,7 +317,7 @@ def cmd_status(ctx: Ctx, a) -> int:
         print("(no secret files and no parameters under the prefix)")
     width = max([len(n) for n in names] + [4])
     print("%-*s  %-12s %-16s %s" % (width, "NAME", "LOCAL", "SSM", "STATE"))
-    drift, loose = 0, 0
+    drift, loose, undescribed = 0, 0, 0
     for n in names:
         lp, rp = local.get(n), remote.get(n)
         lcol = rcol = "-"
@@ -278,6 +340,9 @@ def cmd_status(ctx: Ctx, a) -> int:
         else:
             state = "ssm-only"
         drift += state != "in-sync"
+        if rp and needs_description(meta.get(ctx.pname(n), {}).get("Description")):
+            undescribed += 1
+            state += " (needs description)"
         print("%-*s  %-12s %-16s %s" % (width, n, lcol, rcol, state))
     for n, why in skipped:
         print("skipped %s — %s" % (n, why))
@@ -287,8 +352,81 @@ def cmd_status(ctx: Ctx, a) -> int:
         stray = [p.name for p in ctx.dir.iterdir() if p.name.startswith(".ssm-secrets-")]
         if stray:
             print("! leftover temp entries from an interrupted run: %s (safe to delete)" % ", ".join(stray))
-    print("%d name(s), %d not in sync" % (len(names), drift))
-    return EXIT_DRIFT if (a.check and drift) else EXIT_OK
+    print("%d name(s), %d not in sync, %d without a description" % (len(names), drift, undescribed))
+    return EXIT_DRIFT if (a.check and (drift or undescribed)) else EXIT_OK
+
+
+def catalog(ctx: Ctx, a) -> list:
+    scope = ctx.prefix if getattr(a, "mine", False) else ctx.root
+    rows = []
+    for name, p in sorted(ctx.meta(scope, recursive=True).items()):
+        desc = p.get("Description") or ""
+        rows.append({"name": name, "description": "" if needs_description(desc) else desc,
+                     "needs_description": needs_description(desc), "version": p.get("Version"),
+                     "last_modified": str(p.get("LastModifiedDate", ""))[:10], "type": p.get("Type")})
+    return rows
+
+
+def print_rows(rows: list, as_json: bool, of_terms: int = 0) -> None:
+    if as_json:
+        print(json.dumps(rows, indent=2))
+        return
+    for r in rows:
+        score = "   [%d/%d words]" % (r["matched_terms"], of_terms) if of_terms else ""
+        print("%s   v%s %s%s" % (r["name"], r["version"], r["last_modified"], score))
+        print("    %s" % (r["description"] or "[NEEDS DESCRIPTION — run: describe %s \"...\"]" % r["name"]))
+
+
+def cmd_list(ctx: Ctx, a) -> int:
+    rows = catalog(ctx, a)
+    if not a.json:
+        print("%d secret(s) under %s   (%s)" % (len(rows), ctx.prefix if a.mine else ctx.root, ctx.whoami()))
+    print_rows(rows, a.json)
+    undescribed = sum(r["needs_description"] for r in rows)
+    if undescribed and not a.json:
+        print("! %d secret(s) need a description" % undescribed)
+    return EXIT_OK
+
+
+def cmd_search(ctx: Ctx, a) -> int:
+    # Split quoted phrases too: `search "proxmox api"` must mean the two words.
+    terms = [w for t in a.terms for w in t.lower().split()]
+    if not terms:
+        raise Refused("give at least one search word")
+    rows = catalog(ctx, a)
+    scored = []
+    for r in rows:
+        hay = (r["name"] + " " + r["description"]).lower()
+        hits = sum(1 for t in terms if t in hay)
+        if hits:
+            scored.append((hits, r))
+    scored.sort(key=lambda x: (-x[0], x[1]["name"]))
+    best = [dict(r, matched_terms=h) for h, r in scored]
+    if a.json:
+        print(json.dumps(best, indent=2))
+    elif best:
+        print("%d of %d secret(s) under %s match %s (best first):" % (len(best), len(rows), ctx.root, " ".join(terms)))
+        print_rows(best, False, len(terms))
+        print("fetch one with: bin/ssm-secrets.py get <full name> --out <0600 file>|- ")
+    else:
+        print("no secret under %s matches %s — run `list` to see all %d" % (ctx.root, " ".join(terms), len(rows)))
+    return EXIT_OK if best else EXIT_NOMATCH
+
+
+def cmd_describe(ctx: Ctx, a) -> int:
+    full = ctx.pname(a.name)
+    md = ctx.meta_one(full)
+    value = ctx.get_one(full)["Value"]  # needed to re-put, and so the description can be checked against it
+    desc = check_description(a.text)
+    if desc == md.get("Description"):
+        print("unchanged  %s" % full)
+        return EXIT_OK
+    put = ctx.put(full, value, desc, md.get("Tier") or "Standard", ctx.kms_key or md.get("KeyId"),
+                  overwrite=True, source="")
+    if ctx.get_one(full).get("Value") != value:
+        raise AwsError("read-back of %s does NOT match after re-describing" % full)
+    print("described  %s -> v%s (value unchanged, read back)" % (full, put.get("Version")))
+    return EXIT_OK
 
 
 def cmd_push(ctx: Ctx, a) -> int:
@@ -299,42 +437,40 @@ def cmd_push(ctx: Ctx, a) -> int:
     if unknown:
         raise Refused("not found locally: %s" % ", ".join(unknown))
     names = a.names or sorted(local)
+    if a.description is not None and len(names) != 1:
+        raise Refused("--description applies to exactly one NAME")
     remote = ctx.remote(with_values=True)
+    meta = ctx.meta(ctx.prefix, recursive=False)
     print("push %s -> %s   (%s)%s" % (ctx.dir, ctx.prefix, ctx.whoami(), "   [dry-run]" if a.dry_run else ""))
-    limit = TIER_LIMIT[a.tier]
     failures = 0
     for n in names:
         try:
             text = read_local(local[n])
+            rp, md = remote.get(n), meta.get(ctx.pname(n), {})
+            # Never downgrade: SSM refuses Advanced -> Standard.
+            tier = "Advanced" if md.get("Tier") == "Advanced" else a.tier
             size = len(text.encode("utf-8"))
-            if size > limit:
+            if size > TIER_LIMIT[tier]:
                 raise Refused("%d bytes exceeds the %s-tier limit of %d (use --tier Advanced, max 8192)"
-                              % (size, a.tier, limit))
-            rp = remote.get(n)
-            if rp and sha(text.encode("utf-8")) == sha(rp["Value"].encode("utf-8")):
+                              % (size, tier, TIER_LIMIT[tier]))
+            if a.description is not None:
+                desc = check_description(a.description)
+            elif rp and not needs_description(md.get("Description")):
+                desc = md["Description"]  # overwrite keeps the existing description
+            else:
+                raise Refused("no description — push it alone with: push %s --description \"<what it is, "
+                              "where it is used, line layout>\"" % n)
+            same_value = rp and sha(text.encode("utf-8")) == sha(rp["Value"].encode("utf-8"))
+            if same_value and desc == md.get("Description"):
                 print("  unchanged  %s (v%s)" % (n, rp.get("Version")))
                 continue
-            action = "update" if rp else "create"
+            action = ("describe" if same_value else "update") if rp else "create"
             label = "%s v%s->v%s" % (action, rp.get("Version"), int(rp.get("Version", 0)) + 1) if rp else action
             if a.dry_run:
                 print("  would %-12s %s (%d bytes)" % (label, n, size))
                 continue
-            req = {
-                "Name": ctx.pname(n),
-                "Value": text,
-                "Type": "SecureString",
-                "Description": "%s/%s — managed by bin/ssm-secrets.py" % (ctx.source_root, n),
-                "Tier": a.tier,
-                "DataType": "text",
-            }
-            if ctx.kms_key:
-                req["KeyId"] = ctx.kms_key
-            if rp:
-                req["Overwrite"] = True  # SSM rejects Tags together with Overwrite
-            else:
-                req["Tags"] = [{"Key": "managed-by", "Value": MANAGED_BY},
-                               {"Key": "source", "Value": "%s/%s" % (ctx.source_root, n)}]
-            put = ctx.aws(["ssm", "put-parameter"], request=req)
+            put = ctx.put(ctx.pname(n), text, desc, tier, ctx.kms_key or md.get("KeyId"),
+                          overwrite=bool(rp), source="%s/%s" % (ctx.source_root, n))
             back = ctx.get_one(n)
             if back.get("Value") != text:
                 raise AwsError("read-back of %s does NOT match the local file (round trip mangled it)" % n)
@@ -466,14 +602,27 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--profile", help="AWS CLI profile")
     common.add_argument("--region", help="AWS region")
 
+    common.add_argument("--root", help="search/list scope (default /nottracked — every repo)")
+
     ap = argparse.ArgumentParser(prog="ssm-secrets.py", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("search", parents=[common], help="find secrets by words in name/description")
+    s.add_argument("terms", nargs="+")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--mine", action="store_true", help="only this repo's prefix")
+    s = sub.add_parser("list", parents=[common], help="every secret with its description")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--mine", action="store_true", help="only this repo's prefix")
+    s = sub.add_parser("describe", parents=[common], help="set a secret's description")
+    s.add_argument("name")
+    s.add_argument("text")
     s = sub.add_parser("status", parents=[common], help="compare local files with SSM")
     s.add_argument("--check", action="store_true", help="exit 3 if anything is not in sync")
     s = sub.add_parser("push", parents=[common], help="upload new/changed local files")
     s.add_argument("names", nargs="*")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--tier", choices=sorted(TIER_LIMIT), default="Standard")
+    s.add_argument("--description", help="plain-English description (required for a NEW secret)")
     s = sub.add_parser("pull", parents=[common], help="restore local files from SSM")
     s.add_argument("names", nargs="*")
     s.add_argument("--dry-run", action="store_true")
@@ -493,7 +642,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-COMMANDS = {"status": cmd_status, "push": cmd_push, "pull": cmd_pull, "get": cmd_get,
+COMMANDS = {"search": cmd_search, "list": cmd_list, "describe": cmd_describe, "status": cmd_status, "push": cmd_push, "pull": cmd_pull, "get": cmd_get,
             "history": cmd_history, "delete": cmd_delete, "harden": cmd_harden}
 
 

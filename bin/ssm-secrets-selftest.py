@@ -91,6 +91,17 @@ elif op == "put-parameter":
            "Tags": r.get("Tags") if not old else old.get("Tags"),
            "Hist": (old.get("Hist", []) if old else []) + [ver]}
     P[n] = rec; save(); out({"Version": ver, "Tier": r.get("Tier")})
+elif op == "describe-parameters":
+    f = dict(kv.split("=", 1) for kv in opt("--parameter-filters").split(","))
+    v = f["Values"]
+    if f["Key"] == "Name":
+        sel = [p for n, p in P.items() if n == v]
+    elif f["Option"] == "Recursive":
+        sel = [p for n, p in P.items() if n.startswith(v + "/")]
+    else:
+        sel = [p for n, p in P.items() if n.startswith(v + "/") and "/" not in n[len(v) + 1:]]
+    out({"Parameters": [{k: p.get(k) for k in ("Name", "Type", "Description", "Version", "Tier", "KeyId",
+                                                 "LastModifiedDate")} for p in sorted(sel, key=lambda p: p["Name"])]})
 elif op == "get-parameter-history":
     n = opt("--name")
     if n not in P: fail("ParameterNotFound", "")
@@ -113,7 +124,8 @@ SECRETS = {
     "sa.json": '{"private_key": "-----BEGIN KEY-----\\nDDDsecretkeymaterial\\n-----END KEY-----\\n"}\n',
 }
 FORBID = ["S3cretPassw0rd-AAA", "token-without-newline-BBB", "line1-CCC-secret", "line2-CCC-secret",
-          "DDDsecretkeymaterial", "BIGSECRET-FFF", "ROTATED-GGG", "REMOTE-EDIT-HHH"]
+          "DDDsecretkeymaterial", "BIGSECRET-FFF", "ROTATED-GGG", "REMOTE-EDIT-HHH",
+          "sk-OTHER-III", "LEGACY-JJJ", "ELSEWHERE-KKK"]
 
 failures = []
 
@@ -190,22 +202,45 @@ def run(tmp: pathlib.Path) -> int:
     rc, o, e = tool("status", "--check", *D)
     check(rc == 3, "status --check exits 3 on drift")
 
-    print("push --dry-run")
+    DESCS = {
+        "ssh-box.txt": "Root SSH login for test host box01; line 1 = user, line 2 = password",
+        "nonl.txt": "API token for the fixture service, one line with no trailing newline",
+        "crlf.txt": "Windows-style two-line credential used to prove CRLF round trips",
+        "sa.json": "Google service-account JSON key for the analytics exporter",
+    }
+
+    print("descriptions are mandatory for NEW secrets")
     rc, o, e = tool("push", "--dry-run", *D)
-    check(rc == 0 and not params(), "dry-run writes nothing")
-    check(o.count("would create") == 4, "dry-run plans 4 creates")
+    check(rc == 1 and e.count("no description") == 4 and not params(), "dry-run flags 4 undescribed new files")
+    rc, o, e = tool("push", *D)
+    check(rc == 1 and e.count("no description") == 4 and not params(), "bulk push refuses undescribed new files")
+    rc, o, e = tool("push", "ssh-box.txt", "nonl.txt", "--description", DESCS["ssh-box.txt"], *D)
+    check(rc == 2 and "exactly one NAME" in e, "--description needs exactly one NAME")
+    rc, o, e = tool("push", "ssh-box.txt", "--description", "too short", *D)
+    check(rc == 1 and "20-1024" in e and not params(), "too-short description refused")
+    rc, o, e = tool("push", "ssh-box.txt", "--description", "box01 root password is S3cretPassw0rd-AAA ok", *D)
+    check(rc == 1 and "contains the secret" in e and not params(), "description containing the secret refused")
+    rc, o, e = tool("push", "ssh-box.txt", "--description", "demo-repo/NOTTRACKED/ssh-box.txt — managed by bin/ssm-secrets.py", *D)
+    check(rc == 1 and "not just its source file" in e, "legacy file-name-only description refused")
+    rc, o, e = tool("push", "ssh-box.txt", "--description", DESCS["ssh-box.txt"], "--dry-run", *D)
+    check(rc == 0 and "would create" in o and not params(), "described dry-run plans a create, writes nothing")
 
     print("push (create) with pass-through flags")
-    rc, o, e = tool("push", *D, "--profile", "p1", "--region", "r1", "--kms-key", "alias/custom")
-    check(rc == 0, "push exits 0 (%s)" % e.strip()[:200])
+    outs = ""
+    for n in SECRETS:
+        rc, o, e = tool("push", n, "--description", DESCS[n], *D, "--profile", "p1", "--region", "r1",
+                        "--kms-key", "alias/custom")
+        check(rc == 0, "push %s exits 0 (%s)" % (n, e.strip()[:200]))
+        outs += o
     P = params()
     check(sorted(P) == sorted("%s/%s" % (pre, n) for n in SECRETS), "one parameter per file")
     check(all(P["%s/%s" % (pre, n)]["Value"] == v for n, v in SECRETS.items()),
           "values byte-exact (CRLF, no trailing newline, JSON)")
+    check(all(P["%s/%s" % (pre, n)]["Description"] == d for n, d in DESCS.items()), "descriptions stored")
     check(all(p["Type"] == "SecureString" and p["KeyId"] == "alias/custom" for p in P.values()),
           "SecureString with the requested KMS key")
     check(all({"Key": "managed-by", "Value": "ssm-secrets"} in p["Tags"] for p in P.values()), "tags set on create")
-    check(o.count("byte-identical") == 4, "every put read back and verified")
+    check(outs.count("byte-identical") == 4, "every put read back and verified")
     entries = [json.loads(l) for l in log.read_text().splitlines()]
     check(any(x.get("global") == ["--profile", "p1", "--region", "r1"] for x in entries),
           "--profile/--region passed through")
@@ -231,15 +266,21 @@ def run(tmp: pathlib.Path) -> int:
     p = params()["%s/ssh-box.txt" % pre]
     check(rc == 0 and p["Version"] == 2 and p["Value"] == "root\nROTATED-GGG\n", "overwrite -> v2 (no Tags sent)")
     check({"Key": "managed-by", "Value": "ssm-secrets"} in p["Tags"], "tags survive the overwrite")
+    check(p["Description"] == DESCS["ssh-box.txt"], "overwrite keeps the existing description")
+    check(p["KeyId"] == "alias/custom", "overwrite keeps the existing KMS key")
 
     print("oversize + non-UTF-8 + unknown name")
     (sd / "big.txt").write_text("BIGSECRET-FFF" + "x" * 5000)
     rc, o, e = tool("push", "big.txt", *D)
     check(rc == 1 and "Standard-tier limit" in e, "oversize refused locally with a tier hint")
     check("%s/big.txt" % pre not in params(), "oversize never uploaded")
-    rc, o, e = tool("push", "big.txt", "--tier", "Advanced", *D)
+    rc, o, e = tool("push", "big.txt", "--tier", "Advanced", "--description", "Oversized fixture that needs the Advanced tier", *D)
     check(rc == 0 and params().get("%s/big.txt" % pre, {}).get("Tier") == "Advanced",
           "the same file uploads with --tier Advanced")
+    (sd / "big.txt").write_text("BIGSECRET-FFF" + "y" * 5000)
+    rc, o, e = tool("push", "big.txt", *D)
+    b = params().get("%s/big.txt" % pre, {})
+    check(rc == 0 and b.get("Tier") == "Advanced" and b.get("Version") == 2, "overwrite never downgrades Advanced")
     tool("delete", "big.txt", "--yes", *D)
     (sd / "big.txt").unlink()
     (sd / "bin.dat").write_bytes(b"\xff\xfe\x00")
@@ -301,6 +342,86 @@ def run(tmp: pathlib.Path) -> int:
     check(rc == 2, "get --line out of range refused")
     rc, o, e = tool("get", "missing.txt", "--out", "-", *D)
     check(rc == 1, "get of a missing parameter errors")
+
+    print("search / list / describe")
+    st = json.loads(state.read_text())
+    seed = {
+        "/nottracked/other-repo/openai.txt": ("sk-OTHER-III-openai-key\n", "OpenAI API key for the docs chatbot (single line)"),
+        "/nottracked/other-repo/legacy.txt": ("LEGACY-JJJ-value\n", "other-repo/NOTTRACKED/legacy.txt — managed by bin/ssm-secrets.py"),
+        "/elsewhere/not-ours.txt": ("ELSEWHERE-KKK\n", "Out-of-scope parameter that search must not return"),
+    }
+    for n, (v, d) in seed.items():
+        st["params"][n] = {"Name": n, "Type": "SecureString", "Value": v, "Version": 1, "Tier": "Standard",
+                           "DataType": "text", "LastModifiedDate": "2026-09-24T00:00:00", "Description": d,
+                           "KeyId": "alias/aws/ssm", "Tags": [], "Hist": [1]}
+    state.write_text(json.dumps(st))
+    log_before = len(log.read_text().splitlines())
+
+    rc, o, e = tool("list", *D)
+    check(rc == 0 and all("%s/%s" % (pre, n) in o for n in SECRETS), "list shows this repo's secrets")
+    check("/nottracked/other-repo/openai.txt" in o and "/elsewhere" not in o, "list spans every repo under the root, nothing outside")
+    check(DESCS["sa.json"] in o and "OpenAI API key" in o, "list prints descriptions")
+    check("NEEDS DESCRIPTION" in o and "1 secret(s) need a description" in o, "list flags the legacy file-name-only description")
+    rc, o, e = tool("list", "--mine", *D)
+    check(rc == 0 and "other-repo" not in o and "%s/ssh-box.txt" % pre in o, "list --mine limits to this repo")
+    rc, o, e = tool("list", "--json", *D)
+    rows = json.loads(o)
+    check(len(rows) == 6 and all(set(r) >= {"name", "description", "needs_description"} for r in rows)
+          and not any("Value" in r or "value" in r for r in rows), "list --json: 6 rows, metadata only")
+
+    rc, o, e = tool("search", "openai", "KEY", *D)
+    check(rc == 0 and o.index("other-repo/openai.txt") < o.index("sa.json"),
+          "search is case-insensitive, spans repos, and ranks the best match first")
+    rc, o, e = tool("search", "OpenAI chatbot", *D)
+    check(rc == 0 and "other-repo/openai.txt" in o, "a quoted multi-word phrase is split into words")
+    rc, o, e = tool("search", "   ", *D)
+    check(rc == 2, "a blank query is refused")
+    rc, o, e = tool("search", "ssh", "password", *D)
+    check(rc == 0 and "%s/ssh-box.txt" % pre in o and "matching" not in o, "search matches name + description words")
+    rc, o, e = tool("search", "service-account", "--json", *D)
+    hits = json.loads(o)
+    check(rc == 0 and [h["name"] for h in hits] == ["%s/sa.json" % pre] and hits[0]["matched_terms"] == 1,
+          "search --json returns just the match")
+    rc, o, e = tool("search", "zzz-no-such-thing", *D)
+    check(rc == 4 and "run `list`" in o, "no match exits 4 and points at list")
+    rc, o, e = tool("search", "openai", "--mine", *D)
+    check(rc == 4, "search --mine does not see other repos")
+    new_calls = [json.loads(l) for l in log.read_text().splitlines()[log_before:]]
+    ops = {tuple(x["argv"][:2]) for x in new_calls if "argv" in x}
+    check(ops <= {("ssm", "describe-parameters"), ("sts", "get-caller-identity"), ("configure", "get")}
+          and not any("--with-decryption" in x.get("argv", []) for x in new_calls),
+          "list/search never decrypt or fetch a value")
+
+    rc, o, e = tool("get", "/nottracked/other-repo/openai.txt", "--out", "-", *D, allow_secret_stdout=True)
+    check(rc == 0 and o == "sk-OTHER-III-openai-key\n", "get accepts a full name printed by search")
+
+    good = "Legacy integration password for the other-repo nightly job (single line)"
+    rc, o, e = tool("describe", "/nottracked/other-repo/legacy.txt", good, *D)
+    L = params()["/nottracked/other-repo/legacy.txt"]
+    check(rc == 0 and L["Description"] == good and L["Value"] == "LEGACY-JJJ-value\n" and L["Version"] == 2,
+          "describe sets the description, keeps the value, bumps the version")
+    check(L["KeyId"] == "alias/aws/ssm" and L["Tier"] == "Standard", "describe keeps key + tier")
+    rc, o, e = tool("list", *D)
+    check("NEEDS DESCRIPTION" not in o, "no undescribed secrets remain")
+    rc, o, e = tool("describe", "/nottracked/other-repo/legacy.txt", good, *D)
+    check(rc == 0 and "unchanged" in o and params()["/nottracked/other-repo/legacy.txt"]["Version"] == 2,
+          "re-describing with the same text is a no-op")
+    rc, o, e = tool("describe", "/nottracked/other-repo/openai.txt", "key sk-OTHER-III-openai-key for chatbot", *D)
+    check(rc == 2 and "contains the secret" in e
+          and params()["/nottracked/other-repo/openai.txt"]["Version"] == 1, "describe refuses text containing the secret")
+    rc, o, e = tool("describe", "nope.txt", good, *D)
+    check(rc == 1, "describe of a missing secret errors")
+
+    rc, o, e = tool("status", "--check", *D)
+    check(rc == 0, "status --check clean before the legacy-description probe")
+    st = json.loads(state.read_text())
+    st["params"]["%s/crlf.txt" % pre]["Description"] = "demo-repo/NOTTRACKED/crlf.txt — managed by bin/ssm-secrets.py"
+    state.write_text(json.dumps(st))
+    rc, o, e = tool("status", "--check", *D)
+    check(rc == 3 and "needs description" in o, "status --check fails on an undescribed secret")
+    rc, o, e = tool("describe", "crlf.txt", DESCS["crlf.txt"], *D)
+    rc, o, e = tool("status", "--check", *D)
+    check(rc == 0, "describing it clears status --check")
 
     print("history")
     rc, o, e = tool("history", "ssh-box.txt", *D)
