@@ -165,6 +165,9 @@ CMD_STR="$*"
 # Provenance of the TESTED tree (panel wf_c9afd330-240 C1), not of the caller's cwd.
 CLONE="$TREE"
 HEAD_SHA="$(git -C "$TREE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# The repo-relative directory the command ran in ('' = repo root). claim-vs-rerun clears a PR
+# claim only when these directories cover every code root the PR changed (panelwfda50:C2).
+TREE_PREFIX="$(git -C "$TREE" rev-parse --show-prefix 2>/dev/null || echo "?")"
 # Milliseconds from python3: `date +%s%3N` is not portable — uutils coreutils (this box)
 # ignores %3N and prints nanoseconds, so duration_ms read ~1e6 too high.
 START_MS=$(now_ms)
@@ -190,10 +193,10 @@ esac
 mkdir -p "$(dirname "$LOG")"
 python3 - "$LOG" "$CLAIM_REF" "$CMD_STR" "$EXIT_CODE" "$BY" "$CLAIMED_BY" \
              "$INDEPENDENCE" "$ORACLE" "$PROVES" "$NOTE" "$CLONE" "$HEAD_SHA" \
-             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$CLAIMED_CMD" "$EXPECT" <<'PY'
+             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$CLAIMED_CMD" "$EXPECT" "$TREE_PREFIX" <<'PY'
 import json, sys, datetime
 (log, ref, cmd, code, by, claimed_by, indep, oracle, proves, note,
- clone, head, t0, t1, out_sha, out_tail, claimed_cmd, expect) = sys.argv[1:19]
+ clone, head, t0, t1, out_sha, out_tail, claimed_cmd, expect, tree_prefix) = sys.argv[1:20]
 # The SAME test claim-vs-rerun's _oracle_problem applies: the command run must CONTAIN the
 # claimed command verbatim. An absent --claimed-cmd is "unstated", and I7 will not count it.
 unstated = not claimed_cmd.strip()
@@ -213,6 +216,7 @@ row = {
               "own wrong green under any re-run.",
     "clone": clone,
     "head_sha": head,
+    "tree_prefix": None if tree_prefix == "?" else tree_prefix.strip("/"),
     "duration_ms": int(t1) - int(t0),
     "output_sha256": out_sha,
     "output_tail": out_tail[-400:],

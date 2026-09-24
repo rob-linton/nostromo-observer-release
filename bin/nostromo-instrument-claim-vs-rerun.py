@@ -750,6 +750,135 @@ def _claim_kinds(c: dict) -> set:
 # claimant corroborating itself (panel wf_8b4b380d-fc0 C1).
 _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN = {"xo", "controller"}
 
+
+# --- C2 (adversary panel wfda50): a re-run must cover the CODE the PR changed ----------------------
+# A receipt used to discharge a PR claim whatever tree it ran in. The XO's receipt for sampleproject
+# #8029 re-ran `cargo test` in tools/haos-ctl, while #8029's main change was 649 lines in
+# tools/haos-cluster-config-installer plus its integration tests, none of which were re-run; the
+# claim still read as corroborated. So a PR claim now lists its CODE ROOTS: for every changed file
+# (docs and images excluded), the nearest directory at the merge commit holding a build manifest
+# (Cargo.toml, pubspec.yaml, package.json, pyproject.toml, go.mod). A receipt covers a root when the
+# directory it ran in (its `tree_prefix`, recorded by bin/nostromo-rerun-receipt.sh) is that root or
+# an ancestor of it. The claim clears only when its receipts cover EVERY root.
+# A receipt written before the wrapper recorded `tree_prefix` gets one derived from its `clone` path
+# while that path still exists; one whose tree is gone keeps the old behaviour (covers all) and is
+# counted on the verdict line as coverage-unknown, never silently.
+_MANIFESTS = ("Cargo.toml", "pubspec.yaml", "package.json", "pyproject.toml", "go.mod")
+_NON_CODE_RX = re.compile(r"\.(?:md|txt|png|jpe?g|gif|svg|webp|pdf|csv)$|(?:^|/)(?:docs?|Documentation)/", re.I)
+_COV_STATS = {"coverage_unknown": 0, "roots_unavailable": []}
+_ROOTS_CACHE: dict = {}
+_PREFIX_CACHE: dict = {}
+_REPO_DIRS = None
+
+
+def _repo_dirs() -> dict:
+    """slug (lowercase) -> local clone dir, from floor-config (execution_repo_dir + also_audit_repos)."""
+    global _REPO_DIRS
+    if _REPO_DIRS is not None:
+        return _REPO_DIRS
+    out = {}
+    try:
+        cfg = json.loads((lib.reports_dir() / "floor-config.json").read_text())
+    except Exception:
+        cfg = {}
+    dirs = []
+    if cfg.get("execution_repo_dir"):
+        out[str(EXEC_REPO).lower()] = str(cfg["execution_repo_dir"])
+    for a in cfg.get("also_audit_repos") or []:
+        d = a.get("dir") if isinstance(a, dict) else a
+        if d:
+            dirs.append(str(d))
+    for d in dirs:
+        try:
+            url = subprocess.run(["git", "-C", d, "config", "--get", "remote.origin.url"],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+        except Exception:
+            continue
+        m = re.search(r"github\.com[:/]+([^/]+/[^/]+?)(?:\.git)?/?$", url)
+        if m:
+            out.setdefault(m.group(1).lower(), d)
+    _REPO_DIRS = out
+    return out
+
+
+def _git_lines(d: str, *args) -> list:
+    """stdout lines of `git -C d args`, or None when git fails (the caller reports it)."""
+    try:
+        p = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=60)
+    except Exception:
+        return None
+    if p.returncode != 0:
+        return None
+    return [ln for ln in p.stdout.splitlines() if ln]
+
+
+def _code_roots_at(changed: list, manifest_dirs: set) -> set:
+    """Nearest manifest directory ('' = repo root) of each changed code file; files under no
+    manifest are dropped (no build re-runs them)."""
+    roots = set()
+    for f in changed:
+        if _NON_CODE_RX.search(f):
+            continue
+        parts = f.split("/")[:-1]
+        while True:
+            cand = "/".join(parts)
+            if cand in manifest_dirs:
+                roots.add(cand)
+                break
+            if not parts:
+                break
+            parts.pop()
+    return roots
+
+
+def _pr_code_roots(c: dict):
+    """The code roots claim `c` changed, or None when they cannot be computed (not a PR claim,
+    no local clone, the merge commit absent locally)."""
+    if not c.get("number"):
+        return None
+    sha = next((r for r in c.get("refs") or [] if _is_hex(r) and len(r) >= 40), None)
+    d = _repo_dirs().get(str(c.get("repo") or EXEC_REPO).lower())
+    if not sha or not d:
+        return None
+    if sha in _ROOTS_CACHE:
+        return _ROOTS_CACHE[sha]
+    changed = _git_lines(d, "diff", "--name-only", sha + "^1", sha)
+    files = _git_lines(d, "ls-tree", "-r", "--name-only", sha)
+    if changed is None or files is None:
+        _COV_STATS["roots_unavailable"].append(c.get("label"))
+        _ROOTS_CACHE[sha] = None
+        return None
+    mdirs = {("/".join(f.split("/")[:-1])) for f in files if f.rsplit("/", 1)[-1] in _MANIFESTS}
+    roots = _code_roots_at(changed, mdirs)
+    _ROOTS_CACHE[sha] = roots
+    return roots
+
+
+def _receipt_prefix(raw: dict):
+    """The repo-relative directory a receipt ran in ('' = repo root), or None if unknown."""
+    p = raw.get("tree_prefix")
+    if isinstance(p, str):
+        return p.strip("/")
+    clone = raw.get("clone")
+    if not clone or not isinstance(clone, str):
+        return None
+    if clone in _PREFIX_CACHE:
+        return _PREFIX_CACHE[clone]
+    out = _git_lines(clone, "rev-parse", "--show-prefix") if os.path.isdir(clone) else None
+    val = None
+    if out is not None:
+        val = (out[0] if out else "").strip("/")
+    _PREFIX_CACHE[clone] = val
+    return val
+
+
+def _roots_covered(prefix, roots: set) -> set:
+    if prefix is None:
+        return set(roots)
+    if prefix == "":
+        return set(roots)
+    return {r for r in roots if r == prefix or r.startswith(prefix + "/")}
+
 # --- C3 (adversary panel wf_0139ed28-138): a re-run must reproduce the COUNT the claim stated ----
 # ExampleOrg-deployment#209's body claimed "census 22/22"; the XO's measured re-run printed
 # "21/21 passed" with exit 0, and the gate discharged the claim, because exit 0 was the whole
@@ -792,7 +921,8 @@ def _count_mismatch(c: dict, r: dict):
     return None
 
 
-def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, count_mismatches=None):
+def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, count_mismatches=None,
+               uncovered_roots=None):
     """Does the set of GREEN measured receipts clear claim `c`? -> (ok, kinds_covered).
 
     A receipt counts when it names one of the claim's refs, post-dates the claim, is not the
@@ -802,6 +932,10 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
     ok = False
     need = _claim_kinds(c)
     covered = set()
+    # C2: the code roots the PR changed; empty/None = no coverage constraint (docs-only, not a PR).
+    roots = _pr_code_roots(c) or set()
+    covered_roots = set()
+    _unknown_counted = False
     for r in green:
         hit = next((rr for rr in r["refs"] if _ref_match(rr, c["refs"])), None)
         if hit is None:
@@ -838,6 +972,18 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
                 count_mismatches.append({"claim": c["label"], "claimed": mm[0], "rerun": mm[1],
                                          "by": r.get("by"), "ts": (r.get("raw") or {}).get("ts")})
             continue
+        # CODE COVERAGE (C2): this receipt covers only the code roots under the tree it ran in.
+        if roots:
+            pref = _receipt_prefix(r["raw"])
+            if pref is None and not _unknown_counted:
+                _COV_STATS["coverage_unknown"] += 1
+                _unknown_counted = True
+            got = _roots_covered(pref, roots)
+            if not got:
+                if uncovered_roots is not None:
+                    uncovered_roots.append({"claim": c["label"], "tree": pref, "roots": sorted(roots)})
+                continue
+            covered_roots |= got
         # KIND COVERAGE: this receipt clears only the kinds its re-run performed.
         covered |= _receipt_kinds(r["raw"])
         # An unparsed verdict names the command that produced it on its own line: an XO re-run whose
@@ -848,9 +994,12 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
                 and re.sub(r"[^a-z]", "", str(r.get("by") or "").lower()) in _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN:
             covered |= need
         want = need - _ANY_RERUN_KINDS
-        if (want and want <= covered) or (not want and covered):
+        if ((want and want <= covered) or (not want and covered)) and covered_roots >= roots:
             ok = True
             break
+    if not ok and roots and covered and not (covered_roots >= roots) and uncovered_roots is not None:
+        uncovered_roots.append({"claim": c["label"], "tree": "partial",
+                                "roots": sorted(roots - covered_roots)})
     return ok, covered
 
 
@@ -1535,6 +1684,7 @@ def main() -> None:
     self_receipts = []
     ci_corroborated = []
     count_mismatches = []   # C3: receipts whose re-run printed a different pass count
+    uncovered_roots = []    # C2 (panelwfda50): receipts whose tree missed code the PR changed
     waived = []             # C2: claims an explicit waiver covers (never a re-run)
     n_expired_findings = 0
     for c in claims:
@@ -1545,7 +1695,9 @@ def main() -> None:
             ci_corroborated.append(c["label"])
             continue
         n_mm = len(count_mismatches)
-        ok, covered = _discharge(c, green, linked_refs, self_receipts, count_mismatches)
+        n_ur = len(uncovered_roots)
+        ok, covered = _discharge(c, green, linked_refs, self_receipts, count_mismatches,
+                                 uncovered_roots)
         need = _claim_kinds(c)
         if ok:
             continue
@@ -1565,6 +1717,10 @@ def main() -> None:
             f' [count-mismatch: claimed {"/".join(map(str, m["claimed"]))} passed, re-run by '
             f'{m["by"]} printed {"/".join(map(str, m["rerun"]))}]'
             for m in count_mismatches[n_mm:][:2])
+        _ur = uncovered_roots[n_ur:]
+        if _ur:
+            mm_note += (f' [code not re-run: {", ".join((_ur[-1]["roots"] or ["?"])[:4])}'
+                        f' (receipt tree: {_ur[0]["tree"] if _ur[0]["tree"] != "" else "repo root"})]')
         if c["expired"]:
             n_expired_findings += 1
         findings.append(
@@ -1587,6 +1743,21 @@ def main() -> None:
     for x in waived:
         print(f"    WAIVED {x['claim']} (claimed {x['claim_ts']}{', expired' if x['expired'] else ''}) "
               f"by={x['by']} at {x['waived_at']} — NOT re-run :: {x['reason']}")
+    _seen_ur = set()
+    for u in uncovered_roots:
+        k = (u["claim"], u["tree"])
+        if k in _seen_ur or len(_seen_ur) >= 8:
+            continue
+        _seen_ur.add(k)
+        print(f"    CODE-NOT-COVERED {u['claim']}: receipt tree "
+              f"{u['tree'] if u['tree'] else 'repo root'} does not contain {', '.join(u['roots'][:4])}"
+              " — a re-run in another crate does not corroborate this PR")
+    if _COV_STATS["coverage_unknown"] or _COV_STATS["roots_unavailable"]:
+        print(f"    COVERAGE-UNKNOWN: {_COV_STATS['coverage_unknown']} claim(s) cleared by a receipt whose tree "
+              f"no longer exists (old behaviour, covers all); code roots not computable for "
+              f"{len(_COV_STATS['roots_unavailable'])} PR claim(s)"
+              + (f" ({', '.join(map(str, _COV_STATS['roots_unavailable'][:4]))})"
+                 if _COV_STATS["roots_unavailable"] else ""))
     for mm in count_mismatches[:8]:
         print(f"    COUNT-MISMATCH {mm['claim']}: claimed {mm['claimed']} passed, re-run by {mm['by']} "
               f"at {mm['ts']} printed {mm['rerun']} — the receipt does not corroborate the claim")

@@ -694,6 +694,89 @@ if hasattr(m, "RX_UNPARSED_VERDICT"):
     check("I7 parser: a CIDR is not an unparsed verdict", m.RX_UNPARSED_VERDICT.findall("address (`169.254/16`, 192.0.2.47/8)"), [])
     check("I7 parser: a real ratio is still an unparsed verdict", m.RX_UNPARSED_VERDICT.findall("suite 23/23 ok"), ["23/23"])
 
+# ================================================================================================
+# C2 (adversary panel wfda50): a re-run must cover the CODE the PR changed. The XO's receipt for
+# sampleproject #8029 re-ran `cargo test` in tools/haos-ctl while the PR's main change was in
+# tools/haos-cluster-config-installer; the claim still cleared. These arms build a throwaway repo
+# with two crates and a merge commit, and drive the real _discharge against it.
+# ================================================================================================
+if hasattr(m, "_pr_code_roots"):
+    with tempfile.TemporaryDirectory() as _gd:
+        def _g(*a):
+            return _sp.run(["git", "-C", _gd, *a], capture_output=True, text=True, check=True).stdout.strip()
+        _g("init", "-q"); _g("config", "user.email", "t@t"); _g("config", "user.name", "t")
+        for _f, _b in (("tools/a/Cargo.toml", "[package]"), ("tools/a/src/lib.rs", "1"),
+                       ("tools/b/Cargo.toml", "[package]"), ("tools/b/src/main.rs", "1"),
+                       ("docs/x.md", "d")):
+            (pathlib.Path(_gd) / _f).parent.mkdir(parents=True, exist_ok=True)
+            (pathlib.Path(_gd) / _f).write_text(_b)
+        _g("add", "-A"); _g("commit", "-qm", "base")
+        (pathlib.Path(_gd) / "tools/b/src/main.rs").write_text("2")
+        (pathlib.Path(_gd) / "tools/b/tests").mkdir()
+        (pathlib.Path(_gd) / "tools/b/tests/it.rs").write_text("t")
+        (pathlib.Path(_gd) / "docs/x.md").write_text("e")
+        _g("add", "-A"); _g("commit", "-qm", "change crate b")
+        _sha_b = _g("rev-parse", "HEAD")
+        (pathlib.Path(_gd) / "tools/a/src/lib.rs").write_text("3")
+        (pathlib.Path(_gd) / "tools/b/src/main.rs").write_text("3")
+        _g("add", "-A"); _g("commit", "-qm", "change both")
+        _sha_ab = _g("rev-parse", "HEAD")
+        (pathlib.Path(_gd) / "docs/x.md").write_text("f")
+        _g("add", "-A"); _g("commit", "-qm", "docs only")
+        _sha_d = _g("rev-parse", "HEAD")
+        _saved_dirs = m._REPO_DIRS
+        m._REPO_DIRS = {"fx/repo": _gd}
+        try:
+            def _cc(sha):
+                return {"label": "PR #8029", "refs": ["8029", sha], "ts_dt": _T0, "claimant": None,
+                        "phrase": "36/36 pass", "text": "x", "kinds": ["test"], "number": 8029,
+                        "repo": "fx/repo"}
+            def _rp(prefix=..., clone=None):
+                r = _rcpt("cargo test", ref="8029")
+                r["raw"] = dict(r["raw"])
+                if prefix is not ...:
+                    r["raw"]["tree_prefix"] = prefix
+                if clone is not None:
+                    r["raw"]["clone"] = clone
+                return r
+            check("C2-COV roots: the PR's code roots are its changed crates, docs excluded",
+                  m._pr_code_roots(_cc(_sha_b)), {"tools/b"})
+            check("C2-COV roots: a docs-only PR has no code roots", m._pr_code_roots(_cc(_sha_d)), set())
+            check("C2-COV-RED a re-run in ANOTHER crate does not clear the PR's claim",
+                  _ok(_cc(_sha_b), [_rp("tools/a")]), False)
+            check("C2-COV-GREEN a re-run in the changed crate clears it", _ok(_cc(_sha_b), [_rp("tools/b")]), True)
+            check("C2-COV-GREEN a re-run at the repo root covers every crate", _ok(_cc(_sha_b), [_rp("")]), True)
+            check("C2-COV-RED a two-crate PR with only one crate re-run is not cleared",
+                  _ok(_cc(_sha_ab), [_rp("tools/b")]), False)
+            check("C2-COV-GREEN ...and is cleared once both crates are re-run",
+                  _ok(_cc(_sha_ab), [_rp("tools/a"), _rp("tools/b")]), True)
+            check("C2-COV-RED a legacy receipt's tree is derived from its existing clone path",
+                  _ok(_cc(_sha_b), [_rp(clone=str(pathlib.Path(_gd) / "tools/a"))]), False)
+            _n0 = m._COV_STATS["coverage_unknown"]
+            check("C2-COV legacy receipt with no tree on disk keeps the old behaviour",
+                  _ok(_cc(_sha_b), [_rp(clone="/nonexistent/c2-fixture")]), True)
+            check("C2-COV ...and is counted as coverage-unknown", m._COV_STATS["coverage_unknown"], _n0 + 1)
+            check("C2-COV a docs-only PR needs no crate coverage", _ok(_cc(_sha_d), [_rp("tools/a")]), True)
+            _ur = []
+            m._discharge(_cc(_sha_b), [_rp("tools/a")], set(), [], None, _ur)
+            check("C2-COV an uncovered receipt is reported with the root it missed",
+                  bool(_ur) and _ur[0]["roots"] == ["tools/b"] and _ur[0]["tree"] == "tools/a", True)
+        finally:
+            m._REPO_DIRS = _saved_dirs
+    # The wrapper records the tree's repo-relative directory.
+    with tempfile.TemporaryDirectory() as _wd:
+        _sp.run(["git", "-C", _wd, "init", "-q"], check=True)
+        (pathlib.Path(_wd) / "sub/dir").mkdir(parents=True)
+        _lg = pathlib.Path(_wd) / "log.jsonl"
+        _w = _sp.run(["bash", str(_WRAPPER), "--claim-ref", "9", "--by", "xo", "--claimed-cmd", "true",
+                      "--tree", str(pathlib.Path(_wd) / "sub/dir"), "--log", str(_lg), "--", "true"],
+                     capture_output=True, text=True)
+        _row = _json.loads(_lg.read_text().splitlines()[-1]) if _lg.exists() else {}
+        check("C2-COV the receipt wrapper records tree_prefix", _row.get("tree_prefix"), "sub/dir")
+else:
+    failures.append("  FAIL C2-COV: the gate has no _pr_code_roots (pre-panelwfda50:C2 gate)")
+
+
 
 if failures:
     print("\nSELFTEST FAILED:")
