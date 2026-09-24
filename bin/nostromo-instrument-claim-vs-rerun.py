@@ -735,7 +735,8 @@ _RECEIPT_KIND_RX["test"] = re.compile(
 # A gate re-run executes the repo's own `scripts/check-*` scripts. A selftest harness is a test
 # run, not a gate run, so it is excluded here.
 _RECEIPT_KIND_RX["gates"] = re.compile(
-    r"scripts/(?:check-(?![\w.-]*self-?test)[\w.-]+|[\w.-]*validator[\w.-]*)\.(?:py|sh)\b", re.I)
+    r"scripts/(?:check-(?![\w.-]*self-?test)[\w.-]+|[\w.-]*validator[\w.-]*)\.(?:py|sh)\b"
+    r"|local-gates\.tsv\s+kernel\b", re.I)
 
 
 def _receipt_kinds(r: dict) -> set:
@@ -926,6 +927,85 @@ def _count_mismatch(c: dict, r: dict):
     return None
 
 
+# --- K0 (adversary panel wf_3da23902-b94): a PR claim is discharged only by a re-run of a
+# check the PR itself NAMES. The C2 code-root test cannot see a wrong-subject re-run in a repo
+# with no build manifests (ExampleOrg-deployment has none, so every changed file was dropped and
+# any receipt covered the empty root set), and a receipt run from the repo root covers every
+# root anywhere. So #264 (which never mentions test-entra-attach.sh) was discharged by a re-run
+# of test-entra-attach.sh. Now the receipt's claimed_cmd must appear in the PR's own title or
+# body: the whole command, or the file name of a script or path it runs.
+_UNNAMED_CMDS = []
+_KERNEL_CMD_RX = re.compile(r"local-gates\.tsv\s+kernel\b")
+_KERNEL_CLAIM_RX = re.compile(r"\bkernel(?:\s+gates)?\W{0,6}\d+\s*/\s*\d+|\ball\s+\d+\s+kernel\s+gates\b")
+_SCRIPT_TOKEN_RX = re.compile(r"\.(?:sh|py|ps1|rs|dart|js|ts|mjs|rb|pl)$", re.I)
+
+
+def _cmd_named_in(claimed_cmd: str, text: str) -> bool:
+    """True when `claimed_cmd` (or the file name of a script/path it runs) appears in `text`."""
+    cc = " ".join(str(claimed_cmd or "").lower().split())
+    t = " ".join(str(text or "").lower().split())
+    if not cc or not t:
+        return False
+    if cc in t:
+        return True
+    # "kernel 5/5 PASS" names the repo's kernel gate set: a re-run of every `kernel` row of the
+    # manifest (bin/nostromo-rerun-manifest-gates.sh <manifest> kernel) is that check.
+    if _KERNEL_CMD_RX.search(cc) and _KERNEL_CLAIM_RX.search(t):
+        return True
+    toks = cc.split(" ")
+    # `cargo test -p haos-mcp`: the crate name in the body names the check.
+    for i, tok in enumerate(toks[:-1]):
+        if tok in ("-p", "--package"):
+            crate = toks[i + 1].strip("'\"`")
+            if len(crate) >= 4 and re.search(r"(?<![\w-])" + re.escape(crate) + r"(?![\w-])", t):
+                return True
+    for tok in toks:
+        tok = tok.strip("'\"`()[]{},;")
+        if "/" not in tok and not _SCRIPT_TOKEN_RX.search(tok):
+            continue
+        base = tok.rstrip("/").rsplit("/", 1)[-1]
+        if len(base) >= 5 and base in t:
+            return True
+        # A body often names a check without its extension ("`check-python-version-floor` PASS").
+        stem = _SCRIPT_TOKEN_RX.sub("", base)
+        if len(stem) >= 8 and stem != base and re.search(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])", t):
+            return True
+    return False
+
+
+_WRAPPER_WORDS = {"bash", "sh", "python3", "python", "env", "timeout", "nice", "command"}
+
+
+def _pr_changed_files(c: dict):
+    """The files PR claim `c` changed (from its merge commit in the local clone), or None."""
+    sha = next((r for r in c.get("refs") or [] if _is_hex(r) and len(r) >= 40), None)
+    d = _repo_dirs().get(str(c.get("repo") or EXEC_REPO).lower())
+    if not sha or not d:
+        return None
+    out = _git_lines(d, "diff", "--name-only", sha + "^1", sha)
+    return set(out) if out is not None else None
+
+
+def _tool_run_on_diff(claimed_cmd: str, c: dict) -> bool:
+    """A lint claim about the PR's own diff ("shellcheck clean") names no files. A re-run of the
+    tool the body names, over files the PR changed and nothing else, is that check."""
+    toks = [t.strip("'\"`") for t in str(claimed_cmd or "").split()]
+    toks = [t for t in toks if t]
+    while toks and toks[0] in _WRAPPER_WORDS:
+        toks.pop(0)
+    if not toks or "/" in toks[0]:
+        return False
+    tool = toks[0].lower()
+    text = str(c.get("count_text") or c.get("text") or "").lower()
+    if len(tool) < 4 or not re.search(r"(?<![\w-])" + re.escape(tool) + r"(?![\w-])", text):
+        return False
+    paths = [t for t in toks[1:] if "/" in t and not t.startswith("-")]
+    if not paths:
+        return False
+    changed = _pr_changed_files(c)
+    return bool(changed) and all(pth.lstrip("./") in changed for pth in paths)
+
+
 def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, count_mismatches=None,
                uncovered_roots=None):
     """Does the set of GREEN measured receipts clear claim `c`? -> (ok, kinds_covered).
@@ -976,6 +1056,13 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
             if count_mismatches is not None:
                 count_mismatches.append({"claim": c["label"], "claimed": mm[0], "rerun": mm[1],
                                          "by": r.get("by"), "ts": (r.get("raw") or {}).get("ts")})
+            continue
+        # K0: a PR claim is re-run only by a check the PR itself names.
+        _cc = (r.get("raw") or {}).get("claimed_cmd")
+        if c.get("number") is not None and not _cmd_named_in(_cc, c.get("count_text") or c.get("text")) \
+                and not _tool_run_on_diff(_cc, c):
+            _UNNAMED_CMDS.append({"claim": c["label"], "cmd": str((r.get("raw") or {}).get("claimed_cmd") or "")[:80],
+                                  "by": r.get("by"), "ts": (r.get("raw") or {}).get("ts")})
             continue
         # CODE COVERAGE (C2): this receipt covers only the code roots under the tree it ran in.
         if roots:
@@ -1731,7 +1818,19 @@ def main() -> None:
                            "waived_at": w["raw"].get("ts"), "expired": c["expired"],
                            "refuted": refuted,
                            "reason": str(w["raw"].get("reason") or "")[:160]})
-            continue
+            # panelabae:C9: a plain waiver cannot discharge a claim whose own measured re-run FAILED;
+            # only a later green re-run can. The one exception is a claim that is simply false (a
+            # merged PR's claim that no re-run will ever reproduce): a waiver written AFTER the
+            # refuting receipt whose reason starts "REFUTED:" records that the claim is false. It is
+            # printed on its own REFUTED-ACKNOWLEDGED line and counted in the verdict, every run.
+            if not refuted:
+                continue
+            _neg_ts = max((n["ts"] for n in negatives if n.get("ts") is not None
+                           and any(_ref_match(rr, c["refs"]) for rr in n["refs"])), default=None)
+            if str(w["raw"].get("reason") or "").startswith("REFUTED:") and w.get("ts") is not None \
+                    and _neg_ts is not None and w["ts"] > _neg_ts:
+                waived[-1]["acknowledged"] = True
+                continue
         if c.get("rollup_unknown") and _late_ci_ok(c):
             ci_corroborated.append(c["label"])   # a look-back PR whose CI did run every claimed kind
             continue
@@ -1766,7 +1865,7 @@ def main() -> None:
     # verdict below included), so a claim that was waived rather than re-run, or a re-run that
     # contradicted the claim's own count, is never hidden behind the verdict.
     for x in waived:
-        tag = "WAIVED-REFUTED" if x["refuted"] else "WAIVED"
+        tag = ("REFUTED-ACKNOWLEDGED" if x.get("acknowledged") else "WAIVED-REFUTED") if x["refuted"] else "WAIVED"
         why = (" — a measured re-run of this claim FAILED; the claim is refuted, not corroborated"
                if x["refuted"] else " — NOT re-run")
         print(f"    {tag} {x['claim']} (claimed {x['claim_ts']}{', expired' if x['expired'] else ''}) "
@@ -1790,6 +1889,14 @@ def main() -> None:
               f"{len(_COV_STATS['roots_unavailable'])} PR claim(s)"
               + (f" ({', '.join(map(str, _COV_STATS['roots_unavailable'][:4]))})"
                  if _COV_STATS["roots_unavailable"] else ""))
+    _seen_un = set()
+    for u in _UNNAMED_CMDS:
+        k = (u["claim"], u["cmd"])
+        if k in _seen_un or len(_seen_un) >= 8:
+            continue
+        _seen_un.add(k)
+        print(f"    CMD-NOT-NAMED {u['claim']}: re-run of '{u['cmd']}' by {u['by']} at {u['ts']} — the PR "
+              "never names that check, so it does not corroborate the PR")
     for mm in count_mismatches[:8]:
         print(f"    COUNT-MISMATCH {mm['claim']}: claimed {mm['claimed']} passed, re-run by {mm['by']} "
               f"at {mm['ts']} printed {mm['rerun']} — the receipt does not corroborate the claim")
@@ -1924,11 +2031,15 @@ def main() -> None:
         c2c3 += f", {n_expired_findings} EXPIRED-UNCORROBORATED"
     if waived:
         n_ref = sum(1 for x in waived if x["refuted"])
-        c2c3 += f"; {len(waived)} WAIVED (not re-run" + (f", {n_ref} REFUTED" if n_ref else "") + ")"
+        n_ack = sum(1 for x in waived if x.get("acknowledged"))
+        c2c3 += f"; {len(waived)} WAIVED (not re-run" + (f", {n_ref} REFUTED" if n_ref else "") \
+            + (f", {n_ack} acknowledged FALSE" if n_ack else "") + ")"
     if artifact_read:
         c2c3 += f"; {len(artifact_read)} ARTIFACT-READ (evidence-only, not re-run)"
     if count_mismatches:
         c2c3 += f"; {len(count_mismatches)} receipt(s) count-mismatch"
+    if _UNNAMED_CMDS:
+        c2c3 += f"; {len({(u['claim'], u['cmd']) for u in _UNNAMED_CMDS})} receipt(s) re-ran a check the PR never names"
     detail = (
         f"{checked} green claims ({n_live} in {window_h}h, {checked - n_live} older in the "
         f"{lookback_d}d look-back); {len(findings)} lack an independent re-run{c2c3} "

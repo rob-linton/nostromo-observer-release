@@ -520,7 +520,7 @@ _v = dict(_cl[0]); _v["ts_dt"] = _T0; _v["refs"] = ["7936"]
 check("V1 an XO re-run of the quoted command clears it", _ok(_v, [_rcpt("jq -c .")]), True)
 check("V1 an XO re-run of a DIFFERENT command does not", _ok(_v, [_rcpt("jq .")]), False)
 check("V1 the lane's own re-run of the quoted command does not", _ok(dict(_v, claimant="ExampleOrg-deployment"), [_rcpt("jq -c .", by="ExampleOrg-deployment")]), False)
-_cl2, _ = m._pr_claims_from([_mk(204, "ledger rows 13/13 valid")], _now, 24, include_rx=None)
+_cl2, _ = m._pr_claims_from([_mk(204, "ledger rows 13/13 valid (re-run: scripts/test-x.sh)")], _now, 24, include_rx=None)
 _v2 = dict(_cl2[0]); _v2["ts_dt"] = _T0; _v2["refs"] = ["7936"]
 check("V1 a verdict line with no quoted command still needs a test re-run", _ok(_v2, [_rcpt("jq -c .")]), False)
 check("V1 ... and a test re-run still clears it", _ok(_v2, [_rcpt("bash scripts/test-x.sh")]), True)
@@ -544,7 +544,11 @@ def _ago(**kw):
     return (_NOW - _dt.timedelta(**kw)).isoformat()
 
 
-def _mpr(num, body, merged):
+def _mpr(num, body, merged, names_cmd=True):
+    # K0: a PR claim is discharged only by a re-run of a check the PR names, so fixture bodies
+    # name the fixture re-run command unless an arm is testing exactly that rule.
+    if names_cmd:
+        body = f"{body}\nre-run: {_TEST_CMD}"
     return {"number": num, "headRefName": "prd-lane", "title": f"fix: lane work #{num}", "body": body,
             "mergedAt": merged, "mergeCommit": {"oid": f"{num:04d}abcdef0123"}, "statusCheckRollup": []}
 
@@ -722,11 +726,11 @@ check("C3-GREEN-2 a re-run whose tail states no count is judged as before (rc 0)
 # cap reached first is reported as truncation. Driven with a stubbed `gh api`.
 if hasattr(m, "_fetch_prs_rest"):
     _since, _until = _NOW - _dt.timedelta(days=7), _NOW - _dt.timedelta(hours=24)
-    def _p(num, merged_h, updated_h):
+    def _rest_pr(num, merged_h, updated_h):
         return {"number": num, "title": f"t{num}", "body": "74 passed", "head": {"ref": "prd-x", "sha": f"{num}abc"},
                 "merged_at": (_NOW - _dt.timedelta(hours=merged_h)).isoformat() if merged_h is not None else None,
                 "merge_commit_sha": f"{num}def", "updated_at": (_NOW - _dt.timedelta(hours=updated_h)).isoformat()}
-    _pages = {1: [_p(1, 2, 1), _p(2, 30, 29), _p(3, None, 40)], 2: [_p(4, 120, 110), _p(5, 200, 190)]}
+    _pages = {1: [_rest_pr(1, 2, 1), _rest_pr(2, 30, 29), _rest_pr(3, None, 40)], 2: [_rest_pr(4, 120, 110), _rest_pr(5, 200, 190)]}
     _calls = []
     _real = m._gh_api_json
     def _fake(path, timeout=60):
@@ -741,7 +745,7 @@ if hasattr(m, "_fetch_prs_rest"):
         check("C2-REST stops paging once a page ends before the look-back start", len(_calls), 2)
         check("C2-REST rows carry no CI rollup (so a live-window-only field is never faked)",
               any("statusCheckRollup" in p for p in _got), False)
-        m._gh_api_json = lambda path, timeout=60: ([_p(9, 30, 1)] * 100, None)
+        m._gh_api_json = lambda path, timeout=60: ([_rest_pr(9, 30, 1)] * 100, None)
         _got, _err = m._fetch_prs_rest("o/r", _since, _until)
         check("C2-REST a page cap reached before the look-back start is reported as TRUNCATED",
               bool(_err and "TRUNCATED" in _err), True)
@@ -811,7 +815,8 @@ if hasattr(m, "_pr_code_roots"):
         try:
             def _cc(sha):
                 return {"label": "PR #8029", "refs": ["8029", sha], "ts_dt": _T0, "claimant": None,
-                        "phrase": "36/36 pass", "text": "x", "kinds": ["test"], "number": 8029,
+                        "phrase": "36/36 pass", "text": "x", "count_text": "x via cargo test",
+                        "kinds": ["test"], "number": 8029,
                         "repo": "fx/repo"}
             def _rp(prefix=..., clone=None):
                 r = _rcpt("cargo test", ref="8029")
@@ -858,6 +863,69 @@ if hasattr(m, "_pr_code_roots"):
 else:
     failures.append("  FAIL C2-COV: the gate has no _pr_code_roots (pre-panelwfda50:C2 gate)")
 
+
+
+# K0 (adversary panel wf_3da23902-b94): a PR claim is discharged only by a re-run of a check the
+# PR itself names. #264 never mentioned test-entra-attach.sh and a re-run of it discharged #264.
+check("K0 named: the script's file name in the body counts",
+      m._cmd_named_in("bash scripts/test-entra-attach.sh", "ran ./scripts/test-entra-attach.sh: 20 arms"), True)
+check("K0 named: a different script does not",
+      m._cmd_named_in("bash scripts/test-entra-attach.sh", "test-ga-dryrun.sh VERDICT=PASS"), False)
+check("K0 named: a whole command in the body counts", m._cmd_named_in("cargo test -p foo", "cargo test -p foo: 12 passed"), True)
+check("K0 named: a bare command word is not enough", m._cmd_named_in("cargo test -p foo", "12 tests passed"), False)
+check("K0 named: an empty claimed_cmd never counts", m._cmd_named_in("", "anything"), False)
+check("K0 named: a script named without its extension counts",
+      m._cmd_named_in("python3 scripts/check-python-version-floor.py", "`check-python-version-floor` PASS"), True)
+check("K0 named: 'Kernel 5/5 PASS' is named by a re-run of the manifest's kernel rows",
+      m._cmd_named_in("bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel", "Kernel 5/5 PASS, docs only"), True)
+check("K0 named: ...but not when the body claims no kernel run",
+      m._cmd_named_in("bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel", "12 tests passed"), False)
+check("K0 kinds: the kernel re-run is a gates run",
+      "gates" in m._receipt_kinds({"claimed_cmd": "bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel"}), True)
+check("K0 named: cargo -p <crate> is named by the crate",
+      m._cmd_named_in("cargo test -p haos-mcp --no-fail-fast", "haos-mcp 111 passed / 0 failed"), True)
+check("K0 named: ...but not by a crate whose name only contains it",
+      m._cmd_named_in("cargo test -p haos", "haos-mcp 111 passed"), False)
+check("K0 named: a longer name containing the stem does not",
+      m._cmd_named_in("python3 scripts/check-floor.py", "check-floor-extra PASS"), False)
+_saved_pcf = m._pr_changed_files
+m._pr_changed_files = lambda c: {"scripts/a.sh", "scripts/b.sh", "docs/x.md"}
+_lc = {"count_text": "gates: shellcheck clean, parity rc=0"}
+check("K0 diff-lint: shellcheck over the PR's changed files is the claimed check",
+      m._tool_run_on_diff("shellcheck -S warning scripts/a.sh scripts/b.sh", _lc), True)
+check("K0 diff-lint: ...not when it lints a file the PR did not change",
+      m._tool_run_on_diff("shellcheck scripts/a.sh scripts/other.sh", _lc), False)
+check("K0 diff-lint: ...not when the body never names the tool",
+      m._tool_run_on_diff("shellcheck scripts/a.sh", {"count_text": "all green"}), False)
+check("K0 diff-lint: ...not with no path argument",
+      m._tool_run_on_diff("shellcheck", _lc), False)
+m._pr_changed_files = _saved_pcf
+_PK0 = [_mpr(7701, "cargo test: 74 passed, 0 failed", _ago(hours=1), names_cmd=False)]
+rc, out, fnd = _gate(_PK0, [_receipt("7701", "test result: ok. 74 passed; 0 failed")])
+check("K0-RED a re-run of a check the PR never names does NOT discharge it (rc 1)", rc, 1)
+check("K0-RED ...and is reported as CMD-NOT-NAMED", "CMD-NOT-NAMED PR #7701" in out, True)
+_PK0g = [_mpr(7702, "cargo test: 74 passed, 0 failed", _ago(hours=1))]
+rc, out, fnd = _gate(_PK0g, [_receipt("7702", "test result: ok. 74 passed; 0 failed")])
+check("K0-GREEN the same re-run discharges a PR that names it (rc 0)", rc, 0)
+
+# panelabae:C9: a waiver cannot discharge a claim whose own measured re-run FAILED.
+_PC9 = [_mpr(7703, "cargo test: 74 passed, 0 failed", _ago(hours=1))]
+rc, out, fnd = _gate(_PC9, [_receipt("7703", "test result: FAILED", code=1)], waive=[("7703", "xo", _WHY)])
+check("C9-RED a waiver over a REFUTED claim does not discharge it (rc 1)", rc, 1)
+check("C9-RED ...and the waiver is still printed as WAIVED-REFUTED", "WAIVED-REFUTED PR #7703" in out, True)
+rc, out, fnd = _gate(_PC9, [], waive=[("7703", "xo", _WHY)])
+check("C9-GREEN a waiver over an unrefuted claim still discharges it (rc 0)", rc, 0)
+_later = (_NOW + _dt.timedelta(seconds=5)).isoformat()
+rc, out, fnd = _gate(_PC9, [_receipt("7703", "test result: FAILED", code=1,
+                                     ts=(_NOW - _dt.timedelta(minutes=5)).isoformat())],
+                     waive=[("7703", "xo", "REFUTED: re-run at the merge commit exits 1; the claim was false when made")])
+check("C9-ACK a 'REFUTED:' waiver after the refuting re-run records a false claim (rc 0)", rc, 0)
+check("C9-ACK ...and it is printed as REFUTED-ACKNOWLEDGED", "REFUTED-ACKNOWLEDGED PR #7703" in out, True)
+check("C9-ACK ...and counted in the verdict line", "acknowledged FALSE" in out, True)
+rc, out, fnd = _gate(_PC9, [_receipt("7703", "test result: FAILED", code=1,
+                                     ts=(_NOW - _dt.timedelta(minutes=5)).isoformat()),
+                            _receipt("7703", "test result: ok. 74 passed; 0 failed")])
+check("C9-GREEN a later green re-run discharges a refuted claim (rc 0)", rc, 0)
 
 
 if failures:
