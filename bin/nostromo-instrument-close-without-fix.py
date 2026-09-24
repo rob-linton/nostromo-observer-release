@@ -132,6 +132,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
 _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
@@ -792,9 +793,80 @@ def _pr_views(n: str):
     for slug, role, rx in repos:
         key = (slug, n)
         if key not in _VIEW_CACHE:
-            _VIEW_CACHE[key] = _lookup_pr(slug, n)
+            cached = _merged_cache_get(slug, n)
+            if cached is not None:
+                _VIEW_CACHE[key] = cached
+            else:
+                _VIEW_CACHE[key] = _lookup_pr(slug, n)
+                _merged_cache_put(slug, n, _VIEW_CACHE[key])
         if _VIEW_CACHE[key] is not None:
             yield slug, role, rx, _VIEW_CACHE[key]
+
+
+# Disk cache of MERGED PR views (escalation tick0648:i8-floor-timeout). A merged PR's state,
+# mergedAt, head branch, title and body are what this gate reads, and after the merge only a
+# later edit of the title or body can change them. Looking up every cited PR on every run took
+# 95 of 103 s (127 sequential GitHub calls on 2026-09-25), past the floor's 120 s per-gate
+# timeout, so each floor run reported this gate as GATE-ERROR. Only MERGED views are cached;
+# open, closed, absent and failed lookups are always asked again. Entries expire after
+# NOSTROMO_I8_PR_CACHE_TTL_H hours (default 24) so an edited PR body is picked up within a day.
+# NOSTROMO_I8_NO_PR_CACHE=1 disables the cache.
+_MERGED_CACHE = None
+
+
+def _merged_cache_path():
+    return lib.reports_dir() / "instruments" / "i8-merged-pr-cache.json"
+
+
+def _merged_cache_load():
+    global _MERGED_CACHE
+    if _MERGED_CACHE is None:
+        _MERGED_CACHE = {}
+        if os.environ.get("NOSTROMO_I8_NO_PR_CACHE") != "1":
+            try:
+                _MERGED_CACHE = json.loads(_merged_cache_path().read_text())
+            except Exception:
+                _MERGED_CACHE = {}
+    return _MERGED_CACHE
+
+
+def _merged_cache_ttl_s():
+    try:
+        return float(os.environ.get("NOSTROMO_I8_PR_CACHE_TTL_H", "24")) * 3600
+    except ValueError:
+        return 24 * 3600
+
+
+def _merged_cache_get(slug: str, n: str):
+    ent = _merged_cache_load().get(f"{slug.lower()}#{n}")
+    if not isinstance(ent, dict) or not isinstance(ent.get("view"), dict):
+        return None
+    try:
+        age = time.time() - float(ent.get("at", 0))
+    except (TypeError, ValueError):
+        return None
+    if age < 0 or age > _merged_cache_ttl_s():
+        return None
+    return ent["view"]
+
+
+def _merged_cache_put(slug: str, n: str, view):
+    if os.environ.get("NOSTROMO_I8_NO_PR_CACHE") == "1":
+        return
+    if not isinstance(view, dict) or view.get("_lookup_failed"):
+        return
+    if str(view.get("state", "")).upper() != "MERGED":
+        return
+    cache = _merged_cache_load()
+    cache[f"{slug.lower()}#{n}"] = {"at": time.time(), "view": view}
+    path = _merged_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(cache))
+        os.replace(tmp, path)
+    except OSError:
+        pass  # the cache only saves time; failing to write it never changes a verdict
 
 
 def _lookup_pr(slug: str, n: str):
