@@ -190,8 +190,10 @@ _STATS = {"pr_excluded_other_plan": 0, "pr_unparsed_verdict": 0, "pr_admitted_by
 # NOUN ("Earlier passes ran at b747204", "two passes were run", "both passes of the audit") is
 # not a verdict: ExampleOrg-deployment#157, a worklog PR with no test in it, became a blocking test
 # claim on exactly that sentence (2026-09-24). A verb use ("the suite passes on main") still counts.
+# A ratio inside a dotted address is not a verdict: '169.254/16' and '192.0.2.47/8' are CIDRs, and
+# sampleproject #8029 was held as 'unparsed verdict 254/16' on one (escalation tick-i7-parser-false-matches).
 RX_UNPARSED_VERDICT = re.compile(
-    r"\b\d+\s*/\s*\d+\b|\b(?:pass(?:ed|es(?!\s+(?:ran|were|of)\b))?|green)\b|\bexit[ =:]?0\b", re.I)
+    r"(?<![\d.])\b\d+\s*/\s*\d+\b(?![.\d])|\b(?:pass(?:ed|es(?!\s+(?:ran|were|of)\b))?|green)\b|\bexit[ =:]?0\b", re.I)
 
 
 def _title_cite_rx():
@@ -755,10 +757,13 @@ _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN = {"xo", "controller"}
 # not discharge. Absent counts on either side, a receipt is judged as before.
 # A ratio N/M (N <= M, not part of a date or path) counts N passed; "N passed" / "N tests pass"
 # counts N. Any overlap between the two sets is agreement, so a PR body listing several suites
-# is not contradicted by a re-run of one of them.
+# is not contradicted by a re-run of one of them. The gap between N and 'passed' is spaces or
+# tabs only, never a newline: '\\s+' let 'runner exit 1' followed by a '  PASS' line read as
+# '1 passed' and reported a correct 8/8 re-run of sampleproject #8026 as a COUNT-MISMATCH
+# (escalation tick-i7-parser-false-matches).
 _RX_COUNT_RATIO = re.compile(r"(?<![\d/.:])(\d{1,6})\s*/\s*(\d{1,6})(?![\d/.:])")
 _RX_COUNT_PASSED = re.compile(
-    r"\b(\d{1,6})\s+(?:(?:unit|integration|e2e)\s+)?(?:tests?\s+|arms?\s+|checks?\s+|cases?\s+|gates?\s+)?"
+    r"\b(\d{1,6})[ \t]+(?:(?:unit|integration|e2e)[ \t]+)?(?:tests?[ \t]+|arms?[ \t]+|checks?[ \t]+|cases?[ \t]+|gates?[ \t]+)?"
     r"pass(?:ed|es|ing)?\b", re.I)
 
 
