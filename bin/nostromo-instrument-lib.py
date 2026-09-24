@@ -59,6 +59,13 @@ _MISSING_HINTS = (
     # the false reading the two-cause split exists to prevent. Matched as a phrase,
     # not a bare "unknown", so ordinary prose cannot trip it.
     "unknown, not",
+    # A gate that CRASHED did not measure anything, so it could not see its input. Without these
+    # phrases a crash reason ("instrument raised KeyError: ...") matched no hint and, with its
+    # input files present on disk, was stamped VACUOUS(DRIED-UP), which the floor treats as a
+    # quiet non-blocking pass: a crashed blocking gate read as an empty ledger (adversary panel
+    # wf_da50f2fe-92b C0). These are the exact prefixes every gate's crash handler writes.
+    "instrument raised", "instrument error", "instrument crashed", "cannot resolve",
+    "unhandled error",
 )
 
 

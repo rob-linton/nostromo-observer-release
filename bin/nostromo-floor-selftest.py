@@ -24,7 +24,7 @@ ALL = ("controller-clone-fresh", "unmerged-work", "claim-vs-rerun", "deploy-curr
 FAILS = []
 
 
-def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: int = 1):
+def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: int = 1, bodies: dict = None):
     """codes: slug -> exit code (default 0). omit: slugs whose script is not created.
     lines: slug -> stdout the stub prints (default a neutral stub line; may be multi-line).
     history: if a list, receives the parsed floor-history.jsonl rows after `runs` floor runs.
@@ -37,7 +37,10 @@ def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: in
             rc = codes.get(slug, 0)
             text = lines.get(slug, f"[stub {slug}] rc={rc}")
             p = pathlib.Path(d) / f"nostromo-instrument-{slug}.py"
-            p.write_text(f"import sys\nprint({text!r})\nsys.exit({rc})\n")
+            if bodies and slug in bodies:
+                p.write_text(bodies[slug])
+            else:
+                p.write_text(f"import sys\nprint({text!r})\nsys.exit({rc})\n")
         inst = pathlib.Path(d) / "instruments"
         env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(inst))
         for _ in range(runs):
@@ -148,6 +151,22 @@ check("N: a history row carries ts, close_or_block, blocking, per-gate rc and th
       and hist[-1]["gates"]["escalation-aging"]["rc"] == 1
       and bool(hist[-1].get("observer_head")) and hist[-1]["observer_head"] != "unknown"
       and bool(hist[-1].get("ts")))
+
+# O (adversary panel wf_da50f2fe-92b C0): a blocking gate that CRASHES goes through the REAL shared
+# library's vacuous() with its real crash reason and an input file that exists. The stubs above print
+# hand-written verdict lines, so they could never catch the library stamping a crash DRIED-UP.
+_lib = str(HERE / "nostromo-instrument-lib.py")
+_existing = str(FLOOR)
+for s in ("escalation-aging", "close-without-fix", "claim-vs-rerun"):
+    for reason in ("instrument raised KeyError: 'finding'", "instrument error: TypeError: bad row",
+                   "cannot resolve reports dir: OSError: gone"):
+        body = ("import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('lib', {_lib!r})\n"
+                "lib = importlib.util.module_from_spec(spec); spec.loader.exec_module(lib)\n"
+                f"lib.vacuous(ident='I0', slug={s!r}, reason={reason!r}, inputs=[{_existing!r}])\n")
+        rc, j = run({}, bodies={s: body})
+        check(f"O: {s} crash via the real lib ({reason.split(':')[0]}) -> GATE-ERROR -> BLOCKED",
+              rc == 1 and j["close_or_block"] == "BLOCKED" and f"{s}:GATE-ERROR" in j["blocking"])
 
 print()
 if FAILS:
