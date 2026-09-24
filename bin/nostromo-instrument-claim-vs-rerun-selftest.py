@@ -692,6 +692,20 @@ with tempfile.TemporaryDirectory() as _d:
     check("W-K2-GREEN with pipefail it runs and records the check's own failure (rc 1)",
           _pf("set -o pipefail; false | tail -1"), 1)
     check("W-K2-GREEN2 '||' is not a pipe (rc 1 from false, not a refusal)", _pf("false || false"), 1)
+    # panel8547:C4 — every shell form is checked, not only `bash -c <script>`.
+    _pfa = lambda *argv: _sp.run(["bash", str(_WRAPPER), "--claim-ref", "#1", "--by", "xo", "--claimed-cmd", "false",
+                                  "--log", _log, "--", *argv], capture_output=True, text=True).returncode
+    check("W-C4-RED1 'bash -ec' with a pipe and no pipefail is refused (rc 2)", _pfa("bash", "-ec", "false | tail -1"), 2)
+    check("W-C4-RED2 'bash -lc' with a pipe and no pipefail is refused (rc 2)", _pfa("bash", "-lc", "false | tail -1"), 2)
+    check("W-C4-RED3 'env bash -c' with a pipe and no pipefail is refused (rc 2)", _pfa("env", "bash", "-c", "false | tail -1"), 2)
+    check("W-C4-RED4 '/usr/bin/env sh -c' is refused (rc 2)", _pfa("/usr/bin/env", "sh", "-c", "false | tail -1"), 2)
+    check("W-C4-RED5 the word pipefail in an echo does not count (rc 2)",
+          _pfa("bash", "-c", "echo pipefail; false | tail -1"), 2)
+    check("W-C4-GREEN1 'bash -ec' with 'set -o pipefail' runs and records the failure (rc 1)",
+          _pfa("bash", "-ec", "set -o pipefail; false | tail -1"), 1)
+    check("W-C4-GREEN2 'set -euo pipefail' counts (rc 1)", _pfa("bash", "-c", "set -euo pipefail; false | tail -1"), 1)
+    check("W-C4-GREEN3 'bash -o pipefail -c' counts (rc 1)", _pfa("bash", "-o", "pipefail", "-c", "false | tail -1"), 1)
+    check("W-C4-GREEN4 a shell with no pipe is not refused (rc 1 from false)", _pfa("bash", "-ec", "false"), 1)
 
 
 # C3 — a re-run whose output contradicts the claim's own count is not corroboration.
