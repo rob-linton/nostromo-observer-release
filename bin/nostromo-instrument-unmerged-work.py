@@ -18,6 +18,20 @@ WHAT IT DETECTS
                            A green PR is finished work; leaving it open converts
                            finished work back into risk (CLAUDE.md: "land a
                            GREEN PR before cutting the next branch").
+    3. `held_green_draft` — an OPEN DRAFT PR, open > NOSTROMO_PR_STALE_MIN, whose
+                           checks all pass and which has no conflicts. A plan that
+                           holds finished PRs as drafts (a sequencing gate) made
+                           them invisible to (2), which excludes drafts
+                           (panelwf_a9db463b:K4: 12 of 13 held lane PRs).
+       `draft_conflicting` — an open draft > NOSTROMO_PR_STALE_MIN that GitHub reports
+                           CONFLICTING: held work that no longer applies to main.
+    4. `unpushed_branch` / `unpushed_commits` — a LOCAL branch in a worker clone
+                           (floor-config `worker_clone_paths`, every worktree shares
+                           its clone's refs) matching the plan allowlist, carrying
+                           commits on no origin ref, last committed more than
+                           NOSTROMO_PR_STALE_MIN ago. The remote scan above cannot
+                           see these at all (panelwf_a9db463b:K4: L6's S4.5 branch
+                           sat unpushed ~8.7 h).
 
 THE REAL FAILURE IT COMES FROM
   Worker w4 pushed 3 commits and then sat for 45 minutes with no pull request
@@ -194,6 +208,97 @@ def _is_green(pr: dict) -> bool:
     return pr.get("mergeable") == "MERGEABLE"
 
 
+_PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+
+
+def _draft_state(pr: dict):
+    """-> 'green' | 'conflicting' | None for an open DRAFT PR (panelwf_a9db463b:K4).
+
+    GitHub reports mergeStateStatus DRAFT for every draft, so the CLEAN test cannot see a
+    finished held draft. Green = no conflicts and a non-empty check rollup that all passed."""
+    if not pr.get("isDraft"):
+        return None
+    if str(pr.get("mergeable") or "").upper() == "CONFLICTING":
+        return "conflicting"
+    roll = pr.get("statusCheckRollup") or []
+    outs = [str((c or {}).get("conclusion") or (c or {}).get("state") or "").upper()
+            for c in roll if isinstance(c, dict)]
+    if outs and all(o in _PASS for o in outs):
+        return "green"
+    return None
+
+
+def _draft_findings(open_prs, stale_min, repo_tag=None):
+    out = []
+    for pr in open_prs:
+        if not isinstance(pr, dict):
+            continue
+        st = _draft_state(pr)
+        if st is None:
+            continue
+        age = lib.age_minutes(pr.get("createdAt"))
+        if age is None or age <= stale_min:
+            continue
+        f = {"kind": "held_green_draft" if st == "green" else "draft_conflicting",
+             "pr": pr.get("number"), "branch": pr.get("headRefName"), "age_min": int(age),
+             "detail": (f"draft PR open {int(age)} min with all checks passing: finished work held"
+                        if st == "green" else
+                        f"draft PR open {int(age)} min is CONFLICTING with main: held work no longer applies")}
+        if repo_tag:
+            f["repo"] = repo_tag
+        out.append(f)
+    return out
+
+
+def _unpushed_findings(clone_paths, include, stale_min, timeout):
+    """Local branches carrying commits on no origin ref (panelwf_a9db463b:K4).
+    Returns (findings, branches_examined, notes). Never raises."""
+    findings, examined, notes = [], 0, []
+    now = time.time()
+    for clone in clone_paths or []:
+        tag = os.path.basename(str(clone).rstrip("/"))
+        if not os.path.isdir(os.path.join(str(clone), ".git")):
+            notes.append(f"{tag}:not-a-repo")
+            continue
+        rc, out, _ = lib.run(["git", "for-each-ref", "refs/heads",
+                              "--format=%(refname:short)|%(upstream:short)|%(committerdate:unix)"],
+                             cwd=clone, timeout=timeout)
+        if rc != 0:
+            findings.append({"kind": "unpushed_scan_failed", "repo": tag,
+                             "detail": f"git for-each-ref failed in {clone} (rc={rc}): local branches NOT examined"})
+            continue
+        for line in (out or "").splitlines():
+            parts = line.split("|")
+            if len(parts) != 3:
+                continue
+            name, upstream, cdate = parts
+            if include is not None and not include.search(name):
+                continue
+            examined += 1
+            rc2, cnt, _ = lib.run(["git", "rev-list", "--count", name, "--not", "--remotes=origin"],
+                                  cwd=clone, timeout=timeout)
+            try:
+                n = int((cnt or "0").strip()) if rc2 == 0 else -1
+            except ValueError:
+                n = -1
+            if n == 0:
+                continue
+            try:
+                age = (now - int(cdate)) / 60.0
+            except ValueError:
+                age = None
+            if n > 0 and age is not None and age <= stale_min:
+                continue
+            findings.append({
+                "kind": "unpushed_commits" if upstream else "unpushed_branch",
+                "repo": tag, "branch": name, "commits": n,
+                "age_min": int(age) if age is not None else None,
+                "detail": (f"{tag}: {n if n >= 0 else '?'} commit(s) on no origin ref"
+                           + ("" if upstream else ", branch has no upstream")
+                           + (f", last commit {int(age)} min ago" if age is not None else ""))})
+    return findings, examined, notes
+
+
 def _gh_json(args: list, cwd, timeout: int):
     """Run a gh command expecting JSON. Returns (ok, parsed, note)."""
     rc, out, err = lib.run(args, cwd=cwd, timeout=timeout)
@@ -240,7 +345,7 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
     if _binc:
         branches = [(b, s) for (b, s) in branches if _binc.search(b)]
     pr_args = ["gh", "pr", "list", "--state", "open", "--json",
-               "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft"]
+               "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft,statusCheckRollup"]
     if pr_author:
         pr_args += ["--author", pr_author]
     gh_ok, open_prs, gh_note = _gh_json(pr_args, cwd=repo_dir, timeout=timeout)
@@ -283,6 +388,7 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
         findings.append({"kind": "stale_green_pr", "repo": tag, "pr": pr.get("number"),
                          "branch": pr.get("headRefName"), "age_min": int(age),
                          "detail": f"{tag}: green PR open {int(age)} min (> {stale_min}) and unmerged"})
+    findings.extend(_draft_findings(open_prs, stale_min, tag))
     return (findings, checked, f"ok ({len(branches)} branches, {len(open_prs)} open PRs)")
 
 
@@ -379,7 +485,7 @@ def main() -> None:
     # --- 2. Open PRs ---------------------------------------------------------
     _pr_args = [
         "gh", "pr", "list", "--state", "open", "--json",
-        "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft",
+        "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft,statusCheckRollup",
     ]
     if pr_author:
         # Restrict to our fleet's PRs (e.g. "@me"); excludes dependabot/other contributors.
@@ -551,6 +657,24 @@ def main() -> None:
             }
         )
 
+    findings.extend(_draft_findings(open_prs, stale_min))
+
+    # --- 4b. Unpushed local work in the worker clones (panelwf_a9db463b:K4) ----
+    unpushed_examined = 0
+    try:
+        _cfgu = json.load(open(os.path.join(root, "reports/orchestrator/floor-config.json")))
+        _clones = _cfgu.get("worker_clone_paths") or []
+        _uinc = _cfgu.get("execution_branch_include")
+        import re as _re_u
+        _uinc = _re_u.compile(_uinc, _re_u.I) if _uinc else None
+    except Exception:
+        _clones, _uinc = [], None
+    if _clones:
+        _uf, unpushed_examined, _un = _unpushed_findings(_clones, _uinc, stale_min, timeout)
+        findings.extend(_uf)
+        inputs.append(f"worker_clones={len(_clones)} local_branches={unpushed_examined}"
+                      + (f" notes={','.join(_un)}" if _un else ""))
+
     # --- 5. ALSO-AUDIT extra plan repos (panel wlrycysvr fix) ---------------
     # floor-config.json `also_audit_repos` (list of absolute dirs) names LOW-NOISE
     # plan repos the fleet lands work in besides the primary subject (e.g.
@@ -574,13 +698,16 @@ def main() -> None:
         extra_checked += _ec
         inputs.append(f"also_audit={os.path.basename(str(_rd).rstrip('/'))}:{_en}")
 
-    checked = resolved + len(open_prs) + extra_checked
+    checked = resolved + len(open_prs) + extra_checked + unpushed_examined
     n_nopr = sum(1 for f in findings if f.get("kind") == "branch_no_pr")
     n_stale = sum(1 for f in findings if f.get("kind") == "stale_green_pr")
+    n_draft = sum(1 for f in findings if f.get("kind") in ("held_green_draft", "draft_conflicting"))
+    n_unp = sum(1 for f in findings if f.get("kind") in ("unpushed_branch", "unpushed_commits"))
     detail = (
-        f"{resolved} pushed branches ({len(landed)} already on main) + {len(open_prs)} open PRs; "
-        f"{n_nopr} branch(es) with no PR, {n_stale} green PR(s) idle > {stale_min} min."
-    )[:160]
+        f"{resolved} pushed branches ({len(landed)} already on main) + {len(open_prs)} open PRs "
+        f"+ {unpushed_examined} local branches; {n_nopr} no-PR, {n_stale} green idle, "
+        f"{n_draft} held/conflicting drafts, {n_unp} unpushed (> {stale_min} min)."
+    )[:200]
     if landed:
         inputs.append("landed_on_main=" + ",".join(sorted(landed))[:600])
 
