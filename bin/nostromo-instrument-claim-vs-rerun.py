@@ -266,7 +266,9 @@ def _claim_kind(phrase) -> str:
         return "analyze"
     # "kernel 5/5 pass" / "gates 12/12 pass": RX_RATIO carries the gate word into the phrase.
     # The ratio is required so "all gate tests pass" stays a test claim.
-    if re.search(r"\b(?:kernel|gates?|validator)\b", p) and re.search(r"\d+\s*/\s*\d+", p):
+    # "kernel ×5 pass" (RX_GATE_TIMES) carries its count as a multiplication, not a ratio.
+    if re.search(r"\b(?:kernel|gates?|validator)\b", p) and (
+            re.search(r"\d+\s*/\s*\d+", p) or re.search(r"[×x]\s*\d+\b", p)):
         return "gates"
     # A gate SCRIPT's own verdict line ("VERDICT=PASS checked=3673 failed=0"): `checked=N` is the
     # counter the repo's check-*.py gates print, so the claim is a gate run, not a test suite.
@@ -345,6 +347,12 @@ CLAIM_PHRASES = (
 # "`p4-mdbook-summary-validator.sh` | 6/6 PASS".
 RX_RATIO = re.compile(r"(?:\b(?:kernel|gates?|validator)\b(?:\.\w+)?[^\n.\d]{0,20}?)?"
                       r"\b(\d+)\s*/\s*\1\s+(?:[a-z][\w-]*\s+)?(?:pass\w*|green)\b", re.I)
+# "Ship gates: kernel ×5 PASS" (#8008, 2026-09-24): a gate battery's count written as a
+# multiplication rather than a ratio. With no named pattern for it, #8008 parsed to no claim and the
+# unparsed-verdict fallback read the prose "promotion passes" as a TEST claim, so the gate owed a
+# test re-run of a docs-only PR while the kernel re-run its body actually claimed cleared nothing.
+RX_GATE_TIMES = re.compile(r"\b(?:kernel|gates?|validator)\b(?:\.\w+)?[^\n.\d]{0,20}?[×x]\s*(\d+)\s+"
+                           r"(?:[a-z][\w-]*\s+)?pass\w*\b", re.I)
 # The form this fleet ACTUALLY writes in PR bodies: "179 passed, 0 failed" and
 # "116 passed / 0 failed" — comma OR slash (both measured in real bodies).
 # Measured 2026-09-07: only 1 of 12 merged PRs matched the phrase list above,
@@ -400,7 +408,7 @@ _CLAIM_RXS = None  # set below, once every pattern is defined
 RX_SHA = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 RX_PR = re.compile(r"(?:#|\bpr\s*#?\s*)(\d{1,6})\b", re.I)
 RX_WS = re.compile(r"\s+")
-_CLAIM_RXS = (RX_RATIO, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS, RX_ALL_TESTS,
+_CLAIM_RXS = (RX_RATIO, RX_GATE_TIMES, RX_PASSFAIL, RX_TOOL_CLEAN, RX_VERDICT_PASS, RX_ALL_TESTS,
               RX_TESTS_ZERO_FAIL, RX_FLUTTER_GREEN, RX_N_TESTS_PASSED, RX_BOTH_HALVES, RX_EXIT_ZERO)
 # A bare number in the FIRST position of `claim_ref` (see _receipt_refs).
 RX_LEAD_NUM = re.compile(r"^#?(\d{1,6})\b")

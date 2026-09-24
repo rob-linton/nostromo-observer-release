@@ -484,6 +484,28 @@ check("P1 'passes were' / 'passes of' yield NO claim", len(_cl), 0)
 _cl, _ = m._pr_claims_from([_mk(9159, "The new suite passes on main.")], _now, 24, include_rx=None)
 check("P1 a verb use ('the suite passes on main') still yields a test claim", [c["kinds"] for c in _cl], [["test"]])
 
+# 20. K1 (#8008, 2026-09-24): "Ship gates: kernel ×5 PASS" matched no named pattern, so the
+#     unparsed-verdict fallback read the prose "promotion passes" as a TEST claim: a docs PR owed a test
+#     re-run, while a re-run of the five kernel gates it actually claimed cleared nothing.
+_B8008 = ("A dated HTML comment beside the section records this verification, following the file's "
+          "convention for promotion passes.\n\n"
+          "- `/check-your-plan` PASS (7 anchors, 0 stale; docs-only), `/check-your-work` PASS, "
+          "`/check-gaps` PASS 4/4, `/check-security` PASS.\n"
+          "- Ship gates: kernel ×5 PASS. `Documentation/verification/check-anchors.py` is **ADVISORY-RED, "
+          "inherited**: 257 failures on `origin/main` `fd8da8a74` and on this branch, none in CLAUDE.md.")
+check("K1 'kernel ×5 PASS' is a gates claim", m._claim_kind(_ph("Ship gates: kernel ×5 PASS.")), "gates")
+check("K1 'gates x3 pass' (ASCII x) is a gates claim", m._claim_kind(_ph("local gates x3 pass")), "gates")
+check("K1 '×5' with no gate word is not a gates claim", _ph("the retry ran ×5 and every attempt passes"), None)
+# A bare "/check-your-plan PASS" stays NO claim: the XO's decision rows relay it for unmerged plans,
+# where no command can re-run a model's review, so matching it would make findings nobody can clear.
+check("K1 a bare '`/check-your-plan` PASS' stays no claim", _ph("headless idle after /check-your-plan PASS"), None)
+_cl, _ = m._pr_claims_from([_mk(8008, _B8008)], _now, 24, include_rx=None)
+check("K1 #8008's body yields ONE gates claim, not the unparsed test fallback",
+      _cl[0]["kinds"] if len(_cl) == 1 else _cl, ["gates"])
+check("K1 a re-run of the five kernel gates clears #8008's claim", _ok(_claim(["gates"]), [_rcpt(_KERNEL)]), True)
+check("K1 a flutter analyze re-run does NOT clear it (it performs no gate)",
+      _ok(_claim(["gates"]), [_rcpt("flutter analyze")]), False)
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))
