@@ -113,6 +113,40 @@ echo "reclaim-disk: RECOVER ${U}% used (avail $(avail)) >= ${RECOVER_PCT}% — r
 # incremental/ and stale test binaries (the next build relinks or recompiles only the crate), and
 # the whole-target sweep still skips them. The HOLDER and its children stay build-busy.
 _LOCK_FILE="${NOSTROMO_CARGO_LOCK:-/tmp/nostromo-cargo.lock}"
+# The CARGO_TARGET_DIR a lock-holding or lock-waiting SCRIPT will build into. /proc/<pid>/environ is
+# the environment at exec, so a script that runs `export CARGO_TARGET_DIR=...` AFTER it starts (the
+# build train's run-train.sh, the XO's re-run batches) shows none there, and its cwd is usually a log
+# or scratch dir. 2026-09-24 18:45: the gentle phase removed sampleproject6's incremental/ while the XO's
+# re-run batch held the lock and compiled into it (its build failed "failed to move dependency
+# graph"). So read every script file named in the process's command line and resolve simple
+# NAME=/abs assignments (with $NAME / ${NAME} expansion) to the CARGO_TARGET_DIR value it sets.
+_script_targets() {  # $1 = pid; prints absolute CARGO_TARGET_DIR values its scripts assign
+  tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | while IFS= read -r _a; do
+    case "$_a" in /*|./*|*.sh) ;; *) continue;; esac
+    case "$_a" in /*) _f="$_a";; *) _f="$(readlink "/proc/$1/cwd" 2>/dev/null)/$_a";; esac
+    [ -f "$_f" ] && [ -r "$_f" ] || continue
+    [ "$(stat -c %s "$_f" 2>/dev/null || echo 0)" -le 1048576 ] || continue
+    awk '
+      function expand(v,   out, name, rest) {
+        gsub(/["\047]/, "", v); out = ""
+        while (match(v, /\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)) {
+          name = substr(v, RSTART, RLENGTH); gsub(/[${}]/, "", name)
+          out = out substr(v, 1, RSTART - 1) ((name in val) ? val[name] : "\001")
+          v = substr(v, RSTART + RLENGTH)
+        }
+        return out v
+      }
+      { line = $0; sub(/#.*/, "", line)
+        while (match(line, /(^|[ \t;(])[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|\047[^\047]*\047|[^ \t;)]+)/)) {
+          tok = substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH)
+          sub(/^[ \t;(]/, "", tok); eq = index(tok, "=")
+          n = substr(tok, 1, eq - 1); x = expand(substr(tok, eq + 1))
+          if (x !~ /\001/) val[n] = x
+          if (n == "CARGO_TARGET_DIR" && x ~ /^\//) print x
+        } }' "$_f" 2>/dev/null
+  done
+}
+compute_busy() {  # (re)computes _LOCK_WAITERS, _BUILD_BUSY and _LOCK_QUEUED from the live process table
 _LOCK_INO="$(stat -c %i "$_LOCK_FILE" 2>/dev/null)"
 _LOCK_WAITERS=" $( [ -n "$_LOCK_INO" ] && awk -v ino="$_LOCK_INO" '$2=="->" { for (i=3;i<=NF;i++) { n=split($i,a,":"); if (n==3 && a[3]==ino) { print $(i-1); break } } }' /proc/locks 2>/dev/null | tr '\n' ' ') "
 _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driver; pgrep -x rustdoc); do
@@ -126,13 +160,17 @@ _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driv
   # process with the lock file open counts like a compiler (its CARGO_TARGET_DIR, else its cwd).
   # 2026-09-24: /tmp/g042-final.sh held the lock between cargo steps; its target was removed as
   # idle, and its final clippy rebuilt 712 crates cold while six lane jobs waited on the lock.
-  for _fd in /proc/[0-9]*/fd/*; do
-    case "$(readlink "$_fd" 2>/dev/null)" in "$_LOCK_FILE") ;; *) continue;; esac
+  # One find pass, not a readlink subprocess per open fd: compute_busy now runs before every delete.
+  for _fd in $(find /proc/[0-9]*/fd -maxdepth 1 -lname "$_LOCK_FILE" 2>/dev/null); do
     _p="${_fd#/proc/}"; _p="${_p%%/*}"
     case "$_LOCK_WAITERS" in *" $_p "*) continue;; esac   # waiting, not building: see _LOCK_QUEUED
     _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
     readlink "/proc/$_p/cwd" 2>/dev/null
     [ -n "$_ctd" ] && printf '%s\n' "$_ctd"
+    _script_targets "$_p"
+    tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | tr ' ' '\n' | tr -d "\"';" | while IFS= read -r _a; do
+      case "$_a" in /?*) [ -d "$_a" ] && printf '%s\n' "${_a%/}";; esac
+    done
   done | sort -u )"
 _LOCK_QUEUED="$( for _p in $_LOCK_WAITERS; do
     _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
@@ -146,7 +184,10 @@ _LOCK_QUEUED="$( for _p in $_LOCK_WAITERS; do
     tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | tr ' ' '\n' | tr -d "\"';" | while IFS= read -r _a; do
       case "$_a" in /?*) [ -d "$_a" ] && printf '%s\n' "${_a%/}";; esac
     done
+    _script_targets "$_p"
   done | sort -u )"
+}
+compute_busy
 target_queued() {  # $1 = target dir, $2 = clone dir; true if a lane waiting on the cargo lock uses it
   local t="$1" c="$2" line
   while IFS= read -r line; do
@@ -199,6 +240,11 @@ if [ "${#GENTLE[@]}" -gt 0 ]; then
     cur=$(used_pct)
     [ "$DRY" != "1" ] && [ -n "$cur" ] && [ "$cur" -lt "$WARN_PCT" ] && break
     h=$(du -sh "$path" 2>/dev/null | awk '{print $1}')
+    # Re-check right before deleting: a build can start between the scan and this rm (18:45 above).
+    compute_busy; _t="${path%/*/incremental}"
+    if target_build_busy "$_t" "${_t%/target}" || target_build_busy "$_t" "${_t%/backend/target}"; then
+      echo "reclaim-disk: skipped $path (a build started using it)"; continue
+    fi
     if [ "$DRY" = "1" ]; then
       echo "  DRY would rm $path ($h)"
     else
@@ -214,6 +260,7 @@ if [ "$DRY" = "1" ] || { [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ]; }; then
     [ -z "$c" ] && continue
     for t in "$c/backend/target" "$c/target"; do
       [ -d "$t/debug/deps" ] || continue
+      compute_busy
       target_build_busy "$t" "$c" && continue
       while IFS= read -r bin; do
         [ -z "$bin" ] && continue
@@ -282,6 +329,11 @@ while IFS='|' read -r kb path; do
   cur=$(used_pct)
   [ -n "$cur" ] && [ "$cur" -lt "$WARN_PCT" ] && break
   h=$(du -sh "$path" 2>/dev/null | awk '{print $1}')
+  compute_busy
+  if target_build_busy "$path" "${path%/target}" || target_build_busy "$path" "${path%/backend/target}" \
+     || target_queued "$path" "${path%/backend/target}"; then
+    echo "reclaim-disk: skipped $path (a build started or queued on it)"; continue
+  fi
   if [ "$DRY" = "1" ]; then
     echo "  DRY would rm $path ($h)"
   else
