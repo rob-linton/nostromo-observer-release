@@ -78,6 +78,10 @@ NON-VACUITY GUARDS
 
 ENV KNOBS
     NOSTROMO_CATVOCAB_WINDOW_H  lookback window in hours          (default 24)
+    NOSTROMO_PLAN_SHA_CHECK_FROM  rows at/after this RFC 3339 time must carry a
+                                master_plan_sha that is a real plan digest
+                                (default PLAN_SHA_CHECK_FROM; see its comment)
+    NOSTROMO_MASTER_PLAN        current plan path                 (lib)
     NOSTROMO_TICK_SKILL         tick.md path (vocabulary source)  (lib)
     NOSTROMO_REPORTS_DIR        runtime dir holding the jsonl     (lib)
     NOSTROMO_INSTRUMENTS_DIR    where the verdict JSON is written (lib)
@@ -89,6 +93,7 @@ from __future__ import annotations
 
 import collections
 import importlib.util
+import os
 import pathlib
 import re
 import sys
@@ -132,6 +137,71 @@ def _clip(text, n=120):
 
 
 MIN_CORRECTION_REASON_CHARS = 20
+
+# PLAN-SHA VALUE CHECK (adversary panel wf_0139ed28-138 C6, panelwf0139:C6). Presence alone
+# let 18 rows carry a hand-typed `6bdd648390a8` — a digest of no plan version that ever
+# existed — while this gate stayed green. A row's `master_plan_sha` must now be 12-64 hex
+# chars AND the leading hex of the sha256 (or blake3) digest of the current MASTER_PLAN.md or
+# of a MASTER_PLAN snapshot the loop keeps (reports/orchestrator/**/MASTER_PLAN*.md).
+#
+# Rows written BEFORE this cutoff are exempt from the VALUE check (presence/emptiness still
+# applies): until 2026-09-24 the writers switched between b3sum and sha256 without recording
+# which (see the 2026-09-07 b3sum-left-PATH incident), and the plan versions those rows
+# digested were not kept as snapshots, so a mismatch there proves nothing about a hand-typed
+# value. Today's rows record `master_plan_sha_tool` or are sha256, and the park/pre-edit
+# snapshots exist from here on. Override with NOSTROMO_PLAN_SHA_CHECK_FROM (RFC 3339).
+PLAN_SHA_CHECK_FROM = "2026-09-24T00:00:00+10:00"
+PLAN_SHA_RE = re.compile(r"^[0-9a-f]{12,64}$")
+MAX_PLAN_SNAPSHOTS = 500
+
+
+def _blake3_hex(path: pathlib.Path) -> str:
+    """blake3 hex of a file via the `blake3` module or the `b3sum` binary; "" when neither."""
+    try:
+        import blake3  # type: ignore
+        return blake3.blake3(path.read_bytes()).hexdigest()
+    except Exception:  # noqa: BLE001
+        pass
+    rc, out, _ = lib.run(["b3sum", "--no-names", str(path)], timeout=20)
+    out = (out or "").strip()
+    return out if rc == 0 and PLAN_SHA_RE.match(out[:64] or "-") else ""
+
+
+def plan_digests() -> tuple:
+    """-> ({digest_hex: source_name}, [files hashed]) over the current plan and every kept snapshot."""
+    cands = [lib.master_plan_path()]
+    for base in (lib.reports_dir(), lib.repo_root()):
+        try:
+            pat = "**/MASTER_PLAN*.md" if base == lib.reports_dir() else "MASTER_PLAN*.md"
+            cands += sorted(base.glob(pat))
+        except Exception:  # noqa: BLE001
+            pass
+    digests, seen, used = {}, set(), []
+    for p in cands[:MAX_PLAN_SNAPSHOTS]:
+        try:
+            key = p.resolve()
+            if key in seen or not p.is_file():
+                continue
+            seen.add(key)
+            import hashlib
+            digests.setdefault(hashlib.sha256(p.read_bytes()).hexdigest(), p.name)
+            b3 = _blake3_hex(p)
+            if b3:
+                digests.setdefault(b3, p.name)
+            used.append(p)
+        except Exception:  # noqa: BLE001
+            continue
+    return digests, used
+
+
+def plan_sha_defect(value, digests: dict) -> str:
+    """"" when `value` is a real plan digest, else the defect name."""
+    v = str(value).strip().lower()
+    if not PLAN_SHA_RE.match(v):
+        return "malformed"
+    if not digests:
+        return "unverifiable_no_plan_snapshots"
+    return "" if any(d.startswith(v) for d in digests) else "unknown_plan_sha"
 
 
 def _ts_same(named: str, row_ts: str) -> bool:
@@ -243,6 +313,11 @@ def main() -> None:
     )
     prov = collections.Counter()
     prov_panes = collections.defaultdict(set)
+    prov_vals = collections.defaultdict(collections.Counter)
+    plan_digs, plan_files = plan_digests()
+    sha_from = lib.parse_ts(os.environ.get("NOSTROMO_PLAN_SHA_CHECK_FROM") or PLAN_SHA_CHECK_FROM)
+    inputs.append(f"plan digests: {len(plan_files)} MASTER_PLAN file(s) hashed "
+                  f"(value check from {os.environ.get('NOSTROMO_PLAN_SHA_CHECK_FROM') or PLAN_SHA_CHECK_FROM})")
     glued = collections.Counter()
     valid_corrections, n_bad_corrections = corrections(rows)
     n_corrected_rows = n_corrected_violations = 0
@@ -295,6 +370,13 @@ def main() -> None:
             v = row.get(fld)
             if isinstance(v, str) and not v.strip():
                 hits.append(("prov", fld, "empty", None))
+            elif fld == "master_plan_sha" and v is not None:
+                # panelwf0139:C6 — the VALUE must be a real plan digest, not merely present.
+                rts = lib.parse_ts(row.get("ts"))
+                if rts is None or sha_from is None or rts.tzinfo is None or rts >= sha_from:
+                    defect = plan_sha_defect(v, plan_digs)
+                    if defect:
+                        hits.append(("prov", fld, defect, str(v).strip()[:64]))
 
         # SCREEN-DELTA WITHOUT A SCREEN (adversary panel wf_82abaae7-689 V7, 2026-09-24).
         # `screen_delta_from_last: true` claims the tick compared this pane's screen with the
@@ -339,6 +421,8 @@ def main() -> None:
             if kind == "prov":
                 prov[(fld, val)] += 1
                 prov_panes[(fld, val)].add(str(row.get("label") or "?"))
+                if allowed:
+                    prov_vals[(fld, val)][allowed] += 1
                 continue
             if kind == "glued":
                 glued[(fld, val)] += 1
@@ -395,6 +479,27 @@ def main() -> None:
         )
 
     for (fld, defect), n in sorted(prov.items(), key=lambda kv: (-kv[1], kv[0])):
+        if fld == "master_plan_sha" and defect in ("malformed", "unknown_plan_sha",
+                                                   "unverifiable_no_plan_snapshots"):
+            findings.append(
+                {
+                    "kind": f"provenance_{defect}",
+                    "field": fld,
+                    "defect": defect,
+                    "row_count": n,
+                    "panes": sorted(prov_panes[(fld, defect)]),
+                    "values": dict(prov_vals[(fld, defect)].most_common(10)),
+                    "plan_files_hashed": len(plan_files),
+                    "why": (
+                        f"`master_plan_sha` on {n} row(s) is not the sha256/blake3 digest of the "
+                        f"current MASTER_PLAN.md or of any of the {len(plan_files)} kept MASTER_PLAN "
+                        "snapshot(s). A value that matches no plan version shows the field was "
+                        "written, not that the plan was read (panelwf0139:C6: 6bdd648390a8 was "
+                        "hand-typed on 18 rows). Discharge a known row with a correction row."
+                    ),
+                }
+            )
+            continue
         findings.append(
             {
                 "kind": f"provenance_{defect}",
@@ -472,7 +577,7 @@ def main() -> None:
             f"all {checked} rows in {window_h}h{corr_note} satisfy the tick row contract: "
             f"category + {len(contract_vocabs)} closed vocabular(y/ies) "
             f"({', '.join(sorted(contract_vocabs))}) and provenance "
-            f"(master_plan_sha, screen_hash) all valid",
+            f"(master_plan_sha matches a kept plan, screen_hash) all valid",
             260,
         )
 

@@ -4,10 +4,16 @@
 WHAT IT DETECTS
   Two shapes of work that is DONE but not LANDED, both invisible to /tick:
     1. `branch_no_pr`    — a branch pushed to origin that has NO open PR and NO
-                           merged PR for that head. The commits are on the
-                           remote and nothing is tracking them toward main.
+                           merged PR for that head, AND whose work is not
+                           already on main (see _landed_on_main: a branch whose
+                           commits are all patch-equivalent to main's, or whose
+                           changed paths already hold the same content on main,
+                           was re-shipped under another branch and is LANDED).
+                           The commits are on the remote and nothing is
+                           tracking them toward main.
     2. `stale_green_pr`  — an OPEN PR that is already green (mergeStateStatus
-                           == "CLEAN", or mergeable == "MERGEABLE") and has been
+                           == "CLEAN"; mergeable == "MERGEABLE" only while the
+                           merge state is not yet computed) and has been
                            open longer than NOSTROMO_PR_STALE_MIN minutes.
                            A green PR is finished work; leaving it open converts
                            finished work back into risk (CLAUDE.md: "land a
@@ -42,9 +48,13 @@ ENV KNOBS
                                     has no open PR)
   NOSTROMO_I2_TIMEOUT_SEC  (45)     per-subprocess timeout
   NOSTROMO_I2_IGNORE_BRANCHES ("main,master")  comma-separated branches to skip
+  NOSTROMO_I2_NO_FETCH     (unset)  1 = never fetch a missing branch/main object for
+                                    the landed check (the branch then stays a finding)
   NOSTROMO_REPO_ROOT / NOSTROMO_INSTRUMENTS_DIR / NOSTROMO_REPORTS_DIR — see lib
 
-READ-ONLY: git ls-remote + gh pr list only. Never mutates git state.
+READ-ONLY on refs: git ls-remote, gh pr list, and local git reads (cherry, merge-base,
+diff). The one write is an OBJECTS-ONLY fetch of a branch/main commit missing from the
+local object store (no ref, FETCH_HEAD or tag changes); NOSTROMO_I2_NO_FETCH=1 disables it.
 """
 from __future__ import annotations
 
@@ -97,6 +107,93 @@ def _parse_ls_remote(out: str, ignore: set) -> list:
     return branches
 
 
+def _remote_head(out: str, names=("main", "master")):
+    """-> (name, sha) of the first landing branch found in `git ls-remote --heads` output."""
+    heads = {}
+    for line in (out or "").splitlines():
+        parts = line.strip().split("\t") if "\t" in line else line.strip().split(None, 1)
+        if len(parts) == 2 and parts[1].strip().startswith("refs/heads/"):
+            heads[parts[1].strip()[len("refs/heads/"):]] = parts[0].strip()
+    for n in names:
+        if heads.get(n):
+            return n, heads[n]
+    return None, None
+
+
+def _have_commit(repo, sha: str, timeout: int) -> bool:
+    rc, _, _ = lib.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo, timeout=timeout)
+    return rc == 0
+
+
+def _ensure_commit(repo, ref: str, sha: str, timeout: int) -> bool:
+    """Make `sha` available locally. A missing object is fetched OBJECTS-ONLY: no refspec
+    destination, --no-write-fetch-head, --no-tags, so no ref, FETCH_HEAD or tag in the (live,
+    worker-owned) execution clone changes. NOSTROMO_I2_NO_FETCH=1 disables the fetch; the
+    branch then cannot be judged landed and stays a finding (never a silent pass)."""
+    if _have_commit(repo, sha, timeout):
+        return True
+    if os.environ.get("NOSTROMO_I2_NO_FETCH", "").strip() not in ("", "0"):
+        return False
+    lib.run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", ref],
+            cwd=repo, timeout=timeout)
+    return _have_commit(repo, sha, timeout)
+
+
+def _landed_on_main(repo, main_ref: str, main_sha: str, branch: str, sha: str, timeout: int):
+    """-> (landed: bool, why: str). Is the branch's work already on main, under any PR/branch?
+
+    Adversary panel wf_0139ed28-138 C5 (panelwf0139:C5): lanes re-ship work under a new branch
+    name (prd-ws11-g028-... landed as PR/g028-..., #7956), so "no PR for THIS head" reported
+    finished, merged work as dangling on every floor run. A branch counts as LANDED when:
+      1. `git cherry <main> <branch>` prints no `+` line — every commit is already on main or
+         patch-equivalent to one there (a rebase / cherry-pick landed it); or
+      2. for every path the branch changed since its merge-base, main holds the SAME content
+         (`git diff --quiet <main> <branch> -- <paths>`). This is the squash-merge case, where
+         no single main commit has the branch commits' patch-ids; an empty whole-tree diff
+         against main is the special case of it.
+    Anything else — a `+` commit whose content main lacks — stays a finding. Every failure to
+    decide (objects missing, a git error) answers NOT landed, so the gate fails closed."""
+    if not main_sha:
+        return False, "no origin main head to compare against"
+    if not _ensure_commit(repo, f"refs/heads/{main_ref}", main_sha, timeout):
+        return False, "origin main commit not available locally"
+    if not _ensure_commit(repo, f"refs/heads/{branch}", sha, timeout):
+        return False, "branch commit not available locally"
+    rc, out, _ = lib.run(["git", "cherry", main_sha, sha], cwd=repo, timeout=timeout)
+    if rc != 0:
+        return False, "git cherry failed"
+    plus = [l for l in out.splitlines() if l.startswith("+")]
+    if not plus:
+        return True, "every commit is on main or patch-equivalent to one there (git cherry: no '+')"
+    rc, mb, _ = lib.run(["git", "merge-base", main_sha, sha], cwd=repo, timeout=timeout)
+    mb = mb.strip()
+    if rc != 0 or not mb:
+        return False, f"{len(plus)} commit(s) not on main (no merge-base)"
+    rc, names, _ = lib.run(["git", "diff", "--no-renames", "--name-only", "-z", mb, sha],
+                           cwd=repo, timeout=timeout)
+    paths = [p for p in (names or "").split("\0") if p]
+    if rc != 0 or not paths or len(paths) > 2000:
+        return False, f"{len(plus)} commit(s) not on main"
+    rc, _, _ = lib.run(["git", "--literal-pathspecs", "diff", "--quiet", main_sha, sha, "--", *paths],
+                       cwd=repo, timeout=timeout)
+    if rc == 0:
+        return True, (f"all {len(paths)} path(s) it changed already hold the same content on main "
+                      "(squash-landed)")
+    return False, f"{len(plus)} commit(s) whose content is not on main"
+
+
+def _is_green(pr: dict) -> bool:
+    """A PR is green only when GitHub says CLEAN (mergeable AND checks passing). `mergeable ==
+    MERGEABLE` means only "no conflicts" — an UNSTABLE / BLOCKED PR is mergeable but not green
+    (panel wf_0139ed28-138 C5). mergeable is used only when the merge state is not computed yet."""
+    if pr.get("isDraft"):
+        return False
+    state = str(pr.get("mergeStateStatus") or "").upper()
+    if state and state != "UNKNOWN":
+        return state == "CLEAN"
+    return pr.get("mergeable") == "MERGEABLE"
+
+
 def _gh_json(args: list, cwd, timeout: int):
     """Run a gh command expecting JSON. Returns (ok, parsed, note)."""
     rc, out, err = lib.run(args, cwd=cwd, timeout=timeout)
@@ -134,6 +231,7 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
         return ([{"kind": "extra_repo_unavailable", "repo": tag,
                   "detail": f"git ls-remote failed in {repo_dir} (rc={rc}) — DEGRADED, not clean"}], 0, "ls-remote-fail")
     branches = _parse_ls_remote(out, _ignored_branches())
+    main_ref, main_sha = _remote_head(out)
     # panel wz0tylq5d-F4 (2026-09-19): scope a SHARED also_audit repo (e.g. ExampleOrg/sampleproject)
     # to THIS plan's branches via an optional headRefName allowlist, so prior-program orphans
     # do not flood the floor. A LOW-NOISE dedicated repo passes branch_include=None (unfiltered).
@@ -159,6 +257,10 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
     findings, checked = [], len(open_prs)
     budget = merged_max
     for name, sha in [(b, s) for (b, s) in branches if b not in open_heads]:
+        # panelwf0139:C5 — work already on main under another branch/PR is landed, not dangling.
+        if _landed_on_main(repo_dir, main_ref, main_sha, name, sha, timeout)[0]:
+            checked += 1
+            continue
         if budget <= 0:
             break
         budget -= 1
@@ -173,8 +275,7 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
     for pr in open_prs:
         if not isinstance(pr, dict):
             continue
-        green = ((pr.get("mergeStateStatus") == "CLEAN") or (pr.get("mergeable") == "MERGEABLE")) and not pr.get("isDraft")
-        if not green:
+        if not _is_green(pr):
             continue
         age = lib.age_minutes(pr.get("createdAt"))
         if age is None or age <= stale_min:
@@ -264,8 +365,15 @@ def main() -> None:
         )
 
     branches = _parse_ls_remote(out, _ignored_branches())
-    if branch_prefix:
+    main_ref, main_sha = _remote_head(out)
+    if exec_include is not None and audit_dir != root:
+        branches = [(b, s) for (b, s) in branches if exec_include.search(b)]
+    elif branch_prefix:
         # Only OUR lane's branches count as this plan's dangling work in a shared repo.
+        # When the plan's `execution_branch_include` allowlist is set it SUPERSEDES the
+        # single prefix: the prefix-first filter dropped every branch in the lanes' actual
+        # ship convention (PR/gNNN-...), so PR/g005a-... sat pushed with no PR and the gate
+        # never examined it (panel wf_0139ed28-138 C5, panelwf0139:C5).
         branches = [(b, s) for (b, s) in branches if b.startswith(branch_prefix)]
 
     # --- 2. Open PRs ---------------------------------------------------------
@@ -285,6 +393,16 @@ def main() -> None:
         if gh_ok:
             gh_ok, gh_note = False, "gh returned a non-list payload"
         open_prs = []
+
+    if audit_dir != root and exec_include is not None and open_prs:
+        # A SHARED execution repo carries peer programmes' open PRs under the same author
+        # (PR/ice-l1-... #7916 was reported as this plan's stale green PR). Scope open PRs by
+        # the same allowlist as the dangling-branch check (panelwf0139:C5).
+        open_prs = [
+            p for p in open_prs
+            if isinstance(p, dict) and isinstance(p.get("headRefName"), str)
+            and exec_include.search(p["headRefName"])
+        ]
 
     if plan_since and open_prs:
         # Only the CURRENT plan's PRs count. A shared fleet account carries prior programs'
@@ -349,10 +467,18 @@ def main() -> None:
         else:
             no_open = []
     resolved = len(branches) - len(no_open)  # branches settled by the open list
-    budget, skipped = merged_max, []
+    budget, skipped, landed = merged_max, [], []
     deadline = time.monotonic() + max(60, timeout * 4)
 
     for name, sha in no_open:
+        # panelwf0139:C5 — a branch whose work is already on main (an earlier copy re-shipped
+        # under another branch/PR, or a squash-merge) is LANDED, not dangling. Local only,
+        # so it costs no GitHub API call; a genuine unmerged commit still falls through.
+        is_landed, _why = _landed_on_main(audit_dir, main_ref, main_sha, name, sha, timeout)
+        if is_landed:
+            resolved += 1
+            landed.append(name)
+            continue
         if budget <= 0 or time.monotonic() > deadline:
             skipped.append(name)
             continue
@@ -375,6 +501,7 @@ def main() -> None:
                     "kind": "branch_no_pr",
                     "branch": name,
                     "sha": str(sha)[:9],
+                    "landed_check": _why,
                     "detail": (
                         "pushed to origin with no open PR and no merged PR — "
                         "the commits are not tracking toward main"
@@ -402,8 +529,7 @@ def main() -> None:
             continue
         state = pr.get("mergeStateStatus")
         mergeable = pr.get("mergeable")
-        green = ((state == "CLEAN") or (mergeable == "MERGEABLE")) and not pr.get("isDraft")
-        if not green:
+        if not _is_green(pr):
             continue
         age = lib.age_minutes(pr.get("createdAt"))
         if age is None or age <= stale_min:
@@ -452,10 +578,11 @@ def main() -> None:
     n_nopr = sum(1 for f in findings if f.get("kind") == "branch_no_pr")
     n_stale = sum(1 for f in findings if f.get("kind") == "stale_green_pr")
     detail = (
-        f"{resolved} pushed branches + {len(open_prs)} open PRs examined; "
-        f"{n_nopr} branch(es) with no PR, {n_stale} green PR(s) idle "
-        f"> {stale_min} min."
-    )[:140]
+        f"{resolved} pushed branches ({len(landed)} already on main) + {len(open_prs)} open PRs; "
+        f"{n_nopr} branch(es) with no PR, {n_stale} green PR(s) idle > {stale_min} min."
+    )[:160]
+    if landed:
+        inputs.append("landed_on_main=" + ",".join(sorted(landed))[:600])
 
     lib.emit(
         ident=IDENT,
