@@ -19,6 +19,8 @@ fi
 #   R4 limit stop younger than the grace            -> no resume
 #   R5 a resume inside the cooldown                 -> "resume SKIPPED"
 #   R6 a trailing system record after the stop      -> still resumes (system records skipped)
+#   R7 a resume >= 4 min old, still limit-stopped   -> "RESUME FAILED" + a critical escalation, once per resume
+#   R8 a resume < 4 min old                        -> no failure report yet
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -87,6 +89,13 @@ tx r4 3 limit 0; runr r4 usable
 check R4 r4 absent "would resume the controller"
 tx r5 20 limit 0; date +%s > "$F/r5/.outside-guard-last-resume"; runr r5 usable
 check R5 r5 present "resume SKIPPED"
+tx r7 20 limit 0; echo $(( $(date +%s) - 300 )) > "$F/r7/.outside-guard-last-resume"; runr r7 usable
+check R7a r7 present "RESUME FAILED"
+n=$((n+1)); if grep -q '"severity": "critical"' "$F/r7/escalations.jsonl" 2>/dev/null; then echo "PASS R7b (critical escalation filed)"; else echo "FAIL R7b (no escalation row)"; fail=1; fi
+runr r7 usable
+n=$((n+1)); c=$(grep -c 'RESUME FAILED' "$F/r7/outside-guard.log"); if [ "$c" = 1 ]; then echo "PASS R7c (reported once per resume)"; else echo "FAIL R7c (reported $c times)"; fail=1; fi
+tx r8 20 limit 0; echo $(( $(date +%s) - 60 )) > "$F/r8/.outside-guard-last-resume"; runr r8 usable
+check R8 r8 absent "RESUME FAILED"
 tx r6 20 limit 1; runr r6 usable
 check R6 r6 present "DRY would resume the controller (ctl-1) with /tick"
 
