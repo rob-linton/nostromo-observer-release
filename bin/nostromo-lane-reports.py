@@ -16,12 +16,21 @@ running)", so an idle lane's final report is never held back.
 
 Usage:
   python3 bin/nostromo-lane-reports.py            # print unread reports, do not advance
-  python3 bin/nostromo-lane-reports.py --ack      # print, then mark everything printed as read
+  python3 bin/nostromo-lane-reports.py --ack      # write every unread report to a file, print only
+                                                   # an index of it, and mark those reports as read
   python3 bin/nostromo-lane-reports.py --all      # ignore the cursor (re-read the last 6 h)
 
 Lanes come from the broker's /panes (role != controller). The cursor is
 reports/orchestrator/lane-report-cursor.json ({cwd: last_read_ts}). Exit 0 always, apart
 from 2 when the broker cannot be read, which is COULD-NOT-LOOK, never "no reports".
+
+Why --ack writes a file (escalation tick-1300:acked-unread-reports, 2026-09-24): the XO twice
+advanced the cursor past reports it never saw, once by running the print and the --ack as two
+calls (a report landing in between was acked unread) and once by piping the --ack run through
+`head`, which cut off two lanes. With --ack, the reports that are marked read are exactly the ones
+written to reports/orchestrator/lane-reports/<stamp>.txt, and stdout carries only a short index of
+that file (per-lane counts and line numbers), so no pipe or tool-output limit can hide a report.
+Read the file in full before acting on it.
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -36,6 +45,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CURSOR = os.path.join(ROOT, "reports/orchestrator/lane-report-cursor.json")
+ACK_DIR = os.path.join(ROOT, "reports/orchestrator/lane-reports")
 MAX_CHARS = 6000
 WINDOW_H = 6
 
@@ -115,23 +125,42 @@ def main():
     except (OSError, ValueError):
         cur = {}
     total = 0
+    lines, index = [], []
     for label, cwd in ls:
         rs = reports(cwd, None if every else cur.get(cwd))
-        print(f"\n===== {label} ({cwd}): {len(rs)} unread report(s)")
+        index.append((label, len(rs), len(lines) + 2))
+        lines.append(f"\n===== {label} ({cwd}): {len(rs)} unread report(s)")
         for ts, prompt, text, latest in rs:
             total += 1
             tag = " (latest; may still be running)" if latest else ""
-            print(f"--- {ts[:19]}Z{tag}\n    [in reply to] {(prompt or '')[:200]!r}")
-            print(text[:MAX_CHARS] + ("\n    [... truncated]" if len(text) > MAX_CHARS else ""))
+            lines.append(f"--- {ts[:19]}Z{tag}\n    [in reply to] {(prompt or '')[:200]!r}")
+            lines.append(text[:MAX_CHARS] + ("\n    [... truncated]" if len(text) > MAX_CHARS else ""))
         if ack and rs:
             cur[cwd] = max(r[0] for r in rs if r[0])
-    print(f"\nlane-reports: {total} unread report(s) across {len(ls)} lane(s)"
-          + (" — cursor advanced" if ack else " — cursor NOT advanced (pass --ack once acted on)"))
-    if ack:
-        tmp = CURSOR + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(cur, fh, indent=1)
-        os.replace(tmp, CURSOR)
+    body = "\n".join(lines)
+    if not ack:
+        print(body)
+        print(f"\nlane-reports: {total} unread report(s) across {len(ls)} lane(s)"
+              " — cursor NOT advanced (pass --ack once acted on)")
+        return 0
+    os.makedirs(ACK_DIR, exist_ok=True)
+    out = os.path.join(ACK_DIR, datetime.datetime.now().strftime("lane-reports-%Y%m%d-%H%M%S.txt"))
+    with open(out, "w") as fh:
+        fh.write(body + "\n")
+    # line numbers are 1-based positions of each lane header in the file
+    starts, n = [], 1
+    for chunk in lines:
+        starts.append(n)
+        n += chunk.count("\n") + 1
+    hdr = [i for i, c in enumerate(lines) if c.startswith("\n===== ")]
+    print(f"lane-reports: {total} report(s) across {len(ls)} lane(s) written to {out}")
+    for (label, count, _), i in zip(index, hdr):
+        print(f"  {label}: {count} report(s), from line {starts[i] + 1}")
+    print("cursor advanced for exactly these reports. Read the whole file before acting on them.")
+    tmp = CURSOR + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(cur, fh, indent=1)
+    os.replace(tmp, CURSOR)
     return 0
 
 
