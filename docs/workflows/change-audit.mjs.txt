@@ -96,8 +96,15 @@ const unique = all.filter(f => {
   if (seen.has(k)) return false
   seen.add(k); return true
 })
-const major = unique.filter(f => f.severity !== 'minor').slice(0, 10)
-log(`${unique.length} unique; ${major.length} major/critical going to adversarial verify`)
+const VERIFY_CAP = 10
+const SEV_RANK = { critical: 0, major: 1 }
+const nonMinor = unique.filter(f => f.severity !== 'minor')
+  .map((f, i) => ({ f, i }))
+  .sort((a, b) => ((SEV_RANK[a.f.severity] ?? 1) - (SEV_RANK[b.f.severity] ?? 1)) || (a.i - b.i))
+  .map(x => x.f)
+const major = nonMinor.slice(0, VERIFY_CAP)
+const unverifiedOverflow = nonMinor.slice(VERIFY_CAP)
+log(`${unique.length} unique; ${major.length} major/critical going to adversarial verify; ${unverifiedOverflow.length} past the cap returned UNVERIFIED`)
 
 phase('Verify')
 
@@ -145,6 +152,8 @@ return {
   confirmed,
   refuted: refuted.map(f => ({ claim: f.claim, why: f.verdict?.why, read_artifact: f.verdict?.is_read_artifact })),
   minor: unique.filter(f => f.severity === 'minor'),
+  unverified_overflow: unverifiedOverflow,
+  verify_cap: VERIFY_CAP,
   critic: critic?.findings || [],
   critic_scanned: critic?.scanned,
   coverage: lensResults.filter(Boolean).map(r => ({ lens: r.lens, scanned: r.scanned, could_not_check: r.could_not_check })),
