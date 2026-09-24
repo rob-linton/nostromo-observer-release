@@ -132,7 +132,13 @@ def cmd_report(args) -> int:
               "adversarial-cost: no panel samples recorded yet" + fan_line)
         return 0
     toks = [int(r["tokens"]) for r in rows]
-    durs = [int(r["duration_ms"]) for r in rows if isinstance(r.get("duration_ms"), (int, float))]
+    # panel3da2:C2: a duration of 0 means "not measured" (dead panels, back-filled rows); averaging
+    # it in understated the panel duration the cap gate compares with. Rows whose basis says
+    # ESTIMATE are counted and averaged separately, never presented as measurements.
+    durs = [int(r["duration_ms"]) for r in rows
+            if isinstance(r.get("duration_ms"), (int, float)) and r["duration_ms"] > 0]
+    est = [r for r in rows if "ESTIMATE" in str(r.get("ts_basis") or "") + str(r.get("note") or "")]
+    meas_toks = [int(r["tokens"]) for r in rows if r not in est]
     mean_tok = int(statistics.mean(toks))
     # phase distribution — the panel is 2h-gated so in practice only phase=deep is sampled;
     # surface the breakdown so a reader knows the narrow per-tick pass is NOT in these numbers.
@@ -178,14 +184,20 @@ def cmd_report(args) -> int:
         "samples": n, "phase_counts": phases,
         "tokens": {"mean": mean_tok, "median": int(statistics.median(toks)),
                    "max": max(toks), "min": min(toks), "total": sum(toks)},
-        "duration_ms": {"mean": int(statistics.mean(durs))} if durs else None,
+        "duration_ms": ({"mean": int(statistics.mean(durs)), "measured_rows": len(durs),
+                         "unmeasured_rows": n - len(durs)} if durs else None),
+        "estimated_rows": len(est),
+        "tokens_measured_only": ({"mean": int(statistics.mean(meas_toks)), "samples": len(meas_toks)}
+                                 if meas_toks else None),
         # panel-wqdmp38zv-costmeter-honesty: was mislabeled "actual_measured" — it is
         # the span-based long-run average (smeared across idle gaps), NOT an independent
         # measurement. Renamed so the key stops overclaiming; see `provenance` below.
         "long_run_avg_smeared": actual,
-        "provenance": ("tokens are the Workflow task-notification's subagent_tokens, "
-                       "transcribed by the controller at record time — real harness "
-                       "measurements, model-entered, NOT independently re-captured here"),
+        "provenance": (f"{n - len(est)} of {n} rows are the Workflow task-notification's "
+                       "subagent_tokens, transcribed by the controller at record time (model-entered, "
+                       "NOT independently re-captured here); "
+                       f"{len(est)} are ESTIMATES from agents' final-context usage (dead or "
+                       "unnotified runs), included in tokens.mean but not in tokens_measured_only"),
         "active_day_burn": active_day,
         "ceiling_at_15min_cadence": {
             "tokens_per_hour": mean_tok * TICKS_PER_HOUR,
@@ -198,7 +210,11 @@ def cmd_report(args) -> int:
         print(json.dumps(out, indent=2))
     else:
         head = (f"adversarial-cost: {n} samples ({','.join(f'{k}={v}' for k,v in phases.items())}) · "
-                f"mean {mean_tok:,} tok/pass (median {out['tokens']['median']:,}, max {out['tokens']['max']:,})")
+                f"mean {mean_tok:,} tok/pass (median {out['tokens']['median']:,}, max {out['tokens']['max']:,})"
+                + (f" · {len(est)} ESTIMATED row(s); measured-only mean {out['tokens_measured_only']['mean']:,} tok"
+                   if est and out.get("tokens_measured_only") else "")
+                + (f" · mean duration {out['duration_ms']['mean'] // 60000} min over {len(durs)} measured row(s)"
+                   if durs else " · duration unmeasured"))
         if active_day:
             head += (f" · ACTIVE-DAY worst {active_day['worst_day_tokens']:,} tok, "
                      f"mean {active_day['mean_active_day_tokens']:,} tok over {active_day['active_days']} fire-day(s)")
