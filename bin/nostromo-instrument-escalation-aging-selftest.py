@@ -446,7 +446,7 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sup-self"),
                 c5_close("c5-sup-self", "superseded by c5-sup-self; this reason is long enough for forty", "superseded")])
 check("C5a-RED-4: a superseded close naming only ITSELF is NOT honoured", "c5-sup-self" in aged and rc == 1)
 rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sup-old"),
-                esc_at("over_claim", 0.2, severity="minor", id="c5-sup-new"),
+                esc_at("over_claim", 0.2, severity="critical", id="c5-sup-new"),
                 c5_close("c5-sup-old", "superseded by c5-sup-new, which re-files the defect with current evidence",
                          "superseded")])
 check("C5a-GREEN-3: a superseded close naming another existing escalation id closes it",
@@ -463,7 +463,7 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0s-old"),
 check("C0S-RED-1: a superseded close naming an escalation that is already CLOSED is NOT honoured",
       "c0s-old" in aged and "c0s-umb" not in aged and rc == 1)
 rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0s-old2"),
-                esc_at("over_claim", 0.2, severity="minor", id="c0s-umb2"),
+                esc_at("over_claim", 0.2, severity="critical", id="c0s-umb2"),
                 c5_close("c0s-old2", "superseded by c0s-umb2, which carries the same defect with fresher evidence",
                          "superseded", hours_ago=MIN10)])
 check("C0S-GREEN-1: the same close naming an escalation that is still OPEN closes it",
@@ -479,20 +479,63 @@ check("C0S-RED-2: two escalations superseding each other do not both close", rc 
 # The umbrella's openness is judged at the time of the superseded close, not now. Before this, the
 # correct sequence (supersede a child into an open umbrella, then fix the umbrella) reopened the
 # child the moment the umbrella was resolved.
-rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0t-child"),
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c0t-child"),
                 esc_at("over_claim", 3, severity="high", id="c0t-umb"),
                 c5_close("c0t-child", "superseded by c0t-umb, which carries the same defect with fresher evidence",
                          "superseded", hours_ago=2),
                 c5_close("c0t-umb", WHY40, "stood_down", hours_ago=1)])
 check("C0S-GREEN-2: a supersede into an umbrella that was open then and closed LATER stays honoured",
       "c0t-child" not in aged and "c0t-umb" not in aged and rc == 0)
-rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0t-child2"),
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c0t-child2"),
                 esc_at("over_claim", 3, severity="high", id="c0t-umb2"),
                 c5_close("c0t-umb2", WHY40, "stood_down", hours_ago=2),
                 c5_close("c0t-child2", "superseded by c0t-umb2, which carries the same defect with fresher evidence",
                          "superseded", hours_ago=1)])
 check("C0S-RED-3: a supersede written after its umbrella was already closed is NOT honoured",
       "c0t-child2" in aged and rc == 1)
+
+# panel8547:C1 — a superseded close is honoured only into an open escalation of the SAME OR HIGHER
+# severity. Before the fix a critical left the gate in two legal writes: supersede it into an open
+# minor, then stand the minor down (legal for a non-critical). Closes here are stamped now, after
+# SUPERSEDE_SEVERITY_RULES_SINCE.
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c1s-crit"),
+                esc_at("over_claim", 3, severity="minor", id="c1s-minor"),
+                c5_close("c1s-crit", "superseded by c1s-minor, which carries the same defect with fresher evidence",
+                         "superseded", hours_ago=0.02),
+                c5_close("c1s-minor", WHY40, "stood_down", hours_ago=0.01)])
+check("C1S-RED-1: critical superseded into an open minor, minor stood down -> the critical still ages",
+      "c1s-crit" in aged and "c1s-minor" not in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c1s-crit2"),
+                esc_at("over_claim", 0.2, severity="minor", id="c1s-minor2"),
+                c5_close("c1s-crit2", "superseded by c1s-minor2, which carries the same defect with fresher evidence",
+                         "superseded")])
+check("C1S-RED-2: critical superseded into a still-open minor is NOT honoured",
+      "c1s-crit2" in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c1s-high"),
+                esc_at("over_claim", 0.2, severity="med", id="c1s-med"),
+                c5_close("c1s-high", "superseded by c1s-med, which carries the same defect with fresher evidence",
+                         "superseded")])
+check("C1S-RED-3: high superseded into an open med is NOT honoured (any lower tier, not only minor)",
+      "c1s-high" in aged and rc == 1)
+rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c1s-crit3"),
+                esc_at("over_claim", 0.2, severity="critical", id="c1s-crit3u"),
+                c5_close("c1s-crit3", "superseded by c1s-crit3u, which carries the same defect with fresher evidence",
+                         "superseded")])
+check("C1S-GREEN-1: critical superseded into an open critical is honoured",
+      "c1s-crit3" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 3, severity="med", id="c1s-med2"),
+                esc_at("over_claim", 0.2, severity="high", id="c1s-high2"),
+                c5_close("c1s-med2", "superseded by c1s-high2, which carries the same defect with fresher evidence",
+                         "superseded")])
+check("C1S-GREEN-2: med superseded into an open HIGHER tier (high) is honoured",
+      "c1s-med2" not in aged and rc == 0)
+rc, aged = run([esc_at("over_claim", 30, severity="critical", id="c1s-hist"),
+                esc_at("over_claim", 30, severity="minor", id="c1s-histu"),
+                {**c5_close("c1s-hist", "superseded by c1s-histu, which carries the same defect with fresher evidence",
+                            "superseded"), "ts": "2026-09-24T19:00:00+00:00"},
+                {**c5_close("c1s-histu", WHY40, "stood_down"), "ts": "2026-09-24T19:05:00+00:00"}])
+check("C1S-HISTORY: a critical-into-minor supersede written before the rule instant is kept",
+      "c1s-hist" not in aged and rc == 0)
 
 # C5c — filing and closing in one write: the gate never saw the escalation open.
 v = {}

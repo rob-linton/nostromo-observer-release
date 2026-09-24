@@ -524,6 +524,19 @@ STAND_DOWN_RULES_SINCE = datetime(2026, 9, 24, 7, 50, 0, tzinfo=timezone.utc)  #
 # supersede. Operator questions re-filed under a new -rN id also age from their FIRST filing
 # (panel5dfb:C4/C6): a re-file reset the clock, so an unanswered question never reached its threshold.
 CRITICAL_GATED_RULES_SINCE = datetime(2026, 9, 24, 9, 0, 0, tzinfo=timezone.utc)  # 19:00 AEST
+# panel8547:C1 (adversary panel wf_8547e8e7-29c, critical): the superseded branch never compared
+# severities, so a critical could leave this gate in two legal writes: supersede it into ANY open
+# lower-severity escalation, then stand that one down (legal for a non-critical). Reproduced PASS on
+# fixtures, and 30 of 44 live superseded closes pointed at one med umbrella chain. From this instant a
+# superseded close is honoured only when at least one escalation it names that was open at the close
+# is of the SAME OR HIGHER severity, so a condition is never carried into a looser tier. An unreadable
+# severity counts as med, the tier the gate ages it at. History before the instant is kept.
+SUPERSEDE_SEVERITY_RULES_SINCE = datetime(2026, 9, 24, 19, 15, 0, tzinfo=timezone.utc)  # 05:15 AEST 09-25
+_SEVERITY_RANK = {"critical": 4, "high": 3, "med": 2, "minor": 1}
+
+
+def _severity_rank(sev) -> int:
+    return _SEVERITY_RANK.get(sev or "med", 2)
 
 
 def backing_required_since():
@@ -592,7 +605,7 @@ def names_other_escalation(close_row, esc_row, esc_names) -> str:
 
 
 def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
-                       field_asserted=False, backed_fn=None, open_fn=None):
+                       field_asserted=False, backed_fn=None, open_fn=None, severity_fn=None):
     """None when `close_row` (stamped close_ts) is an HONOURED close of the escalation `esc_row`
     (filed esc_ts), else (rule, why). THE honour predicate: this gate uses it for every close, and
     close-without-fix uses it to decide whether a later decision close RETRACTS an unbacked fix
@@ -657,6 +670,17 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
                     f"a superseded close must name an escalation that was still OPEN when the close "
                     f"was written; every one it names ({', '.join(named)}) was already closed, so "
                     f"the condition was carried into nothing")
+    if (state == "superseded" and severity_fn is not None
+            and (close_ts is None or close_ts >= SUPERSEDE_SEVERITY_RULES_SINCE)):
+        mine = _severity(esc_row)
+        named = names_other_escalations(close_row, esc_row, esc_names)
+        live = [n for n in named if open_fn is None or open_fn(n, close_ts)]
+        if not any(_severity_rank(severity_fn(n)) >= _severity_rank(mine) for n in live):
+            got = ", ".join(f"{n} ({severity_fn(n) or 'unknown'})" for n in live) or "none open"
+            return ("superseded-into-lower-severity",
+                    f"a {mine or 'med'} escalation can only be superseded into an open escalation of the "
+                    f"same or higher severity (it names: {got}); a lower tier may be stood down, which "
+                    f"would carry the condition out of the gate without a fix")
     if (gap is None or gap < SAME_WRITE_MIN) and state in DECISION_STATES:
         return ("same-write-decision-close",
                 f"a {state} close {when}; a decision close must come >= {SAME_WRITE_MIN:g} min "
@@ -898,6 +922,12 @@ def analyze(path: pathlib.Path):
                 _open_in_progress.discard(g["idx"])
         return False
 
+    def escalation_severity(name):
+        """The highest severity among the escalation rows `name` stands for ('' if none readable)."""
+        sevs = [_severity(g.get("row") or {}) for g in facts_by_name.get(name, ())]
+        sevs = [x for x in sevs if x]
+        return max(sevs, key=_severity_rank) if sevs else ""
+
     _problems: dict = {}
     unhonoured: dict = {}    # escalation idx -> {(close idx, rule): record}
 
@@ -908,7 +938,8 @@ def analyze(path: pathlib.Path):
             _problems[key] = close_problem_rows(later.get("row") or {}, later["ts"],
                                                 f.get("row") or {}, f["ts"], esc_names,
                                                 field_asserted=field_asserted,
-                                                open_fn=escalation_open)
+                                                open_fn=escalation_open,
+                                                severity_fn=escalation_severity)
         return _problems[key]
 
     def note_unhonoured(f, later, p):
