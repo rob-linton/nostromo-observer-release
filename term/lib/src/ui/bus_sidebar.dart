@@ -757,8 +757,8 @@ class _BusSidebarState extends State<BusSidebar>
     return _line('   $tag $bar $pct% $reset', color: color, size: 10);
   }
 
-  /// Compact "time until reset" from an epoch-ms instant. Re-rendered every
-  /// second by the existing `_clock` timer, so it counts down live.
+  /// Compact "time until reset" from an epoch-ms instant. Minute resolution,
+  /// redrawn by the sidebar's 30 s `_slowRefresh` timer.
   String _countdown(int? ms) {
     if (ms == null) return '';
     final rem = ms - DateTime.now().millisecondsSinceEpoch;
