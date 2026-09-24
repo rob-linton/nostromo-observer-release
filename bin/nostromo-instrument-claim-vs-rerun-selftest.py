@@ -27,7 +27,10 @@ import tempfile
 # IndexError). Point it at an empty dir so the result depends on this file, not on the box.
 os.environ["NOSTROMO_REPORTS_DIR"] = tempfile.mkdtemp(prefix="cvr-selftest-")
 
-_p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-claim-vs-rerun.py")
+# --gate PATH runs the arms against another copy of the gate (e.g. origin/main's, saved beside a copy
+# of nostromo-instrument-lib.py) for a same-bytes before/after. The C2/C3 arms must FAIL there.
+_p = (pathlib.Path(sys.argv[sys.argv.index("--gate") + 1]).resolve() if "--gate" in sys.argv
+      else pathlib.Path(__file__).resolve().with_name("nostromo-instrument-claim-vs-rerun.py"))
 _s = importlib.util.spec_from_file_location("cvr", _p)
 m = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(m)
@@ -521,6 +524,170 @@ _cl2, _ = m._pr_claims_from([_mk(204, "ledger rows 13/13 valid")], _now, 24, inc
 _v2 = dict(_cl2[0]); _v2["ts_dt"] = _T0; _v2["refs"] = ["7936"]
 check("V1 a verdict line with no quoted command still needs a test re-run", _ok(_v2, [_rcpt("jq -c .")]), False)
 check("V1 ... and a test re-run still clears it", _ok(_v2, [_rcpt("bash scripts/test-x.sh")]), True)
+# ================================================================================================
+# C2 + C3 (adversary panel wf_0139ed28-138). These arms drive the REAL gate as a subprocess against
+# a fixture reports dir (decision log + PR list + receipt log), so they also run against another
+# copy of the gate with --gate. Every RED arm is a verdict origin/main got wrong.
+# ================================================================================================
+import json as _json
+import subprocess as _sp
+_HERE = pathlib.Path(__file__).resolve().parent
+_WRAPPER = _HERE / "nostromo-rerun-receipt.sh"
+_NOW = _dt.datetime.now(_dt.timezone.utc)
+_TEST_CMD = "bash scripts/test-census.sh"
+_SCRUB = ("NOSTROMO_EXECUTION_REPO", "NOSTROMO_I7_BRANCH_INCLUDE", "NOSTROMO_I7_ALSO_AUDIT",
+          "NOSTROMO_I7_TITLE_CITE", "NOSTROMO_I7_PR_JSON", "NOSTROMO_RERUN_LOG", "NOSTROMO_REPORTS_DIR",
+          "NOSTROMO_INSTRUMENTS_DIR", "NOSTROMO_CLAIM_WINDOW_H", "NOSTROMO_CLAIM_LOOKBACK_D")
+
+
+def _ago(**kw):
+    return (_NOW - _dt.timedelta(**kw)).isoformat()
+
+
+def _mpr(num, body, merged):
+    return {"number": num, "headRefName": "prd-lane", "title": f"fix: lane work #{num}", "body": body,
+            "mergedAt": merged, "mergeCommit": {"oid": f"{num:04d}abcdef0123"}, "statusCheckRollup": []}
+
+
+def _receipt(ref, tail="", code=0, by="xo", ts=None, cmd=_TEST_CMD):
+    return {"ts": ts or _NOW.isoformat(), "claim_ref": ref, "cmd": cmd, "claimed_cmd": cmd,
+            "exit_code": code, "by": by, "independence": "reproduced", "oracle": "same",
+            "output_tail": tail, "written_by": "bin/nostromo-rerun-receipt.sh"}
+
+
+def _gate(prs, receipts, rows=None, waive=None):
+    """Run the gate on a fixture. waive: [(claim_ref, by, reason)] written THROUGH the wrapper's
+    --waive. -> (rc, stdout, findings)."""
+    with tempfile.TemporaryDirectory() as d:
+        rep = pathlib.Path(d)
+        (rep / "orchestrator-2026-09-24.jsonl").write_text(
+            "".join(_json.dumps(r) + "\n" for r in (rows or [{"ts": _NOW.isoformat(), "label": "w1",
+                                                              "reasoning_summary": "left alone"}])))
+        (rep / "prs.json").write_text(_json.dumps(prs))
+        log = rep / "instruments" / "reruns.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("".join(_json.dumps(r) + "\n" for r in receipts))
+        env = {k: v for k, v in _os.environ.items() if k not in _SCRUB}
+        env.update(NOSTROMO_REPORTS_DIR=str(rep), NOSTROMO_I7_PR_JSON=str(rep / "prs.json"),
+                   NOSTROMO_RERUN_LOG=str(log), NOSTROMO_I7_ALSO_AUDIT="0")
+        for ref, by, reason in waive or ():
+            w = _sp.run(["bash", str(_WRAPPER), "--waive", "--claim-ref", ref, "--by", by,
+                         "--reason", reason, "--log", str(log)], capture_output=True, text=True, env=env)
+            assert w.returncode == 0, f"wrapper --waive failed: {w.stdout} {w.stderr}"
+        r = _sp.run([sys.executable, str(_p)], capture_output=True, text=True, env=env)
+        try:
+            fnd = _json.loads((rep / "instruments" / "claim-vs-rerun.json").read_text()).get("findings", [])
+        except Exception:
+            fnd = []
+        return r.returncode, r.stdout, fnd
+
+
+_WHY = "the suite was retired with its crate; nothing remains to re-run for this claim"
+# C2 — a claim that ages out of the 24 h window must NOT stop blocking.
+_P30 = [_mpr(7501, "cargo test: 74 passed, 0 failed", _ago(hours=30))]
+rc, out, fnd = _gate(_P30, [])
+check("C2-RED-1 an uncorroborated claim 30 h old still FAILS (rc 1)", rc, 1)
+check("C2-RED-1b ...reported as EXPIRED-UNCORROBORATED",
+      any("EXPIRED-UNCORROBORATED" in f.get("claim", "") for f in fnd), True)
+rc, out, fnd = _gate(_P30, [_receipt("7501", "test result: ok. 74 passed; 0 failed")])
+check("C2-GREEN-1 a measured re-run discharges the expired claim (rest: VACUOUS rc 2, not blocking)", rc, 2)
+rc, out, fnd = _gate(_P30, [], waive=[("7501", "xo", _WHY)])
+check("C2-WAIVE-1 a waiver written by the wrapper stops the expired claim blocking (rc 2)", rc, 2)
+check("C2-WAIVE-1b ...and the waiver is printed on its own WAIVED line", "WAIVED PR #7501" in out, True)
+_short = dict(_receipt("7501"), waived=True, reason="not needed", exit_code=None)
+rc, out, fnd = _gate(_P30, [_short])
+check("C2-WAIVE-RED a waiver whose reason is under 40 chars does not count (rc 1)", rc, 1)
+_lane = dict(_receipt("7501", by="w1"), waived=True, reason=_WHY, exit_code=None)
+rc, out, fnd = _gate(_P30, [_lane])
+check("C2-WAIVE-RED2 with the claimant unknown, only the XO/operator may waive (rc 1)", rc, 1)
+_early = dict(_receipt("7501", ts=_ago(hours=40)), waived=True, reason=_WHY, exit_code=None)
+rc, out, fnd = _gate(_P30, [_early])
+check("C2-WAIVE-RED3 a waiver stamped BEFORE the claim does not cover it (rc 1)", rc, 1)
+rc, out, fnd = _gate([_mpr(7502, "cargo test: 74 passed, 0 failed", _ago(days=9))], [])
+check("C2-BOUND a 9-day-old claim is past the 7 d look-back (rc 2, nothing scanned forever)", rc, 2)
+_row = {"ts": _ago(hours=30), "label": "w3", "pane_id": "p3", "reasoning_summary": "w3 reports tests green"}
+rc, out, fnd = _gate([], [], rows=[_row])
+check("C2-RED-2 an expired decision-log claim stays a finding too (rc 1)", rc, 1)
+rc, out, fnd = _gate([_mpr(7503, "cargo test: 74 passed, 0 failed", _ago(hours=2))], [])
+check("C2-CONTROL a live uncorroborated claim still FAILS (rc 1), not marked expired",
+      (rc, any("EXPIRED" in f.get("claim", "") for f in fnd)), (1, False))
+# The wrapper's own refusals.
+with tempfile.TemporaryDirectory() as _d:
+    _log = str(pathlib.Path(_d) / "r.jsonl")
+    _w = lambda *a: _sp.run(["bash", str(_WRAPPER), "--waive", "--claim-ref", "#7501", "--log", _log, *a],
+                            capture_output=True, text=True).returncode
+    check("W-WAIVE a waiver with a reason under 40 chars is refused (rc 2)", _w("--by", "xo", "--reason", "short"), 2)
+    check("W-WAIVE the claimant cannot waive its own claim (rc 3)",
+          _w("--by", "w1", "--claimed-by", "w1", "--reason", _WHY), 3)
+    check("W-WAIVE --waive with a command is refused (rc 2)", _w("--by", "xo", "--reason", _WHY, "--", "true"), 2)
+    check("W-WAIVE a valid waiver is written (rc 0)", _w("--by", "xo", "--reason", _WHY), 0)
+    _rows = [_json.loads(x) for x in pathlib.Path(_log).read_text().splitlines() if x.strip()]
+    check("W-WAIVE exactly one row, waived:true, no exit code, written_by the wrapper",
+          [(r.get("waived"), r.get("exit_code"), r.get("written_by")) for r in _rows],
+          [(True, None, "bin/nostromo-rerun-receipt.sh")])
+
+# C3 — a re-run whose output contradicts the claim's own count is not corroboration.
+_P209 = [_mpr(7601, "Gate: census 22/22", _ago(hours=1))]
+rc, out, fnd = _gate(_P209, [_receipt("7601", "== 21/21 passed == VERDICT=PASS")])
+check("C3-RED-1 claim 'census 22/22' + re-run printing 21/21 passed (exit 0) still FAILS (rc 1)", rc, 1)
+check("C3-RED-1b ...and the receipt is reported as COUNT-MISMATCH", "COUNT-MISMATCH PR #7601" in out, True)
+rc, out, fnd = _gate(_P209, [_receipt("7601", "== 22/22 passed == VERDICT=PASS")])
+check("C3-GREEN-1 the same claim + a re-run printing 22/22 passes (rc 0)", rc, 0)
+rc, out, fnd = _gate(_P209, [_receipt("7601", "done, VERDICT=PASS")])
+check("C3-GREEN-2 a re-run whose tail states no count is judged as before (rc 0)", rc, 0)
+# C2 look-back over REST (never GraphQL): pagination stops once a page's last PR was updated before
+# the look-back start, only PRs merged in [look-back start, live-window start) are kept, and a page
+# cap reached first is reported as truncation. Driven with a stubbed `gh api`.
+if hasattr(m, "_fetch_prs_rest"):
+    _since, _until = _NOW - _dt.timedelta(days=7), _NOW - _dt.timedelta(hours=24)
+    def _p(num, merged_h, updated_h):
+        return {"number": num, "title": f"t{num}", "body": "74 passed", "head": {"ref": "prd-x", "sha": f"{num}abc"},
+                "merged_at": (_NOW - _dt.timedelta(hours=merged_h)).isoformat() if merged_h is not None else None,
+                "merge_commit_sha": f"{num}def", "updated_at": (_NOW - _dt.timedelta(hours=updated_h)).isoformat()}
+    _pages = {1: [_p(1, 2, 1), _p(2, 30, 29), _p(3, None, 40)], 2: [_p(4, 120, 110), _p(5, 200, 190)]}
+    _calls = []
+    _real = m._gh_api_json
+    def _fake(path, timeout=60):
+        _calls.append(path)
+        page = int(path.rsplit("page=", 1)[1])
+        return _pages.get(page, []), None
+    m._gh_api_json = _fake
+    try:
+        _got, _err = m._fetch_prs_rest("o/r", _since, _until)
+        check("C2-REST keeps only PRs merged inside the look-back, outside the live window",
+              sorted(p["number"] for p in _got), [2, 4])
+        check("C2-REST stops paging once a page ends before the look-back start", len(_calls), 2)
+        check("C2-REST rows carry no CI rollup (so a live-window-only field is never faked)",
+              any("statusCheckRollup" in p for p in _got), False)
+        m._gh_api_json = lambda path, timeout=60: ([_p(9, 30, 1)] * 100, None)
+        _got, _err = m._fetch_prs_rest("o/r", _since, _until)
+        check("C2-REST a page cap reached before the look-back start is reported as TRUNCATED",
+              bool(_err and "TRUNCATED" in _err), True)
+        # _late_ci_ok: a look-back claim's CI read over REST, kind-aware like a live claim.
+        _ci = {"check-runs": {"check_runs": [{"name": "Rustfmt", "conclusion": "success"}]},
+               "status": {"statuses": []}}
+        m._gh_api_json = lambda path, timeout=60: (_ci["check-runs" if "check-runs" in path else "status"], None)
+        _c = {"rollup_unknown": True, "repo": "o/r", "number": 2, "head_sha": "2abc",
+              "phrases": ["74 passed"], "phrase": "74 passed"}
+        _saved_fx = _os.environ.pop("NOSTROMO_I7_PR_JSON", None)
+        check("C2-REST-CI a rustfmt-only CI does NOT corroborate a test claim", m._late_ci_ok(_c), False)
+        _ci["check-runs"]["check_runs"].append({"name": "cargo test (backend)", "conclusion": "success"})
+        check("C2-REST-CI a green test check run DOES corroborate it", m._late_ci_ok(_c), True)
+        m._gh_api_json = lambda path, timeout=60: (None, "gh api exited 1: rate limited")
+        check("C2-REST-CI unreadable CI is not corroboration (None, fail closed)", m._late_ci_ok(_c), None)
+        if _saved_fx is not None:
+            _os.environ["NOSTROMO_I7_PR_JSON"] = _saved_fx
+    finally:
+        m._gh_api_json = _real
+else:
+    failures.append("  FAIL C2-REST: the gate has no _fetch_prs_rest (pre-C2 gate)")
+
+if hasattr(m, "_pass_counts"):
+    check("C3 counts: 'test result: ok. 42 passed; 0 failed'", m._pass_counts("test result: ok. 42 passed; 0 failed"), {42})
+    check("C3 counts: a date or path is not a ratio", m._pass_counts("see 2026/09/24 and a/b/1/2/3"), set())
+    check("C3 counts: 'census 22/22' and '5 tests passed'", m._pass_counts("census 22/22; 5 tests passed"), {22, 5})
+else:
+    failures.append("  FAIL C3 counts: the gate has no _pass_counts (pre-C3 gate)")
 
 if failures:
     print("\nSELFTEST FAILED:")

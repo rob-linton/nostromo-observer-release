@@ -68,13 +68,24 @@ fi
 # expected outcome and this script exits 0 when the RED reproduces, 1 when the pre-fix tree
 # passes (the test did not detect the defect). I7 never counts a red receipt as green.
 #
+# --waive RECORDS A DECISION NOT TO RE-RUN (panel wf_0139ed28-138 C2). I7 now keeps an
+# uncorroborated claim as a finding after it leaves the 24 h window (EXPIRED-UNCORROBORATED), so
+# waiting no longer clears it. When a claim genuinely cannot or need not be re-run, write a waiver:
+#   bin/nostromo-rerun-receipt.sh --waive --claim-ref '<a ref the finding prints>' --by xo \
+#       [--claimed-by <lane>] --reason '<why, >= 40 characters>'
+# No command runs. The row carries `waived: true` and no exit code; I7 never counts it as a
+# re-run, and prints every waiver it honours on its own WAIVED line. A waiver by the claimant
+# is refused (exit 3), as a self-receipt is.
+#
 # Exit: the RE-RUN's own exit code (so the caller sees what the check did), except
-#       2 = usage error, 3 = refused (self-receipt: by == claimed-by).
+#       2 = usage error, 3 = refused (self-receipt / self-waiver: by == claimed-by);
+#       a waiver exits 0 once written.
 set -uo pipefail
 
 ORCH="${NOSTROMO_REPORTS_DIR:-$HOME/src/nostromo-observer/reports/orchestrator}"
 LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
 CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="." EXPECT="green"
+WAIVE=0 REASON=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -87,6 +98,8 @@ while [ $# -gt 0 ]; do
     --tree)       TREE="${2:-}"; shift 2 ;;
     --expect)     EXPECT="${2:-}"; shift 2 ;;
     --log)        LOG="${2:-}"; shift 2 ;;
+    --waive)      WAIVE=1; shift ;;
+    --reason)     REASON="${2:-}"; shift 2 ;;
     --)           shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -94,6 +107,43 @@ done
 
 [ -n "$CLAIM_REF" ] || { echo "--claim-ref is required (what claim this re-run is about)" >&2; exit 2; }
 [ -n "$BY" ]        || { echo "--by is required (who ran it)" >&2; exit 2; }
+
+norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
+
+if [ "$WAIVE" -eq 1 ]; then
+  [ $# -eq 0 ] || { echo "--waive runs no command; drop the '-- <command>'" >&2; exit 2; }
+  REASON_TRIM="$(printf '%s' "$REASON" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  [ "${#REASON_TRIM}" -ge 40 ] || {
+    echo "--waive needs --reason of >= 40 characters saying why this claim is not re-run (got ${#REASON_TRIM})" >&2
+    exit 2; }
+  if [ -n "$CLAIMED_BY" ] && [ "$(norm "$BY")" = "$(norm "$CLAIMED_BY")" ]; then
+    echo "[waiver] REFUSED: by == claimed-by. The claimant cannot waive its own claim." >&2
+    exit 3
+  fi
+  case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
+  mkdir -p "$(dirname "$LOG")"
+  python3 - "$LOG" "$CLAIM_REF" "$BY" "$CLAIMED_BY" "$REASON_TRIM" <<'PY'
+import json, sys, datetime
+log, ref, by, claimed_by, reason = sys.argv[1:6]
+row = {
+    "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "claim_ref": ref,
+    "waived": True,
+    "reason": reason,
+    "by": by,
+    "claimed_by": claimed_by or None,
+    "exit_code": None,
+    "proves": "NOTHING about the claim: a waiver records a decision NOT to re-run it. I7 never "
+              "counts it as a re-run; it only stops an uncorroborated claim being reported, and "
+              "lists it on its own WAIVED line.",
+    "written_by": "bin/nostromo-rerun-receipt.sh",
+}
+with open(log, "a") as fh:
+    fh.write(json.dumps(row) + "\n")
+print(f"[waiver] claim={ref} by={by} WAIVED (not re-run) -> {log}")
+PY
+  exit $?
+fi
 [ $# -gt 0 ]        || { echo "no command given after --" >&2; exit 2; }
 case "$ORACLE" in same|different) ;; *) echo "--oracle must be same|different" >&2; exit 2 ;; esac
 case "$EXPECT" in green|red) ;; *) echo "--expect must be green|red" >&2; exit 2 ;; esac
@@ -102,8 +152,6 @@ case "$EXPECT" in green|red) ;; *) echo "--expect must be green|red" >&2; exit 2
 case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
 TREE="$(cd "$TREE" && pwd)"
 now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
-
-norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
 
 # INDEPENDENCE IS DECIDED BEFORE THE RUN, so a self-re-run cannot be relabelled afterwards.
 INDEPENDENCE="reproduced"

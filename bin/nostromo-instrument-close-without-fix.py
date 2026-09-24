@@ -52,9 +52,19 @@ THE CHECK (mechanical, $0, OFFLINE — no network, no gh)
           execution-repo attribution is read by claim-vs-rerun's own functions, so the two gates
           cannot drift apart. A peer-programme PR never backs (C4a/C4b). A fabricated number does
           not back (F1, panel whrm62j6s). gh UNAVAILABLE -> the PR cannot be verified and does NOT
-          back ("pr-unverifiable"; it used to be counted unverified — a fail-open). Test hook:
+          back ("pr-unverifiable"; it used to be counted unverified — a fail-open). Each PR is
+          looked up over REST (`gh api repos/<o>/<r>/pulls/<n>`) first and GraphQL second; when
+          neither answers, the rejection is "pr-lookup-failed" (CANNOT-SEE), never "not a PR"
+          (2026-09-24: a GraphQL rate limit made the real #739 read as absent). Test hook:
           `NOSTROMO_I8_PR_JSON` (see _pr_views). OR
         * a commit SHA that resolves in THIS repo with a committer date inside the window.
+      AND (C1, adversary panel wf_0139ed28-138; closes at/after LINK_REQUIRED_SINCE) the artifact
+      must NAME the escalation: the PR's title or body, the message of a commit that touched the
+      cited file in the window, or the cited SHA's own message must contain the escalation's `id`
+      (for an id-less legacy escalation, the first 40 characters of its reason, which must be at
+      least 12 characters long to be distinctive). Before C1 the window was the whole test, so
+      "corrected in CLAUDE.md" (touched almost hourly) or "FIXED by #804" (an unrelated docs PR)
+      backed any close. Rejections: "pr-unlinked", "file-unlinked", "sha-unlinked", "unlinkable".
    5. FINDING (FAIL) — a fix-claiming close that is NOT backed. The finding's `kind` names the
       first failed rule (see KIND_ORDER) and its `why` lists every cited artifact's rejection:
         * "no-artifact"      — references nothing checkable at all (or only an unresolvable `#n`), OR
@@ -97,6 +107,8 @@ ENV KNOBS
   NOSTROMO_REPORTS_DIR                  runtime dir holding escalations.jsonl + floor-config.json (lib)
   NOSTROMO_MASTER_PLAN                  MASTER_PLAN.md the OD-<n> ids are checked against (lib)
   NOSTROMO_I8_PR_JSON                   test hook: PR views instead of gh (see _pr_views)
+  NOSTROMO_I8_LINK_SINCE                test hook: the ISO instant C1's link rule starts at (default
+                                        LINK_REQUIRED_SINCE; the /tick FLOOR runs with no env)
   NOSTROMO_REPO_ROOT / NOSTROMO_INSTRUMENTS_DIR  (via lib)
 
 EXIT  0 = pass, 1 = unbacked fix-claiming closes, 2 = VACUOUS (a FAILURE).
@@ -104,7 +116,8 @@ Read-only: reads the escalations log, floor-config and MASTER_PLAN.md, walks the
 basenames, runs `git ls-files/log/show` and `gh pr view`; mutates nothing.
 
 close_backed() is the same backing test as a library call: escalation-aging uses it to decide
-whether a `resolved` close stamped within 5 minutes of its escalation may stand (C5c).
+whether a `resolved` close may stand (C5c: within 5 minutes of filing; C0, panel wf_0139ed28-138:
+every resolved close at/after its BACKING_REQUIRED_SINCE, whatever the gap).
 """
 from __future__ import annotations
 
@@ -371,6 +384,74 @@ def _gitdate(t) -> str:
     return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000")
 
 
+# --- the LINK between an artifact and the escalation (C1, adversary panel wf_0139ed28-138) -------
+# The window alone was the whole test, so an artifact that merely happened in the window backed
+# the close: "corrected in CLAUDE.md" (a docs file touched almost every hour by memory-promotion
+# PRs) and "FIXED by #804" (a docs PR) both backed a made-up escalation, and two live closes were
+# backed only by #767, a PR that fixed neither fault. An artifact now backs a close only when it
+# NAMES the escalation: the PR's title or body, the message of a commit that touched the cited
+# file, or the cited SHA's own message must contain the escalation's `id` (for an id-less legacy
+# escalation, the first LINK_REASON_PREFIX_CHARS characters of its reason, which must be at least
+# MIN_LINK_REASON_CHARS long to be distinctive). The window stays as a second condition.
+# Closes stamped before LINK_REQUIRED_SINCE are judged as before (history is kept).
+# NOSTROMO_I8_LINK_SINCE overrides the instant (tests only: the /tick FLOOR runs this with no env).
+LINK_REQUIRED_SINCE = datetime.datetime(2026, 9, 24, 2, 0, 0, tzinfo=datetime.timezone.utc)
+MIN_LINK_ID_CHARS = 4
+MIN_LINK_REASON_CHARS = 12
+LINK_REASON_PREFIX_CHARS = 40
+
+
+def link_required_since():
+    raw = os.environ.get("NOSTROMO_I8_LINK_SINCE", "").strip()
+    return _parse(raw) if raw and _parse(raw) is not None else LINK_REQUIRED_SINCE
+
+
+def link_tokens(esc_rows) -> list:
+    """The normalised names an artifact must contain to be linked to these escalation rows: each
+    row's `id`, else a distinctive prefix of its `reason`. [] when none of them can be named."""
+    out = []
+    for r in esc_rows or ():
+        if not isinstance(r, dict):
+            continue
+        rid = _norm(_s_get(r, "id"))
+        if rid:
+            if len(rid) >= MIN_LINK_ID_CHARS and rid not in out:
+                out.append(rid)
+            continue
+        n = _norm(_s_get(r, "reason"))
+        if n.startswith("resolved:"):
+            continue
+        if len(n) > LINK_REASON_PREFIX_CHARS:
+            cut = n[:LINK_REASON_PREFIX_CHARS]
+            if n[LINK_REASON_PREFIX_CHARS].isalnum():   # never end the prefix mid-word
+                cut = cut.rsplit(" ", 1)[0] if " " in cut else cut
+            n = cut.strip()
+        if len(n) >= MIN_LINK_REASON_CHARS and n not in out:
+            out.append(n)
+    return out
+
+
+def links(text, tokens) -> str:
+    """The first token `text` names (delimiter-anchored on the normalised text), or ''."""
+    n = _norm(text or "")
+    for t in tokens or ():
+        if re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", n):
+            return t
+    return ""
+
+
+def link_for(close_at, esc_rows):
+    """None when this close predates LINK_REQUIRED_SINCE (no link needed, history kept), else the
+    tokens an artifact must name. An undateable close cannot be proven old, so it needs a link."""
+    if close_at is not None and close_at < link_required_since():
+        return None
+    return link_tokens(esc_rows)
+
+
+def _link_desc(link) -> str:
+    return ", ".join(repr(t) for t in (link or [])[:2]) or "(nothing nameable)"
+
+
 # --- where evidence may live: the observer repo and the execution repo ---------------------------
 _CFG = None
 
@@ -514,19 +595,28 @@ def _landed_refs(repo) -> list:
     return _REFS_CACHE[key]
 
 
-def _touched_in(repo, rel: str, win) -> bool:
-    """Did a commit on a landed ref touch this tracked file inside the window (committer date)?"""
+def _touches_in(repo, rel: str, win) -> list:
+    """[(sha, message)] of the commits on a landed ref that touched this tracked file inside the
+    window (committer date), newest first."""
     key = (str(repo), rel, win)
     if key not in _TOUCH_CACHE:
         rc, out, _e = lib.run(["git", "-C", str(repo), "log", *_landed_refs(repo),
                                f"--since={_gitdate(win[0])}", f"--until={_gitdate(win[1])}",
-                               "--format=%H", "-1", "--", rel], timeout=20)
-        _TOUCH_CACHE[key] = rc == 0 and bool(out.strip())
+                               "--format=%H%x1f%B%x1e", "--", rel], timeout=20)
+        got = []
+        if rc == 0:
+            for rec in out.split("\x1e"):
+                sha, _sep, msg = rec.strip().partition("\x1f")
+                if sha:
+                    got.append((sha, msg))
+        _TOUCH_CACHE[key] = got
     return _TOUCH_CACHE[key]
 
 
-def _file_check(token: str, win):
-    """-> (True, what) when a cited file backs the close, else (False, (kind, why))."""
+def _file_check(token: str, win, link=None):
+    """-> (True, what) when a cited file backs the close, else (False, (kind, why)).
+    `link` (C1): None = no link needed; else a commit touching the file in the window must also
+    name one of these tokens in its message."""
     tok = _strip_path_prefix(token)
     if not tok:
         return False, ("no-artifact", f"{token!r} is not a path")
@@ -545,9 +635,22 @@ def _file_check(token: str, win):
         return False, ("names-absent-file", f"{tok} does not exist")
     if win is None:
         return False, ("unwindowable", f"{tok} is tracked, but this close's escalation window is unknown")
+    touched = False
     for repo, rel in hits:
-        if _touched_in(repo, rel, win):
+        commits = _touches_in(repo, rel, win)
+        if not commits:
+            continue
+        touched = True
+        if link is None:
             return True, f"{rel} (committed in window)"
+        for sha, msg in commits:
+            t = links(msg, link)
+            if t:
+                return True, f"{rel} (committed in window by {sha[:9]}, whose message names {t!r})"
+    if touched:
+        return False, ("file-unlinked",
+                       f"{tok} was committed in this escalation's window, but no commit that touched "
+                       f"it names the escalation ({_link_desc(link)}) in its message")
     return False, ("file-out-of-window",
                    f"{tok} is tracked, but no commit touched it in this escalation's window "
                    f"{_iso(win[0])}..{_iso(win[1])}")
@@ -556,29 +659,44 @@ def _file_check(token: str, win):
 _SHA_CACHE: dict = {}
 
 
-def _sha_time(sha: str):
-    """Committer time of a commit in THIS repo, or None when the hex is not a commit here."""
+def _sha_info(sha: str):
+    """(committer time, message) of a commit in THIS repo, or None when the hex is not a commit here."""
     if sha not in _SHA_CACHE:
         try:
             repo = lib.repo_root()
         except Exception:
             repo = pathlib.Path(".")
-        rc, out, _e = lib.run(["git", "-C", str(repo), "show", "-s", "--format=%cI",
+        rc, out, _e = lib.run(["git", "-C", str(repo), "show", "-s", "--format=%cI%n%B",
                                sha + "^{commit}"], timeout=10)
-        _SHA_CACHE[sha] = _parse(out.strip().splitlines()[0]) if rc == 0 and out.strip() else None
+        info = None
+        if rc == 0 and out.strip():
+            first, _nl, msg = out.strip().partition("\n")
+            t = _parse(first)
+            info = (t, msg) if t is not None else None
+        _SHA_CACHE[sha] = info
     return _SHA_CACHE[sha]
 
 
-def _sha_check(sha: str, win):
+def _sha_time(sha: str):
+    """Committer time of a commit in THIS repo, or None when the hex is not a commit here."""
+    info = _sha_info(sha)
+    return info[0] if info else None
+
+
+def _sha_check(sha: str, win, link=None):
     """None when the hex is not a commit in this repo (noise, as before); else (backs, detail).
     The same window as a PR (C4): an old, unrelated commit that happens to resolve no longer
-    backs a close."""
-    t = _sha_time(sha)
-    if t is None:
+    backs a close. With `link` (C1), its message must also name the escalation."""
+    info = _sha_info(sha)
+    if info is None:
         return None
+    t, msg = info
     if win is None:
         return False, ("unwindowable", f"{sha} resolves, but this close's escalation window is unknown")
     if win[0] <= t <= win[1]:
+        if link is not None and not links(msg, link):
+            return False, ("sha-unlinked", f"{sha} was committed {_iso(t)}, inside the window, but its "
+                                           f"message does not name the escalation ({_link_desc(link)})")
         return True, f"{sha} (committed {_iso(t)})"
     return False, ("sha-out-of-window",
                    f"{sha} was committed {_iso(t)}, outside this escalation's window "
@@ -636,10 +754,16 @@ def _pr_views(n: str):
     path costs about one call per PR, as before C4. Views are cached per (repo, n). Raises
     _GhBlind when the PR arm cannot look at all (gh unavailable).
 
+    A repo whose lookup FAILED (both the REST and the GraphQL source errored) yields a view
+    {"_lookup_failed": "<why>"}: that is CANNOT-SEE, never evidence the PR does not exist
+    (2026-09-24: with the GraphQL budget exhausted, `gh pr view` failed and #739, a real merged
+    PR, was reported "not a PR", which un-backed an honoured close and flipped two gates to FAIL).
+
     Test hook NOSTROMO_I8_PR_JSON: a JSON file mapping "<n>" to one view or a list of views,
-    each {"repo": "<owner/name>", "state", "mergedAt", "headRefName"}. A view with no `repo` is
+    each {"repo": "<owner/name>", "state", "mergedAt", "headRefName", "title", "body"}. A view with no `repo` is
     an observer-repo PR. A view whose repo is not one of _pr_repos() is kept, as "unconfigured",
-    so the selftest can prove a PR from an unlisted repo never backs."""
+    so the selftest can prove a PR from an unlisted repo never backs. A view carrying
+    `"lookup_failed": true` simulates a lookup that could not be answered."""
     repos = _pr_repos()
     fx = os.environ.get("NOSTROMO_I8_PR_JSON")
     if fx:
@@ -653,6 +777,8 @@ def _pr_views(n: str):
             if not isinstance(v, dict):
                 continue
             slug = str(v.get("repo") or obs)
+            if v.get("lookup_failed"):
+                v = {"_lookup_failed": "simulated: the REST and GraphQL lookups both failed"}
             hit = next((r for r in repos if r[0].lower() == slug.lower()), None)
             yield (slug, hit[1], hit[2], v) if hit else (slug, "unconfigured", None, v)
         return
@@ -661,40 +787,76 @@ def _pr_views(n: str):
     for slug, role, rx in repos:
         key = (slug, n)
         if key not in _VIEW_CACHE:
-            rc, o, _e = lib.run(["gh", "pr", "view", n, "-R", slug, "--json",
-                                 "state,mergedAt,headRefName"], timeout=15)
-            try:
-                _VIEW_CACHE[key] = json.loads(o) if rc == 0 else None
-            except Exception:
-                _VIEW_CACHE[key] = None
+            _VIEW_CACHE[key] = _lookup_pr(slug, n)
         if _VIEW_CACHE[key] is not None:
             yield slug, role, rx, _VIEW_CACHE[key]
+
+
+def _lookup_pr(slug: str, n: str):
+    """One PR's view in one repo -> the view dict, None when the PR does not exist there, or
+    {"_lookup_failed": why} when neither source could answer.
+
+    REST first (`gh api repos/<o>/<r>/pulls/<n>`, the core REST budget), GraphQL (`gh pr view`)
+    only when REST fails for a reason other than 404: the GraphQL budget is shared fleet-wide and
+    is the one that runs out. A 404 from REST, or GraphQL's "Could not resolve to a PullRequest",
+    is absence; anything else (rate limit, network, auth) is a failed lookup, never absence."""
+    rc, o, e = lib.run(["gh", "api", f"repos/{slug}/pulls/{n}"], timeout=15)
+    if rc == 0:
+        try:
+            d = json.loads(o)
+            merged = d.get("merged_at")
+            state = "MERGED" if merged else ("OPEN" if str(d.get("state")).lower() == "open" else "CLOSED")
+            return {"state": state, "mergedAt": merged, "headRefName": (d.get("head") or {}).get("ref"),
+                    "title": d.get("title") or "", "body": d.get("body") or ""}
+        except Exception as exc:  # noqa: BLE001 — fall through to GraphQL
+            e = f"REST output unparseable: {exc}"
+    elif "HTTP 404" in (e or "") or "Not Found" in (e or ""):
+        return None
+    rest_why = (e or "").strip().splitlines()[-1:] or [f"rc={rc}"]
+    rc2, o2, e2 = lib.run(["gh", "pr", "view", n, "-R", slug, "--json",
+                           "state,mergedAt,headRefName,title,body"], timeout=15)
+    if rc2 == 0:
+        try:
+            return json.loads(o2)
+        except Exception:
+            pass
+    if "Could not resolve to a PullRequest" in (e2 or ""):
+        return None
+    gql_why = (e2 or "").strip().splitlines()[-1:] or [f"rc={rc2}"]
+    return {"_lookup_failed": f"REST: {rest_why[0][:100]}; GraphQL: {gql_why[0][:100]}"}
 
 
 class _GhBlind(Exception):
     """gh is unavailable: the PR arm cannot look."""
 
 
-def _pr_check(n: str, win):
+def _pr_check(n: str, win, link=None):
     """-> (True, what) when PR #n backs the close, else (False, [(kind, why), ...])."""
-    rej, seen = [], 0
+    rej, seen, failed = [], 0, []
     try:
         for slug, role, rx, v in _pr_views(n):
+            if v.get("_lookup_failed"):
+                failed.append(("pr-lookup-failed",
+                               f"#{n} could not be looked up in {slug} ({v['_lookup_failed']}): "
+                               f"CANNOT-SEE, not evidence that the PR is absent"))
+                continue
             seen += 1
-            ok, why = _pr_view_backs(n, slug, role, rx, v, win)
+            ok, why = _pr_view_backs(n, slug, role, rx, v, win, link)
             if ok:
                 return True, why
             rej.append(why)
     except _GhBlind:
         return False, [("pr-unverifiable", f"#{n} cannot be verified: gh is unavailable, so the PR "
                                            f"arm is blind and does not count it (fail closed)")]
+    if not seen and failed:
+        return False, failed
     if not seen:
         return False, [("pr-unresolved", f"#{n} is not a PR in the observer, execution or "
                                          f"also-audit repos")]
-    return False, rej
+    return False, rej + failed
 
 
-def _pr_view_backs(n, slug, role, rx, v, win):
+def _pr_view_backs(n, slug, role, rx, v, win, link=None):
     """-> (True, what) when this one view of PR #n backs the close, else (False, (kind, why)).
     Attribution is checked before the window: a peer programme's PR is not this fix at any time."""
     head = str(v.get("headRefName") or "")
@@ -718,6 +880,13 @@ def _pr_view_backs(n, slug, role, rx, v, win):
     if not win[0] <= m <= win[1]:
         return False, ("pr-out-of-window", f"#{n} in {slug} merged {_iso(m)}, outside this "
                                            f"escalation's window {_iso(win[0])}..{_iso(win[1])}")
+    if link is not None:
+        t = links(f"{v.get('title') or ''}\n{v.get('body') or ''}", link)
+        if not t:
+            return False, ("pr-unlinked", f"#{n} in {slug} merged {_iso(m)}, inside the window, but "
+                                          f"its title and body do not name the escalation "
+                                          f"({_link_desc(link)})")
+        return True, f"#{n} ({slug}, merged {_iso(m)}, names {t!r})"
     return True, f"#{n} ({slug}, merged {_iso(m)})"
 
 
@@ -1045,8 +1214,10 @@ def retraction_problem(rows: list, idx: int, esc_names=None):
 
 
 # --- backing: one implementation for the per-row verdict, the supersession index and I10 -----
-def assess(just: str, win) -> dict:
-    """Every checkable artifact the justification cites, judged against the evidence window.
+def assess(just: str, win, link=None) -> dict:
+    """Every checkable artifact the justification cites, judged against the evidence window and,
+    when `link` is a list (C1: the close is at/after LINK_REQUIRED_SINCE), against the escalation's
+    names: an artifact backs only if it NAMES the escalation. `link=None` judges by window alone.
 
     -> {"backed": bool, "backing": [what backed it], "rejections": [(kind, why)], "cited": n}.
     A cheap arm that backs (a file, a SHA) skips the gh lookups."""
@@ -1055,13 +1226,13 @@ def assess(just: str, win) -> dict:
     shas = list(dict.fromkeys(SHA_RE.findall(just)))
     backing, rej, cited = [], [], len(files)
     for f in files:
-        ok, x = _file_check(f, win)
+        ok, x = _file_check(f, win, link)
         if ok:
             backing.append(x)
         else:
             rej.append(x)
     for s in shas:
-        r = _sha_check(s, win)
+        r = _sha_check(s, win, link)
         if r is None:
             continue
         cited += 1
@@ -1072,28 +1243,45 @@ def assess(just: str, win) -> dict:
     if not backing:
         for p in prs:
             cited += 1
-            ok, x = _pr_check(p, win)
+            ok, x = _pr_check(p, win, link)
             if ok:
                 backing.append(x)
                 break
             rej.extend(x)
+    if (link is not None and not link and not backing
+            and any(k.endswith("-unlinked") for k, _w in rej)):
+        rej.insert(0, ("unlinkable", "the escalation this close names has no id and no reason of "
+                                     f">= {MIN_LINK_REASON_CHARS} characters, so no artifact can "
+                                     "name it: give the escalation an id and re-close it"))
     return {"backed": bool(backing), "backing": backing, "rejections": rej, "cited": cited}
 
 
-def close_backed(close_row, filed_at, close_at=None) -> tuple:
-    """Library entry point (escalation-aging, C5c): is this close backed by an artifact made inside
-    the window of the escalation filed at `filed_at`? -> (bool, assess() result)."""
-    a = assess(_justification(close_row),
-               evidence_window(filed_at, close_at or _parse_close_ts(close_row)))
+def close_backed(close_row, filed_at, close_at=None, esc_row=None, esc_rows=None) -> tuple:
+    """Library entry point (escalation-aging, C5c / C0): is this close backed by an artifact made
+    inside the window of the escalation filed at `filed_at` AND, for a close at/after
+    LINK_REQUIRED_SINCE, linked to that escalation (C1)? The escalation is `esc_rows` / `esc_row`;
+    with neither, the name the close gives it (`closes` / `resolved:<x>` / `ref`) stands in.
+    -> (bool, assess() result)."""
+    close_at = close_at or _parse_close_ts(close_row)
+    rows = list(esc_rows or ([esc_row] if isinstance(esc_row, dict) else []))
+    if not rows:
+        t = _target_of(close_row)
+        if t:
+            rows = [{"id": t} if len(t) <= 60 and " " not in t else {"reason": t}]
+    a = assess(_justification(close_row), evidence_window(filed_at, close_at),
+               link_for(close_at, rows))
     return a["backed"], a
 
 
 # First failed rule wins when a close cites several artifacts that each fail differently. The
 # attribution failures come first: they say the artifact is not THIS plan's fix at all.
+# The C1 link failures come after the window failures: an artifact outside the window is not this
+# fix whatever it names; one inside it that does not name the escalation is the C1 case.
 KIND_ORDER = (
-    "unwindowable", "pr-peer-programme", "pr-out-of-window", "pr-unverifiable",
-    "names-runtime-file", "file-out-of-window", "sha-out-of-window", "name-not-git-backed",
-    "names-absent-file", "names-only-ledger-file",
+    "unwindowable", "pr-peer-programme", "pr-out-of-window", "pr-unverifiable", "pr-lookup-failed",
+    "names-runtime-file", "file-out-of-window", "sha-out-of-window", "unlinkable", "pr-unlinked",
+    "file-unlinked", "sha-unlinked", "name-not-git-backed", "names-absent-file",
+    "names-only-ledger-file",
 )
 
 
@@ -1155,14 +1343,27 @@ def analyze(path: pathlib.Path):
             continue
         examined.append((i, r))
 
-    # One assessment per examined close, against ITS escalation's window (C4). Shared by the
-    # supersession index and the verdict so both apply the same bar.
+    # One assessment per examined close, against ITS escalation's window (C4) and, from
+    # LINK_REQUIRED_SINCE, the escalation's own names (C1). Shared by the supersession index and
+    # the verdict so both apply the same bar.
     _assessed: dict = {}
 
     def assessed(i, r):
         if i not in _assessed:
-            _assessed[i] = assess(_justification(r), evidence_window(_filed_at(rows, i),
-                                                                     _parse_close_ts(r)))
+            esc_rows = [er for er, _ts in _named_rows(rows, i)]
+            # A close that names an escalation by its id links to THAT escalation only, never to
+            # every other row that shares its reason enum ("outage").
+            by_id = [er for er in esc_rows if _s_get(er, "id").strip().lower()
+                     in set(_target_candidates(r))]
+            esc_rows = by_id or esc_rows
+            if _is_born(r):
+                esc_rows.append(r)   # a born-resolved row IS its escalation
+            if not esc_rows:
+                t = _target_of(r)
+                esc_rows = [{"id": t} if len(t) <= 60 and " " not in t else {"reason": t}] if t else []
+            close_at = _parse_close_ts(r)
+            _assessed[i] = assess(_justification(r), evidence_window(_filed_at(rows, i), close_at),
+                                  link_for(close_at, esc_rows))
         return _assessed[i]
 
     checked = len(examined)  # real close rows examined — never padded
@@ -1308,6 +1509,9 @@ def analyze(path: pathlib.Path):
             kind = next((k for k in KIND_ORDER if k in kinds), "no-artifact")
             why = ("claims a fix but references NO verifiable artifact (no tracked file, merged PR "
                    "or commit SHA)" if kind == "no-artifact" else
+                   "CANNOT-SEE: a PR it cites could not be looked up (GitHub unreachable or "
+                   "rate-limited), so this gate cannot tell whether it backs the close; re-run "
+                   "when GitHub answers" if kind == "pr-lookup-failed" else
                    "claims a fix but nothing it cites is evidence of THIS fix, made inside this "
                    "escalation's window")
         if detail:

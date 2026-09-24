@@ -51,7 +51,12 @@ satisfied by one sentence). Every closure above must also pass these, per escala
    * it is not a SAME WRITE: a decision close stamped < 5 minutes after the escalation it closes
      was filed is not honoured (filing and closing at once meant this gate never saw it open),
      and a resolved close that quick is honoured only if close-without-fix (I8) finds it backed
-     by an artifact made inside the escalation's window (close_backed()).
+     by an artifact made inside the escalation's window (close_backed());
+   * (C0, adversary panel wf_0139ed28-138) from BACKING_REQUIRED_SINCE, EVERY resolved (i.e.
+     non-decision) close is honoured only if close_backed() finds it backed, whatever the gap:
+     an artifact inside the escalation's window that also NAMES the escalation (I8's C1 link
+     rule). Before this, a resolved close 5+ minutes after filing needed only a 10-character
+     reason. A close that fixed nothing belongs in a decision close.
   A close that fails one of these closes NOTHING: the escalation stays open, and the finding
   lists each un-honoured close with the rule it failed (`unhonoured_closes`), so the operator can
   see why an escalation they believe closed is still open. The detail line counts them.
@@ -68,6 +73,8 @@ ENV KNOBS
   NOSTROMO_ESCALATION_AGE_H  age threshold in HOURS (default 4)
   NOSTROMO_REPORTS_DIR       runtime dir holding escalations.jsonl (via lib)
   NOSTROMO_INSTRUMENTS_DIR   where the verdict JSON is written (via lib)
+  NOSTROMO_I10_BACKING_SINCE test hook: the ISO instant the C0 backing rule starts at (default
+                             BACKING_REQUIRED_SINCE; the /tick FLOOR runs with no env)
 
 EXIT  0 = pass, 1 = unresolved rows past threshold, 2 = VACUOUS (a FAILURE).
 Read-only: opens one file, mutates nothing, touches no git state.
@@ -80,6 +87,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import sys
@@ -490,6 +498,21 @@ MIN_DECISION_REASON_CHARS = 40
 # A decision close stamped this soon after its escalation is a same-write: the row was filed and
 # closed in one go, so no reader (and no gate) ever saw it open.
 SAME_WRITE_MIN = 5.0
+# C0 (adversary panel wf_0139ed28-138, critical): a `resolved` close stamped 5 minutes or more
+# after filing needed only a 10-character reason, so every aged-escalation block could be cleared
+# by waiting 5 minutes and writing one sentence ("Re-homed to a lane and tracked in the plan;
+# restarted." passed). From this instant a RESOLVED (non-decision) close is honoured only when
+# close-without-fix finds it backed by an artifact that is inside the escalation's window AND
+# names the escalation (close_backed), whatever the gap. A close that fixed nothing is a decision
+# close: stood_down / superseded / operator_gated, with their own rules. History before it is kept.
+# NOSTROMO_I10_BACKING_SINCE overrides the instant (tests only: the /tick FLOOR runs with no env).
+BACKING_REQUIRED_SINCE = datetime(2026, 9, 24, 2, 0, 0, tzinfo=timezone.utc)  # 12:00 AEST
+
+
+def backing_required_since():
+    raw = os.environ.get("NOSTROMO_I10_BACKING_SINCE", "").strip()
+    t = _aware(lib.parse_ts(raw)) if raw else None
+    return t or BACKING_REQUIRED_SINCE
 
 
 # --- the honour predicate, shared with close-without-fix (its retraction path) ------------------
@@ -592,24 +615,29 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
         return ("same-write-decision-close",
                 f"a {state} close {when}; a decision close must come >= {SAME_WRITE_MIN:g} min "
                 f"after filing, or the escalation was never seen open")
-    if gap is None or gap < SAME_WRITE_MIN:
+    same_write = gap is None or gap < SAME_WRITE_MIN
+    # C0: from BACKING_REQUIRED_SINCE every resolved close needs backing, not only a same-write one.
+    backing_rule = close_ts is None or close_ts >= backing_required_since()
+    if state not in DECISION_STATES and (same_write or backing_rule):
+        rule = "same-write-unbacked-resolved" if same_write else "resolved-unbacked"
         if backed_fn is None:
             i8 = _i8()
             if i8 is None:
-                return ("same-write-unverifiable",
+                return ("same-write-unverifiable" if same_write else "resolved-unverifiable",
                         f"a resolved close {when}, and close-without-fix could not be loaded to "
                         f"check its backing ({_I8_ERR})")
             backed_fn = i8.close_backed
         try:
-            backed, a = backed_fn(close_row, esc_ts, close_ts)
+            backed, a = backed_fn(close_row, esc_ts, close_ts, esc_row=esc_row)
         except Exception as exc:  # noqa: BLE001 — an unverifiable close is not honoured
             backed, a = False, {"rejections": [("error", f"{type(exc).__name__}: {exc}")]}
         if not backed:
             rej = "; ".join(w for _k, w in (a.get("rejections") or [])[:2])
-            return ("same-write-unbacked-resolved",
+            return (rule,
                     f"a resolved close {when} stands only if close-without-fix finds it backed "
-                    f"by an artifact made inside the escalation's window: "
-                    f"{rej or 'it cites no checkable artifact'}")
+                    f"by an artifact made inside the escalation's window that names the "
+                    f"escalation (a close that fixed nothing is a stood_down / superseded / "
+                    f"operator_gated decision close): {rej or 'it cites no checkable artifact'}")
     return None
 
 
