@@ -250,6 +250,30 @@ def _draft_findings(open_prs, stale_min, repo_tag=None):
     return out
 
 
+def _derive_worker_clones(repo_dir, timeout):
+    """Clones beside `repo_dir` (its siblings, and itself) whose origin URL equals its own.
+    Used when floor-config has no `worker_clone_paths` (panelwf7eb:K3). Never raises."""
+    if not repo_dir or not os.path.isdir(os.path.join(str(repo_dir), ".git")):
+        return []
+    rc, url, _ = lib.run(["git", "remote", "get-url", "origin"], cwd=repo_dir, timeout=timeout)
+    url = (url or "").strip()
+    if rc != 0 or not url:
+        return []
+    parent, out = os.path.dirname(str(repo_dir).rstrip("/")), []
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return []
+    for n in names:
+        d = os.path.join(parent, n)
+        if not os.path.isdir(os.path.join(d, ".git")):
+            continue
+        rc2, u2, _ = lib.run(["git", "remote", "get-url", "origin"], cwd=d, timeout=timeout)
+        if rc2 == 0 and (u2 or "").strip() == url:
+            out.append(d)
+    return out
+
+
 def _unpushed_findings(clone_paths, include, stale_min, timeout):
     """Local branches carrying commits on no origin ref (panelwf_a9db463b:K4).
     Returns (findings, branches_examined, notes). Never raises."""
@@ -272,7 +296,10 @@ def _unpushed_findings(clone_paths, include, stale_min, timeout):
             if len(parts) != 3:
                 continue
             name, upstream, cdate = parts
-            if include is not None and not include.search(name):
+            # A lane's ship branch is often `PR/<plan branch>`; match the allowlist on the
+            # name without that prefix too (panelwf7eb:K3: `PR/prd-chat-1-…` was skipped).
+            if include is not None and not (include.search(name)
+                                            or (name.startswith("PR/") and include.search(name[3:]))):
                 continue
             examined += 1
             rc2, cnt, _ = lib.run(["git", "rev-list", "--count", name, "--not", "--remotes=origin"],
@@ -667,13 +694,24 @@ def main() -> None:
         _uinc = _cfgu.get("execution_branch_include")
         import re as _re_u
         _uinc = _re_u.compile(_uinc, _re_u.I) if _uinc else None
+        _clone_src = "floor-config"
+        if not _clones:
+            _clones = _derive_worker_clones(_cfgu.get("execution_repo_dir"), timeout)
+            _clone_src = "derived"
     except Exception:
-        _clones, _uinc = [], None
+        _clones, _uinc, _clone_src = [], None, "unreadable-config"
     if _clones:
         _uf, unpushed_examined, _un = _unpushed_findings(_clones, _uinc, stale_min, timeout)
         findings.extend(_uf)
-        inputs.append(f"worker_clones={len(_clones)} local_branches={unpushed_examined}"
+        inputs.append(f"worker_clones={len(_clones)} ({_clone_src}) local_branches={unpushed_examined}"
                       + (f" notes={','.join(_un)}" if _un else ""))
+    else:
+        # Say so loudly: a scan that did not run must not read as "0 unpushed"
+        # (panelwf7eb:K3: the verdict printed "0 local branches … 0 unpushed" with no clones).
+        inputs.append(f"worker_clones=0 ({_clone_src}): local-branch scan NOT run")
+        findings.append({"kind": "unpushed_scan_off", "repo": "-",
+                         "detail": "no worker clones configured (floor-config worker_clone_paths) "
+                                   "or derivable from execution_repo_dir: unpushed local work is NOT examined"})
 
     # --- 5. ALSO-AUDIT extra plan repos (panel wlrycysvr fix) ---------------
     # floor-config.json `also_audit_repos` (list of absolute dirs) names LOW-NOISE
@@ -703,10 +741,12 @@ def main() -> None:
     n_stale = sum(1 for f in findings if f.get("kind") == "stale_green_pr")
     n_draft = sum(1 for f in findings if f.get("kind") in ("held_green_draft", "draft_conflicting"))
     n_unp = sum(1 for f in findings if f.get("kind") in ("unpushed_branch", "unpushed_commits"))
+    n_off = sum(1 for f in findings if f.get("kind") == "unpushed_scan_off")
     detail = (
         f"{resolved} pushed branches ({len(landed)} already on main) + {len(open_prs)} open PRs "
         f"+ {unpushed_examined} local branches; {n_nopr} no-PR, {n_stale} green idle, "
-        f"{n_draft} held/conflicting drafts, {n_unp} unpushed (> {stale_min} min)."
+        f"{n_draft} held/conflicting drafts, {n_unp} unpushed (> {stale_min} min)"
+        + ("; LOCAL SCAN OFF." if n_off else ".")
     )[:200]
     if landed:
         inputs.append("landed_on_main=" + ",".join(sorted(landed))[:600])
