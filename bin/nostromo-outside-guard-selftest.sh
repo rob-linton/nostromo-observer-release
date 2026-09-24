@@ -26,6 +26,7 @@ fi
 #   S2 the same outage on the next run              -> no second escalation
 #   S3 newest decision row fresh                     -> no SILENT line
 #   S4 no decision log at all                        -> no SILENT line
+#   S5 old decision rows, a fresh floor run          -> no SILENT line (a tick with no crew)
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -133,7 +134,7 @@ sil() {  # $1 case dir, $2 minutes ago of the newest decision row ("" = no log)
   echo $? > "$F/$1/rc"
 }
 sil s1 90
-check S1 s1 present "controller: SILENT, no decision row for 90 min"
+check S1 s1 present "controller: SILENT, no decision row or floor run for 90 min"
 n=$((n+1)); c=$(grep -c '"severity": "high"' "$F/s1/escalations.jsonl" 2>/dev/null); if [ "$c" = 1 ]; then echo "PASS S1e (one high escalation)"; else echo "FAIL S1e ($c escalations)"; fail=1; fi
 NOSTROMO_USAGE_JSON_FILE="$F/s1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/s1" NOSTROMO_CONTROLLER_PROJECT_DIR="$F/s1/none" bash "$G" --dry-run >/dev/null 2>&1
 n=$((n+1)); c=$(grep -c 'xo-silent' "$F/s1/escalations.jsonl"); if [ "$c" = 1 ]; then echo "PASS S2 (filed once per outage)"; else echo "FAIL S2 (filed $c times)"; fail=1; fi
@@ -141,6 +142,9 @@ sil s3 10
 check S3 s3 absent "SILENT"
 sil s4 ""
 check S4 s4 absent "SILENT"
+mkdir -p "$F/s5/instruments"; printf '{"ts":"%s","close_or_block":"CLEAR"}\n' "$(date -d '-5 min' --iso-8601=seconds)" > "$F/s5/instruments/floor-history.jsonl"
+sil s5 90
+check S5 s5 absent "SILENT"
 
 echo "selftest: $([ $fail = 0 ] && echo PASS || echo FAIL) ($n checks)"
 exit $fail

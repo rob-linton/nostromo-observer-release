@@ -275,8 +275,9 @@ esac
 
 # 4. A silent controller (escalation panel35f5:K1). Nothing detected fleet death: on 2026-09-24 the
 # controller was gone 20:51-22:39 and no record of the gap existed until a human noticed. When the
-# newest controller decision row (reports/orchestrator/orchestrator-*.jsonl) is SILENT_MIN or more
-# old, file ONE high escalation per outage (keyed on that newest row's ts), so the gap is on the
+# newest controller decision row (reports/orchestrator/orchestrator-*.jsonl) or floor run
+# (instruments/floor-history.jsonl) is SILENT_MIN or more old, file ONE high escalation per
+# outage (keyed on that newest row's ts), so the gap is on the
 # record for the next tick and the operator surface. This cannot alarm anyone while the whole user
 # session is down: with Linger=no this timer dies with it (the linger + alarm-destination half of
 # K1 is the operator's decision). It covers the controller dying or stopping while the user
@@ -287,7 +288,10 @@ DEC_DIR="${NOSTROMO_GUARD_DECISION_DIR:-$STATE_DIR}"
 silent="$(DEC_DIR="$DEC_DIR" SILENT_MIN="$SILENT_MIN" python3 -c '
 import datetime, glob, json, os
 newest = None
-for f in sorted(glob.glob(os.path.join(os.environ["DEC_DIR"], "orchestrator-*.jsonl")))[-2:]:
+# Decision rows are per pane, so a tick with no crew running writes none; the floor appends a
+# row to instruments/floor-history.jsonl on every tick, crew or no crew (tick-0118:guard-silent-zero-crew).
+d = os.environ["DEC_DIR"]
+for f in sorted(glob.glob(os.path.join(d, "orchestrator-*.jsonl")))[-2:] + [os.path.join(d, "instruments", "floor-history.jsonl")]:
     try:
         lines = [l for l in open(f, errors="ignore") if l.strip()]
     except OSError:
@@ -312,7 +316,7 @@ case "$silent" in
     set -- $silent; age="$2"; newest="$3"
     if [ "$(cat "$SILENT_STAMP" 2>/dev/null)" != "$newest" ]; then
       echo "$newest" > "$SILENT_STAMP"
-      log "controller: SILENT, no decision row for $age min (newest $newest); filed a high escalation"
+      log "controller: SILENT, no decision row or floor run for $age min (newest $newest); filed a high escalation"
       ESC="${NOSTROMO_GUARD_ESCALATIONS:-$STATE_DIR/escalations.jsonl}"
       AGE="$age" NEWEST="$newest" python3 -c '
 import datetime, json, os
@@ -320,7 +324,7 @@ ts = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
 n = os.environ["NEWEST"]
 print(json.dumps({"ts": ts, "pane_id": "ctrl", "label": "ctrl", "severity": "high", "state": "open",
   "id": "outside-guard:xo-silent-" + n,
-  "reason": "outage: no controller decision row for %s min (newest row %s). The controller is dead, stopped or wedged; the fleet is unsupervised until a turn runs. On return, record the gap with its cause from the journal, then close this row." % (os.environ["AGE"], n)}))
+  "reason": "outage: no controller decision row or floor run for %s min (newest row %s). The controller is dead, stopped or wedged; the fleet is unsupervised until a turn runs. On return, record the gap with its cause from the journal, then close this row." % (os.environ["AGE"], n)}))
 ' >> "$ESC" 2>/dev/null
     fi ;;
 esac
