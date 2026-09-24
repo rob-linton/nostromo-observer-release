@@ -371,7 +371,9 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
     _binc = _re.compile(branch_include) if branch_include else None
     if _binc:
         branches = [(b, s) for (b, s) in branches if _binc.search(b)]
-    pr_args = ["gh", "pr", "list", "--state", "open", "--json",
+    # --limit: gh defaults to 30 open PRs, and a busy repo has far more, so PRs past the first
+    # page read as branch_no_pr and their held/conflicting state is never seen (panel01de:C4).
+    pr_args = ["gh", "pr", "list", "--state", "open", "--limit", "1000", "--json",
                "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft,statusCheckRollup"]
     if pr_author:
         pr_args += ["--author", pr_author]
@@ -511,7 +513,7 @@ def main() -> None:
 
     # --- 2. Open PRs ---------------------------------------------------------
     _pr_args = [
-        "gh", "pr", "list", "--state", "open", "--json",
+        "gh", "pr", "list", "--state", "open", "--limit", "1000", "--json",
         "number,headRefName,mergeable,mergeStateStatus,createdAt,title,isDraft,statusCheckRollup",
     ]
     if pr_author:
