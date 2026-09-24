@@ -12,6 +12,15 @@ behaviour:
     the broker to swap straight back to the current login (POST /usage/swap). The broker records B
     and writes the current login back. B sits in the file for about a second. The tool then
     restores the original file exactly, keeping any other keys claude keeps in it.
+  * The broker learns an account's EMAIL only when it captures the ACTIVE login on its poll (every
+    `usage_poll_interval_secs`, default 180 s). The swap capture above records the account without
+    one, so the ACCOUNTS panel showed a bare key prefix (e.g. `1fafa6c9`). So when the broker has no
+    email for a borrowed account (a new one, or one added by an older version of this tool), the tool
+    instead HOLDS it as the login across one broker poll, staged a few seconds before the poll it
+    expects from the rows' `updated_at_ms`, waits until `/usage` shows the email, then swaps back as
+    above. The hold is typically 10-20 s; any `claude` turn that starts inside it runs on that
+    borrowed account. `sync` does at most one such capture per run (it runs every tick); `repair`
+    does them all now.
   * While a borrowed account is the active login, the tool writes each newer lent token into the
     credentials file, and the broker picks it up on its next poll.
   * If the active login is borrowed, about to expire, and nobody lends a newer token, the tool asks
@@ -57,7 +66,10 @@ Subcommands:
   list [--json]            accounts that can be chosen: logged in here, or lent by other hosts
   choose EMAIL... | --all | --none
                            save this host's choice ($NOSTROMO_REVIEW_OBSERVER_TERM_DIR/claude-account-sync.json)
-  sync                     lend + borrow per the saved choice (run by /tick; no choice = no-op)
+  sync                     lend + borrow per the saved choice (run by /tick; no choice = no-op);
+                           records at most one missing email per run
+  repair                   the same, recording EVERY missing email now (each holds the login up to
+                           one broker poll, usually 10-20 s)
   status                   what is lent, borrowed and in use (never a token)
   selftest                 offline test against a fake AWS and a fake broker
 
@@ -111,6 +123,12 @@ INUSE_STALE_MS = 75 * 60 * 1000
 LOCK_STALE_S = 10.0
 LOCK_TRIES = 8
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+# Email capture (see the docstring): stage the borrowed login this long before the broker's expected
+# poll, and give up waiting for its email this long after one full poll interval.
+CAPTURE_LEAD_MS = 8 * 1000
+CAPTURE_GRACE_S = 30
+# `sync` (run every tick) captures at most this many emails per run; `repair` does them all.
+CAPTURES_PER_SYNC = 1
 
 
 def _load_ssm_module():
@@ -358,6 +376,24 @@ def usage_config() -> tuple:
     return thr, win
 
 
+def poll_interval_s() -> float:
+    """The broker's usage poll interval: its config file, else its env override, else 180 s, with
+    the broker's own 10 s floor. NOSTROMO_SYNC_POLL_SECS overrides it (the selftest's fast fake)."""
+    v = os.environ.get("NOSTROMO_SYNC_POLL_SECS")
+    if v:
+        return max(0.2, float(v))
+    c = read_json(term_dir() / "usage-config.json", {}) or {}
+    v = os.environ.get("NOSTROMO_USAGE_POLL_SECS") or c.get("usage_poll_interval_secs") or 180
+    try:
+        return max(10.0, float(v))
+    except (TypeError, ValueError):
+        return 180.0
+
+
+def broker_row(usage: dict, key: str):
+    return next((r for r in usage.get("accounts") or [] if r.get("account_key") == key), None)
+
+
 def util_of(row: dict, windows) -> float:
     return max([float(((row.get(w) or {}).get("utilization")) or 0.0) for w in windows] or [0.0])
 
@@ -529,18 +565,7 @@ def introduce(key: str, offer_oauth: dict, active_key: str, notes: list) -> bool
     except BrokerError as e:
         err = e
     finally:
-        with ClaudeLock():
-            cur = read_live()
-            merged = dict(orig)
-            merged.update({k: v for k, v in cur.items() if k != "claudeAiOauth"})
-            tok = live_oauth(cur).get("accessToken")
-            if tok in (a_tok, b_tok) or not tok:
-                merged["claudeAiOauth"] = orig["claudeAiOauth"]
-            else:  # someone else (the broker's own failover, a /login) changed it: keep theirs
-                merged["claudeAiOauth"] = cur["claudeAiOauth"]
-                notes.append("the login changed during the swap; left the new one in place")
-            if merged != cur:
-                write_live(merged)
+        restore_live(orig, a_tok, b_tok, notes)
     if err is not None:
         notes.append("could not add an account: %s" % err)
         return False
@@ -548,6 +573,86 @@ def introduce(key: str, offer_oauth: dict, active_key: str, notes: list) -> bool
     if not got:
         notes.append("the broker did not record %s after the swap; is it the NOSTROMO broker for this "
                      "login (%s)?" % (key, broker_base()))
+    return got
+
+
+def restore_live(orig: dict, a_tok, b_tok, notes: list) -> None:
+    """Put the credentials file back as it was before a staged login (other keys included), unless
+    someone else (the broker's own failover, a /login) changed the login meanwhile: keep theirs."""
+    with ClaudeLock():
+        cur = read_live()
+        merged = dict(orig)
+        merged.update({k: v for k, v in cur.items() if k != "claudeAiOauth"})
+        tok = live_oauth(cur).get("accessToken")
+        if tok in (a_tok, b_tok) or not tok:
+            merged["claudeAiOauth"] = orig["claudeAiOauth"]
+        else:
+            merged["claudeAiOauth"] = cur["claudeAiOauth"]
+            notes.append("the login changed during the swap; left the new one in place")
+        if merged != cur:
+            write_live(merged)
+
+
+def capture(key: str, offer_oauth: dict, active_key: str, email, notes: list) -> bool:
+    """Get the running broker to record a borrowed account WITH its email: hold it as the login
+    across one broker poll (the only place the broker reads an email), then swap back to the
+    current login and restore the credentials file exactly. See the module docstring. Returns True
+    when the broker's /usage shows the account's email."""
+    name = email or key
+    b_tok = offer_oauth["accessToken"]
+    interval = poll_interval_s()
+    try:
+        rows = broker("GET", "/usage").get("accounts") or []
+    except BrokerError as e:
+        notes.append("could not capture %s: %s" % (name, e))
+        return False
+    # Stage a few seconds before the poll the broker should run next, so the hold stays short.
+    lead = min(CAPTURE_LEAD_MS, int(interval * 500))
+    last = max([int(r.get("updated_at_ms") or 0) for r in rows] or [0])
+    if last:
+        nxt = last + int(interval * 1000)
+        while nxt - lead < now_ms():
+            nxt += int(interval * 1000)
+        time.sleep(max(0.0, (nxt - lead - now_ms()) / 1000.0))
+    with ClaudeLock():
+        orig = read_live()
+        a_tok = live_oauth(orig).get("accessToken")
+        # The broker refreshes an inactive account 40 min before expiry; the current login must not
+        # reach that while it is set aside, or restoring the file would put back a spent token.
+        if exp_of(live_oauth(orig)) - now_ms() < INTRO_ACTIVE_MIN_LEFT_MS:
+            notes.append("the current login expires within the hour; capturing %s later" % name)
+            return False
+        # The swap back writes the broker's copy of the current login, so it must equal the file.
+        if oauth_of(vault_accounts().get(active_key)) != live_oauth(orig):
+            notes.append("the active login changed; capturing %s next sync" % name)
+            return False
+        staged = dict(orig)
+        staged["claudeAiOauth"] = dict(offer_oauth)
+        write_live(staged)
+    got, err, t0 = False, None, time.time()
+    step = min(2.0, max(0.1, interval / 4.0))
+    try:
+        while time.time() < t0 + interval + CAPTURE_GRACE_S:
+            time.sleep(step)
+            if live_oauth(read_live()).get("accessToken") != b_tok:
+                notes.append("the login changed while %s was held; stopped holding it" % name)
+                break
+            row = broker_row(broker("GET", "/usage"), key)
+            if row and row.get("email"):
+                got = True
+                break
+        if live_oauth(read_live()).get("accessToken") == b_tok:
+            broker("POST", "/usage/swap", {"target_key": active_key})
+    except BrokerError as e:
+        err = e
+    finally:
+        restore_live(orig, a_tok, b_tok, notes)
+    if err is not None:
+        notes.append("could not capture %s: %s" % (name, err))
+        return False
+    if not got:
+        notes.append("the broker did not record the email for %s within %ds; trying again next sync"
+                     % (name, int(time.time() - t0)))
     return got
 
 
@@ -605,11 +710,12 @@ def stuck_reason(usage: dict, thr: float, windows):
                full, "" if usage.get("autoswap") else " (failover is in MANUAL mode)"))
 
 
-def borrow(host: str, offered: dict, choice, notes: list) -> dict:
-    """Add/refresh chosen borrowed accounts in the running broker. Returns counters."""
+def borrow(host: str, offered: dict, choice, notes: list, max_captures=CAPTURES_PER_SYNC) -> dict:
+    """Add/refresh chosen borrowed accounts in the running broker, with their emails. Returns
+    counters. `max_captures` (None = no limit) bounds the email captures, which hold the login."""
     now = now_ms()
     thr, windows = usage_config()
-    stats = {"added": 0, "renewed": 0, "moved": 0, "waiting": 0}
+    stats = {"added": 0, "renewed": 0, "moved": 0, "waiting": 0, "emails": 0}
     vault = vault_accounts()
     owned = owned_accounts(vault)
     want = {k: o for k, o in offered.items()
@@ -659,7 +765,10 @@ def borrow(host: str, offered: dict, choice, notes: list) -> dict:
         o = oauth_of(e)
         return (not o.get("refreshToken") and exp_of(want[k]["claudeAiOauth"]) > exp_of(o) + 10 * 60_000
                 and exp_of(o) - now < REINTRO_BELOW_MS)
-    todo = sorted(k for k in want if k != active and needs_adding(k))
+    def no_email(k):
+        return not (broker_row(usage, k) or {}).get("email")
+    # Accounts the broker has without an email (added by the swap capture) need a capture too.
+    todo = sorted(k for k in want if k != active and (needs_adding(k) or no_email(k)))
     if todo:
         row = next((r for r in usage.get("accounts") or [] if r.get("account_key") == active), None)
         ready = active and row is not None and oauth_of(vault.get(active)) == live \
@@ -680,15 +789,34 @@ def borrow(host: str, offered: dict, choice, notes: list) -> dict:
                 except (urllib.error.URLError, OSError, ValueError) as e:
                     notes.append("%s: could not read its usage (%s); not added" % (o.get("email"), type(e).__name__))
                     continue
-                if u >= thr and not include_full():
+                over = u >= thr
+                if over and not include_full():
                     notes.append("%s is at %.0f%%; not added until it has headroom" % (o.get("email"), u))
                     continue
+                new = k not in vault
                 try:
-                    if introduce(k, o["claudeAiOauth"], active, notes):
-                        stats["added"] += 1
+                    budget = max_captures is None or stats["emails"] < max_captures
+                    if no_email(k) and not over and budget:
+                        # Held as the login across one broker poll, so never an account the
+                        # broker's failover would swap straight off.
+                        if capture(k, o["claudeAiOauth"], active, o.get("email"), notes):
+                            stats["emails"] += 1
+                            stats["added"] += int(new)
+                    else:
+                        if no_email(k):
+                            stats["waiting"] += 1  # its email is recorded on a later sync
+                            if over:
+                                notes.append("%s is at %.0f%%: its email is recorded once it has "
+                                             "headroom" % (o.get("email"), u))
+                        # Add it now anyway (without its email), so failover can use it at once.
+                        if needs_adding(k) and introduce(k, o["claudeAiOauth"], active, notes):
+                            stats["added"] += 1
                 except LockBusy as e:
                     notes.append(str(e))
                     break
+            if stats["waiting"]:
+                notes.append("%d account(s) in the broker without an email yet, shown by key; one is "
+                             "recorded per sync, `repair` records them all now" % stats["waiting"])
 
     why = stuck_reason(usage, thr, windows)
     if why:
@@ -781,7 +909,8 @@ def cmd_sync(a) -> int:
     state = read_json(state_path(), {})
     lent, skipped, withdrawn = lend(a, host, choice, state)
     notes = []
-    stats = borrow(host, offered, choice, notes)
+    stats = borrow(host, offered, choice, notes,
+                   max_captures=None if getattr(a, "cmd", "") == "repair" else CAPTURES_PER_SYNC)
     # Accounts lent by other hosts that this host didn't choose: mention each one once (a tick runs
     # this every 15 min, and an account left out on purpose must not be nagged about).
     owned = owned_accounts()
@@ -792,8 +921,9 @@ def cmd_sync(a) -> int:
     state["unchosen_seen"] = sorted(seen | set(unchosen_now))
     write_private(state_path(), state)
     print("sync: host %s lent %d (%d unchanged or near expiry, %d withdrawn); borrowed: %d added to "
-          "the broker, %d renewed, %d waiting%s" % (
-              host, lent, skipped, withdrawn, stats["added"], stats["renewed"], stats["waiting"],
+          "the broker, %d renewed, %d email(s) recorded, %d waiting%s" % (
+              host, lent, skipped, withdrawn, stats["added"], stats["renewed"], stats["emails"],
+              stats["waiting"],
               ", moved off an expiring borrowed login" if stats["moved"] else ""))
     for n in notes:
         print("sync: " + n)
@@ -826,7 +956,13 @@ def cmd_status(a) -> int:
             "  ACTIVE HERE" if r["active_here"] else "",
             ("  in use by " + ", ".join(r["in_use_by"])) if r["in_use_by"] else ""))
     try:
-        why = stuck_reason(broker("GET", "/usage"), *usage_config())
+        usage = broker("GET", "/usage")
+        blank = sorted(str(r.get("label") or r.get("account_key"))
+                       for r in usage.get("accounts") or [] if not r.get("email"))
+        if blank:
+            print("broker: %d account(s) with no email (shown by key): %s. Run `%s repair` to record "
+                  "them." % (len(blank), ", ".join(blank), pathlib.Path(sys.argv[0]).name))
+        why = stuck_reason(usage, *usage_config())
         if why:
             print("failover: " + why)
     except BrokerError as e:
@@ -853,11 +989,12 @@ def main(argv=None) -> int:
                    help="add borrowed accounts even when at or over the failover threshold (saved)")
     c.add_argument("--no-include-full", dest="include_full", action="store_false",
                    help="borrowed accounts over the threshold wait for headroom (the default)")
-    for name in ("sync", "status", "selftest"):
+    for name in ("sync", "repair", "status", "selftest"):
         sub.add_parser(name)
     a = ap.parse_args(argv)
     try:
-        return {"list": cmd_list, "choose": cmd_choose, "sync": cmd_sync, "status": cmd_status,
+        return {"list": cmd_list, "choose": cmd_choose, "sync": cmd_sync, "repair": cmd_sync,
+                "status": cmd_status,
                 "selftest": cmd_selftest}[a.cmd](a)
     except ssm.Refused as e:
         print("refused: %s" % e, file=sys.stderr)

@@ -50,6 +50,7 @@ FAILS = []
 IDENT = {}   # access token -> (account_key, email): what Anthropic's profile endpoint would say
 UTIL = {}    # access token -> (5h %, 7d %)
 SECRETS = []
+POLL_S = 1.0  # the fake broker's poll interval (the tool is told the same via NOSTROMO_SYNC_POLL_SECS)
 
 
 def check(cond, what):
@@ -81,6 +82,7 @@ class FakeBroker:
 
     def __init__(self, name, td, cd):
         self.td, self.cd, self.autoswap, self.swaps = td, cd, True, []
+        self.mu, self.polling, self.last_poll_ms = threading.RLock(), False, 0
         self.token = "fake-broker-bearer-%s" % name
         (td / "token").write_text(self.token)
         fb = self
@@ -121,6 +123,7 @@ class FakeBroker:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.poller, daemon=True).start()
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
 
     def vault(self):
@@ -138,22 +141,41 @@ class FakeBroker:
         for k, e in self.vault()["accounts"].items():
             tok = e["raw_oauth"].get("accessToken")
             u5, u7 = UTIL.get(tok, (0.0, 0.0))
-            rows.append({"account_key": k, "label": e.get("email"), "email": e.get("email"),
+            rows.append({"account_key": k, "label": e.get("email") or k[:8], "email": e.get("email"),
+                         "updated_at_ms": self.last_poll_ms,
                          "five_hour": {"utilization": u5}, "seven_day": {"utilization": u7},
                          "is_active": tok == live_tok, "auto_enabled": True,
                          "state": e.get("_state", "fresh")})
         return {"autoswap": self.autoswap, "accounts": rows}
 
+    def poller(self):
+        """The broker's poll loop (every POLL_S while a tool run is in flight)."""
+        while True:
+            time.sleep(POLL_S)
+            if self.polling:
+                self.poll()
+
     def poll(self):
-        """capture_active: the live login into the account list."""
-        live = self.live()["claudeAiOauth"]
-        key, email = IDENT[live["accessToken"]]
-        v = self.vault()
-        e = v["accounts"].setdefault(key, {"account_key": key, "email": email})
-        e["raw_oauth"], e["expires_at_ms"] = live, live["expiresAt"]
-        self.save(v)
+        """capture_active: the live login into the account list. Like the real broker, this is the
+        ONLY place an email is recorded, and only for the active login, and only when missing."""
+        with self.mu:
+            live = (self.live().get("claudeAiOauth") or {})
+            ident = IDENT.get(live.get("accessToken"))
+            if ident:
+                key, email = ident
+                v = self.vault()
+                e = v["accounts"].setdefault(key, {"account_key": key, "email": None})
+                e["raw_oauth"], e["expires_at_ms"] = live, live["expiresAt"]
+                if not e.get("email"):
+                    e["email"] = email
+                self.save(v)
+            self.last_poll_ms = int(time.time() * 1000)
 
     def swap(self, target):
+        with self.mu:
+            return self._swap(target)
+
+    def _swap(self, target):
         v = self.vault()
         if target not in v["accounts"]:
             return False, "unknown target account"
@@ -169,9 +191,9 @@ class FakeBroker:
         try:
             out = self.live().get("claudeAiOauth") or {}
             ident = IDENT.get(out.get("accessToken"))
-            if ident:  # perform_swap captures the outgoing login first
-                key, email = ident
-                e = v["accounts"].setdefault(key, {"account_key": key, "email": email})
+            if ident:  # perform_swap captures the outgoing login first, WITHOUT its email
+                key, _email = ident
+                e = v["accounts"].setdefault(key, {"account_key": key, "email": None})
                 e["raw_oauth"], e["expires_at_ms"] = out, out.get("expiresAt")
                 self.save(v)
             (self.cd / ".review-fixture.json").write_text(json.dumps(
@@ -223,10 +245,16 @@ def main() -> int:
         env = dict(os.environ, SSM_SECRETS_AWS=str(fake), FAKE_AWS_STATE=str(state),
                    FAKE_AWS_LOG=str(log), FAKE_AWS_FORBID=str(forbid), NOSTROMO_SYNC_HOST=host,
                    NOSTROMO_REVIEW_OBSERVER_TERM_DIR=str(td), CLAUDE_CONFIG_DIR=str(cd),
-                   OBSERVER_TERM_BROKER_URL=fb.url, NOSTROMO_SYNC_USAGE_URL=fb.url + "/api/oauth/usage")
+                   OBSERVER_TERM_BROKER_URL=fb.url, NOSTROMO_SYNC_USAGE_URL=fb.url + "/api/oauth/usage",
+                   NOSTROMO_SYNC_POLL_SECS=str(POLL_S))
         env.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
-        r = subprocess.run([sys.executable, str(TOOL)] + list(args), env=env, capture_output=True,
-                           text=True, timeout=120)
+        fb.polling = True
+        try:
+            r = subprocess.run([sys.executable, str(TOOL)] + list(args), env=env, capture_output=True,
+                               text=True, timeout=120)
+        finally:
+            fb.polling = False
+        time.sleep(0.05)
         outputs.append(r.stdout + r.stderr)
         return r
 
@@ -301,6 +329,8 @@ def main() -> int:
     check(all("refreshToken" not in e["raw_oauth"] for k, e in vd.items() if k != "acct-d1"),
           "d: borrowed entries carry no refresh token")
     check(swaps("d") == ["acct-a2", "acct-a2"], "d: one swap back to its current login per account added")
+    check(vd.get("acct-a1", {}).get("email") == "a1@x",
+          "d: the first borrowed account (a1) was held across a broker poll and has its email")
     check(json.dumps(live("d"), sort_keys=True) == d_live_before,
           "d: the credentials file is back exactly as it was (other keys included)")
 
@@ -316,7 +346,13 @@ def main() -> int:
     check(vault("a").get("acct-b1", {}).get("raw_oauth", {}).get("accessToken") == b1["accessToken"],
           "a: b1 added")
     check("acct-d1" not in vault("a"), "a: d1 (not chosen) never added")
-    check(swaps("d") == ["acct-a2", "acct-a2"], "d: nothing new to add, broker untouched")
+    check(len(swaps("d")) <= 3 and set(swaps("d")) == {"acct-a2"},
+          "d: nothing new to add; at most one more swap back (recording b1's email)")
+    for h in ("a", "b", "d"):
+        blank = sorted(k for k, e in vault(h).items() if not e.get("email"))
+        check(not blank, "%s: every account in its broker has an email (%s)" % (h, ", ".join(blank) or "none missing"))
+    check(json.dumps(live("d"), sort_keys=True) == d_live_before,
+          "d: credentials file still exactly as before after the email capture")
     check(json.loads(params()[pre + "acct-a1"]["Value"])["owner"] == "a",
           "b never re-lends its borrowed copy of a1")
 
@@ -335,7 +371,9 @@ def main() -> int:
     choice_b = hosts["b"][0] / "claude-account-sync.json"
     check(run("b", "choose", "--include-full").returncode == 0, "b: choose --include-full on its own")
     r = run("b", "sync")
-    check("acct-c1" in vault("b") and "95%" not in r.stdout, "b: c1 at 95% added with --include-full")
+    check("acct-c1" in vault("b") and "not added" not in r.stdout, "b: c1 at 95% added with --include-full")
+    check("email is recorded once it has headroom" in r.stdout and not vault("b")["acct-c1"].get("email"),
+          "b: ... but not held as the login while full; its email waits for headroom")
     run("b", "choose", "a1@x", "a3@x", "b1@x", "c1@x")
     check(json.loads(choice_b.read_text()).get("include_full") is True, "b: re-choosing keeps include_full")
     check(run("b", "choose", "--no-include-full").returncode == 0, "b: choose --no-include-full")
@@ -365,6 +403,32 @@ def main() -> int:
     run("b", "sync")
     check(vault("b")["acct-a1"]["raw_oauth"]["accessToken"] == a1r["accessToken"], "b: the newer a1 copy replaced the old")
     check(json.dumps(live("b"), sort_keys=True) == b_live_before, "b: credentials file restored again")
+
+    print("repair: a host where an older version added borrowed accounts without their emails")
+    e1 = oauth("acct-e1", "e1@x", "e1")
+    e_extra = {"mcpOAuth": {"srv": {"accessToken": "mcp-secret-e-value"}}}
+    SECRETS.append("mcp-secret-e-value")
+    hosts["e"] = setup_host(tmp, "e", [("acct-e1", "e1@x", e1), ("acct-a1", None, access_only(a1r)),
+                                       ("acct-b1", None, access_only(b1))], e1, e_extra)
+    e_live_before = json.dumps(live("e"), sort_keys=True)
+    run("e", "choose", "a1@x", "b1@x")
+    r = run("e", "status")
+    check("2 account(s) with no email" in r.stdout and "repair" in r.stdout,
+          "e: status names the accounts with no email and says to run repair")
+    r = run("e", "sync")
+    got = sorted(k for k, e in vault("e").items() if e.get("email") and k != "acct-e1")
+    check(len(got) == 1 and "1 email(s) recorded" in r.stdout,
+          "e: sync records one missing email per run (%s)" % ", ".join(got))
+    r = run("e", "repair")
+    check(r.returncode == 0 and vault("e")["acct-a1"].get("email") == "a1@x"
+          and vault("e")["acct-b1"].get("email") == "b1@x", "e: repair records the rest")
+    check(json.dumps(live("e"), sort_keys=True) == e_live_before,
+          "e: credentials file restored exactly (its refresh token and MCP key intact)")
+    check(set(swaps("e")) == {"acct-e1"} and all("refreshToken" not in vault("e")[k]["raw_oauth"]
+                                                 for k in ("acct-a1", "acct-b1")),
+          "e: every swap went back to its own login, and borrowed entries still hold no refresh token")
+    r = run("e", "status")
+    check("with no email" not in r.stdout, "e: status is clean after repair")
 
     print("move off: d is running on a2, a stops lending it, and it expires in 10 min")
     run("a", "choose", "a1@x", "a3@x", "b1@x", "c1@x")
