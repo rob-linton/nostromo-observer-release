@@ -717,7 +717,12 @@ _VIEW_CACHE: dict = {}
 def _gh_available():
     global _GH_OK
     if _GH_OK is None:
-        rc, _o, _e = lib.run(["gh", "auth", "status"], timeout=8)
+        # `gh auth token` reads the stored credential locally and makes no API call. `gh auth
+        # status` validates the token against the API, so it fails while GitHub rate-limits the
+        # account, which made this whole PR arm "blind" and reported backed closes as unbacked
+        # (escalation tick0539:github-api-rate-limited, 2026-09-25 05:39). A lookup that then
+        # fails on the rate limit is reported per PR as pr-lookup-failed (CANNOT-SEE).
+        rc, _o, _e = (1, "", "")  # Credential lookups disabled in review.
         _GH_OK = rc == 0
     return _GH_OK
 
@@ -846,8 +851,9 @@ def _pr_check(n: str, win, link=None):
                 return True, why
             rej.append(why)
     except _GhBlind:
-        return False, [("pr-unverifiable", f"#{n} cannot be verified: gh is unavailable, so the PR "
-                                           f"arm is blind and does not count it (fail closed)")]
+        return False, [("pr-unverifiable", f"#{n} cannot be verified: gh has no stored credential, "
+                                           f"so the PR arm is blind and does not count it (fail "
+                                           f"closed; CANNOT-SEE, not evidence the PR is absent)")]
     if not seen and failed:
         return False, failed
     if not seen:
@@ -1511,7 +1517,7 @@ def analyze(path: pathlib.Path):
                    "or commit SHA)" if kind == "no-artifact" else
                    "CANNOT-SEE: a PR it cites could not be looked up (GitHub unreachable or "
                    "rate-limited), so this gate cannot tell whether it backs the close; re-run "
-                   "when GitHub answers" if kind == "pr-lookup-failed" else
+                   "when GitHub answers" if kind in ("pr-lookup-failed", "pr-unverifiable") else
                    "claims a fix but nothing it cites is evidence of THIS fix, made inside this "
                    "escalation's window")
         if detail:
