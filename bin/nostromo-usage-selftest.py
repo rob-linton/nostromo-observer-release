@@ -191,5 +191,24 @@ check("H real rows: runway ends before the next weekly reset -> budget_pressure"
       res["budget_pressure"] and runway_reason(res) and (wr.get("runway_h") or 999) < 45,
       f"runway_h={wr.get('runway_h')} burn={wr.get('burn_pts_per_h')} basis={wr.get('basis')}")
 
+# K (panelwf7eb:K6): a reserve that is inactive throughout but whose 5h % climbs is flagged; the
+# active account's own climb and a small inactive rise are not.
+def acct5(email, h5, active=False):
+    return {"email": email, "active": active, "h5": h5, "h5_reset_ms": MS(NOW + 3 * H),
+            "d7": 20.0, "d7_reset_ms": MS(NOW + 100 * H), "state": "fresh", "updated_at_ms": MS(NOW)}
+rows = [snap(NOW - 40 * timedelta(minutes=1), [acct5("act", 10.0, True), acct5("res", 8.0), acct5("calm", 5.0)]),
+        snap(NOW - 10 * timedelta(minutes=1), [acct5("act", 30.0, True), acct5("res", 40.0), acct5("calm", 9.0)])]
+res = run(rows, snap(NOW, [acct5("act", 40.0, True), acct5("res", 60.0), acct5("calm", 10.0)]))
+drain = res.get("reserve_drain_accounts") or []
+check("K RED: an inactive reserve rising 52 pts in 40 min is flagged and raises budget_pressure",
+      drain == ["res"] and any("reserve res" in r for r in res["reasons"]), f"drain={drain} reasons={res['reasons']}")
+check("K GREEN: the active account's climb and a 5-pt inactive rise are not flagged",
+      "act" not in drain and "calm" not in drain, f"drain={drain}")
+rows2 = [snap(NOW - 40 * timedelta(minutes=1), [acct5("act", 10.0), acct5("res", 8.0, True)]),
+         snap(NOW - 10 * timedelta(minutes=1), [acct5("act", 12.0), acct5("res", 40.0, True)])]
+res2 = run(rows2, snap(NOW, [acct5("act", 13.0, True), acct5("res", 60.0)]))
+check("K GREEN: a reserve that was ACTIVE here earlier (autoswap moved off it) is not flagged",
+      "res" not in (res2.get("reserve_drain_accounts") or []), f"drain={res2.get('reserve_drain_accounts')}")
+
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)
