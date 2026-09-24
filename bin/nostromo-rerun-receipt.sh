@@ -253,16 +253,25 @@ case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
 TREE="$(cd "$TREE" && pwd)"
 now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
-# paneld31b:K2: a pipe inside `bash -c` without pipefail reports the LAST command's status.
-case "${1:-}" in
-  bash|sh|zsh|/bin/bash|/bin/sh|/usr/bin/bash)
-    if [ "${2:-}" = "-c" ] && printf '%s' "${3:-}" | grep -Eq '(^|[^|])[|]([^|]|$)' \
-       && ! printf '%s' "${3:-}" | grep -q 'pipefail'; then
-      echo "REFUSED: the command pipes inside '${1} -c' without 'set -o pipefail', so the exit code" \
-           "recorded would be the last command's, not the check's. Add 'set -o pipefail;' at the start." >&2
-      exit 2
-    fi ;;
-esac
+# paneld31b:K2: a pipe inside a shell's command string without pipefail reports the LAST command's
+# status. panel8547:C4: the first form matched only `$1 == bash` AND `$2 == -c`, so `bash -ec`,
+# `bash -lc` and `env bash -c` ran a pipe unchecked (a receipt recorded exit 0 for a script that did
+# not exist), and 'pipefail' was accepted as a bare substring anywhere. Now: when ANY argument is a
+# shell (bash/sh/zsh/dash, by basename), the whole command line is checked, and pipefail must be
+# switched on as an option: `set [-flags ...] -<flags>o pipefail` or `-o pipefail` on the shell.
+_shell_in_argv=0
+for _a in "$@"; do
+  case "${_a##*/}" in bash|sh|zsh|dash) _shell_in_argv=1; break ;; esac
+done
+if [ "$_shell_in_argv" = 1 ]; then
+  _all="$*"
+  if printf '%s' "$_all" | grep -Eq '(^|[^|])[|]([^|&]|$)' \
+     && ! printf '%s' "$_all" | grep -Eq '(^|[;&[:space:](])set[[:space:]]+(-[A-Za-z]+[[:space:]]+)*-[A-Za-z]*o[[:space:]]+pipefail|(^|[[:space:]])-o[[:space:]]+pipefail'; then
+    echo "REFUSED: the command pipes inside a shell without 'set -o pipefail' switched on, so the exit" \
+         "code recorded would be the last command's, not the check's. Start the script with 'set -o pipefail;'." >&2
+    exit 2
+  fi
+fi
 
 # INDEPENDENCE IS DECIDED BEFORE THE RUN, so a self-re-run cannot be relabelled afterwards.
 INDEPENDENCE="reproduced"
