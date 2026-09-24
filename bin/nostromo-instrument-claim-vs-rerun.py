@@ -532,7 +532,9 @@ def _suppression(text_lower: str, start: int, end: int):
     """Reason this occurrence should not count as a claim, or None."""
     # TODO(panel wf_c9afd330-240 C5(b)): pasted tool output in quotes ("00:02 +4: All tests
     # passed!") is suppressed as quoted, so a claim written in the fleet's evidence style needs
-    # no re-run; left as is by instruction, pending a rule that tells a quoted claim from a quote.
+    # no re-run. Left as is by an XO decision (2026-09-23), NOT an operator ruling (panel
+    # wf_b86c2777-953 C8 caught this comment being cited as one); pending a rule that tells a
+    # quoted claim from a quote. On 2026-09-24 the operator deferred the affected docs claims to age out.
     if _is_quoted(text_lower, start, end):
         return "quoted"
     pre = text_lower[_clause_start(text_lower, start):start]
