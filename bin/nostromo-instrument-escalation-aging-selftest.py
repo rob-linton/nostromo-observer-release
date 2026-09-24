@@ -454,7 +454,7 @@ check("C5a-GREEN-3: a superseded close naming another existing escalation id clo
 
 # C5c — filing and closing in one write: the gate never saw the escalation open.
 v = {}
-rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c5-sw"),
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c5-sw"),
                 c5_close("c5-sw", WHY40, "stood_down", hours_ago=MIN1)], verdict=v)
 check("C5c-RED-1: a stood_down close stamped 1 min after filing is NOT honoured", "c5-sw" in aged and rc == 1)
 fnd = [f for f in v.get("json", {}).get("findings", []) if "'c5-sw'" in f.get("close_with", "")]
@@ -550,7 +550,7 @@ rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-linked"),
 check("C0-GREEN-1: a resolved close citing an in-window PR that names the escalation id closes it",
       "c0-linked" not in aged and rc == 0)
 # Decision closes keep their own rules: a 40+ char stand-down 10 min after filing still closes.
-rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-stood"),
+rc, aged = run([esc_at("over_claim", 3, severity="high", id="c0-stood"),
                 c5_close("c0-stood", WHY40, "stood_down", hours_ago=MIN10)], legacy=False)
 check("C0-GREEN-2: a stood_down decision close (40+ chars, 10 min after filing) still closes",
       "c0-stood" not in aged and rc == 0)

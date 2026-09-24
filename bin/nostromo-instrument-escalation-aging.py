@@ -1219,7 +1219,8 @@ def main() -> None:
                   f"(base {hours}h; crit~{hours*0.25:g}h/high~{hours*0.5:g}h; oldest {oldest}h"
                   f"{tail}): {names}")
     else:
-        detail = (f"All {checked} escalation rows are resolved or newer than {hours}h "
+        detail = (f"All {checked} escalation rows are resolved or younger than their severity "
+                  f"threshold (crit~{hours*0.25:g}h/high~{hours*0.5:g}h/med~{hours:g}h/minor~{hours*2:g}h) "
                   f"({result['n_resolved']} resolved, {result['n_open_young']} open but recent{tail})")
 
     lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
