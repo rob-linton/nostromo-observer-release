@@ -137,7 +137,35 @@ RESUME_VERIFY_MIN="${NOSTROMO_GUARD_RESUME_VERIFY_MIN:-4}"
 BROKER="${OBSERVER_TERM_BROKER_URL:-http://127.0.0.1:8910}"
 TOKF="${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-$HOME/.observer-term}/token"
 if [ -n "${NOSTROMO_CONTROLLER_TRANSCRIPT:-}" ]; then tx="$NOSTROMO_CONTROLLER_TRANSCRIPT"
-else tx="$(ls -t "$HOME/.nostromo-review-agent/projects/$(printf '%s' "$REPO" | sed 's#/#-#g')"/*.jsonl 2>/dev/null | head -1)"; fi
+else
+  # paneld31b:K4: pick the transcript whose NEWEST conversation record is latest, not the file most
+  # recently modified. A second, idle `claude` in this repo touches its own transcript (mtime moves)
+  # without writing new records, so `ls -t | head -1` could pick it and read the wrong session.
+  PROJ="${NOSTROMO_CONTROLLER_PROJECT_DIR:-$HOME/.nostromo-review-agent/projects/$(printf '%s' "$REPO" | sed 's#/#-#g')}"
+  tx="$(PROJ="$PROJ" python3 -c '
+import glob, json, os, time
+best, best_ts = "", ""
+for f in glob.glob(os.path.join(os.environ["PROJ"], "*.jsonl")):
+    try:
+        if time.time() - os.path.getmtime(f) > 3 * 86400:
+            continue
+        lines = open(f, errors="ignore").read().splitlines()[-400:]
+    except Exception:
+        continue
+    for l in reversed(lines):
+        try:
+            r = json.loads(l)
+        except Exception:
+            continue
+        if r.get("isSidechain") or r.get("type") not in ("user", "assistant"):
+            continue
+        ts = str(r.get("timestamp") or "")
+        if ts > best_ts:
+            best, best_ts = f, ts
+        break
+print(best)
+' 2>/dev/null)"
+fi
 stopped="$(TX="$tx" GRACE="$RESUME_GRACE_MIN" python3 -c '
 import datetime, json, os
 try:

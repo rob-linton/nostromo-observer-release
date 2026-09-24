@@ -21,6 +21,7 @@ fi
 #   R6 a trailing system record after the stop      -> still resumes (system records skipped)
 #   R7 a resume >= 4 min old, still limit-stopped   -> "RESUME FAILED" + a critical escalation, once per resume
 #   R8 a resume < 4 min old                        -> no failure report yet
+#   R9 transcript chosen by newest record, not mtime -> resumes from the controller's file
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -98,6 +99,23 @@ tx r8 20 limit 0; echo $(( $(date +%s) - 60 )) > "$F/r8/.outside-guard-last-resu
 check R8 r8 absent "RESUME FAILED"
 tx r6 20 limit 1; runr r6 usable
 check R6 r6 present "DRY would resume the controller (ctl-1) with /tick"
+
+# R9 (paneld31b:K4): the controller transcript is chosen by its newest RECORD, not by file mtime.
+# An idle second session's file is touched last (newest mtime) but its newest record is 2 days old;
+# the real controller file holds a 20-min-old limit stop. The guard must pick the controller file.
+mkdir -p "$F/r9/proj"
+ts_ctl=$(date -u -d '-20 min' +%Y-%m-%dT%H:%M:%S.000Z); ts_old=$(date -u -d '-2 days' +%Y-%m-%dT%H:%M:%S.000Z)
+printf '{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","timestamp":"%s","message":{"content":[{"type":"text","text":"You have hit your weekly limit"}]}}\n' "$ts_ctl" > "$F/r9/proj/ctl.jsonl"
+touch -d '-15 min' "$F/r9/proj/ctl.jsonl"
+printf '{"type":"assistant","timestamp":"%s","message":{"content":[{"type":"text","text":"idle"}]}}\n' "$ts_old" > "$F/r9/proj/idle.jsonl"
+touch "$F/r9/proj/idle.jsonl"
+printf '[{"pane_id":"ctl-1","role":"controller","connected":true},{"pane_id":"w-1","role":"worker","connected":true}]' > "$F/r9/panes.json"
+printf '{"accounts":[{"email":"u@x","state":"fresh","measured_age_min":1,"active":true,"five_hour_pct":2,"seven_day_pct":40}]}' > "$F/r9/usage.json"
+NOSTROMO_USAGE_JSON_FILE="$F/r9/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/r9" \
+  NOSTROMO_CONTROLLER_PROJECT_DIR="$F/r9/proj" NOSTROMO_PANES_JSON_FILE="$F/r9/panes.json" \
+  bash "$G" --dry-run >/dev/null 2>&1
+echo $? > "$F/r9/rc"
+check R9 r9 present "DRY would resume the controller (ctl-1) with /tick"
 
 echo "selftest: $([ $fail = 0 ] && echo PASS || echo FAIL) ($n checks)"
 exit $fail
