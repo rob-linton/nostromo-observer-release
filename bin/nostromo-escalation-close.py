@@ -17,7 +17,12 @@ TERMINAL STATES — derived from the conventions already in the log, not invente
   resolved    the thing was actually fixed. Say what fixed it (a PR, a SHA, a commit).
   superseded  a later escalation replaces this one. Say which.
   stood_down  a deliberate decision NOT to act. Say why — this is the one that most needs
-              a reason, because it is the one that looks like tidying away.
+              a reason, because it is the one that looks like tidying away. Refused for a
+              critical escalation and for an operator question (`opq:` id), as escalation-aging
+              refuses them (#846, panel266a:C0/C8).
+  operator_gated  the escalation waits on an operator decision recorded as an OD-<n> in
+              MASTER_PLAN.md. The reason must cite that OD; this is the only decision close an
+              operator question accepts (escalation tick-1905:close-cli-no-operator-gated).
 
 Writes the legacy `{label:"resolution", reason:"resolved:<target>"}` shape as well as the
 explicit fields, so older readers keep working.
@@ -62,10 +67,21 @@ import sys
 DEFAULT_LOG = os.path.expanduser(
     "~/src/nostromo-observer/reports/orchestrator/escalations.jsonl"
 )
-STATES = ("resolved", "superseded", "stood_down")
-DECISION_STATES = ("superseded", "stood_down")   # mirror escalation-aging (C5)
+STATES = ("resolved", "superseded", "stood_down", "operator_gated")
+DECISION_STATES = ("superseded", "stood_down", "operator_gated")   # mirror escalation-aging (C5)
 MIN_DECISION_REASON_CHARS = 40
 SAME_WRITE_MIN = 5.0
+
+
+def _od_verified(text):
+    """The gate's own OD check (bin/nostromo-instrument-lib.py od_verified), so this CLI and
+    escalation-aging cannot disagree about what a cited operator decision is."""
+    import importlib.util
+    lp = pathlib.Path(__file__).resolve().parent / "nostromo-instrument-lib.py"
+    spec = importlib.util.spec_from_file_location("nostromo_instrument_lib_close", lp)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.od_verified(text)
 
 
 def parse_ts(value):
@@ -176,6 +192,22 @@ def main():
     if args.state in DECISION_STATES and len(reason) < MIN_DECISION_REASON_CHARS:
         refuse(f"--state {args.state} is a decision close: say why in >= {MIN_DECISION_REASON_CHARS} "
                f"characters (this is {len(reason)}). escalation-aging will not honour a shorter one.")
+    if args.state == "stood_down":
+        # #846 (panel266a:C0/C8): escalation-aging does not honour a stand-down of a critical
+        # escalation or of an operator question, so refuse to write one.
+        crit = [r for _, r in matches if str(r.get("severity") or "").strip().lower() == "critical"]
+        opq = [r for _, r in matches if str(r.get("id") or "").strip().lower().startswith("opq:")]
+        if crit:
+            refuse("a critical escalation cannot be stood down (escalation-aging will not honour it): "
+                   "resolve it with a backing artifact, supersede it with a named escalation, or "
+                   "--state operator_gated on the OD that records it.")
+        if opq:
+            refuse("an operator question (opq: id) cannot be stood down: only the operator can answer "
+                   "it. Use --state operator_gated with the OD-<n> in MASTER_PLAN.md that records it.")
+    if args.state == "operator_gated":
+        ok, why = _od_verified(reason)
+        if not ok:
+            refuse(f"--state operator_gated must cite an OD-<n> that MASTER_PLAN.md carries: the reason {why}.")
     if args.state == "superseded":
         # The same names, and the same delimiter-anchored match, escalation-aging uses — a bare
         # substring test would accept "c4" inside "c4b" and write a close the gate then refuses.

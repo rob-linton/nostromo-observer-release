@@ -266,7 +266,7 @@ hdr "PROOF 9 — a NEWER-SHAPE row (id/finding) must be closable by the CLI"
 # "reason", because an id-shaped row's reason IS the empty string. Measured 2026-09-07 on
 # `this-ship-never-docked-to-console`. This arm fails RED against that CLI.
 D9="$(fixture newshape <<EOF
-{"ts": "$AGED", "id": "ship_never_docked", "severity": "critical", "finding": "the console has never paired with this ship", "evidence": "GET /pairing -> clients:[] codes:[]", "owner": "operator", "status": "open"}
+{"ts": "$AGED", "id": "ship_never_docked", "severity": "high", "finding": "the console has never paired with this ship", "evidence": "GET /pairing -> clients:[] codes:[]", "owner": "operator", "status": "open"}
 EOF
 )"
 cp "$D9/escalations.jsonl" "$TMP/newshape.jsonl"
@@ -308,7 +308,7 @@ after9="$(sha256sum "$TMP/newshape.jsonl" | awk '{print $1}')"
 # `label`: an instrument that keys by `id` names the row; a blind one prints `(no label)`.
 # Probe THAT, and the arm starts grading by itself the moment the reader is fixed.
 PROBE="$(fixture newshapeprobe <<EOF
-{"ts": "$AGED", "id": "ship_never_docked", "severity": "critical", "finding": "the console has never paired with this ship", "owner": "operator", "status": "open"}
+{"ts": "$AGED", "id": "ship_never_docked", "severity": "high", "finding": "the console has never paired with this ship", "owner": "operator", "status": "open"}
 EOF
 )"
 NOSTROMO_REPORTS_DIR="$PROBE" NOSTROMO_INSTRUMENTS_DIR="$PROBE/instruments" \
@@ -371,6 +371,46 @@ if [ "$(grep -cE "match 'finding_(alpha|bravo|charlie)'" "$TMP/many.txt")" -ge 1
 else
   c_bad "the emitted remedy does not name the row — \`--match ''\` matches nothing"
 fi
+
+hdr "PROOF 11 — operator questions and criticals close only as operator_gated on a recorded OD"
+# #846 made escalation-aging refuse a stand-down of a critical escalation or of an operator
+# question (`opq:` id), and name operator_gated as the close to use. The CLI accepted only
+# resolved | superseded | stood_down, so an aged operator question had no CLI close at all,
+# and the CLI still wrote the stand-downs the gate refuses (tick-1905:close-cli-no-operator-gated).
+PLAN11="$TMP/plan11.md"; printf '# plan\n| OD-99 | rotate the lab token | operator |\n' > "$PLAN11"
+D11="$(fixture opq <<EOF
+{"ts": "$AGED", "id": "opq:Q99-rotate", "severity": "high", "label": "operator", "reason": "OD-99: rotate the lab token"}
+{"ts": "$AGED", "id": "crit_outage", "severity": "critical", "label": "fleet", "reason": "outage"}
+EOF
+)"
+cp "$D11/escalations.jsonl" "$TMP/opq.jsonl"
+b11="$(sha256sum "$TMP/opq.jsonl" | awk '{print $1}')"
+NOSTROMO_MASTER_PLAN="$PLAN11" python3 "$CLOSE" --file "$TMP/opq.jsonl" --match opq:Q99-rotate --state stood_down \
+  --reason "waiting on the operator, nothing any lane can do about this one" > "$TMP/c11a.txt" 2>&1
+rc=$?
+[ "$rc" -eq 2 ] && c_ok "a stand-down of an operator question -> exit $rc (refused)" || c_bad "opq stand-down gave exit $rc, expected 2"
+NOSTROMO_MASTER_PLAN="$PLAN11" python3 "$CLOSE" --file "$TMP/opq.jsonl" --match crit_outage --state stood_down \
+  --reason "a deliberate decision not to act on this outage right now, see status" > "$TMP/c11b.txt" 2>&1
+rc=$?
+[ "$rc" -eq 2 ] && c_ok "a stand-down of a critical -> exit $rc (refused)" || c_bad "critical stand-down gave exit $rc, expected 2"
+NOSTROMO_MASTER_PLAN="$PLAN11" python3 "$CLOSE" --file "$TMP/opq.jsonl" --match opq:Q99-rotate --state operator_gated \
+  --reason "waiting on the operator decision, which only the operator can give; no OD cited here" > "$TMP/c11c.txt" 2>&1
+rc=$?
+[ "$rc" -eq 2 ] && c_ok "operator_gated citing no OD -> exit $rc (refused)" || c_bad "operator_gated without an OD gave exit $rc, expected 2"
+NOSTROMO_MASTER_PLAN="$PLAN11" python3 "$CLOSE" --file "$TMP/opq.jsonl" --match opq:Q99-rotate --state operator_gated \
+  --reason "waiting on the operator: OD-42 is not in the plan, so this must be refused" > "$TMP/c11d.txt" 2>&1
+rc=$?
+[ "$rc" -eq 2 ] && c_ok "operator_gated citing an OD the plan lacks -> exit $rc (refused)" || c_bad "operator_gated with an unknown OD gave exit $rc, expected 2"
+a11="$(sha256sum "$TMP/opq.jsonl" | awk '{print $1}')"
+[ "$b11" = "$a11" ] && c_ok "and none of the refusals wrote anything" || c_bad "a refused close MODIFIED the log"
+NOSTROMO_MASTER_PLAN="$PLAN11" python3 "$CLOSE" --file "$TMP/opq.jsonl" --match opq:Q99-rotate --state operator_gated \
+  --reason "waiting on the operator: OD-99 in the plan records the token rotation as an operator action" --by proof > "$TMP/c11e.txt" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && c_ok "operator_gated citing a recorded OD -> exit $rc (written)" || { c_bad "operator_gated with OD-99 gave exit $rc"; sed 's/^/        │ /' "$TMP/c11e.txt" | head -4; }
+NOSTROMO_MASTER_PLAN="$PLAN11" python3 "$CLOSE" --file "$TMP/opq.jsonl" --match crit_outage --state operator_gated \
+  --reason "waiting on the operator: OD-99 in the plan records the decision this outage waits on" --by proof > "$TMP/c11f.txt" 2>&1
+D11c="$TMP/opqclosed"; mkdir -p "$D11c/instruments"; cp "$TMP/opq.jsonl" "$D11c/escalations.jsonl"
+NOSTROMO_MASTER_PLAN="$PLAN11" run_i10 "I10 honours both operator_gated closes" "$D11c" 0 ""
 
 hdr "LIVE LOG UNTOUCHED"
 now="$(sha256sum "$LIVE" 2>/dev/null | awk '{print $1}')"
