@@ -77,6 +77,24 @@ fi
 # re-run, and prints every waiver it honours on its own WAIVED line. A waiver by the claimant
 # is refused (exit 3), as a self-receipt is.
 #
+# --artifact-read RECORDS THAT THE XO READ AN EVIDENCE-ONLY PR'S ARTIFACTS (the operator's
+# approved method for old-plan claims, part (c), 2026-09-24; panels panel41f9:C9, paneld31b:C9).
+# Some merged PRs only record a one-time live measurement (a cutover, a teardown, a production
+# run) that can never be re-run. For those, the XO reads the committed evidence itself:
+#   bin/nostromo-rerun-receipt.sh --artifact-read --claim-ref '<a printed ref>' --by xo \
+#       --pr <number> --tree <a clone of that PR's repo> --artifact <path> [--artifact <path>...] \
+#       --reason '<what the XO read and what it showed, >= 40 characters>'
+# The PR must be MERGED and EVIDENCE-ONLY: every file it changed matches
+# NOSTROMO_EVIDENCE_PATH_RE (default: under reports/ or docs/deployment-evidence/, or any path
+# with an /evidence/ directory). Each --artifact must be one of those files; it is read at the
+# merge commit (`git show <merge>:<path>`) and its sha256 and size are recorded. No command runs.
+# I7 lists these on their own ARTIFACT-READ line and never counts them as a re-run. A PR that
+# changed code is refused (exit 2): re-run its claim, or waive it.
+#
+# PIPES INSIDE `bash -c` NEED pipefail (paneld31b:K2). This script measures the exit status of
+# the command it runs, so `-- bash -c "<check> | tail -2"` records tail's status, not the
+# check's. That command form is refused (exit 2) unless the script sets `pipefail`.
+#
 # Exit: the RE-RUN's own exit code (so the caller sees what the check did), except
 #       2 = usage error, 3 = refused (self-receipt / self-waiver: by == claimed-by);
 #       a waiver exits 0 once written.
@@ -85,7 +103,7 @@ set -uo pipefail
 ORCH="${NOSTROMO_REPORTS_DIR:-$HOME/src/nostromo-observer/reports/orchestrator}"
 LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
 CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="." EXPECT="green"
-WAIVE=0 REASON=""
+WAIVE=0 REASON="" ARTREAD=0 PR="" ARTIFACTS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -99,6 +117,9 @@ while [ $# -gt 0 ]; do
     --expect)     EXPECT="${2:-}"; shift 2 ;;
     --log)        LOG="${2:-}"; shift 2 ;;
     --waive)      WAIVE=1; shift ;;
+    --artifact-read) ARTREAD=1; shift ;;
+    --pr)         PR="${2:-}"; shift 2 ;;
+    --artifact)   ARTIFACTS+=("${2:-}"); shift 2 ;;
     --reason)     REASON="${2:-}"; shift 2 ;;
     --)           shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -110,6 +131,85 @@ done
 
 norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
 
+if [ "$ARTREAD" -eq 1 ]; then
+  [ "$WAIVE" -eq 0 ] || { echo "--artifact-read and --waive are different records; pick one" >&2; exit 2; }
+  [ $# -eq 0 ] || { echo "--artifact-read runs no command; drop the '-- <command>'" >&2; exit 2; }
+  [ -n "$PR" ] || { echo "--artifact-read needs --pr <number>" >&2; exit 2; }
+  [ "${#ARTIFACTS[@]}" -gt 0 ] || { echo "--artifact-read needs at least one --artifact <path>" >&2; exit 2; }
+  [ -d "$TREE" ] || { echo "--tree is not a directory: $TREE" >&2; exit 2; }
+  REASON_TRIM="$(printf '%s' "$REASON" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  [ "${#REASON_TRIM}" -ge 40 ] || {
+    echo "--artifact-read needs --reason of >= 40 characters saying what was read and what it showed (got ${#REASON_TRIM})" >&2
+    exit 2; }
+  if [ -n "$CLAIMED_BY" ] && [ "$(norm "$BY")" = "$(norm "$CLAIMED_BY")" ]; then
+    echo "[artifact-read] REFUSED: by == claimed-by. The claimant cannot read its own evidence as a second observation." >&2
+    exit 3
+  fi
+  case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
+  TREE="$(cd "$TREE" && pwd)"
+  if [ -n "${NOSTROMO_ARTIFACT_PR_JSON:-}" ]; then
+    PR_JSON="$(cat "$NOSTROMO_ARTIFACT_PR_JSON")" || { echo "cannot read NOSTROMO_ARTIFACT_PR_JSON" >&2; exit 2; }
+  else
+    PR_JSON="$(cd "$TREE" && gh pr view "$PR" --json state,files,mergeCommit 2>&1)" || {
+      echo "gh pr view $PR failed in $TREE: $PR_JSON" >&2; exit 2; }
+  fi
+  mkdir -p "$(dirname "$LOG")"
+  python3 - "$LOG" "$CLAIM_REF" "$BY" "$CLAIMED_BY" "$REASON_TRIM" "$PR" "$TREE" "$PR_JSON" \
+      "${NOSTROMO_EVIDENCE_PATH_RE:-^(reports/|docs/deployment-evidence/)|/evidence/}" "${ARTIFACTS[@]}" <<'PY'
+import datetime, hashlib, json, re, subprocess, sys
+log, ref, by, claimed_by, reason, pr, tree, pr_json, ev_re = sys.argv[1:10]
+wanted = sys.argv[10:]
+try:
+    info = json.loads(pr_json)
+except Exception as e:
+    sys.exit(print(f"[artifact-read] cannot parse the PR data: {e}", file=sys.stderr) or 2)
+if str(info.get("state", "")).upper() != "MERGED":
+    print(f"[artifact-read] REFUSED: PR {pr} is {info.get('state')!r}, not MERGED.", file=sys.stderr)
+    sys.exit(2)
+merge = (info.get("mergeCommit") or {}).get("oid") or ""
+files = [f.get("path", "") for f in info.get("files") or []]
+if not merge or not files:
+    print(f"[artifact-read] REFUSED: PR {pr} has no merge commit or no files.", file=sys.stderr)
+    sys.exit(2)
+not_ev = [f for f in files if not re.search(ev_re, f)]
+if not_ev:
+    print(f"[artifact-read] REFUSED: PR {pr} is not evidence-only; it changed {len(not_ev)} "
+          f"non-evidence file(s), e.g. {not_ev[:3]}. Re-run its claim, or waive it.", file=sys.stderr)
+    sys.exit(2)
+arts = []
+for path in wanted:
+    if path not in files:
+        print(f"[artifact-read] REFUSED: {path} is not one of PR {pr}'s files.", file=sys.stderr)
+        sys.exit(2)
+    got = subprocess.run(["git", "-C", tree, "show", f"{merge}:{path}"], capture_output=True)
+    if got.returncode != 0:
+        print(f"[artifact-read] cannot read {path} at {merge[:12]} in {tree} (fetch it first): "
+              f"{got.stderr.decode(errors='replace').strip()[:200]}", file=sys.stderr)
+        sys.exit(2)
+    arts.append({"path": path, "sha256": hashlib.sha256(got.stdout).hexdigest(), "bytes": len(got.stdout)})
+row = {
+    "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "claim_ref": ref,
+    "artifact_read": True,
+    "evidence_only": True,
+    "pr": pr,
+    "merge_commit": merge,
+    "clone": tree,
+    "artifacts": arts,
+    "reason": reason,
+    "by": by,
+    "claimed_by": claimed_by or None,
+    "exit_code": None,
+    "proves": "that the XO read these committed evidence files at the merge commit (hashes recorded). "
+              "It is NOT a re-run: the measurement they record happened once and is not repeated.",
+    "written_by": "bin/nostromo-rerun-receipt.sh",
+}
+with open(log, "a") as fh:
+    fh.write(json.dumps(row) + "\n")
+print(f"[artifact-read] claim={ref} by={by} PR {pr} @ {merge[:12]}: {len(arts)} artifact(s) read -> {log}")
+PY
+  exit $?
+fi
 if [ "$WAIVE" -eq 1 ]; then
   [ $# -eq 0 ] || { echo "--waive runs no command; drop the '-- <command>'" >&2; exit 2; }
   REASON_TRIM="$(printf '%s' "$REASON" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
@@ -152,6 +252,17 @@ case "$EXPECT" in green|red) ;; *) echo "--expect must be green|red" >&2; exit 2
 case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
 TREE="$(cd "$TREE" && pwd)"
 now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+
+# paneld31b:K2: a pipe inside `bash -c` without pipefail reports the LAST command's status.
+case "${1:-}" in
+  bash|sh|zsh|/bin/bash|/bin/sh|/usr/bin/bash)
+    if [ "${2:-}" = "-c" ] && printf '%s' "${3:-}" | grep -Eq '(^|[^|])[|]([^|]|$)' \
+       && ! printf '%s' "${3:-}" | grep -q 'pipefail'; then
+      echo "REFUSED: the command pipes inside '${1} -c' without 'set -o pipefail', so the exit code" \
+           "recorded would be the last command's, not the check's. Add 'set -o pipefail;' at the start." >&2
+      exit 2
+    fi ;;
+esac
 
 # INDEPENDENCE IS DECIDED BEFORE THE RUN, so a self-re-run cannot be relabelled afterwards.
 INDEPENDENCE="reproduced"

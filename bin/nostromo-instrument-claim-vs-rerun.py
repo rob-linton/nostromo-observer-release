@@ -685,6 +685,11 @@ def _receipt_quality(r: dict, code) -> str:
     # an expired, uncorroborated claim from being reported, and is listed on its own line.
     if r.get("waived") is True:
         return "waived"
+    # An ARTIFACT-READ (the approved method's part (c), panel41f9:C9): the XO read the committed
+    # evidence of a MERGED, EVIDENCE-ONLY PR at its merge commit. Never a re-run; listed on its
+    # own ARTIFACT-READ line. The wrapper refuses to write one for a PR that changed code.
+    if r.get("artifact_read") is True:
+        return "artifact_read" if (r.get("evidence_only") is True and r.get("artifacts")) else "unusable"
     if str(r.get("independence", "")).strip().lower() == "self" or _oracle_problem(r):
         return "unusable"
     # A RED-HALF receipt (`--expect red`, panel wf_16fc904b-e18 K6) re-ran the test on the
@@ -1677,6 +1682,10 @@ def main() -> None:
     # 2026-09-23 (panel wf_aba10f2a-2e0 L2F1).
     green = [r for r in receipts if r["quality"] == "green" and r["refs"]]
     waivers = [r for r in receipts if r["quality"] == "waived" and r["refs"]]
+    art_reads = [r for r in receipts if r["quality"] == "artifact_read" and r["refs"]]
+    # A measured green-expected re-run that FAILED. A waiver over such a claim hides a refutation,
+    # so it is labelled REFUTED on its WAIVED line and counted (panel41f9:C5).
+    negatives = [r for r in receipts if r["quality"] == "negative" and r["refs"]]
 
     # ---- the check ------------------------------------------------------
     findings = []
@@ -1686,6 +1695,7 @@ def main() -> None:
     count_mismatches = []   # C3: receipts whose re-run printed a different pass count
     uncovered_roots = []    # C2 (panelwfda50): receipts whose tree missed code the PR changed
     waived = []             # C2: claims an explicit waiver covers (never a re-run)
+    artifact_read = []      # part (c): evidence-only claims the XO read the artifacts of
     n_expired_findings = 0
     for c in claims:
         if c.get("ci_ok"):
@@ -1701,10 +1711,20 @@ def main() -> None:
         need = _claim_kinds(c)
         if ok:
             continue
+        ar = _waiver_for(c, art_reads)
+        if ar is not None:
+            artifact_read.append({"claim": c["label"], "claim_ts": c["ts"], "by": ar.get("by"),
+                                  "read_at": ar["raw"].get("ts"), "pr": ar["raw"].get("pr"),
+                                  "merge": str(ar["raw"].get("merge_commit") or "")[:12],
+                                  "n": len(ar["raw"].get("artifacts") or []),
+                                  "reason": str(ar["raw"].get("reason") or "")[:160]})
+            continue
         w = _waiver_for(c, waivers)
         if w is not None:
+            refuted = any(any(_ref_match(rr, c["refs"]) for rr in n["refs"]) for n in negatives)
             waived.append({"claim": c["label"], "claim_ts": c["ts"], "by": w.get("by"),
                            "waived_at": w["raw"].get("ts"), "expired": c["expired"],
+                           "refuted": refuted,
                            "reason": str(w["raw"].get("reason") or "")[:160]})
             continue
         if c.get("rollup_unknown") and _late_ci_ok(c):
@@ -1741,8 +1761,15 @@ def main() -> None:
     # verdict below included), so a claim that was waived rather than re-run, or a re-run that
     # contradicted the claim's own count, is never hidden behind the verdict.
     for x in waived:
-        print(f"    WAIVED {x['claim']} (claimed {x['claim_ts']}{', expired' if x['expired'] else ''}) "
-              f"by={x['by']} at {x['waived_at']} — NOT re-run :: {x['reason']}")
+        tag = "WAIVED-REFUTED" if x["refuted"] else "WAIVED"
+        why = (" — a measured re-run of this claim FAILED; the claim is refuted, not corroborated"
+               if x["refuted"] else " — NOT re-run")
+        print(f"    {tag} {x['claim']} (claimed {x['claim_ts']}{', expired' if x['expired'] else ''}) "
+              f"by={x['by']} at {x['waived_at']}{why} :: {x['reason']}")
+    for x in artifact_read:
+        print(f"    ARTIFACT-READ {x['claim']} (claimed {x['claim_ts']}) by={x['by']} at {x['read_at']}: "
+              f"{x['n']} evidence file(s) of evidence-only PR {x['pr']} read at {x['merge']} — NOT a re-run "
+              f":: {x['reason']}")
     _seen_ur = set()
     for u in uncovered_roots:
         k = (u["claim"], u["tree"])
@@ -1772,7 +1799,8 @@ def main() -> None:
             slug=SLUG,
             reason=(f"0 green claims in the last {window_h}h of {claim_log.name} or in merged PRs; "
                     f"{len(claims)} older claim(s) in the {lookback_d}d look-back are all corroborated, "
-                    f"waived ({len(waived)}) or CI-covered — nothing to corroborate")[:200],
+                    f"waived ({len(waived)}, {sum(1 for x in waived if x['refuted'])} refuted), "
+                    f"artifact-read ({len(artifact_read)}) or CI-covered — nothing to corroborate")[:200],
             inputs=[claim_log, rerun_path],
         )
 
@@ -1890,7 +1918,10 @@ def main() -> None:
     if n_expired_findings:
         c2c3 += f", {n_expired_findings} EXPIRED-UNCORROBORATED"
     if waived:
-        c2c3 += f"; {len(waived)} WAIVED (not re-run)"
+        n_ref = sum(1 for x in waived if x["refuted"])
+        c2c3 += f"; {len(waived)} WAIVED (not re-run" + (f", {n_ref} REFUTED" if n_ref else "") + ")"
+    if artifact_read:
+        c2c3 += f"; {len(artifact_read)} ARTIFACT-READ (evidence-only, not re-run)"
     if count_mismatches:
         c2c3 += f"; {len(count_mismatches)} receipt(s) count-mismatch"
     detail = (

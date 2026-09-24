@@ -626,6 +626,68 @@ with tempfile.TemporaryDirectory() as _d:
           [(r.get("waived"), r.get("exit_code"), r.get("written_by")) for r in _rows],
           [(True, None, "bin/nostromo-rerun-receipt.sh")])
 
+
+# panel41f9:C5 — a waiver over a claim whose measured re-run FAILED is labelled REFUTED.
+_neg = _receipt("7501", "error: 3 failed", code=1, ts=_ago(hours=2))
+rc, out, fnd = _gate(_P30, [_neg], waive=[("7501", "xo", _WHY)])
+check("C5-REFUTED-RED a waiver over a failed re-run prints WAIVED-REFUTED", "WAIVED-REFUTED PR #7501" in out, True)
+check("C5-REFUTED-RED2 ...and the verdict counts it", "1 refuted" in out.lower(), True)
+rc, out, fnd = _gate(_P30, [], waive=[("7501", "xo", _WHY)])
+check("C5-REFUTED-GREEN a waiver with no failed re-run is a plain WAIVED line", ("WAIVED PR #7501" in out, "REFUTED" in out), (True, False))
+
+# part (c), panel41f9:C9 — an XO artifact-read of an evidence-only PR, written by the wrapper.
+_ART = dict(_receipt("7501"), artifact_read=True, evidence_only=True, exit_code=None, pr="7501",
+            merge_commit="7501abcdef0123", artifacts=[{"path": "reports/x.txt", "sha256": "0" * 64, "bytes": 3}],
+            reason="the XO read the committed run log and it shows the stated exit 0 for every arm")
+rc, out, fnd = _gate(_P30, [_ART])
+check("PARTC-GREEN an artifact-read covers an evidence-only claim (rest, rc 2)", rc, 2)
+check("PARTC-GREEN2 ...and is printed on its own ARTIFACT-READ line", "ARTIFACT-READ PR #7501" in out, True)
+rc, out, fnd = _gate(_P30, [dict(_ART, evidence_only=False)])
+check("PARTC-RED an artifact-read not marked evidence-only does not count (rc 1)", rc, 1)
+rc, out, fnd = _gate(_P30, [dict(_ART, artifacts=[])])
+check("PARTC-RED2 an artifact-read that read no file does not count (rc 1)", rc, 1)
+rc, out, fnd = _gate(_P30, [dict(_ART, by="w1")])
+check("PARTC-RED3 with the claimant unknown, a lane's artifact-read does not count (rc 1)", rc, 1)
+
+# The wrapper's artifact-read mode and the pipefail guard (paneld31b:K2).
+with tempfile.TemporaryDirectory() as _d:
+    _d = pathlib.Path(_d)
+    _repo = _d / "repo"
+    _repo.mkdir()
+    _g = lambda *a: _sp.run(["git", "-C", str(_repo), *a], capture_output=True, text=True)
+    _g("init", "-q"); _g("config", "user.email", "t@t"); _g("config", "user.name", "t")
+    (_repo / "reports").mkdir(); (_repo / "reports" / "run.txt").write_text("arm1 exit 0\n")
+    (_repo / "src.sh").write_text("echo hi\n")
+    _g("add", "-A"); _g("commit", "-qm", "c")
+    _oid = _g("rev-parse", "HEAD").stdout.strip()
+    _log = str(_d / "r.jsonl")
+    def _ar(files, *extra, state="MERGED"):
+        pj = _d / "pr.json"
+        pj.write_text(_json.dumps({"state": state, "mergeCommit": {"oid": _oid},
+                                   "files": [{"path": f} for f in files]}))
+        env = dict(_os.environ, NOSTROMO_ARTIFACT_PR_JSON=str(pj))
+        return _sp.run(["bash", str(_WRAPPER), "--artifact-read", "--claim-ref", "#7501", "--by", "xo",
+                        "--pr", "7501", "--tree", str(_repo), "--log", _log, *extra],
+                       capture_output=True, text=True, env=env).returncode
+    _R = ("--reason", _WHY)
+    check("W-ART a code-changing PR is refused (rc 2)", _ar(["reports/run.txt", "src.sh"], "--artifact", "reports/run.txt", *_R), 2)
+    check("W-ART an open PR is refused (rc 2)", _ar(["reports/run.txt"], "--artifact", "reports/run.txt", *_R, state="OPEN"), 2)
+    check("W-ART an artifact outside the PR's files is refused (rc 2)", _ar(["reports/run.txt"], "--artifact", "src.sh", *_R), 2)
+    check("W-ART a short reason is refused (rc 2)", _ar(["reports/run.txt"], "--artifact", "reports/run.txt", "--reason", "short"), 2)
+    check("W-ART a valid evidence-only read is written (rc 0)", _ar(["reports/run.txt"], "--artifact", "reports/run.txt", *_R), 0)
+    _rows = [_json.loads(x) for x in pathlib.Path(_log).read_text().splitlines() if x.strip()]
+    import hashlib as _h
+    check("W-ART one row: artifact_read, evidence_only, the file's real sha256",
+          [(r.get("artifact_read"), r.get("evidence_only"), r["artifacts"][0]["sha256"]) for r in _rows],
+          [(True, True, _h.sha256(b"arm1 exit 0\n").hexdigest())])
+    _pf = lambda script: _sp.run(["bash", str(_WRAPPER), "--claim-ref", "#1", "--by", "xo", "--claimed-cmd", "false",
+                                  "--log", _log, "--", "bash", "-c", script], capture_output=True, text=True).returncode
+    check("W-K2-RED a pipe inside bash -c without pipefail is refused (rc 2)", _pf("false | tail -1"), 2)
+    check("W-K2-GREEN with pipefail it runs and records the check's own failure (rc 1)",
+          _pf("set -o pipefail; false | tail -1"), 1)
+    check("W-K2-GREEN2 '||' is not a pipe (rc 1 from false, not a refusal)", _pf("false || false"), 1)
+
+
 # C3 — a re-run whose output contradicts the claim's own count is not corroboration.
 _P209 = [_mpr(7601, "Gate: census 22/22", _ago(hours=1))]
 rc, out, fnd = _gate(_P209, [_receipt("7601", "== 21/21 passed == VERDICT=PASS")])
