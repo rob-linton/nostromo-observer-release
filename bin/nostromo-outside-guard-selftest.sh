@@ -27,6 +27,12 @@ fi
 #   S3 newest decision row fresh                     -> no SILENT line
 #   S4 no decision log at all                        -> no SILENT line
 #   S5 old decision rows, a fresh floor run          -> no SILENT line (a tick with no crew)
+#   A1 401 stop >= grace, a refresh-capable reserve  -> "DRY would swap the broker to local@x"
+#   A2 a borrowed reserve with MORE headroom          -> never chosen (it cannot refresh)
+#   A3 one critical escalation per 401 episode        -> filed once across two runs
+#   A4 every other account borrowed                   -> "NO refresh-capable account"
+#   A5 a 401 younger than the grace                   -> no AUTH line
+#   A6 a swap inside the cooldown                     -> "swap to local@x SKIPPED"
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -152,6 +158,35 @@ check S4 s4 absent "SILENT"
 mkdir -p "$F/s5/instruments"; printf '{"ts":"%s","close_or_block":"CLEAR"}\n' "$(date -d '-5 min' --iso-8601=seconds)" > "$F/s5/instruments/floor-history.jsonl"
 sil s5 90
 check S5 s5 absent "SILENT"
+
+# A1-A6 (panel222b:C0/K0): a revoked login (401 authentication_failed) swaps the broker to an
+# account that can refresh its own token, never to a borrowed one.
+au() {  # $1 case dir, $2 minutes ago of the 401, $3 borrowed-only (1/0)
+  mkdir -p "$F/$1"; ts="$(date -u -d "-$2 min" +%Y-%m-%dT%H:%M:%S.000Z)"
+  printf '{"type":"assistant","isApiErrorMessage":true,"error":"authentication_failed","timestamp":"%s","message":{"content":[{"type":"text","text":"Please run /login · API Error: 401 OAuth access token has been revoked"}]}}\n' "$ts" > "$F/$1/tx.jsonl"
+  printf '{"accounts":[{"email":"dead@x","state":"fresh","measured_age_min":1,"active":true}]}' > "$F/$1/usage.json"
+  if [ "$3" = 1 ]; then loc='"k-local":{"raw_oauth":{"accessToken":"a"}}'; else loc='"k-local":{"raw_oauth":{"accessToken":"a","refreshToken":"r"}}'; fi
+  printf '{"accounts":{"k-dead":{"raw_oauth":{"accessToken":"a"}},"k-borrowed":{"raw_oauth":{"accessToken":"a"}},%s}}' "$loc" > "$F/$1/vault.json"
+  printf '{"accounts":[{"account_key":"k-dead","email":"dead@x","is_active":true,"state":"fresh","auto_enabled":true,"five_hour":{"utilization":10}},{"account_key":"k-borrowed","email":"borrowed@x","is_active":false,"state":"fresh","auto_enabled":true,"five_hour":{"utilization":0}},{"account_key":"k-local","email":"local@x","is_active":false,"state":"fresh","auto_enabled":true,"five_hour":{"utilization":30}}]}' > "$F/$1/busage.json"
+}
+runa() {
+  NOSTROMO_USAGE_JSON_FILE="$F/$1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/$1" \
+    NOSTROMO_CONTROLLER_TRANSCRIPT="$F/$1/tx.jsonl" NOSTROMO_BROKER_USAGE_FILE="$F/$1/busage.json" \
+    NOSTROMO_GUARD_VAULT_FILE="$F/$1/vault.json" NOSTROMO_GUARD_DECISION_DIR="$F/$1/none" \
+    bash "$G" --dry-run >/dev/null 2>&1
+  echo $? > "$F/$1/rc"
+}
+au a1 20 0; runa a1
+check A1 a1 present "DRY would swap the broker to local@x (refresh-capable)"
+check A2 a1 absent "swap the broker to borrowed@x"
+runa a1
+n=$((n+1)); c=$(grep -c 'auth-stopped-' "$F/a1/escalations.jsonl" 2>/dev/null); if [ "$c" = 1 ] && grep -q '"severity": "critical"' "$F/a1/escalations.jsonl"; then echo "PASS A3 (one critical escalation per episode)"; else echo "FAIL A3 ($c escalations)"; fail=1; fi
+au a4 20 1; runa a4
+check A4 a4 present "NO refresh-capable account"
+au a5 1 0; runa a5
+check A5 a5 absent "auth-stopped"
+au a6 20 0; date +%s > "$F/a6/.outside-guard-last-authswap"; runa a6
+check A6 a6 present "swap to local@x SKIPPED"
 
 echo "selftest: $([ $fail = 0 ] && echo PASS || echo FAIL) ($n checks)"
 exit $fail

@@ -23,6 +23,7 @@ fi
 #      FROZEN_MIN (30) minutes, restart the broker in place (bin/nostromo-broker-restart-nobuild.sh),
 #      at most once per BOUNCE_COOLDOWN_MIN (60) minutes;
 #   3. resume a controller stopped by a usage limit once the broker's active account is usable
+#      (3b: on a revoked login, swap the broker to a refresh-capable account; panel222b:C0)
 #      (a rate_limit stop only; never a deliberate stop), at most once per 30 minutes;
 #   4. one log line per action to reports/orchestrator/outside-guard.log.
 # Each step has a timeout; the script always exits 0 so the timer never backs off.
@@ -139,6 +140,21 @@ RESUME_STAMP="$STATE_DIR/.outside-guard-last-resume"
 RESUME_GRACE_MIN="${NOSTROMO_GUARD_RESUME_GRACE_MIN:-10}"
 RESUME_COOLDOWN_MIN="${NOSTROMO_GUARD_RESUME_COOLDOWN_MIN:-30}"
 RESUME_VERIFY_MIN="${NOSTROMO_GUARD_RESUME_VERIFY_MIN:-4}"
+# 3b (panel222b:C0/K0, 2026-09-26). A revoked login. On 2026-09-25 the broker failed the fleet over
+# onto a BORROWED account (an access token lent by another host, no refresh token). At 15:00 local
+# that token was revoked: every crew turn and every controller fire answered "401 OAuth access token
+# has been revoked" for 17 h. This guard read the controller as "running" (it only knew rate_limit),
+# the broker's failover only moves on utilisation, and the sync tool that moves off a dying borrowed
+# login runs only inside /tick, which was dead. So when the controller's newest record is an
+# authentication_failed error at least AUTH_GRACE_MIN old: swap the broker to an account that can
+# refresh its own token (vault raw_oauth.refreshToken present; fresh, auto-enabled, not active; most
+# 5h headroom first), at most once per AUTH_COOLDOWN_MIN, and file ONE critical escalation plus a
+# desktop notification per episode. The broker writes the new login into the credentials file, so
+# the controller's next scheduled fire and every crew turn authenticate again.
+AUTH_GRACE_MIN="${NOSTROMO_GUARD_AUTH_GRACE_MIN:-3}"
+AUTH_COOLDOWN_MIN="${NOSTROMO_GUARD_AUTH_COOLDOWN_MIN:-30}"
+AUTH_STAMP="$STATE_DIR/.outside-guard-last-authswap"
+AUTH_EPISODE="$STATE_DIR/.outside-guard-last-auth-episode"
 BROKER="${OBSERVER_TERM_BROKER_URL:-http://127.0.0.1:8910}"
 TOKF="${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-$HOME/.observer-term}/token"
 if [ -n "${NOSTROMO_CONTROLLER_TRANSCRIPT:-}" ]; then tx="$NOSTROMO_CONTROLLER_TRANSCRIPT"
@@ -171,7 +187,7 @@ for f in glob.glob(os.path.join(os.environ["PROJ"], "*.jsonl")):
 print(best)
 ' 2>/dev/null)"
 fi
-stopped="$(TX="$tx" GRACE="$RESUME_GRACE_MIN" python3 -c '
+stopped="$(TX="$tx" GRACE="$RESUME_GRACE_MIN" AUTH_GRACE="$AUTH_GRACE_MIN" python3 -c '
 import datetime, json, os
 try:
     lines = open(os.environ.get("TX") or "", errors="ignore").read().splitlines()[-400:]
@@ -189,16 +205,79 @@ for l in reversed(lines):
     break
 if last is None:
     print("no-record"); raise SystemExit
-if not (last.get("type") == "assistant" and last.get("isApiErrorMessage") and last.get("error") == "rate_limit"):
+err = last.get("error") if (last.get("type") == "assistant" and last.get("isApiErrorMessage")) else None
+if err not in ("rate_limit", "authentication_failed"):
     print("running"); raise SystemExit
 try:
     t = datetime.datetime.fromisoformat(str(last.get("timestamp")).replace("Z", "+00:00"))
 except Exception:
     print("no-record"); raise SystemExit
 age = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() / 60
-print(("limit-stopped %.0f" if age >= float(os.environ["GRACE"]) else "limit-fresh %.0f") % age)
+if err == "authentication_failed":
+    # panel222b:C0: a revoked login (401) ends every fire with error=authentication_failed.
+    # The timestamp keys one episode, so the escalation is filed once per outage.
+    print(("auth-stopped %.0f %s" if age >= float(os.environ["AUTH_GRACE"]) else "auth-fresh %.0f %s") % (age, last.get("timestamp")))
+else:
+    print(("limit-stopped %.0f" if age >= float(os.environ["GRACE"]) else "limit-fresh %.0f") % age)
 ' 2>/dev/null)"
 case "${stopped:-no-record}" in
+  auth-stopped*)
+    set -- $stopped; aage="$2"; aep="$3"
+    if [ -n "${NOSTROMO_BROKER_USAGE_FILE:-}" ]; then busage="$(cat "$NOSTROMO_BROKER_USAGE_FILE" 2>/dev/null)"
+    else busage="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$TOKF" 2>/dev/null)" | timeout 10 curl -s --config - "$BROKER/usage" 2>/dev/null)"; fi
+    target="$(printf '%s' "$busage" | VAULT="${NOSTROMO_GUARD_VAULT_FILE:-${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-$HOME/.observer-term}/usage-accounts.json}" python3 -c '
+import json, os, sys
+try:
+    d = json.load(sys.stdin); v = json.load(open(os.environ["VAULT"])).get("accounts") or {}
+except Exception:
+    print("unmeasured"); raise SystemExit
+c = []
+for a in d.get("accounts") or []:
+    k = a.get("account_key")
+    if a.get("is_active") or a.get("state") != "fresh" or not a.get("auto_enabled", True):
+        continue
+    if not ((v.get(k) or {}).get("raw_oauth") or {}).get("refreshToken"):
+        continue  # a borrowed login cannot refresh; it is what died
+    c.append(((a.get("five_hour") or {}).get("utilization") or 0, k, a.get("email") or k))
+if not c:
+    print("none")
+else:
+    u, k, e = min(c); print("target %s %s %.0f" % (k, e, u))
+' 2>/dev/null)"
+    if [ "$(cat "$AUTH_EPISODE" 2>/dev/null)" != "$aep" ]; then
+      echo "$aep" > "$AUTH_EPISODE"
+      ESC="${NOSTROMO_GUARD_ESCALATIONS:-$STATE_DIR/escalations.jsonl}"
+      AGE="$aage" EP="$aep" TGT="${target:-unmeasured}" python3 -c '
+import datetime, json, os
+ts = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+print(json.dumps({"ts": ts, "pane_id": "ctrl", "label": "ctrl", "severity": "critical", "state": "open",
+  "id": "outside-guard:auth-stopped-" + os.environ["EP"],
+  "reason": "outage: the controller has answered every fire with a 401 authentication_failed for %s min (since %s): the active login is revoked or expired, and the crew on the same login are dead too. Guard swap decision: %s." % (os.environ["AGE"], os.environ["EP"], os.environ["TGT"])}))
+' >> "$ESC" 2>/dev/null
+      [ "$DRY" = 1 ] || notify-send "NOSTROMO" "Active Claude login rejected (401) for ${aage} min; fleet stopped. Guard: ${target:-unmeasured}" 2>/dev/null || true
+      log "controller: AUTH-STOPPED ${aage} min (401 authentication_failed since $aep); filed a critical escalation"
+    fi
+    now=$(date +%s); alast=0
+    [ -f "$AUTH_STAMP" ] && alast=$(cat "$AUTH_STAMP" 2>/dev/null || echo 0)
+    case "$alast" in ''|*[!0-9]*) alast=0 ;; esac
+    case "${target:-unmeasured}" in
+      target*)
+        set -- $target; tkey="$2"; temail="$3"
+        if [ $(( (now - alast) / 60 )) -lt "$AUTH_COOLDOWN_MIN" ]; then
+          log "controller: auth-stopped ${aage} min; swap to $temail SKIPPED (last swap $(( (now - alast) / 60 )) min ago, cooldown ${AUTH_COOLDOWN_MIN} min)"
+        elif [ "$DRY" = 1 ]; then
+          log "controller: auth-stopped ${aage} min; DRY would swap the broker to $temail (refresh-capable)"
+        else
+          echo "$now" > "$AUTH_STAMP"
+          code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(cat "$TOKF" 2>/dev/null)" \
+            | timeout 20 curl -s -o /dev/null -w '%{http_code}' --config - -X POST --data "{\"target_key\":\"$tkey\"}" "$BROKER/usage/swap" 2>/dev/null)"
+          log "controller: auth-stopped ${aage} min; swapped the broker to $temail (refresh-capable), http=${code:-none}"
+        fi ;;
+      none)
+        log "controller: auth-stopped ${aage} min; NO refresh-capable account to swap to (every other account is borrowed, stale, disabled or active); an operator /login is needed" ;;
+      *)
+        log "controller: auth-stopped ${aage} min; the broker usage or the vault could not be read; no swap" ;;
+    esac ;;
   limit-stopped*)
     acct="$(printf '%s' "$usage" | python3 -c '
 import json, sys
