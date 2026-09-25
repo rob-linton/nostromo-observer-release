@@ -273,6 +273,34 @@ if [ "$_shell_in_argv" = 1 ]; then
   fi
 fi
 
+# panelb181:C2: a shell command string reports the status of its LAST statement, so a check
+# followed by `; true`, or written `check || true`, records exit 0 for a check that failed (the
+# panel reproduced a green receipt whose own output tail showed the error). Refuse a final
+# statement that forces the status: `true`, `:`, `exit 0`, `echo`/`printf`, a leading `!`, or a
+# trailing `|| true|:|exit 0|echo|printf`. The rc-capture form (`...; exit $rc`) still passes, and
+# `|| rc=1` inside a loop is fine when the script ends with `exit $rc`. Known limit: a script that
+# ENDS on a loop (`done`) is not parsed; end it with `exit $rc`.
+if [ "$_shell_in_argv" = 1 ]; then
+  if ! python3 - "$*" <<'PY'
+import re, sys
+s = sys.argv[1]
+last = [p.strip() for p in re.split(r"[;\n]", s) if p.strip()]
+last = last[-1] if last else ""
+# a one-statement script still carries the shell invocation in front of it
+last = re.sub(r"^(env(\s+\w+=\S*)*\s+)?(\S*/)?(bash|sh|zsh|dash)(\s+-\S+)*\s+", "", last)
+forcer = r"(true|:|exit[ \t]+0|echo\b.*|printf\b.*)"
+bad = (re.fullmatch(forcer, last) or re.match(r"!\s", last)
+       or re.search(r"\|\|\s*" + forcer + r"\s*$", last))
+sys.exit(1 if bad else 0)
+PY
+  then
+    echo "REFUSED: the shell command's last statement forces the exit status (e.g. '; true', '|| true'," \
+         "'exit 0', 'echo', a leading '!'), so the receipt would not record the check's own exit code." \
+         "End the script with the check itself, or capture it: '...; rc=\$?; ...; exit \$rc'." >&2
+    exit 2
+  fi
+fi
+
 # INDEPENDENCE IS DECIDED BEFORE THE RUN, so a self-re-run cannot be relabelled afterwards.
 INDEPENDENCE="reproduced"
 if [ -n "$CLAIMED_BY" ] && [ "$(norm "$BY")" = "$(norm "$CLAIMED_BY")" ]; then
