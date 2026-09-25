@@ -1089,7 +1089,10 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 ///    at/over the threshold, pick the MOST-EMPTY eligible account still below
 ///    the threshold (lowest max utilization = most % free). As accounts fill
 ///    past the threshold they drop out, so successive swaps work up from
-///    most-empty to least-empty automatically.
+///    most-empty to least-empty automatically. A DEAD active login (NeedsLogin)
+///    is relieved whatever its last-known utilization, and if every eligible
+///    account is at/over the threshold the most-empty one below 100% is taken,
+///    because any live login beats a dead one.
 ///
 /// Across BOTH priorities, an account whose email is in `prefer_last_emails` is
 /// deprioritised: it is compared as a primary sort key so a non-preferred-last
@@ -1127,19 +1130,42 @@ fn select_swap_target<'a>(
         return Some(t);
     }
 
-    // 2. Relieve the active account only if it is at/over the threshold.
-    let active_util = results
-        .iter()
-        .find(|u| u.account_key == active_key)
+    // 2. Relieve the active account when it is at/over the threshold, OR when its
+    //    login is dead (NeedsLogin). A revoked active account keeps its last-known
+    //    utilization, so the threshold test alone never fires: on 2026-09-25 the
+    //    active login was revoked at 45% and the whole fleet sat on it for 16 h
+    //    while two fresh reserves were available (escalation panel7c9e:K0).
+    let active = results.iter().find(|u| u.account_key == active_key);
+    let active_dead = active.is_some_and(|a| a.state == UsageState::NeedsLogin);
+    let active_util = active
         .map(|a| max_util_over_windows(a, windows))
         .unwrap_or(0.0);
-    if active_util < threshold {
+    if !active_dead && active_util < threshold {
         return None;
     }
+    let below = pick_most_empty(results, &eligible, windows, prefer_last_emails, threshold);
+    if below.is_some() || !active_dead {
+        return below;
+    }
+    // Dead active login and every eligible reserve is at/over the threshold: any
+    // live login beats a dead one (operator 2026-09-24: include accounts even if
+    // they are over 90%). Only a fully capped (100%) reserve is skipped.
+    pick_most_empty(results, &eligible, windows, prefer_last_emails, 100.0)
+}
+
+/// The most-empty account among `results` that passes `eligible` and sits below
+/// `ceiling`; non-prefer-last accounts win over prefer-last ones.
+fn pick_most_empty<'a>(
+    results: &'a [AccountUsage],
+    eligible: &dyn Fn(&&AccountUsage) -> bool,
+    windows: &[String],
+    prefer_last_emails: &[String],
+    ceiling: f64,
+) -> Option<&'a AccountUsage> {
     results
         .iter()
-        .filter(eligible)
-        .filter(|u| max_util_over_windows(u, windows) < threshold)
+        .filter(|u| eligible(u))
+        .filter(|u| max_util_over_windows(u, windows) < ceiling)
         .min_by(|a, b| {
             is_prefer_last(a, prefer_last_emails)
                 .cmp(&is_prefer_last(b, prefer_last_emails))
