@@ -97,6 +97,11 @@ if not live or any(x is None for x in ages):
     print("unmeasured")
 elif all(x > lim for x in ages):
     print("frozen %s" % ",".join("%g" % x for x in ages))
+elif any(a.get("active") and a.get("measured_age_min") > lim for a in live):
+    # The ACTIVE account alone can freeze while the reserves keep refreshing (panelwf63a9:K2:
+    # 3 h 20 min on 2026-09-24). Failover reads only that account, so this is a freeze too.
+    act = [a.get("measured_age_min") for a in live if a.get("active")]
+    print("frozen active %s" % ",".join("%g" % x for x in act))
 else:
     print("ok")
 ' 2>/dev/null)"
