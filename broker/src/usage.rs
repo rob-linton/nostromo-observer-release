@@ -1660,6 +1660,57 @@ mod tests {
     }
 
     #[test]
+    fn dead_active_below_threshold_is_relieved() {
+        // The 2026-09-25 outage shape: the active login was revoked (NeedsLogin)
+        // at 45%, two fresh reserves were available, and the old code returned
+        // None for 16 h because 45 < 90 (escalation panel7c9e:K0).
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 45.0, 65.0, true, UsageState::NeedsLogin, true),
+            mk_acct("account_beta", 0.0, 60.0, false, UsageState::Fresh, true),
+            mk_acct("account_delta", 1.0, 66.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "account_beta");
+    }
+
+    #[test]
+    fn dead_active_takes_a_reserve_over_threshold_but_not_a_capped_one() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 10.0, 20.0, true, UsageState::NeedsLogin, true),
+            mk_acct("capped", 100.0, 100.0, false, UsageState::Fresh, true),
+            mk_acct("high", 20.0, 93.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "high");
+    }
+
+    #[test]
+    fn dead_active_with_no_live_reserve_does_not_swap() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 10.0, 20.0, true, UsageState::NeedsLogin, true),
+            mk_acct("dead2", 5.0, 5.0, false, UsageState::NeedsLogin, true),
+            mk_acct("capped", 100.0, 100.0, false, UsageState::Fresh, true),
+            mk_acct("off", 1.0, 1.0, false, UsageState::Fresh, false),
+        ];
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+    }
+
+    #[test]
+    fn healthy_active_never_falls_back_to_an_over_threshold_reserve() {
+        // The over-threshold fallback is for a DEAD active only: a live active
+        // over the threshold with every reserve also over it stays put.
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("high", 20.0, 93.0, false, UsageState::Fresh, true),
+        ];
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+    }
+
+    #[test]
     fn no_swap_when_active_healthy_and_no_fresh_weekly() {
         let w = vec!["five_hour".to_string(), "seven_day".to_string()];
         let results = vec![
