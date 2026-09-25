@@ -63,6 +63,13 @@ run d "{\"accounts\":[$(acct x fresh 45)]}"
 check D d present "bounce SKIPPED"
 run e '{"error":"could not read broker /usage","accounts":[]}'
 check E e present "could not measure"
+# panelwf63a9:K2: the ACTIVE account's reading is frozen while a reserve stays fresh.
+run f '{"accounts":[{"email":"a@x","state":"fresh","measured_age_min":45,"active":true},{"email":"r@x","state":"fresh","measured_age_min":1.1,"active":false}]}'
+check F1 f present "DRY would restart the broker"
+check F2 f present "frozen active 45"
+# ...and a stale RESERVE with a fresh active account is not a freeze.
+run g '{"accounts":[{"email":"a@x","state":"fresh","measured_age_min":1.1,"active":true},{"email":"r@x","state":"fresh","measured_age_min":45,"active":false}]}'
+check G g absent "restart the broker"
 
 # Controller resume (step 3). A usable active account, a limit-stopped transcript, a controller pane.
 tx() {  # $1 case dir, $2 minutes ago, $3 kind: limit|normal, $4 add a trailing system record (1/0)
