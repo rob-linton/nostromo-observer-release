@@ -880,6 +880,10 @@ check("K0 named: 'Kernel 5/5 PASS' is named by a re-run of the manifest's kernel
       m._cmd_named_in("bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel", "Kernel 5/5 PASS, docs only"), True)
 check("K0 named: ...but not when the body claims no kernel run",
       m._cmd_named_in("bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel", "12 tests passed"), False)
+check("K0 named: 'kernel x5 PASS' names the kernel gate set (#8249)",
+      m._cmd_named_in("bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel", "Manifest gates: kernel x5 PASS; test-build-train PASS"), True)
+check("K0 named: 'kernel x5' with no PASS does not name it",
+      m._cmd_named_in("bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel", "kernel x5 queued"), False)
 check("K0 kinds: the kernel re-run is a gates run",
       "gates" in m._receipt_kinds({"claimed_cmd": "bash bin/nostromo-rerun-manifest-gates.sh scripts/local-gates.tsv kernel"}), True)
 check("K0 named: cargo -p <crate> is named by the crate",

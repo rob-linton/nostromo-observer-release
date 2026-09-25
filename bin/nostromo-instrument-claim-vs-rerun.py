@@ -936,7 +936,8 @@ def _count_mismatch(c: dict, r: dict):
 # body: the whole command, or the file name of a script or path it runs.
 _UNNAMED_CMDS = []
 _KERNEL_CMD_RX = re.compile(r"local-gates\.tsv\s+kernel\b")
-_KERNEL_CLAIM_RX = re.compile(r"\bkernel(?:\s+gates)?\W{0,6}\d+\s*/\s*\d+|\ball\s+\d+\s+kernel\s+gates\b")
+_KERNEL_CLAIM_RX = re.compile(r"\bkernel(?:\s+gates)?\W{0,6}\d+\s*/\s*\d+|\ball\s+\d+\s+kernel\s+gates\b"
+                              r"|\bkernel(?:\s+gates)?\s+x\s*\d+\s+pass(?:ed)?\b")  # "kernel x5 PASS" (#8249)
 _SCRIPT_TOKEN_RX = re.compile(r"\.(?:sh|py|ps1|rs|dart|js|ts|mjs|rb|pl)$", re.I)
 
 
