@@ -341,7 +341,11 @@ rc, aged = run([a, b, id_close("out-a"), id_close("out-b")])
 check("T2: control - closing both by id clears the gate", not aged and rc == 0)
 rc, aged = run([a, b, id_close("outage")])
 check("T3: a post-cutoff close naming the shared reason closes NEITHER id-bearing row", {"out-a", "out-b"} <= aged and rc == 1)
-rc, aged = run([esc_at("outage", 30, label="fleet", severity="critical", id="old-a"), id_close("outage", ts=PRE_TS)])
+# Absolute filing time before PRE_TS: a relative "30 h ago" drifted past the fixed close time, so the
+# close came to predate its escalation and the case failed on the fixture, not the gate (tick0026).
+OLD_A = {**esc_at("outage", 0, label="fleet", severity="critical", id="old-a"),
+         "ts": datetime(2026, 9, 22, 12, 0, 0, tzinfo=timezone.utc).isoformat()}
+rc, aged = run([OLD_A, id_close("outage", ts=PRE_TS)])
 check("T4: history - a pre-cutoff reason close still closes an older id-bearing row", "old-a" not in aged)
 rc, aged = run([esc_at("xo_fault", 3, label="xo", severity="high", id="xf-1"),
                 esc_at("xo_fault", 0.1, label="xo", severity="high", id="xf-2", state="resolved",
@@ -529,8 +533,10 @@ rc, aged = run([esc_at("over_claim", 3, severity="med", id="c1s-med2"),
                          "superseded")])
 check("C1S-GREEN-2: med superseded into an open HIGHER tier (high) is honoured",
       "c1s-med2" not in aged and rc == 0)
-rc, aged = run([esc_at("over_claim", 30, severity="critical", id="c1s-hist"),
-                esc_at("over_claim", 30, severity="minor", id="c1s-histu"),
+# Absolute filing times before the 19:0x closes below (a relative "30 h ago" drifted past them; tick0026).
+_C1S_TS = datetime(2026, 9, 23, 12, 0, 0, tzinfo=timezone.utc).isoformat()
+rc, aged = run([{**esc_at("over_claim", 0, severity="critical", id="c1s-hist"), "ts": _C1S_TS},
+                {**esc_at("over_claim", 0, severity="minor", id="c1s-histu"), "ts": _C1S_TS},
                 {**c5_close("c1s-hist", "superseded by c1s-histu, which carries the same defect with fresher evidence",
                             "superseded"), "ts": "2026-09-24T19:00:00+00:00"},
                 {**c5_close("c1s-histu", WHY40, "stood_down"), "ts": "2026-09-24T19:05:00+00:00"}])
@@ -592,7 +598,9 @@ rc, aged = run([esc_at("over_claim", 3, severity="high", id="c0-high"),
 check("C0-266a-GREEN-1: control - a stood_down close of a HIGH non-question still closes it",
       "c0-high" not in aged and rc == 0)
 rc, aged = run([esc_at("over_claim", 3, severity="critical", id="c0-sup-old"),
-                esc_at("over_claim", 0.2, severity="minor", id="c0-sup-new"),
+                # Critical, not minor: since SUPERSEDE_SEVERITY_RULES_SINCE a critical may only be superseded
+                # into the same or a higher tier, which this case must respect to test what it names (tick0026).
+                esc_at("over_claim", 0.2, severity="critical", id="c0-sup-new"),
                 c5_close("c0-sup-old", "superseded by c0-sup-new, which re-files the defect with current evidence",
                          "superseded", hours_ago=MIN10)])
 check("C0-266a-GREEN-2: a critical can still be SUPERSEDED by a named escalation", "c0-sup-old" not in aged and rc == 0)
