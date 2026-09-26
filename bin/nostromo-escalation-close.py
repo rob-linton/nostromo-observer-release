@@ -117,6 +117,17 @@ def load(path):
     return rows
 
 
+_CLOSE_STATES = {"resolved", "superseded", "stood down", "cleared", "closed", "operator gated"}
+
+
+def _close_state_key(row):
+    """A row is a close only when its `state` is a close-class value; a finding
+    filed with `state: "open"` stays an escalation a superseded close can name
+    (escalation panelfbc0:U1)."""
+    v = " ".join(str(row.get("state") or "").lower().replace("_", " ").replace("-", " ").split())
+    return v in _CLOSE_STATES
+
+
 def is_closure(row):
     reason = str(row.get("reason") or "")
     return reason.startswith("resolved:") or str(row.get("label") or "").lower() == "resolution"
@@ -218,7 +229,7 @@ def main():
         # substring test would accept "c4" inside "c4b" and write a close the gate then refuses.
         own = {x.lower() for _, r in matches for x in identifiers(r)}
         others = {str(r.get("id") or r.get("reason") or "").strip().lower() for _, r in rows
-                  if not is_closure(r) and "state" not in r and "closes" not in r
+                  if not is_closure(r) and not _close_state_key(r) and "closes" not in r
                   and str(r.get("kind") or "").lower() != "resolution"} - {""}
         named = next((o for o in sorted(others) if o not in own and len(o) >= 3 and re.search(
             r"(?<![a-z0-9_\-:.])" + re.escape(o) + r"(?![a-z0-9_\-])", reason.lower())), "")

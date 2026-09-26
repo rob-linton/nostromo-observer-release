@@ -659,6 +659,27 @@ rc, aged = run([{"ts": "2026-09-23T20:00:00+00:00", "label": "xo", "id": "c0-his
 check("C0-HIST: a resolved close stamped before the C0 cutoff (10+ chars, 1 h after filing) still closes",
       "c0-hist" not in aged and rc == 0)
 
+# U1 (adversary panel wf_fbc01bf3-767, escalation panelfbc0:U1): a FINDING filed with `state: "open"`
+# is an escalation, not a close. A resolution-ish field on it must not self-close it, and a
+# superseded close must be able to name it as the escalation that replaces another.
+rc, aged = run([esc_at("u1_open_state", 3, label="xo", severity="critical", id="u1-open",
+                       state="open", resolution="operator to decide")], legacy=False)
+check("U1: a critical filed {state: open, resolution: ...} 3 h ago still ages (no born-resolved bypass)",
+      "u1-open" in aged and rc == 1)
+rc, aged = run([esc_at("u1_open_plain", 3, label="xo", severity="critical", id="u1-plain", state="open")],
+               legacy=False)
+check("U1: a critical filed {state: open} 3 h ago ages", "u1-plain" in aged and rc == 1)
+with tempfile.TemporaryDirectory() as d:
+    pu = pathlib.Path(d) / "escalations.jsonl"
+    pu.write_text("".join(json.dumps(r) + "\n" for r in (
+        esc_at("u1_target", 3, label="xo", severity="critical", id="u1-target", state="open"),
+        esc_at("u1_dup", 1, label="xo", severity="critical", id="u1-dup", state="open"))))
+    r = subprocess.run([sys.executable, str(CLOSE), "--file", str(pu), "--match", "u1-dup", "--state",
+                        "superseded", "--reason", "same condition as u1-target, which stays open and tracks it"],
+                       capture_output=True, text=True)
+    check("U1: close CLI lets a superseded close name an escalation filed with state: open",
+          r.returncode == 0 and '"closes"' in pu.read_text())
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

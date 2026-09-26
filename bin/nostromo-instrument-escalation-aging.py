@@ -284,6 +284,18 @@ RESOLUTION_DISPOSITIONS = {
 }
 
 
+def _close_state_key(row) -> bool:
+    """Does the row carry a CLOSE-CLASS `state` value?
+
+    Only such a value makes a row a close. A finding filed with `state: "open"` (the adversary
+    panel's own shape) is an escalation, not a close: treating any `state` key as a closure let a
+    finding written `{state: open, resolution: ...}` self-close as born-resolved and skip the
+    critical rules (adversary panel wf_fbc01bf3-767 U1, escalation panelfbc0:U1)."""
+    if not isinstance(row, dict):
+        return False
+    return _norm(_s_get(row, "state")) in RESOLUTION_DISPOSITIONS
+
+
 def _resolution_ref_target(row) -> str:
     """The escalation closed by a `kind:"resolution"` disposition row, or '' when the row is not
     that shape or not a genuine close. Requires a close-class `disposition` (or `state`) AND a
@@ -327,7 +339,7 @@ def _close_shaped(row) -> bool:
         return False
     return (_s_get(row, "label").lower() == "resolution"
             or _s_get(row, "reason").lower().startswith("resolved:")
-            or "closes" in row or "state" in row
+            or "closes" in row or _close_state_key(row)
             or _norm(_s_get(row, "kind")) == "resolution")
 
 
@@ -358,7 +370,7 @@ def _why_text(row, field_asserted: bool = False) -> str:
     """The reason a close gives, as closure_reason_ok reads it: `close_reason` for the explicit
     (`state`/`closes`) shape, else the longest of close_reason / evidence / note / why — plus, for
     a close asserted by a resolution FIELD, that field's own value."""
-    if not field_asserted and ("state" in row or "closes" in row):
+    if not field_asserted and (_close_state_key(row) or "closes" in row):
         return _s_get(row, "close_reason").strip()
     parts = [_s_get(row, k).strip() for k in ("close_reason", "evidence", "note", "why")]
     if field_asserted:
@@ -994,7 +1006,7 @@ def analyze(path: pathlib.Path):
             # was absorbed and never aged, defeating CLOSE-OR-BLOCK). Such a finding
             # must be closed by a SEPARATE later closure record (rule 2 below).
             _is_closure_record = (
-                "closes" in row or "state" in row
+                "closes" in row or _close_state_key(row)
                 or _norm(_s_get(row, "label")) == "resolution"
                 or _norm(_s_get(row, "reason")).startswith("resolved")
             )
