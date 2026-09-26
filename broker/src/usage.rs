@@ -1075,8 +1075,10 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 }
 
 /// Pick the auto-swap target for the current snapshot, or `None` for "no swap".
-/// Eligible = not the active account, not NeedsLogin (dead token), and not
-/// operator-DISABLED (`auto_enabled`). Two priorities:
+/// Eligible = not the active account, not NeedsLogin (dead token), not Error
+/// (its last call failed), and not operator-DISABLED (`auto_enabled`). The
+/// caller also drops every account that cannot refresh its own token (see
+/// `auto_swap_candidates`). Two priorities:
 ///
 /// 1. **PRIME a freshly-reset account.** If any eligible account has its WEEKLY
 ///    (7d) window at 0%, swap to it IMMEDIATELY — even while the active account
@@ -1103,7 +1105,10 @@ fn select_swap_target<'a>(
     prefer_last_emails: &[String],
 ) -> Option<&'a AccountUsage> {
     let eligible = |u: &&AccountUsage| {
-        u.account_key != active_key && u.state != UsageState::NeedsLogin && u.auto_enabled
+        u.account_key != active_key
+            && u.state != UsageState::NeedsLogin
+            && u.state != UsageState::Error
+            && u.auto_enabled
     };
 
     // 1. Prime any freshly-reset (0% weekly) account, regardless of the active
@@ -1160,13 +1165,50 @@ fn is_prefer_last(u: &AccountUsage, prefer_last_emails: &[String]) -> bool {
         .is_some_and(|e| prefer_last_emails.iter().any(|p| p.eq_ignore_ascii_case(e)))
 }
 
+/// The accounts automatic failover may move the fleet onto: the active account
+/// (so the relieve check can read its utilization) plus every account whose
+/// vault entry holds a refresh token.
+///
+/// An account without one — an access token lent by another host through
+/// `sync-claude-accounts` — works only until that token expires, and the broker
+/// cannot renew it. On 2026-09-25 auto-failover moved the whole fleet onto such
+/// an account; its token then expired and every pane sat on 401 for 17 h
+/// (escalation panel222b:K0). A manual `/usage/swap` still reaches any account.
+fn auto_swap_candidates(
+    results: &[AccountUsage],
+    active_key: &str,
+    refresh_capable: &std::collections::HashSet<String>,
+) -> Vec<AccountUsage> {
+    results
+        .iter()
+        .filter(|u| u.account_key == active_key || refresh_capable.contains(&u.account_key))
+        .cloned()
+        .collect()
+}
+
+/// The vault accounts holding a non-empty refresh token.
+fn refresh_capable_keys(
+    accounts: &BTreeMap<String, VaultEntry>,
+) -> std::collections::HashSet<String> {
+    accounts
+        .iter()
+        .filter(|(_, e)| e.refresh_token().is_some_and(|t| !t.is_empty()))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 /// Evaluate the failover trigger. In manual mode we only surface a suggestion
 /// (via the log); in auto mode we perform the swap (cooldown-gated).
 async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Option<&str>) {
     let cfg = &state.usage_config;
     let Some(active_key) = active_key else { return };
+    let refresh_capable = {
+        let vault = state.usage_vault.lock().await;
+        refresh_capable_keys(&vault.accounts)
+    };
+    let candidates = auto_swap_candidates(results, active_key, &refresh_capable);
     let Some(target) = select_swap_target(
-        results,
+        &candidates,
         active_key,
         cfg.swap_threshold_pct,
         &cfg.swap_windows,
@@ -1640,6 +1682,63 @@ mod tests {
             updated_at_ms: 0,
             state: st,
         }
+    }
+
+    #[test]
+    fn auto_failover_skips_accounts_without_a_refresh_token() {
+        // panel222b:K0: a borrowed account (access token only) must never be an
+        // automatic target, even when it is the most empty or freshly reset.
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let own = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a", "refreshToken": "r"}),
+            ..Default::default()
+        };
+        let lent = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a"}),
+            ..Default::default()
+        };
+        let blank = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a", "refreshToken": ""}),
+            ..Default::default()
+        };
+        let mut vault = BTreeMap::new();
+        vault.insert("active".to_string(), own.clone());
+        vault.insert("own".to_string(), own);
+        vault.insert("lent".to_string(), lent);
+        vault.insert("blank".to_string(), blank);
+        let rc = refresh_capable_keys(&vault);
+        assert!(rc.contains("own") && rc.contains("active"));
+        assert!(!rc.contains("lent") && !rc.contains("blank"));
+
+        let results = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("lent", 0.0, 0.0, false, UsageState::Fresh, true),
+            mk_acct("blank", 1.0, 1.0, false, UsageState::Fresh, true),
+            mk_acct("own", 40.0, 40.0, false, UsageState::Fresh, true),
+        ];
+        // Unfiltered, the borrowed 0%-weekly account wins (the 09-25 failure).
+        let raw = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(raw.account_key, "lent");
+        let c = auto_swap_candidates(&results, "active", &rc);
+        let t = select_swap_target(&c, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "own");
+
+        // With only borrowed reserves there is no automatic target at all.
+        let only = vec![results[0].clone(), results[1].clone(), results[2].clone()];
+        let c2 = auto_swap_candidates(&only, "active", &rc);
+        assert!(select_swap_target(&c2, "active", 90.0, &w, &[]).is_none());
+    }
+
+    #[test]
+    fn auto_failover_skips_an_account_whose_last_call_errored() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("errored", 5.0, 0.0, false, UsageState::Error, true),
+            mk_acct("ok", 50.0, 50.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "ok");
     }
 
     #[test]
