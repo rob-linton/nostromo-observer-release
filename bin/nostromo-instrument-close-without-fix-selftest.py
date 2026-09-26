@@ -894,6 +894,14 @@ if hasattr(_i8, "_lookup_pr"):
 else:
     check("LOOKUP-REST: the gate has a REST-first _lookup_pr", False, "no _lookup_pr (pre-change gate)")
 
+# panelfbc0:U2: paraphrased fix claims are fix claims (they used to pass as decision closes).
+for _p in ("The meter now carries the six workflows", "39 lines were moved into the archive",
+           "verify is capped at 1 agent", "the status now says DoD-6 is met"):
+    check(f"U2-RED paraphrase is a fix claim: {_p!r}", _i8._has_marker(_p, _i8.FIX_MARKERS))
+check("U2-GREEN a pure decision close is not a fix claim",
+      not _i8._has_marker("Decision close, no code delta asserted: deferred to the operator (OD-10).",
+                          _i8.FIX_MARKERS))
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
