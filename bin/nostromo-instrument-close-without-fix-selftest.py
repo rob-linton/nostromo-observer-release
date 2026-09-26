@@ -757,6 +757,21 @@ C1_PRS.update({
     "7802": dict(pr(), title="fix(harness): link closes to escalations (c1-pr-link)", body="adds the rule"),
     "7803": dict(pr(), title="fix(harness): tighten the window", body="Closes escalation c1-pr-body."),
     "7804": dict(pr(merged="2026-09-23T20:30:00+00:00"), title="unrelated", body="unrelated"),
+    # panele7d7:C0 — the link must be in the text the PR had when it merged.
+    "7805": dict(pr(), title="fix(harness): tidy", body="Fixes c1-edit-late.",
+                 edits=[{"at": ago(minutes=5), "body": "Fixes c1-edit-late."},
+                        {"at": ago(days=1), "body": "the original body"}]),
+    "7806": dict(pr(), title="fix(harness): tidy", body="Fixes c1-edit-early. Later note.",
+                 edits=[{"at": ago(minutes=5), "body": "Fixes c1-edit-early. Later note."},
+                        {"at": ago(days=1), "body": "Fixes c1-edit-early."}]),
+    "7807": dict(pr(), title="fix(harness): tidy (c1-rename-late)", body="adds the rule",
+                 renames=[{"at": ago(minutes=5), "from": "fix(harness): tidy",
+                           "to": "fix(harness): tidy (c1-rename-late)"}]),
+    "7808": dict(pr(), title="fix(harness): c1-rename-early, reworded", body="adds the rule",
+                 renames=[{"at": ago(minutes=5), "from": "fix(harness): c1-rename-early",
+                           "to": "fix(harness): c1-rename-early, reworded"}]),
+    "7809": dict(pr(), title="fix(harness): tidy (c1-hist-blind)", body="adds the rule",
+                 edit_history_failed=True),
 })
 
 
@@ -791,6 +806,23 @@ check("C1-GREEN-2: an in-window PR whose TITLE names the escalation id backs it"
 ok, rc, v = c1("c1-pr-body", [esc_id("c1-pr-body"), close("c1-pr-body", "fixed by #7803, merged on main")])
 check("C1-GREEN-3: an in-window PR whose BODY names the escalation id backs it",
       not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+# panele7d7:C0: text edited into a PR after its merge does not link it.
+ok, rc, v = c1("c1-edit-late", [esc_id("c1-edit-late"), close("c1-edit-late", "fixed by #7805, merged on main")])
+check("C0-RED-1: a PR whose body names the escalation only in an edit made AFTER the merge does NOT "
+      "back it (pr-linked-after-merge)",
+      ok and ("c1-edit-late", "pr-linked-after-merge") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-edit-early", [esc_id("c1-edit-early"), close("c1-edit-early", "fixed by #7806, merged on main")])
+check("C0-GREEN-1: a PR whose body named the escalation before the merge still backs it, even when "
+      "the body was edited again afterwards", not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-rename-late", [esc_id("c1-rename-late"), close("c1-rename-late", "fixed by #7807, merged on main")])
+check("C0-RED-2: a PR retitled AFTER the merge to name the escalation does NOT back it",
+      ok and ("c1-rename-late", "pr-linked-after-merge") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-rename-early", [esc_id("c1-rename-early"), close("c1-rename-early", "fixed by #7808, merged on main")])
+check("C0-GREEN-2: a PR whose title named the escalation at merge still backs it after a later rename",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-hist-blind", [esc_id("c1-hist-blind"), close("c1-hist-blind", "fixed by #7809, merged on main")])
+check("C0-RED-3: an unreadable edit history is CANNOT-SEE, never a backing (pr-edit-history-unreadable)",
+      ok and ("c1-hist-blind", "pr-edit-history-unreadable") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
 # SHAs: the commit's own message must name the escalation.
 ok, rc, v = c1("c1-sha", [esc_id("c1-sha"), close("c1-sha", f"fixed in commit {SHA_UNLINKED[:10]}")])
 check("C1-RED-3: an in-window commit whose message does not name the escalation does NOT back it "
