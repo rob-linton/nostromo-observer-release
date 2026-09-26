@@ -716,7 +716,14 @@ def _oracle_problem(r: dict) -> str:
         return "unstated"
     if claimed not in str(r.get("cmd") or "") or r.get("oracle_mismatch") is True:
         return "mismatch"
+    # panel4e9b:C6 (1): `cargo test ... --no-run` compiles the tests and runs none, yet contains the
+    # claimed `cargo test ...` text and exits 0. A compile-only re-run is no verdict on a test claim.
+    if _NO_RUN_RX.search(str(r.get("cmd") or "")) and not _NO_RUN_RX.search(claimed):
+        return "no-run"
     return ""
+
+
+_NO_RUN_RX = re.compile(r"(?:^|\s)--no-run(?=\s|$|[;&|)])")
 
 
 # The check KINDS a receipt's re-run actually performed, read from the command it states it
@@ -1007,6 +1014,49 @@ def _tool_run_on_diff(claimed_cmd: str, c: dict) -> bool:
     return bool(changed) and all(pth.lstrip("./") in changed for pth in paths)
 
 
+_HEAD_MISMATCHES = []
+
+
+def _head_problem(c: dict, raw: dict) -> str:
+    """'' when the receipt ran on a tree that contains the PR's code, else why not
+    (panel4e9b:C6 (3): a receipt's head_sha was never compared with the claim, so a re-run at an
+    unrelated HEAD discharged it). Applies to PR claims only. The receipt's head must be the PR's
+    head commit or its merge commit, or descend from one of them. A squash merge does not descend
+    from the PR head, which is why the merge commit is accepted too.
+
+    Fails CLOSED once the repo has a local clone configured (floor-config): a receipt with no
+    head_sha, or heads that clone cannot resolve, does not discharge a PR claim. With no clone
+    configured (the hermetic self-test fixtures) there is nothing to compare against."""
+    if c.get("number") is None:
+        return ""
+    bases = [str(x).strip().lower() for x in (c.get("merge_sha"), c.get("head_sha")) if x]
+    if not bases:
+        return ""   # the claim carries no commit to compare against (old fetch shape)
+    d = _repo_dirs().get(str(c.get("repo") or EXEC_REPO).lower())
+    if not d:
+        return ""   # no local clone of this repo is configured (hermetic fixtures): cannot compare
+    rh = str(raw.get("head_sha") or "").strip().lower()
+    if not rh:
+        return "no-head: the receipt records no head_sha"
+    unknown = 0
+    for b in bases:
+        if rh.startswith(b[:9]) or b.startswith(rh):
+            return ""
+        try:
+            p = subprocess.run(["git", "-C", d, "merge-base", "--is-ancestor", b, rh],
+                               capture_output=True, text=True, timeout=30)
+        except Exception:
+            unknown += 1
+            continue
+        if p.returncode == 0:
+            return ""
+        if p.returncode != 1:
+            unknown += 1
+    if unknown == len(bases):
+        return f"unverifiable: {d} cannot resolve head {rh[:9]} or the PR commits"
+    return f"wrong-head: the re-run ran at {rh[:9]}, which contains neither the PR head nor its merge commit"
+
+
 def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, count_mismatches=None,
                uncovered_roots=None):
     """Does the set of GREEN measured receipts clear claim `c`? -> (ok, kinds_covered).
@@ -1057,6 +1107,12 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
             if count_mismatches is not None:
                 count_mismatches.append({"claim": c["label"], "claimed": mm[0], "rerun": mm[1],
                                          "by": r.get("by"), "ts": (r.get("raw") or {}).get("ts")})
+            continue
+        # panel4e9b:C6 (3): the re-run must have run on a tree that contains the PR's code.
+        hp = _head_problem(c, r.get("raw") or {})
+        if hp:
+            _HEAD_MISMATCHES.append({"claim": c["label"], "why": hp, "by": r.get("by"),
+                                     "ts": (r.get("raw") or {}).get("ts")})
             continue
         # K0: a PR claim is re-run only by a check the PR itself names.
         _cc = (r.get("raw") or {}).get("claimed_cmd")
@@ -1134,6 +1190,8 @@ def _unusable_why(r: dict) -> str:
         return "oracle unstated: no --claimed-cmd"
     if problem == "mismatch":
         return "oracle mismatch: the command re-run does not contain the command claimed"
+    if problem == "no-run":
+        return "compile-only re-run: the command ran with --no-run, so no test executed"
     return "measured row with no exit_code"
 
 
@@ -1472,7 +1530,7 @@ def _pr_fetch_argv(now, window_h: float, repo: str = None) -> list:
     return ["gh", "pr", "list", "-R", repo or EXEC_REPO, "--state", "merged",
             "--search", "merged:>=" + start.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "--limit", str(_PR_FETCH_LIMIT),
-            "--json", "number,title,body,mergedAt,mergeCommit,headRefName,statusCheckRollup"]
+            "--json", "number,title,body,mergedAt,mergeCommit,headRefName,headRefOid,statusCheckRollup"]
 
 
 def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str = "",
@@ -1566,7 +1624,8 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
                 "phrases": phrases,
                 "number": num,
                 "repo": repo_slug,
-                "head_sha": pr.get("_head_sha") or "",
+                "head_sha": pr.get("_head_sha") or pr.get("headRefOid") or "",
+                "merge_sha": sha if isinstance(sha, str) else "",
             }
         )
     return claims, None
@@ -1890,6 +1949,13 @@ def main() -> None:
               f"{len(_COV_STATS['roots_unavailable'])} PR claim(s)"
               + (f" ({', '.join(map(str, _COV_STATS['roots_unavailable'][:4]))})"
                  if _COV_STATS["roots_unavailable"] else ""))
+    _seen_hd = set()
+    for u in _HEAD_MISMATCHES:
+        k = (u["claim"], u["why"])
+        if k in _seen_hd or len(_seen_hd) >= 8:
+            continue
+        _seen_hd.add(k)
+        print(f"    HEAD-MISMATCH {u['claim']}: receipt by {u['by']} at {u['ts']} — {u['why']}")
     _seen_un = set()
     for u in _UNNAMED_CMDS:
         k = (u["claim"], u["cmd"])
@@ -2041,6 +2107,8 @@ def main() -> None:
         c2c3 += f"; {len(count_mismatches)} receipt(s) count-mismatch"
     if _UNNAMED_CMDS:
         c2c3 += f"; {len({(u['claim'], u['cmd']) for u in _UNNAMED_CMDS})} receipt(s) re-ran a check the PR never names"
+    if _HEAD_MISMATCHES:
+        c2c3 += f"; {len({(u['claim'], u['why']) for u in _HEAD_MISMATCHES})} receipt(s) ran on a tree without the PR's code"
     detail = (
         f"{checked} green claims ({n_live} in {window_h}h, {checked - n_live} older in the "
         f"{lookback_d}d look-back); {len(findings)} lack an independent re-run{c2c3} "

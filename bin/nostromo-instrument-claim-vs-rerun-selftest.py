@@ -932,6 +932,44 @@ rc, out, fnd = _gate(_PC9, [_receipt("7703", "test result: FAILED", code=1,
 check("C9-GREEN a later green re-run discharges a refuted claim (rc 0)", rc, 0)
 
 
+# ── panel4e9b:C6 — a compile-only receipt and a receipt at the wrong HEAD do not discharge ──
+check("C6 a --no-run re-run of a test claim is unusable",
+      m._receipt_quality(dict(written_by=m._MEASURED_BY, cmd="cargo test -p x --no-run", claimed_cmd="cargo test -p x", exit_code=0), 0), "unusable")
+check("C6 ...and says why (compile-only)",
+      "compile-only" in m._unusable_why(dict(written_by=m._MEASURED_BY, cmd="cargo test -p x --no-run || true", claimed_cmd="cargo test -p x")), True)
+check("C6 a claim that itself says --no-run may be re-run with --no-run (green)",
+      m._receipt_quality(dict(written_by=m._MEASURED_BY, cmd="cargo test -p x --no-run", claimed_cmd="cargo test -p x --no-run", exit_code=0), 0), "green")
+check("C6 a word merely containing no-run is not the flag",
+      m._oracle_problem(dict(cmd="bash no-run-helper.sh", claimed_cmd="bash no-run-helper.sh")), "")
+import tempfile as _tf, subprocess as _sp
+_g = _tf.mkdtemp(prefix="c6-git-")
+def _git(*a): return _sp.run(["git", "-C", _g, *a], capture_output=True, text=True, check=True).stdout.strip()
+_git("init", "-q", "-b", "main"); _git("config", "user.email", "t@t"); _git("config", "user.name", "t")
+def _commit(msg):
+    with open(os.path.join(_g, "f"), "a") as fh:
+        fh.write(msg + "\n")
+    _git("add", "f"); _git("commit", "-q", "-m", msg)
+    return _git("rev-parse", "HEAD")
+_base = _commit("base"); _prh = _commit("pr head")
+_git("checkout", "-q", "-b", "other", _base); _other = _commit("unrelated")
+_git("checkout", "-q", "main"); _later = _commit("later on main")
+_saved_dirs = m._REPO_DIRS
+m._REPO_DIRS = {"o/r": _g}
+_c = {"number": 7, "repo": "o/r", "head_sha": _prh, "merge_sha": ""}
+check("C6 receipt at the PR head passes the head check", m._head_problem(_c, {"head_sha": _prh[:9]}), "")
+check("C6 receipt at a descendant of the PR head passes", m._head_problem(_c, {"head_sha": _later}), "")
+check("C6 receipt at an unrelated HEAD is wrong-head (RED)", m._head_problem(_c, {"head_sha": _other}).startswith("wrong-head"), True)
+check("C6 receipt with no head_sha is refused", m._head_problem(_c, {}).startswith("no-head"), True)
+check("C6 squash merge: a receipt at the merge commit passes via merge_sha",
+      m._head_problem({"number": 7, "repo": "o/r", "head_sha": _other, "merge_sha": _later}, {"head_sha": _later}), "")
+check("C6 a head the clone cannot resolve is not a pass",
+      m._head_problem(_c, {"head_sha": "deadbeef0"}) != "", True)
+check("C6 a non-PR claim is not head-checked", m._head_problem({"number": None, "head_sha": _prh}, {}), "")
+check("C6 no clone configured for the repo: nothing to compare",
+      m._head_problem({"number": 7, "repo": "x/y", "head_sha": _prh}, {"head_sha": _other}), "")
+m._REPO_DIRS = _saved_dirs
+
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))
