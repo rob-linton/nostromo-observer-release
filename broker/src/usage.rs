@@ -1075,10 +1075,15 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 }
 
 /// Pick the auto-swap target for the current snapshot, or `None` for "no swap".
-/// Eligible = not the active account, not NeedsLogin (dead token), not Error
-/// (its last call failed), and not operator-DISABLED (`auto_enabled`). The
-/// caller also drops every account that cannot refresh its own token (see
-/// `auto_swap_candidates`). Two priorities:
+/// Eligible = not the active account, measured THIS cycle (`UsageState::Fresh`),
+/// and not operator-DISABLED (`auto_enabled`). A Stale / Error / NeedsLogin
+/// account is never a target: its numbers are last-known at best, and right
+/// after a broker restart an unmeasured account carries an EMPTY window whose
+/// 0% weekly would otherwise read as "freshly reset" (on 2026-09-26 10:16 that
+/// primed the fleet onto an account at 90% weekly; escalation
+/// tick1006:autoswap-primes-unmeasured). The caller also drops every account
+/// that cannot refresh its own token (see `auto_swap_candidates`). Two
+/// priorities:
 ///
 /// 1. **PRIME a freshly-reset account.** If any eligible account has its WEEKLY
 ///    (7d) window at 0%, swap to it IMMEDIATELY — even while the active account
@@ -1105,10 +1110,7 @@ fn select_swap_target<'a>(
     prefer_last_emails: &[String],
 ) -> Option<&'a AccountUsage> {
     let eligible = |u: &&AccountUsage| {
-        u.account_key != active_key
-            && u.state != UsageState::NeedsLogin
-            && u.state != UsageState::Error
-            && u.auto_enabled
+        u.account_key != active_key && u.state == UsageState::Fresh && u.auto_enabled
     };
 
     // 1. Prime any freshly-reset (0% weekly) account, regardless of the active
@@ -1727,6 +1729,28 @@ mod tests {
         let only = vec![results[0].clone(), results[1].clone(), results[2].clone()];
         let c2 = auto_swap_candidates(&only, "active", &rc);
         assert!(select_swap_target(&c2, "active", 90.0, &w, &[]).is_none());
+    }
+
+    #[test]
+    fn auto_failover_never_primes_an_unmeasured_or_stale_account() {
+        // tick1006:autoswap-primes-unmeasured: right after a broker restart an
+        // account whose first fetch failed is Stale with an EMPTY window (0%
+        // weekly). It must not read as "freshly reset", and a Stale account
+        // must not be a relieve target either.
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
+            mk_acct("unmeasured", 0.0, 0.0, false, UsageState::Stale, true),
+        ];
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+
+        let hot = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("unmeasured", 0.0, 0.0, false, UsageState::Stale, true),
+            mk_acct("measured", 60.0, 60.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&hot, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "measured");
     }
 
     #[test]
