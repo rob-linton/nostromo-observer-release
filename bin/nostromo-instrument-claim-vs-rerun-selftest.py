@@ -970,6 +970,28 @@ check("C6 no clone configured for the repo: nothing to compare",
 m._REPO_DIRS = _saved_dirs
 
 
+# ---- panelfbc0:C9: a weaker re-run after a measured FAILED re-run does not clear the claim ----
+_TN = _T0 + _dt.timedelta(minutes=10)
+def _neg(cmd, ts=_TN):
+    raw = {"written_by": m._MEASURED_BY, "claimed_cmd": cmd, "cmd": cmd, "exit_code": 1, "by": "xo"}
+    return {"refs": ["7936"], "ts": ts, "by": "xo", "cmd": cmd, "quality": "negative", "raw": raw}
+def _ok9(c, rs, negs):
+    return m._discharge(c, rs, set(), [], negatives=negs)[0]
+_sc = "shellcheck scripts/x.sh"
+check("C9 weakened: `shellcheck -S warning` after plain shellcheck FAILED does NOT clear (RED)",
+      _ok9(_claim(["shellcheck"]), [_rcpt("shellcheck -S warning scripts/x.sh")], [_neg(_sc)]), False)
+check("C9 the same command passing later clears (GREEN)",
+      _ok9(_claim(["shellcheck"]), [_rcpt(_sc)], [_neg(_sc)]), True)
+check("C9 without a failed re-run the -S warning receipt still clears (no regression)",
+      _ok9(_claim(["shellcheck"]), [_rcpt("shellcheck -S warning scripts/x.sh")], []), True)
+check("C9 a failed run of a DIFFERENT script does not block another check's green",
+      _ok9(_claim(["test"]), [_rcpt("bash scripts/test-b.sh")], [_neg("bash scripts/test-a.sh")]), True)
+check("C9 dropping a boolean option after a failure is also weakened (cargo test --all-features failed)",
+      m._weakens("cargo test --all-features", "cargo test"), True)
+check("C9 a failure of a different interpreter is not the same check", m._weakens(
+      "python3 scripts/c.sh --self-test", "bash scripts/c.sh --self-test"), False)
+
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))
