@@ -189,8 +189,13 @@ def operator_items():
     except Exception:
         return ["open questions UNREAD"]
     qs = d["questions"] if isinstance(d, dict) else d
+    # List every question that is NOT closed. An allow-list of open statuses dropped the
+    # 'terminal-only' questions (the ones this host could only show in the terminal), which
+    # were the operator decisions behind most of the aged criticals (panel2f18:C5). An
+    # unknown status is shown, never hidden.
+    closed = ("resolved", "answered", "withdrawn", "pre_decided", "closed", "superseded")
     return [f"{q.get('id')}: {str(q.get('question', ''))[:90]}" for q in qs
-            if str(q.get("status", "open")).lower() in ("open", "reopened", "")]
+            if str(q.get("status") or "open").lower() not in closed]
 
 
 def workers():
