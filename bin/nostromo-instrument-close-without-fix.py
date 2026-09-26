@@ -187,6 +187,10 @@ FIX_MARKERS = (
     "real fix", "real edit", "fix landed", "edit landed", "landed", "real surface change",
     "real state change", "root cause fixed", "implemented", "wrote", "fixed", "corrected",
     "commit", "committed", "merged", "ff merged", "added", "patched", "registered fix",
+    # Paraphrases that passed as decision closes while asserting a change was made
+    # (escalation panelfbc0:U2: "now carries", "moved", "capped", "now says").
+    "now carries", "now says", "now reads", "now names", "moved", "capped", "rewritten",
+    "re-ticked", "removed", "updated", "edited",
 )
 
 FALSEY = {"", "false", "no", "0", "none", "null", "unresolved", "open", "pending"}
