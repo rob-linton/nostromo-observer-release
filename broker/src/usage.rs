@@ -1096,7 +1096,10 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 ///    at/over the threshold, pick the MOST-EMPTY eligible account still below
 ///    the threshold (lowest max utilization = most % free). As accounts fill
 ///    past the threshold they drop out, so successive swaps work up from
-///    most-empty to least-empty automatically.
+///    most-empty to least-empty automatically. A DEAD active login (NeedsLogin)
+///    is relieved whatever its last-known utilization, and if every eligible
+///    account is at/over the threshold the most-empty one below 100% is taken,
+///    because any live login beats a dead one.
 ///
 /// Across BOTH priorities, an account whose email is in `prefer_last_emails` is
 /// deprioritised: it is compared as a primary sort key so a non-preferred-last
@@ -1134,19 +1137,42 @@ fn select_swap_target<'a>(
         return Some(t);
     }
 
-    // 2. Relieve the active account only if it is at/over the threshold.
-    let active_util = results
-        .iter()
-        .find(|u| u.account_key == active_key)
+    // 2. Relieve the active account when it is at/over the threshold, OR when its
+    //    login is dead (NeedsLogin). A revoked active account keeps its last-known
+    //    utilization, so the threshold test alone never fires: on 2026-09-25 the
+    //    active login was revoked at 45% and the whole fleet sat on it for 16 h
+    //    while two fresh reserves were available (escalation panel7c9e:K0).
+    let active = results.iter().find(|u| u.account_key == active_key);
+    let active_dead = active.is_some_and(|a| a.state == UsageState::NeedsLogin);
+    let active_util = active
         .map(|a| max_util_over_windows(a, windows))
         .unwrap_or(0.0);
-    if active_util < threshold {
+    if !active_dead && active_util < threshold {
         return None;
     }
+    let below = pick_most_empty(results, &eligible, windows, prefer_last_emails, threshold);
+    if below.is_some() || !active_dead {
+        return below;
+    }
+    // Dead active login and every eligible reserve is at/over the threshold: any
+    // live login beats a dead one (operator 2026-09-24: include accounts even if
+    // they are over 90%). Only a fully capped (100%) reserve is skipped.
+    pick_most_empty(results, &eligible, windows, prefer_last_emails, 100.0)
+}
+
+/// The most-empty account among `results` that passes `eligible` and sits below
+/// `ceiling`; non-prefer-last accounts win over prefer-last ones.
+fn pick_most_empty<'a>(
+    results: &'a [AccountUsage],
+    eligible: &dyn Fn(&&AccountUsage) -> bool,
+    windows: &[String],
+    prefer_last_emails: &[String],
+    ceiling: f64,
+) -> Option<&'a AccountUsage> {
     results
         .iter()
-        .filter(eligible)
-        .filter(|u| max_util_over_windows(u, windows) < threshold)
+        .filter(|u| eligible(u))
+        .filter(|u| max_util_over_windows(u, windows) < ceiling)
         .min_by(|a, b| {
             is_prefer_last(a, prefer_last_emails)
                 .cmp(&is_prefer_last(b, prefer_last_emails))
@@ -1780,6 +1806,57 @@ mod tests {
         // most-empty eligible = "c" (20%), never the NeedsLogin/DISABLED ones.
         let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "c");
+    }
+
+    #[test]
+    fn dead_active_below_threshold_is_relieved() {
+        // The 2026-09-25 outage shape: the active login was revoked (NeedsLogin)
+        // at 45%, two fresh reserves were available, and the old code returned
+        // None for 16 h because 45 < 90 (escalation panel7c9e:K0).
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 45.0, 65.0, true, UsageState::NeedsLogin, true),
+            mk_acct("account_beta", 0.0, 60.0, false, UsageState::Fresh, true),
+            mk_acct("account_delta", 1.0, 66.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "account_beta");
+    }
+
+    #[test]
+    fn dead_active_takes_a_reserve_over_threshold_but_not_a_capped_one() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 10.0, 20.0, true, UsageState::NeedsLogin, true),
+            mk_acct("capped", 100.0, 100.0, false, UsageState::Fresh, true),
+            mk_acct("high", 20.0, 93.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "high");
+    }
+
+    #[test]
+    fn dead_active_with_no_live_reserve_does_not_swap() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 10.0, 20.0, true, UsageState::NeedsLogin, true),
+            mk_acct("dead2", 5.0, 5.0, false, UsageState::NeedsLogin, true),
+            mk_acct("capped", 100.0, 100.0, false, UsageState::Fresh, true),
+            mk_acct("off", 1.0, 1.0, false, UsageState::Fresh, false),
+        ];
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+    }
+
+    #[test]
+    fn healthy_active_never_falls_back_to_an_over_threshold_reserve() {
+        // The over-threshold fallback is for a DEAD active only: a live active
+        // over the threshold with every reserve also over it stays put.
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("high", 20.0, 93.0, false, UsageState::Fresh, true),
+        ];
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
     }
 
     #[test]
