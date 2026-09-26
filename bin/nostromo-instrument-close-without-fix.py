@@ -1292,10 +1292,13 @@ def _filed_at(rows: list, idx: int):
 
 
 # --- OD-<n>: the only operator authority this gate can check (C5b) ----------------------------
-def _od_verified(just: str):
-    """-> (True, "OD-<n>") when the text cites an OD id MASTER_PLAN.md carries, else (False, why).
-    The check itself lives in the shared lib, so escalation-aging's operator_gated rule uses it too."""
-    return lib.od_verified(just)
+def _od_verified(just: str, target: str = ""):
+    """-> (True, "OD-<n>") when the text cites an open OD whose MASTER_PLAN.md line names the
+    escalation this close targets, else (False, why). The check itself lives in the shared lib,
+    so escalation-aging's operator_gated rule uses it too (panele159:C4)."""
+    t = (target or "").strip()
+    # a prose `closes` (a reason sentence, not an id) cannot be named on an OD line; skip the name test
+    return lib.od_verified(just, [t] if t and len(t) <= 80 and " " not in t else None)
 
 
 # --- retraction: a fix claim WITHDRAWN by a later honoured decision close ---------------------
@@ -1595,7 +1598,7 @@ def analyze(path: pathlib.Path):
         weak = _has_marker(just, WEAK_EXEMPT)
         fix = _has_marker(just, FIX_MARKERS)
         operator = _has_marker(just, OPERATOR_MARKERS)
-        od_ok, od_why = _od_verified(just) if operator and not strong else (False, "")
+        od_ok, od_why = _od_verified(just, _target_of(r)) if operator and not strong else (False, "")
 
         # A STRONG decision/supersession/duplicate close ALWAYS wins — legitimately closed without
         # a code delta (a supersession, a by-decision). An OPERATOR ruling wins only when its

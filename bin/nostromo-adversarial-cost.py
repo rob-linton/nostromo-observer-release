@@ -22,6 +22,13 @@ was, so "what is the XO spending on fan-outs?" had no number. Record every such 
 them) and reports fan-outs on their own line, with the XO's total multi-agent spend over the
 last 24 h.
 
+UNIT (panele159:C8, measured 2026-09-27): every figure here is a CONTEXT-SUM, the sum of each
+agent's FINAL input context, which is what the Workflow notification's `subagent_tokens` carries. It
+is NOT the tokens the agents processed: two panels that reported ~1.26M and ~1.27M processed ~59.9M
+and ~51.6M (mostly cache reads), 40-47x more. The ESTIMATE rows are the same unit. A context-sum
+cannot be converted into 5h/weekly usage points; weigh a fire against the usage helper's measured
+% moves, never against this number.
+
 USAGE
   nostromo-adversarial-cost.py record --tokens N [--duration-ms M]
       [--phase narrow|deep|both|fanout] [--note "..."]
@@ -193,6 +200,9 @@ def cmd_report(args) -> int:
         # the span-based long-run average (smeared across idle gaps), NOT an independent
         # measurement. Renamed so the key stops overclaiming; see `provenance` below.
         "long_run_avg_smeared": actual,
+        "unit": ("context-sum tokens: the sum of each agent's final input context. NOT tokens "
+                 "processed (measured 40-47x larger, mostly cache reads) and NOT convertible to "
+                 "usage %; ESTIMATE rows are the same unit (panele159:C8)"),
         "provenance": (f"{n - len(est)} of {n} rows are the Workflow task-notification's "
                        "subagent_tokens, transcribed by the controller at record time (model-entered, "
                        "NOT independently re-captured here); "
@@ -209,7 +219,8 @@ def cmd_report(args) -> int:
     if args.json:
         print(json.dumps(out, indent=2))
     else:
-        head = (f"adversarial-cost: {n} samples ({','.join(f'{k}={v}' for k,v in phases.items())}) · "
+        head = (f"adversarial-cost [unit: context-sum tokens, not tokens processed (~40-47x more) "
+                f"and not usage %]: {n} samples ({','.join(f'{k}={v}' for k,v in phases.items())}) · "
                 f"mean {mean_tok:,} tok/pass (median {out['tokens']['median']:,}, max {out['tokens']['max']:,})"
                 + (f" · {len(est)} ESTIMATED row(s); measured-only mean {out['tokens_measured_only']['mean']:,} tok"
                    if est and out.get("tokens_measured_only") else "")

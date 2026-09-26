@@ -105,7 +105,8 @@ PRESENT_FILE = "bin/fix-landed.py"                    # tracked, committed insid
 ABSENT_FILE = "bin/this-file-does-not-exist-xyz.py"   # exists nowhere
 CFG = {"execution_repo": "test/exec", "execution_branch_include": "^prd-",
        "execution_repo_dir": str(EXEC), "also_audit_repos": [{"dir": str(AA), "branch_include": "^prd-"}]}
-PLAN = "# MASTER_PLAN (fixture)\n\n## Operator decisions\n- OD-07: hold the fleet at six lanes.\n- OD-12: defer the soak.\n"
+PLAN = ("# MASTER_PLAN (fixture)\n\n## Operator decisions\n- OD-07: hold the fleet at six lanes "
+        "(escalations c5b-od07, ret-f, c5b-noplan).\n- OD-12: defer the soak.\n")
 
 
 def pr(repo=None, state="MERGED", merged=T_FIX, head="prd-lane-fix"):
@@ -346,6 +347,11 @@ check("C5b-RED-2: an OD id MASTER_PLAN.md does not carry does not exempt", ok, f
 ok, rc, v = flagged("c5b-noplan", [esc("c5b-noplan"), close("c5b-noplan", "Operator ruled (OD-07): fixed by the lane")], plan=None)
 check("C5b-RED-3: with MASTER_PLAN.md missing, no OD id can be verified (fail closed)", ok, f"rc={rc} kinds={finding_kinds(v)}")
 ok, rc, v = backed("c5b-od07", [esc("c5b-od07"), close("c5b-od07", "Operator ruled (OD-07): fixed by the lane")])
+# panele159:C4 — an OD whose plan line does not name the escalation the close targets is not a verified ruling.
+_ok0, _rc0, _v0 = ok, rc, v
+ok_c4, rc_c4, v_c4 = flagged("c4-unnamed", [esc("c4-unnamed"), close("c4-unnamed", "Operator ruled (OD-12): fixed by the lane")])
+check("C4-RED: an OD whose MASTER_PLAN line does not name the escalation does NOT exempt the close", ok_c4, v_c4)
+ok, rc, v = _ok0, _rc0, _v0
 check("C5b-GREEN-1: an OD id that MASTER_PLAN.md carries exempts the close", ok, f"rc={rc} kinds={finding_kinds(v)}")
 ok, rc, v = backed("c5b-backed", [esc("c5b-backed"), close("c5b-backed", "Operator ruled; fixed in #1234")])
 check("C5b-GREEN-2: an unverified operator claim that IS backed by an artifact passes on the artifact",

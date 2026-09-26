@@ -672,7 +672,8 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
                 "a critical escalation cannot be closed operator_gated: it keeps blocking until "
                 "it is resolved with a backing artifact or superseded by a named escalation")
     if state == "operator gated":
-        od_ok, od_why = lib.od_verified(_close_text(close_row))
+        _eid = _s_get(esc_row, "id").strip()
+        od_ok, od_why = lib.od_verified(_close_text(close_row), [_eid] if _eid else None)
         if not od_ok:
             return ("operator-gated-no-od",
                     f"an operator_gated close must cite an OD-<n> on record: it {od_why}")

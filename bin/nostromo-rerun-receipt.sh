@@ -91,6 +91,9 @@ fi
 # I7 lists these on their own ARTIFACT-READ line and never counts them as a re-run. A PR that
 # changed code is refused (exit 2): re-run its claim, or waive it.
 #
+# CARGO RE-RUNS NEED --train (panele159:C1): a command running cargo test/clippy/build/check is
+# refused unless --train '<train run id, or why it is not a full build>' is given (#8078 ruling).
+#
 # PIPES INSIDE `bash -c` NEED pipefail (paneld31b:K2). This script measures the exit status of
 # the command it runs, so `-- bash -c "<check> | tail -2"` records tail's status, not the
 # check's. That command form is refused (exit 2) unless the script sets `pipefail`.
@@ -103,7 +106,7 @@ set -uo pipefail
 ORCH="${NOSTROMO_REPORTS_DIR:-$HOME/src/nostromo-observer/reports/orchestrator}"
 LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
 CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="." EXPECT="green"
-WAIVE=0 REASON="" ARTREAD=0 PR="" ARTIFACTS=()
+WAIVE=0 REASON="" ARTREAD=0 PR="" ARTIFACTS=() TRAIN="${NOSTROMO_RERUN_TRAIN:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -121,6 +124,7 @@ while [ $# -gt 0 ]; do
     --pr)         PR="${2:-}"; shift 2 ;;
     --artifact)   ARTIFACTS+=("${2:-}"); shift 2 ;;
     --reason)     REASON="${2:-}"; shift 2 ;;
+    --train)      TRAIN="${2:-}"; shift 2 ;;
     --)           shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -130,6 +134,23 @@ done
 [ -n "$BY" ]        || { echo "--by is required (who ran it)" >&2; exit 2; }
 
 norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
+
+# BUILD TRAIN (panele159:C1). The operator's sampleproject #8078 ruling puts every FULL Rust build on
+# this box (fmt --check, workspace clippy, the haos-mcp suite, any full-workspace test run) on ONE
+# build train (/var/tmp/build-train/BRIEF.md). The XO broke it three times with private cold
+# targets, each time promising in prose not to. A re-run whose command runs cargo
+# test/clippy/build/check is refused unless --train names the train run it rides on (or the
+# reason it is not a full build, e.g. "single crate lib test, warm shared target"), >= 10 chars.
+if [ "$WAIVE" -eq 0 ] && [ "$ARTREAD" -eq 0 ] && [ $# -gt 0 ]; then
+  if printf '%s\n' "$*" | grep -Eq '(^|[^[:alnum:]_-])cargo([[:space:]]+[+][^[:space:]]+)?[[:space:]]+(test|clippy|build|check)([[:space:]]|$)'; then
+    TRAIN_TRIM="$(printf '%s' "$TRAIN" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    if [ "${#TRAIN_TRIM}" -lt 10 ]; then
+      echo "REFUSED: this re-run runs cargo test/clippy/build/check. Full Rust builds on this box go through the ONE build train (sampleproject #8078; /var/tmp/build-train/BRIEF.md). Pass --train '<train run id, or why this is not a full build>' (>= 10 chars), or waive the claim." >&2
+      exit 2
+    fi
+    NOTE="${NOTE:+$NOTE; }train: $TRAIN_TRIM"
+  fi
+fi
 
 if [ "$ARTREAD" -eq 1 ]; then
   [ "$WAIVE" -eq 0 ] || { echo "--artifact-read and --waive are different records; pick one" >&2; exit 2; }

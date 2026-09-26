@@ -83,7 +83,7 @@ MIN_DECISION_REASON_CHARS = 40
 SAME_WRITE_MIN = 5.0
 
 
-def _od_verified(text):
+def _od_verified(text, names=None):
     """The gate's own OD check (bin/nostromo-instrument-lib.py od_verified), so this CLI and
     escalation-aging cannot disagree about what a cited operator decision is."""
     import importlib.util
@@ -91,7 +91,7 @@ def _od_verified(text):
     spec = importlib.util.spec_from_file_location("nostromo_instrument_lib_close", lp)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.od_verified(text)
+    return mod.od_verified(text, names)
 
 
 def parse_ts(value):
@@ -230,7 +230,8 @@ def main():
                "panel5dfb:C5/C9): it keeps blocking until it is resolved with a backing artifact or superseded "
                "by a named escalation.")
     if args.state == "operator_gated":
-        ok, why = _od_verified(reason)
+        ids = [str(r.get("id") or "").strip() for _, r in matches if str(r.get("id") or "").strip()]
+        ok, why = _od_verified(reason, ids or None)
         if not ok:
             refuse(f"--state operator_gated must cite an OD-<n> that MASTER_PLAN.md carries: the reason {why}.")
     if args.state == "superseded":

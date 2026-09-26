@@ -55,7 +55,9 @@ for _args in (["init", "-q"], ["remote", "add", "origin", "https://github.com/te
     subprocess.run(["git", "-C", str(OBS), *_args], check=True, capture_output=True)
 PRS = {}   # PR-view fixture (NOSTROMO_I8_PR_JSON); filled by the C5c arms
 PLAN = FIXDIR / "MASTER_PLAN.md"   # the OD-<n> ids an operator_gated close may cite
-PLAN.write_text("# MASTER_PLAN (fixture)\n- OD-07: defer the soak to the next plan.\n")
+PLAN.write_text("# MASTER_PLAN (fixture)\n- OD-07: defer the soak to the next plan (escalation c4-named).\n"
+                "- **OD-08 — [CLOSED 09-27] nothing for the operator** (escalation c4-closed).\n"
+                "Prose that mentions OD-09 without defining it.\n")
 
 
 def run(rows, verdict=None, legacy=True):
@@ -142,6 +144,26 @@ check("F2: an operator_gated disposition citing no OD-<n> on record does NOT clo
 rc, aged = run([esc("corge3"), resolution("corge3", "operator_gated",
                                           evidence="operator deferred this to the next plan (OD-99) in /blockers")])
 check("F3: an operator_gated disposition citing an OD id MASTER_PLAN lacks does NOT close", "corge3" in aged and rc == 1)
+def _c4esc(reason, esc_id):
+    return {"ts": OLD, "pane_id": "p", "label": "w1", "reason": reason, "id": esc_id, "screen_excerpt": "x"}
+
+
+# panele159:C4 — the OD must be DEFINED, still OPEN, and (for an id-bearing escalation) its line must
+# name that escalation. RED arms first, then the GREEN twin.
+rc, aged = run([_c4esc("c4-closed-r", "c4-closed"), resolution("c4-closed", "operator_gated",
+                evidence="operator deferred this to the next plan (OD-08) in /blockers today")])
+check("F4: an operator_gated close citing a CLOSED OD does NOT close (panele159:C4)", "c4-closed" in " ".join(aged) and rc == 1)
+rc, aged = run([_c4esc("c4-other-r", "c4-other"), resolution("c4-other", "operator_gated",
+                evidence="operator deferred this to the next plan (OD-07) in /blockers today")])
+check("F5: an operator_gated close citing an OD whose line does not name the escalation does NOT close",
+      "c4-other" in " ".join(aged) and rc == 1)
+rc, aged = run([_c4esc("c4-prose-r", "c4-prose"), resolution("c4-prose", "operator_gated",
+                evidence="operator deferred this to the next plan (OD-09) in /blockers today")])
+check("F6: an operator_gated close citing an OD the plan only mentions (no definition line) does NOT close",
+      "c4-prose" in " ".join(aged) and rc == 1)
+rc, aged = run([_c4esc("c4-named-r", "c4-named"), resolution("c4-named", "operator_gated",
+                evidence="operator deferred this to the next plan (OD-07) in /blockers today")])
+check("F7: GREEN twin: an open OD whose line names the escalation closes it", "c4-named" not in " ".join(aged))
 
 # G — `resolved_by` must NOT be mistaken for the pointer (it starts 'resol'): a disposition
 #     whose ref is present must close by REF, never by the author value.

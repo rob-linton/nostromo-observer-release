@@ -267,12 +267,22 @@ _OD_RE = re.compile(r"(?<![A-Za-z0-9])OD-\d{1,5}(?![0-9])", re.I)
 _PLAN_TEXT: dict = {}
 
 
-def od_verified(text: str) -> tuple:
-    """-> (True, "OD-<n>") when `text` cites an operator-decision id that MASTER_PLAN.md carries,
-    else (False, why). The ONE check for operator authority a close may lean on (adversary panel
-    wf_8b4b380d-fc0 C5b): "operator ruled" is a sentence anyone can type; an OD id on record in
-    the plan is not. close-without-fix and escalation-aging both call this, so they cannot
-    disagree about what a verified ruling is. A missing / unreadable plan verifies nothing."""
+_OD_DEF_RE = r"^[ \t]*[-*][ \t]*(?:\*\*)?{od}(?![0-9])"
+
+
+def od_verified(text: str, names=None) -> tuple:
+    """-> (True, "OD-<n>") when `text` cites an operator-decision id that MASTER_PLAN.md DEFINES
+    as an open question, else (False, why). The ONE check for operator authority a close may lean
+    on (adversary panel wf_8b4b380d-fc0 C5b): "operator ruled" is a sentence anyone can type; an
+    OD id on record in the plan is not. close-without-fix and escalation-aging both call this, so
+    they cannot disagree about what a verified ruling is. A missing / unreadable plan verifies
+    nothing.
+
+    panele159:C4 tightened it. The substring test honoured any OD-<n> appearing ANYWHERE in the
+    plan, so a close could cite a closed OD or one that has nothing to do with the escalation. Now
+    the OD must have its own definition line (a list item starting `OD-<n>`, bold or not), that line must not be marked
+    [CLOSED …], and when `names` (the escalation's id(s)) is given the definition line must name
+    one of them: the plan has to say which decision the escalation is waiting on."""
     ods = list(dict.fromkeys(m.upper() for m in _OD_RE.findall(str(text or ""))))
     plan = master_plan_path()
     if not ods:
@@ -286,10 +296,23 @@ def od_verified(text: str) -> tuple:
     body = _PLAN_TEXT[key]
     if not body:
         return False, f"cites {', '.join(ods)}, but {plan} is missing or unreadable"
+    want = [str(n).strip().lower() for n in (names or []) if str(n or "").strip()]
+    why = []
     for od in ods:
-        if re.search(r"(?<![A-Za-z0-9])" + re.escape(od) + r"(?![0-9])", body, re.I):
-            return True, od
-    return False, f"cites {', '.join(ods)}, none of which appears in {plan}"
+        m = re.search(_OD_DEF_RE.format(od=re.escape(od)) + r".*$", body, re.I | re.M)
+        if not m:
+            why.append(f"{od} has no definition line in {plan}")
+            continue
+        line = m.group(0)
+        if re.search(r"\[\s*CLOSED", line, re.I):
+            why.append(f"{od} is marked CLOSED in {plan}")
+            continue
+        if want and not any(re.search(r"(?<![A-Za-z0-9_:-])" + re.escape(n) + r"(?![A-Za-z0-9_-])",
+                                      line, re.I) for n in want):
+            why.append(f"{od}'s line does not name {', '.join(want)}")
+            continue
+        return True, od
+    return False, f"cites {', '.join(ods)}, but " + "; ".join(why)
 
 
 def now_iso() -> str:

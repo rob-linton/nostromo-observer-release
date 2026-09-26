@@ -106,7 +106,10 @@ def served_version(dc):
         print(msg)
         return 2
     if got == expect:
-        msg = f"PASS: {url} serves {field}={got} (expected {expect}, floor-config deploy_current)"
+        # panele159:C6: this compares against a HAND-PINNED release, not origin/main. Say so in the
+        # verdict, so a PASS is never read as "the served surface carries main's bytes".
+        msg = (f"PASS: {url} serves {field}={got} (expected {expect}, floor-config deploy_current); "
+               f"PINNED release: does NOT measure origin/main, and merged-but-undeployed work reads PASS")
         write("pass", msg, inputs, {"subject": url, "served": got, "expected": expect})
         print(msg)
         return 0
