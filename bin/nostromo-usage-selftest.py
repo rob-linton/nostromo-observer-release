@@ -210,5 +210,15 @@ res2 = run(rows2, snap(NOW, [acct5("act", 13.0, True), acct5("res", 60.0)]))
 check("K GREEN: a reserve that was ACTIVE here earlier (autoswap moved off it) is not flagged",
       "res" not in (res2.get("reserve_drain_accounts") or []), f"drain={res2.get('reserve_drain_accounts')}")
 
+# L (panel89b9:C2): a borrowed login the broker never measured (updated_at_ms 0, d7 0.0) adds
+# nothing to the weekly pool, is reported stale, and is not counted as 5h headroom.
+nm = acct("borrowed", 0.0, NOW, 30); nm["updated_at_ms"] = 0; nm["h5"] = 0.0
+resL = run([], snap(NOW, [acct("x", 60.0, NOW, 48, active=True), nm]))
+recL = next(r for r in resL["accounts"] if r["email"] == "borrowed")
+wr = resL.get("weekly_runway") or {}
+check("L RED: a never-measured account is stale and not counted in the weekly pool",
+      recL["stale"] is True and recL.get("never_measured") is True and wr.get("pool_left_pts") == 40.0,
+      f"stale={recL['stale']} pool={wr.get('pool_left_pts')}")
+
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)

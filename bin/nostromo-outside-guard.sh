@@ -93,8 +93,13 @@ if d.get("error"):
     print("unmeasured"); sys.exit(0)
 lim = float(os.environ["FROZEN_MIN"])
 live = [a for a in d.get("accounts") or [] if a.get("state") != "needs_login"]
+# An INACTIVE account with no measurement age was never measured by this broker (a borrowed
+# login): it cannot show a freeze, so it is left out rather than blinding the check
+# (panel89b9:C0 - two borrowed logins read "unmeasured" on every run from 11:11 on 2026-09-26).
+act_none = [a for a in live if a.get("active") and a.get("measured_age_min") is None]
+live = [a for a in live if a.get("measured_age_min") is not None]
 ages = [a.get("measured_age_min") for a in live]
-if not live or any(x is None for x in ages):
+if not live or act_none:
     print("unmeasured")
 elif all(x > lim for x in ages):
     print("frozen %s" % ",".join("%g" % x for x in ages))
