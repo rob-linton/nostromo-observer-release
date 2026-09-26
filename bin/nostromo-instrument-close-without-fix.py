@@ -65,6 +65,9 @@ THE CHECK (mechanical, $0, OFFLINE — no network, no gh)
       least 12 characters long to be distinctive). Before C1 the window was the whole test, so
       "corrected in CLAUDE.md" (touched almost hourly) or "FIXED by #804" (an unrelated docs PR)
       backed any close. Rejections: "pr-unlinked", "file-unlinked", "sha-unlinked", "unlinkable".
+      A PR links only by the title and body it had WHEN IT MERGED (panele7d7:C0): a name added by
+      a later edit or rename is "pr-linked-after-merge", and an edit history GitHub cannot return
+      is "pr-edit-history-unreadable" (CANNOT-SEE).
    5. FINDING (FAIL) — a fix-claiming close that is NOT backed. The finding's `kind` names the
       first failed rule (see KIND_ORDER) and its `why` lists every cited artifact's rejection:
         * "no-artifact"      — references nothing checkable at all (or only an unresolvable `#n`), OR
@@ -959,13 +962,91 @@ def _pr_view_backs(n, slug, role, rx, v, win, link=None):
         return False, ("pr-out-of-window", f"#{n} in {slug} merged {_iso(m)}, outside this "
                                            f"escalation's window {_iso(win[0])}..{_iso(win[1])}")
     if link is not None:
-        t = links(f"{v.get('title') or ''}\n{v.get('body') or ''}", link)
+        # The link must be in the title and body AS THEY STOOD WHEN THE PR MERGED. A name edited
+        # in after the merge shows only that someone typed it later, not that the fix was built
+        # for the escalation (panele7d7:C0 / panel89b9:C3: three merged PRs had escalation ids
+        # added to their bodies seconds before resolved closes cited them).
+        hist = _edit_history(slug, n, v)
+        if hist.get("_failed"):
+            return False, ("pr-edit-history-unreadable",
+                           f"#{n} in {slug}: its edit history could not be read ({hist['_failed']}), "
+                           f"so the text it had at merge is unknown: CANNOT-SEE, not a backing")
+        title, body = _text_at_merge(v, hist, m)
+        t = links(f"{title}\n{body}", link)
         if not t:
+            if links(f"{v.get('title') or ''}\n{v.get('body') or ''}", link):
+                return False, ("pr-linked-after-merge",
+                               f"#{n} in {slug} merged {_iso(m)}; its title or body names the "
+                               f"escalation only in text edited in AFTER the merge "
+                               f"({_link_desc(link)}), which does not back a close")
             return False, ("pr-unlinked", f"#{n} in {slug} merged {_iso(m)}, inside the window, but "
                                           f"its title and body do not name the escalation "
                                           f"({_link_desc(link)})")
-        return True, f"#{n} ({slug}, merged {_iso(m)}, names {t!r})"
+        return True, f"#{n} ({slug}, merged {_iso(m)}, names {t!r} at merge)"
     return True, f"#{n} ({slug}, merged {_iso(m)})"
+
+
+_EDIT_CACHE: dict = {}
+_EDIT_QUERY = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n)"
+               "{userContentEdits(first:100){nodes{editedAt diff}} timelineItems(itemTypes:"
+               "[RENAMED_TITLE_EVENT],first:100){nodes{... on RenamedTitleEvent{createdAt "
+               "previousTitle currentTitle}}}}}}")
+
+
+def _edit_history(slug: str, n: str, v) -> dict:
+    """-> {"edits": [(when, body)], "renames": [(when, previous, current)]} for PR #n, or
+    {"_failed": why}. `edits` are the body revisions GitHub keeps (each `diff` is the full body
+    of that revision; measured on #904 2026-09-26). An empty `edits` list means the body was
+    never edited, so the current body is the body at merge.
+
+    Test hook: under NOSTROMO_I8_PR_JSON a view may carry `"edits": [{"at", "body"}]`,
+    `"renames": [{"at", "from", "to"}]` or `"edit_history_failed": true`; absent keys mean no
+    edits and no renames."""
+    if os.environ.get("NOSTROMO_I8_PR_JSON"):
+        if v.get("edit_history_failed"):
+            return {"_failed": "simulated: the edit-history lookup failed"}
+        return {"edits": [(_parse(e.get("at")), str(e.get("body") or ""))
+                          for e in (v.get("edits") or []) if isinstance(e, dict)],
+                "renames": [(_parse(r.get("at")), str(r.get("from") or ""), str(r.get("to") or ""))
+                            for r in (v.get("renames") or []) if isinstance(r, dict)]}
+    key = (slug.lower(), str(n))
+    if key in _EDIT_CACHE:
+        return _EDIT_CACHE[key]
+    owner, _, name = slug.partition("/")
+    rc, o, e = lib.run(["gh", "api", "graphql", "-f", f"query={_EDIT_QUERY}", "-f", f"o={owner}",
+                        "-f", f"r={name}", "-F", f"n={n}"], timeout=20)
+    out = None
+    if rc == 0:
+        try:
+            pr = json.loads(o)["data"]["repository"]["pullRequest"]
+            out = {"edits": [(_parse(x.get("editedAt")), str(x.get("diff") or ""))
+                             for x in (pr.get("userContentEdits") or {}).get("nodes") or []],
+                   "renames": [(_parse(x.get("createdAt")), str(x.get("previousTitle") or ""),
+                                str(x.get("currentTitle") or ""))
+                               for x in (pr.get("timelineItems") or {}).get("nodes") or [] if x]}
+        except Exception as exc:  # noqa: BLE001 — reported as a failed lookup below
+            e = f"unparseable GraphQL answer: {exc}"
+    if out is None:
+        why = (e or "").strip().splitlines()[-1:] or [f"rc={rc}"]
+        return {"_failed": why[0][:160]}  # not cached: a later call may succeed
+    _EDIT_CACHE[key] = out
+    return out
+
+
+def _text_at_merge(v, hist, merged) -> tuple:
+    """-> (title, body) as they stood at `merged`. The title is the previousTitle of the first
+    rename after the merge, else the current title. The body is the newest revision edited at or
+    before the merge; when the body has revisions but none that old, it is unknown and reads ""."""
+    title = str(v.get("title") or "")
+    later = sorted((r for r in hist.get("renames") or [] if r[0] is not None and r[0] > merged),
+                   key=lambda r: r[0])
+    if later:
+        title = later[0][1]
+    edits = [x for x in hist.get("edits") or [] if x[0] is not None]
+    if not edits:
+        return title, str(v.get("body") or "")
+    before = [x for x in edits if x[0] <= merged]
+    return title, (max(before, key=lambda x: x[0])[1] if before else "")
 
 
 # --- close-row model ---------------------------------------------------------------------------
@@ -1357,7 +1438,8 @@ def close_backed(close_row, filed_at, close_at=None, esc_row=None, esc_rows=None
 # fix whatever it names; one inside it that does not name the escalation is the C1 case.
 KIND_ORDER = (
     "unwindowable", "pr-peer-programme", "pr-out-of-window", "pr-unverifiable", "pr-lookup-failed",
-    "names-runtime-file", "file-out-of-window", "sha-out-of-window", "unlinkable", "pr-unlinked",
+    "pr-edit-history-unreadable", "names-runtime-file", "file-out-of-window", "sha-out-of-window",
+    "unlinkable", "pr-linked-after-merge", "pr-unlinked",
     "file-unlinked", "sha-unlinked", "name-not-git-backed", "names-absent-file",
     "names-only-ledger-file",
 )
@@ -1589,7 +1671,8 @@ def analyze(path: pathlib.Path):
                    "or commit SHA)" if kind == "no-artifact" else
                    "CANNOT-SEE: a PR it cites could not be looked up (GitHub unreachable or "
                    "rate-limited), so this gate cannot tell whether it backs the close; re-run "
-                   "when GitHub answers" if kind in ("pr-lookup-failed", "pr-unverifiable") else
+                   "when GitHub answers" if kind in ("pr-lookup-failed", "pr-unverifiable",
+                                                     "pr-edit-history-unreadable") else
                    "claims a fix but nothing it cites is evidence of THIS fix, made inside this "
                    "escalation's window")
         if detail:
