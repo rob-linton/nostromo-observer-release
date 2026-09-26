@@ -11,6 +11,7 @@ import 'package:flutter_pty/flutter_pty.dart';
 import 'package:http/http.dart' as http;
 import 'package:xterm/xterm.dart';
 
+import 'src/fatal_context.dart';
 import 'src/ansi_sanitize.dart';
 import 'src/auth.dart';
 import 'src/broker_client.dart';
@@ -1569,20 +1570,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
   final StringBuffer _fatalTail = StringBuffer();
   bool _fatalRecovering = false;
 
-  /// True if [s] (a rolling tail of recent pty output) shows the unrecoverable
-  /// context-overflow error. Requires the "too long" phrase AND a corroborating
-  /// error signal so prose merely mentioning it never triggers a destructive
-  /// /clear (the API form is `prompt is too long: N tokens > M maximum`).
-  bool _isFatalContextError(String s) {
-    final l = s.toLowerCase();
-    final tooLong = l.contains('prompt is too long') ||
-        l.contains('prompt too long') ||
-        l.contains('input is too long');
-    if (!tooLong) return false;
-    return l.contains('tokens >') ||
-        l.contains('error') ||
-        l.contains('maximum');
-  }
+  /// See [isFatalContextError] (lib/src/fatal_context.dart): it excludes login
+  /// failures, which /clear cannot fix (panele159:K2).
+  bool _isFatalContextError(String s) => isFatalContextError(s);
 
   // Cheap pre-filter for the watcher: the full check needs a "too long" phrase
   // somewhere in the 4 KB tail, so only run it while one was seen in the last
