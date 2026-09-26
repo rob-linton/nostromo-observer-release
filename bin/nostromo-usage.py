@@ -240,6 +240,11 @@ def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
     for a in snap["accounts"]:
         if a.get("state") == "needs_login" or a.get("d7") is None:
             continue
+        if not _num(a.get("updated_at_ms")):
+            # Never measured by this broker (a borrowed login reports updated_at_ms 0 and d7 0.0):
+            # its "0%" is not a reading, so it adds nothing to the pool (panel89b9:C2).
+            unmeasured.append(a["email"])
+            continue
         d7 = float(a["d7"])
         pool += max(0.0, 100.0 - d7)
         reset = _num(a.get("d7_reset_ms"))
@@ -325,6 +330,11 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
             "rate_5h_pct_per_h": None, "projected_5h_cap_local": None,
             "projected_5h_cap_in_min": None, "trend": "no earlier snapshot",
         }
+        if not _num(a.get("updated_at_ms")):
+            # Never measured (panel89b9:C2): report it as stale, and never as headroom below.
+            rec["stale"] = True
+            rec["never_measured"] = True
+            rec["trend"] = "never measured by this broker"
         if a.get("updated_at_ms"):
             try:
                 age = (now_ms - float(a["updated_at_ms"])) / 60000.0
@@ -392,7 +402,7 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                        f"~{active['projected_5h_cap_in_min']} min (at {active['projected_5h_cap_local']}), "
                        f"under the {CAP_SOON_MIN}-min threshold")
     headroom = [r for r in out_accts
-                if r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
+                if not r.get("never_measured") and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
                 and not (r["seven_day_pct"] is not None and r["seven_day_pct"] >= 100)]
     if not headroom:
         reasons.append(f"no account has 5h headroom (every account 5h >= {HEADROOM_5H_MAX:g}% or weekly 100%)")

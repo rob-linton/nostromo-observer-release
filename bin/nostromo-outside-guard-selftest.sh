@@ -76,6 +76,15 @@ check F2 f present "frozen active 45"
 # ...and a stale RESERVE with a fresh active account is not a freeze.
 run g '{"accounts":[{"email":"a@x","state":"fresh","measured_age_min":1.1,"active":true},{"email":"r@x","state":"fresh","measured_age_min":45,"active":false}]}'
 check G g absent "restart the broker"
+# panel89b9:C0: an inactive never-measured (borrowed) account must not blind the frozen check...
+run h '{"accounts":[{"email":"a@x","state":"fresh","measured_age_min":45,"active":true},{"email":"b@x","state":"stale","measured_age_min":null,"active":false}]}'
+check H1 h present "DRY would restart the broker"
+run h2 '{"accounts":[{"email":"a@x","state":"fresh","measured_age_min":1.0,"active":true},{"email":"b@x","state":"stale","measured_age_min":null,"active":false}]}'
+check H2 h2 absent "could not measure"
+check H3 h2 absent "restart the broker"
+# ...but an ACTIVE account with no measurement age still reads as unmeasured.
+run h4 '{"accounts":[{"email":"a@x","state":"stale","measured_age_min":null,"active":true},{"email":"b@x","state":"fresh","measured_age_min":1.0,"active":false}]}'
+check H4 h4 present "could not measure"
 
 # Controller resume (step 3). A usable active account, a limit-stopped transcript, a controller pane.
 tx() {  # $1 case dir, $2 minutes ago, $3 kind: limit|normal, $4 add a trailing system record (1/0)
