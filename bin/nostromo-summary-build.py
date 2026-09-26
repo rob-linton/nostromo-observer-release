@@ -67,7 +67,8 @@ def aged_set():
     """The CLOSE-OR-BLOCK set as the escalation-aging gate measured it (panelfad1:C7: a status and a
     digest called the set "5, all operator-owned" while the gate reported 19, 14 of them XO-owned).
     Read from the gate's own verdict file, never counted by hand: the count, a split by severity and by
-    owner (label "operator" = the operator's; everything else is the XO's to close), and the ids.
+    owner (label "operator", an "opq:" id, or an operator_gated close = the operator's; everything
+    else is the XO's to close), and the ids.
     A verdict file older than the last escalation write is flagged stale."""
     vpath = os.path.join(OR, "instruments", "escalation-aging.json")
     esc = os.path.join(OR, "escalations.jsonl")
@@ -75,7 +76,7 @@ def aged_set():
         v = json.load(open(vpath))
     except Exception as e:
         return {"count": None, "error": f"escalation-aging verdict unreadable: {e}"}
-    sev, label = {}, {}
+    sev, label, op_gated = {}, {}, set()
     try:
         for line in open(esc, errors="ignore"):
             try:
@@ -83,9 +84,26 @@ def aged_set():
             except Exception:
                 continue
             i = str(r.get("id") or "").strip().lower()
-            if i and "closes" not in r and "state" not in r:
+            st = str(r.get("state") or "").strip().lower()
+            if r.get("closes"):
+                # An operator_gated close marks the escalation as waiting on the operator, even when the
+                # gate does not honour it (a critical can only be resolved or superseded) (panel355c:K7).
+                if st == "operator_gated":
+                    op_gated.add(str(r["closes"]).strip().lower())
+                continue
+            # A row filed with state "open" is a finding, not a close; before panel355c:K7 any row with
+            # a state key was skipped, so those findings showed severity "?".
+            if i and st in ("", "open"):
                 sev[i] = str(r.get("severity") or "?").lower()
                 label[i] = str(r.get("label") or "").lower()
+    except Exception:
+        pass
+    # An escalation named on an open operator-decision line (MASTER_PLAN "- **OD-<n> ...") waits on
+    # the operator, which the close CLI cannot record for a critical (panel355c:K7).
+    try:
+        for line in open(os.path.join(REPO, "MASTER_PLAN.md"), errors="ignore"):
+            if re.match(r"-\s+\*\*OD-\d+", line):
+                op_gated.update(x.lower() for x in re.findall(r"panel[0-9a-z]+:[A-Za-z][A-Za-z0-9_-]*", line))
     except Exception:
         pass
     ids, by_sev, by_owner = [], {}, {"operator": 0, "xo": 0}
@@ -95,7 +113,8 @@ def aged_set():
         ids.append(i)
         s_ = sev.get(i.lower(), "?")
         by_sev[s_] = by_sev.get(s_, 0) + 1
-        owner = "operator" if (label.get(i.lower()) == "operator" or i.lower().startswith("opq:")) else "xo"
+        owner = "operator" if (label.get(i.lower()) == "operator" or i.lower().startswith("opq:")
+                               or i.lower() in op_gated) else "xo"
         by_owner[owner] += 1
     stale = bool(os.path.exists(esc) and os.path.getmtime(esc) > os.path.getmtime(vpath))
     return {"count": len(ids), "by_severity": by_sev, "by_owner": by_owner, "ids": ids,
