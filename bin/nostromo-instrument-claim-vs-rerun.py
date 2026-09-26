@@ -192,8 +192,10 @@ _STATS = {"pr_excluded_other_plan": 0, "pr_unparsed_verdict": 0, "pr_admitted_by
 # claim on exactly that sentence (2026-09-24). A verb use ("the suite passes on main") still counts.
 # A ratio inside a dotted address is not a verdict: '169.254/16' and '192.0.2.47/8' are CIDRs, and
 # sampleproject #8029 was held as 'unparsed verdict 254/16' on one (escalation tick-i7-parser-false-matches).
+# A number pair joined by hyphens on either side ("Stage 1-4/6-7") is a range, not a test verdict
+# (escalation tick1453:i7-stage-range-false-verdict: it blocked the floor on the docs-only #8438 and #8445).
 RX_UNPARSED_VERDICT = re.compile(
-    r"(?<![\d.])\b\d+\s*/\s*\d+\b(?![.\d])|\b(?:pass(?:ed|es(?!\s+(?:ran|were|of)\b))?|green)\b|\bexit[ =:]?0\b", re.I)
+    r"(?<![\d.-])\b\d+\s*/\s*\d+\b(?![.\d-])|\b(?:pass(?:ed|es(?!\s+(?:ran|were|of)\b))?|green)\b|\bexit[ =:]?0\b", re.I)
 
 
 def _title_cite_rx():
