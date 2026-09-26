@@ -65,6 +65,15 @@ import pathlib
 import re
 import sys
 
+# The aging gate treats these as critical too (panel2f18:U1); refuse the same closes for all of them.
+_CRITICAL_WORDS = {"critical", "crit", "blocker", "p0", "sev0", "sev1", "s0", "s1"}
+
+
+def _is_critical(row) -> bool:
+    word = re.sub(r"[^a-z0-9]", "", str(row.get("severity") or row.get("sev") or "").strip().lower().split(" ")[0]) \
+        if str(row.get("severity") or row.get("sev") or "").strip() else ""
+    return word in _CRITICAL_WORDS
+
 DEFAULT_LOG = os.path.expanduser(
     "~/src/nostromo-observer/reports/orchestrator/escalations.jsonl"
 )
@@ -207,7 +216,7 @@ def main():
     if args.state == "stood_down":
         # #846 (panel266a:C0/C8): escalation-aging does not honour a stand-down of a critical
         # escalation or of an operator question, so refuse to write one.
-        crit = [r for _, r in matches if str(r.get("severity") or "").strip().lower() == "critical"]
+        crit = [r for _, r in matches if _is_critical(r)]
         opq = [r for _, r in matches if str(r.get("id") or "").strip().lower().startswith("opq:")]
         if crit:
             refuse("a critical escalation cannot be stood down (escalation-aging will not honour it): "
@@ -216,7 +225,7 @@ def main():
         if opq:
             refuse("an operator question (opq: id) cannot be stood down: only the operator can answer "
                    "it. Use --state operator_gated with the OD-<n> in MASTER_PLAN.md that records it.")
-    if args.state == "operator_gated" and any(str(r.get("severity") or "").strip().lower() == "critical" for _, r in matches):
+    if args.state == "operator_gated" and any(_is_critical(r) for _, r in matches):
         refuse("a critical escalation cannot be closed operator_gated (escalation-aging will not honour it, "
                "panel5dfb:C5/C9): it keeps blocking until it is resolved with a backing artifact or superseded "
                "by a named escalation.")

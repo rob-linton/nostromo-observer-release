@@ -140,6 +140,11 @@ _SEVERITY_ALIASES = {
     "p1": "high", "sev2": "high", "s2": "high",
     "p2": "med", "sev3": "med", "s3": "med",
     "p3": "minor", "p4": "minor", "sev4": "minor", "s4": "minor",
+    # Every tier alias collapses to ONE canonical word (panel2f18:U1): 'crit' and 'blocker' got the
+    # critical threshold but missed the exact-string critical protections below, and 'major' ranked
+    # as med in the supersede check, so a critical written as 'crit' could be stood down.
+    "crit": "critical", "blocker": "critical", "major": "high",
+    "medium": "med", "moderate": "med", "low": "minor", "info": "minor",
 }
 _PROSE_SEVERITY_RX = re.compile(r"\bseverity\s*[=:]\s*['\"]?([A-Za-z0-9]+)", re.I)
 
