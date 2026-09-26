@@ -228,5 +228,23 @@ check("L RED: a never-measured account is stale and not counted in the weekly po
       recL["stale"] is True and recL.get("never_measured") is True and wr.get("pool_left_pts") == 40.0,
       f"stale={recL['stale']} pool={wr.get('pool_left_pts')}")
 
+# M (panel715a:C2/C4): the 18:17 case. Active at 74% 40 min ago, 88% now, window resets in 13 min:
+# the 100% cap falls after the reset (no cap projection), but the broker swaps at 90% in ~6 min.
+def acctM(email, h5, active=False, reset_min=13):
+    return {"email": email, "active": active, "h5": h5, "h5_reset_ms": MS(NOW + reset_min * timedelta(minutes=1)),
+            "d7": 36.0, "d7_reset_ms": MS(NOW + 100 * H), "state": "fresh", "updated_at_ms": MS(NOW)}
+rowsM = [snap(NOW - 40 * timedelta(minutes=1), [acctM("act", 74.0, True), acctM("res", 0.0, False, 260)])]
+resM = run(rowsM, snap(NOW, [acctM("act", 88.0, True), acctM("res", 0.0, False, 260)]))
+recM = next(r for r in resM["accounts"] if r["email"] == "act")
+check("M RED: the 90% swap is projected before the reset and raises budget_pressure, though no 100% cap is",
+      recM.get("projected_5h_cap_in_min") is None and recM.get("projected_swap_in_min") is not None
+      and recM["projected_swap_in_min"] < 30 and resM["budget_pressure"]
+      and any("auto-swap threshold" in r for r in resM["reasons"]),
+      f"swap={recM.get('projected_swap_in_min')} cap={recM.get('projected_5h_cap_in_min')} reasons={resM['reasons']}")
+resM2 = run(rowsM, snap(NOW, [acctM("act", 76.0, True), acctM("res", 0.0, False, 260)]))
+recM2 = next(r for r in resM2["accounts"] if r["email"] == "act")
+check("M GREEN: a slow climb that reaches 90% only after the reset projects no swap",
+      recM2.get("projected_swap_in_min") is None, f"swap={recM2.get('projected_swap_in_min')}")
+
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)

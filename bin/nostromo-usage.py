@@ -33,6 +33,12 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              30 minutes away (and before its 5h window resets).
     WEEKLY_HIGH_PCT   = 85   budget_pressure if EVERY account with 5h headroom has weekly >= 85%
                              (or no account has 5h headroom at all): failover has nowhere to go.
+    SWAP_THRESHOLD_PCT = 90  the broker's auto-failover threshold (broker/src/usage.rs
+                             swap_threshold_pct). `projected_swap_in_min` is the time until the
+                             ACTIVE account reaches it, which is when the broker swaps the active
+                             login, possibly onto a borrowed one (panel715a:C2/C4: the gates timed
+                             the 100% cap and missed the 90% swap). budget_pressure if the swap is
+                             projected within CAP_SOON_MIN, or the active account is already at it.
     HEADROOM_5H_MAX   = 90   an account "has 5h headroom" when its 5h % is below 90 and its
                              weekly % is below 100.
     UNUSABLE          5h >= 100 or weekly >= 100, or state needs_login (its token can neither be
@@ -77,6 +83,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 CAP_SOON_MIN = 30
+SWAP_THRESHOLD_PCT = 90.0
 WEEKLY_HIGH_PCT = 85.0
 HEADROOM_5H_MAX = 90.0
 MIN_BASELINE_MIN = 5.0
@@ -331,7 +338,8 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
             "measured_age_min": None, "stale": False,
             "delta_5h_pct": None, "delta_7d_pct": None, "delta_min": None,
             "rate_5h_pct_per_h": None, "projected_5h_cap_local": None,
-            "projected_5h_cap_in_min": None, "trend": "no earlier snapshot",
+            "projected_5h_cap_in_min": None, "projected_swap_in_min": None,
+            "projected_swap_local": None, "trend": "no earlier snapshot",
         }
         if not _num(a.get("updated_at_ms")):
             # Never measured (panel89b9:C2): report it as stale, and never as headroom below.
@@ -368,6 +376,15 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                 if bmin > 0:
                     rate_min = rise / bmin
                     rec["rate_5h_pct_per_h"] = round(rate_min * 60.0, 1)
+                    reset_ms0 = _num(a["h5_reset_ms"])
+                    if rate_min > 0 and h5 < SWAP_THRESHOLD_PCT:
+                        to_swap = (SWAP_THRESHOLD_PCT - h5) / rate_min
+                        swap_ms = now_ms + to_swap * 60000.0
+                        if reset_ms0 is None or swap_ms < reset_ms0:
+                            rec["projected_swap_in_min"] = round(to_swap)
+                            rec["projected_swap_local"] = _local(swap_ms)
+                    elif h5 >= SWAP_THRESHOLD_PCT and h5 < 100:
+                        rec["projected_swap_in_min"] = 0
                     if rate_min > 0 and h5 < 100:
                         to_cap = (100.0 - h5) / rate_min
                         cap_ms = now_ms + to_cap * 60000.0
@@ -400,6 +417,11 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
     elif active["unusable"]:
         reasons.append(f"active {active['email']} is AT its cap (5h {_fmt(active['five_hour_pct'])}, "
                        f"7d {_fmt(active['seven_day_pct'])})")
+    elif active.get("projected_swap_in_min") is not None and active["projected_swap_in_min"] < CAP_SOON_MIN:
+        reasons.append(f"active {active['email']} at {_fmt(active['five_hour_pct'])} (5h) projected to reach the "
+                       f"broker's {SWAP_THRESHOLD_PCT:g}% auto-swap threshold in ~{active['projected_swap_in_min']} min"
+                       f"{' (at ' + active['projected_swap_local'] + ')' if active.get('projected_swap_local') else ''}"
+                       ", when failover may pick a borrowed login")
     elif active["projected_5h_cap_in_min"] is not None and active["projected_5h_cap_in_min"] < CAP_SOON_MIN:
         reasons.append(f"active {active['email']} projected to hit its 5h cap in "
                        f"~{active['projected_5h_cap_in_min']} min (at {active['projected_5h_cap_local']}), "
@@ -466,6 +488,8 @@ def _human(res: dict, recorded) -> str:
             line += " | no earlier snapshot"
         if r["rate_5h_pct_per_h"] is not None:
             line += f" | 5h rate {r['rate_5h_pct_per_h']:+g}%/h"
+        if r.get("projected_swap_in_min") is not None and r["active"]:
+            line += f" | {SWAP_THRESHOLD_PCT:g}% SWAP in ~{r['projected_swap_in_min']}m"
         if r["projected_5h_cap_local"]:
             line += f" | 5h CAP projected {r['projected_5h_cap_local']} (~{r['projected_5h_cap_in_min']}m)"
         elif r["trend"] not in ("measured", "no earlier snapshot"):
