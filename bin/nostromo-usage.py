@@ -35,8 +35,10 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              (or no account has 5h headroom at all): failover has nowhere to go.
     HEADROOM_5H_MAX   = 90   an account "has 5h headroom" when its 5h % is below 90 and its
                              weekly % is below 100.
-    UNUSABLE          5h >= 100 or weekly >= 100 -> the account is marked UNUSABLE; an UNUSABLE
-                             ACTIVE account is budget_pressure on its own.
+    UNUSABLE          5h >= 100 or weekly >= 100, or state needs_login (its token can neither be
+                             used nor refreshed, e.g. an expired borrowed account) -> the account is
+                             marked UNUSABLE and never counts as 5h headroom; an UNUSABLE ACTIVE
+                             account is budget_pressure on its own (panel355c:K0).
     MIN_BASELINE_MIN  = 5    the projection's rate uses the newest earlier snapshot at least 5
                              minutes old in the SAME 5h window (so two runs a second apart do not
                              produce a rate from noise); the printed delta is always against the
@@ -324,7 +326,8 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
             "email": a["email"], "active": a["active"], "state": a["state"],
             "five_hour_pct": h5, "five_hour_resets_local": _local(a["h5_reset_ms"]),
             "seven_day_pct": d7, "seven_day_resets_local": _local(a["d7_reset_ms"]),
-            "unusable": bool((h5 is not None and h5 >= 100) or (d7 is not None and d7 >= 100)),
+            "unusable": bool((h5 is not None and h5 >= 100) or (d7 is not None and d7 >= 100)
+                             or a.get("state") == "needs_login"),
             "measured_age_min": None, "stale": False,
             "delta_5h_pct": None, "delta_7d_pct": None, "delta_min": None,
             "rate_5h_pct_per_h": None, "projected_5h_cap_local": None,
@@ -402,7 +405,7 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                        f"~{active['projected_5h_cap_in_min']} min (at {active['projected_5h_cap_local']}), "
                        f"under the {CAP_SOON_MIN}-min threshold")
     headroom = [r for r in out_accts
-                if not r.get("never_measured") and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
+                if not r.get("never_measured") and not r["unusable"] and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
                 and not (r["seven_day_pct"] is not None and r["seven_day_pct"] >= 100)]
     if not headroom:
         reasons.append(f"no account has 5h headroom (every account 5h >= {HEADROOM_5H_MAX:g}% or weekly 100%)")

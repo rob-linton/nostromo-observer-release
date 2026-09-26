@@ -94,6 +94,14 @@ res = run(rows, cur)
 wr = res.get("weekly_runway") or {}
 check("C needs_login excluded from pool", wr.get("pool_left_pts") == 40.0, f"pool={wr.get('pool_left_pts')}")
 
+# C2 (panel355c:K0): a needs_login reserve is UNUSABLE and is not 5h headroom, even at 5h 0%.
+rows = [snap(NOW - 2 * H, [acct("x", 40.0, NOW - 2 * H, 48, active=True)])]
+cur = snap(NOW, [acct("x", 60.0, NOW, 48, active=True), acct("z", 0.0, NOW, 100, state="needs_login")])
+res = run(rows, cur)
+z = next(r for r in res["accounts"] if r["email"] == "z")
+check("C2 needs_login reserve is UNUSABLE", z["unusable"] and "z" in res.get("unusable_accounts", []),
+      f"unusable={z['unusable']} list={res.get('unusable_accounts')}")
+
 # D: the baseline belongs to a different weekly window (reset stamp moved) -> not used.
 rows = [snap(NOW - 2 * H, [acct("x", 90.0, NOW - 2 * H, 1, active=True)])]
 cur = snap(NOW, [acct("x", 5.0, NOW, 167, active=True)])
