@@ -944,6 +944,9 @@ def _count_mismatch(c: dict, r: dict):
 # of test-entra-attach.sh. Now the receipt's claimed_cmd must appear in the PR's own title or
 # body: the whole command, or the file name of a script or path it runs.
 _UNNAMED_CMDS = []
+# panelfbc0:C9: green re-runs that ran a DIFFERENT command after a measured re-run of the same
+# claim failed (e.g. `shellcheck -S warning` after plain `shellcheck` failed). Never a discharge.
+_WEAKENED = []
 _KERNEL_CMD_RX = re.compile(r"local-gates\.tsv\s+kernel\b")
 _KERNEL_CLAIM_RX = re.compile(r"\bkernel(?:\s+gates)?\W{0,6}\d+\s*/\s*\d+|\ball\s+\d+\s+kernel\s+gates\b"
                               r"|\bkernel(?:\s+gates)?\s+x\s*\d+\s+pass(?:ed)?\b")  # "kernel x5 PASS" (#8249)
@@ -1059,8 +1062,23 @@ def _head_problem(c: dict, raw: dict) -> str:
     return f"wrong-head: the re-run ran at {rh[:9]}, which contains neither the PR head nor its merge commit"
 
 
+def _norm_cmd(cmd) -> str:
+    return " ".join(str(cmd or "").split())
+
+
+def _weakens(failed: str, green: str) -> bool:
+    """panelfbc0:C9: is `green` the failed check re-run with different options? True when the
+    commands differ and every non-option word of `failed` (program, script, files) appears in
+    `green`: `shellcheck -S warning a.sh` after `shellcheck a.sh` failed, or `cargo test` after
+    `cargo test --features x` failed. Then only the identical command passing later clears it."""
+    if not failed or not green or failed == green:
+        return False
+    need = {t for t in failed.split() if not t.startswith("-")}
+    return bool(need) and need <= set(green.split())
+
+
 def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, count_mismatches=None,
-               uncovered_roots=None):
+               uncovered_roots=None, negatives=None):
     """Does the set of GREEN measured receipts clear claim `c`? -> (ok, kinds_covered).
 
     A receipt counts when it names one of the claim's refs, post-dates the claim, is not the
@@ -1082,6 +1100,21 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
         if c["ts_dt"] is not None:
             if r["ts"] is None or r["ts"] < c["ts_dt"]:
                 continue  # re-run predates the claim: proves nothing
+        # panelfbc0:C9: once a measured re-run of this claim FAILED, only the SAME command passing
+        # later clears it (the tree changed). A different, weaker command (`shellcheck -S warning`
+        # after `shellcheck` failed) is not a re-run of the refuted claim.
+        # "The same check" = every non-option word of the failed command (program + files) is in the
+        # green one, but the commands differ: the options changed. A green run of a different script
+        # or tool on the same claim is a different check and is not affected.
+        _rc = _norm_cmd((r.get("raw") or {}).get("cmd"))
+        _wk = [n for n in (negatives or [])
+               if any(_ref_match(rr, c["refs"]) for rr in n["refs"])
+               and _weakens(_norm_cmd((n.get("raw") or {}).get("cmd")), _rc)]
+        if _wk:
+            _WEAKENED.append({"claim": c["label"], "cmd": _rc[:80], "by": r.get("by"),
+                              "ts": (r.get("raw") or {}).get("ts"),
+                              "failed": _norm_cmd((_wk[-1].get("raw") or {}).get("cmd"))[:80]})
+            continue
         if c.get("claimant") is None and re.sub(r"[^a-z]", "", str(r.get("by") or "").lower()) \
                 not in _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN:
             self_receipts.append({
@@ -1861,7 +1894,7 @@ def main() -> None:
         n_mm = len(count_mismatches)
         n_ur = len(uncovered_roots)
         ok, covered = _discharge(c, green, linked_refs, self_receipts, count_mismatches,
-                                 uncovered_roots)
+                                 uncovered_roots, negatives)
         need = _claim_kinds(c)
         if ok:
             continue
@@ -1959,6 +1992,14 @@ def main() -> None:
         _seen_hd.add(k)
         print(f"    HEAD-MISMATCH {u['claim']}: receipt by {u['by']} at {u['ts']} — {u['why']}")
     _seen_un = set()
+    _seen_wk = set()
+    for u in _WEAKENED:
+        k = (u["claim"], u["cmd"])
+        if k in _seen_wk or len(_seen_wk) >= 8:
+            continue
+        _seen_wk.add(k)
+        print(f"    WEAKENED-RERUN {u['claim']}: '{u['cmd']}' by {u['by']} at {u['ts']} passed, but '{u['failed']}' "
+              "had FAILED on this claim; only the same command passing later clears it")
     for u in _UNNAMED_CMDS:
         k = (u["claim"], u["cmd"])
         if k in _seen_un or len(_seen_un) >= 8:
@@ -2109,6 +2150,8 @@ def main() -> None:
         c2c3 += f"; {len(count_mismatches)} receipt(s) count-mismatch"
     if _UNNAMED_CMDS:
         c2c3 += f"; {len({(u['claim'], u['cmd']) for u in _UNNAMED_CMDS})} receipt(s) re-ran a check the PR never names"
+    if _WEAKENED:
+        c2c3 += f"; {len({(u['claim'], u['cmd']) for u in _WEAKENED})} receipt(s) re-ran a weaker command after a failed re-run"
     if _HEAD_MISMATCHES:
         c2c3 += f"; {len({(u['claim'], u['why']) for u in _HEAD_MISMATCHES})} receipt(s) ran on a tree without the PR's code"
     detail = (

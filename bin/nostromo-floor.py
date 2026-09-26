@@ -149,16 +149,21 @@ def main() -> int:
             blocking.append(f"{slug}:{v}")
 
     state = "BLOCKED" if blocking else "CLEAR"
+    # panelfbc0:U0: a claim-vs-rerun PASS can rest on XO waivers (never a re-run). Say how many,
+    # in the verdict itself, so a PASS is never read as "every claim was re-run".
+    _wm = re.search(r"(\d+) WAIVED", gates.get("claim-vs-rerun", {}).get("line") or "")
+    waived = int(_wm.group(1)) if _wm else 0
     now = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
     hist_err = append_history({
         "ts": now, "close_or_block": state, "blocking": blocking,
         "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
-        "observer_head": observer_head(),
+        "observer_head": observer_head(), "claims_waived": waived,
     })
     if hist_err:
         sys.stderr.write(f"WARN: floor-history.jsonl NOT appended ({hist_err})\n")
     if args.json:
-        doc = {"ts": now, "close_or_block": state, "blocking": blocking, "gates": gates}
+        doc = {"ts": now, "close_or_block": state, "blocking": blocking, "gates": gates,
+               "claims_waived": waived}
         if hist_err:
             doc["history_error"] = hist_err[:200]
         print(json.dumps(doc, separators=(",", ":")))
@@ -167,7 +172,8 @@ def main() -> int:
             g = gates[slug]
             tag = "BLOCKING" if g["blocking_gate"] else "info"
             print(f"{slug:24s} rc={g['rc']!s:4s} {g['verdict']:10s} [{tag}] {g['line'][:150]}")
-        print(f"CLOSE-OR-BLOCK: {state}" + (f" ({', '.join(blocking)})" if blocking else ""))
+        print(f"CLOSE-OR-BLOCK: {state}" + (f" ({', '.join(blocking)})" if blocking else "")
+              + (f"; claim-vs-rerun: {waived} claim(s) WAIVED by the XO, not re-run" if waived else ""))
     return 1 if blocking else 0
 
 
