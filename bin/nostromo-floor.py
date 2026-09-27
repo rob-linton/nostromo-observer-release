@@ -57,6 +57,10 @@ INFO = ("controller-clone-fresh", "unmerged-work", "deploy-current", "category-v
 ORDER = ("controller-clone-fresh", "unmerged-work", "claim-vs-rerun", "deploy-current",
          "category-vocabulary", "escalation-aging", "close-without-fix")
 TIMEOUT_S = 120
+# claim-vs-rerun pages the GitHub REST API (up to 30 pages) and checks CI per expired claim, so
+# with ~157 claims in its 7-day look-back it takes ~126-133 s and the flat 120 s limit turned
+# every floor run from 2026-09-28 01:50 into a GATE-ERROR that hid its real verdict (panele53e:C0).
+GATE_TIMEOUT_S = {"claim-vs-rerun": 420}
 VERDICT_LINE = re.compile(r"^\[I\d+ ")   # lib.emit's verdict prefix: "[I7 claim-vs-rerun] …"
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -99,11 +103,12 @@ def run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
     script = gates_dir / f"nostromo-instrument-{slug}.py"
     if not script.is_file():
         return {"rc": None, "line": f"gate script missing: {script}"}
+    limit = GATE_TIMEOUT_S.get(slug, TIMEOUT_S)
     try:
         p = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
-                           timeout=TIMEOUT_S)
+                           timeout=limit)
     except subprocess.TimeoutExpired:
-        return {"rc": None, "line": f"gate timed out after {TIMEOUT_S}s"}
+        return {"rc": None, "line": f"gate timed out after {limit}s"}
     except Exception as exc:  # noqa: BLE001 — any launch failure is a gate error, never a pass
         return {"rc": None, "line": f"gate failed to launch: {type(exc).__name__}: {exc}"}
     out = (p.stdout or "").strip() or (p.stderr or "").strip()
