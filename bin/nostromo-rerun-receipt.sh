@@ -337,6 +337,45 @@ HEAD_SHA="$(git -C "$TREE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 # The repo-relative directory the command ran in ('' = repo root). claim-vs-rerun clears a PR
 # claim only when these directories cover every code root the PR changed (panelwfda50:C2).
 TREE_PREFIX="$(git -C "$TREE" rev-parse --show-prefix 2>/dev/null || echo "?")"
+# panel5771:C2: a substring test on the joined command line let `env C='<claimed>' true`,
+# `test -n '<claimed>'` or `python3 -c "'<claimed>'"` record a measured exit 0 for a check that never
+# ran. The claimed command must RUN: its words must appear as consecutive argv elements, or as
+# consecutive words of a shell's -c script (quoted strings stay one word, so a claimed command that
+# only sits inside quotes does not count).
+if [ -n "${CLAIMED_CMD// }" ]; then
+  if ! python3 - "$CLAIMED_CMD" "$@" <<'PY2'
+import shlex, sys, os
+claimed, argv = sys.argv[1], sys.argv[2:]
+try:
+    want = shlex.split(claimed)
+except ValueError:
+    want = claimed.split()
+shells = {"bash", "sh", "zsh", "dash"}
+words, seen_shell, prev = [], False, ""
+for a in argv:
+    if seen_shell and prev.startswith("-") and not prev.startswith("--") and "c" in prev[1:]:
+        try:
+            parts = shlex.split(a, comments=True)
+        except ValueError:
+            parts = a.split()
+        words += [w.rstrip(";&|)") for w in parts if w.rstrip(";&|)")]
+    else:
+        words.append(a)
+    if os.path.basename(a) in shells:
+        seen_shell = True
+    prev = a
+n = len(want)
+ok = n > 0 and any(words[i:i + n] == want for i in range(len(words) - n + 1))
+sys.exit(0 if ok else 1)
+PY2
+  then
+    echo "REFUSED: the claimed command ('$CLAIMED_CMD') does not run as a command in the re-run: its words" \
+         "must appear as consecutive arguments (or consecutive words of a shell -c script), not inside a" \
+         "quoted string or an env assignment (panel5771:C2)." >&2
+    exit 2
+  fi
+fi
+
 # Milliseconds from python3: `date +%s%3N` is not portable — uutils coreutils (this box)
 # ignores %3N and prints nanoseconds, so duration_ms read ~1e6 too high.
 START_MS=$(now_ms)
