@@ -548,13 +548,22 @@ def cmd_get(ctx: Ctx, a) -> int:
         if not 1 <= a.line <= len(lines):
             raise Refused("%s has no line %d" % (a.name, a.line))
         value = lines[a.line - 1].rstrip("\r") + "\n"
+    if not value.strip():
+        # A secret is never blank. An empty value written as a 0-byte file passes every
+        # "file exists" check downstream and then fails authentication far from here.
+        raise AwsError("%s came back empty from SSM; nothing written" % a.name)
     if a.out == "-":
         sys.stdout.write(value)
         sys.stdout.flush()
         return EXIT_OK
     out = pathlib.Path(a.out).expanduser()
     if out.exists() and not a.force:
-        raise Refused("%s exists (pass --force to overwrite)" % out)
+        if out.is_file() and out.stat().st_size == 0:
+            # A 0-byte file holds no secret (a leftover from a failed write), so replacing it
+            # loses nothing; refusing here would keep the empty file in place for good.
+            print("replacing empty file %s" % out)
+        else:
+            raise Refused("%s exists (pass --force to overwrite)" % out)
     atomic_write(out, value)
     print("wrote %s (0600)" % out)
     return EXIT_OK
