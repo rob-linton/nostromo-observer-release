@@ -342,6 +342,24 @@ def run(tmp: pathlib.Path) -> int:
     check(rc == 2, "get --line out of range refused")
     rc, o, e = tool("get", "missing.txt", "--out", "-", *D)
     check(rc == 1, "get of a missing parameter errors")
+    empty = tmp / "was-empty.txt"
+    empty.write_bytes(b"")
+    rc, o, e = tool("get", "nonl.txt", "--out", str(empty), *D)
+    check(rc == 0 and empty.read_bytes() == SECRETS["nonl.txt"].encode(),
+          "get replaces an existing 0-byte file without --force")
+    st = json.loads(state.read_text())
+    blank = "%s/blank.txt" % pre
+    st["params"][blank] = {"Name": blank, "Type": "SecureString", "Value": "", "Version": 1, "Tier": "Standard",
+                           "DataType": "text", "LastModifiedDate": "2026-09-24T00:00:00", "Description": "blank",
+                           "KeyId": "alias/aws/ssm", "Tags": [], "Hist": [1]}
+    state.write_text(json.dumps(st))
+    btgt = tmp / "blank-out.txt"
+    rc, o, e = tool("get", "blank.txt", "--out", str(btgt), *D)
+    check(rc == 1 and not btgt.exists() and "empty" in e, "get of an empty value errors and writes no file")
+    rc, o, e = tool("get", "blank.txt", "--out", "-", *D)
+    check(rc == 1 and o == "", "get --out - of an empty value errors and prints nothing")
+    del st["params"][blank]
+    state.write_text(json.dumps(st))
 
     print("search / list / describe")
     st = json.loads(state.read_text())
