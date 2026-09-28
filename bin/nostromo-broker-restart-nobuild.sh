@@ -28,5 +28,20 @@ echo "old pid $OLD bin $BIN cwd $CWD log $LOG bind $BIND"
 kill "$OLD"; for i in $(seq 1 30); do kill -0 "$OLD" 2>/dev/null || break; sleep 0.2; done
 kill -0 "$OLD" 2>/dev/null && { echo "old broker did not exit"; rm -f "$ENVF"; exit 1; }
 setsid -f env -i bash --noprofile --norc -c 'while IFS= read -r -d "" kv; do export "$kv"; done < "$1"; rm -f "$1"; cd "$2" || exit 1; exec "$3" >>"$4" 2>&1' _ "$ENVF" "$CWD" "$BIN" "$LOG"
-for i in $(seq 1 50); do curl -fsS "http://$BIND/healthz" >/dev/null 2>&1 && { echo "healthz OK after ~$((i/5))s, new pid $(pgrep -u "$(id -u)" -x nostromo-broker)"; exit 0; }; sleep 0.2; done
+# A healthz answer alone is not proof the NEW broker is serving (t1705:guard-bounce-left-broker-dead:
+# the guard logged "healthz OK after ~0s" at 17:01 and no broker process existed at 17:05). Require a
+# new pid that differs from the old one, then let it settle and require the SAME pid to still be alive
+# and answering.
+for i in $(seq 1 50); do
+  NEW=$(pgrep -u "$(id -u)" -x nostromo-broker | head -1)
+  if [ -n "$NEW" ] && [ "$NEW" != "$OLD" ] && curl -fsS "http://$BIND/healthz" >/dev/null 2>&1; then
+    sleep 3
+    if kill -0 "$NEW" 2>/dev/null && [ "$(pgrep -u "$(id -u)" -x nostromo-broker | head -1)" = "$NEW" ] \
+       && curl -fsS "http://$BIND/healthz" >/dev/null 2>&1; then
+      echo "healthz OK after ~$((i/5))s and still serving 3 s later, new pid $NEW"; exit 0
+    fi
+    echo "new broker pid $NEW answered once but did not stay up; tail of log:"; tail -5 "$LOG"; exit 1
+  fi
+  sleep 0.2
+done
 echo "broker did NOT come up; tail of log:"; tail -5 "$LOG"; exit 1
