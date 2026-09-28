@@ -93,10 +93,20 @@ SLUG = "unmerged-work"
 
 
 def _ignored_branches() -> set:
-    """Branches that are landing targets, not unmerged work."""
+    """Branches that are landing targets, not unmerged work, plus any branch this ship's
+    floor-config lists under `unmerged_work_ignore_branches` (the floor runs each gate with no
+    env, so the env var alone cannot reach it; operator ruling OD-63, 2026-09-28, escalation
+    op-pending:K3-info-gates)."""
     raw = os.environ.get("NOSTROMO_I2_IGNORE_BRANCHES", "main,master")
-    names = {n.strip() for n in str(raw).split(",") if n.strip()}
-    return names or {"main", "master"}
+    names = {n.strip() for n in str(raw).split(",") if n.strip()} or {"main", "master"}
+    try:
+        cfg = json.load(open(os.path.join(lib.repo_root(), "reports/orchestrator/floor-config.json")))
+        extra = cfg.get("unmerged_work_ignore_branches") if isinstance(cfg, dict) else None
+        if isinstance(extra, list):
+            names |= {str(n).strip() for n in extra if str(n).strip()}
+    except (OSError, ValueError):
+        pass
+    return names
 
 
 def _parse_ls_remote(out: str, ignore: set) -> list:

@@ -152,9 +152,23 @@ def main():
         return 2
     if kind == "served-version":
         return served_version(dc)
+    if kind == "none":
+        # A ship with nothing deployed (no Flag Bridge console) turns this check off in its own
+        # floor-config, with a stated reason (operator ruling OD-63, 2026-09-28, escalation
+        # op-pending:K3-info-gates). Without a reason of >= 20 chars it is a wiring fault, not a pass.
+        why = str(dc.get("why") or "").strip()
+        if len(why) < 20:
+            msg = "CHECK_BROKEN: floor-config deploy_current kind=none needs a `why` of >= 20 chars"
+            write("vacuous", msg, [CFG], {"vacuous_kind": "wiring"})
+            print(msg)
+            return 2
+        msg = f"N/A: deploy-current is off on this ship (floor-config deploy_current kind=none): {why}"
+        write("pass", msg, [CFG], {"disabled": True})
+        print(msg)
+        return 0
     if kind == "flagbridge":
         return flagbridge()
-    msg = f"CHECK_BROKEN: floor-config deploy_current kind={kind!r} is not one of flagbridge|served-version"
+    msg = f"CHECK_BROKEN: floor-config deploy_current kind={kind!r} is not one of flagbridge|served-version|none"
     write("vacuous", msg, [CFG], {"vacuous_kind": "wiring"})
     print(msg)
     return 2
