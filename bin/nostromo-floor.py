@@ -38,6 +38,11 @@ per-gate rc + verdict, and the observer repo's HEAD short SHA — to
 NOSTROMO_REPORTS_DIR redirect it). Without it the only record of what the forcing function said
 at time T was the XO's prose. A history write failure is reported but never changes the verdict.
 Otherwise read-only: runs gates, mutates nothing else.
+
+NEW ESCALATIONS (operator ruling OD-35, 2026-09-28 /blockers): every run also lists the escalation
+rows filed since the PREVIOUS floor run (the last floor-history row's ts), and names each new
+CRITICAL on its own line so the XO raises it with the operator directly. This is a listing, not a
+gate: it never changes CLOSE-OR-BLOCK or the exit code.
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -88,6 +93,64 @@ def append_history(record: dict) -> str:
         return ""
     except Exception as exc:  # noqa: BLE001 — history is a record, never a verdict input
         return f"{type(exc).__name__}: {exc}"
+
+
+def _lib():
+    p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
+    spec = importlib.util.spec_from_file_location("nostromo_instrument_lib", p)
+    lib = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lib)
+    return lib
+
+
+def _parse_ts(s):
+    try:
+        t = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        return t if t.tzinfo else t.astimezone()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def new_escalations() -> dict:
+    """Escalation rows (an `id` or a `severity`, not a close row) filed after the previous floor run.
+
+    -> {"since": ts|None, "rows": [{id, severity, ts, reason}], "error": str}. OD-35: a listing only.
+    """
+    out = {"since": None, "rows": [], "error": ""}
+    try:
+        lib = _lib()
+        hist = lib.instruments_dir() / "floor-history.jsonl"
+        prev = None
+        if hist.exists():
+            for line in reversed(hist.read_text(encoding="utf-8", errors="replace").splitlines()):
+                try:
+                    prev = _parse_ts(json.loads(line).get("ts"))
+                except Exception:  # noqa: BLE001
+                    continue
+                if prev:
+                    break
+        out["since"] = prev.isoformat() if prev else None
+        esc = lib.reports_dir() / "escalations.jsonl"
+        if not esc.exists():
+            return out
+        for line in esc.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                r = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(r, dict) or r.get("closes") or r.get("state"):
+                continue
+            if not (r.get("id") or r.get("severity")):
+                continue
+            t = _parse_ts(r.get("ts"))
+            if t is None or (prev is not None and t <= prev):
+                continue
+            text = r.get("screen_excerpt") or r.get("reason") or ""
+            out["rows"].append({"id": r.get("id") or "(no id)", "severity": r.get("severity") or "?",
+                                "ts": r.get("ts"), "reason": str(text)[:160]})
+    except Exception as exc:  # noqa: BLE001 — a listing, never a verdict input
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
 
 
 def observer_head() -> str:
@@ -170,17 +233,20 @@ def main() -> int:
     refuted = int(_rm.group(1)) if _rm else 0
     for g in gates.values():
         g.pop("_full", None)
+    fresh = new_escalations()   # read BEFORE this run's history row moves the "previous run" mark
+    crit = [r for r in fresh["rows"] if str(r["severity"]).lower() == "critical"]
     now = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
     hist_err = append_history({
         "ts": now, "close_or_block": state, "blocking": blocking,
         "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
         "observer_head": observer_head(), "claims_waived": waived, "claims_refuted": refuted,
+        "new_escalations": len(fresh["rows"]), "new_critical": [r["id"] for r in crit],
     })
     if hist_err:
         sys.stderr.write(f"WARN: floor-history.jsonl NOT appended ({hist_err})\n")
     if args.json:
         doc = {"ts": now, "close_or_block": state, "blocking": blocking, "gates": gates,
-               "claims_waived": waived, "claims_refuted": refuted}
+               "claims_waived": waived, "claims_refuted": refuted, "new_escalations": fresh}
         if hist_err:
             doc["history_error"] = hist_err[:200]
         print(json.dumps(doc, separators=(",", ":")))
@@ -192,6 +258,14 @@ def main() -> int:
         print(f"CLOSE-OR-BLOCK: {state}" + (f" ({', '.join(blocking)})" if blocking else "")
               + (f"; claim-vs-rerun: {waived} claim(s) WAIVED by the XO, not re-run" if waived else "")
               + (f"; {refuted} merged green claim(s) measured FALSE (REFUTED)" if refuted else ""))
+        since = fresh["since"] or "the first run"
+        if fresh["error"]:
+            print(f"NEW ESCALATIONS: UNREAD ({fresh['error'][:150]})")
+        else:
+            print(f"NEW ESCALATIONS since {since}: {len(fresh['rows'])} (critical {len(crit)})"
+                  + (": " + ", ".join(r["id"] for r in fresh["rows"][:30]) if fresh["rows"] else ""))
+        for r in crit:
+            print(f"NEW CRITICAL, raise with the operator: {r['id']}: {r['reason']}")
     return 1 if blocking else 0
 
 
