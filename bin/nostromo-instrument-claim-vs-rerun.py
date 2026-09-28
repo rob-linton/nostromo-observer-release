@@ -1908,7 +1908,22 @@ def main() -> None:
             continue
         w = _waiver_for(c, waivers)
         if w is not None:
-            refuted = any(any(_ref_match(rr, c["refs"]) for rr in n["refs"]) for n in negatives)
+            # A failed re-run stops refuting once the SAME check (same claimed command) passed LATER
+            # with a command that is not a weakening of the failed one (xo0928:refute-deadlock). Without
+            # this, a claim whose PR names no command could never clear: its green re-run is CMD-NOT-NAMED,
+            # while an earlier harness-only failure of that same command still refuted it forever.
+            def _refute_lifted(n):
+                ncc = _norm_cmd((n.get("raw") or {}).get("claimed_cmd"))
+                nc = _norm_cmd((n.get("raw") or {}).get("cmd"))
+                for g in green:
+                    if (g.get("ts") is not None and n.get("ts") is not None and g["ts"] > n["ts"]
+                            and any(_ref_match(rr, c["refs"]) for rr in g["refs"])
+                            and ncc and _norm_cmd((g.get("raw") or {}).get("claimed_cmd")) == ncc
+                            and not _weakens(nc, _norm_cmd((g.get("raw") or {}).get("cmd")))):
+                        return True
+                return False
+            refuted = any(any(_ref_match(rr, c["refs"]) for rr in n["refs"]) and not _refute_lifted(n)
+                          for n in negatives)
             waived.append({"claim": c["label"], "claim_ts": c["ts"], "by": w.get("by"),
                            "waived_at": w["raw"].get("ts"), "expired": c["expired"],
                            "refuted": refuted,

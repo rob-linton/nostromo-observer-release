@@ -930,6 +930,21 @@ rc, out, fnd = _gate(_PC9, [_receipt("7703", "test result: FAILED", code=1,
                                      ts=(_NOW - _dt.timedelta(minutes=5)).isoformat()),
                             _receipt("7703", "test result: ok. 74 passed; 0 failed")])
 check("C9-GREEN a later green re-run discharges a refuted claim (rc 0)", rc, 0)
+# xo0928:refute-deadlock: a PR that names no command, refuted by a harness-only failure of a check,
+# is waivable once the SAME check passed later with a command that is not a weakening of the failed one.
+_PU = [_mpr(7704, "unit suite: 74 passed, 0 failed", _ago(hours=1), names_cmd=False)]
+_fail = dict(_receipt("7704", "PROVENANCE FAIL", code=3, ts=(_NOW - _dt.timedelta(minutes=5)).isoformat(),
+                      cmd="flock /tmp/l cargo test"), claimed_cmd="cargo test")
+_pass = dict(_receipt("7704", "test result: ok. 74 passed; 0 failed", cmd="build-lock.sh cargo test"), claimed_cmd="cargo test")
+rc, out, fnd = _gate(_PU, [_fail, _pass], waive=[("7704", "xo", _WHY)])
+check("RD-GREEN a later green of the same check lifts the refute so a waiver discharges (rc 0)", rc, 0)
+_weak_fail = dict(_receipt("7704", "FAILED", code=1, ts=(_NOW - _dt.timedelta(minutes=5)).isoformat(),
+                           cmd="cargo test --all-features"), claimed_cmd="cargo test")
+_weak_pass = dict(_receipt("7704", "test result: ok. 74 passed; 0 failed", cmd="cargo test"), claimed_cmd="cargo test")
+rc, out, fnd = _gate(_PU, [_weak_fail, _weak_pass], waive=[("7704", "xo", _WHY)])
+check("RD-RED a later WEAKER re-run does not lift the refute (rc 1)", rc, 1)
+rc, out, fnd = _gate(_PU, [_fail], waive=[("7704", "xo", _WHY)])
+check("RD-RED2 with no later green the refute stands (rc 1)", rc, 1)
 
 
 # ── panel4e9b:C6 — a compile-only receipt and a receipt at the wrong HEAD do not discharge ──
