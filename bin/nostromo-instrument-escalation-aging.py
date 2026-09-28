@@ -672,10 +672,16 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
                     "an open operator question cannot be stood down: only the operator can "
                     "answer it, so close it operator_gated on the OD that records it")
     if (state == "operator gated" and _severity(esc_row) == "critical"
-            and (close_ts is None or close_ts >= CRITICAL_GATED_RULES_SINCE)):
+            and (close_ts is None or close_ts >= CRITICAL_GATED_RULES_SINCE)
+            and not lib.od_verified(_close_text(close_row),
+                                    [_s_get(esc_row, "id").strip()] if _s_get(esc_row, "id").strip() else None,
+                                    require=lib.CRITICAL_RULED_RE)[0]):
+        # OD-25 (2026-09-28): honoured only when the cited OD's definition line records the
+        # operator's RULING; a critical waiting on an unanswered question still blocks.
         return ("critical-operator-gated",
-                "a critical escalation cannot be closed operator_gated: it keeps blocking until "
-                "it is resolved with a backing artifact or superseded by a named escalation")
+                "a critical escalation cannot be closed operator_gated unless the cited OD's line "
+                "records the operator's RULING (OD-25): it keeps blocking until it is resolved with a "
+                "backing artifact, superseded by a named escalation, or gated on a ruled OD")
     if state == "operator gated":
         _eid = _s_get(esc_row, "id").strip()
         od_ok, od_why = lib.od_verified(_close_text(close_row), [_eid] if _eid else None)

@@ -267,10 +267,19 @@ _OD_RE = re.compile(r"(?<![A-Za-z0-9])OD-\d{1,5}(?![0-9])", re.I)
 _PLAN_TEXT: dict = {}
 
 
-_OD_DEF_RE = r"^[ \t]*[-*][ \t]*(?:\*\*)?{od}(?![0-9])"
+# A definition line is a list item starting OD-<n> (bold or not) OR a table row whose first cell is
+# OD-<n>: the plan's decision table (`| OD-22 | ... |`) is where most ODs are recorded, and a list-only
+# pattern left every tabled decision unverifiable (operator ruling OD-25, 2026-09-28).
+_OD_DEF_RE = r"^[ \t]*(?:[-*]|\|)[ \t]*(?:\*\*)?{od}(?![0-9])"
 
 
 CRITICAL_DOWNGRADE_RE = r"\bdowngrad"
+
+# OD-25 (operator, 2026-09-28): a critical escalation may close operator_gated on an OD the operator has
+# RULED on. The definition line must carry the ruling (a "RULED <date>" or "✅ RULED" marker the XO writes
+# when recording the answer), so an OPEN question still cannot gate a critical closed: CLOSE-OR-BLOCK keeps
+# forcing an answer (panel5dfb:C5/C9), but an answered one no longer blocks forever.
+CRITICAL_RULED_RE = r"(?:\u2705\s*RULED|\bRULED\s+20\d\d-\d\d-\d\d)"
 
 
 def od_verified(text: str, names=None, require=None) -> tuple:
