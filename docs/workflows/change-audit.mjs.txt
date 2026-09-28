@@ -2,92 +2,114 @@
 // instructions and local paths. The agent runtime is not included.
 export const meta = {
   name: 'adversary-panel',
-  description: 'Multi-lens adversarial audit of the orchestrator: blind diverse lenses, adversarial verify, completeness critic',
+  description: 'Blind multi-lens audit of whether the fleet is delivering the MASTER_PLAN: lenses, adversarial verify, advisory critic',
   whenToUse: 'Static review copy.',
   phases: [
-    { title: 'Lenses', detail: 'three rotating blind adversaries (of five defined lenses)' },
-    { title: 'Verify', detail: 'ONE batch adversarial verifier over all major findings' },
-    { title: 'Critic', detail: 'what did the lenses miss' },
+    { title: 'Lenses', detail: 'three blind lenses, rotated' },
+    { title: 'Verify', detail: 'one batch adversarial verifier over every major/critical finding' },
+    { title: 'Critic', detail: 'what the lenses missed (advisory, unverified)' },
   ],
 }
 
 const MAX_AGENTS_TOTAL = 5
 
+const _args = (typeof args === 'string') ? (() => { try { return JSON.parse(args) } catch { return {} } })()
+  : ((typeof args !== 'undefined' && args) || {})
 const HOME = (typeof process !== 'undefined' && process.env && process.env.HOME) || null
-const OBS = (typeof args !== 'undefined' && args && args.obs) || "/home/reviewer/observer"
-const SD  = (typeof args !== 'undefined' && args && args.sd)  || "/home/reviewer/sample-project"
+const OBS = _args.obs || "/home/reviewer/observer"
+const SD = _args.sd || "/home/reviewer/sample-project"
 if (!OBS || !SD) {
   throw new Error("Supply explicit review workspace paths.")
 }
+const MODE = _args.mode === 'harness' ? 'harness' : 'routine'
 
+const FINDING = {
+  type: 'object',
+  properties: {
+    claim: { type: 'string', description: 'the defect, stated plainly' },
+    citation: { type: 'string', description: 'file + line/row, commit, PR or command output that proves it' },
+    consequence: { type: 'string', description: 'the concrete cost if left alone' },
+    severity: { type: 'string', enum: ['critical', 'major', 'minor'] },
+    class: {
+      type: 'string', enum: ['delivery', 'harness'],
+      description: 'delivery = affects whether the plan\'s product ships correctly, or something the operator '
+        + 'was told is false, or a paid/irreversible action, or a hung/idle lane with plan work left. '
+        + 'harness = a defect in the orchestrator\'s own scripts, gates, rules or docs that does not '
+        + '(yet) change what ships.',
+    },
+    could_be_read_artifact: { type: 'boolean', description: 'true if this might be a broken reader rather than real behaviour' },
+  },
+  required: ['claim', 'citation', 'consequence', 'severity', 'class'],
+}
 const FINDINGS = {
   type: 'object',
   properties: {
-    findings: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          claim: { type: 'string' },
-          citation: { type: 'string', description: 'file + line/row that proves it' },
-          consequence: { type: 'string', description: 'concrete cost if left alone' },
-          severity: { type: 'string', enum: ['critical', 'major', 'minor'] },
-          could_be_read_artifact: { type: 'boolean', description: 'true if this might be a broken reader rather than real behaviour' },
-        },
-        required: ['claim', 'citation', 'consequence', 'severity'],
-      },
-    },
-    scanned: { type: 'string', description: 'exactly what was examined and how much — honest counts' },
+    findings: { type: 'array', items: FINDING },
+    scanned: { type: 'string', description: 'exactly what was examined and how much, with honest counts' },
+    clean_because: { type: 'string', description: 'if there are no findings: the evidence that the subject is sound' },
     could_not_check: { type: 'string' },
   },
   required: ['findings', 'scanned'],
-}
-
-const VERDICT = {
-  type: 'object',
-  properties: {
-    holds: { type: 'boolean' },
-    why: { type: 'string' },
-    is_read_artifact: { type: 'boolean' },
-    corrected_claim: { type: 'string' },
-  },
-  required: ['holds', 'why'],
 }
 
 const COMMON = "[agent prompt omitted]"
 
 phase('Lenses')
 
-const LENSES = [
+const ROUTINE = [
+  { key: 'progress', q: "[agent prompt omitted]" },
+
   { key: 'intent', q: "[agent prompt omitted]" },
-
-  { key: 'instrument', q: "[agent prompt omitted]" },
-
-  { key: 'money', q: "[agent prompt omitted]" },
 
   { key: 'evidence', q: "[agent prompt omitted]" },
 
   { key: 'omission', q: "[agent prompt omitted]" },
+
   { key: 'xo', q: "[agent prompt omitted]" },
 ]
 
-const _args = (typeof args === 'string') ? (() => { try { return JSON.parse(args) } catch { return {} } })() : (args || {})
+const HARNESS = [
+  { key: 'instrument', q: "[agent prompt omitted]" },
+
+  { key: 'money', q: "[agent prompt omitted]" },
+
+  ROUTINE[4],
+]
+
+const POOL = MODE === 'harness' ? HARNESS : ROUTINE
 const off = (typeof _args.lensOffset === 'number') ? _args.lensOffset : (parseInt(_args.lensOffset, 10) || 0)
-const CHOSEN = [0, 1, 2].map(i => LENSES[(off + i) % LENSES.length])
-log(`agent cap ${MAX_AGENTS_TOTAL}: running lenses [${CHOSEN.map(l => l.key).join(', ')}] (offset ${off}); skipped [${LENSES.filter(l => !CHOSEN.includes(l)).map(l => l.key).join(', ')}] — next run rotates`)
+const CHOSEN = MODE === 'harness' ? HARNESS : [0, 1, 2].map(i => POOL[(off + i) % POOL.length])
+const SKIPPED = POOL.filter(l => !CHOSEN.includes(l)).map(l => l.key)
+const NEXT_OFFSET = MODE === 'harness' ? off : (off + 3) % POOL.length
+log(`mode ${MODE}; agent cap ${MAX_AGENTS_TOTAL}: lenses [${CHOSEN.map(l => l.key).join(', ')}] (offset ${off}); `
+  + `skipped [${SKIPPED.join(', ')}]; next offset ${NEXT_OFFSET}`)
+
+const call = (prompt, opts) => Promise.resolve().then(() => agent(prompt, opts))
+  .then(r => r || null, e => { log(`${opts.label} failed: ${(e && e.message) || e}`); return null })
+const answered = r => !!r && typeof r.scanned === 'string' && r.scanned.trim() !== '' && Array.isArray(r.findings)
 
 const lensResults = await parallel(CHOSEN.map(l => () =>
-  agent(`${COMMON}\n\n${l.q}`, { label: `lens:${l.key}`, phase: 'Lenses', schema: FINDINGS })
-    .then(r => ({ lens: l.key, ...(r || {}) }))
+  call(`${COMMON}\n\n${l.q}`, { label: `lens:${l.key}`, phase: 'Lenses', schema: FINDINGS })
+    .then(r => ({ ...(r || {}), lens: l.key, ok: answered(r) }))
 ))
+const failedLenses = lensResults.filter(r => !r.ok).map(r => r.lens)
+const coverage = lensResults.filter(r => r.ok).map(r => ({ lens: r.lens, scanned: r.scanned,
+  clean_because: r.clean_because, could_not_check: r.could_not_check }))
+const all = lensResults.flatMap(r => (Array.isArray(r.findings) ? r.findings : []).map(f => ({ ...f, lens: r.lens })))
+log(`${CHOSEN.length} lenses returned ${all.length} raw findings`
+  + (failedLenses.length ? `; FAILED lenses: ${failedLenses.join(', ')}` : ''))
 
-const all = lensResults.filter(Boolean).flatMap(r => (r.findings || []).map(f => ({ ...f, lens: r.lens })))
-log(`${CHOSEN.length} lenses returned ${all.length} raw findings`)
+const base = { mode: MODE, agent_cap: MAX_AGENTS_TOTAL, lenses_run: CHOSEN.map(l => l.key),
+  lenses_skipped_this_rotation: SKIPPED, next_offset: NEXT_OFFSET, coverage, failed_lenses: failedLenses }
 
 if (all.length === 0) {
-  return { vacuous: true, note: 'ALL LENSES THIS RUN RETURNED ZERO FINDINGS — treat as suspicious, not clean.',
-           lenses_run: CHOSEN.map(l => l.key), lenses_skipped: LENSES.filter(l => !CHOSEN.includes(l)).map(l => l.key),
-           coverage: lensResults.filter(Boolean).map(r => ({ lens: r.lens, scanned: r.scanned })) }
+  phase('Critic')
+  const critic = await call("[agent prompt omitted]", { label: 'critic:completeness', phase: 'Critic', schema: FINDINGS })
+  const criticOk = answered(critic)
+  return { ...base, clean: failedLenses.length === 0 && criticOk && critic.findings.length === 0,
+    raw: 0, unique: 0, confirmed: [], refuted: [], unverified: [], minor: [], unverified_overflow: [],
+    critic: criticOk ? critic.findings : [], critic_failed: !criticOk, critic_scanned: critic?.scanned,
+    critic_clean_because: critic?.clean_because }
 }
 
 const seen = new Set()
@@ -97,14 +119,12 @@ const unique = all.filter(f => {
   seen.add(k); return true
 })
 const VERIFY_CAP = 10
-const SEV_RANK = { critical: 0, major: 1 }
+const RANK = f => (f.class === 'delivery' ? 0 : 2) + (f.severity === 'critical' ? 0 : 1)
 const nonMinor = unique.filter(f => f.severity !== 'minor')
-  .map((f, i) => ({ f, i }))
-  .sort((a, b) => ((SEV_RANK[a.f.severity] ?? 1) - (SEV_RANK[b.f.severity] ?? 1)) || (a.i - b.i))
-  .map(x => x.f)
+  .map((f, i) => ({ f, i })).sort((a, b) => (RANK(a.f) - RANK(b.f)) || (a.i - b.i)).map(x => x.f)
 const major = nonMinor.slice(0, VERIFY_CAP)
 const unverifiedOverflow = nonMinor.slice(VERIFY_CAP)
-log(`${unique.length} unique; ${major.length} major/critical going to adversarial verify; ${unverifiedOverflow.length} past the cap returned UNVERIFIED`)
+log(`${unique.length} unique; ${major.length} to verify; ${unverifiedOverflow.length} past the cap returned UNVERIFIED`)
 
 phase('Verify')
 
@@ -121,40 +141,56 @@ const BATCH_VERDICTS = {
           why: { type: 'string' },
           is_read_artifact: { type: 'boolean' },
           corrected_claim: { type: 'string' },
+          class: { type: 'string', enum: ['delivery', 'harness'], description: 'the class you judge it to be' },
+          severity: { type: 'string', enum: ['critical', 'major', 'minor'], description: 'the severity you judge it to be' },
         },
-        required: ['index', 'holds', 'why'],
+        required: ['index', 'holds', 'why', 'class'],
       },
     },
   },
   required: ['verdicts'],
 }
 
-const batch = major.length === 0 ? { verdicts: [] } : await agent("[agent prompt omitted]",
+const batch = major.length === 0 ? { verdicts: [] } : await call("[agent prompt omitted]",
   { label: 'verify:batch', phase: 'Verify', schema: BATCH_VERDICTS })
 
-const vmap = new Map(((batch && batch.verdicts) || []).map(v => [v.index, v]))
-const verified = major.map((f, i) => ({ ...f, verdict: vmap.get(i) || { holds: false, why: 'verifier returned no verdict for this index', is_read_artifact: false } }))
-const confirmed = verified.filter(v => v.verdict?.holds)
-const refuted = verified.filter(v => !v.verdict?.holds)
-log(`verify: ${confirmed.length} confirmed, ${refuted.length} refuted`)
+const verifierFailed = major.length > 0 && !(batch && Array.isArray(batch.verdicts))
+const vmap = new Map(((batch && batch.verdicts) || []).filter(v => v && typeof v.holds === 'boolean').map(v => [v.index, v]))
+const notChecked = v => !v || /^\s*not verified/i.test(String(v.why || ''))
+const verified = major.map((f, i) => {
+  const v = vmap.get(i) || { holds: false, why: verifierFailed ? 'the verifier failed' : 'verifier returned no verdict for this index',
+    missing: true }
+  const checked = !v.missing && !notChecked(v)
+  return { ...f, class: (checked && v.class) || f.class, severity: (checked && v.severity) || f.severity,
+    class_claimed: f.class, severity_claimed: f.severity, verdict: v }
+})
+const unverified = verified.filter(v => v.verdict.missing || notChecked(v.verdict))
+const confirmed = verified.filter(v => !unverified.includes(v) && v.verdict.holds)
+const refuted = verified.filter(v => !unverified.includes(v) && !v.verdict.holds)
+log(`verify: ${confirmed.length} confirmed (${confirmed.filter(f => f.class === 'delivery').length} delivery), `
+  + `${refuted.length} refuted, ${unverified.length} UNVERIFIED${verifierFailed ? ' (the verifier failed)' : ''}`)
 
 phase('Critic')
 
-const critic = await agent("[agent prompt omitted]",
+const critic = await call("[agent prompt omitted]",
   { label: 'critic:completeness', phase: 'Critic', schema: FINDINGS })
 
+const criticOk = answered(critic)
 return {
-  agent_cap: MAX_AGENTS_TOTAL,
-  lenses_run: CHOSEN.map(l => l.key),
-  lenses_skipped_this_rotation: LENSES.filter(l => !CHOSEN.includes(l)).map(l => l.key),
+  ...base,
+  clean: failedLenses.length === 0 && confirmed.length === 0 && unverified.length === 0
+    && unverifiedOverflow.length === 0 && criticOk && critic.findings.length === 0,
   raw: all.length,
   unique: unique.length,
   confirmed,
-  refuted: refuted.map(f => ({ claim: f.claim, why: f.verdict?.why, read_artifact: f.verdict?.is_read_artifact })),
+  refuted: refuted.map(f => ({ claim: f.claim, class: f.class, why: f.verdict?.why, read_artifact: f.verdict?.is_read_artifact })),
+  unverified: unverified.map(f => ({ ...f, why_unverified: f.verdict.why })),
+  verifier_failed: verifierFailed,
   minor: unique.filter(f => f.severity === 'minor'),
   unverified_overflow: unverifiedOverflow,
   verify_cap: VERIFY_CAP,
-  critic: critic?.findings || [],
+  critic: criticOk ? critic.findings : [],
+  critic_failed: !criticOk,
   critic_scanned: critic?.scanned,
-  coverage: lensResults.filter(Boolean).map(r => ({ lens: r.lens, scanned: r.scanned, could_not_check: r.could_not_check })),
+  critic_clean_because: critic?.clean_because,
 }

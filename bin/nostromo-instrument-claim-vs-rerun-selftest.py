@@ -1130,6 +1130,109 @@ check("REVIEW-CLAIMKIND '7/7 check_your_work pass' is a review claim, not a test
       m._claim_kind("7/7 check_your_work pass"), "review")
 check("REVIEW-CLAIMKIND-CONTROL '12/12 pass' stays a test claim", m._claim_kind("12/12 pass"), "test")
 
+
+# ---- Harness v3 (operator ruling 2026-09-28): a green build-train result at the PR head is a re-run ----
+import json as _json
+_HEAD = "3f9a1c2b7d4e5f60718293a4b5c6d7e8f9012345"
+_BR = "PR/w-tools-x"
+
+
+def _train_verdict(results, kinds=("test",), head=_HEAD, roots=None, pkgs=None):
+    """Run _train_corroboration against fixture result files in a throwaway BUILD_TRAIN_DIR.
+    `roots` stubs the PR's code roots (None = cannot be computed); `pkgs` maps a root to its package."""
+    with tempfile.TemporaryDirectory() as _td:
+        (pathlib.Path(_td) / "results").mkdir()
+        for i, r in enumerate(results):
+            (pathlib.Path(_td) / "results" / f"train-{i}.json").write_text(_json.dumps(r))
+        _saved_btd = os.environ.get("BUILD_TRAIN_DIR")
+        _saved_fns = (m._pr_code_roots, m._root_package)
+        os.environ["BUILD_TRAIN_DIR"] = _td
+        m._TRAIN_RESULTS = None
+        m._pr_code_roots = lambda c: None if roots is None else set(roots)
+        m._root_package = lambda c, r: (pkgs or {}).get(r)
+        try:
+            return m._train_corroboration({"head_sha": head, "kinds": list(kinds), "phrase": "x"})
+        finally:
+            m._TRAIN_RESULTS = None
+            m._pr_code_roots, m._root_package = _saved_fns
+            if _saved_btd is None:
+                os.environ.pop("BUILD_TRAIN_DIR", None)
+            else:
+                os.environ["BUILD_TRAIN_DIR"] = _saved_btd
+
+
+def _tr(verdict="green", sha=_HEAD, steps=None, branch=_BR):
+    steps = steps if steps is not None else [
+        {"name": "fmt", "cmd": "cargo fmt --check", "rc": 0, "member": None},
+        {"name": f"extra:w-tools:{branch}:0", "cmd": "cargo test -p haos-mcp", "rc": 0, "member": branch, "passed": 41}]
+    return {"train_id": "train-20260928T010203Z", "members": [{"lane": "w-tools", "branch": branch, "sha": sha,
+                                                               "verdict": verdict}], "steps": steps}
+
+
+check("TRAIN-GREEN a green train at the PR head with a real test step clears a test claim",
+      bool(_train_verdict([_tr()])), True)
+check("TRAIN-SHA-RED a green train at a DIFFERENT head clears nothing",
+      _train_verdict([_tr(sha="aaaaaaa1111111122222223333333444444455555")]), None)
+check("TRAIN-SHORT-PREFIX a 7-hex prefix of the head matches", bool(_train_verdict([_tr(sha=_HEAD[:7])])), True)
+check("TRAIN-VERDICT-RED a red / inconclusive member clears nothing",
+      [_train_verdict([_tr(verdict=v)]) for v in ("red: 2 failing", "inconclusive (no data)")], [None, None])
+check("TRAIN-INHERITED 'green (only inherited failures)' is green",
+      bool(_train_verdict([_tr(verdict="green (only inherited failures)")])), True)
+check("TRAIN-COMPILE-ONLY-RED a compile-only green does not clear a TEST claim",
+      _train_verdict([_tr(verdict="green (gates + compile-only; functional evidence external: /x)")]), None)
+check("TRAIN-NO-RUN-RED a --no-run test step is not a test re-run",
+      _train_verdict([_tr(steps=[{"name": "extra:w:0", "cmd": "cargo test --no-run -p x", "rc": 0,
+                                  "member": _BR}])]), None)
+check("TRAIN-ZERO-TESTS-RED a test step that ran 0 tests is not a test re-run",
+      _train_verdict([_tr(steps=[{"name": "extra:w:0", "cmd": "cargo test -p x", "rc": 0, "member": _BR,
+                                  "passed": 0}])]), None)
+check("TRAIN-OTHER-MEMBER-RED another member's test step does not count for this PR",
+      _train_verdict([_tr(steps=[{"name": "extra:w:0", "cmd": "cargo test -p y", "rc": 0,
+                                  "member": "PR/someone-else", "passed": 9}])]), None)
+check("TRAIN-REVIEW-RED no train re-runs a model review verdict", _train_verdict([_tr()], kinds=("review",)), None)
+check("TRAIN-CLIPPY-KIND a clippy claim needs a green clippy step (test-only train: RED)",
+      _train_verdict([_tr()], kinds=("clippy",)), None)
+_API = "backend/crates/sampleproject-api"
+_MCP = "backend/crates/haos-mcp"
+_TOOL = "tools/haos-cluster-config-installer"
+_PKGS = {_API: "sampleproject-api", _MCP: "haos-mcp", _TOOL: "haos-cluster-config-installer"}
+check("TRAIN-CLIPPY-KIND ... and a green shared `clippy --workspace` clears it for a backend crate",
+      bool(_train_verdict([_tr(steps=[{"name": "clippy", "cmd": "cargo clippy --workspace", "rc": 0,
+                                       "member": None}])], kinds=("clippy",), roots={_API}, pkgs=_PKGS)), True)
+_owner = {"train_id": "owner-1", "members": [{"branch": _BR, "sha": _HEAD}],
+          "verdicts": {_BR: "inherited"},
+          "steps": [{"cmd": "cargo test -p haos-mcp", "rc": 0, "member": None, "passed": 12}]}
+check("TRAIN-OWNER-SCHEMA the box owner runner's verdicts{} + steps[].cmd schema is read",
+      bool(_train_verdict([_owner], roots={_MCP}, pkgs=_PKGS)), True)
+check("TRAIN-NO-HEAD a claim with no head sha (a decision-log claim) is never train-corroborated",
+      _train_verdict([_tr()], head=""), None)
+
+# ---- SCOPE (review round 2, the #8029 shape): a SHARED step counts only for the code it exercised ----
+_shared_mcp = [{"name": "haos-mcp", "cmd": "env HAOS_TEST_LANES=3-3 ../scripts/test-lane.sh cargo test -p haos-mcp "
+                "--features mcp-server --no-fail-fast", "rc": 0, "member": None, "passed": 116}]
+check("TRAIN-SCOPE-RED the shared haos-mcp suite does NOT clear a test claim for a PR that changed another crate",
+      _train_verdict([_tr(steps=_shared_mcp)], roots={_TOOL}, pkgs=_PKGS), None)
+check("TRAIN-SCOPE-GREEN ... and does clear one whose only code root is haos-mcp",
+      bool(_train_verdict([_tr(steps=_shared_mcp)], roots={_MCP}, pkgs=_PKGS)), True)
+check("TRAIN-SCOPE-RED a PR touching haos-mcp AND another crate is not cleared by the haos-mcp suite alone",
+      _train_verdict([_tr(steps=_shared_mcp)], roots={_MCP, _API}, pkgs=_PKGS), None)
+check("TRAIN-SCOPE-RED with the code roots unknown, a shared step clears nothing",
+      _train_verdict([_tr(steps=_shared_mcp)], roots=None, pkgs=_PKGS), None)
+check("TRAIN-SCOPE-OWN a step tagged with this member counts even when the roots are unknown",
+      bool(_train_verdict([_tr()], roots=None)), True)
+check("TRAIN-SCOPE-DOCS a docs-only PR (no code roots) is cleared by any green shared test step",
+      bool(_train_verdict([_tr(steps=_shared_mcp)], roots=set(), pkgs=_PKGS)), True)
+_shared_clippy = [{"name": "clippy", "cmd": "cargo clippy --all --all-targets --features s3,azure -- -D warnings",
+                   "rc": 0, "member": None}]
+check("TRAIN-SCOPE-RED a shared `clippy --all` (run in backend/) does not cover a tools/ crate",
+      _train_verdict([_tr(steps=_shared_clippy)], kinds=("clippy",), roots={_TOOL}, pkgs=_PKGS), None)
+check("TRAIN-SCOPE-FMT fmt is whole-tree: a shared fmt step clears an fmt claim whatever the roots",
+      bool(_train_verdict([_tr(steps=[{"name": "fmt", "cmd": "cargo fmt --all -- --check", "rc": 0,
+                                       "member": None}])], kinds=("fmt",), roots={_TOOL}, pkgs=_PKGS)), True)
+_r = _train_verdict([_tr(steps=_shared_mcp)], roots={_MCP}, pkgs=_PKGS) or {}
+check("TRAIN-SCOPE the result says which roots the shared step covered",
+      _r.get("shared_steps_cover"), {"test": [_MCP]})
+
 # ================================================================================================
 # OD-68 (operator, 2026-09-28 23:15), ROUND 2 after the adversarial review of observer PR #969: the six prose
 # sentences are skipped by an EXACT, REVIEWED list keyed by PR number, never by a general rule. The fragments below
