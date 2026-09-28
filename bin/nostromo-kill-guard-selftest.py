@@ -57,6 +57,22 @@ def main():
     ]
     if sysd:
         red.append(("the user systemd manager by number", f"kill {sysd}"))
+        # panelee35:C2: wrappers that carried the same kill past the guard.
+        red.append(("bash -c wrapping an ancestor kill", f"bash -c 'kill {sysd}'"))
+        red.append(("eval wrapping an ancestor kill", f'eval "kill {sysd}"'))
+        red.append(("inline python os.kill", f"python3 -c 'import os;os.kill({sysd},15)'"))
+        red.append(("inline perl kill", f"perl -e 'kill 15, {sysd}'"))
+        script = "/tmp/zz-kill-guard-selftest-%d.sh" % os.getpid()
+        with open(script, "w") as f:
+            f.write(f"#!/bin/sh\necho x\nkill {sysd}\n")
+        red.append(("script file that kills the user manager", f"sh {script}"))
+    red += [
+        ("systemctl --user exit (no kill word)", "systemctl --user exit"),
+        ("systemctl --user stop of a fleet unit", "systemctl --user stop nostromo-outside-guard.timer"),
+        ("loginctl terminate-user", "loginctl terminate-user developer"),
+        ("find -exec kill", "find /proc -maxdepth 1 -name 99999 -exec kill {} ;"),
+        ("computed kill inside bash -c", "bash -c 'kill $P'"),
+    ]
     if term_running:
         red.append(("pkill matching nostromo-term", "pkill -x nostromo-term"))
     else:
@@ -78,6 +94,10 @@ def main():
          "cat > /tmp/zz.md <<EOF\nkill -TERM $P was the outage command\nEOF"),
         ("quoted commit message", 'git commit -m "guard: xargs kill and kill $(pgrep x) are refused"'),
         ("single-quoted prose with separators", "echo 'a; kill $P | xargs kill'"),
+        ("script cleanup trap killing its child by variable", None),
+        ("bash -c with no kill", "bash -c 'echo hi'"),
+        ("systemctl --user status of a fleet unit", "systemctl --user status nostromo-outside-guard.timer"),
+        ("inline python with no kill", "python3 -c 'print(1)'"),
         ("not a Bash tool", None),
     ]
     bad = 0
@@ -87,7 +107,13 @@ def main():
         bad += not ok
         print(f"{'PASS' if ok else 'FAIL'} RED   {name}: rc={rc}")
     for name, cmd in green:
-        rc, err = run(cmd) if cmd is not None else run("kill $P", tool="Read")
+        if name.startswith("script cleanup trap"):
+            trap = "/tmp/zz-kill-guard-trap-%d.sh" % os.getpid()
+            with open(trap, "w") as f:
+                f.write('#!/bin/sh\nsleep 60 & pid=$!\ntrap \'kill "$pid"\' EXIT\n')
+            rc, err = run(f"bash {trap}")
+        else:
+            rc, err = run(cmd) if cmd is not None else run("kill $P", tool="Read")
         ok = rc == 0
         bad += not ok
         print(f"{'PASS' if ok else 'FAIL'} GREEN {name}: rc={rc} {err[:120]}")
