@@ -65,7 +65,10 @@ TIMEOUT_S = 120
 # claim-vs-rerun pages the GitHub REST API (up to 30 pages) and checks CI per expired claim, so
 # with ~157 claims in its 7-day look-back it takes ~126-133 s and the flat 120 s limit turned
 # every floor run from 2026-09-28 01:50 into a GATE-ERROR that hid its real verdict (panele53e:C0).
-GATE_TIMEOUT_S = {"claim-vs-rerun": 420}
+# close-without-fix resolves every fix-claiming close against gh PR/commit data and now runs past
+# 120 s (measured 2026-09-28: a standalone run took over 120 s), so the floor at 15:00 and 15:32 read
+# it as GATE-ERROR instead of its real verdict (tick1530:i8-floor-timeout).
+GATE_TIMEOUT_S = {"claim-vs-rerun": 420, "close-without-fix": 300}
 VERDICT_LINE = re.compile(r"^\[I\d+ ")   # lib.emit's verdict prefix: "[I7 claim-vs-rerun] …"
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
