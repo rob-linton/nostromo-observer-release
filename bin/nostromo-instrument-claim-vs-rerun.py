@@ -749,6 +749,10 @@ _RECEIPT_KIND_RX["test"] = re.compile(
     # --all" asserts every scenario outcome ("13/13 PASS"). Only an execution counts (bash/sh prefix or ./), so
     # `shellcheck .../rehearsal-harness/run.sh` stays a lint and never clears a test claim (panel wf_8b4b380d-fc0 C1).
     r"|(?:\b(?:bash|sh)\s+|\./)[\w./-]*harness[\w.-]*/[\w.-]+\.sh\b", re.I)
+# A read of GitHub's own CI record: `gh pr checks`, or bin/nostromo-main-ci-at.py for a claim that
+# main CI was green at a time. It covers only a 'generic' claim (a claim ABOUT ci, e.g. "ci green");
+# it is never a test, lint or gate re-run, so it clears nothing else (OD-61).
+_RECEIPT_KIND_RX["ci"] = re.compile(r"\bgh\s+pr\s+checks\b|(?:^|[\s/])nostromo-main-ci-at\.py\b", re.I)
 # A gate re-run executes the repo's own `scripts/check-*` scripts. A selftest harness is a test
 # run, not a gate run, so it is excluded here.
 _RECEIPT_KIND_RX["gates"] = re.compile(

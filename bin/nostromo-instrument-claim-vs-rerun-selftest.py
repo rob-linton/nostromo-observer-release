@@ -675,6 +675,16 @@ check("PIN-NONE a receipt pinned to a time no claim has clears nothing (rc 1, 2 
 _pinW = dict(_receipt("w3"), waived=True, reason=_WHY, exit_code=None, claim_ts=_rA["ts"])
 rc, out, fnd = _gate([], [_pinW], rows=[_rA, _rB])
 check("PIN-WAIVE a pinned waiver covers only its own claim (rc 1, 1 finding)", (rc, len(fnd)), (1, 1))
+# OD-61 — a read of GitHub's own CI record (bin/nostromo-main-ci-at.py, `gh pr checks`) corroborates a
+# claim ABOUT ci ("main CI green") and nothing else.
+_CIA = "python3 bin/nostromo-main-ci-at.py ExampleOrg/sampleproject 2026-09-25T17:18:49Z"
+_rci = {"ts": _ago(hours=30), "label": "w3", "pane_id": "p3", "reasoning_summary": "no dispatch; main CI green"}
+rc, out, fnd = _gate([], [dict(_receipt("w3", cmd=_CIA), claim_ts=_rci["ts"])], rows=[_rci])
+check("CIKIND-GREEN a main-CI record read clears a 'main CI green' row (rest, rc 2)", rc, 2)
+rc, out, fnd = _gate([], [dict(_receipt("w3", cmd="true"), claim_ts=_rci["ts"])], rows=[_rci])
+check("CIKIND-RED `true` still clears nothing (rc 1)", rc, 1)
+rc, out, fnd = _gate([], [dict(_receipt("w3", cmd=_CIA), claim_ts=_rA["ts"])], rows=[_rA])
+check("CIKIND-RED2 a CI record read does NOT clear a tests-green claim (rc 1)", rc, 1)
 with tempfile.TemporaryDirectory() as _d:
     _log = pathlib.Path(_d) / "r.jsonl"
     _w = lambda ts: _sp.run(["bash", str(_WRAPPER), "--waive", "--claim-ref", "w3", "--by", "xo", "--reason", _WHY,
