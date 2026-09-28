@@ -156,6 +156,33 @@ def new_escalations() -> dict:
     return out
 
 
+def served_version() -> dict:
+    """The version deploy-current measured this run (its JSON) and the one the previous floor run
+    recorded. panele51c:K0/C0: production moved to a new release and nothing surfaced it, because
+    the gate only compares against a pinned expectation; a CHANGE of the served version is printed
+    on its own line so the XO sees it the run it happens. Never changes the verdict."""
+    out = {"served": None, "previous": None, "changed": False}
+    try:
+        lib = _lib()
+        j = lib.instruments_dir() / "deploy-current.json"
+        if j.exists():
+            out["served"] = (json.loads(j.read_text(encoding="utf-8")) or {}).get("served")
+        hist = lib.instruments_dir() / "floor-history.jsonl"
+        if hist.exists():
+            for line in reversed(hist.read_text(encoding="utf-8", errors="replace").splitlines()):
+                try:
+                    v = json.loads(line).get("served_version")
+                except Exception:  # noqa: BLE001
+                    continue
+                if v:
+                    out["previous"] = v
+                    break
+        out["changed"] = bool(out["served"] and out["previous"] and out["served"] != out["previous"])
+    except Exception:  # noqa: BLE001 — a record, never a verdict input
+        pass
+    return out
+
+
 def observer_head() -> str:
     try:
         p = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
@@ -237,6 +264,7 @@ def main() -> int:
     for g in gates.values():
         g.pop("_full", None)
     fresh = new_escalations()   # read BEFORE this run's history row moves the "previous run" mark
+    sv = served_version()
     crit = [r for r in fresh["rows"] if str(r["severity"]).lower() == "critical"]
     now = datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
     hist_err = append_history({
@@ -244,12 +272,14 @@ def main() -> int:
         "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
         "observer_head": observer_head(), "claims_waived": waived, "claims_refuted": refuted,
         "new_escalations": len(fresh["rows"]), "new_critical": [r["id"] for r in crit],
+        "served_version": sv["served"],
     })
     if hist_err:
         sys.stderr.write(f"WARN: floor-history.jsonl NOT appended ({hist_err})\n")
     if args.json:
         doc = {"ts": now, "close_or_block": state, "blocking": blocking, "gates": gates,
-               "claims_waived": waived, "claims_refuted": refuted, "new_escalations": fresh}
+               "claims_waived": waived, "claims_refuted": refuted, "new_escalations": fresh,
+               "served_version": sv}
         if hist_err:
             doc["history_error"] = hist_err[:200]
         print(json.dumps(doc, separators=(",", ":")))
@@ -269,6 +299,9 @@ def main() -> int:
                   + (": " + ", ".join(r["id"] for r in fresh["rows"][:30]) if fresh["rows"] else ""))
         for r in crit:
             print(f"NEW CRITICAL, raise with the operator: {r['id']}: {r['reason']}")
+        if sv["served"]:
+            print(f"SERVED VERSION: {sv['served']}"
+                  + (f" (CHANGED from {sv['previous']}: production moved, raise with the operator)" if sv["changed"] else ""))
     return 1 if blocking else 0
 
 

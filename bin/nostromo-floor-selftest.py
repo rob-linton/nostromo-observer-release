@@ -196,6 +196,21 @@ with tempfile.TemporaryDirectory() as d:
     t2 = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env).stdout
     check("P: a second run sees nothing new", ": 0 (critical 0)" in t2 and "NEW CRITICAL" not in t2)
 
+# panele51c:K0/C0: a change of the served version since the previous floor run is printed on its own line.
+with tempfile.TemporaryDirectory() as d:
+    for slug in ALL:
+        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text("import sys\nprint('[stub]')\nsys.exit(0)\n")
+    rep = pathlib.Path(d) / "reports"; inst = rep / "instruments"; inst.mkdir(parents=True)
+    (inst / "floor-history.jsonl").write_text(json.dumps({"ts": "2026-09-28T10:00:00+10:00", "served_version": "2026.09.22.144625"}) + "\n")
+    (inst / "deploy-current.json").write_text(json.dumps({"served": "2026.09.28.020333"}))
+    env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(inst), NOSTROMO_REPORTS_DIR=str(rep))
+    t = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env)
+    check("Q: a served-version change is named, verdict unchanged",
+          "SERVED VERSION: 2026.09.28.020333 (CHANGED from 2026.09.22.144625" in t.stdout and t.returncode == 0)
+    t2 = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env)
+    check("Q: the next run records the new version and does not repeat the change",
+          "SERVED VERSION: 2026.09.28.020333" in t2.stdout and "CHANGED" not in t2.stdout)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
