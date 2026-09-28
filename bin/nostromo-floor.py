@@ -166,9 +166,12 @@ def cached_result(cache: dict, slug: str, gates_dir: pathlib.Path):
     ttl = cache_ttl_min()
     if ttl <= 0 or now - at > ttl * 60 or now < at:
         return None
-    if _newest_mtime(slow_gate_inputs(slug)) > at:
+    # The gate's own code and the committed operator rulings it reads are inputs too: a merged gate
+    # change or a new ruling must never be answered by a verdict the old code or old rulings produced.
+    own = [gates_dir / f"nostromo-instrument-{slug}.py", gates_dir / "nostromo-operator-rulings.json"]
+    if _newest_mtime(slow_gate_inputs(slug) + own) > at:
         return None
-    r = {k: e.get(k) for k in ("rc", "line", "full")}
+    r = {k: e.get(k) for k in ("rc", "line", "full", "ruled", "ruled_refuted")}
     r["cached"] = True
     r["age_min"] = round((now - at) / 60.0, 1)
     return r
@@ -293,6 +296,10 @@ def observer_head() -> str:
         return "unknown"
 
 
+RULED_LINE = re.compile(r"(?m)^\s*RULED(?:-REFUTED)?\s")
+RULED_REFUTED_LINE = re.compile(r"(?m)^\s*RULED-REFUTED\s")
+
+
 def run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
     t0 = time.monotonic()
     r = _run_gate(gates_dir, slug)
@@ -337,7 +344,12 @@ def _run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
     # "full" is kept for counting only: the 300-char "line" used to cut claim-vs-rerun's
     # "N REFUTED" off, so the operator line showed waivers and hid measured-false claims
     # (panele159:C5).
-    return {"rc": p.returncode, "line": full[:300], "full": full}
+    # OD-70/OD-71 (review of observer PR #969): claims cleared by an OPERATOR RULING are counted from the gate's own
+    # `RULED` / `RULED-REFUTED` lines on stdout, never from its verdict detail, which the gate clips at 200 characters
+    # and so could drop the count. A `RULING-REJECTED` line does not start with RULED and is not counted.
+    return {"rc": p.returncode, "line": full[:300], "full": full,
+            "ruled": len(RULED_LINE.findall(so or "")),
+            "ruled_refuted": len(RULED_REFUTED_LINE.findall(so or ""))}
 
 
 def verdict_for(slug: str, rc, line: str = "") -> str:
@@ -399,12 +411,14 @@ def main() -> int:
         r = results.get(slug) or {}
         if slug in to_run and r.get("rc") is not None:
             cache[slug] = {"rc": r["rc"], "line": r.get("line"), "full": r.get("full"),
+                           "ruled": r.get("ruled", 0), "ruled_refuted": r.get("ruled_refuted", 0),
                            "at_epoch": now_epoch, "gates_dir": str(gates_dir)}
             cache_dirty = True
     if cache_dirty:
         save_cache(cache)
 
     gates, blocking = {}, []
+    ruled = ruled_refuted = 0
     for slug in ORDER:
         r = results[slug]
         v = verdict_for(slug, r["rc"], r["line"])
@@ -413,6 +427,8 @@ def main() -> int:
                        "duration_s": r.get("duration_s"), "cached": bool(r.get("cached"))}
         if r.get("cached"):
             gates[slug]["age_min"] = r.get("age_min")
+        if slug == "claim-vs-rerun":
+            ruled, ruled_refuted = r.get("ruled") or 0, r.get("ruled_refuted") or 0
         if slug in BLOCKING and v in ("FAIL", "GATE-ERROR"):
             blocking.append(f"{slug}:{v}")
 
@@ -448,6 +464,7 @@ def main() -> int:
         "cached": cached,
         "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
         "observer_head": observer_head(), "claims_waived": waived, "claims_refuted": refuted,
+        "claims_ruled": ruled, "claims_ruled_refuted": ruled_refuted,
         "new_escalations": len(fresh["rows"]), "new_critical": [r["id"] for r in crit],
         "served_version": sv["served"],
     })
@@ -457,7 +474,8 @@ def main() -> int:
         doc = {"ts": now, "close_or_block": state, "blocking": blocking, "mode": mode,
                "attention": attention, "run": "fast" if args.fast else "full",
                "duration_s": duration_s, "gates": gates,
-               "claims_waived": waived, "claims_refuted": refuted, "new_escalations": fresh,
+               "claims_waived": waived, "claims_refuted": refuted, "claims_ruled": ruled,
+               "claims_ruled_refuted": ruled_refuted, "new_escalations": fresh,
                "served_version": sv}
         if hist_err:
             doc["history_error"] = hist_err[:200]
@@ -474,7 +492,10 @@ def main() -> int:
                   + (f" ({', '.join(attention)})" if attention else ""))
         print(head + f" [{duration_s}s, {'fast' if args.fast else 'full'}]"
               + (f"; claim-vs-rerun: {waived} claim(s) WAIVED by the XO, not re-run" if waived else "")
-              + (f"; {refuted} merged green claim(s) measured FALSE (REFUTED)" if refuted else ""))
+              + (f"; {refuted} merged green claim(s) measured FALSE (REFUTED)" if refuted else "")
+              + (f"; claim-vs-rerun: {ruled} claim(s) cleared by an operator RULING, not re-run"
+                 + (f" ({ruled_refuted} over a claim a measured re-run REFUTED)" if ruled_refuted else "")
+                 if ruled else ""))
         since = fresh["since"] or "the first run"
         if fresh["error"]:
             print(f"NEW ESCALATIONS: UNREAD ({fresh['error'][:150]})")

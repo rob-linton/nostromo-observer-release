@@ -87,3 +87,23 @@ one-line picture + what you're doing>.` One ack per question.
 Overlapping topics go in the status file only. The same pair on ≥3 consecutive ticks gets one desktop
 notification: `notify-send "orchestrator" "topic overlap: <a> and <b>" 2>/dev/null || osascript -e 'display
 notification "topic overlap: <a> and <b>" with title "orchestrator"' 2>/dev/null || true`. No injection.
+
+## 11. Re-running claims: several in one train run, and operator rulings
+
+- **One build-train run can discharge several claims** (#971). Repeat `--claim-ref <ref> --claimed-cmd '<cmd>'`
+  as ordered pairs (optionally `--claimed-by` / `--claim-ts` / `--member-head <PR head sha>` per pair), point
+  `--tree` at a worktree of I7's configured clone where the members are MERGED onto main, and run the union
+  command once. The wrapper refuses before running unless every claimed command runs in it and every member
+  head is an ancestor of the tree's HEAD, then writes one row per claim with a shared `run_id`. Each row is
+  judged as a single receipt, including the count check against the WHOLE run's output tail, so a member whose
+  stated count the tail does not carry is re-run alone; a failed train is a failure for every member.
+- **An operator RULING** (OD-69; OD-70/71 once their evidence exists) is one entry in the committed
+  `bin/nostromo-operator-rulings.json`. It clears one claim matched exactly (refs, claim_ts and phrase), and
+  only while each pinned evidence receipt (ts, claimed_cmd, head_sha) is in `reruns.jsonl`: measured, exit 0,
+  dated after the claim and after every failed re-run on the claim's refs. There is no `--ruling` wrapper mode,
+  and no command is inferred to be a test run. I7 prints it on its own `RULED` line (`RULED-REFUTED` after a
+  failed re-run, `RULING-REJECTED` with the reason), never as a re-run; the floor's line counts it beside the
+  waivers. **The XO never writes a ruling:** the entry is the operator's, added by a reviewed PR, and while
+  `PLAN_STATE: IN_FLIGHT` the file is frozen with the rest of `bin/`, so the operator lands it (their own
+  commit, or a `/harness-review` window). Put the ruling text you need in front of them with the claim's refs
+  and the evidence receipts' timestamps.

@@ -98,6 +98,32 @@ fi
 # I7 lists these on their own ARTIFACT-READ line and never counts them as a re-run. A PR that
 # changed code is refused (exit 2): re-run its claim, or waive it.
 #
+# ONE RUN, SEVERAL CLAIMS (a build train: several PRs tested together in one run). Repeat
+# --claim-ref and --claimed-cmd as ordered pairs (the i-th of each go together), optionally with a
+# --claimed-by, --claim-ts and --member-head per pair (--claimed-by / --claim-ts may also be given
+# once, shared by every pair):
+#   bin/nostromo-rerun-receipt.sh --by xo --tree <union worktree> --train '<train run id>' \
+#       --claim-ref '#8101' --claimed-cmd 'cargo test -p a' --claimed-by w1 --member-head <head A> \
+#       --claim-ref '#8102' --claimed-cmd 'cargo test -p b' --claimed-by w2 --member-head <head B> \
+#       -- bash -c 'set -o pipefail; rc=0; cargo test -p a || rc=1; cargo test -p b || rc=1; exit $rc'
+# Refused (exit 2) BEFORE anything runs: unequal pair counts, an empty claimed command, a claimed
+# command that does not run in the train by the same word rule as a single receipt, and a
+# --member-head that is not a commit sha or not an ANCESTOR of the tree's HEAD (the union tree must
+# contain the PR head it claims to test). A pair whose claimed-by is --by is refused with exit 3.
+# The command runs ONCE and writes ONE row per pair: each with the same measured exit code, output
+# tail and hash, clone, HEAD and timing, plus a shared `run_id`, `group_size` and `group_index`
+# (and `member_head` when given). Each row is judged by claim-vs-rerun exactly as a single receipt:
+#   * its head_sha (the union tree's HEAD) must descend from the PR's head or merge commit in I7's
+#     configured clone, so build the train in a worktree of that clone and MERGE the members (a
+#     squash or cherry-pick is not a descendant). I7 never reads member_head.
+#   * its output tail is the WHOLE run's, and I7's count check (C3) still applies: a member claim
+#     stating "74 passed" is not discharged by a tail that only says "656 passed" (COUNT-MISMATCH).
+#     Re-run such a member alone, or have the train print that member's own result last.
+#   * a failed train records the failure against EVERY member: the shared exit code cannot say
+#     which member failed, so none of them is corroborated, and each stays refuted for waivers until
+#     a later green run of its own claimed command.
+# The single-pair form (one --claim-ref) writes exactly the row it always did.
+#
 # CARGO RE-RUNS NEED --train (panele159:C1): a command running cargo test/clippy/build/check is
 # refused unless --train '<train run id, or why it is not a full build>' is given (#8078 ruling).
 #
@@ -106,7 +132,8 @@ fi
 # check's. That command form is refused (exit 2) unless the script sets `pipefail`.
 #
 # Exit: the RE-RUN's own exit code (so the caller sees what the check did), except
-#       2 = usage error, 3 = refused (self-receipt / self-waiver: by == claimed-by);
+#       2 = usage error (or a refused train, before anything ran),
+#       3 = refused (self-receipt / self-waiver / a self pair in a train: by == claimed-by);
 #       a waiver exits 0 once written.
 set -uo pipefail
 
@@ -116,15 +143,18 @@ CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="." E
 WAIVE=0 REASON="" ARTREAD=0 PR="" ARTIFACTS=() TRAIN="${NOSTROMO_RERUN_TRAIN:-}"
 CLAIM_TS=""
 WITHDRAW=0
+# Every per-claim flag is also collected in order, for the grouped (build train) form.
+CLAIM_REFS=() CLAIMED_CMDS=() CLAIMED_BYS=() CLAIM_TSS=() MEMBER_HEADS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --claim-ref)  CLAIM_REF="${2:-}"; shift 2 ;;
+    --claim-ref)  CLAIM_REF="${2:-}"; CLAIM_REFS+=("${2:-}"); shift 2 ;;
     --by)         BY="${2:-}"; shift 2 ;;
-    --claimed-by) CLAIMED_BY="${2:-}"; shift 2 ;;
+    --claimed-by) CLAIMED_BY="${2:-}"; CLAIMED_BYS+=("${2:-}"); shift 2 ;;
+    --member-head) MEMBER_HEADS+=("${2:-}"); shift 2 ;;
     --oracle)     ORACLE="${2:-}"; shift 2 ;;
     --note)       NOTE="${2:-}"; shift 2 ;;
-    --claimed-cmd) CLAIMED_CMD="${2:-}"; shift 2 ;;
+    --claimed-cmd) CLAIMED_CMD="${2:-}"; CLAIMED_CMDS+=("${2:-}"); shift 2 ;;
     --tree)       TREE="${2:-}"; shift 2 ;;
     --expect)     EXPECT="${2:-}"; shift 2 ;;
     --log)        LOG="${2:-}"; shift 2 ;;
@@ -135,7 +165,7 @@ while [ $# -gt 0 ]; do
     --artifact)   ARTIFACTS+=("${2:-}"); shift 2 ;;
     --reason)     REASON="${2:-}"; shift 2 ;;
     --train)      TRAIN="${2:-}"; shift 2 ;;
-    --claim-ts)   CLAIM_TS="${2:-}"; shift 2 ;;
+    --claim-ts)   CLAIM_TS="${2:-}"; CLAIM_TSS+=("${2:-}"); shift 2 ;;
     --)           shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -143,6 +173,71 @@ done
 
 [ -n "$CLAIM_REF" ] || { echo "--claim-ref is required (what claim this re-run is about)" >&2; exit 2; }
 [ -n "$BY" ]        || { echo "--by is required (who ran it)" >&2; exit 2; }
+
+norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
+
+# GROUPED FORM (a build train): more than one --claim-ref or --claimed-cmd. The pairs are matched by
+# position (the i-th --claim-ref with the i-th --claimed-cmd); every per-pair flag list must hold
+# 0, 1 (shared by every pair) or N values, except --member-head (0 or N). Everything here is checked
+# BEFORE the command runs, so a malformed train never spends a build.
+GROUPED=0
+if [ "${#CLAIM_REFS[@]}" -gt 1 ] || [ "${#CLAIMED_CMDS[@]}" -gt 1 ]; then
+  GROUPED=1
+  N_PAIRS="${#CLAIM_REFS[@]}"
+  if [ "$WAIVE" -eq 1 ] || [ "$ARTREAD" -eq 1 ] || [ "$WITHDRAW" -eq 1 ]; then
+    echo "REFUSED: several --claim-ref values are only for one measured run (a build train);" \
+         "write a waiver, withdrawal or artifact-read one claim at a time." >&2
+    exit 2
+  fi
+  if [ "${#CLAIMED_CMDS[@]}" -ne "$N_PAIRS" ]; then
+    echo "REFUSED: --claim-ref and --claimed-cmd must come in pairs; got ${N_PAIRS} --claim-ref and" \
+         "${#CLAIMED_CMDS[@]} --claimed-cmd." >&2
+    exit 2
+  fi
+  for _fc in "--claimed-by ${#CLAIMED_BYS[@]}" "--claim-ts ${#CLAIM_TSS[@]}"; do
+    _flag="${_fc% *}"; _cnt="${_fc##* }"
+    if [ "$_cnt" -ne 0 ] && [ "$_cnt" -ne 1 ] && [ "$_cnt" -ne "$N_PAIRS" ]; then
+      echo "REFUSED: $_flag was given $_cnt times for $N_PAIRS pairs; give it once (shared) or once per pair." >&2
+      exit 2
+    fi
+  done
+  if [ "${#MEMBER_HEADS[@]}" -ne 0 ] && [ "${#MEMBER_HEADS[@]}" -ne "$N_PAIRS" ]; then
+    echo "REFUSED: --member-head was given ${#MEMBER_HEADS[@]} times for $N_PAIRS pairs; give it once per pair or not at all." >&2
+    exit 2
+  fi
+  for ((_i = 0; _i < N_PAIRS; _i++)); do
+    [ -n "${CLAIM_REFS[$_i]}" ] || { echo "REFUSED: pair $((_i + 1)) has an empty --claim-ref." >&2; exit 2; }
+    [ -n "${CLAIMED_CMDS[$_i]// }" ] || {
+      echo "REFUSED: pair $((_i + 1)) (${CLAIM_REFS[$_i]}) has an empty --claimed-cmd; a train row without" \
+           "the claimed command discharges nothing." >&2; exit 2; }
+  done
+  # Expand a shared --claimed-by / --claim-ts to one value per pair.
+  if [ "${#CLAIMED_BYS[@]}" -le 1 ]; then
+    _cb="${CLAIMED_BYS[0]:-}"; CLAIMED_BYS=(); for ((_i = 0; _i < N_PAIRS; _i++)); do CLAIMED_BYS+=("$_cb"); done
+  fi
+  if [ "${#CLAIM_TSS[@]}" -le 1 ]; then
+    _ct="${CLAIM_TSS[0]:-}"; CLAIM_TSS=(); for ((_i = 0; _i < N_PAIRS; _i++)); do CLAIM_TSS+=("$_ct"); done
+  fi
+  for ((_i = 0; _i < N_PAIRS; _i++)); do
+    if [ -n "${CLAIM_TSS[$_i]}" ]; then
+      python3 -c 'import sys,datetime; datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00"))' "${CLAIM_TSS[$_i]}" 2>/dev/null \
+        || { echo "--claim-ts must be an ISO-8601 time, copied from the finding (pair $((_i + 1)): got '${CLAIM_TSS[$_i]}')" >&2; exit 2; }
+    fi
+    # A self pair is refused before the run: a train is not spent on a row that cannot count.
+    if [ -n "${CLAIMED_BYS[$_i]}" ] && [ "$(norm "$BY")" = "$(norm "${CLAIMED_BYS[$_i]}")" ]; then
+      echo "[receipt] REFUSED: pair $((_i + 1)) (${CLAIM_REFS[$_i]}): by == claimed-by. The claimant re-running" \
+           "itself is not a second observation; drop that pair from the train or have someone else run it." >&2
+      exit 3
+    fi
+  done
+elif [ "${#MEMBER_HEADS[@]}" -gt 1 ]; then
+  echo "REFUSED: --member-head was given ${#MEMBER_HEADS[@]} times for one claim." >&2
+  exit 2
+fi
+if [ "${#MEMBER_HEADS[@]}" -gt 0 ] && { [ "$WAIVE" -eq 1 ] || [ "$ARTREAD" -eq 1 ] || [ "$WITHDRAW" -eq 1 ]; }; then
+  echo "REFUSED: --member-head belongs to a measured run; a waiver, withdrawal or artifact-read runs nothing." >&2
+  exit 2
+fi
 # --claim-ts pins this row to the ONE claim made at that time (OD-61): I7 then matches it only to
 # that claim, never to every claim that shares its ref (a pane label is shared by every tick's row).
 if [ -n "$CLAIM_TS" ]; then
@@ -150,8 +245,6 @@ if [ -n "$CLAIM_TS" ]; then
     || { echo "--claim-ts must be an ISO-8601 time, copied from the finding (got '$CLAIM_TS')" >&2; exit 2; }
 fi
 export NOSTROMO_RECEIPT_CLAIM_TS="$CLAIM_TS"
-
-norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
 
 # BUILD TRAIN (panele159:C1). The operator's sampleproject #8078 ruling puts every FULL Rust build on
 # this box (fmt --check, workspace clippy, the haos-mcp suite, any full-workspace test run) on ONE
@@ -393,8 +486,8 @@ TREE_PREFIX="$(git -C "$TREE" rev-parse --show-prefix 2>/dev/null || echo "?")"
 # ran. The claimed command must RUN: its words must appear as consecutive argv elements, or as
 # consecutive words of a shell's -c script (quoted strings stay one word, so a claimed command that
 # only sits inside quotes does not count).
-if [ -n "${CLAIMED_CMD// }" ]; then
-  if ! python3 - "$CLAIMED_CMD" "$@" <<'PY2'
+claimed_cmd_runs() {  # $1 = the claimed command, rest = the argv that will run
+  python3 - "$@" <<'PY2'
 import shlex, sys, os
 claimed, argv = sys.argv[1], sys.argv[2:]
 try:
@@ -423,6 +516,9 @@ n = len(want)
 ok = n > 0 and any(words[i:i + n] == want for i in range(len(words) - n + 1))
 sys.exit(0 if ok else 1)
 PY2
+}
+if [ "$GROUPED" -eq 0 ] && [ -n "${CLAIMED_CMD// }" ]; then
+  if ! claimed_cmd_runs "$CLAIMED_CMD" "$@"
   then
     echo "REFUSED: the claimed command ('$CLAIMED_CMD') does not run as a command in the re-run: its words" \
          "must appear as consecutive arguments (or consecutive words of a shell -c script), not inside a" \
@@ -430,6 +526,45 @@ PY2
     exit 2
   fi
 fi
+# A TRAIN runs once, so EVERY pair's claimed command must run in it, by the same rule. One missing
+# claimed command refuses the whole train before it starts: its row would be an oracle mismatch.
+if [ "$GROUPED" -eq 1 ]; then
+  for ((_i = 0; _i < N_PAIRS; _i++)); do
+    if ! claimed_cmd_runs "${CLAIMED_CMDS[$_i]}" "$@"; then
+      echo "REFUSED: pair $((_i + 1)) (${CLAIM_REFS[$_i]}): the claimed command ('${CLAIMED_CMDS[$_i]}') does not" \
+           "run as a command in the train: its words must appear as consecutive arguments (or consecutive words" \
+           "of a shell -c script), not inside a quoted string or an env assignment (panel5771:C2). Nothing ran." >&2
+      exit 2
+    fi
+  done
+fi
+
+# --member-head <sha> (one per pair, optional) states the PR head a train included. A train tests a
+# UNION tree (main plus the members merged), so the head must be a commit that is an ANCESTOR of the
+# tree's HEAD; that is checked here, before anything runs. It is a pre-flight and a record only:
+# claim-vs-rerun does not read it. I7 checks the receipt's own head_sha against the PR's head or
+# merge commit by ancestry in its configured clone (_head_problem), so a stated member head can
+# never discharge anything by itself.
+MEMBER_HEADS_FULL=()
+for _h in "${MEMBER_HEADS[@]}"; do
+  if ! printf '%s' "$_h" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+    echo "REFUSED: --member-head must be a commit sha (7-40 hex characters), not a ref name (got '$_h')." >&2
+    exit 2
+  fi
+  _full="$(git -C "$TREE" rev-parse --verify -q "${_h}^{commit}" 2>/dev/null)"
+  if [ -z "$_full" ]; then
+    echo "REFUSED: --member-head $_h is not a commit in $TREE, so the run cannot have included it. Nothing ran." >&2
+    exit 2
+  fi
+  git -C "$TREE" merge-base --is-ancestor "$_full" HEAD 2>/dev/null
+  _anc=$?
+  if [ "$_anc" -ne 0 ]; then
+    echo "REFUSED: --member-head $_h is not an ancestor of the tree's HEAD ($HEAD_SHA in $TREE): the tree" \
+         "does not contain that PR head, so this run cannot re-run its claim. Nothing ran." >&2
+    exit 2
+  fi
+  MEMBER_HEADS_FULL+=("$_full")
+done
 
 # Milliseconds from python3: `date +%s%3N` is not portable — uutils coreutils (this box)
 # ignores %3N and prints nanoseconds, so duration_ms read ~1e6 too high.
@@ -454,63 +589,91 @@ case "$INDEPENDENCE" in
 esac
 
 mkdir -p "$(dirname "$LOG")"
-python3 - "$LOG" "$CLAIM_REF" "$CMD_STR" "$EXIT_CODE" "$BY" "$CLAIMED_BY" \
+# The claims this ONE run is a receipt for, as (claim_ref, claimed_cmd, claimed_by, claim_ts,
+# member_head) groups. The single form passes exactly one group and writes the same row as always.
+PAIR_ARGS=()
+if [ "$GROUPED" -eq 1 ]; then
+  for ((_i = 0; _i < N_PAIRS; _i++)); do
+    PAIR_ARGS+=("${CLAIM_REFS[$_i]}" "${CLAIMED_CMDS[$_i]}" "${CLAIMED_BYS[$_i]}" "${CLAIM_TSS[$_i]}"
+                "${MEMBER_HEADS_FULL[$_i]:-}")
+  done
+else
+  PAIR_ARGS+=("$CLAIM_REF" "$CLAIMED_CMD" "$CLAIMED_BY" "$NOSTROMO_RECEIPT_CLAIM_TS" "${MEMBER_HEADS_FULL[0]:-}")
+fi
+python3 - "$LOG" "$CMD_STR" "$EXIT_CODE" "$BY" \
              "$INDEPENDENCE" "$ORACLE" "$PROVES" "$NOTE" "$CLONE" "$HEAD_SHA" \
-             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$CLAIMED_CMD" "$EXPECT" "$TREE_PREFIX" <<'PY'
-import json, sys, datetime
-(log, ref, cmd, code, by, claimed_by, indep, oracle, proves, note,
- clone, head, t0, t1, out_sha, out_tail, claimed_cmd, expect, tree_prefix) = sys.argv[1:20]
-# The SAME test claim-vs-rerun's _oracle_problem applies: the command run must CONTAIN the
-# claimed command verbatim. An absent --claimed-cmd is "unstated", and I7 will not count it.
-unstated = not claimed_cmd.strip()
-mismatch = (not unstated) and claimed_cmd.strip() not in cmd
-row = {
-    "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-    "claim_ref": ref,
-    "cmd": cmd,
-    "exit_code": int(code),
-    "by": by,
-    "claimed_by": claimed_by or None,
-    "independence": indep,
-    "oracle": oracle,
-    "proves": proves,
-    "limits": "A receipt is evidence that a second party measured the same thing — NOT that "
-              "the thing measured is the right one. A check that cannot fail reproduces its "
-              "own wrong green under any re-run.",
-    "clone": clone,
-    "head_sha": head,
-    "tree_prefix": None if tree_prefix == "?" else tree_prefix.strip("/"),
-    "duration_ms": int(t1) - int(t0),
-    "output_sha256": out_sha,
-    "output_tail": out_tail[-400:],
-    "claimed_cmd": claimed_cmd or None,
-    "oracle_mismatch": mismatch,
-    "note": note or None,
-    "expect": expect,
-    # For a red receipt: did the pre-fix tree fail, as the claim's RED half says it should?
-    "red_reproduced": (int(code) != 0) if expect == "red" else None,
-    "written_by": "bin/nostromo-rerun-receipt.sh",
-}
-import os as _os
-if _os.environ.get("NOSTROMO_RECEIPT_CLAIM_TS", "").strip():
-    row["claim_ts"] = _os.environ["NOSTROMO_RECEIPT_CLAIM_TS"].strip()
-with open(log, "a") as fh:
-    fh.write(json.dumps(row) + "\n")
-mark = {"self": "REFUSED", "reproduced": "reproduced", "corroborated": "corroborated"}[indep]
-print(f"[receipt] {mark} claim={ref} by={by} exit={code} expect={expect} -> {log}")
-if expect == "red":
-    print("[receipt] RED reproduced: the pre-fix tree fails, as claimed." if int(code) != 0 else
-          "[receipt] RED NOT reproduced: the pre-fix tree PASSES, so this test did not detect "
-          "the defect it was written for.")
-if unstated:
-    print("[receipt] ORACLE UNSTATED: no --claimed-cmd, so I7 will NOT count this receipt. "
-          "Re-run with --claimed-cmd '<the command the claim stated>'.", file=sys.stderr)
-if mismatch:
-    print(f"[receipt] ORACLE MISMATCH: claimed {claimed_cmd!r} but ran {cmd!r}, which does not "
-          f"contain it. This exit code is NOT a verdict on the claim as stated.", file=sys.stderr)
-if indep == "self":
-    print("[receipt] by == claimed-by. This does NOT corroborate anything and I7 will not "
-          "count it. Have someone who did not make the claim re-run it.", file=sys.stderr)
+             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$EXPECT" "$TREE_PREFIX" "$GROUPED" \
+             "${PAIR_ARGS[@]}" <<'PY'
+import json, sys, datetime, uuid
+(log, cmd, code, by, indep, oracle, proves, note,
+ clone, head, t0, t1, out_sha, out_tail, expect, tree_prefix, grouped) = sys.argv[1:18]
+rest = sys.argv[18:]
+pairs = [rest[i:i + 5] for i in range(0, len(rest), 5)]
+grouped = grouped == "1"
+# One id for the whole run: every row it writes carries it, so the rows are visibly ONE measurement
+# (same exit code, output, clone, HEAD and timing), not N independent re-runs.
+run_id = f"{t0}-{uuid.uuid4().hex[:8]}" if grouped else None
+for idx, (ref, claimed_cmd, claimed_by, claim_ts, member_head) in enumerate(pairs, 1):
+  # The SAME test claim-vs-rerun's _oracle_problem applies: the command run must CONTAIN the
+  # claimed command verbatim. An absent --claimed-cmd is "unstated", and I7 will not count it.
+  unstated = not claimed_cmd.strip()
+  mismatch = (not unstated) and claimed_cmd.strip() not in cmd
+  row = {
+      "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+      "claim_ref": ref,
+      "cmd": cmd,
+      "exit_code": int(code),
+      "by": by,
+      "claimed_by": claimed_by or None,
+      "independence": indep,
+      "oracle": oracle,
+      "proves": proves,
+      "limits": "A receipt is evidence that a second party measured the same thing — NOT that "
+                "the thing measured is the right one. A check that cannot fail reproduces its "
+                "own wrong green under any re-run.",
+      "clone": clone,
+      "head_sha": head,
+      "tree_prefix": None if tree_prefix == "?" else tree_prefix.strip("/"),
+      "duration_ms": int(t1) - int(t0),
+      "output_sha256": out_sha,
+      "output_tail": out_tail[-400:],
+      "claimed_cmd": claimed_cmd or None,
+      "oracle_mismatch": mismatch,
+      "note": note or None,
+      "expect": expect,
+      # For a red receipt: did the pre-fix tree fail, as the claim's RED half says it should?
+      "red_reproduced": (int(code) != 0) if expect == "red" else None,
+      "written_by": "bin/nostromo-rerun-receipt.sh",
+  }
+  if claim_ts.strip():
+      row["claim_ts"] = claim_ts.strip()
+  if member_head:
+      # Verified by the wrapper BEFORE the run: an ancestor of head_sha. A record, never read by I7.
+      row["member_head"] = member_head
+  if grouped:
+      # A BUILD TRAIN: one run, one row per claim. The output tail is the WHOLE run's, so a member
+      # claim that states a pass count is still held to I7's count check against it (C3).
+      row["run_id"] = run_id
+      row["group_size"] = len(pairs)
+      row["group_index"] = idx
+  with open(log, "a") as fh:
+      fh.write(json.dumps(row) + "\n")
+  mark = {"self": "REFUSED", "reproduced": "reproduced", "corroborated": "corroborated"}[indep]
+  gtag = f" train={run_id} [{idx}/{len(pairs)}]" if grouped else ""
+  print(f"[receipt] {mark} claim={ref} by={by} exit={code} expect={expect}{gtag} -> {log}")
+  if expect == "red":
+      print("[receipt] RED reproduced: the pre-fix tree fails, as claimed." if int(code) != 0 else
+            "[receipt] RED NOT reproduced: the pre-fix tree PASSES, so this test did not detect "
+            "the defect it was written for.")
+  if unstated:
+      print("[receipt] ORACLE UNSTATED: no --claimed-cmd, so I7 will NOT count this receipt. "
+            "Re-run with --claimed-cmd '<the command the claim stated>'.", file=sys.stderr)
+  if mismatch:
+      print(f"[receipt] ORACLE MISMATCH: claimed {claimed_cmd!r} but ran {cmd!r}, which does not "
+            f"contain it. This exit code is NOT a verdict on the claim as stated.", file=sys.stderr)
+  if indep == "self":
+      print("[receipt] by == claimed-by. This does NOT corroborate anything and I7 will not "
+            "count it. Have someone who did not make the claim re-run it.", file=sys.stderr)
 PY
 
 [ "$INDEPENDENCE" = "self" ] && exit 3

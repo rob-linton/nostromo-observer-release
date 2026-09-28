@@ -247,11 +247,18 @@ check("V5: an advisory history row records mode, attention, run and duration",
 
 
 def _gates_dir(d, codes=None, sleep=0.0):
+    """Stub gates whose exit code comes from codes.json beside them: changing `codes` models the WORLD
+    changing (the gate would now fail) without touching the gate's code. A gate script is rewritten only
+    when its text changes, because the floor treats a changed gate script as an input change."""
     codes = codes or {}
+    (pathlib.Path(d) / "codes.json").write_text(json.dumps({s: codes.get(s, 0) for s in ALL}))
     for slug in ALL:
-        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text(
-            f"import sys, time\ntime.sleep({sleep})\nprint('[I0 {slug}] rc={codes.get(slug, 0)}')\n"
-            f"sys.exit({codes.get(slug, 0)})\n")
+        gp = pathlib.Path(d) / f"nostromo-instrument-{slug}.py"
+        text = (f"import json, pathlib, sys, time\ntime.sleep({sleep})\n"
+                f"rc = json.loads(pathlib.Path(__file__).with_name('codes.json').read_text())[{slug!r}]\n"
+                f"print(f'[I0 {slug}] rc={{rc}}')\nsys.exit(rc)\n")
+        if not gp.is_file() or gp.read_text() != text:
+            gp.write_text(text)
 
 
 def _floor(d, *extra, env_extra=None):
@@ -310,6 +317,12 @@ with tempfile.TemporaryDirectory() as d:
     rc, j = _floor(d, "--fast")
     check("CACHE5: a newer escalations.jsonl invalidates close-without-fix only",
           not j["gates"]["close-without-fix"]["cached"] and j["gates"]["claim-vs-rerun"]["cached"])
+    time.sleep(1.1)
+    _cg = pathlib.Path(d) / "nostromo-instrument-close-without-fix.py"
+    _cg.write_text(_cg.read_text() + "# edited\n")      # the gate's own code changes
+    rc, j = _floor(d, "--fast")
+    check("CACHE5b: a changed gate script invalidates that gate only",
+          not j["gates"]["close-without-fix"]["cached"] and j["gates"]["claim-vs-rerun"]["cached"])
     with tempfile.TemporaryDirectory() as d2:
         _gates_dir(d2, codes={"claim-vs-rerun": 1})
         env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "instruments"),
@@ -344,6 +357,72 @@ with tempfile.TemporaryDirectory() as d:
     check(f"HUNG: a hung gate is cut off at its timeout ({wall:.1f}s) and reads GATE-ERROR",
           wall < 10 and j["gates"]["deploy-current"]["verdict"] == "GATE-ERROR" and rc == 0)
     check("HUNG: the hung gate's child process was killed with it (no orphan)", not child_alive)
+
+# OD-70/OD-71 (review of observer PR #969, required change 1): claims an operator RULING cleared are shown on the
+# operator line, as waivers are, counted from claim-vs-rerun's own RULED / RULED-REFUTED stdout lines (never from its
+# verdict detail, which the gate clips at 200 characters). A RULING-REJECTED line is not a ruling and is not counted.
+_RULED_OUT = ("    RULED PR #7806 by OD-71 \"reconstructed\" (claimed t) at t by=xo on 1 measured evidence receipt(s) :: r\n"
+              "    RULED-REFUTED sampleproject4 by OD-70 \"refuted, then repaired\" (claimed t) at t by=xo :: r\n"
+              "    RULING-REJECTED PR #7901 OD-66: OD-66's line does not name 7901 — the claim stays open\n"
+              "[I7 claim-vs-rerun] PASS checked=3 findings=0 :: 3 green claims")
+_hist = []
+rc, j = run({}, lines={"claim-vs-rerun": _RULED_OUT}, history=_hist)
+check("R: ruled claims counted from I7's RULED lines (2, 1 over a refuted claim); RULING-REJECTED not counted",
+      (j.get("claims_ruled"), j.get("claims_ruled_refuted")) == (2, 1))
+check("R: a ruling never changes the verdict (still CLEAR, exit 0)", rc == 0 and j["close_or_block"] == "CLEAR")
+check("R: floor-history records claims_ruled / claims_ruled_refuted",
+      bool(_hist) and (_hist[-1].get("claims_ruled"), _hist[-1].get("claims_ruled_refuted")) == (2, 1))
+rc, j = run({})
+check("R-BASELINE no RULED lines -> claims_ruled 0", (j.get("claims_ruled"), j.get("claims_ruled_refuted")) == (0, 0))
+with tempfile.TemporaryDirectory() as d:
+    for slug in ALL:
+        text = _RULED_OUT if slug == "claim-vs-rerun" else "[stub]"
+        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text(f"import sys\nprint({text!r})\nsys.exit(0)\n")
+    env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "instruments"),
+               NOSTROMO_REPORTS_DIR=str(pathlib.Path(d) / "rep"), BUILD_TRAIN_DIR=str(pathlib.Path(d) / "train"))
+    env.pop("NOSTROMO_FLOOR_BLOCKING", None)
+    t = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env).stdout
+    check("R: the operator line names the rulings beside the waivers",
+          "claim-vs-rerun: 2 claim(s) cleared by an operator RULING, not re-run "
+          "(1 over a claim a measured re-run REFUTED)" in t)
+    for slug in ALL:
+        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text("import sys\nprint('[stub]')\nsys.exit(0)\n")
+    t = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env).stdout
+    check("R-BASELINE with no ruling the operator line says nothing about rulings",
+          "FLOOR (advisory, nothing blocks): CLEAR" in t and "RULING" not in t)
+
+# Merge of #969 into v3: claim-vs-rerun is a CACHED slow gate, so a --fast run must report the RULED counts the
+# cached run measured, and a change to the committed rulings file (or the gate's own code) must never be answered
+# from the cache.
+with tempfile.TemporaryDirectory() as d:
+    for slug in ALL:
+        text = _RULED_OUT if slug == "claim-vs-rerun" else "[stub]"
+        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text(f"import sys\nprint({text!r})\nsys.exit(0)\n")
+    env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "instruments"),
+               NOSTROMO_REPORTS_DIR=str(pathlib.Path(d) / "rep"), BUILD_TRAIN_DIR=str(pathlib.Path(d) / "train"))
+    env.pop("NOSTROMO_FLOOR_BLOCKING", None)
+    env.pop("NOSTROMO_FLOOR_CACHE_TTL_MIN", None)
+    def _floor(*extra):
+        r = subprocess.run([sys.executable, str(FLOOR), "--json", "--gates-dir", d, *extra],
+                           capture_output=True, text=True, env=env)
+        return json.loads(r.stdout)
+    _floor()                                              # a full run fills the cache
+    j = _floor("--fast")
+    check("R-CACHE a --fast run reuses claim-vs-rerun and keeps its RULED counts (2, 1)",
+          j["gates"]["claim-vs-rerun"].get("cached") is True
+          and (j.get("claims_ruled"), j.get("claims_ruled_refuted")) == (2, 1))
+    time.sleep(0.05)
+    (pathlib.Path(d) / "nostromo-operator-rulings.json").write_text('{"rulings": []}')
+    j = _floor("--fast")
+    check("R-CACHE a changed rulings file is never answered from the cache", not j["gates"]["claim-vs-rerun"].get("cached"))
+    j = _floor("--fast")
+    check("R-CACHE-CONTROL with nothing changed since, the next --fast run reuses it again",
+          j["gates"]["claim-vs-rerun"].get("cached") is True)
+    time.sleep(0.05)
+    _g = pathlib.Path(d) / "nostromo-instrument-claim-vs-rerun.py"
+    _g.write_text(_g.read_text())
+    j = _floor("--fast")
+    check("R-CACHE a changed gate script is never answered from the cache", not j["gates"]["claim-vs-rerun"].get("cached"))
 
 print()
 if FAILS:
