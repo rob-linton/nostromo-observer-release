@@ -98,6 +98,11 @@ THE RECEIPT LOG  (INPUT B) — <reports_dir>/instruments/reruns.jsonl
       written_by string  must be "bin/nostromo-rerun-receipt.sh"
       claimed_cmd string the command the CLAIM stated (--claimed-cmd). REQUIRED: `cmd` must
                          CONTAIN it verbatim, or the row is 'unusable' (panel wf_c9afd330-240 C1)
+      run_id, group_size, group_index, member_head   (optional) a BUILD TRAIN: one run of the
+                         wrapper for several claims writes one row per claim, sharing run_id. Each
+                         row is judged exactly as a single receipt (refs, ordering, independence,
+                         oracle, kinds, code roots, head ancestry, C3 count). These fields are a
+                         record only: no rule reads member_head, and the head check uses head_sha.
     Example:
       {"ts":"2026-09-06T22:40:00+10:00","claim_ref":"#296","cmd":"cargo test --workspace",
        "claimed_cmd":"cargo test --workspace","exit_code":0,"by":"watchdog",
@@ -1189,11 +1194,17 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
             continue
         # C3: a re-run whose output states a different pass count than the claim did is no
         # corroboration of it (claimed 22/22, re-run printed 21/21).
+        # A BUILD-TRAIN row (bin/nostromo-rerun-receipt.sh with several --claim-ref, one run for N
+        # claims) is held to the SAME count check: its output tail is the whole run's, which is no
+        # verdict on one member's stated count. The rule is not relaxed for it; the train's run_id is
+        # only carried into the report so the fix (re-run that member alone) is obvious.
         mm = _count_mismatch(c, r)
         if mm is not None:
             if count_mismatches is not None:
+                _raw = r.get("raw") or {}
                 count_mismatches.append({"claim": c["label"], "claimed": mm[0], "rerun": mm[1],
-                                         "by": r.get("by"), "ts": (r.get("raw") or {}).get("ts")})
+                                         "by": r.get("by"), "ts": _raw.get("ts"),
+                                         "run_id": _raw.get("run_id"), "group_size": _raw.get("group_size")})
             continue
         # panel4e9b:C6 (3): the re-run must have run on a tree that contains the PR's code.
         hp = _head_problem(c, r.get("raw") or {})
@@ -2108,8 +2119,10 @@ def main() -> None:
         print(f"    CMD-NOT-NAMED {u['claim']}: re-run of '{u['cmd']}' by {u['by']} at {u['ts']} — the PR "
               "never names that check, so it does not corroborate the PR")
     for mm in count_mismatches[:8]:
+        _train = (f" (build train {mm['run_id']}, {mm['group_size']} claims: its output is the whole run's; "
+                  "re-run this claim alone)") if mm.get("run_id") else ""
         print(f"    COUNT-MISMATCH {mm['claim']}: claimed {mm['claimed']} passed, re-run by {mm['by']} "
-              f"at {mm['ts']} printed {mm['rerun']} — the receipt does not corroborate the claim")
+              f"at {mm['ts']} printed {mm['rerun']} — the receipt does not corroborate the claim{_train}")
 
     # C2: only EXPIRED claims, every one corroborated / waived / CI-covered = the fleet is at rest.
     # Keep the pre-C2 verdict for that state (VACUOUS DRIED-UP, which does not block) instead of
