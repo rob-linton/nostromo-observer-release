@@ -202,6 +202,52 @@ _STATS = {"pr_excluded_other_plan": 0, "pr_unparsed_verdict": 0, "pr_admitted_by
 RX_UNPARSED_VERDICT = re.compile(
     r"(?<![\d.-])\b\d+\s*/\s*\d+\b(?![.\d-])|\b(?:pass(?:ed|es(?!\s+(?:ran|were|of)\b))?|green)\b|\bexit[ =:]?0\b", re.I)
 
+# OD-68 (operator, 2026-09-28 23:15), round 2 after the adversarial review of observer PR #969: the six ordinary
+# sentences the fallback took as TEST claims in sampleproject #7803-#7809 are skipped by an EXACT, REVIEWED LIST, never
+# by a general rule. The round-1 heuristics (a noun "pass" after a determiner, "rules N/N", a verdict after "#N ...
+# shows", "its own test", quotes, "passes at ... only", "passes silently", number lists) also hid real verdicts
+# ("The result: PASS", "Fixes #8011; the run shows 212/212"), so the ruling's "without losing real verdicts" failed.
+# Each entry: the execution-repo PR number -> (the sentence fragment, verbatim from the PR body; the verdict-shaped
+# word inside it that is skipped; why it is prose). Source: /var/tmp/xo-cvr/claim-table.md rows 8-13, fragments
+# copied from `gh pr view <n> --json title,body` (saved in /var/tmp/xo-cvr/prs2/). The fallback keeps scanning after
+# a skipped word, so a genuine verdict later in the same body still makes the PR a claim.
+_OD68_PROSE = {
+    7809: ("Six sentences said work was still owed that this same correction pass had **already landed**", "pass",
+           "noun: 'a correction pass' (claim-table row 8)"),
+    7808: ("The rung-2 cert (#6760) reports **both** GA floors PASS on n=5 real 10,000-file drains", "PASS",
+           "quotes #6760's rung-2 cert result to limit its scope; #7808 ran no drain (row 9)"),
+    7807: ("Its own test seeds every user at clearance 5, so it stays green in each case.", "green",
+           "describes a frozen branch's own test, as a criticism of it (row 10)"),
+    7805: ("a verification pass over its concrete claims came back **17 corrected against 6 confirmed**.", "pass",
+           "noun: 'a verification pass' (row 11)"),
+    7804: ("**12** records that calibration passes at **library level only** (`tests/calibration.rs`), not on the "
+           "licensed worker path", "passes", "states the scope of the existing calibration test (row 12)"),
+    7803: ("A bare PAN and a bare SSN **auto-CONFIRM** (rules 425/445, DoD-4 #7648/#7644)", "425/445",
+           "two rule ids, not a ratio (row 13)"),
+}
+
+
+def _od68_rx(fragment: str):
+    """The fragment as a whitespace-tolerant regex (a body may wrap or re-space it)."""
+    return re.compile(r"\s+".join(re.escape(w) for w in fragment.split()))
+
+
+def _unparsed_prose_why(text: str, mv, num=None, repo_tag: str = "") -> str:
+    """The reason an RX_UNPARSED_VERDICT match is one of OD-68's six listed prose sentences, else ''.
+
+    Only for a PR of the execution repo (no repo tag) whose number is listed, and only for the listed word inside
+    that PR's listed fragment: the same sentence in any other PR, or any other word, is not skipped."""
+    ent = _OD68_PROSE.get(num) if not repo_tag else None
+    if not ent:
+        return ""
+    frag, word, why = ent
+    if mv.group(0).lower() != word.lower():
+        return ""
+    for fm in _od68_rx(frag).finditer(text):
+        if fm.start() <= mv.start() and mv.end() <= fm.end():
+            return why
+    return ""
+
 
 def _title_cite_rx():
     """Compiled regex for THIS plan's own ids in a PR TITLE (e.g. its gap ids), or None.
@@ -1135,13 +1181,16 @@ def _weakens(failed: str, green: str) -> bool:
 
 
 def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, count_mismatches=None,
-               uncovered_roots=None, negatives=None):
+               uncovered_roots=None, negatives=None, counted=None):
     """Does the set of GREEN measured receipts clear claim `c`? -> (ok, kinds_covered).
 
     A receipt counts when it names one of the claim's refs, post-dates the claim, is not the
     claimant re-running itself (and, when the branch names no claimant, was run by the XO),
     and it clears only the check kinds its own re-run command performed. The claim is cleared
-    once every kind it asserted is covered (panel wf_8b4b380d-fc0 C1)."""
+    once every kind it asserted is covered (panel wf_8b4b380d-fc0 C1).
+
+    `counted`, when given, receives every receipt that passed every filter and counted toward the kind coverage (the
+    superseded count-mismatch label is written only from one of these that printed a count the claim states)."""
     ok = False
     need = _claim_kinds(c)
     covered = set()
@@ -1233,6 +1282,8 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
             covered_roots |= got
         # KIND COVERAGE: this receipt clears only the kinds its re-run performed.
         covered |= _receipt_kinds(r["raw"])
+        if counted is not None:
+            counted.append(r)
         # An unparsed verdict names the command that produced it on its own line: an XO re-run whose
         # claimed_cmd IS that quoted command covers every kind the fallback assigned. Exact match only,
         # and only from the XO, so a lane cannot quote `true` next to "13/13" and clear itself.
@@ -1278,6 +1329,137 @@ def _waiver_for(c: dict, waivers: list):
             continue
         return w
     return None
+
+
+# --- OPERATOR RULINGS: an exact, committed, reviewed list (OD-69; OD-70/OD-71 are added by the XO later) -------
+# ROUND 3 of observer PR #969, the XO's two-strike reframe (2026-09-29). Two rounds of GENERAL rules each opened new
+# holes: a `--ruling` log row cleared any claim on `ls` / `/bin/true` / `env true` evidence, a bare-digit ref ("5")
+# bound unrelated claims to an OD line, and a command merely NAMING a test script (or `cat old.log || bash script`)
+# counted as a test run. OD-68 held because it became an exact reviewed list, so rulings are one too.
+#
+# An operator ruling is ONE ENTRY in bin/nostromo-operator-rulings.json, committed beside this file and changed only by
+# a reviewed PR. There is NO other way to record one: the wrapper has no --ruling mode, a `ruling` row in reruns.jsonl
+# counts for nothing, and there is no environment override of the file's path. An entry clears a claim ONLY when:
+#   - its claim matches EXACTLY: the same set of refs, the same claim_ts string and the same phrase;
+#   - every evidence item names EXACTLY ONE reruns.jsonl row by its ts, and that row has the entry's claimed_cmd and
+#     head_sha verbatim, was written by the wrapper, exited 0, is a real re-run (not a waiver / withdrawal /
+#     artifact-read / red-half / self row), passes the oracle, post-dates the claim, and post-dates EVERY measured
+#     FAILED re-run (pins ignored) on the claim's refs, or on the refs of any other claim that shares a ref with it (so
+#     a refutation recorded on the lane's row still counts against the PR form of the same claim);
+#   - the kinds the claim needs are covered by real re-runs plus the entry's own `covers_kinds`, nothing more.
+# Anything else prints RULING-REJECTED with the reason and clears nothing. A file that exists but does not parse
+# prints RULINGS-UNREADABLE and clears nothing (fail closed).
+RULINGS_FILE = pathlib.Path(__file__).resolve().with_name("nostromo-operator-rulings.json")
+_RULINGS_UNREADABLE = []
+
+
+def _load_rulings() -> list:
+    """The committed entries, or [] (with the reason in _RULINGS_UNREADABLE when the file exists but is unusable)."""
+    _RULINGS_UNREADABLE.clear()
+    if not RULINGS_FILE.is_file():
+        return []
+    try:
+        doc = json.loads(RULINGS_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — any parse failure clears nothing
+        _RULINGS_UNREADABLE.append(f"{RULINGS_FILE.name} does not parse: {type(exc).__name__}: {exc}"[:200])
+        return []
+    rows = doc.get("rulings") if isinstance(doc, dict) else None
+    if not isinstance(rows, list):
+        _RULINGS_UNREADABLE.append(f"{RULINGS_FILE.name} has no 'rulings' list")
+        return []
+    return rows
+
+
+def _entry_problem(e) -> str:
+    """'' when a rulings-file entry is well formed, else why not (a malformed entry clears nothing)."""
+    if not isinstance(e, dict):
+        return "the entry is not an object"
+    if not re.fullmatch(r"OD-\d{1,5}", str(e.get("od") or "")):
+        return f"'{e.get('od')}' is not an OD-<n> id"
+    cl = e.get("claim")
+    if not isinstance(cl, dict) or not isinstance(cl.get("refs"), list) or not cl["refs"] \
+            or not all(isinstance(x, str) and x.strip() for x in cl["refs"]):
+        return "claim.refs must be a non-empty list of strings"
+    for k in ("claim_ts", "phrase"):
+        if not isinstance(cl.get(k), str) or not cl[k].strip():
+            return f"claim.{k} must be a non-empty string"
+    ck = e.get("covers_kinds")
+    if not isinstance(ck, list) or not ck or not all(isinstance(x, str) and x.strip() for x in ck):
+        return "covers_kinds must be a non-empty list of kind names"
+    ev = e.get("evidence")
+    if not isinstance(ev, list) or not ev:
+        return "names no evidence receipt"
+    for it in ev:
+        if not isinstance(it, dict) or not all(isinstance(it.get(k), str) and it[k].strip()
+                                               for k in ("ts", "claimed_cmd", "head_sha")):
+            return "every evidence item needs ts, claimed_cmd and head_sha"
+    if not str(e.get("label") or "").strip():
+        return "carries no label"
+    if len(str(e.get("reason") or "").strip()) < MIN_WAIVER_REASON_CHARS:
+        return f"reason is under {MIN_WAIVER_REASON_CHARS} characters"
+    return ""
+
+
+def _entry_matches(e, c: dict) -> bool:
+    """EXACT match only: the same set of refs, the same claim_ts string and the same phrase."""
+    cl = e.get("claim") if isinstance(e, dict) else None
+    if not isinstance(cl, dict) or not isinstance(cl.get("refs"), list) or not str(c.get("ts") or "").strip():
+        return False                   # a claim without a timestamp can never be matched exactly
+    return (set(map(str, cl["refs"])) == set(map(str, c.get("refs") or []))
+            and str(cl.get("claim_ts")) == str(c.get("ts")) and str(cl.get("phrase")) == str(c.get("phrase")))
+
+
+def _related_refs(c: dict, claims: list) -> set:
+    """The claim's refs plus the refs of every other claim that shares one of them (one hop)."""
+    mine = set(c.get("refs") or [])
+    out = set(mine)
+    for o in claims:
+        if o is not c and mine & set(o.get("refs") or []):
+            out |= set(o.get("refs") or [])
+    return out
+
+
+def _ruling_negatives(c: dict, claims: list, negatives: list) -> list:
+    """Measured FAILED re-runs on any related ref, pins IGNORED: a ruling must post-date every one of them."""
+    rel = _related_refs(c, claims)
+    return [n for n in negatives or [] if any(rr in rel for rr in n["refs"])]
+
+
+def _ruling_evidence_problem(c: dict, e: dict, receipts: list, negs: list, covered: set) -> str:
+    """'' when entry `e` (already matched to claim `c` and well formed) clears it, else why not."""
+    last_fail = max((n["ts"] for n in negs if n.get("ts") is not None), default=None)
+    for it in e["evidence"]:
+        ev = it["ts"].strip()
+        rows = [r for r in receipts if str((r.get("raw") or {}).get("ts") or "") == ev]
+        if len(rows) != 1:
+            return f"evidence {ev} matches {len(rows)} reruns.jsonl rows (needs exactly 1)"
+        r, raw = rows[0], rows[0]["raw"]
+        if str(raw.get("written_by", "")).strip() != _MEASURED_BY:
+            return f"evidence {ev} is hand-typed, not measured"
+        if any(raw.get(k) for k in ("waived", "withdraws_waivers", "artifact_read", "ruling")):
+            return f"evidence {ev} is not a re-run"
+        if str(raw.get("expect", "")).strip().lower() == "red" or \
+                str(raw.get("independence", "")).strip().lower() == "self":
+            return f"evidence {ev} is a red-half or self receipt"
+        if str(raw.get("claimed_cmd") or "") != it["claimed_cmd"]:
+            return (f"evidence {ev} ran claimed_cmd {str(raw.get('claimed_cmd') or '')[:60]!r}, "
+                    f"not the entry's {it['claimed_cmd'][:60]!r}")
+        if str(raw.get("head_sha") or "") != it["head_sha"]:
+            return f"evidence {ev} ran at head {str(raw.get('head_sha') or '')[:12]!r}, not the entry's {it['head_sha'][:12]!r}"
+        op = _oracle_problem(raw)
+        if op:
+            return f"evidence {ev} fails the oracle ({op})"
+        if r.get("exit_code") != 0 or isinstance(raw.get("exit_code"), bool):
+            return f"evidence {ev} exited {raw.get('exit_code')!r}, not 0"
+        if c["ts_dt"] is not None and (r["ts"] is None or r["ts"] < c["ts_dt"]):
+            return f"evidence {ev} predates the claim"
+        if last_fail is not None and (r["ts"] is None or r["ts"] <= last_fail):
+            return f"evidence {ev} does not post-date the measured FAILED re-run at {last_fail.isoformat()}"
+    need = _claim_kinds(c) - _ANY_RERUN_KINDS
+    left = sorted(need - set(covered or ()) - set(e["covers_kinds"]))
+    if left:
+        return f"kinds still uncovered after the ruling: {', '.join(left)} (covers_kinds is {e['covers_kinds']})"
+    return ""
 
 
 def _unusable_why(r: dict) -> str:
@@ -1674,7 +1856,15 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
             # results in an idiom no pattern above knows ("23/23 ·", "**355/355**", "DRILL PASS", "exit 0")
             # must not read as "no claim": that let #7922 and #7952 merge with no re-run while the gate
             # said PASS. It becomes ONE test-kind claim, so the PR needs at least one measured test re-run.
-            mv = RX_UNPARSED_VERDICT.search(text)
+            # OD-68: skip ordinary sentences and keep scanning, so a genuine verdict LATER in the body still
+            # makes the PR a claim, and its phrase is that verdict, not the first prose word.
+            mv = None
+            for _m in RX_UNPARSED_VERDICT.finditer(text):
+                if _unparsed_prose_why(text, _m, num, repo_tag):
+                    _STATS["pr_unparsed_prose_skipped"] = _STATS.get("pr_unparsed_prose_skipped", 0) + 1
+                    continue
+                mv = _m
+                break
             if not mv:
                 continue
             phrases = [f"unparsed verdict {mv.group(0).strip().lower()} (test)"]
@@ -1966,6 +2156,7 @@ def main() -> None:
                                    "withdrawn_at": (wd.get("raw") or {}).get("ts"), "by": wd.get("by")})
         waivers = _kept
     art_reads = [r for r in receipts if r["quality"] == "artifact_read" and r["refs"]]
+    rulings = _load_rulings()   # the committed, exact operator-rulings list (never reruns.jsonl rows)
     # A measured green-expected re-run that FAILED. A waiver over such a claim hides a refutation,
     # so it is labelled REFUTED on its WAIVED line and counted (panel41f9:C5).
     negatives = [r for r in receipts if r["quality"] == "negative" and r["refs"]]
@@ -1979,6 +2170,8 @@ def main() -> None:
     uncovered_roots = []    # C2 (panelwfda50): receipts whose tree missed code the PR changed
     waived = []             # C2: claims an explicit waiver covers (never a re-run)
     artifact_read = []      # part (c): evidence-only claims the XO read the artifacts of
+    ruled = []              # OD-70/OD-71: claims an operator ruling clears on measured evidence (never a re-run)
+    ruling_rejected = []    # a ruling that names a claim but fails a check: printed, never silent
     n_expired_findings = 0
     for c in claims:
         if c.get("ci_ok"):
@@ -1989,11 +2182,45 @@ def main() -> None:
             continue
         n_mm = len(count_mismatches)
         n_ur = len(uncovered_roots)
+        _counted = []
         ok, covered = _discharge(c, green, linked_refs, self_receipts, count_mismatches,
-                                 uncovered_roots, negatives)
+                                 uncovered_roots, negatives, _counted)
         need = _claim_kinds(c)
         if ok:
+            # A receipt printed a count the claim does not state, but a receipt that counted toward clearing the claim
+            # printed one it DOES state (OD-69, #7901: an older receipt printed [8], the 2026-09-28 one 183). Only then
+            # is the older mismatch marked superseded, naming that receipt and its count. A claim cleared by a
+            # receipt that states no count keeps its mismatch live and counted, exactly as before (round 2: the
+            # review of PR #969 found the label asserting a count agreement nobody had checked). Count checking itself
+            # is unchanged: a mismatched receipt still clears nothing.
+            _claimed = _pass_counts(c.get("count_text") or c.get("text"))
+            _match = next(((r, sorted(_claimed & _pass_counts((r.get("raw") or {}).get("output_tail"))))
+                           for r in _counted if _claimed & _pass_counts((r.get("raw") or {}).get("output_tail"))),
+                          None)
+            if _match is not None:
+                for _mm in count_mismatches[n_mm:]:
+                    _mm["superseded"] = {"ts": (_match[0].get("raw") or {}).get("ts"), "counts": _match[1]}
             continue
+        _hit = [e for e in rulings if _entry_matches(e, c)]
+        if _hit:
+            _e = _hit[0]
+            _why = _entry_problem(_e) or ("more than one rulings-file entry matches this claim" if len(_hit) > 1 else "")
+            _negs = _ruling_negatives(c, claims, negatives)
+            if not _why:
+                _why = _ruling_evidence_problem(c, _e, receipts, _negs, covered)
+            if not _why:
+                ruled.append({"claim": c["label"], "claim_ts": c["ts"], "od": str(_e["od"]).upper(),
+                              "label": str(_e.get("label") or "")[:120], "by": RULINGS_FILE.name,
+                              "at": "committed", "evidence": [str(it["ts"]) for it in _e["evidence"]],
+                              "reason": str(_e.get("reason") or "")[:160]})
+                # A claim with a measured failed re-run is printed RULED-REFUTED ("refuted, then repaired"), never a
+                # plain RULED line; its evidence has already been required to post-date every such failure.
+                if _negs:
+                    ruled[-1]["refuted"] = True
+                    ruled[-1]["refuted_at"] = max((n["ts"] for n in _negs if n.get("ts") is not None), default=None)
+                continue
+            ruling_rejected.append({"claim": c["label"], "od": str(_e.get("od")),
+                                    "why": _why})
         ar = _waiver_for(c, art_reads)
         if ar is not None:
             artifact_read.append({"claim": c["label"], "claim_ts": c["ts"], "by": ar.get("by"),
@@ -2070,6 +2297,21 @@ def main() -> None:
     # WAIVERS and COUNT MISMATCHES each get their own line, printed before ANY verdict (the rest
     # verdict below included), so a claim that was waived rather than re-run, or a re-run that
     # contradicted the claim's own count, is never hidden behind the verdict.
+    for x in ruled:
+        if x.get("refuted"):
+            _at = x["refuted_at"].isoformat() if x.get("refuted_at") is not None else "?"
+            print(f"    RULED-REFUTED {x['claim']} by {x['od']} \"{x['label']}\" (claimed {x['claim_ts']}) "
+                  f"({x['by']}) — a measured re-run of this claim FAILED at {_at}; cleared by an operator ruling on "
+                  f"{len(x['evidence'])} pinned evidence receipt(s) dated after that failure {x['evidence']}, never as "
+                  f"reproduced :: {x['reason']}")
+            continue
+        print(f"    RULED {x['claim']} by {x['od']} \"{x['label']}\" (claimed {x['claim_ts']}) on "
+              f"{len(x['evidence'])} pinned evidence receipt(s) {x['evidence']} ({x['by']}) — an operator ruling, "
+              f"not a re-run of the claim :: {x['reason']}")
+    for x in ruling_rejected:
+        print(f"    RULING-REJECTED {x['claim']} {x['od']}: {x['why']} — the claim stays open")
+    for why in _RULINGS_UNREADABLE:
+        print(f"    RULINGS-UNREADABLE {why} — no operator ruling clears any claim this run")
     for x in waived:
         tag = ("REFUTED-ACKNOWLEDGED" if x.get("acknowledged") else "WAIVED-REFUTED") if x["refuted"] else "WAIVED"
         why = (" — a measured re-run of this claim FAILED; the claim is refuted, not corroborated"
@@ -2122,7 +2364,9 @@ def main() -> None:
         _train = (f" (build train {mm['run_id']}, {mm['group_size']} claims: its output is the whole run's; "
                   "re-run this claim alone)") if mm.get("run_id") else ""
         print(f"    COUNT-MISMATCH {mm['claim']}: claimed {mm['claimed']} passed, re-run by {mm['by']} "
-              f"at {mm['ts']} printed {mm['rerun']} — the receipt does not corroborate the claim{_train}")
+              f"at {mm['ts']} printed {mm['rerun']} — the receipt does not corroborate the claim{_train}"
+              + (f" (superseded: the receipt of {mm['superseded']['ts']}, which counted toward clearing the claim, "
+                 f"printed {mm['superseded']['counts']}, a count the claim states)" if mm.get("superseded") else ""))
 
     # C2: only EXPIRED claims, every one corroborated / waived / CI-covered = the fleet is at rest.
     # Keep the pre-C2 verdict for that state (VACUOUS DRIED-UP, which does not block) instead of
@@ -2135,6 +2379,7 @@ def main() -> None:
             reason=(f"0 green claims in the last {window_h}h of {claim_log.name} or in merged PRs; "
                     f"{len(claims)} older claim(s) in the {lookback_d}d look-back are all corroborated, "
                     f"waived ({len(waived)}, {sum(1 for x in waived if x['refuted'])} refuted), "
+                    f"ruled ({len(ruled)}), "
                     f"artifact-read ({len(artifact_read)}) or CI-covered — nothing to corroborate")[:200],
             inputs=[claim_log, rerun_path],
         )
@@ -2223,6 +2468,9 @@ def main() -> None:
         print(f"    PR claim source UNAVAILABLE: {pr_err}")
     if _STATS.get("pr_unparsed_verdict"):
         extra += f"; {_STATS['pr_unparsed_verdict']} PR(s) held as an unparsed verdict (no named claim pattern matched)"
+    if _STATS.get("pr_unparsed_prose_skipped"):
+        extra += (f"; {_STATS['pr_unparsed_prose_skipped']} verdict-shaped word(s) in PR prose skipped as ordinary "
+                  f"sentences (OD-68)")
     if _STATS.get("pr_excluded_other_plan"):
         extra += f"; {_STATS['pr_excluded_other_plan']} PR(s) excluded as other-plan (execution_branch_include)"
     if _STATS.get("pr_admitted_by_title_cite"):
@@ -2257,10 +2505,22 @@ def main() -> None:
         n_ack = sum(1 for x in waived if x.get("acknowledged"))
         c2c3 += f"; {len(waived)} WAIVED (not re-run" + (f", {n_ref} REFUTED" if n_ref else "") \
             + (f", {n_ack} acknowledged FALSE" if n_ack else "") + ")"
+    # OD-70/71: AFTER the WAIVED count, never before it: the detail is clipped at 200 characters and
+    # nostromo-floor.py reads "(\d+) WAIVED" from it, so anything placed ahead could push that count off.
+    if ruled:
+        _n_rr = sum(1 for x in ruled if x.get("refuted"))
+        c2c3 += f"; {len(ruled)} RULED (operator ruling, not re-run" + (
+            f", {_n_rr} over a refuted claim" if _n_rr else "") + ")"
+    if ruling_rejected:
+        c2c3 += f"; {len(ruling_rejected)} ruling(s) REJECTED"
+    if _RULINGS_UNREADABLE:
+        c2c3 += "; RULINGS-UNREADABLE"
     if artifact_read:
         c2c3 += f"; {len(artifact_read)} ARTIFACT-READ (evidence-only, not re-run)"
     if count_mismatches:
-        c2c3 += f"; {len(count_mismatches)} receipt(s) count-mismatch"
+        _live_mm = sum(1 for x in count_mismatches if not x.get("superseded"))
+        c2c3 += f"; {_live_mm} receipt(s) count-mismatch" + (
+            f" (+{len(count_mismatches) - _live_mm} superseded)" if _live_mm != len(count_mismatches) else "")
     if _UNNAMED_CMDS:
         c2c3 += f"; {len({(u['claim'], u['cmd']) for u in _UNNAMED_CMDS})} receipt(s) re-ran a check the PR never names"
     if _WEAKENED:

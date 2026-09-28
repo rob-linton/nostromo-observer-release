@@ -192,6 +192,10 @@ def observer_head() -> str:
         return "unknown"
 
 
+RULED_LINE = re.compile(r"(?m)^\s*RULED(?:-REFUTED)?\s")
+RULED_REFUTED_LINE = re.compile(r"(?m)^\s*RULED-REFUTED\s")
+
+
 def run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
     script = gates_dir / f"nostromo-instrument-{slug}.py"
     if not script.is_file():
@@ -209,7 +213,12 @@ def run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
     # "full" is kept for counting only: the 300-char "line" used to cut claim-vs-rerun's
     # "N REFUTED" off, so the operator line showed waivers and hid measured-false claims
     # (panele159:C5).
-    return {"rc": p.returncode, "line": full[:300], "full": full}
+    # OD-70/OD-71 (review of observer PR #969): claims cleared by an OPERATOR RULING are counted from the gate's own
+    # `RULED` / `RULED-REFUTED` lines on stdout, never from its verdict detail, which the gate clips at 200 characters
+    # and so could drop the count. A `RULING-REJECTED` line does not start with RULED and is not counted.
+    return {"rc": p.returncode, "line": full[:300], "full": full,
+            "ruled": len(RULED_LINE.findall(p.stdout or "")),
+            "ruled_refuted": len(RULED_REFUTED_LINE.findall(p.stdout or ""))}
 
 
 def verdict_for(slug: str, rc, line: str = "") -> str:
@@ -242,11 +251,14 @@ def main() -> int:
     gates_dir = pathlib.Path(args.gates_dir)
 
     gates, blocking = {}, []
+    ruled = ruled_refuted = 0
     for slug in ORDER:
         r = run_gate(gates_dir, slug)
         v = verdict_for(slug, r["rc"], r["line"])
         gates[slug] = {"rc": r["rc"], "verdict": v, "blocking_gate": slug in BLOCKING,
                        "line": r["line"], "_full": r.get("full") or r["line"]}
+        if slug == "claim-vs-rerun":
+            ruled, ruled_refuted = r.get("ruled", 0), r.get("ruled_refuted", 0)
         if slug in BLOCKING and v in ("FAIL", "GATE-ERROR"):
             blocking.append(f"{slug}:{v}")
 
@@ -271,6 +283,7 @@ def main() -> int:
         "ts": now, "close_or_block": state, "blocking": blocking,
         "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
         "observer_head": observer_head(), "claims_waived": waived, "claims_refuted": refuted,
+        "claims_ruled": ruled, "claims_ruled_refuted": ruled_refuted,
         "new_escalations": len(fresh["rows"]), "new_critical": [r["id"] for r in crit],
         "served_version": sv["served"],
     })
@@ -278,7 +291,8 @@ def main() -> int:
         sys.stderr.write(f"WARN: floor-history.jsonl NOT appended ({hist_err})\n")
     if args.json:
         doc = {"ts": now, "close_or_block": state, "blocking": blocking, "gates": gates,
-               "claims_waived": waived, "claims_refuted": refuted, "new_escalations": fresh,
+               "claims_waived": waived, "claims_refuted": refuted, "claims_ruled": ruled,
+               "claims_ruled_refuted": ruled_refuted, "new_escalations": fresh,
                "served_version": sv}
         if hist_err:
             doc["history_error"] = hist_err[:200]
@@ -290,7 +304,10 @@ def main() -> int:
             print(f"{slug:24s} rc={g['rc']!s:4s} {g['verdict']:10s} [{tag}] {g['line'][:150]}")
         print(f"CLOSE-OR-BLOCK: {state}" + (f" ({', '.join(blocking)})" if blocking else "")
               + (f"; claim-vs-rerun: {waived} claim(s) WAIVED by the XO, not re-run" if waived else "")
-              + (f"; {refuted} merged green claim(s) measured FALSE (REFUTED)" if refuted else ""))
+              + (f"; {refuted} merged green claim(s) measured FALSE (REFUTED)" if refuted else "")
+              + (f"; claim-vs-rerun: {ruled} claim(s) cleared by an operator RULING, not re-run"
+                 + (f" ({ruled_refuted} over a claim a measured re-run REFUTED)" if ruled_refuted else "")
+                 if ruled else ""))
         since = fresh["since"] or "the first run"
         if fresh["error"]:
             print(f"NEW ESCALATIONS: UNREAD ({fresh['error'][:150]})")

@@ -211,6 +211,37 @@ with tempfile.TemporaryDirectory() as d:
     check("Q: the next run records the new version and does not repeat the change",
           "SERVED VERSION: 2026.09.28.020333" in t2.stdout and "CHANGED" not in t2.stdout)
 
+# OD-70/OD-71 (review of observer PR #969, required change 1): claims an operator RULING cleared are shown on the
+# operator line, as waivers are, counted from claim-vs-rerun's own RULED / RULED-REFUTED stdout lines (never from its
+# verdict detail, which the gate clips at 200 characters). A RULING-REJECTED line is not a ruling and is not counted.
+_RULED_OUT = ("    RULED PR #7806 by OD-71 \"reconstructed\" (claimed t) at t by=xo on 1 measured evidence receipt(s) :: r\n"
+              "    RULED-REFUTED sampleproject4 by OD-70 \"refuted, then repaired\" (claimed t) at t by=xo :: r\n"
+              "    RULING-REJECTED PR #7901 OD-66: OD-66's line does not name 7901 — the claim stays open\n"
+              "[I7 claim-vs-rerun] PASS checked=3 findings=0 :: 3 green claims")
+_hist = []
+rc, j = run({}, lines={"claim-vs-rerun": _RULED_OUT}, history=_hist)
+check("R: ruled claims counted from I7's RULED lines (2, 1 over a refuted claim); RULING-REJECTED not counted",
+      (j.get("claims_ruled"), j.get("claims_ruled_refuted")) == (2, 1))
+check("R: a ruling never changes the verdict (still CLEAR, exit 0)", rc == 0 and j["close_or_block"] == "CLEAR")
+check("R: floor-history records claims_ruled / claims_ruled_refuted",
+      bool(_hist) and (_hist[-1].get("claims_ruled"), _hist[-1].get("claims_ruled_refuted")) == (2, 1))
+rc, j = run({})
+check("R-BASELINE no RULED lines -> claims_ruled 0", (j.get("claims_ruled"), j.get("claims_ruled_refuted")) == (0, 0))
+with tempfile.TemporaryDirectory() as d:
+    for slug in ALL:
+        text = _RULED_OUT if slug == "claim-vs-rerun" else "[stub]"
+        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text(f"import sys\nprint({text!r})\nsys.exit(0)\n")
+    env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "instruments"))
+    t = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env).stdout
+    check("R: the operator line names the rulings beside the waivers",
+          "claim-vs-rerun: 2 claim(s) cleared by an operator RULING, not re-run "
+          "(1 over a claim a measured re-run REFUTED)" in t)
+    for slug in ALL:
+        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text("import sys\nprint('[stub]')\nsys.exit(0)\n")
+    t = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env).stdout
+    check("R-BASELINE with no ruling the operator line says nothing about rulings",
+          "CLOSE-OR-BLOCK: CLEAR" in t and "RULING" not in t)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

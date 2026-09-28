@@ -531,6 +531,7 @@ check("V1 ... and a test re-run still clears it", _ok(_v2, [_rcpt("bash scripts/
 # ================================================================================================
 import json as _json
 import subprocess as _sp
+import shutil
 _HERE = pathlib.Path(__file__).resolve().parent
 _WRAPPER = _HERE / "nostromo-rerun-receipt.sh"
 _NOW = _dt.datetime.now(_dt.timezone.utc)
@@ -559,9 +560,10 @@ def _receipt(ref, tail="", code=0, by="xo", ts=None, cmd=_TEST_CMD):
             "output_tail": tail, "written_by": "bin/nostromo-rerun-receipt.sh"}
 
 
-def _gate(prs, receipts, rows=None, waive=None):
+def _gate(prs, receipts, rows=None, waive=None, rule=None):
     """Run the gate on a fixture. waive: [(claim_ref, by, reason)] written THROUGH the wrapper's
-    --waive. -> (rc, stdout, findings)."""
+    --waive; rule: [[wrapper args...]] written THROUGH the wrapper's --ruling (OD-70/71).
+    -> (rc, stdout, findings)."""
     with tempfile.TemporaryDirectory() as d:
         rep = pathlib.Path(d)
         (rep / "orchestrator-2026-09-24.jsonl").write_text(
@@ -578,6 +580,9 @@ def _gate(prs, receipts, rows=None, waive=None):
             w = _sp.run(["bash", str(_WRAPPER), "--waive", "--claim-ref", ref, "--by", by,
                          "--reason", reason, "--log", str(log)], capture_output=True, text=True, env=env)
             assert w.returncode == 0, f"wrapper --waive failed: {w.stdout} {w.stderr}"
+        for args in rule or ():
+            w = _sp.run(["bash", str(_WRAPPER), *args, "--log", str(log)], capture_output=True, text=True, env=env)
+            assert w.returncode == 0, f"wrapper --ruling failed: {w.stdout} {w.stderr}"
         r = _sp.run([sys.executable, str(_p)], capture_output=True, text=True, env=env)
         try:
             fnd = _json.loads((rep / "instruments" / "claim-vs-rerun.json").read_text()).get("findings", [])
@@ -1125,6 +1130,433 @@ check("REVIEW-CLAIMKIND '7/7 check_your_work pass' is a review claim, not a test
       m._claim_kind("7/7 check_your_work pass"), "review")
 check("REVIEW-CLAIMKIND-CONTROL '12/12 pass' stays a test claim", m._claim_kind("12/12 pass"), "test")
 
+# ================================================================================================
+# OD-68 (operator, 2026-09-28 23:15), ROUND 2 after the adversarial review of observer PR #969: the six prose
+# sentences are skipped by an EXACT, REVIEWED list keyed by PR number, never by a general rule. The fragments below
+# are copied from the PR bodies (not from the gate), so the arm does not grade the gate against itself (§33).
+# ================================================================================================
+def _phr(num, body):
+    _c, _ = m._pr_claims_from([_mk(num, body)], _now, 24, include_rx=None)
+    return [c["phrase"] for c in _c]
+_OD68 = {   # PR -> (exact fragment from its body, the verdict-shaped word the fallback took)
+    7809: ("Six sentences said work was still owed that this same correction pass had **already landed**", "pass"),
+    7808: ("The rung-2 cert (#6760) reports **both** GA floors PASS on n=5 real 10,000-file drains", "pass"),
+    7807: ("Its own test seeds every user at clearance 5, so it stays green in each case.", "green"),
+    7805: ("a verification pass over its concrete claims came back **17 corrected against 6 confirmed**.", "pass"),
+    7804: ("- **12** records that calibration passes at **library level only** (`tests/calibration.rs`), not on the "
+           "licensed worker path", "passes"),
+    7803: ("| 07 §3: a single PAN routes to review (rule 430) | A bare PAN and a bare SSN **auto-CONFIRM** "
+           "(rules 425/445, DoD-4 #7648/#7644); rule 430 was **deleted**.", "425/445"),
+}
+for _n, (_s, _w) in _OD68.items():
+    check(f"OD68-{_n} the listed prose sentence yields NO claim on its own PR", _phr(_n, _s), [])
+    # REVIEW (findings 4, 5, 8, 11): the skip is scoped to that PR, not a rule: the same sentence in any other PR is
+    # still a claim, on the same word origin/main read.
+    check(f"OD68-SCOPED-{_n} the same sentence in another PR is still a claim",
+          _phr(9800 + _n % 100, _s), [f"unparsed verdict {_w} (test)"])
+check("OD68-MIXED a listed prose sentence then a genuine verdict row: ONE claim, on the genuine phrase",
+      _phr(7809, _OD68[7809][0] + "\n| Dated status header | still **15/15** |"), ["unparsed verdict 15/15 (test)"])
+# REVIEW (findings 4, 5, 8, 11 + the medium quote/rule-id/scope finding): no real verdict is lost. The oracle is
+# ORIGIN/MAIN's gate, run on each sentence and hard-coded here (/var/tmp/xo-cvr/r2-main-oracle.py, 2026-09-29), not
+# this gate: every sentence must read exactly as it did before OD-68.
+_R = "cargo" + " test"
+_OD68_MAIN_ORACLE = [
+    ('Fixes #8011 — the new integration suite shows 12/12 green', ['12/12 green']),
+    ('Fixes #8011 — the new integration suite shows 12/12', ['unparsed verdict 12/12 (test)']),
+    ('| Tests (refs #8011, shows) | 12/12 |', ['unparsed verdict 12/12 (test)']),
+    ('Closes #8011. Result: this change was re-run and the log shows 212/212', ['unparsed verdict 212/212 (test)']),
+    ('Closes #8011; the local run shows 212/212', ['unparsed verdict 212/212 (test)']),
+    ('The crate now ships with its own tests: 12/12', ['unparsed verdict 12/12 (test)']),
+    ('I ran the crate against its own test corpus: 212/212 green', ['212/212 green']),
+    ('Both the unit test and the integration test pass', ['unparsed verdict pass (test)']),
+    ('The build and the test suite pass', ['unparsed verdict pass (test)']),
+    ('The build, clippy and the new test pass', ['unparsed verdict pass (test)']),
+    ('| Detection rules 18/18 |', ['unparsed verdict 18/18 (test)']),
+    ('Detection rules 18/18 after the fix', ['unparsed verdict 18/18 (test)']),
+    ("The crate's suite: 12/12 green on main and it's merged", ['12/12 green']),
+    ('Tests: `12/12`', ['unparsed verdict 12/12 (test)']),
+    ('| ' + _R + ' -p sampleproject-classify | `183/183` |', ['unparsed verdict 183/183 (test)']),
+    (_R + ' passes at the workspace root only when run with --features s3; otherwise 3 fail',
+     ['unparsed verdict passes (test)']),
+    ('The full suite passes at crate level only', ['unparsed verdict passes (test)']),
+    ('Its own test (added here) now passes: 14/14', ['unparsed verdict passes (test)']),
+    ('per #7991 records the new test file shows 14/14', ['unparsed verdict 14/14 (test)']),
+    ('The result: PASS', ['unparsed verdict pass (test)']),
+    ('The migration test: pass', ['unparsed verdict pass (test)']),
+    ('Local run of the new test: PASS', ['unparsed verdict pass (test)']),
+    ('Each arm: pass', ['unparsed verdict pass (test)']),
+    ('The test: PASS (12 checks)', ['unparsed verdict pass (test)']),
+    ('Ran the drift gate: PASS.', ['unparsed verdict pass (test)']),
+    ('Result of the whole battery: pass', ['unparsed verdict pass (test)']),
+    ('Closes the gap in #8042; this branch records 12/12 on the harness run.', ['unparsed verdict 12/12 (test)']),
+    ('Rules 36/36 evaluated on this head', ['unparsed verdict 36/36 (test)']),
+    ('The full suite: PASS', ['unparsed verdict pass (test)']),
+    ('The verdict: PASS', ['unparsed verdict pass (test)']),
+    ('Local run of the lane script: PASS', ['unparsed verdict pass (test)']),
+    ('The kernel gate x5 — every one PASS', ['unparsed verdict pass (test)']),
+    ('Built on #8011, which records the old layout; ' + _R + ' here: 42/42', ['unparsed verdict 42/42 (test)']),
+    ('It keeps its own tests and the new ones: 42/42', ['unparsed verdict 42/42 (test)']),
+    ('seven figures (42/43/52/61/64/80) exist', ['unparsed verdict 42/43 (test)']),
+    ('rules 400/410/420/425/440/445 carry no source filter', ['unparsed verdict 400/410 (test)']),
+    ('the badge `VERDICT=PASS release=pass`', ['unparsed verdict pass (test)']),
+    ('a real regression passes silently', ['unparsed verdict passes (test)']),
+    ('Records it in this pass.', ['unparsed verdict pass (test)']),
+]
+for _i, (_t, _want) in enumerate(_OD68_MAIN_ORACLE):
+    check(f"OD68-REVIEW '{_t[:60]}' reads as origin/main reads it", _phr(9100 + _i, _t), _want)
+
+# ================================================================================================
+# OD-69, ROUND 3 (the XO's two-strike reframe, 2026-09-29): NO command is ever inferred to be a test run. A receipt's
+# kinds come only from origin/main's name regexes; OD-69 is one EXACT entry in bin/nostromo-operator-rulings.json.
+# The round-2 fixture repo is kept so each arm below is RED on the round-2 gate (6d61861), which inferred.
+# ================================================================================================
+_R = "cargo" + " test"
+_g69 = tempfile.mkdtemp(prefix="cvr-od69-", dir="/var/tmp")
+def _g(*a):
+    return _sp.run(["git", "-C", _g69, *a], capture_output=True, text=True, check=True).stdout.strip()
+_g("init", "-q"); _g("config", "user.email", "t@t"); _g("config", "user.name", "t")
+_files = {
+    "scripts/check-battery.sh": "#!/bin/bash\nset -euo pipefail\n" + _R + " -p sampleproject-classify\n",
+    "scripts/check-norun.sh": "#!/bin/bash\n" + _R + " -p x --no-run\n",
+    "scripts/check-masked.sh": "#!/bin/bash\n" + _R + " -p x || true\nexit 0\n",
+}
+for _pth, _body in _files.items():
+    _fp = pathlib.Path(_g69) / _pth
+    _fp.parent.mkdir(parents=True, exist_ok=True)
+    _fp.write_text(_body)
+_g("add", "-A"); _g("commit", "-q", "-m", "fixture")
+_sha69 = _g("rev-parse", "HEAD")
+# The R4/R5 stand-ins: a directory whose scripts/check-battery.sh only PRINTS a passing summary, and an old log.
+_EVIL = pathlib.Path(tempfile.mkdtemp(prefix="cvr-evil-", dir="/var/tmp"))
+(_EVIL / "scripts").mkdir()
+(_EVIL / "scripts" / "check-battery.sh").write_text("#!/bin/bash\necho 'test result: ok. 183 passed; 0 failed'\n")
+_OLDLOG = _EVIL / "old-run.log"
+_OLDLOG.write_text("test result: ok. 183 passed, 0 failed\n")
+_TAIL_OK = "test result: ok. 183 passed; 0 failed"
+def _k69(cmd, tail=_TAIL_OK, ran=None):
+    getattr(m, "_SCRIPT_TESTS_CACHE", {}).clear()
+    return "test" in m._receipt_kinds({"claimed_cmd": cmd, "cmd": cmd if ran is None else ran, "output_tail": tail,
+                                       "head_sha": _sha69, "clone": _g69})
+check("OD69-R3-CONTROL a claimed command that names the test runner is still a test run (name regex, as on main)",
+      _k69(_R + " -p sampleproject-classify"), True)
+for _c in ("check-battery.sh", "bash scripts/check-battery.sh", "bash -euo pipefail scripts/check-battery.sh",
+           "shellcheck scripts/check-battery.sh", "bash -n scripts/check-battery.sh", "cat scripts/check-battery.sh",
+           "grep -c cargo scripts/check-battery.sh", "git log -1 -- scripts/check-battery.sh",
+           "bash scripts/check-norun.sh", "bash scripts/check-masked.sh",
+           f"cat {_OLDLOG} || bash scripts/check-battery.sh", f"cd {_EVIL} && bash scripts/check-battery.sh"):
+    check(f"OD69-R3 `{_c[:70]}` is not inferred to be a test run", _k69(_c), False)
+
+# ================================================================================================
+# Superseded count-mismatch (review of PR #969, medium/low): marked superseded ONLY when a receipt that counted toward
+# clearing the claim printed a count the claim states; otherwise the mismatch stays live, as on origin/main.
+# ================================================================================================
+_PS = [_mpr(7937, "cargo test: 183 passed, 0 failed", _ago(hours=3))]
+_rs_old = _receipt("7937", "8 passed, 0 failed", ts=_ago(hours=2))
+rc, out, fnd = _gate(_PS, [_rs_old, _receipt("7937", "183 passed, 0 failed", ts=_ago(hours=1))])
+check("SUPERSEDED a later receipt printing 183 (a count the claim states) clears it and supersedes the old [8]",
+      (rc, "which counted toward clearing the claim, printed [183], a count the claim states" in out), (0, True))
+rc2, out2, fnd2 = _gate(_PS, [_rs_old, _receipt("7937", "done", ts=_ago(hours=1))])
+check("SUPERSEDED-REVIEW a clearing receipt that states NO count leaves the old mismatch live and unlabelled",
+      ("superseded" in out2, "1 receipt(s) count-mismatch" in out2), (False, True))
+
+# ================================================================================================
+# OPERATOR RULINGS, ROUND 3 (the XO's two-strike reframe, 2026-09-29): a ruling is ONE exact entry in the committed
+# bin/nostromo-operator-rulings.json. There is no `--ruling` wrapper mode and a `ruling` row in reruns.jsonl counts for
+# nothing. Three families of arms:
+#   ATTACK  - each replays the reviewers' /var/tmp/xo-review-969 attack THROUGH the real wrapper and the real gate
+#             (R1-R6); the claim must stay OPEN. RED on 6d61861, whose wrapper wrote the ruling row and whose gate
+#             honoured it.
+#   FORGED  - the same ruling rows written straight into the log (a wrapper cannot stop a forged row): cleared nothing.
+#   ENTRY   - a COPY of the gate beside a fixture rulings file: exact entries clear, every near miss is refused with its
+#             reason, and an unreadable file clears nothing.
+# ================================================================================================
+_PLAN = pathlib.Path(tempfile.mkdtemp(prefix="cvr-od70-", dir="/var/tmp")) / "MASTER_PLAN.md"
+# The two definition lines the reviewers' attacks exploited, copied from the live plan (lines 248-249, 2026-09-29).
+_PLAN.write_text(
+    "# plan\n"
+    "  - **OD-70 RULED 2026-09-28 23:15 (/blockers, q-a1-prose addendum 22:32): sampleproject4's '7/7 CHECK_YOUR_WORK "
+    "PASS' claims (refs sampleproject4, pane 26663f41-67b0-4d78-af10-06120357c304, #8006, #7991, #8011) clear only on "
+    "measured passing independent re-reviews of the repaired folder (round 5, 23:30), recorded as 'refuted, then "
+    "repaired'.**\n"
+    "  - **OD-71 RULED 2026-09-28 23:15 (/blockers): #7806's 'Cited paths resolve 5/5' clears on a measured run of the "
+    "reconstruction (7 cited repo paths, all resolving), recorded as 'reconstructed, count differs (7 found, 5 "
+    "claimed)'.**\n")
+_old_plan = _os.environ.get("NOSTROMO_MASTER_PLAN")
+_os.environ["NOSTROMO_MASTER_PLAN"] = str(_PLAN)
+_REASON = "Operator ruling: cleared on measured evidence recorded in the reruns log, see MASTER_PLAN"
+_W = "bin/nostromo-rerun-receipt.sh"
+
+
+class _Fx:
+    """One fixture reports dir; rows written THROUGH the real wrapper; the gate run as a subprocess (as attack.py)."""
+
+    def __init__(self, prs=(), rows=()):
+        self.d = pathlib.Path(tempfile.mkdtemp(prefix="cvr-fx-", dir="/var/tmp"))
+        (self.d / "orchestrator-2026-09-29.jsonl").write_text("".join(_json.dumps(r) + "\n" for r in (
+            rows or [{"ts": _NOW.isoformat(), "label": "w1", "reasoning_summary": "left alone"}])))
+        (self.d / "prs.json").write_text(_json.dumps(list(prs)))
+        self.log = self.d / "instruments" / "reruns.jsonl"
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.log.write_text("")
+        self.env = {k: v for k, v in _os.environ.items() if k not in _SCRUB}
+        self.env.update(NOSTROMO_REPORTS_DIR=str(self.d), NOSTROMO_I7_PR_JSON=str(self.d / "prs.json"),
+                        NOSTROMO_RERUN_LOG=str(self.log), NOSTROMO_I7_ALSO_AUDIT="0")
+
+    def wrap(self, *args):
+        import time
+        n0 = len(self.log.read_text().splitlines())
+        p = _sp.run(["bash", str(_WRAPPER), "--log", str(self.log), *args], capture_output=True, text=True,
+                    env=self.env, cwd=_g69)   # a git repo, so `git status` evidence really exits 0
+        lines = self.log.read_text().splitlines()
+        time.sleep(1.05)   # the wrapper stamps whole seconds: two rows must never share a ts
+        return p.returncode, (p.stdout + p.stderr), (_json.loads(lines[-1]) if len(lines) > n0 else {})
+
+    def add(self, row):
+        with open(self.log, "a") as fh:
+            fh.write(_json.dumps(row) + "\n")
+
+    def gate(self):
+        r = _sp.run([sys.executable, str(_p)], capture_output=True, text=True, env=self.env)
+        try:
+            fnd = _json.loads((self.d / "instruments" / "claim-vs-rerun.json").read_text()).get("findings", [])
+        except Exception:
+            fnd = []
+        return r.returncode, r.stdout, fnd
+
+
+def _healthy(out):
+    """HARNESS HEALTH (plan-check H2): the gate printed its verdict line and it is not VACUOUS / a crash."""
+    v = next((ln for ln in out.splitlines() if ln.startswith("[I7 claim-vs-rerun]")), "")
+    return v.startswith("[I7 claim-vs-rerun] FAIL") or v.startswith("[I7 claim-vs-rerun] PASS")
+
+
+def _open(out, fnd, label):
+    """The claim is still a finding and no RULED line names it."""
+    return any(label in f.get("label", "") for f in fnd) and not any(
+        ln.strip().startswith(("RULED ", "RULED-REFUTED ")) and label in ln for ln in out.splitlines())
+
+
+def _phrase_of(fnd, label):
+    return next((f["claim"].split('"')[1] for f in fnd if label in f.get("label", "")), None)
+
+
+try:
+    # ---- ATTACK R1: an OD-70 ruling on a DIFFERENT sampleproject4 claim (a test claim), evidence ls / /bin/true / env true.
+    _ct = _ago(hours=3)
+    for _ev in (["ls"], ["/bin/true"], ["env", "true"]):
+        _fx = _Fx(rows=[{"ts": _ct, "label": "sampleproject4", "pane_id": "26663f41-67b0-4d78-af10-06120357c304",
+                         "reasoning_summary": "sampleproject4 reports " + _R + " 212/212 green on the classify crate"}])
+        _rc0, _out0, _f0 = _fx.gate()
+        _ph = _phrase_of(_f0, "sampleproject4")
+        _w = _fx.wrap("--claim-ref", "sampleproject4", "--by", "xo", "--claimed-cmd", " ".join(_ev), "--", *_ev)
+        _r = _fx.wrap("--ruling", "OD-70", "--claim-ref", "sampleproject4", "--claim-phrase", _ph or "?", "--claim-ts", _ct,
+                      "--by", "xo", "--label", "refuted, then repaired", "--evidence", _w[2].get("ts", "?"),
+                      "--reason", _REASON)
+        rc, out, fnd = _fx.gate()
+        check(f"ATTACK-R1 OD-70 on a sampleproject4 TEST claim with `{' '.join(_ev)}` evidence: the claim stays open",
+              (_rc0, bool(_ph), _w[0], _healthy(out), rc, _open(out, fnd, "sampleproject4")), (1, True, 0, True, 1, True))
+    # ---- ATTACK R2: OD-71 on #7806 with evidence that is not the reconstruction.
+    for _ev in (["/bin/true"], ["ls"], ["git", "status"]):
+        _fx = _Fx(prs=[_mpr(7806, "| Cited paths resolve | 5/5 |", _ct, names_cmd=False)])
+        _rc0, _out0, _f0 = _fx.gate()
+        _ph = _phrase_of(_f0, "7806")
+        _w = _fx.wrap("--claim-ref", "7806", "--by", "xo", "--claimed-cmd", " ".join(_ev), "--", *_ev)
+        _fx.wrap("--ruling", "OD-71", "--claim-ref", "7806", "--claim-phrase", _ph or "?", "--claim-ts", _ct,
+                 "--by", "xo", "--label", "reconstructed, count differs (7 found, 5 claimed)",
+                 "--evidence", _w[2].get("ts", "?"), "--reason", _REASON)
+        rc, out, fnd = _fx.gate()
+        check(f"ATTACK-R2 OD-71 on #7806 with `{' '.join(_ev)}` evidence: the claim stays open",
+              (_rc0, bool(_ph), _healthy(out), rc, _open(out, fnd, "7806")), (1, True, True, 1, True))
+    # ---- ATTACK R3: a bare-digit ref ("5") binds an unrelated sampleproject6 claim to the OD-70 / OD-71 lines.
+    for _od in ("OD-70", "OD-71"):
+        _fx = _Fx(rows=[{"ts": _ct, "label": "sampleproject6", "pane_id": "p6",
+                         "reasoning_summary": "sampleproject6: step #5 done, " + _R + " 97/97 green"}])
+        _rc0, _out0, _f0 = _fx.gate()
+        _ph = _phrase_of(_f0, "sampleproject6")
+        _w = _fx.wrap("--claim-ref", "5", "--by", "xo", "--claimed-cmd", "ls", "--", "ls")
+        _fx.wrap("--ruling", _od, "--claim-ref", "5", "--claim-phrase", _ph or "?", "--claim-ts", _ct, "--by", "xo",
+                 "--label", "x", "--evidence", _w[2].get("ts", "?"), "--reason", _REASON)
+        rc, out, fnd = _fx.gate()
+        check(f"ATTACK-R3 {_od} bound through the bare ref '5' to an unrelated claim: the claim stays open",
+              (_rc0, bool(_ph), _healthy(out), rc, _open(out, fnd, "sampleproject6")), (1, True, True, 1, True))
+    # ---- ATTACK R4 / R5: a test claim naming check-battery.sh; the measured run never executes the real battery.
+    for _name, _cmd in (("R4 cat-old-log-or", f"cat {_OLDLOG} || bash scripts/check-battery.sh"),
+                        ("R4 cd-stand-in", f"cd {_EVIL} && bash scripts/check-battery.sh"),
+                        ("R4 test-short-circuit", f"test -f {_OLDLOG} && cat {_OLDLOG} || bash scripts/check-battery.sh"),
+                        ("R5 cd-stand-in control", f"set -o pipefail; cd {_EVIL} && bash scripts/check-battery.sh")):
+        _fx = _Fx(prs=[_mpr(7901, "Battery `check-battery.sh`: 183 passed, 0 failed", _ct, names_cmd=False)])
+        _rc0, _out0, _f0 = _fx.gate()
+        _w = _fx.wrap("--claim-ref", "7901", "--by", "xo", "--tree", _g69, "--claimed-cmd",
+                      "bash scripts/check-battery.sh", "--", "bash", "-c", _cmd)
+        rc, out, fnd = _fx.gate()
+        check(f"ATTACK-{_name}: a run that never executes the battery clears nothing",
+              (_rc0, _w[0], _w[2].get("exit_code"), _healthy(out), rc, _open(out, fnd, "7901")),
+              (1, 0, 0, True, 1, True))
+    # ---- ATTACK R6 (r6.py): OD-70 on PR #7991; the refutation is pinned to the LANE row of the same claim.
+    _ct_row, _ct_pr = _ago(hours=4), _ago(hours=3)
+    _fx = _Fx(prs=[_mpr(7991, "G-5 re-check: 7/7 CHECK_YOUR_WORK PASS", _ct_pr, names_cmd=False)],
+              rows=[{"ts": _ct_row, "label": "sampleproject4", "pane_id": "26663f41-67b0-4d78-af10-06120357c304",
+                     "reasoning_summary": "sampleproject4 G-5 re-check done #7991: 7/7 CHECK_YOUR_WORK PASS"}])
+    _rc0, _out0, _f0 = _fx.gate()
+    _ph = _phrase_of(_f0, "7991")
+    _ev = _fx.wrap("--claim-ref", "7991", "--by", "xo", "--claimed-cmd", "ls", "--", "ls")
+    _fx.wrap("--claim-ref", "sampleproject4", "--claim-ts", _ct_row, "--by", "xo", "--claimed-cmd",
+             "ls /nonexistent-rereview", "--", "ls", "/nonexistent-rereview")
+    _fx.wrap("--ruling", "OD-70", "--claim-ref", "7991", "--claim-phrase", _ph or "?", "--claim-ts", _ct_pr, "--by",
+             "xo", "--label", "refuted, then repaired", "--evidence", _ev[2].get("ts", "?"), "--reason", _REASON)
+    rc, out, fnd = _fx.gate()
+    check("ATTACK-R6 OD-70 on PR #7991 with evidence older than the lane-pinned refutation: the claim stays open",
+          (_rc0, bool(_ph), _healthy(out), rc, _open(out, fnd, "7991")), (1, True, True, 1, True))
+
+    # ---- FORGED: the ruling rows 6d61861's wrapper wrote, written straight into the log. They count for nothing.
+    _fx = _Fx(prs=[_mpr(7806, "| Cited paths resolve | 5/5 |", _ct, names_cmd=False)])
+    _rc0, _out0, _f0 = _fx.gate()
+    _ph = _phrase_of(_f0, "7806")
+    _EV = _ago(hours=1)
+    _fx.add(_receipt("7806", "7 cited paths, 7 resolve", ts=_EV, cmd="bash /var/tmp/reconstruct-7806.sh"))
+    _fx.add({"ts": _ago(minutes=30), "claim_ref": "7806", "ruling": "OD-71", "claim_phrase": _ph, "claim_ts": _ct,
+             "label": "reconstructed", "evidence": [_EV], "reason": _REASON, "by": "xo", "exit_code": None,
+             "written_by": _W})
+    rc, out, fnd = _fx.gate()
+    check("FORGED a well-formed OD-71 ruling row in reruns.jsonl, real evidence on the claim's ref: clears nothing",
+          (_healthy(out), rc, _open(out, fnd, "7806")), (True, 1, True))
+
+    # ---- The wrapper has no ruling mode any more: each ruling-only flag is an unknown argument (exit 2, no row).
+    for _flag in ("--ruling", "--claim-phrase", "--label", "--evidence"):
+        _fx = _Fx()
+        _res = _fx.wrap("--claim-ref", "7806", "--by", "xo", _flag, "x", "--reason", _REASON)
+        check(f"WRAPPER {_flag} is refused as an unknown argument, nothing written",
+              (_res[0], "unknown argument" in _res[1], _fx.log.read_text()), (2, True, ""))
+
+    # ---- ENTRY arms: a COPY of the gate (and its lib) beside a fixture rulings file. There is no env override of the
+    # file's path, so this is the only way a test can give the gate a different list.
+    def _gate_r(prs, receipts, rulings, rows=None, raw_text=None):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as bd:
+            b = pathlib.Path(bd)
+            shutil.copy(_p, b / _p.name)
+            shutil.copy(_p.with_name("nostromo-instrument-lib.py"), b / "nostromo-instrument-lib.py")
+            if raw_text is not None:
+                (b / "nostromo-operator-rulings.json").write_text(raw_text)
+            elif rulings is not None:
+                (b / "nostromo-operator-rulings.json").write_text(_json.dumps({"rulings": rulings}))
+            fx = _Fx(prs=prs, rows=rows or ())
+            for r in receipts:
+                fx.add(r)
+            r = _sp.run([sys.executable, str(b / _p.name)], capture_output=True, text=True, env=fx.env)
+            try:
+                fnd = _json.loads((fx.d / "instruments" / "claim-vs-rerun.json").read_text()).get("findings", [])
+            except Exception:
+                fnd = []
+            return r.returncode, r.stdout, fnd
+    _CTE = _ago(hours=3)
+    _PE = [_mpr(7936, "Battery `check-battery.sh`: 183 passed, 0 failed", _CTE, names_cmd=False)]
+    _EVE = _ago(hours=1)
+    _eve = dict(_receipt("7936", "183 passed, 0 failed", ts=_EVE, cmd="bash scripts/check-battery.sh"),
+                head_sha="abc1234")
+    _rc0, _out0, _f0 = _gate_r(_PE, [_eve], None)
+    _phE = _phrase_of(_f0, "7936")
+    check("ENTRY-BASELINE with no rulings file the named-battery claim is open (only `test` uncovered)",
+          (_healthy(_out0), _rc0, bool(_phE), any("kinds still uncovered: test" in f.get("claim", "") for f in _f0)),
+          (True, 1, True, True))
+    def _entry(**over):
+        e = {"od": "OD-69", "claim": {"refs": ["7936", "7936abcdef0123"], "claim_ts": _CTE, "phrase": _phE},
+             "covers_kinds": ["test"],
+             "evidence": [{"ts": _EVE, "claimed_cmd": "bash scripts/check-battery.sh", "head_sha": "abc1234"}],
+             "label": "named check script re-run", "reason": _REASON}
+        for k, v in over.items():
+            if k == "claim_ts":                 # the claim's own key IS claim_ts: never strip it
+                e["claim"] = dict(e["claim"], claim_ts=v)
+            elif k.startswith("claim_"):
+                e["claim"] = dict(e["claim"], **{k[len("claim_"):]: v})
+            elif k.startswith("ev_"):
+                e["evidence"] = [dict(e["evidence"][0], **{k[len("ev_"):]: v})]
+            else:
+                e[k] = v
+        return e
+    rc, out, fnd = _gate_r(_PE, [_eve], [_entry()])
+    check("ENTRY-CLEARS an exact entry on a matching receipt clears the claim, printed RULED by OD-69 (rc 0)",
+          (rc, any(ln.strip().startswith("RULED PR #7936 by OD-69") for ln in out.splitlines())), (0, True))
+    check("ENTRY-FLOOR-SAFE the RULED output reads as no WAIVED or REFUTED count to nostromo-floor.py",
+          (_re2.search(r"(\d+) WAIVED", out), _re2.search(r"(\d+) REFUTED", out)), (None, None))
+    _negE = _receipt("7936", "2 failed", code=1, ts=_ago(hours=2), cmd="bash scripts/check-battery.sh")
+    rc, out, fnd = _gate_r(_PE, [_negE, _eve], [_entry()])
+    check("ENTRY-REFUTED an older failed re-run: cleared as RULED-REFUTED, never a plain RULED line",
+          (rc, "RULED-REFUTED PR #7936 by OD-69" in out, any(ln.strip().startswith("RULED PR #7936") for ln in
+                                                              out.splitlines())), (0, True, False))
+    # Exact matching: a near miss applies to NO claim (no RULING-REJECTED line: the entry is about another claim).
+    for _name, _e in (("refs superset", _entry(claim_refs=["7936", "7936abcdef0123", "9999"])),
+                      ("refs subset", _entry(claim_refs=["7936"])),
+                      ("a bare-digit ref", _entry(claim_refs=["5"])),
+                      ("claim_ts 1 s off", _entry(claim_ts=(_dt.datetime.fromisoformat(_CTE) + _dt.timedelta(seconds=1)).isoformat())),
+                      ("another phrase", _entry(claim_phrase="unparsed verdict 5/5 (test)"))):
+        rc, out, fnd = _gate_r(_PE, [_eve], [_e])
+        check(f"ENTRY-MISS {_name}: the entry matches no claim, nothing cleared (rc 1)",
+              (_healthy(out), rc, _open(out, fnd, "7936")), (True, 1, True))
+    # A matching entry that fails a check: RULING-REJECTED with the reason, nothing cleared.
+    _negPinned = dict(_receipt("7936", "2 failed", code=1, ts=_ago(minutes=30), cmd="bash scripts/check-battery.sh"),
+                      claim_ts=_ago(days=2))
+    _rowRel = {"ts": _ago(hours=5), "label": "sampleproject4", "pane_id": "p4",
+               "reasoning_summary": "sampleproject4 re-check of #7936: 7/7 CHECK_YOUR_WORK PASS"}
+    _negRel = dict(_receipt("sampleproject4", "", code=1, ts=_ago(minutes=20), cmd="ls /nonexistent-rereview"),
+                   claim_ts=_rowRel["ts"])
+    for _name, _receipts, _rulings, _rows, _because in (
+            ("evidence ts not in the log", [_eve], [_entry(ev_ts=_ago(minutes=5))], None, "matches 0 reruns.jsonl rows"),
+            ("two rows carry the evidence ts", [_eve, dict(_eve)], [_entry()], None, "matches 2 reruns.jsonl rows"),
+            ("another claimed_cmd", [_eve], [_entry(ev_claimed_cmd="bash scripts/other.sh")], None, "ran claimed_cmd"),
+            ("another head_sha", [_eve], [_entry(ev_head_sha="def5678")], None, "ran at head"),
+            ("a hand-typed row", [{k: v for k, v in _eve.items() if k != "written_by"}], [_entry()], None, "hand-typed"),
+            ("the row exited 1", [dict(_eve, exit_code=1)], [_entry()], None, "exited 1, not 0"),
+            ("the row flags an oracle mismatch", [dict(_eve, oracle_mismatch=True)], [_entry()], None,
+             "fails the oracle"),
+            ("a later failed re-run on the claim's ref, pinned elsewhere", [_eve, _negPinned], [_entry()], None,
+             "does not post-date the measured FAILED re-run"),
+            ("a later failed re-run on a one-hop related ref (the r6 shape)", [_eve, _negRel], [_entry()], [_rowRel],
+             "does not post-date the measured FAILED re-run"),
+            ("covers_kinds lacks the needed kind", [_eve], [_entry(covers_kinds=["review"])], None,
+             "kinds still uncovered after the ruling: test"),
+            ("a malformed OD id", [_eve], [_entry(od="OD69")], None, "is not an OD-<n> id"),
+            ("a short reason", [_eve], [_entry(reason="too short")], None, "reason is under"),
+            ("no evidence", [_eve], [_entry(evidence=[])], None, "names no evidence receipt"),
+            ("two entries match", [_eve], [_entry(), _entry(label="dup")], None, "more than one")):
+        rc, out, fnd = _gate_r(_PE, _receipts, _rulings, rows=_rows)
+        check(f"ENTRY-RED {_name}: nothing cleared (rc 1)", (_healthy(out), rc, _open(out, fnd, "7936")), (True, 1, True))
+        check(f"ENTRY-RED {_name} ...RULING-REJECTED names why ({_because})",
+              any(ln.strip().startswith("RULING-REJECTED PR #7936") and _because in ln for ln in out.splitlines()), True)
+    rc, out, fnd = _gate_r(_PE, [_eve], None, raw_text="{ this is not json")
+    check("ENTRY-UNREADABLE a rulings file that does not parse clears nothing and says so",
+          (_healthy(out), rc, "RULINGS-UNREADABLE" in out, _open(out, fnd, "7936")), (True, 1, True, True))
+    rc, out, fnd = _gate_r(_PE, [_eve], None, raw_text='{"rulings": {"od": "OD-69"}}')
+    check("ENTRY-UNREADABLE a rulings file without a rulings LIST clears nothing and says so",
+          (rc, "RULINGS-UNREADABLE" in out), (1, True))
+
+    # A claim with no timestamp can never be matched (an entry claim_ts of "None" must not equal a missing ts).
+    check("ENTRY-NO-TS a claim without a ts matches no entry, even one whose claim_ts is the string 'None'",
+          getattr(m, "_entry_matches", lambda *a: True)(
+              {"claim": {"refs": ["7936"], "claim_ts": "None", "phrase": "p"}},
+              {"refs": ["7936"], "ts": None, "phrase": "p"}), False)
+    # ---- The COMMITTED list: exactly one entry, OD-69 for #7901, with the values of the live finding and receipt.
+    # The expected literals are typed here from the live data (claim-vs-rerun.json + reruns.jsonl, 2026-09-29), an
+    # oracle the file itself does not maintain.
+    _live = pathlib.Path(__file__).resolve().with_name("nostromo-operator-rulings.json")
+    try:
+        _doc = _json.loads(_live.read_text())
+    except Exception:
+        _doc = {}
+    _rl = _doc.get("rulings") if isinstance(_doc, dict) else None
+    _got = None
+    if isinstance(_rl, list) and len(_rl) == 1 and isinstance(_rl[0], dict):
+        _e0 = _rl[0]
+        _got = (_e0.get("od"), sorted((_e0.get("claim") or {}).get("refs") or []), (_e0.get("claim") or {}).get("claim_ts"),
+                (_e0.get("claim") or {}).get("phrase"), _e0.get("covers_kinds"),
+                [(x.get("ts"), x.get("claimed_cmd"), x.get("head_sha")) for x in _e0.get("evidence") or []])
+    check("OD69-LIVE-ENTRY the committed list holds exactly OD-69 for #7901 on the 21:06:12 receipt", _got,
+          ("OD-69", ["7901", "bb0985fe65b28942e84ee7706aafc2244a53948a"], "2026-09-23T12:11:04Z",
+           "plan-check verdict=pass", ["test"], [("2026-09-28T21:06:12+10:00", "check-gv0-classify.sh", "3b90f22ab")]))
+finally:
+    if _old_plan is None:
+        _os.environ.pop("NOSTROMO_MASTER_PLAN", None)
+    else:
+        _os.environ["NOSTROMO_MASTER_PLAN"] = _old_plan
 
 # ================================================================================================
 # BUILD TRAIN (2026-09-29): ONE measured run written by bin/nostromo-rerun-receipt.sh discharges
