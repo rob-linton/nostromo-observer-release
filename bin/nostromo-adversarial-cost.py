@@ -25,7 +25,8 @@ last 24 h.
 UNIT (panele159:C8, measured 2026-09-27): every figure here is a CONTEXT-SUM, the sum of each
 agent's FINAL input context, which is what the Workflow notification's `subagent_tokens` carries. It
 is NOT the tokens the agents processed: two panels that reported ~1.26M and ~1.27M processed ~59.9M
-and ~51.6M (mostly cache reads), 40-47x more. The ESTIMATE rows are the same unit. A context-sum
+and ~51.6M (mostly cache reads), 40-47x more; panel90bc:C1 measured deep panels at 46-55x and
+fan-outs at only 8-12x, so the factor depends on the phase. The ESTIMATE rows are the same unit. A context-sum
 cannot be converted into 5h/weekly usage points; weigh a fire against the usage helper's measured
 % moves, never against this number.
 
@@ -144,7 +145,11 @@ def cmd_report(args) -> int:
     # ESTIMATE are counted and averaged separately, never presented as measurements.
     durs = [int(r["duration_ms"]) for r in rows
             if isinstance(r.get("duration_ms"), (int, float)) and r["duration_ms"] > 0]
-    est = [r for r in rows if "ESTIMATE" in str(r.get("ts_basis") or "") + str(r.get("note") or "")]
+    # panel90bc:C2: a row whose note says it was MEASURED from agent transcripts (input+output+
+    # cache_creation) is a different unit from subagent_tokens, so it is not a notification figure
+    # either; count it with the estimates rather than as a measurement.
+    est = [r for r in rows if any(k in str(r.get("ts_basis") or "") + str(r.get("note") or "")
+                                  for k in ("ESTIMATE", "MEASURED from"))]
     meas_toks = [int(r["tokens"]) for r in rows if r not in est]
     mean_tok = int(statistics.mean(toks))
     # phase distribution — the panel is 2h-gated so in practice only phase=deep is sampled;
@@ -201,7 +206,7 @@ def cmd_report(args) -> int:
         # measurement. Renamed so the key stops overclaiming; see `provenance` below.
         "long_run_avg_smeared": actual,
         "unit": ("context-sum tokens: the sum of each agent's final input context. NOT tokens "
-                 "processed (measured 40-47x larger, mostly cache reads) and NOT convertible to "
+                 "processed (measured ~46-55x larger for deep panels and ~8-12x for fan-outs, mostly cache reads) and NOT convertible to "
                  "usage %; ESTIMATE rows are the same unit (panele159:C8)"),
         "provenance": (f"{n - len(est)} of {n} rows are the Workflow task-notification's "
                        "subagent_tokens, transcribed by the controller at record time (model-entered, "
@@ -219,7 +224,7 @@ def cmd_report(args) -> int:
     if args.json:
         print(json.dumps(out, indent=2))
     else:
-        head = (f"adversarial-cost [unit: context-sum tokens, not tokens processed (~40-47x more) "
+        head = (f"adversarial-cost [unit: context-sum tokens, not tokens processed (panels ~46-55x more, fan-outs ~8-12x) "
                 f"and not usage %]: {n} samples ({','.join(f'{k}={v}' for k,v in phases.items())}) · "
                 f"mean {mean_tok:,} tok/pass (median {out['tokens']['median']:,}, max {out['tokens']['max']:,})"
                 + (f" · {len(est)} ESTIMATED row(s); measured-only mean {out['tokens_measured_only']['mean']:,} tok"
