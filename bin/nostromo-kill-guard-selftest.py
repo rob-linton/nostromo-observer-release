@@ -44,6 +44,9 @@ def main():
         ("pkill by user", "pkill -u developer python3"),
         ("killall systemd", "killall systemd"),
         ("env-wrapped computed kill", "env FOO=1 kill -TERM $PID"),
+        ("computed kill on its own line", "cd /tmp\nkill -TERM $P"),
+        ("computed kill after a heredoc", "cat > /tmp/zz <<'EOF'\nhello\nEOF\nkill $P"),
+        ("quoted computed PID", 'kill -TERM "$P"'),
     ]
     if sysd:
         red.append(("the user systemd manager by number", f"kill {sysd}"))
@@ -60,6 +63,12 @@ def main():
         ("grep for the word", "grep -n kill notes.txt"),
         ("pkill of nothing", "pkill -f zz-no-such-process-zz"),
         ("job spec", "kill %1"),
+        ("heredoc prose naming the refused forms",
+         "python3 - <<'PY'\nnote = 'xargs kill and kill $P are refused'\nPY"),
+        ("heredoc with a line that starts with kill",
+         "cat > /tmp/zz.md <<EOF\nkill -TERM $P was the outage command\nEOF"),
+        ("quoted commit message", 'git commit -m "guard: xargs kill and kill $(pgrep x) are refused"'),
+        ("single-quoted prose with separators", "echo 'a; kill $P | xargs kill'"),
         ("not a Bash tool", None),
     ]
     bad = 0

@@ -38,7 +38,6 @@ PROTECTED = re.compile(
     r"^(systemd|gnome-shell|gnome-session.*|gdm.*|Xwayland|Xorg|dbus-daemon|dbus-broker|sshd|login|"
     r"nostromo-.*|claude)$")
 WRAPPERS = {"sudo", "env", "nice", "timeout", "command", "builtin", "exec", "setsid", "nohup", "time"}
-SPLIT = re.compile(r"\|\||&&|[;|&\n]")
 LOG = os.path.expanduser("~/.observer-term-review/kill-guard.log")
 
 
@@ -166,13 +165,67 @@ def check_pkill(name: str, args: list, anc: set) -> str:
     return ""
 
 
+def strip_heredocs(cmd: str) -> str:
+    """Drop heredoc bodies: their lines are data (a commit message, a script written to a file),
+    not commands this shell runs, so a body that mentions a kill must not trip the guard."""
+    out, delim = [], None
+    for ln in cmd.split("\n"):
+        if delim is not None:
+            if ln.strip() == delim:
+                delim = None
+            continue
+        out.append(ln)
+        m = re.search(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", ln)
+        if m:
+            delim = m.group(2)
+    return "\n".join(out)
+
+
+def segments(cmd: str) -> list:
+    """Split a command line into simple commands at ; & | and newlines, but never inside quotes or a
+    $(...) substitution, so quoted prose (a commit -m message) stays one argument of its command."""
+    out, cur, q, depth, i = [], [], None, 0, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q:
+            cur.append(c)
+            if c == "\\" and q == '"' and i + 1 < len(cmd):
+                cur.append(cmd[i + 1])
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c in ("'", '"'):
+            q = c
+            cur.append(c)
+        elif c == "\\" and i + 1 < len(cmd):
+            cur.append(c)
+            cur.append(cmd[i + 1])
+            i += 2
+            continue
+        elif c == "$" and i + 1 < len(cmd) and cmd[i + 1] == "(":
+            depth += 1
+            cur.append("$(")
+            i += 2
+            continue
+        elif c == ")" and depth:
+            depth -= 1
+            cur.append(c)
+        elif depth == 0 and c in ";&|\n":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
 def problem_in(cmd: str) -> str:
     if not re.search(r"\b(kill|pkill|killall)\b", cmd):
         return ""
-    if re.search(r"\bxargs\b[^;&|\n]*\bkill\b", cmd):
-        return "`xargs kill` signals PIDs computed at run time"
-    anc = ancestors()
-    for seg in SPLIT.split(cmd):
+    anc = None
+    for seg in segments(strip_heredocs(cmd)):
         seg = seg.strip().lstrip("({").strip()
         if not seg:
             continue
@@ -184,8 +237,16 @@ def problem_in(cmd: str) -> str:
         if not toks:
             continue
         head = os.path.basename(toks[0])
+        if head == "xargs":
+            if any(os.path.basename(t) in ("kill", "pkill", "killall") for t in toks[1:]):
+                return "`xargs kill` signals PIDs computed at run time"
+            continue
+        if head not in ("kill", "pkill", "killall"):
+            continue
+        if anc is None:
+            anc = ancestors()
         if head == "kill":
-            m = re.search(r"\bkill\b(.*)$", seg)
+            m = re.search(r"\bkill\b(.*)$", seg, re.S)
             if m and re.search(r"[$`]", m.group(1)):
                 if re.search(r"(^|\s)(-0|-s\s+0)(\s|$)", m.group(1)):
                     continue
@@ -193,7 +254,7 @@ def problem_in(cmd: str) -> str:
             p = check_kill(toks[1:], anc)
             if p:
                 return p
-        elif head in ("pkill", "killall"):
+        else:
             p = check_pkill(head, toks[1:], anc)
             if p:
                 return p
