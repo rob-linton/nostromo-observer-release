@@ -308,6 +308,11 @@ def _claim_kind(phrase) -> str:
     # at all (#7964, 2026-09-24; escalation tick-xo-777-review-kind-ci-clears).
     if re.match(r"(?:plan-check|check[_-]gaps|check[_-]your[_-]work|security|ship-status)\b", p):
         return "review"
+    # A tally of skill verdicts ("7/7 CHECK_YOUR_WORK PASS") is also a review claim, not a test run:
+    # its ratio counts review passes. It needs a measured second review, not a test re-run (Phase 0
+    # completion option A, 2026-09-28).
+    if re.search(r"\bcheck[_-](?:gaps|your[_-]work)\b|\bplan-check\b", p):
+        return "review"
     if "ci green" in p:                   # a claim about CI itself
         return "generic"
     # test-shaped: "tests green", "all tests pass", "suite green", "N passed, 0 failed",
@@ -759,6 +764,17 @@ _RECEIPT_KIND_RX["test"] = re.compile(
 _RECEIPT_KIND_RX["ci"] = re.compile(r"\bgh\s+pr\s+checks\b|(?:^|[\s/])nostromo-main-ci-at\.py\b", re.I)
 # A gate re-run executes the repo's own `scripts/check-*` scripts. A selftest harness is a test
 # run, not a gate run, so it is excluded here.
+# A measured SECOND REVIEW of a dev-gate skill verdict (Phase 0 completion option A, 2026-09-28): `claude -p`
+# runs the review skill the claim names, and the same claimed command pipes its output into a grep for a
+# PASS verdict, so the measured exit code IS the verdict (0 only when VERDICT=PASS is printed). A review run
+# with no verdict grep measures nothing about the verdict and performs no check.
+_REVIEW_SKILL_LABEL_RX = {
+    "check-your-plan": r"\bplan-check\b", "dev-check-plan": r"\bplan-check\b",
+    "check-your-work": r"\bcheck[_-]your[_-]work\b", "check-gaps": r"\bcheck[_-]gaps\b",
+}
+_RECEIPT_KIND_RX["review"] = re.compile(
+    r"\bclaude\b[^|]*\s-p\b[^|]*/(?:check-your-plan|dev-check-plan|check-your-work|check-gaps)\b[^|]*"
+    r"\|\s*grep\b[^|]*verdict=pass", re.I)
 _RECEIPT_KIND_RX["gates"] = re.compile(
     r"scripts/(?:check-(?![\w.-]*self-?test)[\w.-]+|[\w.-]*validator[\w.-]*)\.(?:py|sh)\b"
     r"|local-gates\.tsv\s+kernel\b", re.I)
@@ -979,6 +995,12 @@ def _cmd_named_in(claimed_cmd: str, text: str) -> bool:
         return False
     if cc in t:
         return True
+    # A measured second review names the check whose verdict the claim states: /check-your-plan for a
+    # PLAN-CHECK verdict, /check-your-work for CHECK_YOUR_WORK, /check-gaps for CHECK_GAPS. A review of a
+    # different skill does not name it.
+    rv = re.search(r"/(check-your-plan|dev-check-plan|check-your-work|check-gaps)\b", cc)
+    if rv and _RECEIPT_KIND_RX["review"].search(cc) and re.search(_REVIEW_SKILL_LABEL_RX[rv.group(1)], t):
+        return True
     # "kernel 5/5 PASS" names the repo's kernel gate set: a re-run of every `kernel` row of the
     # manifest (bin/nostromo-rerun-manifest-gates.sh <manifest> kernel) is that check.
     if _KERNEL_CMD_RX.search(cc) and _KERNEL_CLAIM_RX.search(t):
@@ -1073,6 +1095,18 @@ def _head_problem(c: dict, raw: dict) -> str:
             continue
         if p.returncode == 0:
             return ""
+        # A retro review re-applies the PR commit onto its parent (worktree at M^, cherry-pick M), which
+        # makes a new commit with the SAME tree as M. Same tree is the same code, so it counts.
+        try:
+            t1 = subprocess.run(["git", "-C", d, "rev-parse", "--verify", "-q", rh + "^{tree}"],
+                                capture_output=True, text=True, timeout=30)
+            t2 = subprocess.run(["git", "-C", d, "rev-parse", "--verify", "-q", b + "^{tree}"],
+                                capture_output=True, text=True, timeout=30)
+            if t1.returncode == 0 and t2.returncode == 0 and t1.stdout.strip() \
+                    and t1.stdout.strip() == t2.stdout.strip():
+                return ""
+        except Exception:
+            pass
         if p.returncode != 1:
             unknown += 1
     if unknown == len(bases):

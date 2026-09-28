@@ -1059,6 +1059,14 @@ check("C6 a head the clone cannot resolve is not a pass",
 check("C6 a non-PR claim is not head-checked", m._head_problem({"number": None, "head_sha": _prh}, {}), "")
 check("C6 no clone configured for the repo: nothing to compare",
       m._head_problem({"number": 7, "repo": "x/y", "head_sha": _prh}, {"head_sha": _other}), "")
+# Phase 0 option A (2026-09-28): a retro review worktree (at M^, cherry-pick M) is a new commit with M's tree.
+_git("checkout", "-q", "--detach", _base); _git("cherry-pick", "-x", _prh); _cp = _git("rev-parse", "HEAD")
+_git("checkout", "-q", "main")
+check("REVIEW-HEAD-NONVACUOUS the cherry-pick is a DIFFERENT commit from the PR head", _cp != _prh, True)
+check("REVIEW-HEAD a cherry-pick of the PR head onto its parent (same tree) passes the head check",
+      m._head_problem(_c, {"head_sha": _cp}), "")
+check("REVIEW-HEAD-RED a different tree at an unrelated commit is still wrong-head",
+      m._head_problem(_c, {"head_sha": _other}).startswith("wrong-head"), True)
 m._REPO_DIRS = _saved_dirs
 
 
@@ -1083,6 +1091,24 @@ check("C9 dropping a boolean option after a failure is also weakened (cargo test
 check("C9 a failure of a different interpreter is not the same check", m._weakens(
       "python3 scripts/c.sh --self-test", "bash scripts/c.sh --self-test"), False)
 
+
+# ---- Phase 0 option A (2026-09-28): a measured second review clears a review-verdict claim ----
+_RV = "claude -p '/check-your-plan /var/tmp/p-7901.md' | grep -q 'PLAN-CHECK VERDICT=PASS'"
+check("REVIEW-KIND a claude -p review piped into a VERDICT=PASS grep is a review receipt",
+      m._receipt_kinds({"claimed_cmd": _RV}), {"review"})
+check("REVIEW-KIND-RED the same review with no verdict grep performs no check",
+      m._receipt_kinds({"claimed_cmd": "claude -p '/check-your-plan /var/tmp/p.md'"}), set())
+check("REVIEW-CLEARS a measured review clears a review claim", _ok(_claim(["review"]), [_rcpt(_RV)]), True)
+check("REVIEW-NOT-TEST a review receipt does NOT clear a test claim", _ok(_claim(["test"]), [_rcpt(_RV)]), False)
+check("REVIEW-TRUE-RED `true` still does not clear a review claim", _ok(_claim(["review"]), [_rcpt("true")]), False)
+check("REVIEW-NAMED /check-your-plan names a PLAN-CHECK verdict",
+      m._cmd_named_in(_RV, "PLAN-CHECK VERDICT=PASS crit=0 high=0"), True)
+check("REVIEW-NAMED-RED a /check-gaps review does not name a PLAN-CHECK verdict",
+      m._cmd_named_in("claude -p '/check-gaps plan.md' | grep -q 'CHECK_GAPS VERDICT=PASS'",
+                      "PLAN-CHECK VERDICT=PASS crit=0 high=0"), False)
+check("REVIEW-CLAIMKIND '7/7 check_your_work pass' is a review claim, not a test claim",
+      m._claim_kind("7/7 check_your_work pass"), "review")
+check("REVIEW-CLAIMKIND-CONTROL '12/12 pass' stays a test claim", m._claim_kind("12/12 pass"), "test")
 
 if failures:
     print("\nSELFTEST FAILED:")
