@@ -658,7 +658,12 @@ def close_problem_rows(close_row, close_ts, esc_row, esc_ts, esc_names,
                 f"a {state} close says why in {len(why)} chars; a decision close needs "
                 f">= {MIN_DECISION_REASON_CHARS}")
     if state == "stood down" and (close_ts is None or close_ts >= STAND_DOWN_RULES_SINCE):
-        if _severity(esc_row) == "critical":
+        _cid = _s_get(esc_row, "id").strip()
+        if _severity(esc_row) == "critical" and not (
+                _cid and lib.od_verified(_close_text(close_row), [_cid],
+                                         require=lib.CRITICAL_DOWNGRADE_RE)[0]):
+            # The one exception: an operator ruling on record (an OD-<n> definition line in
+            # MASTER_PLAN.md that names this id and says it downgrades it), OD-17 2026-09-28.
             return ("critical-stand-down",
                     "a critical escalation cannot be stood down: resolve it with a backing "
                     "artifact or supersede it with a named escalation")

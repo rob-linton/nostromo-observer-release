@@ -83,7 +83,7 @@ MIN_DECISION_REASON_CHARS = 40
 SAME_WRITE_MIN = 5.0
 
 
-def _od_verified(text, names=None):
+def _od_verified(text, names=None, require=None):
     """The gate's own OD check (bin/nostromo-instrument-lib.py od_verified), so this CLI and
     escalation-aging cannot disagree about what a cited operator decision is."""
     import importlib.util
@@ -91,7 +91,9 @@ def _od_verified(text, names=None):
     spec = importlib.util.spec_from_file_location("nostromo_instrument_lib_close", lp)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.od_verified(text, names)
+    if require == "CRITICAL_DOWNGRADE":
+        require = mod.CRITICAL_DOWNGRADE_RE
+    return mod.od_verified(text, names, require=require)
 
 
 def parse_ts(value):
@@ -216,7 +218,11 @@ def main():
     if args.state == "stood_down":
         # #846 (panel266a:C0/C8): escalation-aging does not honour a stand-down of a critical
         # escalation or of an operator question, so refuse to write one.
-        crit = [r for _, r in matches if _is_critical(r)]
+        # The one exception (OD-17, 2026-09-28): the reason cites an OD-<n> whose definition line
+        # in MASTER_PLAN.md names this escalation and records the operator downgrading it.
+        crit = [r for _, r in matches if _is_critical(r) and not (
+            str(r.get("id") or "").strip() and _od_verified(
+                reason, [str(r.get("id")).strip()], require="CRITICAL_DOWNGRADE")[0])]
         opq = [r for _, r in matches if str(r.get("id") or "").strip().lower().startswith("opq:")]
         if crit:
             refuse("a critical escalation cannot be stood down (escalation-aging will not honour it): "
