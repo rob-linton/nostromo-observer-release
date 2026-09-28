@@ -675,6 +675,34 @@ check("PIN-NONE a receipt pinned to a time no claim has clears nothing (rc 1, 2 
 _pinW = dict(_receipt("w3"), waived=True, reason=_WHY, exit_code=None, claim_ts=_rA["ts"])
 rc, out, fnd = _gate([], [_pinW], rows=[_rA, _rB])
 check("PIN-WAIVE a pinned waiver covers only its own claim (rc 1, 1 finding)", (rc, len(fnd)), (1, 1))
+# OD-64 / panel3ced:C0 — a later --withdraw-waiver row voids an earlier waiver on the same ref.
+_WV = dict(_receipt("7501", ts=_ago(hours=3)), waived=True, reason=_WHY, exit_code=None)
+_WD = {"ts": _ago(hours=1), "claim_ref": "7501", "withdraws_waivers": True, "reason": _WHY, "by": "xo",
+       "exit_code": None, "written_by": "bin/nostromo-rerun-receipt.sh"}
+rc, out, fnd = _gate(_P30, [_WV])
+check("WDRAW-CONTROL the waiver alone clears the claim (rest, rc 2)", rc, 2)
+rc, out, fnd = _gate(_P30, [_WV, _WD])
+check("WDRAW-RED a later withdrawal voids it: the claim is a finding again (rc 1)", rc, 1)
+check("WDRAW-RED2 ...and the withdrawal is printed on its own WITHDRAWN line", "WITHDRAWN waiver" in out, True)
+_WD_early = dict(_WD, ts=_ago(hours=5))
+rc, out, fnd = _gate(_P30, [_WD_early, _WV])
+check("WDRAW-ORDER a withdrawal written BEFORE the waiver does not void it (rc 2)", rc, 2)
+_WD_typed = {k: v for k, v in _WD.items() if k != "written_by"}
+rc, out, fnd = _gate(_P30, [_WV, _WD_typed])
+check("WDRAW-TYPED a hand-typed withdrawal does not count either way (rc 2)", rc, 2)
+rc, out, fnd = _gate(_P30, [_WV, _WD, _receipt("7501", "test result: ok. 74 passed; 0 failed")])
+check("WDRAW-RERUN after a withdrawal, a measured re-run still discharges the claim (rc 2)", rc, 2)
+with tempfile.TemporaryDirectory() as _d:
+    _log = pathlib.Path(_d) / "r.jsonl"
+    _wd = lambda *a: _sp.run(["bash", str(_WRAPPER), "--withdraw-waiver", "--claim-ref", "7501", "--by", "xo",
+                              "--log", str(_log), *a], capture_output=True, text=True).returncode
+    check("WDRAW-W a short reason is refused (rc 2)", _wd("--reason", "short"), 2)
+    check("WDRAW-W2 a valid withdrawal is written (rc 0)", _wd("--reason", _WHY), 0)
+    check("WDRAW-W3 ...as a withdraws_waivers row by the wrapper",
+          (_json.loads(_log.read_text().splitlines()[-1]).get("withdraws_waivers"),
+           _json.loads(_log.read_text().splitlines()[-1]).get("written_by")),
+          (True, "bin/nostromo-rerun-receipt.sh"))
+
 # OD-61 — a read of GitHub's own CI record (bin/nostromo-main-ci-at.py, `gh pr checks`) corroborates a
 # claim ABOUT ci ("main CI green") and nothing else.
 _CIA = "python3 bin/nostromo-main-ci-at.py ExampleOrg/sampleproject 2026-09-25T17:18:49Z"

@@ -688,6 +688,10 @@ def _receipt_quality(r: dict, code) -> str:
     # A WAIVER (C2, panel wf_0139ed28-138) is an explicit decision not to re-run a claim, written
     # by `nostromo-rerun-receipt.sh --waive`. It is never a re-run and never green: it only stops
     # an expired, uncorroborated claim from being reported, and is listed on its own line.
+    # A WITHDRAWAL (panel3ced:C0/C1, OD-64): voids earlier waivers on the same ref (and, when it
+    # carries claim_ts, only the waiver pinned to that claim). Written by `--withdraw-waiver`.
+    if r.get("withdraws_waivers") is True:
+        return "withdrawal" if r.get("written_by") == _MEASURED_BY else "unmeasured"
     if r.get("waived") is True:
         return "waived"
     # An ARTIFACT-READ (the approved method's part (c), panel41f9:C9): the XO read the committed
@@ -956,6 +960,8 @@ def _count_mismatch(c: dict, r: dict):
 # of test-entra-attach.sh. Now the receipt's claimed_cmd must appear in the PR's own title or
 # body: the whole command, or the file name of a script or path it runs.
 _UNNAMED_CMDS = []
+# Waivers voided by a later --withdraw-waiver row; printed on their own WITHDRAWN line.
+_WITHDRAWN = []
 # panelfbc0:C9: green re-runs that ran a DIFFERENT command after a measured re-run of the same
 # claim failed (e.g. `shellcheck -S warning` after plain `shellcheck` failed). Never a discharge.
 _WEAKENED = []
@@ -1895,6 +1901,25 @@ def main() -> None:
     # 2026-09-23 (panel wf_aba10f2a-2e0 L2F1).
     green = [r for r in receipts if r["quality"] == "green" and r["refs"]]
     waivers = [r for r in receipts if r["quality"] == "waived" and r["refs"]]
+    # Withdrawn waivers stop counting (OD-64: the operator ordered waivers withdrawn, and a waiver
+    # row is append-only, so a later withdrawal row is the only way to take one back).
+    _withdrawals = [r for r in receipts if r["quality"] == "withdrawal" and r["refs"]]
+    _WITHDRAWN.clear()
+    if _withdrawals:
+        _kept = []
+        for w in waivers:
+            wd = next((x for x in _withdrawals
+                       if x["ts"] is not None and w["ts"] is not None and x["ts"] > w["ts"]
+                       and any(rr in w["refs"] for rr in x["refs"])
+                       and (not (x.get("raw") or {}).get("claim_ts")
+                            or (x.get("raw") or {}).get("claim_ts") == (w.get("raw") or {}).get("claim_ts"))),
+                      None)
+            if wd is None:
+                _kept.append(w)
+            else:
+                _WITHDRAWN.append({"refs": w["refs"], "waived_at": (w.get("raw") or {}).get("ts"),
+                                   "withdrawn_at": (wd.get("raw") or {}).get("ts"), "by": wd.get("by")})
+        waivers = _kept
     art_reads = [r for r in receipts if r["quality"] == "artifact_read" and r["refs"]]
     # A measured green-expected re-run that FAILED. A waiver over such a claim hides a refutation,
     # so it is labelled REFUTED on its WAIVED line and counted (panel41f9:C5).
@@ -2212,6 +2237,9 @@ def main() -> None:
               f"{'RED reproduced' if x['reproduced'] else 'RED NOT reproduced: the pre-fix tree passed'}")
     for u in unusable[:6]:
         print(f"    unusable receipt refs={u['claim_refs']} — {u['why']}")
+    for wd in _WITHDRAWN:
+        print(f"    WITHDRAWN waiver refs={wd['refs']} (waived {wd['waived_at']}) by={wd['by']} at {wd['withdrawn_at']}"
+              " — no longer discharges its claim")
     for u in unmeasured[:6]:
         print(f"    unmeasured receipt refs={u['claim_refs']} by={u['by']} — hand-typed, "
               f"no written_by={_MEASURED_BY}; its exit code was typed, not measured")

@@ -68,6 +68,9 @@ fi
 # expected outcome and this script exits 0 when the RED reproduces, 1 when the pre-fix tree
 # passes (the test did not detect the defect). I7 never counts a red receipt as green.
 #
+# --withdraw-waiver --claim-ref <ref> [--claim-ts <iso>] --by xo --reason '<>=40 chars>' voids earlier
+# waivers on that ref (OD-64); the claim is then uncorroborated again until a measured re-run.
+#
 # --claim-ts <iso> PINS THE ROW TO ONE CLAIM (OD-61). A ref such as a pane label is shared by every
 # tick's decision row for that lane, so an unpinned receipt clears all of them at once. Copy the
 # claim's `ts` from the finding; I7 then matches the row only to the claim made at that time.
@@ -112,6 +115,7 @@ LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
 CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="." EXPECT="green"
 WAIVE=0 REASON="" ARTREAD=0 PR="" ARTIFACTS=() TRAIN="${NOSTROMO_RERUN_TRAIN:-}"
 CLAIM_TS=""
+WITHDRAW=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -125,6 +129,7 @@ while [ $# -gt 0 ]; do
     --expect)     EXPECT="${2:-}"; shift 2 ;;
     --log)        LOG="${2:-}"; shift 2 ;;
     --waive)      WAIVE=1; shift ;;
+    --withdraw-waiver) WITHDRAW=1; shift ;;
     --artifact-read) ARTREAD=1; shift ;;
     --pr)         PR="${2:-}"; shift 2 ;;
     --artifact)   ARTIFACTS+=("${2:-}"); shift 2 ;;
@@ -244,6 +249,33 @@ if _os.environ.get("NOSTROMO_RECEIPT_CLAIM_TS", "").strip():
 with open(log, "a") as fh:
     fh.write(json.dumps(row) + "\n")
 print(f"[artifact-read] claim={ref} by={by} PR {pr} @ {merge[:12]}: {len(arts)} artifact(s) read -> {log}")
+PY
+  exit $?
+fi
+if [ "$WITHDRAW" -eq 1 ]; then
+  # --withdraw-waiver VOIDS earlier waivers on --claim-ref (only the one pinned to --claim-ts when
+  # given). Waiver rows are append-only, so this later row is how a waiver is taken back (OD-64,
+  # panel3ced:C0/C1). It discharges nothing: the claim is uncorroborated again until re-run.
+  [ $# -eq 0 ] || { echo "--withdraw-waiver runs no command; drop the '-- <command>'" >&2; exit 2; }
+  [ "$WAIVE" -eq 0 ] || { echo "--withdraw-waiver and --waive are different records; pick one" >&2; exit 2; }
+  REASON_TRIM="$(printf '%s' "$REASON" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  [ "${#REASON_TRIM}" -ge 40 ] || {
+    echo "--withdraw-waiver needs --reason of >= 40 characters saying why (got ${#REASON_TRIM})" >&2; exit 2; }
+  case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
+  mkdir -p "$(dirname "$LOG")"
+  python3 - "$LOG" "$CLAIM_REF" "$BY" "$REASON_TRIM" <<'PY'
+import json, sys, datetime, os
+log, ref, by, reason = sys.argv[1:5]
+row = {"ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "claim_ref": ref,
+       "withdraws_waivers": True, "reason": reason, "by": by, "exit_code": None,
+       "proves": "NOTHING about the claim: earlier waivers on this ref stop counting, so the claim is "
+                 "uncorroborated again until a measured re-run discharges it.",
+       "written_by": "bin/nostromo-rerun-receipt.sh"}
+if os.environ.get("NOSTROMO_RECEIPT_CLAIM_TS", "").strip():
+    row["claim_ts"] = os.environ["NOSTROMO_RECEIPT_CLAIM_TS"].strip()
+with open(log, "a") as fh:
+    fh.write(json.dumps(row) + "\n")
+print(f"[withdraw] claim={ref} by={by} earlier waiver(s) WITHDRAWN -> {log}")
 PY
   exit $?
 fi
