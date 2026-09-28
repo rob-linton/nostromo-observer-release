@@ -93,6 +93,8 @@ def _od_verified(text, names=None, require=None):
     spec.loader.exec_module(mod)
     if require == "CRITICAL_DOWNGRADE":
         require = mod.CRITICAL_DOWNGRADE_RE
+    elif require == "CRITICAL_RULED":
+        require = mod.CRITICAL_RULED_RE
     return mod.od_verified(text, names, require=require)
 
 
@@ -231,10 +233,14 @@ def main():
         if opq:
             refuse("an operator question (opq: id) cannot be stood down: only the operator can answer "
                    "it. Use --state operator_gated with the OD-<n> in MASTER_PLAN.md that records it.")
-    if args.state == "operator_gated" and any(_is_critical(r) for _, r in matches):
-        refuse("a critical escalation cannot be closed operator_gated (escalation-aging will not honour it, "
-               "panel5dfb:C5/C9): it keeps blocking until it is resolved with a backing artifact or superseded "
-               "by a named escalation.")
+    if args.state == "operator_gated" and any(
+            _is_critical(r) and not (str(r.get("id") or "").strip() and _od_verified(
+                reason, [str(r.get("id")).strip()], require="CRITICAL_RULED")[0])
+            for _, r in matches):
+        refuse("a critical escalation cannot be closed operator_gated unless the reason cites an OD-<n> whose "
+               "line in MASTER_PLAN.md names this escalation and records the operator's RULING (OD-25; "
+               "panel5dfb:C5/C9): otherwise it keeps blocking until it is resolved with a backing artifact or "
+               "superseded by a named escalation.")
     if args.state == "operator_gated":
         ids = [str(r.get("id") or "").strip() for _, r in matches if str(r.get("id") or "").strip()]
         ok, why = _od_verified(reason, ids or None)

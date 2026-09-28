@@ -725,6 +725,41 @@ rc, aged = run([esc_at("outage", 3, severity="minor", id="lh-minor"),
 check("C3A-CONTROL: a minor streak 3 h old is still young at the minor threshold (rc=0)",
       "lh-minor" not in aged and rc == 0)
 
+# OD-25 (operator, 2026-09-28): a critical may close operator_gated on an OD the operator has RULED on,
+# recorded in the plan's decision TABLE; an OD that is still open never gates a critical closed.
+PLAN.write_text(PLAN.read_text()
+                + "| OD-40 | an open question for od25-open | (operator) | S1 | \u23f3 OPEN |\n"
+                + "| OD-41 | a ruled question for od25-ruled | (operator) | S1 | \u2705 RULED 2026-09-28 15:13: dev only · (was) \u23f3 OPEN |\n"
+                + "| OD-42 | a ruled question naming someone else (od25-other) | (operator) | S1 | \u2705 RULED 2026-09-28 15:13 |\n")
+WHY_OD = "the operator decided this at the 15:13 /blockers; OD-{n} records the ruling in the plan table"
+rc, aged = run([esc_at("outage", 3, severity="critical", id="od25-open"),
+                c5_close("od25-open", WHY_OD.format(n=40) + " (OD-40)", "operator_gated")], legacy=False)
+check("OD25-RED-1: a critical gated on an OD whose table row is still OPEN keeps blocking (rc=1)",
+      "od25-open" in aged and rc == 1)
+rc, aged = run([esc_at("outage", 3, severity="critical", id="od25-ruled"),
+                c5_close("od25-ruled", WHY_OD.format(n=41) + " (OD-41)", "operator_gated")], legacy=False)
+check("OD25-GREEN: a critical gated on an OD whose table row records the operator's RULING closes (rc=0)",
+      "od25-ruled" not in aged and rc == 0)
+rc, aged = run([esc_at("outage", 3, severity="critical", id="od25-wrong"),
+                c5_close("od25-wrong", WHY_OD.format(n=42) + " (OD-42)", "operator_gated")], legacy=False)
+check("OD25-RED-2: a ruled OD row that does not name THIS escalation does not close it (rc=1)",
+      "od25-wrong" in aged and rc == 1)
+with tempfile.TemporaryDirectory() as d:
+    pe = pathlib.Path(d) / "escalations.jsonl"
+    pe.write_text("".join(json.dumps(r) + "\n" for r in (
+        esc_at("outage", 3, severity="critical", id="od25-open"),
+        esc_at("outage", 3, severity="critical", id="od25-ruled"))))
+    envp = dict(os.environ, NOSTROMO_MASTER_PLAN=str(PLAN))
+    r1 = subprocess.run([sys.executable, str(CLOSE), "--file", str(pe), "--match", "od25-open", "--state",
+                         "operator_gated", "--reason", WHY_OD.format(n=40) + " (OD-40)"],
+                        capture_output=True, text=True, env=envp)
+    r2 = subprocess.run([sys.executable, str(CLOSE), "--file", str(pe), "--match", "od25-ruled", "--state",
+                         "operator_gated", "--reason", WHY_OD.format(n=41) + " (OD-41)"],
+                        capture_output=True, text=True, env=envp)
+    check("OD25-CLI: the close CLI refuses a critical gated on an OPEN OD and writes one gated on a RULED OD",
+          r1.returncode != 0 and r2.returncode == 0 and '"od25-ruled"' in pe.read_text()
+          and '"closes": "od25-open"' not in pe.read_text())
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
