@@ -15,6 +15,7 @@ It reports, over a window (default 24 h):
   backlog      harness-backlog items opened, closed, and open now
   panel        adversary-panel fires and tokens (adversarial-cost.jsonl)
   floor        floor runs, median and p90 seconds, ATTENTION/BLOCKED share
+  narrow       /tick's narrow self-check: rows against ticks, claims that did not hold, claims unverified
   effort       commits to the observer (harness) repo, split panel-driven / promotion / other,
                against commits to the execution repo(s); harness_share = harness / (harness + product)
 
@@ -23,7 +24,8 @@ The model still writes the verdict; these are the facts it reasons from. Nothing
 Usage: nostromo-loop-stats.py [--hours 24] [--json] [--exec-clone PATH ...] [--no-git]
 Env:   NOSTROMO_REPORTS_DIR, NOSTROMO_INSTRUMENTS_DIR, NOSTROMO_OBSERVER_REPO (the harness repo; default
        this clone), OBSERVER_TERM_BROKER_URL, NOSTROMO_REVIEW_OBSERVER_TERM_DIR
-Exit:  0 measured · 2 VACUOUS (no decision rows in the window: nothing to judge the loop on)
+Exit:  0 measured · 2 VACUOUS with the plan IN_FLIGHT (the loop was not running: an outage) ·
+       3 VACUOUS at rest (no plan, or the plan COMPLETE: an empty log is expected)
 Writes reports/orchestrator/loop-stats.json.
 """
 import os as _nostromo_os
@@ -218,7 +220,7 @@ def backlog(since):
     state = {}
     opened = closed = 0
     for r in rows:
-        i, typ, t = r.get("id"), r.get("type"), parse_ts(r.get("ts"))
+        i, typ, t = r.get("id"), r.get("row_type") or r.get("type"), parse_ts(r.get("ts"))
         if not i:
             continue
         if typ == "item":
@@ -238,6 +240,23 @@ def panel(since):
     by = collections.Counter(str(r.get("phase") or "?") for _, r in rows)
     toks = sum(int(r.get("tokens") or 0) for _, r in rows if str(r.get("tokens") or "0").isdigit())
     return {"fires": len(rows), "by_phase": dict(by), "tokens": toks}
+
+
+def narrow(since, ticks):
+    """Coverage of /tick's narrow self-check: how many ticks left a row, and how many claims failed."""
+    rows = in_window(jsonl(reports_dir() / "adversarial-narrow.jsonl"), since)
+    held_false = sum(1 for _, r in rows for c in (r.get("claims_checked") or []) if c.get("held") is False)
+    unverified = sum(1 for _, r in rows for c in (r.get("claims_checked") or []) if c.get("held") == "unverified")
+    return {"rows": len(rows), "ticks": len(ticks), "held_false": held_false, "unverified": unverified}
+
+
+def plan_state():
+    plan = pathlib.Path(os.environ.get("NOSTROMO_MASTER_PLAN") or (REPO / "MASTER_PLAN.md"))
+    try:
+        m = re.search(r"(?m)^`?PLAN_STATE:\s*`?([A-Za-z_]+)", plan.read_text(errors="replace"))
+        return m.group(1).upper() if m else None
+    except OSError:
+        return None
 
 
 def floor(since):
@@ -354,6 +373,9 @@ def render(doc):
     L.append(f"harness backlog: +{b['opened']} opened, {b['closed']} closed, {b['open_now']} open now"
              + ("" if b["present"] else " (no backlog file yet)"))
     L.append(f"panel: {p['fires']} fire(s) {p['by_phase']} · {p['tokens']:,} tokens")
+    n = doc["narrow"]
+    L.append(f"narrow self-check: {n['rows']} row(s) for {n['ticks']} tick(s) · held:false {n['held_false']} · "
+             f"unverified {n['unverified']}")
     L.append(f"floor: {f['runs']} runs, median {na(f['median_s'], 's')} p90 {na(f['p90_s'], 's')}, "
              f"flagged {na(f['flagged_share'])}, fast {f['fast_runs']}")
     ef = doc["effort"]
@@ -384,7 +406,9 @@ def main() -> int:
            "cadence": cadence(ticks, since, now), "categories": categories(rows),
            "repeated_nudges": repeated_nudges(rows), "missed_hangs": missed_hangs(ticks),
            "escalations": escalations(since), "backlog": backlog(since), "panel": panel(since),
-           "floor": floor(since), "effort": None if a.no_git else effort(since, a.exec_clone)}
+           "floor": floor(since), "narrow": narrow(since, ticks),
+           "effort": None if a.no_git else effort(since, a.exec_clone)}
+    doc["plan_state"] = plan_state()
     doc["vacuous"] = not rows
     try:
         (reports_dir() / "loop-stats.json").write_text(json.dumps(doc))
@@ -392,9 +416,13 @@ def main() -> int:
         pass
     print(json.dumps(doc) if a.json else render(doc))
     if not rows:
-        print(f"VACUOUS: no decision rows in the last {a.hours}h under {reports_dir()} — nothing to judge the loop on",
-              file=sys.stderr)
-        return 2
+        # Exit 2 is "the loop was not running" only while a plan is in flight; at rest (no plan, or the plan
+        # COMPLETE) an empty log is expected and is not an outage.
+        at_rest = doc["plan_state"] != "IN_FLIGHT"
+        print(f"VACUOUS: no decision rows in the last {a.hours}h under {reports_dir()}"
+              + (f" — plan {doc['plan_state'] or 'absent'}: expected at rest, not an outage" if at_rest
+                 else " — plan IN_FLIGHT: the loop was not running"), file=sys.stderr)
+        return 3 if at_rest else 2
     return 0
 
 

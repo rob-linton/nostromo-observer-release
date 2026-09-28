@@ -61,8 +61,9 @@ FLOOR = {"ts": "t", "close_or_block": "ATTENTION", "mode": "advisory", "attentio
 USAGE = {"budget_pressure": True, "reasons": ["active projected 5h cap in 18 min"],
          "weekly_runway": {"runway_h": 30, "hours_to_next_weekly_reset": 50},
          "accounts": [{"email": "a@x", "active": True, "five_hour_pct": 71, "delta_5h_pct": 9, "seven_day_pct": 40,
-                       "projected_5h_cap_in_min": 18},
-                      {"email": "b@x", "active": False, "five_hour_pct": 3, "seven_day_pct": 88, "stale": True}]}
+                       "projected_5h_cap_in_min": 18, "measured_age_min": 2.0},
+                      {"email": "b@x", "active": False, "five_hour_pct": 3, "seven_day_pct": 88, "stale": True,
+                       "measured_age_min": 41.0}]}
 MAINCI = {"ts": "t", "repos": ["ExampleOrg/sampleproject"], "error": None, "red": [{"repo": "ExampleOrg/sampleproject", "name": "CI Nightly", "run_id": 123456789,
                               "conclusion": "failure", "filed": False}], "unread": []}
 stub("reclaim-disk.sh", 'echo "reclaim-disk: RECOVER 93% used (avail 20G) >= 90%"\n'
@@ -105,6 +106,8 @@ check("usage: sync runs BEFORE the measurement",
 check("usage: a failover line from sync is surfaced verbatim", "failover: the active account is over 90%" in out)
 check("usage: pressure, the active account's projection and a STALE reserve are shown",
       "pressure=True" in out and "cap in 18m" in out and "b@x" in out and "STALE" in out)
+check("usage: each account's measurement age is shown, and a fresh active reading is not FROZEN",
+      "measured 2m ago" in out and "measured 41m ago" in out and "usage poller FROZEN" not in out)
 check("floor: advisory state, attention list, cached age and waived count",
       "floor (advisory): ATTENTION escalation-aging:FAIL" in out and "claim-vs-rerun 12.5m" in out
       and "1 claim(s) WAIVED" in out)
@@ -164,6 +167,29 @@ check("main CI that read no repository is UNREAD, never green",
 check("usage that measured nothing is UNMEASURED with its reason, not pressure=None",
       "usage: UNMEASURED this tick — could not read broker /usage" in r2.stdout and "pressure=None" not in r2.stdout)
 check("--only limits the run", "floor" not in prelude("--only", "plan", env=env)[0].stdout.split("plan:")[0].split("\n", 1)[1])
+
+# The usage poller is FROZEN when the active reading is old (the numbers are history, not a measurement).
+_frozen = dict(USAGE, accounts=[dict(USAGE["accounts"][0], measured_age_min=47.0), USAGE["accounts"][1]])
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_frozen!r}))\n")
+r3 = prelude("--only", "usage", env=env)[0]
+check("an active reading 47 min old prints the mechanical 'usage poller FROZEN' line with its age",
+      "usage poller FROZEN: active reading 47.0m old" in r3.stdout and "every account older" in r3.stdout)
+
+# A descendant that LEFT the process group (setsid) and still holds the pipes must not hang the prelude.
+GRAND = D / "grandchild.pid"
+(B / "nostromo-floor.py").write_text(
+    "#!/usr/bin/env python3\nimport subprocess, sys, time\n"
+    "c = subprocess.Popen([sys.executable, '-c', 'import os, time; os.setsid(); time.sleep(90)'])\n"
+    f"open({str(GRAND)!r}, 'w').write(str(c.pid))\n"
+    "time.sleep(30)\n")
+r4, secs4, _ = prelude("--only", "floor", env=env)
+try:
+    os.kill(int(GRAND.read_text()), 9)
+except (OSError, ValueError):
+    pass
+check(f"a setsid'd grandchild holding the pipes does not hang the prelude ({secs4:.1f}s < 15s) and the lost output is said",
+      secs4 < 15 and "floor: DID NOT REPORT (rc=timeout)" in r4.stdout
+      and "output lost" in (R / "tick-prelude" / "floor.out").read_text())
 
 print()
 if FAILS:

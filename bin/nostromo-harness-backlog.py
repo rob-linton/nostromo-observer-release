@@ -20,11 +20,15 @@ Usage:
   list [--open] [--json]
   import-panel FILE --run RUNID [--max-escalations 5] [--dry-run]
       File a returned adversary-panel result (the Workflow's output JSON) mechanically:
-        confirmed + class delivery + severity critical/major  -> escalations.jsonl (advisory)
-        confirmed + class harness (or no class)               -> this backlog
-        critic items, minor harness findings, unverified overflow -> this backlog (marked)
-      Delivery escalations beyond --max-escalations go to the backlog too, marked "overflow".
-      Each filed row's id is panel<run>:<k><n>; re-importing the same run files nothing twice.
+        confirmed + class delivery + severity critical/major    -> escalations.jsonl (advisory)
+        UNVERIFIED (no verdict, or past the verify cap) + class
+          delivery + severity critical/major                    -> escalations.jsonl, marked UNVERIFIED
+        confirmed + class harness (or no class)                 -> this backlog
+        critic items, every minor, unverified harness findings  -> this backlog (marked)
+      Delivery escalations share one cap (--max-escalations, confirmed first); the rest go to the backlog,
+      marked "overflow". Each filed row's id is panel<run>:<k><n>; re-importing the same run files nothing
+      twice. A file that is not a panel result (no `lenses_run`) is refused (exit 2), never read as empty;
+      failed lenses, a failed verifier or critic are printed so they reach the digest.
 """
 import argparse
 import datetime
@@ -154,14 +158,35 @@ def _slug(s: str, n: int = 40) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")[:n] or "finding"
 
 
+def _unwrap_panel(doc):
+    """The panel result may arrive bare, as a Workflow task-output wrapper {"result": {...}}, or with the
+    result (or the whole file) as a JSON string. Unwrap up to a few levels; return None if no dict remains."""
+    for _ in range(4):
+        if isinstance(doc, str):
+            try:
+                doc = json.loads(doc)
+            except ValueError:
+                return None
+            continue
+        if isinstance(doc, dict) and "lenses_run" not in doc and "result" in doc:
+            doc = doc["result"]
+            continue
+        break
+    return doc if isinstance(doc, dict) else None
+
+
 def cmd_import_panel(a) -> int:
     try:
-        doc = json.loads(pathlib.Path(a.file).read_text(encoding="utf-8"))
+        raw = json.loads(pathlib.Path(a.file).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"REFUSED: cannot read panel result {a.file}: {exc}", file=sys.stderr)
         return 2
-    if isinstance(doc, dict) and isinstance(doc.get("result"), dict):
-        doc = doc["result"]   # a Workflow task-output wrapper
+    doc = _unwrap_panel(raw)
+    if doc is None or not isinstance(doc.get("lenses_run"), list):
+        print(f"REFUSED: {a.file} is not an adversary-panel result (no `lenses_run`); nothing filed. "
+              "A result that could not be read is never an empty one: find the Workflow's real output.",
+              file=sys.stderr)
+        return 2
     run = re.sub(r"[^A-Za-z0-9]", "", a.run)[:8] or "run"
     esc_path = reports_dir() / "escalations.jsonl"
     existing_esc = {str(r.get("id")) for r in read_rows(esc_path) if r.get("id")}
@@ -180,40 +205,51 @@ def cmd_import_panel(a) -> int:
                "evidence": str(f.get("citation") or "")[:500]}
         filed_bl.append(row)
 
-    confirmed = doc.get("confirmed") or []
     n = 0
-    for k, f in enumerate(confirmed):
+
+    def file_finding(i, f, verified: bool, why_unverified: str = ""):
+        """Delivery critical/major -> an escalation (shared cap); anything else -> the backlog."""
+        nonlocal n, skipped
         cls = str(f.get("class") or (f.get("verdict") or {}).get("class") or "harness").lower()
         sev = str(f.get("severity") or "major").lower()
-        i = f"panel{run}:C{k}"
+        tag = "" if verified else "UNVERIFIED "
         if cls == "delivery" and sev in ("critical", "major"):
             if i in existing_esc:
                 n += 1          # an escalation this run already filed still counts toward the cap
                 skipped += 1
-                continue
+                return
             if i in existing_bl:
                 skipped += 1    # it overflowed to the backlog on an earlier import: never promote it later
-                continue
+                return
             if n >= a.max_escalations:
-                to_backlog(i, f, "delivery overflow beyond the per-run escalation cap")
-                continue
+                to_backlog(i, f, f"{tag}delivery overflow beyond the per-run escalation cap")
+                return
             n += 1
-            corr = (f.get("verdict") or {}).get("corrected_claim")
+            corr = (f.get("verdict") or {}).get("corrected_claim") if verified else None
             filed_esc.append({"ts": now(), "id": i, "label": "panel", "class": "delivery",
                               "severity": SEV_MAP.get(sev, "high"),
-                              "reason": "panel_finding",
-                              "screen_excerpt": (str(corr or f.get("claim") or "")
+                              "reason": "panel_finding" if verified else "panel_finding_unverified",
+                              "verified": verified,
+                              "screen_excerpt": ((f"UNVERIFIED ({why_unverified or 'not checked'}): " if not verified else "")
+                                                 + str(corr or f.get("claim") or "")
                                                  + f" — cite: {f.get('citation') or ''}"
                                                  + f" — consequence: {f.get('consequence') or ''}")[:500]})
-        else:
+        elif verified:
             to_backlog(i, f, "confirmed harness finding" if cls != "delivery" else "confirmed delivery finding (minor)")
+        else:
+            to_backlog(i, f, f"UNVERIFIED {cls} finding ({why_unverified or 'not checked'})")
+
+    # Confirmed first so they take the escalation cap before unverified ones.
+    for k, f in enumerate(doc.get("confirmed") or []):
+        file_finding(f"panel{run}:C{k}", f, True)
+    for k, f in enumerate(doc.get("unverified") or []):
+        file_finding(f"panel{run}:V{k}", f, False, str(f.get("why_unverified") or "no verdict"))
+    for k, f in enumerate(doc.get("unverified_overflow") or []):
+        file_finding(f"panel{run}:U{k}", f, False, "past the verify cap")
     for k, f in enumerate(doc.get("critic") or []):
         to_backlog(f"panel{run}:K{k}", f, "completeness critic (advisory, unverified)")
     for k, f in enumerate(doc.get("minor") or []):
-        if str(f.get("class") or "harness").lower() != "delivery":
-            to_backlog(f"panel{run}:M{k}", f, "minor")
-    for k, f in enumerate(doc.get("unverified_overflow") or []):
-        to_backlog(f"panel{run}:U{k}", f, "UNVERIFIED (past the verify cap)")
+        to_backlog(f"panel{run}:M{k}", f, f"minor {str(f.get('class') or 'harness').lower()} (unverified)")
 
     if not a.dry_run:
         for r in filed_esc:
@@ -221,8 +257,19 @@ def cmd_import_panel(a) -> int:
         for r in filed_bl:
             append(backlog_path(), r)
     verb = "would file" if a.dry_run else "filed"
-    print(f"panel {run}: {verb} {len(filed_esc)} delivery escalation(s) (advisory) and "
+    n_unv = sum(1 for r in filed_esc if r.get("verified") is False)
+    print(f"panel {run}: {verb} {len(filed_esc)} delivery escalation(s) (advisory; {n_unv} UNVERIFIED) and "
           f"{len(filed_bl)} harness backlog item(s); {skipped} already filed")
+    failed = [str(x) for x in (doc.get("failed_lenses") or [])]
+    if failed:
+        print(f"  FAILED lenses (scanned nothing; this run is NOT clean): {', '.join(failed)}")
+    if doc.get("verifier_failed"):
+        print("  the VERIFIER failed: every major finding is UNVERIFIED")
+    if doc.get("critic_failed"):
+        print("  the completeness critic failed")
+    if doc.get("clean") is True:
+        print("  clean result: " + "; ".join(f"{c.get('lens')}: {c.get('clean_because') or '(no reason given)'}"
+                                              for c in (doc.get("coverage") or []) if isinstance(c, dict)))
     for r in filed_esc:
         print(f"  ESCALATION {r['id']} [{r['severity']}] {r['screen_excerpt'][:140]}")
     for r in filed_bl:

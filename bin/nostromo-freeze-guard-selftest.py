@@ -38,11 +38,20 @@ REP = TMP / "reports"
 REP.mkdir()
 OTHER = TMP / "other-repo"
 subprocess.run(["git", "init", "-q", str(OTHER)], check=True)
+# A second clone of THIS GitHub repository (same origin URL, different .git): it must be guarded too.
+ORIGIN = subprocess.run(["git", "-C", str(REPO), "config", "--get", "remote.origin.url"],
+                        capture_output=True, text=True).stdout.strip()
+CLONE2 = TMP / "second-clone"
+subprocess.run(["git", "init", "-q", str(CLONE2)], check=True)
+if ORIGIN:
+    subprocess.run(["git", "-C", str(CLONE2), "remote", "add", "origin", ORIGIN], check=True)
+(CLONE2 / "bin").mkdir()
 
 
 def env(**extra):
     e = dict(os.environ, NOSTROMO_MASTER_PLAN=str(PLAN), NOSTROMO_REPORTS_DIR=str(REP), HOME=str(TMP))
-    e.pop("NOSTROMO_FREEZE_GUARD", None)
+    for k in ("NOSTROMO_FREEZE_GUARD", "CLAUDECODE"):
+        e.pop(k, None)
     e.update(extra)
     return e
 
@@ -87,7 +96,77 @@ BLOCK = [
     ("git -C \"$WT\" commit where WT cannot be resolved", lambda: bash('git -C "$WT" commit -m x', cwd=TMP)),
     ("cp onto \"$FAKEROOT/.nostromo-review-agent/…\" where FAKEROOT (environment) is the repo",
      lambda: bash('cp /tmp/x "$FAKEROOT/.nostromo-review-agent/commands/tick.md"', FAKEROOT=R)),
+    # -- review round 2 (2026-09-28): bypasses the first version missed
+    ("a leading NAME=value before git commit", lambda: bash("FOO=1 git commit -m x")),
+    ("env NAME=value git push", lambda: bash("env GIT_TRACE=1 git push origin HEAD")),
+    ("GIT_DIR=<repo>/.git git commit from elsewhere", lambda: bash(f"GIT_DIR={R}/.git git commit -m x", cwd=TMP)),
+    ("git push to this repo's URL from an unrelated repo",
+     lambda: bash(f"git -C {OTHER} push {ORIGIN or 'https://github.com/review-maintainer/nostromo-observer.git'} HEAD:main")),
+    ("git checkout of a branch", lambda: bash("git checkout feature-x")),
+    ("git checkout -b", lambda: bash("git checkout -b harness-fix")),
+    ("git checkout of an OLD revision of a file", lambda: bash("git checkout HEAD~3 -- bin/x.py")),
+    ("git switch", lambda: bash("git switch -c x")),
+    ("git restore from an old revision", lambda: bash("git restore --source=HEAD~1 bin/x.py")),
+    ("git apply", lambda: bash("git apply /tmp/p.patch")),
+    ("git rm", lambda: bash("git rm bin/x.py")),
+    ("git mv", lambda: bash("git mv bin/a.py bin/b.py")),
+    ("git reset (soft)", lambda: bash("git reset --soft HEAD~1")),
+    ("git clean", lambda: bash("git clean -fd")),
+    ("git pull of another branch", lambda: bash("git pull --ff-only origin feature-x")),
+    ("git pull --rebase", lambda: bash("git pull --rebase")),
+    ("git merge --ff-only of a local branch", lambda: bash("git merge --ff-only feature-x")),
+    ("sed -Ei on a loop file", lambda: bash("sed -Ei 's/a/b/' .nostromo-review-agent/commands/tick.md")),
+    ("sed -i.bak on bin/", lambda: bash("sed -i.bak 's/a/b/' bin/x.py")),
+    ("sed --in-place=.bak -e … CLAUDE.md", lambda: bash("sed --in-place=.bak -e 's/a/b/' CLAUDE.md")),
+    ("perl -pi -e on bin/", lambda: bash("perl -pi -e 's/a/b/' bin/x.py")),
+    ("patch from the repo", lambda: bash("patch -p1 < /tmp/x.patch")),
+    ("&> onto bin/", lambda: bash("python3 x.py &> bin/x.log")),
+    (">| onto bin/", lambda: bash("echo x >| bin/x.sh")),
+    ("&>> onto CLAUDE.md", lambda: bash("echo x &>> CLAUDE.md")),
+    ("bash -c 'git commit'", lambda: bash("bash -c 'git commit -m x'")),
+    ("bash -lc with a write", lambda: bash("bash -lc 'echo x > bin/y.sh'")),
+    ("sh -c with a write", lambda: bash("sh -c \"echo x > .nostromo-review-agent/commands/tick.md\"")),
+    ("eval git push", lambda: bash("eval git push origin HEAD")),
+    ("flock <lock> git commit", lambda: bash("flock /tmp/l git commit -m x")),
+    ("xargs sed -i fed bin/ paths", lambda: bash("ls bin/*.py | xargs sed -i 's/a/b/'")),
+    ("xargs rm fed paths from the repo top", lambda: bash("ls *.md | xargs rm -f")),
+    ("dd of= a harness file", lambda: bash("dd if=/tmp/x of=bin/x.py")),
+    ("cp -t bin/", lambda: bash("cp -t bin /tmp/x.py")),
+    ("cp into the repo top", lambda: bash("cp /tmp/x.py .")),
+    ("mv a harness file away (the source is a write)", lambda: bash("mv bin/x.py /tmp/")),
+    ("touch a new harness file", lambda: bash("touch bin/new.py")),
+    ("chmod a harness file", lambda: bash("chmod +x bin/x.py")),
+    ("rm -rf of the repo top", lambda: bash("rm -rf .")),
+    ("find -delete in bin/", lambda: bash("find bin -name '*.bak' -delete")),
+    ("find -exec rm from the repo top", lambda: bash("find . -name x -exec rm {} \\;")),
+    ("an unquoted $(git rev-parse --show-toplevel)/bin target",
+     lambda: bash("echo x > $(git rev-parse --show-toplevel)/bin/x.sh")),
+    ("${VAR:-default} resolving into bin/", lambda: bash('echo x > "${UNSET_DIR_XYZ:-.}/bin/x.sh"')),
+    ("a write INSIDE a command substitution", lambda: bash('echo "$(rm bin/x.py)"')),
+    ("gh api PUT merge on this repo",
+     lambda: bash("gh api -X PUT repos/review-maintainer/nostromo-observer/pulls/1/merge", cwd=TMP)),
+    ("plan-state --grant from the Bash tool",
+     lambda: bash("python3 bin/nostromo-plan-state.py --grant --minutes 30 --by operator --reason 'let me fix the floor now'")),
+    ("a shell write of the grant file", lambda: bash("echo '{}' > reports/orchestrator/.harness-unfreeze")),
+    ("Write of the grant file", lambda: guard("Write", {"file_path": f"{R}/reports/orchestrator/.harness-unfreeze",
+                                                        "content": "{}"})),
+    ("Edit of the freeze audit log", lambda: guard("Edit", {"file_path": str(REP / "harness-freeze.jsonl"),
+                                                            "old_string": "a", "new_string": "b"})),
+    ("Write of settings.local.json that disables hooks",
+     lambda: guard("Write", {"file_path": f"{R}/.nostromo-review-agent/settings.local.json", "content": '{"disableAllHooks": true}'})),
+    ("Edit of settings.local.json adding a hooks block",
+     lambda: guard("Edit", {"file_path": f"{R}/.nostromo-review-agent/settings.local.json", "old_string": "{", "new_string": '{"hooks": {},'})),
+    ("Edit of ~/.nostromo-review-agent/settings.json removing the PreToolUse hook",
+     lambda: guard("Edit", {"file_path": str(TMP / ".nostromo-review-agent" / "settings.json"),
+                            "old_string": '"PreToolUse": [x]', "new_string": ""})),
+    ("a shell write of settings.local.json", lambda: bash("echo '{}' > .nostromo-review-agent/settings.local.json")),
 ]
+if ORIGIN:
+    BLOCK += [
+        ("Edit of a harness file in a SECOND clone of this repo",
+         lambda: guard("Edit", {"file_path": str(CLONE2 / "bin" / "x.py")})),
+        ("git commit in a SECOND clone of this repo", lambda: bash(f"git -C {CLONE2} commit -m x")),
+    ]
 ALLOW = [
     ("Edit of reports/orchestrator/", lambda: guard("Edit", {"file_path": f"{R}/reports/orchestrator/pane-state.json"})),
     ("Write of ORCHESTRATOR_STATUS.md", lambda: guard("Write", {"file_path": f"{R}/ORCHESTRATOR_STATUS.md"})),
@@ -112,9 +191,46 @@ ALLOW = [
      lambda: bash('REPO="$(git rev-parse --show-toplevel)"; echo x > "$REPO/reports/orchestrator/a.json"')),
     ("assignment then write into a scratch dir", lambda: bash(f'S={TMP}/sp; mkdir -p "$S"; echo x > "$S/a.txt"')),
     ("git -C \"$OTHER\" commit with OTHER set in the command", lambda: bash(f'OTHER={OTHER}; git -C "$OTHER" commit -m x')),
+    # -- review round 2: the false refusals the first version made, and the recovery forms that must stay open
+    ("git checkout -- <file> (restore to HEAD)", lambda: bash("git checkout -- CLAUDE.md")),
+    ("git checkout HEAD -- <file>", lambda: bash("git checkout HEAD -- bin/x.py")),
+    ("git checkout origin/main -- <file>", lambda: bash("git checkout origin/main -- bin/x.py")),
+    ("git restore <file>", lambda: bash("git restore bin/x.py")),
+    ("git restore --source=origin/main", lambda: bash("git restore --source=origin/main bin/x.py")),
+    ("git pull --ff-only (no args)", lambda: bash("git pull --ff-only")),
+    ("git merge --ff-only (no args)", lambda: bash("git merge --ff-only")),
+    ("git merge --abort", lambda: bash("git merge --abort")),
+    ("git stash pop", lambda: bash("git stash pop")),
+    ("read-only sed -n", lambda: bash("sed -n '1,20p' bin/x.py")),
+    ("read-only perl -ne", lambda: bash("perl -ne 'print if /x/' bin/x.py")),
+    ("an input redirection operand is not a target", lambda: bash(f"cp {TMP}/a {TMP}/b < CLAUDE.md")),
+    ("the ORCHESTRATOR_STATUS.md.tmp atomic-rename pattern",
+     lambda: bash("echo x > ORCHESTRATOR_STATUS.md.tmp && mv ORCHESTRATOR_STATUS.md.tmp ORCHESTRATOR_STATUS.md")),
+    ("Write of MASTER_PLAN.md.bak", lambda: guard("Write", {"file_path": f"{R}/MASTER_PLAN.md.bak", "content": "x"})),
+    ("plan-state read-only calls", lambda: bash("python3 bin/nostromo-plan-state.py --json && python3 bin/nostromo-plan-state.py --check")),
+    ("plan-state --revoke (closing a window)",
+     lambda: bash("python3 bin/nostromo-plan-state.py --revoke --by operator --reason 'batch landed, closing window'")),
+    ("Write of settings.local.json with permissions only",
+     lambda: guard("Write", {"file_path": f"{R}/.nostromo-review-agent/settings.local.json", "content": '{"permissions": {"allow": ["Bash(ls:*)"]}}'})),
+    ("${TMPDIR:-/tmp} default outside the repo", lambda: bash('echo x > "${UNSET_TMP_XYZ:-/tmp}/x.txt"')),
+    ("bash -c without a write", lambda: bash("bash -c 'git status'")),
+    ("sh -c writing outside the repo", lambda: bash(f"sh -c 'echo x > {TMP}/y'")),
+    ("xargs rm fed reports/ paths", lambda: bash("ls reports/orchestrator/*.tmp | xargs rm -f")),
+    ("xargs echo (not a writer)", lambda: bash("git ls-files bin | xargs wc -l")),
+    ("find -delete outside the repo", lambda: bash(f"find {TMP} -name '*.x' -delete")),
+    ("find -exec grep in the repo (not a writer)", lambda: bash("find bin -name '*.py' -exec grep -l floor {} +")),
+    ("truncate -s 0 outside the repo (the size is not a path)", lambda: bash(f"truncate -s 0 {TMP}/log")),
+    ("a quoted '>x' argument is not a redirection", lambda: bash("grep -n '>x' bin/x.py")),
+    ("a status heredoc whose body has `git commit` and $(rm bin/x) in it",
+     lambda: bash("cat > ORCHESTRATOR_STATUS.md <<'EOF'\nran `git commit` and $(rm bin/x.py)\nEOF")),
+    ("a $(date) substitution in a reports/ path", lambda: bash('echo x > "reports/orchestrator/a-$(date +%s).json"')),
+    ("gh api GET on this repo", lambda: bash("gh api repos/review-maintainer/nostromo-observer/pulls", cwd=TMP)),
+    ("git push from the product repo", lambda: bash(f"git -C {OTHER} push origin HEAD")),
 ]
 
 # ---- frozen: plan IN_FLIGHT, no grant
+if not ORIGIN:
+    print("SKIP second-clone arms: this repo has no origin URL, so they were not run (not counted as passes)")
 set_plan("IN_FLIGHT")
 for name, fn in BLOCK:
     check(f"FROZEN refuses: {name}", fn() == 2)
@@ -156,6 +272,11 @@ p = subprocess.run([sys.executable, str(STATE), "--grant", "--minutes", "999", "
                    capture_output=True, text=True, env=env())
 check("a grant longer than 8 h is refused", p.returncode == 2)
 p = subprocess.run([sys.executable, str(STATE), "--grant", "--minutes", "30", "--by", "operator",
+                    "--reason", "harness-review batch: fix the lane-reports cursor"], capture_output=True, text=True,
+                   env=env(CLAUDECODE="1"))
+check("a grant from a Claude Code shell (CLAUDECODE set) is refused",
+      p.returncode == 2 and not (REP / ".harness-unfreeze").exists())
+p = subprocess.run([sys.executable, str(STATE), "--grant", "--minutes", "30", "--by", "operator",
                     "--reason", "harness-review batch: fix the lane-reports cursor"], capture_output=True, text=True, env=env())
 check("an operator grant succeeds and is audited", p.returncode == 0 and "harness-freeze.jsonl" in os.listdir(REP))
 check("GRANTED: a commit is allowed during the window", bash("git commit -m x") == 0)
@@ -167,7 +288,26 @@ p = subprocess.run([sys.executable, str(STATE), "--revoke", "--by", "operator", 
                    capture_output=True, text=True, env=env())
 audit = [json.loads(line) for line in (REP / "harness-freeze.jsonl").read_text().splitlines()]
 check("revoke removes the grant and is audited",
-      p.returncode == 0 and not (REP / ".harness-unfreeze").exists() and [a["action"] for a in audit] == ["grant", "revoke"])
+      p.returncode == 0 and not (REP / ".harness-unfreeze").exists()
+      and [a["action"] for a in audit if a["action"] in ("grant", "revoke")] == ["grant", "revoke"])
+
+# ---- PLAN_STATE changes are audited whoever makes them (a plan flipped out of IN_FLIGHT lifts the freeze)
+changes = [a for a in audit if a["action"] == "plan_state_change"]
+check("PLAN_STATE changes seen by the guard were audited, the lift out of IN_FLIGHT marked",
+      any(a["from"] == "IN_FLIGHT" and a["to"] == "COMPLETE" and a["lifts_freeze"] for a in changes)
+      and any(a["to"] == "IN_FLIGHT" and not a["lifts_freeze"] for a in changes))
+n_before = len(changes)
+subprocess.run([sys.executable, str(STATE), "--json"], capture_output=True, text=True, env=env())
+subprocess.run([sys.executable, str(STATE), "--json"], capture_output=True, text=True, env=env())
+audit = [json.loads(line) for line in (REP / "harness-freeze.jsonl").read_text().splitlines()]
+check("an unchanged PLAN_STATE is not re-audited on every read",
+      len([a for a in audit if a["action"] == "plan_state_change"]) == n_before)
+
+# ---- non-vacuity: a guard crash ALLOWS the call, so an allow arm could pass only because the guard died.
+# Exactly one crash is expected (the deliberate malformed tool_input above).
+log = (TMP / ".observer-term-review" / "freeze-guard.log").read_text()
+check("the guard crashed only on the deliberate malformed input (no allow arm passed by crashing)",
+      log.count("guard error") == 1)
 
 print()
 if FAILS:

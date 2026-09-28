@@ -321,7 +321,16 @@ def _run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
-        p.communicate()
+        # Bounded: a descendant that left the group (setsid, a daemon) can hold the pipes open after
+        # the group is dead, and an unbounded communicate() would hang the whole floor on it.
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for f in (p.stdout, p.stderr):
+                try:
+                    f.close()
+                except Exception:  # noqa: BLE001
+                    pass
         return {"rc": None, "line": f"gate timed out after {limit}s"}
     out = (so or "").strip() or (se or "").strip()
     full = verdict_line(out)

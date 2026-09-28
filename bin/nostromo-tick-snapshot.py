@@ -13,7 +13,9 @@ suggested category is a starting point with its evidence, never a verdict to cop
 Facts per worker pane (broker HTTP, the same data list_panes returns):
   guards        ready / paused / user_active / console_active / connected -> skip_reason
   state         headless, headless_state, idle_for_secs, model, topic
-  screen        16-hex sha256 of the screen text, consecutive_same (samples >= --min-sample-s apart),
+  screen        16-hex sha256 of the screen with its self-ticking parts masked (spinner time and token
+                counter, status-bar percentages), consecutive_same (samples >= --min-sample-s apart), the
+                spinner's token count and how many samples it has been frozen,
                 the last lines, and pty tells (spinner, empty prompt, permission prompt, context-full)
   git           branch, short HEAD, dirty tracked files (filtered as tick.md filters them), untracked
                 count, ahead/behind of its upstream (no fetch)
@@ -276,6 +278,34 @@ def decision_history(pane_ids):
     return out
 
 
+STATUS_RX = re.compile(r"\d+%\s*(?:used|left|context)|\bctx\b|\b5h\b|\bweekly\b", re.I)
+TOKENS_RX = re.compile(r"[↓↑]\s*([\d.]+)\s*([km]?)\s*tokens", re.I)
+
+
+def stable_text(text):
+    """The screen with its self-ticking parts masked, so an unchanged screen hashes the same.
+    A spinner line's elapsed time and token counter, and the status bar's percentages, change every
+    second on a turn that is doing nothing; hashing them made a stuck lane look like progress."""
+    out = []
+    for ln in (text or "").splitlines():
+        if SPINNER_RX.search(ln) or STATUS_RX.search(ln):
+            ln = re.sub(r"\d+", "#", ln)   # a run of digits, so 2s -> 41s does not change the width
+        out.append(ln.rstrip())
+    return "\n".join(out)
+
+
+def token_count(text):
+    """The turn's token counter from the spinner line (e.g. `↓ 1.2k tokens`), or None."""
+    last = None
+    for ln in (text or "").splitlines()[-15:]:
+        if SPINNER_RX.search(ln):
+            m = TOKENS_RX.search(ln)
+            if m:
+                n = float(m.group(1)) * {"": 1, "k": 1e3, "m": 1e6}[m.group(2).lower()]
+                last = int(n)
+    return last
+
+
 def screen_tells(text):
     lines = [ln.rstrip() for ln in (text or "").splitlines()]
     tail = [ln for ln in lines if ln.strip()][-8:]
@@ -293,11 +323,14 @@ def screen_tells(text):
             "tail": [ln[:160] for ln in tail]}
 
 
-def suggest(p, scr, lock_role, same):
-    """(category, confidence, why) — a starting point for the model, from the facts above."""
+def suggest(p, scr, lock_role, same, tokens_same=0):
+    """(category, confidence, why) — a starting point for the model, from the facts above.
+    Confidence is `high` only when the facts leave little doubt; anything unchanged for two samples
+    or more is at most `medium`, so the tick reads that lane's screen before trusting the label."""
     if p.get("skip_reason"):
         return None, None, f"skipped: {p['skip_reason']}"
     idle = p.get("idle_for_secs") or 0
+    holder = bool(lock_role and lock_role["role"] == "holder")
     if p.get("headless"):
         hs = p.get("headless_state")
         if lock_role and lock_role["role"] == "waiter":
@@ -307,20 +340,31 @@ def suggest(p, scr, lock_role, same):
         if hs == "idle":
             return "idle_prompt", "medium", "last turn completed (confirm it is not `done`)"
         if hs == "error":
-            return "error", "high", "last turn ended is_error"
+            return "error", "high", "last turn ended is_error (check the 5 h cap first)"
         if hs == "working":
-            if idle >= 360 and not (lock_role and lock_role["role"] == "holder"):
+            if holder:
+                return "busy_progressing", "high", f"turn in flight, holds the cargo lock {lock_role['age_min']} min"
+            if idle >= 360:
                 return "busy_stuck", "medium", f"turn open but no activity for {idle // 60} min"
-            return "busy_progressing", "high", "turn in flight" + (" (holds the cargo lock)" if lock_role else "")
+            if same >= 4:
+                return "busy_stuck", "medium", f"turn open, transcript unchanged for {same} samples (a stalled Workflow looks like this)"
+            if same >= 2:
+                return "busy_progressing", "low", f"turn open, transcript unchanged for {same} samples — read it"
+            return "busy_progressing", "high", "turn in flight, transcript moving"
         return "busy_progressing", "low", f"headless_state={hs} (warming up)"
     if scr["permission_prompt"]:
         return "permission_prompt", "high", "permission prompt on screen"
     if scr["context_full"]:
         return "error", "medium", "context-full warning on screen (submit /compact)"
     if scr["spinner"]:
+        if holder:
+            return "busy_progressing", "medium", f"spinner, holds the cargo lock {lock_role['age_min']} min (building)"
         if same >= 2:
-            return "busy_stuck", "medium", f"spinner on the same screen for {same} samples"
-        return "busy_progressing", "high", "spinner, screen changed"
+            frozen = f", token count frozen {tokens_same} samples" if tokens_same >= 2 else ""
+            return "busy_stuck", "medium", f"spinner on unchanged content for {same} samples{frozen}"
+        if tokens_same >= 2:
+            return "busy_progressing", "low", f"content changed but the token count is frozen for {tokens_same} samples — read it"
+        return "busy_progressing", "high", "spinner, content changed"
     if scr["prompt_buffered"]:
         return "unclear", "low", f"text buffered in the input box: {scr['prompt_buffered'][:60]!r} (never bare-Enter)"
     if scr["prompt_empty"]:
@@ -330,15 +374,19 @@ def suggest(p, scr, lock_role, same):
     return "unclear", "low", "no recognised tell in the last 15 lines"
 
 
-def update_screen_state(results, write, min_sample_s):
+def update_screen_state(results, write, min_sample_s, tokens=None):
+    """results: pane_id -> stable-screen hash. Counts identical samples (and, separately, samples with an
+    unchanged spinner token count) at most once per `min_sample_s`."""
+    tokens = tokens or {}
     path = reports_dir() / "snapshot-state.json"
     try:
         st = json.loads(path.read_text()) if path.exists() else {}
     except ValueError:
         st = {}
     t = now()
-    for pid, h in results.items():
+    for pid, h in list(results.items()):
         prev = st.get(pid) or {}
+        tok = tokens.get(pid)
         last = prev.get("last_sample_at")
         try:
             age = (t - datetime.datetime.fromisoformat(last)).total_seconds() if last else None
@@ -346,11 +394,13 @@ def update_screen_state(results, write, min_sample_s):
             age = None
         if age is not None and age < min_sample_s:
             same = prev.get("consecutive_same", 1) if prev.get("hash") == h else 1
-            results[pid] = {"hash": h, "consecutive_same": same, "sampled": False}
+            tsame = prev.get("tokens_same", 0) if (tok is not None and prev.get("tokens") == tok) else 0
+            results[pid] = {"hash": h, "consecutive_same": same, "tokens_same": tsame, "sampled": False}
             continue
         same = (prev.get("consecutive_same", 1) + 1) if prev.get("hash") == h else 1
-        st[pid] = {"hash": h, "consecutive_same": same, "last_sample_at": t.isoformat()}
-        results[pid] = {"hash": h, "consecutive_same": same, "sampled": True}
+        tsame = (prev.get("tokens_same", 1) + 1) if (tok is not None and prev.get("tokens") == tok) else (1 if tok is not None else 0)
+        st[pid] = {"hash": h, "consecutive_same": same, "tokens": tok, "tokens_same": tsame, "last_sample_at": t.isoformat()}
+        results[pid] = {"hash": h, "consecutive_same": same, "tokens_same": tsame, "sampled": True}
     if write:
         st = {k: v for k, v in st.items() if k in results}
         try:
@@ -392,8 +442,10 @@ def build(src, write=True, min_sample_s=600):
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(panes)))) as pool:
         gathered = list(pool.map(per_pane, panes)) if panes else []
-    hashes = {p["pane_id"]: hashlib.sha256(text.encode()).hexdigest()[:16] for p, _, text, _, _ in gathered}
-    tracked = update_screen_state(dict(hashes), write, min_sample_s)
+    hashes = {p["pane_id"]: hashlib.sha256(stable_text(text).encode()).hexdigest()[:16]
+              for p, _, text, _, _ in gathered if text}
+    tokens = {p["pane_id"]: token_count(text) for p, _, text, _, _ in gathered if text}
+    tracked = update_screen_state(dict(hashes), write, min_sample_s, tokens)
     lock_by_cwd = {}
     if doc["lock"]["holder"] and doc["lock"]["holder"]["owner_cwd"]:
         lock_by_cwd[doc["lock"]["holder"]["owner_cwd"]] = {"role": "holder", "age_min": doc["lock"]["holder"]["age_min"]}
@@ -408,9 +460,11 @@ def build(src, write=True, min_sample_s=600):
                                      "idle_for_secs", "ready", "paused", "user_active", "console_active", "connected")}
         rec.update({"skip_reason": skip, "screen": {"read": bool(text), "hash": hashes.get(p["pane_id"]),
                                                     "consecutive_same": tr.get("consecutive_same", 1),
+                                                    "tokens": tokens.get(p["pane_id"]),
+                                                    "tokens_same": tr.get("tokens_same", 0),
                                                     "sampled": tr.get("sampled"), "error": err, **scr},
                     "git": git, "lock": lock_role, "history": hist.get(p.get("pane_id"), {})})
-        cat, conf, why = suggest(rec, scr, lock_role, tr.get("consecutive_same", 1))
+        cat, conf, why = suggest(rec, scr, lock_role, tr.get("consecutive_same", 1), tr.get("tokens_same", 0))
         rec["suggested"] = {"category": cat, "confidence": conf, "why": why}
         doc["panes"].append(rec)
     doc["panes"].sort(key=lambda r: str(r.get("label")))

@@ -2,9 +2,11 @@
 """Self-test for bin/nostromo-harness-backlog.py (add / seen / close / list / import-panel).
 
 Runs against a throwaway NOSTROMO_REPORTS_DIR. The import-panel arms prove the harness-v3 routing:
-only CONFIRMED DELIVERY findings of severity critical/major become (advisory) escalations, capped per
-run; everything else — harness findings, the critic, minors, the unverified overflow — lands in the
-backlog; and re-importing the same run files nothing twice.
+CONFIRMED DELIVERY findings of severity critical/major become (advisory) escalations, then UNVERIFIED
+delivery critical/major ones marked UNVERIFIED, capped per run; everything else — harness findings, the
+critic, every minor, unverified harness findings — lands in the backlog; re-importing the same run files
+nothing twice; a JSON-string result is unwrapped; a file that is not a panel result is refused (exit 2);
+failed lenses and a failed verifier are printed.
 Run: python3 bin/nostromo-harness-backlog-selftest.py   (exit 0 = all pass)
 """
 import os as _nostromo_os
@@ -60,6 +62,7 @@ rc2, out2 = run("list", "--open", "--json")
 check("re-adding a CLOSED id reopens it", rc == 0 and [x["id"] for x in json.loads(out2)] == ["floor-slow"])
 
 panel = {
+    "lenses_run": ["progress", "evidence", "xo"],
     "confirmed": [
         {"lens": "progress", "claim": "lane L3 idle 4 h with open work", "citation": "orch.jsonl:88",
          "consequence": "4 h lost", "severity": "critical", "class": "delivery", "verdict": {"holds": True}},
@@ -96,6 +99,34 @@ rc, out = run("import-panel", str(pf), "--run", "wf_abc123def", "--max-escalatio
 check("re-importing the same run files nothing twice",
       rc == 0 and len(rows("escalations.jsonl")) == 2 and "filed 0 delivery escalation(s)" in out
       and "and 0 harness backlog item(s)" in out)
+
+# Review round 2: nothing is lost because nobody checked it.
+p2 = {"lenses_run": ["intent", "evidence", "omission"], "failed_lenses": ["omission"], "verifier_failed": True,
+      "confirmed": [],
+      "unverified": [{"lens": "intent", "claim": "operator ruled out AWS; w4 deployed there", "citation": "slack",
+                      "consequence": "paid run the operator forbade", "severity": "critical", "class": "delivery",
+                      "why_unverified": "the verifier failed"},
+                     {"lens": "evidence", "claim": "gate reads a stale cache", "citation": "floor.py",
+                      "consequence": "late alarm", "severity": "major", "class": "harness", "why_unverified": "the verifier failed"}],
+      "minor": [{"lens": "intent", "claim": "a delivery nit", "citation": "x", "consequence": "y", "severity": "minor",
+                 "class": "delivery"}]}
+pf2 = D / "panel2.json"
+pf2.write_text(json.dumps({"result": json.dumps(p2)}))      # the result arrives as a JSON STRING
+rc, out = run("import-panel", str(pf2), "--run", "wf_def456", "--max-escalations", "5")
+esc2 = [e for e in rows("escalations.jsonl") if e["id"].startswith("panelwfdef456")]
+check("a JSON-string result is unwrapped; an UNVERIFIED delivery critical becomes an escalation marked so",
+      rc == 0 and [e["id"] for e in esc2] == ["panelwfdef456:V0"] and esc2[0]["verified"] is False
+      and esc2[0]["reason"] == "panel_finding_unverified" and esc2[0]["screen_excerpt"].startswith("UNVERIFIED"))
+bl2 = {x["id"]: x for x in json.loads(run("list", "--json")[1])}
+check("an unverified harness finding and a DELIVERY minor go to the backlog, marked",
+      "UNVERIFIED" in bl2["panelwfdef456:V1"]["detail"] and "minor delivery" in bl2["panelwfdef456:M0"]["detail"])
+check("the failed lens and the failed verifier are printed so they reach the digest",
+      "FAILED lenses" in out and "omission" in out and "VERIFIER failed" in out)
+bad = D / "notapanel.json"
+bad.write_text(json.dumps({"result": {"summary": "the agent crashed"}}))
+rc, out = run("import-panel", str(bad), "--run", "wf_zzz", "--dry-run")
+check("a file that is not a panel result is refused (exit 2), never read as an empty result",
+      rc == 2 and "not an adversary-panel result" in out)
 
 print()
 if FAILS:

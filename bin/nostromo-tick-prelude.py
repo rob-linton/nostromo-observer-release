@@ -75,10 +75,32 @@ def run(argv, timeout):
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
-        so, se = p.communicate()
         rc, tail = "timeout", f"\n[TIMEOUT after {timeout}s: process group killed]"
+        so, se = _drain_after_kill(p)
+        if so is None:
+            so, se = "", ""
+            tail += " [output lost: a descendant outside the group still holds the pipes]"
     out = (so or "") + (("\n[stderr]\n" + se) if (se or "").strip() else "") + tail
     return {"rc": rc, "out": out, "s": round(time.monotonic() - t0, 1)}
+
+
+def _drain_after_kill(p, grace: float = 5.0):
+    """Collect a killed step's output, but never wait on it forever: a descendant that left the
+    process group (setsid, a daemon) can hold the pipes open after the group is dead. -> (out, err),
+    or (None, None) when the pipes did not close within `grace` seconds."""
+    try:
+        return p.communicate(timeout=grace)
+    except subprocess.TimeoutExpired:
+        for f in (p.stdout, p.stderr):
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            p.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+        return None, None
 
 
 def steps(diagnose: bool) -> dict:
@@ -104,6 +126,7 @@ def steps(diagnose: bool) -> dict:
 
 TIMEOUTS = {"disk": 300, "reap": 120, "guard": 60, "usage": 240, "floor": 480, "lanes": 120, "mainci": 240,
             "snapshot": 120, "plan": 30}
+FROZEN_MIN = 30   # a usage reading older than this means the broker's poller has stopped (tick.md Step 0)
 
 
 def timeout_for(name) -> int:
@@ -187,16 +210,26 @@ def summarize(g) -> list:
             return [f"usage: UNMEASURED this tick — {why}"] + lines
         accts = u.get("accounts") or []
         act = next((a for a in accts if a.get("active")), None)
+        age = lambda a: a.get("measured_age_min") if isinstance(a.get("measured_age_min"), (int, float)) else None  # noqa: E731
         fmt = lambda a: (f"{a.get('email')} 5h {a.get('five_hour_pct')}%"  # noqa: E731
                          + (f" ({a['delta_5h_pct']:+g})" if isinstance(a.get("delta_5h_pct"), (int, float)) else "")
                          + f" wk {a.get('seven_day_pct')}%"
                          + (f" cap in {a['projected_5h_cap_in_min']}m" if a.get("projected_5h_cap_in_min") is not None else "")
                          + (f" swap in {a['projected_swap_in_min']}m" if a.get("projected_swap_in_min") is not None else "")
+                         + (f" measured {age(a):g}m ago" if age(a) is not None else " never measured")
                          + (" STALE" if a.get("stale") else "") + (" UNUSABLE" if a.get("unusable") else ""))
         wr = u.get("weekly_runway") or {}
         head = (f"usage: pressure={u.get('budget_pressure')} active {fmt(act) if act else 'NONE'}"
                 + (f" · weekly runway {wr.get('runway_h')}h vs reset in {wr.get('hours_to_next_weekly_reset')}h" if wr else ""))
         res = [head] + lines
+        # The poller is FROZEN when the active account's reading (or every account's) is older than 30 min or
+        # was never taken: the numbers above are then history, and the cap gates must not trust them.
+        old = lambda a: age(a) is None or age(a) > FROZEN_MIN  # noqa: E731
+        if (act is not None and old(act)) or (accts and all(old(a) for a in accts)):
+            res.insert(1, f"  usage poller FROZEN: active reading "
+                          f"{'never taken' if act is None or age(act) is None else str(age(act)) + 'm old'}"
+                          f"{', every account older than ' + str(FROZEN_MIN) + 'm' if accts and all(old(a) for a in accts) else ''}"
+                          " — tell the operator PRIORITY ONE: bin/nostromo-broker-restart-nobuild.sh, on their GO")
         res += [f"  reserve {fmt(a)}" for a in accts if not a.get("active")][:4]
         res += [f"  reason: {r}" for r in (u.get("reasons") or [])[:3]]
         return res
@@ -246,8 +279,9 @@ def summarize(g) -> list:
         if m.get("error") or not m.get("repos"):
             return [f"main CI: UNREAD this tick — {m.get('error') or 'no repository read'}; never report main as green"]
         res = [f"main CI ({'cached ' + str(m.get('cached_age_min')) + 'm' if 'cached_age_min' in m else 'fresh'}): "
-               + (f"{len(m.get('red') or [])} red" if m.get("red") else "newest main runs green")
-               + (f", {len(m.get('unread') or [])} unread/stale" if m.get("unread") else "")]
+               + (f"{len(m.get('red') or [])} red" if m.get("red")
+                  else "no red among the runs read" if m.get("unread") else "newest main runs green")
+               + (f", {len(m.get('unread') or [])} UNREAD/stale (not green)" if m.get("unread") else "")]
         for r in m.get("red") or []:
             res.append(f"  RED {r.get('repo')} {r.get('name')} run {r.get('run_id')} {r.get('conclusion')}"
                        + ("" if r.get("filed") else f" UNFILED -> file tick-main-ci-{r.get('run_id')} (outage)"))

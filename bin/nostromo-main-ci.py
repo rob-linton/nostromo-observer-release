@@ -12,7 +12,9 @@ script. The rules it encodes, each from a real miss:
   * a workflow is judged by its NEWEST main run; an older red run a later green one replaced is history;
   * a repo whose newest scheduled run is more than 48 h old reads STALE, never green;
   * a red newest run (failure / timed_out / startup_failure) that no escalation names by run id is
-    listed as UNFILED so the tick files it (id `tick-main-ci-<runid>`).
+    listed as UNFILED so the tick files it (id `tick-main-ci-<runid>`);
+  * a runs query that FAILS is a hole, never "no runs": the workflow is listed UNREAD, a repo none of
+    whose runs could be read is UNREAD, and a result with any hole is never cached.
 Results are cached in reports/orchestrator/main-ci.json; --max-age-min reuses a fresh cache (the
 tick passes 30), so the GitHub REST budget the lanes share is not spent every 15 minutes.
 
@@ -83,13 +85,16 @@ def read_repo(repo):
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"UNREAD: {exc}"
         return out
-    newest_sched = None
+    newest_sched, unread_wf = None, []
     for wf in wfs:
-        best, had_sched = None, False
+        best, had_sched, errs = None, False, []
         for ev in ("schedule", "push", "workflow_dispatch"):
             try:
                 runs = gh_json(f"repos/{repo}/actions/workflows/{wf['id']}/runs?event={ev}&per_page=20")["workflow_runs"]
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                # A runs query that failed is a hole in the reading, never "no runs": the newest run may be
+                # exactly the one this event would have returned (review round 2).
+                errs.append(f"{ev}: {exc}"[:160])
                 continue
             runs = [r for r in runs if r.get("head_branch") == "main"]
             if ev == "schedule" and runs:
@@ -98,12 +103,18 @@ def read_repo(repo):
                 newest_sched = t if newest_sched is None or t > newest_sched else newest_sched
             if runs and (best is None or runs[0]["created_at"] > best["created_at"]):
                 best = runs[0]
+        if errs:
+            unread_wf.append({"name": wf.get("name"), "errors": errs})
         if best is None:
             continue
         out["workflows"].append({"name": wf.get("name"), "event": best.get("event"), "created_at": best.get("created_at"),
                                  "status": best.get("status"), "conclusion": best.get("conclusion"),
                                  "head_sha": (best.get("head_sha") or "")[:9], "run_id": best.get("id"),
-                                 "scheduled": had_sched})
+                                 "scheduled": had_sched, "partial": bool(errs)})
+    if unread_wf:
+        out["unread_workflows"] = unread_wf
+        if wfs and not out["workflows"] and len(unread_wf) == len(wfs):
+            out["error"] = f"UNREAD: no workflow's runs could be read ({unread_wf[0]['errors'][0]})"
     if newest_sched:
         age_h = (now() - datetime.datetime.fromisoformat(newest_sched.replace("Z", "+00:00"))).total_seconds() / 3600
         out["stale"] = age_h > 48
@@ -150,7 +161,9 @@ def main() -> int:
             err = "no repository found behind the slots (no slot clones, or none has a GitHub remote)"
         doc = {"ts": now().isoformat(), "repos": repos, "results": [read_repo(r) for r in repos], "error": err}
         try:
-            if err:
+            # Nothing with a hole in it is cached: an unread repo or workflow is re-read next time, not
+            # reused for 30 minutes as if it were an answer.
+            if err or any(res.get("error") or res.get("unread_workflows") for res in doc["results"]):
                 raise OSError("not caching an unread result")
             cache.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache.with_suffix(".json.tmp")
@@ -163,6 +176,10 @@ def main() -> int:
     for res in doc["results"]:
         if res.get("error") or res.get("stale"):
             unread.append(f"{res['repo']}: {res.get('error') or 'STALE (newest scheduled main run ' + str(res.get('newest_scheduled_age_h')) + ' h old)'}")
+        if res.get("unread_workflows") and not res.get("error"):
+            names = ", ".join(str(w.get("name")) for w in res["unread_workflows"][:4])
+            unread.append(f"{res['repo']}: UNREAD runs for {len(res['unread_workflows'])} workflow(s) ({names}): "
+                          f"{res['unread_workflows'][0]['errors'][0]}")
         for w in res["workflows"]:
             if (w.get("conclusion") or "") in RED:
                 red.append({**w, "repo": res["repo"], "filed": str(w.get("run_id")) in filed})
@@ -176,7 +193,8 @@ def main() -> int:
     if doc.get("error"):
         print(hdr + f"UNREAD — {doc['error']}")
         return 0
-    print(hdr + (f"{len(red)} red" if red else "all newest main runs green") + (f", {len(unread)} unread/stale" if unread else ""))
+    print(hdr + (f"{len(red)} red" if red else "no red among the runs read" if unread else "all newest main runs green")
+          + (f", {len(unread)} UNREAD/stale (not green)" if unread else ""))
     for r in red:
         print(f"  RED {r['repo']} {r['name']} {r['event']} {r['created_at'][:16]} {r['conclusion']} run {r['run_id']}"
               + ("" if r["filed"] else "  <- UNFILED: file it this tick as tick-main-ci-" + str(r["run_id"])))

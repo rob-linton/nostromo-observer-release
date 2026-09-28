@@ -70,10 +70,13 @@ jl(R / "escalations.jsonl", [
     {"ts": ago(180), "id": "e3", "severity": "critical"},
     {"ts": ago(100), "id": "e2", "class": "harness", "state": "stood_down", "resolution": "decision"},
     {"ts": ago(60 * 40), "id": "e0", "class": "delivery", "severity": "high"}])
-jl(R / "harness-backlog.jsonl", [
-    {"ts": ago(60 * 40), "type": "item", "id": "b0"},
-    {"ts": ago(200), "type": "item", "id": "b1"}, {"ts": ago(150), "type": "item", "id": "b2"},
-    {"ts": ago(120), "type": "close", "id": "b1", "state": "done"}])
+jl(R / "harness-backlog.jsonl", [   # the real writer's field is row_type (bin/nostromo-harness-backlog.py)
+    {"ts": ago(60 * 40), "row_type": "item", "id": "b0"},
+    {"ts": ago(200), "row_type": "item", "id": "b1"}, {"ts": ago(150), "row_type": "item", "id": "b2"},
+    {"ts": ago(120), "row_type": "close", "id": "b1", "state": "done"}])
+jl(R / "adversarial-narrow.jsonl", [
+    {"ts": ago(age), "phase": "narrow", "claims_checked": [{"claim": "c", "held": held}]}
+    for age, held in ((300, True), (285, False), (270, "unverified"))])
 jl(R / "adversarial-cost.jsonl", [{"ts": ago(240), "tokens": 1200000, "phase": "deep"},
                                   {"ts": ago(60 * 40), "tokens": 900000, "phase": "deep"}])
 jl(R / "instruments" / "floor-history.jsonl",
@@ -108,8 +111,10 @@ harness = mkrepo("obs", [("fix(floor): close panel3da2:C0 finding", "bin/a.py"),
                          ("fix(tick): reap on timeout", "bin/b.py"),
                          ("fix: escalation tick-1215:lane-dead", "bin/c.py")])
 product = mkrepo("sd", [(f"feat: S{i}", f"src/f{i}.rs") for i in range(15)])
+PLAN = D / "plan.md"
+PLAN.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n")
 ENV = dict(os.environ, NOSTROMO_REPORTS_DIR=str(R), NOSTROMO_INSTRUMENTS_DIR=str(R / "instruments"),
-           NOSTROMO_OBSERVER_REPO=str(harness))
+           NOSTROMO_OBSERVER_REPO=str(harness), NOSTROMO_MASTER_PLAN=str(PLAN))
 
 
 def stats(*args, env=ENV):
@@ -141,6 +146,8 @@ check("escalations: filed by class incl. unclassed, a close counted separately, 
 b = j["backlog"]
 check("backlog: 2 opened and 1 closed in the window, 2 open now (b0 from earlier + b2)",
       b["opened"] == 2 and b["closed"] == 1 and b["open_now"] == 2)
+check("narrow: 3 rows for 10 ticks, one claim held:false, one unverified",
+      j["narrow"] == {"rows": 3, "ticks": 10, "held_false": 1, "unverified": 1})
 check("panel: one fire in the window with its tokens", j["panel"]["fires"] == 1 and j["panel"]["tokens"] == 1200000)
 f = j["floor"]
 check("floor: 4 runs, median 3.5s, p90 40s, flagged 0.25", f["runs"] == 4 and f["median_s"] == 3.5
@@ -161,7 +168,10 @@ check("loop-stats.json is written", (R / "loop-stats.json").is_file())
 E = D / "empty"
 E.mkdir()
 rc, j3 = stats("--no-git", env=dict(ENV, NOSTROMO_REPORTS_DIR=str(E), NOSTROMO_INSTRUMENTS_DIR=str(E)))
-check("an empty decision log exits 2 (VACUOUS), never a clean report", rc == 2 and j3["vacuous"] is True)
+check("an empty decision log with the plan IN_FLIGHT exits 2 (the loop was not running)", rc == 2 and j3["vacuous"] is True)
+PLAN.write_text("# P\n`PLAN_STATE: COMPLETE`\n")
+rc, j4 = stats("--no-git", env=dict(ENV, NOSTROMO_REPORTS_DIR=str(E), NOSTROMO_INSTRUMENTS_DIR=str(E)))
+check("an empty decision log at rest (plan COMPLETE) exits 3, not an outage", rc == 3 and j4["plan_state"] == "COMPLETE")
 
 print()
 if FAILS:

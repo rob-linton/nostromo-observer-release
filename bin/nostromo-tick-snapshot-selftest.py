@@ -128,6 +128,52 @@ bad.write_text(json.dumps({"panes": [], "slots": []}))
 check("an empty fleet still renders (no crash)", "panes=0" in subprocess.run(
     [sys.executable, str(TOOL), "--from-json", str(bad), "--no-state-write"], capture_output=True, text=True, env=ENV).stdout)
 
+# Review fix #1: the spinner's elapsed time and token counter tick every second on a turn doing nothing.
+R2 = D / "rep2"
+R2.mkdir()
+ENV2 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R2))
+
+
+def spin(t, tok, body="compiling crate x"):
+    return f"{body}\n✻ Baking… ({t} · ↓ {tok} tokens · esc to interrupt)\n5h: 4{t[0]}% used\n"
+
+
+def fleet(screens, holder_cwd=None):
+    f = {"panes": [pane("q1", "s1", "/src/s1", headless=False, headless_state=None),
+                   pane("q2", "s2", "/src/s2", headless=False, headless_state=None),
+                   pane("q3", "s3", "/src/s3", headless=False, headless_state=None),
+                   pane("q4", "s4", "/src/s4", headless_state="working")],
+         "slots": [], "screens": screens, "lock_inode": 4242,
+         "locks_text": "1: FLOCK  ADVISORY  WRITE 900 00:1f:4242 0 EOF\n",
+         "procs": {"900": {"cwd": holder_cwd or "/nowhere", "ppid": 1, "age_s": 600}}, "git": {}}
+    path = D / f"fx-{len(list(D.glob('fx-*')))}.json"
+    path.write_text(json.dumps(f))
+    return path
+
+
+def snap2(fx):
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx), "--min-sample-s", "0"],
+                       capture_output=True, text=True, env=ENV2)
+    return {x["label"]: x for x in json.loads(r.stdout)["panes"]}
+
+
+snap2(fleet({"q1": spin("3m 2s", "1.2k"), "q2": spin("1m 0s", "900", "step A"), "q3": spin("2m 0s", "5k"),
+             "q4": "[assistant] waiting on the workflow"}, holder_cwd="/src/s3"))
+b = snap2(fleet({"q1": spin("9m 41s", "1.2k"), "q2": spin("5m 3s", "900", "step B"), "q3": spin("8m 0s", "5k"),
+                 "q4": "[assistant] waiting on the workflow"}, holder_cwd="/src/s3"))
+check("a spinner whose only change is its ticking counters hashes the same -> busy_stuck, token count frozen",
+      b["s1"]["suggested"]["category"] == "busy_stuck" and "token count frozen" in b["s1"]["suggested"]["why"]
+      and b["s1"]["screen"]["tokens"] == 1200)
+check("changed content with a frozen token count stays busy_progressing but at LOW confidence (read it)",
+      b["s2"]["suggested"]["category"] == "busy_progressing" and b["s2"]["suggested"]["confidence"] == "low")
+check("a pty lane holding the cargo lock reads as building, not stuck",
+      b["s3"]["suggested"]["category"] == "busy_progressing" and "cargo lock" in b["s3"]["suggested"]["why"])
+check("a headless turn with an unchanged transcript for 2 samples drops to LOW confidence",
+      b["s4"]["suggested"]["category"] == "busy_progressing" and b["s4"]["suggested"]["confidence"] == "low")
+snap2(fleet({"q4": "[assistant] waiting on the workflow"}))
+d = snap2(fleet({"q4": "[assistant] waiting on the workflow"}))
+check("... and after 4 unchanged samples it is suggested busy_stuck", d["s4"]["suggested"]["category"] == "busy_stuck")
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")

@@ -11,12 +11,15 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 //     harness-only lenses (instrument, money); mode "harness" runs instrument + money + xo;
 //   * a bare fire with no obs/sd refuses (the cross-tenant mis-target guard);
 //   * the verifier's class and severity overwrite the finder's on confirmed findings (the backlog
-//     importer routes on the finding's own fields), and an index it skipped is refuted;
+//     importer routes on the finding's own fields); an index it skipped, a "not verified: budget"
+//     verdict and every finding of a failed verifier are UNVERIFIED (never refuted);
+//   * a lens or critic that throws or returns nothing is reported and the run is not clean;
 //   * delivery findings are verified before harness ones when the cap bites, and overflow is kept;
 //   * zero findings is a legitimate CLEAN result (the critic still checks coverage once);
 //   * the result carries next_offset for the launcher to persist.
-// Then it feeds a result through `nostromo-harness-backlog.py import-panel --dry-run` and checks the routing:
-// confirmed delivery major -> escalation; reclassified harness -> backlog; critic -> backlog.
+// Then it feeds results through `nostromo-harness-backlog.py import-panel --dry-run` and checks the routing:
+// confirmed delivery major -> escalation; unverified delivery major -> escalation marked UNVERIFIED;
+// reclassified harness, unverified harness, minors and critic -> backlog; a non-panel file -> exit 2.
 // Run: node bin/nostromo-adversary-panel-selftest.js   (exit 0 = all pass)
 'use strict'
 const fs = require('fs')
@@ -129,8 +132,9 @@ const P = { obs: '/obs', sd: '/sd' };
   check('the verifier\'s severity wins (major -> critical) and the claimed one is kept',
     byC['lane w2 idle 3h with S4 unstarted'].severity === 'critical'
     && byC['lane w2 idle 3h with S4 unstarted'].severity_claimed === 'major')
-  check('an index the verifier skipped is refuted, never confirmed',
-    !byC['floor gate reads stale cache'] && r.refuted.some(f => f.claim === 'floor gate reads stale cache'))
+  check('an index the verifier skipped is UNVERIFIED, never confirmed and never refuted',
+    !byC['floor gate reads stale cache'] && r.unverified.some(f => f.claim === 'floor gate reads stale cache')
+    && !r.refuted.some(f => f.claim === 'floor gate reads stale cache'))
   check('minors are returned, unverified', r.minor.length === 1 && r.minor[0].claim === 'minor nit')
   check('the result is not clean', r.clean === false)
 
@@ -144,9 +148,43 @@ const P = { obs: '/obs', sd: '/sd' };
   const bl = txt.split('\n').filter(l => /^\s+backlog /.test(l))
   check('import: the two confirmed delivery findings become escalations',
     esc.length === 2 && esc.some(l => /operator ruled no AWS/.test(l)) && esc.some(l => /\[critical\].*lane w2 idle/.test(l)))
-  check('import: the reclassified harness finding, the minor and the critic item go to the backlog',
+  check('import: the reclassified harness finding, the minor, the critic item and the unverified harness finding go to the backlog',
     bl.some(l => /tick\.md wording drift/.test(l)) && bl.some(l => /minor nit/.test(l))
-    && bl.some(l => /:K0 .*release evidence/.test(l)))
+    && bl.some(l => /:K0 .*release evidence/.test(l)) && bl.some(l => /:V0 .*floor gate reads stale cache/.test(l)))
+
+  // Failures are never clean, and unverified delivery findings still reach the operator.
+  const { r: rl } = await run({ ...P }, { 'lens:intent': null, 'lens:evidence': () => { throw new Error('rate limited') },
+    'critic:completeness': { findings: [], scanned: 's', clean_because: 'fine' } })
+  check('a lens that returned nothing or threw is in failed_lenses and the run is NOT clean',
+    rl.failed_lenses.join(',') === 'intent,evidence' && rl.clean === false && rl.coverage.length === 1)
+  const { r: rcf } = await run({ ...P }, { 'critic:completeness': null })
+  check('a failed critic is reported and the run is NOT clean', rcf.critic_failed === true && rcf.clean === false)
+  const lensDel = { 'lens:progress': { findings: [F('lane w3 idle 4h with S5 unstarted', 'delivery'), F('gate reads cache', 'harness')], scanned: 's' } }
+  const { r: rvf } = await run({ ...P }, { ...lensDel, 'verify:batch': null })
+  check('a failed verifier makes every major finding UNVERIFIED, none refuted, and says so',
+    rvf.verifier_failed === true && rvf.unverified.length === 2 && rvf.refuted.length === 0 && rvf.confirmed.length === 0
+    && rvf.clean === false)
+  const { r: rbud } = await run({ ...P }, { ...lensDel, 'verify:batch': { verdicts: [
+    { index: 0, holds: false, why: 'not verified: budget', class: 'harness', severity: 'minor' },
+    { index: 1, holds: false, why: 'the cache is refreshed every run', class: 'harness' }] } })
+  check('"not verified: budget" is UNVERIFIED and keeps the finder\'s class; a reasoned holds=false is refuted',
+    rbud.unverified.length === 1 && rbud.unverified[0].class === 'delivery' && rbud.unverified[0].severity === 'major'
+    && rbud.refuted.length === 1 && rbud.refuted[0].claim === 'gate reads cache')
+  const out2 = path.join(tmp, 'panel2.json')
+  fs.writeFileSync(out2, JSON.stringify({ result: JSON.stringify(rvf) }))   // a JSON-string result is unwrapped
+  const txt2 = execFileSync('python3', ['-B', path.join(ROOT, 'bin/nostromo-harness-backlog.py'), 'import-panel', out2,
+    '--run', 'wf_selftest2', '--dry-run'], { env: { ...process.env, NOSTROMO_REPORTS_DIR: tmp }, encoding: 'utf8' })
+  check('import: an unverified delivery major becomes an escalation marked UNVERIFIED; the failed verifier is printed',
+    /ESCALATION panelwfselfte:V0 \[high\] UNVERIFIED \(the verifier failed\): lane w3 idle/.test(txt2)
+    && /backlog +panelwfselfte:V1 .*gate reads cache/.test(txt2) && /VERIFIER failed/.test(txt2))
+  const bad = path.join(tmp, 'notapanel.json')
+  fs.writeFileSync(bad, JSON.stringify({ result: { summary: 'agent crashed' } }))
+  let status = 0
+  try {
+    execFileSync('python3', ['-B', path.join(ROOT, 'bin/nostromo-harness-backlog.py'), 'import-panel', bad, '--run', 'x', '--dry-run'],
+      { env: { ...process.env, NOSTROMO_REPORTS_DIR: tmp }, encoding: 'utf8', stdio: 'pipe' })
+  } catch (e) { status = e.status }
+  check('import: a file that is not a panel result (no lenses_run) is refused with exit 2, never read as empty', status === 2)
 
   // Overflow past the verify cap is kept.
   const many = Array.from({ length: 13 }, (_, i) => F(`finding number ${i} about lane ${i}`, i < 4 ? 'harness' : 'delivery'))

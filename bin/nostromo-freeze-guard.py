@@ -3,25 +3,35 @@
 
 While a product plan is in flight (MASTER_PLAN `PLAN_STATE: IN_FLIGHT`, no operator grant — see
 bin/nostromo-plan-state.py), it refuses (exit 2, reason on stderr, which Claude Code shows the
-model) any tool call that would change the observer repo's tracked harness:
+model) any tool call that would change the observer repo's tracked harness. "The observer repo" is
+this clone, any git worktree of it, and any other clone whose origin is the same GitHub repository.
 
-  * Edit / Write / MultiEdit / NotebookEdit of a file inside this repo (or one of its git
-    worktrees), except the runtime surfaces the loops own: reports/, logs/, ORCHESTRATOR_STATUS.md,
-    MASTER_PLAN.md and .nostromo-review-agent/settings.local.json;
-  * Bash that commits, pushes or rewrites history in this repo (git commit / push / cherry-pick /
-    revert / am / rebase / tag / reset --hard / a non-ff merge), or opens / merges / edits a PR on it
-    (gh pr create|merge|edit, with -R naming this repo or run from it);
-  * Bash that writes a harness file of this repo through a shell redirection, tee, sed -i, cp,
-    mv, install, rm or truncate.
+  * Edit / Write / MultiEdit / NotebookEdit of a file in the repo, except the runtime surfaces the
+    loops own: reports/, logs/, ORCHESTRATOR_STATUS.md*, MASTER_PLAN.md* and
+    .nostromo-review-agent/settings.local.json (the last only when the new content does not touch hooks);
+  * Edit / Write of the freeze's own state (.harness-unfreeze, harness-freeze.jsonl,
+    .plan-state-last) anywhere, and of any Claude settings file whose new content mentions hooks,
+    disableAllHooks or NOSTROMO_FREEZE_GUARD;
+  * Bash that commits, pushes, rewrites history or rewrites the working tree in the repo (git commit,
+    push, cherry-pick, revert, am, rebase, tag, apply, switch, rm, mv, reset, clean, a non-ff or
+    non-origin/main merge or pull, a checkout or restore from anything but HEAD / origin/main), or
+    opens / merges / edits a PR on it (gh pr …, gh api writes);
+  * Bash that writes a harness file through a redirection (>, >>, >|, &>, &>>, <>), tee, cp, mv, install,
+    ln, rsync, dd of=, rm, truncate, touch, chmod/chown, sed -i, perl -i, patch, find -delete / -exec,
+    xargs feeding a writer, or any of those inside bash -c / sh -c / eval / flock / $(…);
+  * Bash that runs `nostromo-plan-state.py --grant` (only the operator opens a window, from their own
+    terminal), or writes the freeze's state files or a Claude settings file.
 
-It deliberately ALLOWS keeping the clone current (git fetch / pull --ff-only / merge --ff-only, and
-`git show origin/main:<f> > <f>` resyncs): those bring in changes the operator already merged.
+It deliberately ALLOWS keeping the clone current (git fetch, pull --ff-only [origin main], merge
+--ff-only [origin/main], stash, `git checkout [HEAD|origin/main] -- <f>`, `git restore`, and
+`git show origin/main:<f> > <f>` resyncs): those bring in, or restore, what the operator already merged.
 
-Why a hook and not a rule: the harness spent most of its effort changing itself (analysis
-2026-09-28: 56% of 321 harness commits in 14 days were panel/escalation-driven self-fixes). A rule in
-a loop file is one more instruction to weigh against CLAUDE.md doctrine that says "fix it"; a hook is
-not. Any internal error ALLOWS the call (a crashed guard must never block all tools) and is logged to
-~/.observer-term-review/freeze-guard.log. NOSTROMO_FREEZE_GUARD=off disables it for a session.
+This is a guardrail against a model drifting back into harness work, NOT a sandbox: code run by an
+interpreter (a python heredoc, `python3 -c`, a script file) is not inspected. Why a hook and not a
+rule: the harness spent most of its effort changing itself (analysis 2026-09-28: 56% of 321 harness
+commits in 14 days were panel/escalation-driven self-fixes). Any internal error ALLOWS the call (a
+crashed guard must never block all tools) and is logged to ~/.observer-term-review/freeze-guard.log.
+NOSTROMO_FREEZE_GUARD=off in the hook's environment disables it for a session.
 
 Install: .nostromo-review-agent/settings.json in this repo wires it for sessions started in this repo (the XO).
 Worker panes run in other repos and never see it.
@@ -41,12 +51,28 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 LOG = pathlib.Path(os.path.expanduser("~/.observer-term-review/freeze-guard.log"))
-ALLOW_PREFIXES = ("reports/", "logs/")
-ALLOW_FILES = {"ORCHESTRATOR_STATUS.md", "MASTER_PLAN.md", ".nostromo-review-agent/settings.local.json"}
+ALLOW_PREFIXES = ("reports/", "logs/", "ORCHESTRATOR_STATUS.md", "MASTER_PLAN.md")
+ALLOW_FILES = {".nostromo-review-agent/settings.local.json"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-GIT_MUTATE = {"commit", "push", "cherry-pick", "revert", "am", "rebase", "tag"}
-WRITE_CMDS = {"tee", "cp", "mv", "install", "rm", "truncate", "ln"}
-SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", "{", "}"}
+PROTECTED_RUNTIME = {".harness-unfreeze", ".harness-unfreeze.tmp", "harness-freeze.jsonl",
+                     ".plan-state-last", ".plan-state-last.tmp"}
+SETTINGS_NAMES = {"settings.json", "settings.local.json"}
+SETTINGS_RX = re.compile(r'"hooks"|disableAllHooks|NOSTROMO_FREEZE_GUARD|PreToolUse|freeze-guard|"matcher"')
+GIT_MUTATE = {"commit", "push", "cherry-pick", "revert", "am", "rebase", "tag", "apply", "switch", "rm",
+              "mv", "reset", "clean", "update-ref", "replace", "filter-branch", "notes"}
+GIT_RECOVERY_FLAGS = {"--abort", "--quit"}
+ORIGIN_MAIN = {"origin/main", "refs/remotes/origin/main"}
+RESTORE_SOURCES = {"HEAD"} | ORIGIN_MAIN
+WRITE_ALL_ARGS = {"tee", "rm", "truncate", "touch", "unlink", "shred"}
+WRITE_LAST_ARG = {"cp", "install", "ln", "rsync"}
+MODE_FIRST = {"chmod", "chown", "chgrp"}
+WRAPPERS = {"sudo", "doas", "env", "nice", "ionice", "timeout", "command", "exec", "nohup", "setsid",
+            "time", "stdbuf", "builtin"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+SEPARATORS = {"&&", "||", ";", ";;", ";&", ";;&", "|", "|&", "&", "(", ")", "{", "}"}
+IN_REDIR = {"<", "<<", "<<<", "<&", "<<-"}
+OUT_REDIR = {">", ">>", ">|", "&>", "&>>", "<>", ">>|"}
+MAX_DEPTH = 4
 
 
 def _log(msg: str) -> None:
@@ -66,44 +92,67 @@ def _plan_state_mod():
     return mod
 
 
-def _common_dir(path: pathlib.Path):
-    """The git common dir of the repo containing `path` (resolved), or None."""
-    d = path if path.is_dir() else path.parent
+def _git(d: pathlib.Path, *args):
     while not d.exists() and d != d.parent:
         d = d.parent
     try:
-        p = subprocess.run(["git", "-C", str(d), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                           capture_output=True, text=True, timeout=5)
+        p = subprocess.run(["git", "-C", str(d), *args], capture_output=True, text=True, timeout=5)
     except Exception:  # noqa: BLE001
         return None
-    if p.returncode != 0 or not p.stdout.strip():
-        return None
-    return pathlib.Path(p.stdout.strip()).resolve()
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+
+
+def _dir(path: pathlib.Path) -> pathlib.Path:
+    return path if path.is_dir() else path.parent
+
+
+def _common_dir(path: pathlib.Path):
+    out = _git(_dir(path), "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return pathlib.Path(out).resolve() if out else None
 
 
 def _toplevel(path: pathlib.Path):
-    d = path if path.is_dir() else path.parent
-    while not d.exists() and d != d.parent:
-        d = d.parent
-    try:
-        p = subprocess.run(["git", "-C", str(d), "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True, timeout=5)
-    except Exception:  # noqa: BLE001
+    out = _git(_dir(path), "rev-parse", "--show-toplevel")
+    return pathlib.Path(out).resolve() if out else None
+
+
+def repo_slug(url):
+    """owner/repo from a git remote URL (https, ssh, scp-style or a proxy path), lowercased."""
+    if not url:
         return None
-    return pathlib.Path(p.stdout.strip()).resolve() if p.returncode == 0 and p.stdout.strip() else None
+    u = url.strip().lower()
+    u = re.sub(r"\.git/?$", "", u).rstrip("/")
+    u = re.sub(r"^[a-z][a-z0-9+.-]*://", "", u)          # scheme
+    u = re.sub(r"^[^/@]*@", "", u)                       # user@
+    u = u.replace(":", "/", 1) if re.match(r"^[^/]+:[^/]", u) else u   # scp-style host:path
+    parts = [p for p in u.split("/") if p]
+    return "/".join(parts[-2:]) if len(parts) >= 2 else None
 
 
-_REPO_COMMON = None
+_CACHE = {}
 
 
-def repo_common():
-    global _REPO_COMMON
-    if _REPO_COMMON is None:
-        _REPO_COMMON = _common_dir(REPO) or (REPO / ".git").resolve()
-    return _REPO_COMMON
+def _repo_common():
+    if "common" not in _CACHE:
+        _CACHE["common"] = _common_dir(REPO) or (REPO / ".git").resolve()
+    return _CACHE["common"]
+
+
+def this_slug():
+    if "slug" not in _CACHE:
+        _CACHE["slug"] = repo_slug(_git(REPO, "config", "--get", "remote.origin.url"))
+    return _CACHE["slug"]
+
+
+def _is_this_slug(s) -> bool:
+    mine = this_slug()
+    if not s:
+        return False
+    return (s == mine) if mine else s.rsplit("/", 1)[-1] == REPO.name.lower()
 
 
 def in_this_repo(path: pathlib.Path) -> bool:
+    """This clone, a worktree of it, or another clone of the same GitHub repository."""
     try:
         rp = path.resolve()
     except OSError:
@@ -111,25 +160,56 @@ def in_this_repo(path: pathlib.Path) -> bool:
     if rp == REPO or REPO in rp.parents:
         return True
     cd = _common_dir(rp)
-    return cd is not None and cd == repo_common()
+    if cd is None:
+        return False
+    if cd == _repo_common():
+        return True
+    key = ("origin", str(cd))
+    if key not in _CACHE:
+        _CACHE[key] = _is_this_slug(repo_slug(_git(_dir(rp), "config", "--get", "remote.origin.url")))
+    return _CACHE[key]
+
+
+def _top_of(rp: pathlib.Path) -> pathlib.Path:
+    return REPO if (rp == REPO or REPO in rp.parents) else (_toplevel(rp) or REPO)
+
+
+def _allowed_rel(rel: str) -> bool:
+    return rel in ALLOW_FILES or rel.startswith(ALLOW_PREFIXES)
 
 
 def harness_rel(path: pathlib.Path):
-    """The repo-relative path if `path` is a protected harness file of this repo (or a worktree of
-    it), else None."""
+    """The repo-relative path if `path` is a protected harness file of the repo, else None."""
     if not in_this_repo(path):
         return None
     rp = path.resolve()
-    top = REPO if (rp == REPO or REPO in rp.parents) else (_toplevel(rp) or REPO)
     try:
-        rel = rp.relative_to(top).as_posix()
+        rel = rp.relative_to(_top_of(rp)).as_posix()
     except ValueError:
         return None
-    if rel in ("", "."):
-        return None
-    if rel in ALLOW_FILES or any(rel.startswith(p) for p in ALLOW_PREFIXES):
+    if rel in ("", ".") or _allowed_rel(rel):
         return None
     return rel
+
+
+def _is_settings(p: pathlib.Path) -> bool:
+    return p.name in SETTINGS_NAMES and p.parent.name == ".nostromo-review-agent"
+
+
+def classify_path(p: pathlib.Path):
+    """Why a SHELL write to absolute path `p` is refused, or None."""
+    if p.name in PROTECTED_RUNTIME:
+        return f"writes the freeze's own state file {p.name}"
+    if _is_settings(p):
+        return f"writes a Claude settings file ({p}), which controls hooks"
+    try:
+        rp = p.resolve()
+    except OSError:
+        return None
+    if in_this_repo(rp) and rp == _top_of(rp):
+        return f"writes into the top of the observer repo ({rp})"
+    rel = harness_rel(p)
+    return f"writes the harness file {rel}" if rel else None
 
 
 def _abs(tok: str, cwd: pathlib.Path) -> pathlib.Path:
@@ -137,28 +217,121 @@ def _abs(tok: str, cwd: pathlib.Path) -> pathlib.Path:
     return p if p.is_absolute() else (cwd / p)
 
 
-# Shell variables. A path like "$SCRATCH/out.txt" or "$REPO/reports/x.json" must not be read as a
-# literal directory named `$SCRATCH` inside the repo (that refused every scratchpad write). Variables
-# are expanded from the hook's environment and from assignments earlier in the same command
-# (`REPO="$(git rev-parse --show-toplevel)"` resolves to the repo top); a path that still holds an
-# unknown variable is judged by what follows the variable.
-VAR_RX = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
-TOPLEVEL_RX = re.compile(r"\$\(\s*git\s+(?:-C\s+\S+\s+)?rev-parse\s+--show-toplevel\s*\)")
+# ---- command substitution and variables -------------------------------------------------------
+# "$(git rev-parse --show-toplevel)" becomes ${__NOSTROMO_TOP__} (the top of the current directory's
+# repo); any other $(…) / `…` becomes ${__NOSTROMO_SUBST__} (unknown), and its INNER command is checked
+# as a command of its own. Variables are expanded from the hook's environment and from assignments
+# earlier in the same command; a path that still holds an unknown variable is judged by what follows it.
+TOP_VAR, SUBST_VAR = "__NOSTROMO_TOP__", "__NOSTROMO_SUBST__"
+TOP_INNER_RX = re.compile(r"^\s*git\s+(?:-C\s+(\S+)\s+)?rev-parse\s+--show-toplevel\s*$")
+VAR_RX = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=?+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
 UNKNOWN = object()
+
+
+def _presub(cmd: str):
+    """-> (command with substitutions replaced by placeholder variables, [inner commands])."""
+    out, inners, i, n, quote = [], [], 0, len(cmd), None
+    while i < n:
+        c = cmd[i]
+        if quote == "'":
+            out.append(c)
+            if c == "'":
+                quote = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and quote is None:
+            quote = "'"
+            out.append(c)
+            i += 1
+            continue
+        if c == '"':
+            quote = None if quote == '"' else '"'
+            out.append(c)
+            i += 1
+            continue
+        if c == "$" and cmd.startswith("$(", i):
+            depth, j = 0, i + 1
+            while j < n:
+                if cmd[j] == "(":
+                    depth += 1
+                elif cmd[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            inner = cmd[i + 2:j]
+            if inner.startswith("(") and inner.endswith(")"):       # $(( arithmetic ))
+                out.append("${%s}" % SUBST_VAR)
+            else:
+                m = TOP_INNER_RX.match(inner)
+                if m and not m.group(1):
+                    out.append("${%s}" % TOP_VAR)
+                elif m and m.group(1).startswith("/"):
+                    top = _toplevel(pathlib.Path(m.group(1)))
+                    out.append(str(top) if top else "${%s}" % SUBST_VAR)
+                else:
+                    out.append("${%s}" % SUBST_VAR)
+                    inners.append(inner)
+            i = j + 1
+            continue
+        if c == "`":
+            j = cmd.find("`", i + 1)
+            j = n if j < 0 else j
+            inner = cmd[i + 1:j]
+            out.append("${%s}" % (TOP_VAR if TOP_INNER_RX.match(inner) and "-C" not in inner else SUBST_VAR))
+            if not TOP_INNER_RX.match(inner):
+                inners.append(inner)
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out), inners
+
+
+def _lookup(name, vars_):
+    if name in vars_:
+        return vars_[name]
+    return os.environ.get(name)
 
 
 def _expand(tok: str, vars_: dict, cur):
     """-> (expanded text, unresolved?)."""
-    if cur is not None:
-        top = REPO if in_this_repo(cur) else (_toplevel(cur) or None)
-        if top is not None:
-            tok = TOPLEVEL_RX.sub(str(top), tok)
-    unresolved = "$(" in tok or "`" in tok
+    unresolved = False
 
     def sub(m):
         nonlocal unresolved
-        name = m.group(1) or m.group(2)
-        v = vars_.get(name, os.environ.get(name)) if name in vars_ else os.environ.get(name)
+        name = m.group(1) or m.group(4)
+        op, word = m.group(2), m.group(3)
+        if name == TOP_VAR:
+            top = None if cur is None else (REPO if in_this_repo(cur) else _toplevel(cur))
+            if top is None:
+                unresolved = True
+                return m.group(0)
+            return str(top)
+        if name == SUBST_VAR:
+            unresolved = True
+            return m.group(0)
+        v = _lookup(name, vars_)
+        if op:
+            unset = v is None or v is UNKNOWN or (op.startswith(":") and v == "")
+            if op.endswith(("-", "=")):
+                if unset:
+                    text, un = _expand(word or "", vars_, cur)
+                    unresolved = unresolved or un
+                    return text
+            elif op.endswith("+"):
+                if v is UNKNOWN:
+                    unresolved = True
+                    return m.group(0)
+                if unset:
+                    return ""
+                text, un = _expand(word or "", vars_, cur)
+                unresolved = unresolved or un
+                return text
         if v is None or v is UNKNOWN:
             unresolved = True
             return m.group(0)
@@ -167,36 +340,41 @@ def _expand(tok: str, vars_: dict, cur):
 
 
 def _suffix_after_vars(tok: str) -> str:
-    """The part of a path after its last unresolved `$VAR` / `$(...)`, without leading slashes."""
+    """The part of a path after its last unresolved `$VAR` / `${…}`, without leading slashes."""
     last = 0
-    for m in re.finditer(r"\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_][A-Za-z0-9_]*", tok):
+    for m in re.finditer(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*", tok):
         last = m.end()
     return tok[last:].lstrip("/")
 
 
 def _harness_suffix(suffix: str):
-    """For a path whose base is unknown: a harness file only when what follows the variable names
-    an existing top-level entry of this repo (bin/…, .nostromo-review-agent/…, CLAUDE.md, broker/…) outside the
-    allowlist. `$SCRATCH/out.txt` or `$TMPDIR/x` is not."""
+    """For a path whose base is unknown: a harness file only when what follows the variable names an
+    existing top-level entry of this repo (bin/…, .nostromo-review-agent/…, CLAUDE.md, broker/…) outside the allowlist.
+    `$SCRATCH/out.txt` or `$TMPDIR/x` is not."""
     suffix = suffix.strip()
     if not suffix or suffix in (".", ".."):
         return None
     first = suffix.split("/", 1)[0]
     if first in ("", ".", ".."):
         return None
-    if suffix in ALLOW_FILES or any(suffix.startswith(p) for p in ALLOW_PREFIXES):
+    if _allowed_rel(suffix):
         return None
     return suffix if (REPO / first).exists() else None
 
 
-def _target_rel(tok: str, cur, vars_: dict):
-    """The harness-relative path a write to `tok` would touch, or None."""
+def target_reason(tok: str, cur, vars_: dict):
+    """Why a shell write to `tok` is refused, or None."""
     text, unresolved = _expand(tok, vars_, cur)
+    base = os.path.basename(text.rstrip("/"))
+    if base in PROTECTED_RUNTIME:
+        return f"writes the freeze's own state file {base}"
     if not unresolved and (cur is not None or pathlib.Path(os.path.expanduser(text)).is_absolute()):
-        return harness_rel(_abs(text, cur if cur is not None else pathlib.Path("/")))
-    if not unresolved:   # a relative path from an unknown directory
-        return _harness_suffix(text)
-    return _harness_suffix(_suffix_after_vars(text))
+        return classify_path(_abs(text, cur if cur is not None else pathlib.Path("/")))
+    suffix = text if not unresolved else _suffix_after_vars(text)
+    if re.search(r"(^|/)\.nostromo-review-agent/settings(\.local)?\.json$", suffix):
+        return f"writes a Claude settings file ({suffix}), which controls hooks"
+    rel = _harness_suffix(suffix)
+    return f"writes the harness file {rel}" if rel else None
 
 
 def _dir_of(tok: str, cur, vars_: dict):
@@ -210,12 +388,13 @@ def _dir_of(tok: str, cur, vars_: dict):
     return (cur / p) if cur is not None else None
 
 
+# ---- lexing -----------------------------------------------------------------------------------
 HEREDOC_RX = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
 def _strip_heredocs(cmd: str) -> str:
-    """Drop heredoc BODIES (keep the `<<WORD` line). A body is data — a status file's `> quote`
-    line or a JSON blob — and must never be read as a redirection target."""
+    """Drop heredoc BODIES (keep the `<<WORD` line). A body is data — a status file's `> quote` line,
+    a markdown `git commit` code span, a JSON blob — and must never be read as a command."""
     out, lines, i = [], cmd.split("\n"), 0
     while i < len(lines):
         line = lines[i]
@@ -229,14 +408,19 @@ def _strip_heredocs(cmd: str) -> str:
     return "\n".join(out)
 
 
-def _segments(cmd: str):
-    cmd = _strip_heredocs(cmd).replace("\n", " ; ")
+def _tokens(cmd: str):
+    """-> (tokens, lexed). `lexed` is False when shlex failed (unbalanced quotes) and a plain split
+    was used, so `2>file` may still be glued together."""
+    cmd = cmd.replace("\n", " ; ")
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>")
         lex.whitespace_split = True
-        toks = list(lex)
+        return list(lex), True
     except ValueError:
-        toks = cmd.split()
+        return cmd.split(), False
+
+
+def _segments(toks):
     seg = []
     for t in toks:
         if t in SEPARATORS:
@@ -252,87 +436,421 @@ def _segments(cmd: str):
 ASSIGN_RX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 
 
-def check_bash(cmd: str, cwd: pathlib.Path):
+def _split_redirs(seg, lexed=True):
+    """-> (words, output targets). Input redirections and their operands are dropped."""
+    words, outs, skip = [], [], False
+    for i, t in enumerate(seg):
+        if skip:
+            skip = False
+            continue
+        if t in IN_REDIR:
+            skip = True
+            continue
+        if t in OUT_REDIR:
+            if i + 1 < len(seg):
+                outs.append(seg[i + 1])
+            skip = True
+            continue
+        if t in (">&", "&>&"):
+            skip = True
+            continue
+        if not lexed:                                      # `2>file` glued together by a plain split
+            m = re.fullmatch(r"(?:\d|&)?>>?\|?([^>&|]\S*)", t)
+            if m:
+                outs.append(m.group(1))
+                continue
+        if re.fullmatch(r"\d", t) and i + 1 < len(seg) and (seg[i + 1] in OUT_REDIR or seg[i + 1] in IN_REDIR
+                                                            or seg[i + 1] in (">&",)):
+            continue                                       # the fd number of `2 > file`
+        words.append(t)
+    return words, outs
+
+
+def _script_files(args, value_opts: set, value_letters: str):
+    """sed / perl: the file operands (skipping the script and option values)."""
+    pos, script_given, skip = [], False, False
+    for t in args:
+        if skip:
+            skip = False
+            continue
+        if t in value_opts:
+            script_given = script_given or t in ("-e", "-f", "-E", "--expression", "--file")
+            skip = True
+            continue
+        if t.startswith("--"):
+            if t.startswith(("--expression=", "--file=")):
+                script_given = True
+            continue
+        if t.startswith("-") and len(t) > 1:
+            if t[1] in "ef" and len(t) > 2 and t[1] in value_letters:     # -es/a/b/ attached
+                script_given = True
+            elif t[-1] in value_letters:
+                script_given = script_given or t[-1] in "efE"
+                skip = True
+            continue
+        pos.append(t)
+    return pos if script_given else pos[1:]
+
+
+def _in_place(args, long_opt: str) -> bool:
+    for t in args:
+        if t == long_opt or t.startswith(long_opt + "="):
+            return True
+        if t.startswith("-") and not t.startswith("--") and "i" in t[1:]:
+            return True
+    return False
+
+
+VALUE_OPTS = {"truncate": {"-s", "--size", "-r", "--reference"},
+              "touch": {"-d", "-t", "-r", "--date", "--reference"},
+              "shred": {"-n", "-s", "--iterations", "--size", "--random-source"},
+              "tee": set(), "rm": set(), "unlink": set(),
+              "cp": {"-S", "--suffix"}, "install": {"-m", "--mode", "-o", "--owner", "-g", "--group", "-S", "--suffix"},
+              "ln": {"-S", "--suffix"}, "rsync": {"-e", "--rsh", "--exclude", "--include", "--filter", "-f"},
+              "chmod": set(), "chown": set(), "chgrp": set(), "mv": {"-S", "--suffix"}}
+CHMOD_MODE_RX = re.compile(r"^(?:[ugoa]*[-+=][rwxXstugo]*(?:,[ugoa]*[-+=][rwxXstugo]*)*|[0-7]{3,4})$")
+
+
+def _positional(args, value_opts):
+    """Operands, skipping options and the values of options that take one."""
+    out, skip = [], False
+    for t in args:
+        if skip:
+            skip = False
+            continue
+        if t in value_opts:
+            skip = True
+            continue
+        if t.startswith("-") and t != "-":
+            continue
+        out.append(t)
+    return out
+
+
+def _writer_targets(words, cur, vars_):
+    """-> (is_writer, [explicit target tokens]) for one simple command (after wrappers)."""
+    if not words:
+        return False, []
+    head, args = os.path.basename(words[0]), words[1:]
+    opts_free = _positional(args, VALUE_OPTS.get(head, set()))
+    if head in WRITE_ALL_ARGS:
+        return True, opts_free
+    if head == "mv":
+        return True, opts_free                              # the source disappears too
+    if head in WRITE_LAST_ARG:
+        tdir = next((args[i + 1] for i, t in enumerate(args) if t in ("-t", "--target-directory") and i + 1 < len(args)),
+                    None) or next((t.split("=", 1)[1] for t in args if t.startswith("--target-directory=")), None)
+        srcs = [t for t in opts_free if t != tdir]
+        dest = tdir if tdir else (opts_free[-1] if opts_free else None)
+        if tdir is None:
+            srcs = opts_free[:-1]
+        if dest is None:
+            return True, []
+        out = [dest]
+        d = _dir_of(dest, cur, vars_)
+        if tdir is not None or (d is not None and d.is_dir()):
+            out += [dest.rstrip("/") + "/" + os.path.basename(s.rstrip("/")) for s in srcs]
+        return True, out
+    if head == "chmod":
+        if any(t.startswith("--reference") for t in args):
+            return True, opts_free
+        return True, [t for t in args if not CHMOD_MODE_RX.match(t) and not t.startswith("-")]
+    if head in MODE_FIRST:
+        return True, opts_free[1:] if not any(t.startswith("--reference") for t in args) else opts_free
+    if head == "dd":
+        return True, [t[3:] for t in args if t.startswith("of=")]
+    if head == "sed":
+        if not _in_place(args, "--in-place"):
+            return False, []
+        return True, _script_files(args, {"-e", "-f", "-l", "--expression", "--file", "--line-length"}, "efl")
+    if head == "perl":
+        if not _in_place(args, "--in-place"):
+            return False, []
+        return True, _script_files(args, {"-e", "-E"}, "eE")
+    if head == "patch":
+        d = next((args[i + 1] for i, t in enumerate(args) if t in ("-d", "--directory") and i + 1 < len(args)), None)
+        d = d or next((t.split("=", 1)[1] for t in args if t.startswith("--directory=")), None)
+        explicit = [t for t in _positional(args, {"-d", "--directory", "-p", "-i", "--input", "-o", "--output",
+                                                  "-B", "-D", "-F", "-V", "-Y", "-z", "-r"})]
+        return True, [(d or ".") + "/."] + explicit
+    if head == "find" and any(t in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for t in args):
+        if "-delete" not in args:
+            i = next(i for i, t in enumerate(args) if t in ("-exec", "-execdir", "-ok", "-okdir"))
+            sub = [t for t in args[i + 1:] if t not in (";", "\\;", "+", "{}")]
+            if not _writer_targets(sub, cur, vars_)[0] and not (sub and os.path.basename(sub[0]) == "git"):
+                return False, []
+        starts = []
+        for t in args:
+            if t.startswith("-") or t in ("(", "!", "\\("):
+                break
+            starts.append(t)
+        return True, [s.rstrip("/") + "/." for s in (starts or ["."])]
+    return False, []
+
+
+def _dir_target_reason(tok, cur, vars_):
+    """A directory operand ending in '/.' (patch -d, find start): refused when it is the repo top or
+    a harness directory."""
+    base = tok[:-2] if tok.endswith("/.") else tok
+    d = _dir_of(base or ".", cur, vars_)
+    if d is None:
+        return target_reason(base, cur, vars_)
+    try:
+        rd = d.resolve()
+    except OSError:
+        return None
+    if in_this_repo(rd):
+        top = _top_of(rd)
+        rel = rd.relative_to(top).as_posix() if rd != top else ""
+        if not rel or not _allowed_rel(rel + "/"):
+            return f"writes inside the observer repo ({rel or 'its top'})"
+    return None
+
+
+def _check_tokens(tokens, reason_tok):
+    for t in tokens:
+        if t in ("/dev/null", "-", "/dev/stdout", "/dev/stderr") or t.startswith("&"):
+            continue
+        why = _dir_target_reason(t, *reason_tok) if t.endswith("/.") else target_reason(t, *reason_tok)
+        if why:
+            return why
+    return None
+
+
+def _git_parse(args, cur, vars_, genv):
+    """git's global options -> (subcommand args, the directory git acts on, or None if unresolvable)."""
+    gdir = cur
+    if "GIT_WORK_TREE" in genv or "GIT_DIR" in genv:
+        gdir = _dir_of(genv.get("GIT_WORK_TREE") or genv.get("GIT_DIR"), cur, vars_)
+    while args and args[0].startswith("-"):
+        a0 = args[0]
+        if a0 == "-C" and len(args) > 1:
+            gdir = _dir_of(args[1], gdir, vars_)
+            args = args[2:]
+        elif a0 in ("--git-dir", "--work-tree") and len(args) > 1:
+            gdir = _dir_of(args[1], cur, vars_)
+            args = args[2:]
+        elif a0.startswith(("--git-dir=", "--work-tree=")):
+            gdir = _dir_of(a0.split("=", 1)[1], cur, vars_)
+            args = args[1:]
+        elif a0 in ("-c", "--namespace", "--exec-path") and len(args) > 1:
+            args = args[2:]
+        else:
+            args = args[1:]
+    return args, gdir
+
+
+def _git_check(args, gdir, vars_):
+    """Refusal reason for one git invocation (args after `git` and its global options), or None."""
+    sub = args[0] if args else ""
+    rest = args[1:]
+    pos = [t for t in rest if not t.startswith("-")]
+    if sub in ("merge", "rebase", "cherry-pick", "revert", "am") and GIT_RECOVERY_FLAGS & set(rest):
+        return None
+    if sub == "push":
+        for t in rest:
+            if ("/" in t or ":" in t) and _is_this_slug(repo_slug(t)) and not t.startswith(("HEAD", "refs/")):
+                return f"`git push` to the observer repo ({t})"
+    in_repo = gdir is None or in_this_repo(gdir)
+    where = f"({gdir})" if gdir is not None else "(a directory that cannot be resolved; use a literal path outside the observer repo)"
+    if not in_repo:
+        return None
+    if sub in GIT_MUTATE:
+        return f"`git {sub}` in the observer repo {where}"
+    if sub == "merge":
+        if "--ff-only" in rest and all(p in ORIGIN_MAIN | {"@{u}", "@{upstream}"} for p in pos):
+            return None
+        return f"`git merge` other than `--ff-only origin/main` in the observer repo {where}"
+    if sub == "pull":
+        if "--ff-only" in rest and not {"--rebase", "-r"} & set(rest) and pos in ([], ["origin", "main"]):
+            return None
+        return f"`git pull` other than `--ff-only [origin main]` in the observer repo {where}"
+    if sub == "checkout":
+        if {"-b", "-B", "--orphan", "--detach"} & set(rest) or "--" not in rest:
+            return f"`git checkout` of a branch or revision in the observer repo {where} (restore a file with `git checkout -- <file>`)"
+        before = [t for t in rest[:rest.index("--")] if not t.startswith("-")]
+        if before and not (len(before) == 1 and before[0] in RESTORE_SOURCES):
+            return f"`git checkout {before[0]} -- …` (a revision other than HEAD / origin/main) in the observer repo {where}"
+        return None
+    if sub == "restore":
+        src = None
+        for i, t in enumerate(rest):
+            if t in ("-s", "--source") and i + 1 < len(rest):
+                src = rest[i + 1]
+            elif t.startswith("--source="):
+                src = t.split("=", 1)[1]
+            elif t.startswith("-s") and len(t) > 2:
+                src = t[2:]
+        if src is not None and src not in RESTORE_SOURCES:
+            return f"`git restore --source={src}` in the observer repo {where}"
+        return None
+    return None
+
+
+def check_bash(cmd: str, cwd, _depth: int = 0, _vars=None):
     """-> a refusal reason, or None."""
+    if _depth > MAX_DEPTH:
+        return None
+    cmd, inners = _presub(_strip_heredocs(cmd))
     cur = cwd          # None once a `cd` goes somewhere that cannot be resolved
-    vars_ = {}
-    for seg in _segments(cmd):
-        # `NAME=value …` / `export NAME=value`: record it (a later path may use it).
-        body = seg[1:] if seg and seg[0] in ("export", "local", "declare", "readonly") else seg
+    vars_ = dict(_vars or {})
+    for inner in inners:
+        why = check_bash(inner, cur, _depth + 1, vars_)
+        if why:
+            return why + " (inside a command substitution)"
+    toks, lexed = _tokens(cmd)
+    for seg in _segments(toks):
+        words, outs = _split_redirs(seg, lexed)
+        # `NAME=value …` alone / `export NAME=value`: record it (a later path may use it).
+        body = words[1:] if words and words[0] in ("export", "local", "declare", "readonly", "typeset") else words
         if body and all(ASSIGN_RX.match(t) for t in body):
             for t in body:
                 name, val = ASSIGN_RX.match(t).groups()
                 text, unresolved = _expand(val, vars_, cur)
                 vars_[name] = UNKNOWN if unresolved else text
+            why = _check_tokens(outs, (cur, vars_))
+            if why:
+                return f"a redirection {why}"
             continue
-        # leading `cd X` changes the directory for the rest of the command
-        while seg and seg[0] in ("sudo", "env", "nice", "timeout", "command", "exec", "nohup"):
-            seg = seg[1:]
-            while seg and (seg[0].startswith("-") or re.fullmatch(r"\w+=\S*|\d+[smh]?", seg[0])):
-                seg = seg[1:]
-        if not seg:
-            continue
-        head = os.path.basename(seg[0])
-        if head == "cd" and len(seg) > 1:
-            cur = _dir_of(seg[1], cur, vars_)
-            continue
+        # Leading `NAME=value` (a per-command environment), then wrappers (sudo, env, timeout, flock …).
+        genv = {}
+        changed = True
+        while words and changed:
+            changed = False
+            while words and ASSIGN_RX.match(words[0]):
+                n_, v_ = ASSIGN_RX.match(words[0]).groups()
+                genv[n_] = v_
+                words = words[1:]
+                changed = True
+            if words and os.path.basename(words[0]) in WRAPPERS:
+                words = words[1:]
+                while words and (words[0].startswith("-") or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])):
+                    words = words[1:]
+                changed = True
+            if words and os.path.basename(words[0]) == "flock":
+                words = words[1:]
+                while words and words[0].startswith("-"):
+                    if words[0] in ("-c", "--command") and len(words) > 1:
+                        why = check_bash(words[1], cur, _depth + 1, vars_)
+                        if why:
+                            return why
+                        words = []
+                        break
+                    words = words[1:] if words[0] not in ("-w", "--timeout", "-E", "--conflict-exit-code") else words[2:]
+                if words:
+                    words = words[1:]                         # the lock file
+                    if words and words[0] in ("-c", "--command") and len(words) > 1:
+                        why = check_bash(words[1], cur, _depth + 1, vars_)
+                        if why:
+                            return why
+                        words = []
+                changed = True
+        head = os.path.basename(words[0]) if words else ""
+        git_args, gdir = [], cur
         if head == "git":
-            args, gdir = seg[1:], cur
-            while args and args[0].startswith("-"):
-                if args[0] == "-C" and len(args) > 1:
-                    gdir = _dir_of(args[1], gdir, vars_)
-                    args = args[2:]
-                elif args[0] in ("-c",) and len(args) > 1:
-                    args = args[2:]
-                else:
-                    args = args[1:]
-            sub = args[0] if args else ""
-            hard_reset = sub == "reset" and "--hard" in args
-            ff_merge = sub == "merge" and "--ff-only" in args
-            if sub in GIT_MUTATE or hard_reset or (sub == "merge" and not ff_merge):
-                # A directory that cannot be resolved may be a worktree of this repo: refuse.
-                if gdir is None:
-                    return f"`git {sub}` in a directory that cannot be resolved (use a literal path outside the observer repo)"
-                if in_this_repo(gdir):
-                    return f"`git {sub}` in the observer repo ({gdir})"
-            # `git show origin/main:<f> > <f>` resyncs a file to what the operator already merged;
-            # any other git output redirected onto a harness file (e.g. an older revision) is a write.
-            if sub == "show" and any(a.startswith(("origin/main:", "refs/remotes/origin/main:")) for a in args[1:]):
+            git_args, gdir = _git_parse(words[1:], cur, vars_, genv)
+        # `git show origin/main:<f> > <f>` resyncs a file to what the operator already merged; every other
+        # redirection (an older revision included) is judged like any write.
+        resync = head == "git" and git_args[:1] == ["show"] and any(
+            a.startswith(("origin/main:", "refs/remotes/origin/main:")) for a in git_args[1:])
+        if not resync:
+            why = _check_tokens(outs, (cur, vars_))
+            if why:
+                return f"a redirection {why}"
+        if not words:
+            continue
+        if head == "cd":
+            cur = _dir_of(words[1], cur, vars_) if len(words) > 1 else pathlib.Path(os.path.expanduser("~"))
+            continue
+        if head in SHELLS:
+            ci = next((i for i, t in enumerate(words[1:], 1)
+                       if t == "-c" or (re.fullmatch(r"-[A-Za-z]+", t) and "c" in t)), None)
+            if ci is not None:
+                cmd_arg = next((t for t in words[ci + 1:] if not t.startswith("-")), None)
+                if cmd_arg is not None:
+                    why = check_bash(cmd_arg, cur, _depth + 1, vars_)
+                    if why:
+                        return why
                 continue
-        if head == "gh" and len(seg) > 2 and seg[1] == "pr" and seg[2] in ("create", "merge", "edit", "close", "reopen"):
+        if head == "eval":
+            why = check_bash(" ".join(words[1:]), cur, _depth + 1, vars_)
+            if why:
+                return why
+            continue
+        if any(os.path.basename(t) == "nostromo-plan-state.py" for t in words) and "--grant" in words:
+            return ("`nostromo-plan-state.py --grant` from the Bash tool: only the operator opens a harness "
+                    "window, from their own terminal")
+        if head == "git":
+            why = _git_check(git_args, gdir, vars_)
+            if why:
+                return why
+            continue
+        if head == "gh" and len(words) > 1:
             repo_arg = None
-            for i, t in enumerate(seg):
-                if t in ("-R", "--repo") and i + 1 < len(seg):
-                    repo_arg = seg[i + 1]
+            for i, t in enumerate(words):
+                if t in ("-R", "--repo") and i + 1 < len(words):
+                    repo_arg = words[i + 1]
                 elif t.startswith("--repo="):
                     repo_arg = t.split("=", 1)[1]
-            if repo_arg:
-                if repo_arg.rstrip("/").lower().endswith("/" + REPO.name.lower()):
-                    return f"`gh pr {seg[2]}` on {repo_arg}"
-            elif cur is None or in_this_repo(cur):
-                return f"`gh pr {seg[2]}` from the observer repo ({cur or 'an unresolved directory'})"
-            continue
-        targets = []
-        if head in WRITE_CMDS:
-            args = [t for t in seg[1:] if not t.startswith("-")]
-            if head in ("cp", "mv", "install", "ln"):
-                targets = args[-1:]
-            else:
-                targets = args
-        elif head == "sed" and any(t == "-i" or t.startswith("-i") or t == "--in-place" for t in seg[1:]):
-            targets = [t for t in seg[1:] if not t.startswith("-")][1:]
-        for i, t in enumerate(seg):
-            if t in (">", ">>") and i + 1 < len(seg):
-                targets.append(seg[i + 1])
-            elif re.fullmatch(r"\d?>>?\S+", t):
-                targets.append(re.sub(r"^\d?>>?", "", t))
-        for t in targets:
-            if t in ("/dev/null", "-") or t.startswith("&"):
+            if words[1] == "pr" and len(words) > 2 and words[2] in ("create", "merge", "edit", "close", "reopen", "ready", "review"):
+                if repo_arg:
+                    if _is_this_slug(repo_slug(repo_arg) or repo_arg.lower()):
+                        return f"`gh pr {words[2]}` on {repo_arg}"
+                elif cur is None or in_this_repo(cur):
+                    return f"`gh pr {words[2]}` from the observer repo ({cur or 'an unresolved directory'})"
                 continue
-            rel = _target_rel(t, cur, vars_)
-            if rel:
-                return f"`{head}` writes the harness file {rel}"
+            if words[1] == "api":
+                target = next((t for t in words[2:] if re.search(r"(^|/)repos/[^/]+/[^/]+", t)), "")
+                m = re.search(r"repos/([^/]+/[^/?]+)", target)
+                method = next((words[i + 1].upper() for i, t in enumerate(words) if t in ("-X", "--method") and i + 1 < len(words)), None)
+                writes = (method not in (None, "GET")) or any(t in ("-f", "-F", "--field", "--raw-field", "--input") for t in words)
+                if m and writes and _is_this_slug(m.group(1).lower()):
+                    return f"`gh api {method or 'POST'} {target}` on the observer repo"
+                continue
+            continue
+        if head == "xargs":
+            sub = words[1:]
+            while sub and sub[0].startswith("-"):
+                sub = sub[2:] if sub[0] in ("-n", "-I", "-P", "-L", "-d", "-a", "-E", "-s", "-i") and len(sub) > 1 else sub[1:]
+            if sub and os.path.basename(sub[0]) == "git":
+                why = _git_check(*_git_parse(sub[1:], cur, vars_, {}), vars_)
+                if why:
+                    return f"`xargs` running {why}"
+                continue
+            is_w, explicit = _writer_targets(sub, cur, vars_)
+            if is_w:
+                name = os.path.basename(sub[0])
+                why = _check_tokens(explicit, (cur, vars_))
+                if why:
+                    return f"`xargs {name}` {why}"
+                # The paths arrive on stdin: judge the rest of the command's path-like words (those whose
+                # directory exists, so a sed script such as s/a/b/ is not mistaken for a path).
+                others = [t for t in toks if t not in SEPARATORS and not t.startswith("-") and not ASSIGN_RX.match(t)]
+                pathlike = [t for t in others if "/" in t and cur is not None and _abs(t, cur).parent.exists()]
+                why = _check_tokens(pathlike, (cur, vars_))
+                if why:
+                    return f"`xargs {name}` fed paths where one {why}"
+                if cur is None or (in_this_repo(cur) and not any(t.startswith(ALLOW_PREFIXES) for t in others)):
+                    return f"`xargs {name}` writing paths from stdin inside the observer repo"
+            continue
+        is_w, targets = _writer_targets(words, cur, vars_)
+        if is_w:
+            why = _check_tokens(targets, (cur, vars_))
+            if why:
+                return f"`{head}` {why}"
     return None
+
+
+def _settings_content(tool: str, ti: dict) -> str:
+    """The text a settings edit adds OR replaces: removing a hook entry changes hooks as much as adding one."""
+    if tool == "Write":
+        return str(ti.get("content") or "")
+    if tool == "Edit":
+        return str(ti.get("old_string") or "") + "\n" + str(ti.get("new_string") or "")
+    if tool == "MultiEdit":
+        return "\n".join(str((e or {}).get("old_string") or "") + "\n" + str((e or {}).get("new_string") or "")
+                         for e in (ti.get("edits") or []))
+    return str(ti.get("new_source") or "")
 
 
 def decide(payload: dict):
@@ -349,7 +867,12 @@ def decide(payload: dict):
         fp = ti.get("file_path") or ti.get("notebook_path") or ""
         if not fp:
             return None
-        rel = harness_rel(_abs(fp, cwd))
+        p = _abs(fp, cwd)
+        if p.name in PROTECTED_RUNTIME:
+            return f"{tool} of the freeze's own state file {p.name}"
+        if _is_settings(p) and SETTINGS_RX.search(_settings_content(tool, ti)):
+            return f"{tool} of {p} that touches hooks or the freeze switch"
+        rel = harness_rel(p)
         return f"{tool} of the harness file {rel}" if rel else None
     if tool == "Bash":
         return check_bash(str(ti.get("command") or ""), cwd)

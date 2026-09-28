@@ -52,8 +52,16 @@ fake = {
     "o/stale": {"workflows": [{"id": 9, "name": "CI Nightly", "state": "active"}],
                 "runs": {("9", "schedule"): [{"head_branch": "main", "created_at": iso(60), "event": "schedule",
                                               "status": "completed", "conclusion": "success", "id": 555555555}]}},
+    # the workflow list reads, but every runs query fails (a 502, a rate limit)
+    "o/runsfail": {"workflows": [{"id": 7, "name": "CI", "state": "active"}], "runs": {}, "runs_fail": "all"},
+    # one workflow reads green, the other's runs queries fail
+    "o/partial": {"workflows": [{"id": 5, "name": "CI", "state": "active"}, {"id": 6, "name": "Nightly", "state": "active"}],
+                  "runs": {("5", "push"): [{"head_branch": "main", "created_at": iso(2), "event": "push", "status": "completed",
+                                            "conclusion": "success", "head_sha": "ddd", "id": 666666666}]},
+                  "runs_fail": ["6"]},
 }
-(D / "fake.json").write_text(json.dumps({k: {"workflows": v["workflows"], "runs": {f"{a}|{b}": r for (a, b), r in v["runs"].items()}}
+(D / "fake.json").write_text(json.dumps({k: {"workflows": v["workflows"], "runs": {f"{a}|{b}": r for (a, b), r in v["runs"].items()},
+                                             "runs_fail": v.get("runs_fail", [])}
                                          for k, v in fake.items()}))
 (D / "bin" / "gh").write_text(f"""#!/usr/bin/env python3
 import json, re, sys
@@ -65,6 +73,8 @@ if repo not in F:
     sys.stderr.write("HTTP 404"); sys.exit(1)
 if m.group(2) is None:
     print(json.dumps({{"workflows": F[repo]["workflows"]}}))
+elif F[repo]["runs_fail"] == "all" or m.group(2) in F[repo]["runs_fail"]:
+    sys.stderr.write("HTTP 502: Bad Gateway"); sys.exit(1)
 else:
     print(json.dumps({{"workflow_runs": F[repo]["runs"].get(m.group(2) + "|" + m.group(3), [])}}))
 """)
@@ -87,10 +97,25 @@ check("a green newest run is not red", ("o/good", "CI") not in red)
 check("the red run is UNFILED until an escalation names it", red[("o/good", "CI Nightly")]["filed"] is False)
 check("a scheduled workflow whose newest main run is 60 h old reads STALE", any(u.startswith("o/stale") for u in j["unread"]))
 check("an unreadable repo is UNREAD, never green", any(u.startswith("o/missing") and "UNREAD" in u for u in j["unread"]))
+check("a result with an unread repo is NOT cached", not (D / "rep" / "main-ci.json").exists())
+run("--repos", "o/good,o/stale")          # a complete reading (stale is a reading, not a hole): cached
 (D / "rep" / "escalations.jsonl").write_text(json.dumps({"id": "tick-main-ci-222222222", "severity": "high"}) + "\n")
-j2 = run("--repos", "o/good,o/stale,o/missing", "--max-age-min", "30")
+j2 = run("--repos", "o/good,o/stale", "--max-age-min", "30")
 check("--max-age-min reuses the cache and re-reads the filed state",
       "cached_age_min" in j2 and all(r["filed"] for r in j2["red"]))
+
+# A failed runs query is a hole, never "no runs" (review round 2).
+cached = (D / "rep" / "main-ci.json").read_text()
+jr = run("--repos", "o/runsfail")
+check("every runs query failing makes the repo UNREAD, not green",
+      jr["results"][0].get("error") and not jr["red"] and any(u.startswith("o/runsfail") and "UNREAD" in u for u in jr["unread"]))
+jp = run("--repos", "o/partial")
+check("one workflow's failed runs query is listed UNREAD beside the readable workflow",
+      any(u.startswith("o/partial") and "UNREAD runs for 1 workflow(s) (Nightly)" in u for u in jp["unread"])
+      and [w["name"] for w in jp["results"][0]["workflows"]] == ["CI"])
+txt = subprocess.run([sys.executable, str(TOOL), "--repos", "o/partial"], capture_output=True, text=True, env=ENV).stdout
+check("the text view of a partly-read repo never says green", "no red among the runs read" in txt and "all newest" not in txt)
+check("a result with an unread workflow is NOT written over the cache", (D / "rep" / "main-ci.json").read_text() == cached)
 
 # The broker is down (no --repos): the read is UNREAD, never "green", and it is not cached.
 (D / "tok").mkdir()

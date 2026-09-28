@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Self-test for .nostromo-review-agent/workflows/plan-fidelity.mjs with MOCK agents (no model calls, $0).
 //
-// Pins: a fire without args.obs refuses; full mode runs one audit agent per plan file up to 3 (a 4th joins
-// the last group) and lean mode one; the stale-claim hunter always runs; only major / plan_stale rows and
-// major stale claims go to the single verifier; a refuted or unanswered one never reaches the result while
-// minor rows pass straight through; no verifier is spent when nothing is major; past the verify cap the
-// findings are returned as overflow; every prompt carries the git -C / read-only rule and never a $HOME path;
-// and no run uses more than 5 agents.
+// Pins: a fire without args.obs, or with a malformed plans list, refuses; full mode runs one audit agent per
+// plan file up to 3 (a 4th joins the last group) and lean mode one; the stale-claim hunter always runs; only
+// major / plan_stale rows and major stale claims go to the single verifier; a refuted one never reaches the
+// result, an unanswered or budget-skipped one is UNVERIFIED (not refuted), and minor rows pass straight
+// through; a failed audit, stale-claim or verify agent is listed in failed_agents with the lanes it did not
+// audit; no verifier is spent when nothing is major; past the verify cap the findings are returned as
+// overflow; every prompt carries the git -C / read-only rule and never a $HOME path; and no run uses more
+// than 5 agents.
 // Run: node bin/nostromo-plan-fidelity-selftest.js   (exit 0 = all pass)
 'use strict'
 const fs = require('fs')
@@ -28,7 +30,9 @@ function run (args, script) {
   const calls = []
   const agent = async (prompt, opts) => {
     calls.push({ label: opts.label, prompt, opts })
-    const r = script[opts.label] || script[opts.label.replace(/:\d+$/, ':*')]
+    // An explicit null in the script is a FAILED agent; only an absent key falls back to the wildcard/default.
+    const key = opts.label in script ? opts.label : opts.label.replace(/:\d+$/, ':*')
+    const r = script[key]
     return typeof r === 'function' ? r(prompt) : (r === undefined ? { rows: [], lanes: [], claims: [], scanned: 'mock' } : r)
   }
   const parallel = async fns => Promise.all(fns.map(f => f()))
@@ -42,6 +46,11 @@ const row = (lane, pr, sev) => ({ lane, pr_id: pr, claimed_status: 'shipped', ac
   let threw = false
   try { await run({ plans: [plan(1, ['w1'])] }, {}) } catch (e) { threw = /args\.obs/.test(e.message) }
   check('a fire without args.obs refuses', threw)
+  const refuses = async args => { try { await run(args, {}); return false } catch (e) { return /args\.plans/.test(e.message) } }
+  check('plans that is not an array, or an entry without a path, is refused rather than silently dropped',
+    await refuses({ obs: '/obs' }) && await refuses({ obs: '/obs', plans: 'p1.md' })
+    && await refuses({ obs: '/obs', plans: [plan(1, ['w1']), { lanes: [] }] })
+    && await refuses({ obs: '/obs', plans: [{ path: '/p.md', lanes: [{ label: 'w1' }] }] }))
 
   const four = [plan(1, ['w1']), plan(2, ['w2']), plan(3, ['w3']), plan(4, ['w4'])]
   const { r: rf, calls: cf } = await run({ obs: '/obs', plans: four }, {})
@@ -82,12 +91,32 @@ const row = (lane, pr, sev) => ({ lane, pr_id: pr, claimed_status: 'shipped', ac
     vp && vp.prompt.includes('PR-1') && vp.prompt.includes('PR-3') && vp.prompt.includes('S3 in flight')
     && !vp.prompt.includes('PR-2') && !vp.prompt.includes('next PR is S4'))
   const ids = r.rows.map(x => x.pr_id).sort().join(',')
-  check('a verified major row is kept, an unanswered plan_stale row is dropped, minor/none rows pass through',
+  check('a verified major row is kept, an unanswered plan_stale row is held back, minor/none rows pass through',
     ids === 'PR-1,PR-2,PR-4')
   check('a refuted major claim is dropped (and reported), a minor claim passes through',
     r.stale_claims.length === 1 && r.stale_claims[0].claim === 'next PR is S4'
-    && r.refuted.some(f => /S3 in flight/.test(f.finding)) && r.refuted.some(f => /PR-3/.test(f.finding)))
-  check('lane assessments and the agent count are returned', r.lanes.length === 1 && r.agents_used === 3)
+    && r.refuted.some(f => /S3 in flight/.test(f.finding)))
+  check('the unanswered plan_stale row is UNVERIFIED, not refuted',
+    r.unverified.some(f => /PR-3/.test(f.finding)) && !r.refuted.some(f => /PR-3/.test(f.finding)))
+  check('lane assessments and the agent count are returned, no failed agents',
+    r.lanes.length === 1 && r.agents_used === 3 && r.failed_agents.length === 0)
+
+  // Failures are reported, never read as clean.
+  const { r: rfail } = await run({ obs: '/obs', plans: [plan(1, ['w1']), plan(2, ['w2', 'w3'])] },
+    { 'audit:1': null, 'stale-claims': () => { throw new Error('rate limited') } })
+  const fa = Object.fromEntries(rfail.failed_agents.map(x => [x.agent, x]))
+  check('a failed audit agent lists the lanes it did NOT audit; a thrown stale-claim hunt is listed too',
+    fa['audit:1'] && fa['audit:1'].lanes_not_audited.join(',') === 'w2,w3' && fa['stale-claims']
+    && !fa['audit:0'] && rfail.stale_claims.length === 0)
+  const { r: rvf } = await run({ obs: '/obs', plans: [plan(1, ['w1'])] },
+    { 'audit:*': script['audit:*'], 'verify:batch': null })
+  check('a failed verifier makes every major finding UNVERIFIED (none refuted) and is listed in failed_agents',
+    rvf.unverified.length === 2 && rvf.refuted.length === 0 && rvf.failed_agents.some(x => x.agent === 'verify:batch')
+    && rvf.rows.map(x => x.pr_id).sort().join(',') === 'PR-2,PR-4')
+  const { r: rbud } = await run({ obs: '/obs', plans: [plan(1, ['w1'])] },
+    { 'audit:*': script['audit:*'], 'verify:batch': { verdicts: [{ index: 0, holds: false, why: 'not verified: budget' }, { index: 1, holds: false, why: 'merged in the last hour' }] } })
+  check('"not verified: budget" is UNVERIFIED; a reasoned holds=false is refuted',
+    rbud.unverified.length === 1 && rbud.refuted.length === 1 && /merged in the last hour/.test(rbud.refuted[0].why))
 
   const many = Array.from({ length: 12 }, (_, i) => row('w1', `PR-${i + 10}`, 'major'))
   const { r: ro, calls: co } = await run({ obs: '/obs', plans: four }, { 'audit:*': { rows: many, lanes: [], scanned: 's' } })

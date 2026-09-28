@@ -338,7 +338,14 @@ def _claim_kind(phrase) -> str:
 #     applies to that member (member None = shared, or this member's own extra step) ran with rc 0, was
 #     not killed, and — for a test kind — is not a `--no-run` compile-only build, is not marked
 #     compile-only in the verdict, and did not report `passed: 0`,
-#   * the claim is not a model REVIEW verdict (no train re-runs a /check-* review).
+#   * the claim is not a model REVIEW verdict (no train re-runs a /check-* review),
+#   * SCOPE (review round 2, the #8029 shape): for the code-scoped kinds (test, clippy, analyze) a SHARED
+#     step (member None) counts only when its command covers every code root the PR changed (the C2
+#     roots below): `cargo … -p <pkg>` covers the roots whose package is <pkg>, `cargo … --all /
+#     --workspace` covers the roots under backend/ (the train runs cargo there), a chat step covers
+#     chat/. A step tagged with this member always counts; when the roots cannot be computed, only such
+#     a step does. Otherwise the train's shared haos-mcp suite would corroborate a test claim for a PR
+#     that changed a different crate entirely. fmt / gates / shellcheck are whole-tree by nature.
 # The train measured the exact code the PR merged, so the order of claim and train does not matter.
 # Pass counts are not compared (C3): a train runs the union with other members, so its counts differ
 # legitimately. Reported on its own verdict line ("N claim(s) train-corroborated"), never silently.
@@ -374,6 +381,50 @@ def _sha_prefix_match(a: str, b: str) -> bool:
     return a.startswith(b) or b.startswith(a)
 
 
+_SCOPED_KINDS = frozenset({"test", "clippy", "analyze"})
+_PKG_CACHE: dict = {}
+
+
+def _root_package(c: dict, root: str):
+    """The Cargo package name of code root `root` at the claim's merge commit, or None."""
+    sha = next((r for r in c.get("refs") or [] if _is_hex(r) and len(r) >= 40), None)
+    d = _repo_dirs().get(str(c.get("repo") or EXEC_REPO).lower())
+    if not sha or not d:
+        return None
+    key = (sha, root)
+    if key not in _PKG_CACHE:
+        lines = _git_lines(d, "show", f"{sha}:{root + '/' if root else ''}Cargo.toml") or []
+        name, in_pkg = None, False
+        for ln in lines:
+            s = ln.strip()
+            if s.startswith("["):
+                in_pkg = s == "[package]"
+                continue
+            m = re.match(r'name\s*=\s*"([^"]+)"', s)
+            if in_pkg and m:
+                name = m.group(1)
+                break
+        _PKG_CACHE[key] = name
+    return _PKG_CACHE[key]
+
+
+def _shared_step_covers(step: dict, roots: set, c: dict) -> set:
+    """The subset of `roots` a SHARED train step's command exercised."""
+    name, cmd = str(step.get("name") or ""), str(step.get("cmd") or "")
+    if name.startswith("chat-") or re.search(r"(^|[\s/])flutter\s", cmd):
+        return {r for r in roots if r == "chat" or r.startswith("chat/")}
+    if not re.search(r"(^|[\s/])cargo\s", cmd):
+        return set()
+    toks = cmd.split()
+    pkgs = {toks[i + 1] for i, t in enumerate(toks[:-1]) if t in ("-p", "--package")}
+    pkgs |= {t.split("=", 1)[1] for t in toks if t.startswith("--package=")}
+    if pkgs:
+        return {r for r in roots if _root_package(c, r) in pkgs}
+    if "--all" in toks or "--workspace" in toks:
+        return {r for r in roots if r == "backend" or r.startswith("backend/")}
+    return set()
+
+
 def _train_corroboration(c: dict):
     """The build-train result that independently re-ran this PR claim at its head sha, or None."""
     head = str(c.get("head_sha") or "")
@@ -383,6 +434,7 @@ def _train_corroboration(c: dict):
     if "review" in need:
         return None
     owed = {k for k in need if k != "generic"}
+    roots_memo = []
     for fname, r in _train_results():
         verdicts = r.get("verdicts") if isinstance(r.get("verdicts"), dict) else {}
         for m in r.get("members") or []:
@@ -391,7 +443,7 @@ def _train_corroboration(c: dict):
             v = str(m.get("verdict") or verdicts.get(m.get("branch")) or "").strip().lower()
             if not (v.startswith("green") or v == "inherited"):
                 continue
-            ran = set()
+            own, shared = set(), {}
             for s in r.get("steps") or []:
                 if not isinstance(s, dict) or s.get("member") not in (None, m.get("branch")):
                     continue
@@ -403,13 +455,35 @@ def _train_corroboration(c: dict):
                         continue
                     if k == "test" and ("--no-run" in label or s.get("passed") == 0 or "compile-only" in v):
                         continue
+                    if s.get("member") == m.get("branch"):
+                        own.add(k)
+                    else:
+                        shared.setdefault(k, []).append(s)
+            ran, scoped_via = set(own), {}
+            for k, steps in shared.items():
+                if k in ran:
+                    continue
+                if k not in _SCOPED_KINDS:
                     ran.add(k)
+                    continue
+                if not roots_memo:
+                    roots_memo.append(_pr_code_roots(c))
+                roots = roots_memo[0]
+                if roots is None:
+                    continue                      # scope unknown: only this member's own step counts
+                covered = set().union(*(_shared_step_covers(s, roots, c) for s in steps)) if roots else set()
+                if covered >= roots:
+                    ran.add(k)
+                    scoped_via[k] = sorted(covered) or ["(no code roots: docs-only change)"]
             if owed - ran:
                 continue
-            if not owed and not ran:
+            if not owed and not (own or shared):
                 continue   # a 'generic' claim still needs at least one real green step
-            return {"train": str(r.get("train_id") or fname), "branch": m.get("branch"),
-                    "sha": str(m.get("sha") or "")[:12], "verdict": v, "kinds": sorted(ran)}
+            out = {"train": str(r.get("train_id") or fname), "branch": m.get("branch"),
+                   "sha": str(m.get("sha") or "")[:12], "verdict": v, "kinds": sorted(ran)}
+            if scoped_via:
+                out["shared_steps_cover"] = scoped_via
+            return out
     return None
 
 

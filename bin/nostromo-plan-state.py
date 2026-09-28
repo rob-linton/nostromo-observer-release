@@ -13,12 +13,16 @@ Usage:
   nostromo-plan-state.py --json          the same as a JSON object
   nostromo-plan-state.py --check         exit 3 when the freeze is ON, 0 when OFF (for scripts)
   nostromo-plan-state.py --grant --minutes N --by operator --reason '<why, >= 20 chars>'
-                                         (/harness-review ONLY, after the operator said yes)
-  nostromo-plan-state.py --revoke --by operator --reason '<why>'
+                                         (the OPERATOR, from their own terminal: refused in a shell
+                                         Claude Code marks with CLAUDECODE, and by the freeze hook)
+  nostromo-plan-state.py --revoke --by operator --reason '<why>'   (closing a window: allowed anywhere)
 
 State files (gitignored runtime, under reports/orchestrator/):
   .harness-unfreeze      the active grant {granted_at, until, by, reason}; ignored once expired
-  harness-freeze.jsonl   append-only audit of every grant and revoke
+  harness-freeze.jsonl   append-only audit of every grant and revoke, and of every PLAN_STATE change
+                         any reader observes (so a plan flipped out of IN_FLIGHT to lift the freeze
+                         leaves a record, whichever tool made the edit)
+  .plan-state-last       the last PLAN_STATE observed (for that audit)
 
 Env: NOSTROMO_MASTER_PLAN (plan path), NOSTROMO_REPORTS_DIR (runtime dir). A missing plan, or a plan
 with no PLAN_STATE line (the template), is NOT frozen: there is no product plan in flight.
@@ -75,8 +79,35 @@ def active_grant():
     return g if until > _now() else None
 
 
+def _note_transition(state) -> None:
+    """Audit a PLAN_STATE change the first time any reader sees it. Best effort: never raises."""
+    cur = state or "NONE"
+    f = reports_dir() / ".plan-state-last"
+    try:
+        prev = f.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        prev = None
+    except OSError:
+        return
+    if prev == cur:
+        return
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(".plan-state-last.tmp")
+        tmp.write_text(cur, encoding="utf-8")
+        tmp.replace(f)
+        if prev is not None:
+            _audit({"ts": _now().replace(microsecond=0).isoformat(), "action": "plan_state_change",
+                    "from": prev, "to": cur, "plan_path": str(plan_path()),
+                    "lifts_freeze": prev in FROZEN_STATES and cur not in FROZEN_STATES})
+    except OSError:
+        pass
+
+
 def status() -> dict:
     state, err = read_state()
+    if not err:
+        _note_transition(state)
     grant = active_grant()
     frozen_by_plan = state in FROZEN_STATES
     frozen = frozen_by_plan and grant is None
@@ -113,6 +144,10 @@ def main() -> int:
         if a.by.strip().lower() != "operator":
             print("REFUSED: only the operator grants or revokes a harness window (--by operator, via "
                   "/harness-review after the operator said yes). The loops never do.", file=sys.stderr)
+            return 2
+        if a.grant and os.environ.get("CLAUDECODE"):
+            print("REFUSED: a harness window is opened by the operator from their own terminal, not from a "
+                  "Claude Code shell (CLAUDECODE is set). Closing one (--revoke) is allowed here.", file=sys.stderr)
             return 2
         if len(a.reason.strip()) < 20:
             print("REFUSED: --reason must say why, in at least 20 characters.", file=sys.stderr)

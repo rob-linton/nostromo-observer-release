@@ -84,23 +84,31 @@ const NEXT_OFFSET = MODE === 'harness' ? off : (off + 3) % POOL.length
 log(`mode ${MODE}; agent cap ${MAX_AGENTS_TOTAL}: lenses [${CHOSEN.map(l => l.key).join(', ')}] (offset ${off}); `
   + `skipped [${SKIPPED.join(', ')}]; next offset ${NEXT_OFFSET}`)
 
+const call = (prompt, opts) => Promise.resolve().then(() => agent(prompt, opts))
+  .then(r => r || null, e => { log(`${opts.label} failed: ${(e && e.message) || e}`); return null })
+const answered = r => !!r && typeof r.scanned === 'string' && r.scanned.trim() !== '' && Array.isArray(r.findings)
+
 const lensResults = await parallel(CHOSEN.map(l => () =>
-  agent(`${COMMON}\n\n${l.q}`, { label: `lens:${l.key}`, phase: 'Lenses', schema: FINDINGS })
-    .then(r => ({ lens: l.key, ...(r || {}) }))
+  call(`${COMMON}\n\n${l.q}`, { label: `lens:${l.key}`, phase: 'Lenses', schema: FINDINGS })
+    .then(r => ({ ...(r || {}), lens: l.key, ok: answered(r) }))
 ))
-const coverage = lensResults.filter(Boolean).map(r => ({ lens: r.lens, scanned: r.scanned,
+const failedLenses = lensResults.filter(r => !r.ok).map(r => r.lens)
+const coverage = lensResults.filter(r => r.ok).map(r => ({ lens: r.lens, scanned: r.scanned,
   clean_because: r.clean_because, could_not_check: r.could_not_check }))
-const all = lensResults.filter(Boolean).flatMap(r => (r.findings || []).map(f => ({ ...f, lens: r.lens })))
-log(`${CHOSEN.length} lenses returned ${all.length} raw findings`)
+const all = lensResults.flatMap(r => (Array.isArray(r.findings) ? r.findings : []).map(f => ({ ...f, lens: r.lens })))
+log(`${CHOSEN.length} lenses returned ${all.length} raw findings`
+  + (failedLenses.length ? `; FAILED lenses: ${failedLenses.join(', ')}` : ''))
 
 const base = { mode: MODE, agent_cap: MAX_AGENTS_TOTAL, lenses_run: CHOSEN.map(l => l.key),
-  lenses_skipped_this_rotation: SKIPPED, next_offset: NEXT_OFFSET, coverage }
+  lenses_skipped_this_rotation: SKIPPED, next_offset: NEXT_OFFSET, coverage, failed_lenses: failedLenses }
 
 if (all.length === 0) {
   phase('Critic')
-  const critic = await agent("[agent prompt omitted]", { label: 'critic:completeness', phase: 'Critic', schema: FINDINGS })
-  return { ...base, clean: (critic?.findings || []).length === 0, raw: 0, unique: 0, confirmed: [], refuted: [],
-    minor: [], unverified_overflow: [], critic: critic?.findings || [], critic_scanned: critic?.scanned,
+  const critic = await call("[agent prompt omitted]", { label: 'critic:completeness', phase: 'Critic', schema: FINDINGS })
+  const criticOk = answered(critic)
+  return { ...base, clean: failedLenses.length === 0 && criticOk && critic.findings.length === 0,
+    raw: 0, unique: 0, confirmed: [], refuted: [], unverified: [], minor: [], unverified_overflow: [],
+    critic: criticOk ? critic.findings : [], critic_failed: !criticOk, critic_scanned: critic?.scanned,
     critic_clean_because: critic?.clean_because }
 }
 
@@ -143,35 +151,46 @@ const BATCH_VERDICTS = {
   required: ['verdicts'],
 }
 
-const batch = major.length === 0 ? { verdicts: [] } : await agent("[agent prompt omitted]",
+const batch = major.length === 0 ? { verdicts: [] } : await call("[agent prompt omitted]",
   { label: 'verify:batch', phase: 'Verify', schema: BATCH_VERDICTS })
 
-const vmap = new Map(((batch && batch.verdicts) || []).map(v => [v.index, v]))
+const verifierFailed = major.length > 0 && !(batch && Array.isArray(batch.verdicts))
+const vmap = new Map(((batch && batch.verdicts) || []).filter(v => v && typeof v.holds === 'boolean').map(v => [v.index, v]))
+const notChecked = v => !v || /^\s*not verified/i.test(String(v.why || ''))
 const verified = major.map((f, i) => {
-  const v = vmap.get(i) || { holds: false, why: 'verifier returned no verdict for this index', is_read_artifact: false }
-  return { ...f, class: v.class || f.class, severity: v.severity || f.severity, class_claimed: f.class,
-    severity_claimed: f.severity, verdict: v }
+  const v = vmap.get(i) || { holds: false, why: verifierFailed ? 'the verifier failed' : 'verifier returned no verdict for this index',
+    missing: true }
+  const checked = !v.missing && !notChecked(v)
+  return { ...f, class: (checked && v.class) || f.class, severity: (checked && v.severity) || f.severity,
+    class_claimed: f.class, severity_claimed: f.severity, verdict: v }
 })
-const confirmed = verified.filter(v => v.verdict?.holds)
-const refuted = verified.filter(v => !v.verdict?.holds)
-log(`verify: ${confirmed.length} confirmed (${confirmed.filter(f => f.class === 'delivery').length} delivery), ${refuted.length} refuted`)
+const unverified = verified.filter(v => v.verdict.missing || notChecked(v.verdict))
+const confirmed = verified.filter(v => !unverified.includes(v) && v.verdict.holds)
+const refuted = verified.filter(v => !unverified.includes(v) && !v.verdict.holds)
+log(`verify: ${confirmed.length} confirmed (${confirmed.filter(f => f.class === 'delivery').length} delivery), `
+  + `${refuted.length} refuted, ${unverified.length} UNVERIFIED${verifierFailed ? ' (the verifier failed)' : ''}`)
 
 phase('Critic')
 
-const critic = await agent("[agent prompt omitted]",
+const critic = await call("[agent prompt omitted]",
   { label: 'critic:completeness', phase: 'Critic', schema: FINDINGS })
 
+const criticOk = answered(critic)
 return {
   ...base,
-  clean: confirmed.length === 0 && unverifiedOverflow.length === 0,
+  clean: failedLenses.length === 0 && confirmed.length === 0 && unverified.length === 0
+    && unverifiedOverflow.length === 0 && criticOk && critic.findings.length === 0,
   raw: all.length,
   unique: unique.length,
   confirmed,
   refuted: refuted.map(f => ({ claim: f.claim, class: f.class, why: f.verdict?.why, read_artifact: f.verdict?.is_read_artifact })),
+  unverified: unverified.map(f => ({ ...f, why_unverified: f.verdict.why })),
+  verifier_failed: verifierFailed,
   minor: unique.filter(f => f.severity === 'minor'),
   unverified_overflow: unverifiedOverflow,
   verify_cap: VERIFY_CAP,
-  critic: critic?.findings || [],
+  critic: criticOk ? critic.findings : [],
+  critic_failed: !criticOk,
   critic_scanned: critic?.scanned,
   critic_clean_because: critic?.clean_because,
 }
