@@ -180,47 +180,42 @@ def repo_root() -> pathlib.Path:
 # The orchestrator runtime files (pane-state.json, orchestrator-*.jsonl,
 # super-tick-*.jsonl, escalations.jsonl, …) only ever exist in the CONTROLLER's
 # clone — they are gitignored, so a worker clone never has them and never will.
-# Resolving them relative to whichever clone the instrument happened to run in
-# made five of ten instruments go vacuous purely because of the cwd, which is
-# indistinguishable from a subject that genuinely dried up. That ambiguity
-# defeats the whole point, so resolution is now explicit AND printed.
-CONTROLLER_REPORTS_DEFAULT = (
-    "/home/reviewer/src/nostromo-observer/reports/orchestrator"
-)
+# Resolution is explicit AND printed, so a gate that reads an empty dir is never
+# mistaken for one whose subject dried up.
+#
+# v3 (2026-09-28): the ladder no longer defaults to a hardcoded
+# /home/reviewer/... clone. On a box where several logins each run a controller,
+# a readable foreign default made one ship's floor read ANOTHER ship's escalations
+# and decision log. The default is now this clone's own reports dir; another dir
+# is used only when named explicitly.
 
 _REPORTS_CACHE: tuple | None = None
 
 
 def _resolve_reports() -> tuple:
-    """-> (path, origin). Ladder: env → controller repo → local clone."""
+    """-> (path, origin). Ladder: env NOSTROMO_REPORTS_DIR → env
+    NOSTROMO_CONTROLLER_REPORTS (when it is a readable dir) → this clone."""
     global _REPORTS_CACHE
     if _REPORTS_CACHE is not None:
         return _REPORTS_CACHE
 
     env = os.environ.get("NOSTROMO_REPORTS_DIR")
+    ctl_env = os.environ.get("NOSTROMO_CONTROLLER_REPORTS")
     if env:
         resolved = (pathlib.Path(env), "env NOSTROMO_REPORTS_DIR")
     else:
-        ctl = pathlib.Path(
-            os.environ.get("NOSTROMO_CONTROLLER_REPORTS", CONTROLLER_REPORTS_DEFAULT)
-        )
-        # is_dir() RAISES (not returns False) when the path EXISTS but is
-        # unreadable — e.g. the hardcoded operator2 clone as seen from a
-        # different unix user (PermissionError). An unguarded raise here crashed
-        # EVERY instrument to vacuous on this clone (cva1 fossil, confirmed by the
-        # 2026-09-08 adversary panel), so a real controller dir that is simply
-        # another user's must fall through to the local clone, never crash.
-        try:
-            ctl_ok = ctl.is_dir()
-        except OSError:
-            ctl_ok = False
+        ctl_ok = False
+        if ctl_env:
+            # is_dir() RAISES (not returns False) when the path exists but is unreadable
+            # (another unix user's clone); that must fall through, never crash every gate.
+            try:
+                ctl_ok = pathlib.Path(ctl_env).is_dir()
+            except OSError:
+                ctl_ok = False
         if ctl_ok:
-            resolved = (ctl, "controller repo (default)")
+            resolved = (pathlib.Path(ctl_env), "env NOSTROMO_CONTROLLER_REPORTS")
         else:
-            resolved = (
-                repo_root() / "reports" / "orchestrator",
-                "local clone fallback (controller repo not present/readable)",
-            )
+            resolved = (repo_root() / "reports" / "orchestrator", "this clone (default)")
     _REPORTS_CACHE = resolved
     return resolved
 

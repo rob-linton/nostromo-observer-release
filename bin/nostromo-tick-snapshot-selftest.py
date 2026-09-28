@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Self-test for bin/nostromo-tick-snapshot.py against a fixture fleet (no broker, no /proc).
+
+Covers every suggestion path the tick relies on, including the one the loop kept getting wrong: a
+lane whose open turn is only WAITING on the cargo lock (its flock child runs in a /var/tmp worktree,
+so the owner is found through the process ancestry) is `queued_on_lock`, not `busy_progressing`.
+Also: git dirty filtering, nudge history from the decision log, and screen-sample pacing (a second
+run inside --min-sample-s must not count as another identical sample).
+Run: python3 bin/nostromo-tick-snapshot-selftest.py   (exit 0 = all pass)
+"""
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import datetime
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+TOOL = pathlib.Path(__file__).resolve().with_name("nostromo-tick-snapshot.py")
+FAILS = []
+
+
+def check(name, cond):
+    print(("PASS " if cond else "FAIL ") + name)
+    if not cond:
+        FAILS.append(name)
+
+
+D = pathlib.Path(tempfile.mkdtemp(prefix="snapshot-selftest-"))
+(D / "rep").mkdir()
+(D / "plan.md").write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n")
+T = datetime.datetime.now().astimezone().replace(microsecond=0)
+
+
+def pane(pid, label, cwd, **kw):
+    base = {"pane_id": pid, "label": label, "cwd": cwd, "role": "worker", "ready": True, "paused": False,
+            "user_active": False, "console_active": False, "connected": True, "headless": True,
+            "headless_state": "working", "idle_for_secs": 20}
+    base.update(kw)
+    return base
+
+
+SPIN = "some output\n✻ Baking… (3m 2s · ↓ 1.2k tokens · esc to interrupt)\n"
+fixture = {
+    "panes": [
+        pane("p1", "w1", "/src/sd1"),                                         # waiter via worktree child
+        pane("p2", "w2", "/src/sd2", headless_state="idle"),
+        pane("p3", "w3", "/src/sd3", idle_for_secs=5),                        # lock holder
+        pane("p4", "w4", "/src/sd4", headless=False, headless_state=None),    # pty spinner
+        pane("p5", "w5", "/src/sd5", user_active=True),
+        pane("p6", "w6", "/src/sd6", headless=False, headless_state=None),    # permission prompt
+        pane("p7", "w7", "/src/sd7", idle_for_secs=500),                      # stalled turn
+        pane("p8", "w8", "/src/sd8", headless=False, headless_state=None),    # buffered input
+        pane("p9", "w9", "/src/sd9", headless_state="error"),
+        {"pane_id": "c1", "label": "xo", "cwd": "/obs", "role": "controller"},
+    ],
+    "slots": [{"cwd": f"/src/sd{i}"} for i in range(1, 10)],
+    "screens": {"p4": SPIN, "p6": "Bash(rm -rf x)\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n",
+                "p8": "done.\n╭────╮\n│ ❯ raise the PR and merge it green │\n╰────╯\n"},
+    "lock_inode": 4242,
+    "locks_text": ("1: FLOCK  ADVISORY  WRITE 300 00:1f:4242 0 EOF\n"
+                   "1: -> FLOCK  ADVISORY  WRITE 200 00:1f:4242 0 EOF\n"
+                   "2: FLOCK  ADVISORY  WRITE 999 00:1f:777 0 EOF\n"),
+    "procs": {"300": {"cwd": "/src/sd3", "ppid": 1, "age_s": 240},
+              "200": {"cwd": "/var/tmp/wt-sd1-x", "ppid": 150, "age_s": 720},
+              "150": {"cwd": "/src/sd1", "ppid": 1, "age_s": 9000}},
+    "git": {"/src/sd1": {"config --get remote.origin.url": "member8dc7eb7@example.invalid:ExampleOrg/sampleproject.git\n",
+                         "rev-parse --abbrev-ref": "PR/w1-x\n", "rev-parse --short": "abc1234\n",
+                         "status --porcelain": " M src/a.rs\n?? tmp.txt\n M target/debug/x\n M run.log\n",
+                         "rev-list": "0\t2\n"}},
+}
+fx = D / "fixture.json"
+fx.write_text(json.dumps(fixture))
+rows = [{"ts": (T - datetime.timedelta(minutes=m)).isoformat(), "pane_id": "p2", "category": c, "action": a}
+        for m, c, a in ((50, "idle_prompt", "send_input"), (20, "idle_prompt", "send_input"),
+                        (10, "idle_prompt", "send_control"), (5, "busy_progressing", "none"))]
+(D / "rep" / f"orchestrator-{T.strftime('%Y-%m-%d')}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+ENV = dict(os.environ, NOSTROMO_REPORTS_DIR=str(D / "rep"), NOSTROMO_MASTER_PLAN=str(D / "plan.md"))
+
+
+def snap(*extra):
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx), *extra],
+                       capture_output=True, text=True, env=ENV)
+    return json.loads(r.stdout)
+
+
+j = snap("--min-sample-s", "0")
+by = {p["label"]: p for p in j["panes"]}
+sug = {k: v["suggested"]["category"] for k, v in by.items()}
+check("the controller pane is excluded", "xo" not in by)
+check("a lane whose open turn waits on the lock (flock in a worktree child) -> queued_on_lock",
+      sug["w1"] == "queued_on_lock" and by["w1"]["lock"] == {"role": "waiter", "age_min": 12.0})
+check("the lock holder is busy_progressing and named as holder",
+      sug["w3"] == "busy_progressing" and j["lock"]["holder"]["owner_cwd"] == "/src/sd3")
+check("a lock row on a different inode is ignored", len(j["lock"]["waiters"]) == 1)
+check("headless idle -> idle_prompt; error -> error", sug["w2"] == "idle_prompt" and sug["w9"] == "error")
+check("an open headless turn with no activity for 8 min -> busy_stuck", sug["w7"] == "busy_stuck")
+check("a user_active pane is skipped with its reason",
+      sug["w5"] is None and by["w5"]["skip_reason"] == "user_active")
+check("pty permission prompt -> permission_prompt", sug["w6"] == "permission_prompt")
+check("pty buffered input -> unclear, with the buffered text quoted",
+      sug["w8"] == "unclear" and "raise the PR" in (by["w8"]["screen"]["prompt_buffered"] or ""))
+check("pty spinner on a changed screen -> busy_progressing", sug["w4"] == "busy_progressing")
+g = by["w1"]["git"]
+check("git: target/ and *.log filtered, untracked counted, ahead parsed",
+      g["dirty"] == ["src/a.rs"] and g["untracked_count"] == 1 and g["ahead"] == 2 and g["branch"] == "PR/w1-x")
+check("history: nudges in the last 30 min and the last 3 categories",
+      by["w2"]["history"]["nudges_30m"] == 2
+      and by["w2"]["history"]["last_categories"] == ["idle_prompt", "idle_prompt", "busy_progressing"])
+check("plan facts: IN_FLIGHT, freeze on, plan sha present with its tool",
+      j["plan"]["state"] == "IN_FLIGHT" and j["plan"]["frozen"] and len(j["plan"]["master_plan_sha"] or "") == 12)
+j2 = snap("--min-sample-s", "0")
+check("a second sample of an identical spinner screen -> consecutive_same 2 -> busy_stuck",
+      {p["label"]: p for p in j2["panes"]}["w4"]["suggested"]["category"] == "busy_stuck")
+j3 = snap("--min-sample-s", "600")
+w4 = {p["label"]: p for p in j3["panes"]}["w4"]["screen"]
+check("a run inside --min-sample-s does not count as another sample", w4["consecutive_same"] == 2 and w4["sampled"] is False)
+check("the latest snapshot is written for the model to Read", (D / "rep" / "tick-snapshot.json").is_file())
+txt = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx), "--no-state-write"],
+                     capture_output=True, text=True, env=ENV).stdout
+check("the text view names the lock queue by lane", "holder w3" in txt and "waiters w1 12.0m" in txt)
+bad = D / "down.json"
+bad.write_text(json.dumps({"panes": [], "slots": []}))
+check("an empty fleet still renders (no crash)", "panes=0" in subprocess.run(
+    [sys.executable, str(TOOL), "--from-json", str(bad), "--no-state-write"], capture_output=True, text=True, env=ENV).stdout)
+
+print()
+if FAILS:
+    print(f"SELFTEST FAILED: {len(FAILS)} case(s)")
+    sys.exit(1)
+print("SELFTEST PASSED: snapshot facts and suggested categories on a fixture fleet")

@@ -325,6 +325,94 @@ def _claim_kind(phrase) -> str:
     return "generic"
 
 
+# --- Harness v3 (operator ruling 2026-09-28): a green BUILD-TRAIN result is an independent re-run ---
+# The fleet's consolidated build train (sampleproject scripts/build_train.py, results under
+# ${BUILD_TRAIN_DIR:-/var/tmp/build-train}/results/*.json) builds and tests the union of the ready
+# branches from a CLEAN worktree and records each member's exact head sha, every step's command and
+# measured exit code, and a per-member verdict. That is a second observation the claiming lane did not
+# produce, so it discharges a PR claim when ALL hold:
+#   * a member of the result has the claim PR's exact head sha (>= 7-hex prefix match),
+#   * that member's verdict starts with "green" (including "green (only inherited failures)") or is the
+#     box owner-runner's "inherited",
+#   * for every kind the claim owes (test / clippy / fmt / analyze / gates / shellcheck), a step that
+#     applies to that member (member None = shared, or this member's own extra step) ran with rc 0, was
+#     not killed, and — for a test kind — is not a `--no-run` compile-only build, is not marked
+#     compile-only in the verdict, and did not report `passed: 0`,
+#   * the claim is not a model REVIEW verdict (no train re-runs a /check-* review).
+# The train measured the exact code the PR merged, so the order of claim and train does not matter.
+# Pass counts are not compared (C3): a train runs the union with other members, so its counts differ
+# legitimately. Reported on its own verdict line ("N claim(s) train-corroborated"), never silently.
+_TRAIN_RESULTS = None
+
+
+def _train_results() -> list:
+    """[(file name, result dict)] from the build-train results dir; [] when absent/unreadable."""
+    global _TRAIN_RESULTS
+    if _TRAIN_RESULTS is not None:
+        return _TRAIN_RESULTS
+    out = []
+    d = pathlib.Path(os.environ.get("BUILD_TRAIN_DIR", "/var/tmp/build-train")) / "results"
+    try:
+        paths = sorted(d.glob("*.json"))
+    except OSError:
+        paths = []
+    for p in paths:
+        try:
+            r = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(r, dict):
+            out.append((p.name, r))
+    _TRAIN_RESULTS = out
+    return out
+
+
+def _sha_prefix_match(a: str, b: str) -> bool:
+    a, b = (a or "").strip().lower(), (b or "").strip().lower()
+    if len(a) < 7 or len(b) < 7 or not re.fullmatch(r"[0-9a-f]+", a) or not re.fullmatch(r"[0-9a-f]+", b):
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
+def _train_corroboration(c: dict):
+    """The build-train result that independently re-ran this PR claim at its head sha, or None."""
+    head = str(c.get("head_sha") or "")
+    if len(head) < 7:
+        return None
+    need = _claim_kinds(c)
+    if "review" in need:
+        return None
+    owed = {k for k in need if k != "generic"}
+    for fname, r in _train_results():
+        verdicts = r.get("verdicts") if isinstance(r.get("verdicts"), dict) else {}
+        for m in r.get("members") or []:
+            if not isinstance(m, dict) or not _sha_prefix_match(str(m.get("sha") or ""), head):
+                continue
+            v = str(m.get("verdict") or verdicts.get(m.get("branch")) or "").strip().lower()
+            if not (v.startswith("green") or v == "inherited"):
+                continue
+            ran = set()
+            for s in r.get("steps") or []:
+                if not isinstance(s, dict) or s.get("member") not in (None, m.get("branch")):
+                    continue
+                if s.get("rc") != 0 or s.get("killed"):
+                    continue
+                label = f"{s.get('name') or ''} {s.get('cmd') or ''}"
+                for k, rx in _KIND_CHECK_RX.items():
+                    if not rx.search(label):
+                        continue
+                    if k == "test" and ("--no-run" in label or s.get("passed") == 0 or "compile-only" in v):
+                        continue
+                    ran.add(k)
+            if owed - ran:
+                continue
+            if not owed and not ran:
+                continue   # a 'generic' claim still needs at least one real green step
+            return {"train": str(r.get("train_id") or fname), "branch": m.get("branch"),
+                    "sha": str(m.get("sha") or "")[:12], "verdict": v, "kinds": sorted(ran)}
+    return None
+
+
 # Kinds that any real measured re-run clears (no specific check kind is owed): a plain process
 # claim, and a model's review verdict. They differ only in CI: 'generic' ('ci green') is
 # corroborated by any green check, 'review' by none.
@@ -1964,6 +2052,7 @@ def main() -> None:
     linked_refs = set()
     self_receipts = []
     ci_corroborated = []
+    train_corroborated = []  # v3: PR claims a green build-train result re-ran at their head sha
     count_mismatches = []   # C3: receipts whose re-run printed a different pass count
     uncovered_roots = []    # C2 (panelwfda50): receipts whose tree missed code the PR changed
     waived = []             # C2: claims an explicit waiver covers (never a re-run)
@@ -1975,6 +2064,11 @@ def main() -> None:
             # none failed. A decision-log claim never sets ci_ok, so it still needs a
             # reruns.jsonl receipt below.
             ci_corroborated.append(c["label"])
+            continue
+        _tr = _train_corroboration(c)
+        if _tr is not None:
+            # v3: a green build-train result at the PR's exact head sha is the independent re-run.
+            train_corroborated.append({"claim": c["label"], **_tr})
             continue
         n_mm = len(count_mismatches)
         n_ur = len(uncovered_roots)
@@ -2059,6 +2153,9 @@ def main() -> None:
     # WAIVERS and COUNT MISMATCHES each get their own line, printed before ANY verdict (the rest
     # verdict below included), so a claim that was waived rather than re-run, or a re-run that
     # contradicted the claim's own count, is never hidden behind the verdict.
+    for x in train_corroborated:
+        print(f"    TRAIN-CORROBORATED {x['claim']}: {x['train']} member {x['branch']}@{x['sha']} "
+              f"verdict '{x['verdict'][:60]}' ran {', '.join(x['kinds']) or 'no kinds'}")
     for x in waived:
         tag = ("REFUTED-ACKNOWLEDGED" if x.get("acknowledged") else "WAIVED-REFUTED") if x["refuted"] else "WAIVED"
         why = (" — a measured re-run of this claim FAILED; the claim is refuted, not corroborated"
@@ -2235,6 +2332,8 @@ def main() -> None:
         extra += f"; {len(self_receipts)} SELF-receipt(s) rejected (claimant re-ran itself)"
     if ci_corroborated:
         extra += f"; {len(ci_corroborated)} claim(s) CI-corroborated (merged-PR checks passed)"
+    if train_corroborated:
+        extra += f"; {len(train_corroborated)} claim(s) train-corroborated (green build train at the PR head)"
     # C2/C3 counts lead the detail (it is clipped at 200 chars), so they can never be pushed off it.
     c2c3 = ""
     if n_expired_findings:

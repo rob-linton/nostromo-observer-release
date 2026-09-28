@@ -6,12 +6,14 @@ push, left `loops.tick.last_fire` at a tick 30 min old, reported the watchdog as
 record on disk, counted 1 escalation in an hour that had 4, and quoted a hand-written floor string.
 This builder reads each field from the record that measures it, every run:
 
-  attention.usage      bin/nostromo-usage.py --json, run now (never an older reading)
+  attention.usage      this tick's prelude measurement (tick-prelude/usage.out, <= 10 min old), else
+                       bin/nostromo-usage.py --json run now (never an older reading)
   attention.floor      the newest row of instruments/floor-history.jsonl, verbatim, with a `stale` flag
                        when escalations.jsonl was written after it
   loops.*.last_fire    tick: newest decision row or floor run; super_tick: newest super-tick digest;
                        watchdog: newest memwatch sample ("unknown" only when there is none)
   escalations_1h       escalation rows filed (not close rows) in the hour before generated_at
+  attention.main_ci    the red newest-main runs from main-ci.json (tick prelude cache), with its age
   operator_items       every open entry of slack-open-questions.json, plus `xo_note` if given
   plan.*               MASTER_PLAN.md: sha256[:12], PLAN_STATE line, DoD boxes ([x] vs [ ] **DoD-)
   plan.summary         carried from the previous file (super-tick refreshes it hourly)
@@ -54,7 +56,53 @@ def _last_json_line(path):
         return None
 
 
+def main_ci():
+    """attention.main_ci: the newest `main` run of each workflow that is red, from the cache
+    bin/nostromo-main-ci.py writes (the tick prelude refreshes it at most every 30 min), with its age.
+    An unreadable or failed read is published as such, never as an empty red list."""
+    try:
+        d = json.load(open(os.path.join(OR, "main-ci.json")))
+    except Exception as e:
+        return {"read": False, "error": f"main-ci.json unreadable: {e}"}
+    age = None
+    t = _parse(d.get("ts"))
+    if t is not None:
+        age = max(0.0, round((NOW - t).total_seconds() / 60, 1))
+    red = []
+    for res in d.get("results") or []:
+        for w in res.get("workflows") or []:
+            if (w.get("conclusion") or "") in ("failure", "timed_out", "startup_failure"):
+                red.append({"repo": res.get("repo"), "name": w.get("name"), "run_id": w.get("run_id")})
+    unread = [r.get("repo") for r in d.get("results") or [] if r.get("error") or r.get("stale")]
+    ok = bool(d.get("repos")) and not d.get("error")
+    return {"read": ok, "age_min": age, "repos": d.get("repos") or [], "red": red, "unread": unread,
+            "error": d.get("error")}
+
+
+def prelude_usage(max_age_min=10):
+    """The usage object THIS tick's prelude measured (tick-prelude/usage.out), when the prelude ran in
+    the last `max_age_min` minutes and its usage step succeeded. Re-measuring here would append a
+    second usage-trend snapshot minutes after the first and shrink every delta toward zero."""
+    try:
+        pre = json.load(open(os.path.join(OR, "tick-prelude.json")))
+        age = (NOW - _parse(pre["ts"])).total_seconds() / 60
+        if age < 0 or age > max_age_min or (pre["steps"].get("usage") or {}).get("rc", [None])[-1] != 0:
+            return None
+        text = open(os.path.join(OR, "tick-prelude", "usage.out")).read()
+        for line in reversed(text.splitlines()):
+            if line.strip().startswith("{"):
+                u = json.loads(line)
+                u.setdefault("source", f"tick prelude, {round(age, 1)} min ago")
+                return u
+    except Exception:
+        return None
+    return None
+
+
 def usage():
+    got = prelude_usage()
+    if got is not None:
+        return got
     try:
         out = subprocess.run([sys.executable, os.path.join(REPO, "bin", "nostromo-usage.py"), "--json"],
                              capture_output=True, text=True, timeout=60)
@@ -64,7 +112,8 @@ def usage():
 
 
 def aged_set():
-    """The CLOSE-OR-BLOCK set as the escalation-aging gate measured it (panelfad1:C7: a status and a
+    """The OVERDUE-escalation set as the escalation-aging gate measured it (harness v3: advisory, it no
+    longer blocks anything; before v3 this was the CLOSE-OR-BLOCK set). (panelfad1:C7: a status and a
     digest called the set "5, all operator-owned" while the gate reported 19, 14 of them XO-owned).
     Read from the gate's own verdict file, never counted by hand: the count, a split by severity and by
     owner (label "operator", an "opq:" id, or an operator_gated close = the operator's; everything
@@ -123,9 +172,9 @@ def aged_set():
 
 def aged_line(a):
     if a.get("count") is None:
-        return f"CLOSE-OR-BLOCK set: UNKNOWN ({a.get('error')})"
+        return f"Overdue escalations (advisory): UNKNOWN ({a.get('error')})"
     sev = ", ".join(f"{k} {n}" for k, n in sorted(a["by_severity"].items()))
-    return (f"CLOSE-OR-BLOCK set: {a['count']} aged ({sev}); XO-owned {a['by_owner']['xo']}, "
+    return (f"Overdue escalations (advisory): {a['count']} aged ({sev}); XO-owned {a['by_owner']['xo']}, "
             f"operator-owned {a['by_owner']['operator']}" + (" [STALE: re-run the floor]" if a["stale_vs_escalations"] else ""))
 
 
@@ -135,6 +184,8 @@ def floor():
     esc = os.path.join(OR, "escalations.jsonl")
     stale = bool(ts and os.path.exists(esc) and os.path.getmtime(esc) > ts.timestamp())
     return {"close_or_block": row.get("close_or_block", "UNKNOWN"), "blocking": row.get("blocking", []),
+            "mode": row.get("mode", "blocking" if row.get("close_or_block") == "BLOCKED" else "unknown"),
+            "attention": row.get("attention", row.get("blocking", [])),
             "at": _iso(ts), "stale_vs_escalations": stale, "aged": aged_set()}
 
 
@@ -225,7 +276,7 @@ def main():
     doc = {"schema": "nostromo.harness-summary/1", "generated_at": _iso(NOW), "generator": "tick",
            "loops": loops(), "plan": pl, "workers": workers(),
            "attention": {"floor": floor(), "operator_items": operator_items(),
-                         "escalations_1h": escalations_1h(), "usage": u, "xo_note": note},
+                         "escalations_1h": escalations_1h(), "usage": u, "main_ci": main_ci(), "xo_note": note},
            "recent": prev.get("recent", {})}
     tmp = path + ".tmp"
     json.dump(doc, open(tmp, "w"), indent=1)
@@ -242,6 +293,9 @@ def main():
         push["attention"] = {"floor": fl, "escalations_1h": doc["attention"]["escalations_1h"],
                              "operator_items": [i[:60] for i in doc["attention"]["operator_items"]],  # never truncate the list
                              "usage": {"budget_pressure": u.get("budget_pressure"), "accounts": accts},
+                             "main_ci": {"read": doc["attention"]["main_ci"].get("read"),
+                                         "age_min": doc["attention"]["main_ci"].get("age_min"),
+                                         "red": [f"{r['name']} {r['run_id']}"[:48] for r in doc["attention"]["main_ci"].get("red", [])]},
                              "xo_note": note[:300]}
         s = json.dumps(push, ensure_ascii=True)
         open(push_out, "w").write(s)

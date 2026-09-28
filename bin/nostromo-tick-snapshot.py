@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""nostromo-tick-snapshot.py — every per-pane FACT /tick needs, gathered deterministically, with a
+SUGGESTED category the model confirms or overrides.
+
+Harness v3. Before this, each tick re-derived the fleet by hand: a Bash block of git commands per
+pane, a b3sum of each screen, a stat of each worklog, a grep of /proc/locks, a count of recent nudges
+from the decision log — dozens of tool calls whose outputs all landed in the controller's context,
+and whose categorisation drifted (89 of 90 rows read `busy_progressing` while 5 of 6 lanes were
+queued on the cargo lock, panel wf_8924bda8-dcf). This script does the gathering in one run and
+prints a compact per-pane table plus the JSON the tick reasons over. The model still JUDGES: the
+suggested category is a starting point with its evidence, never a verdict to copy.
+
+Facts per worker pane (broker HTTP, the same data list_panes returns):
+  guards        ready / paused / user_active / console_active / connected -> skip_reason
+  state         headless, headless_state, idle_for_secs, model, topic
+  screen        16-hex sha256 of the screen text, consecutive_same (samples >= --min-sample-s apart),
+                the last lines, and pty tells (spinner, empty prompt, permission prompt, context-full)
+  git           branch, short HEAD, dirty tracked files (filtered as tick.md filters them), untracked
+                count, ahead/behind of its upstream (no fetch)
+  lock          holder / waiter on the shared cargo lock, with wait or hold minutes
+  history       nudges in the last 30 min and the last 3 categories, from the decision log
+Fleet facts: plan state + freeze, MASTER_PLAN sha (b3sum when installed, else sha256, tool named),
+slots, and the lock queue.
+
+Usage:  nostromo-tick-snapshot.py [--json] [--no-state-write] [--min-sample-s 600]
+        nostromo-tick-snapshot.py --from-json FIXTURE   (tests: panes/slots/screens/locks/procs/git)
+Writes: reports/orchestrator/tick-snapshot.json (latest) and snapshot-state.json (screen-hash
+        tracking; pane-state.json stays the MODEL's file — this script only reads it).
+Exit 0 always; a broker or git failure is reported in the output, never raised.
+"""
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import argparse
+import concurrent.futures
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+LOCK_RX = re.compile(r"^\d+:\s+(->\s+)?(\w+)\s+\S+\s+\S+\s+(\d+)\s+([0-9a-f]+):([0-9a-f]+):(\d+)\s", re.I)
+SPINNER_RX = re.compile(r"esc to interrupt|\(\d+m? ?\d*s\s*·|✻|✽|✶|✢|✳", re.I)
+PERMISSION_RX = re.compile(r"Do you want to (proceed|make this edit|create)|❯\s*1\.\s*Yes", re.I)
+CONTEXT_FULL_RX = re.compile(r"Context left until auto-compact:\s*0%|context (window )?(is )?full|Prompt is too long", re.I)
+PROMPT_LINE_RX = re.compile(r"^\s*[│|]?\s*❯\s?(.*?)\s*[│|]?\s*$")
+IGNORED_DIRTY = ("node_modules/", "target/", "build/", ".DS_Store")
+
+
+def now():
+    return datetime.datetime.now().astimezone().replace(microsecond=0)
+
+
+def reports_dir() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("NOSTROMO_REPORTS_DIR") or (REPO / "reports" / "orchestrator"))
+
+
+# ------------------------------------------------------------------ sources (live or fixture)
+class Live:
+    def __init__(self):
+        self.url = os.environ.get("OBSERVER_TERM_BROKER_URL", "http://127.0.0.1:8910").rstrip("/")
+        tok_path = pathlib.Path(os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", os.path.expanduser("~/.observer-term-review"))) / "token"
+        try:
+            self.token = tok_path.read_text().strip()
+        except OSError:
+            self.token = ""
+
+    def get(self, path):
+        req = urllib.request.Request(self.url + path, headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+
+    def panes(self):
+        return self.get("/panes?role=worker")
+
+    def slots(self):
+        d = self.get("/slots")
+        return d.get("slots", d) if isinstance(d, dict) else d
+
+    def screen(self, pane_id):
+        return (self.get(f"/panes/{pane_id}/screen") or {}).get("text") or ""
+
+    def locks_text(self):
+        try:
+            return pathlib.Path("/proc/locks").read_text()
+        except OSError:
+            return ""
+
+    def lock_inode(self, path):
+        try:
+            return os.stat(path).st_ino
+        except OSError:
+            return None
+
+    def proc(self, pid):
+        """{cwd, ppid, age_s} for a pid, or None."""
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        try:
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+            fields = stat.rsplit(")", 1)[1].split()
+            ppid, start_ticks = int(fields[1]), int(fields[19])
+            uptime = float(pathlib.Path("/proc/uptime").read_text().split()[0])
+            age = uptime - start_ticks / os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError):
+            return {"cwd": cwd, "ppid": None, "age_s": None} if cwd else None
+        return {"cwd": cwd, "ppid": ppid, "age_s": round(age)}
+
+    def git(self, cwd, *args):
+        try:
+            p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10)
+        except Exception:  # noqa: BLE001
+            return None
+        return p.stdout if p.returncode == 0 else None
+
+
+class Fixture(Live):
+    def __init__(self, path):
+        self.d = json.loads(pathlib.Path(path).read_text())
+        self.url, self.token = "fixture", ""
+
+    def panes(self):
+        return self.d.get("panes", [])
+
+    def slots(self):
+        return self.d.get("slots", [])
+
+    def screen(self, pane_id):
+        return (self.d.get("screens") or {}).get(pane_id, "")
+
+    def locks_text(self):
+        return self.d.get("locks_text", "")
+
+    def lock_inode(self, path):
+        return self.d.get("lock_inode")
+
+    def proc(self, pid):
+        return (self.d.get("procs") or {}).get(str(pid))
+
+    def git(self, cwd, *args):
+        g = (self.d.get("git") or {}).get(cwd)
+        if g is None:
+            return None
+        key = " ".join(args)
+        for k, v in g.items():
+            if key.startswith(k):
+                return v
+        return ""
+
+
+# ------------------------------------------------------------------ helpers
+def plan_facts():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ps", pathlib.Path(__file__).with_name("nostromo-plan-state.py"))
+    ps = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ps)
+    st = ps.status()
+    sha, tool = None, None
+    try:
+        data = ps.plan_path().read_bytes()
+        if shutil.which("b3sum"):
+            p = subprocess.run(["b3sum", "--no-names"], input=data, capture_output=True, timeout=10)
+            if p.returncode == 0 and p.stdout.strip():
+                sha, tool = p.stdout.decode().split()[0][:12], "b3sum"
+        if not sha:
+            sha, tool = hashlib.sha256(data).hexdigest()[:12], "sha256"
+    except OSError:
+        pass
+    return {"state": st.get("plan_state"), "frozen": st.get("frozen"), "freeze_why": st.get("why"),
+            "master_plan_sha": sha, "master_plan_sha_tool": tool}
+
+
+def lock_facts(src, panes):
+    path = os.environ.get("NOSTROMO_CARGO_LOCK", "/tmp/nostromo-cargo.lock")
+    ino = src.lock_inode(path)
+    out = {"path": path, "inode": ino, "holder": None, "waiters": []}
+    if ino is None:
+        return out
+    cwds = sorted({p.get("cwd") for p in panes if p.get("cwd")}, key=len, reverse=True)
+
+    def owner(pid):
+        seen = 0
+        while pid and seen < 40:
+            pr = src.proc(pid)
+            if not pr:
+                return None
+            c = pr.get("cwd") or ""
+            if c == str(REPO) or c.startswith(str(REPO) + "/"):
+                return "xo"
+            for pc in cwds:
+                if c == pc or c.startswith(pc.rstrip("/") + "/"):
+                    return pc
+            pid, seen = pr.get("ppid"), seen + 1
+        return None
+
+    for line in src.locks_text().splitlines():
+        m = LOCK_RX.match(line)
+        if not m or int(m.group(6)) != int(ino):
+            continue
+        pid = int(m.group(3))
+        pr = src.proc(pid) or {}
+        rec = {"pid": pid, "owner_cwd": owner(pid), "age_min": round((pr.get("age_s") or 0) / 60, 1)}
+        if m.group(1):
+            out["waiters"].append(rec)
+        elif out["holder"] is None:
+            out["holder"] = rec
+    return out
+
+
+def git_facts(src, cwd):
+    if not cwd:
+        return {"available": False}
+    remote = src.git(cwd, "config", "--get", "remote.origin.url")
+    if remote is None:
+        return {"available": False}
+    branch = (src.git(cwd, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    head = (src.git(cwd, "rev-parse", "--short", "HEAD") or "").strip()
+    por = src.git(cwd, "status", "--porcelain") or ""
+    dirty, untracked = [], 0
+    for ln in por.splitlines():
+        if ln.startswith("??"):
+            untracked += 1
+            continue
+        path = ln[3:]
+        if path.endswith(".log") or any(x in path for x in IGNORED_DIRTY):
+            continue
+        dirty.append(path)
+    ab = (src.git(cwd, "rev-list", "--left-right", "--count", "@{u}...HEAD") or "").split()
+    return {"available": True, "remote": remote.strip(), "branch": branch, "head": head,
+            "dirty_count": len(dirty), "dirty": dirty[:10], "untracked_count": untracked,
+            "behind": int(ab[0]) if len(ab) == 2 else None, "ahead": int(ab[1]) if len(ab) == 2 else None}
+
+
+def decision_history(pane_ids):
+    """pane_id -> {nudges_30m, last_categories, last_action, last_action_ts}."""
+    out = {p: {"nudges_30m": 0, "last_categories": [], "last_action": None, "last_action_ts": None} for p in pane_ids}
+    rd = reports_dir()
+    t = now()
+    files = [rd / f"orchestrator-{(t - datetime.timedelta(days=d)).strftime('%Y-%m-%d')}.jsonl" for d in (1, 0)]
+    for f in files:
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            pid = r.get("pane_id")
+            if pid not in out:
+                continue
+            h = out[pid]
+            if r.get("category"):
+                h["last_categories"] = (h["last_categories"] + [r["category"]])[-3:]
+            act = r.get("action")
+            if act and act not in ("none", "escalate"):
+                h["last_action"], h["last_action_ts"] = act, r.get("ts")
+                try:
+                    ts = datetime.datetime.fromisoformat(str(r.get("ts")))
+                    if ts.tzinfo is None:
+                        ts = ts.astimezone()
+                    if act in ("send_input", "send_control", "send_message") and (t - ts).total_seconds() <= 1800:
+                        h["nudges_30m"] += 1
+                except ValueError:
+                    pass
+    return out
+
+
+def screen_tells(text):
+    lines = [ln.rstrip() for ln in (text or "").splitlines()]
+    tail = [ln for ln in lines if ln.strip()][-8:]
+    prompt = None
+    for ln in reversed(lines[-15:]):
+        m = PROMPT_LINE_RX.match(ln)
+        if m:
+            prompt = m.group(1)
+            break
+    tail_text = "\n".join(lines[-15:])
+    return {"spinner": bool(SPINNER_RX.search(tail_text)), "permission_prompt": bool(PERMISSION_RX.search(tail_text)),
+            "context_full": bool(CONTEXT_FULL_RX.search(tail_text)),
+            "prompt_empty": prompt is not None and prompt.strip() == "",
+            "prompt_buffered": prompt.strip()[:120] if prompt and prompt.strip() else None,
+            "tail": [ln[:160] for ln in tail]}
+
+
+def suggest(p, scr, lock_role, same):
+    """(category, confidence, why) — a starting point for the model, from the facts above."""
+    if p.get("skip_reason"):
+        return None, None, f"skipped: {p['skip_reason']}"
+    idle = p.get("idle_for_secs") or 0
+    if p.get("headless"):
+        hs = p.get("headless_state")
+        if lock_role and lock_role["role"] == "waiter":
+            if hs == "working":
+                return "queued_on_lock", "high", f"turn open, waiting on the cargo lock {lock_role['age_min']} min"
+            return "idle_prompt", "medium", "turn ended; only a detached flock waiter remains — give it off-lock work"
+        if hs == "idle":
+            return "idle_prompt", "medium", "last turn completed (confirm it is not `done`)"
+        if hs == "error":
+            return "error", "high", "last turn ended is_error"
+        if hs == "working":
+            if idle >= 360 and not (lock_role and lock_role["role"] == "holder"):
+                return "busy_stuck", "medium", f"turn open but no activity for {idle // 60} min"
+            return "busy_progressing", "high", "turn in flight" + (" (holds the cargo lock)" if lock_role else "")
+        return "busy_progressing", "low", f"headless_state={hs} (warming up)"
+    if scr["permission_prompt"]:
+        return "permission_prompt", "high", "permission prompt on screen"
+    if scr["context_full"]:
+        return "error", "medium", "context-full warning on screen (submit /compact)"
+    if scr["spinner"]:
+        if same >= 2:
+            return "busy_stuck", "medium", f"spinner on the same screen for {same} samples"
+        return "busy_progressing", "high", "spinner, screen changed"
+    if scr["prompt_buffered"]:
+        return "unclear", "low", f"text buffered in the input box: {scr['prompt_buffered'][:60]!r} (never bare-Enter)"
+    if scr["prompt_empty"]:
+        if idle > 900 and same >= 3:
+            return "drifting", "low", f"idle {idle // 60} min on an unchanged screen"
+        return "idle_prompt", "medium", "empty prompt, no spinner"
+    return "unclear", "low", "no recognised tell in the last 15 lines"
+
+
+def update_screen_state(results, write, min_sample_s):
+    path = reports_dir() / "snapshot-state.json"
+    try:
+        st = json.loads(path.read_text()) if path.exists() else {}
+    except ValueError:
+        st = {}
+    t = now()
+    for pid, h in results.items():
+        prev = st.get(pid) or {}
+        last = prev.get("last_sample_at")
+        try:
+            age = (t - datetime.datetime.fromisoformat(last)).total_seconds() if last else None
+        except ValueError:
+            age = None
+        if age is not None and age < min_sample_s:
+            same = prev.get("consecutive_same", 1) if prev.get("hash") == h else 1
+            results[pid] = {"hash": h, "consecutive_same": same, "sampled": False}
+            continue
+        same = (prev.get("consecutive_same", 1) + 1) if prev.get("hash") == h else 1
+        st[pid] = {"hash": h, "consecutive_same": same, "last_sample_at": t.isoformat()}
+        results[pid] = {"hash": h, "consecutive_same": same, "sampled": True}
+    if write:
+        st = {k: v for k, v in st.items() if k in results}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(st))
+            tmp.replace(path)
+        except OSError:
+            pass
+    return results
+
+
+def build(src, write=True, min_sample_s=600):
+    t = now()
+    doc = {"ts": t.isoformat(), "broker": {"url": src.url, "ok": True, "error": None}, "panes": [], "slots": []}
+    try:
+        panes = src.panes()
+    except Exception as exc:  # noqa: BLE001
+        panes, doc["broker"] = [], {"url": src.url, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    try:
+        doc["slots"] = src.slots()
+    except Exception as exc:  # noqa: BLE001
+        doc["slots_error"] = f"{type(exc).__name__}: {exc}"[:200]
+    panes = [p for p in panes if p.get("role", "worker") == "worker"]
+    doc["plan"] = plan_facts()
+    doc["lock"] = lock_facts(src, panes)
+    hist = decision_history([p.get("pane_id") for p in panes])
+
+    def per_pane(p):
+        skip = next((g for g, bad in (("not ready", not p.get("ready", True)), ("paused", p.get("paused")),
+                                      ("user_active", p.get("user_active")), ("console_active", p.get("console_active")),
+                                      ("disconnected", p.get("connected") is False)) if bad), None)
+        try:
+            text = src.screen(p["pane_id"]) if p.get("connected", True) else ""
+            err = None
+        except Exception as exc:  # noqa: BLE001
+            text, err = "", f"{type(exc).__name__}: {exc}"[:120]
+        return p, skip, text, err, git_facts(src, p.get("cwd"))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(panes)))) as pool:
+        gathered = list(pool.map(per_pane, panes)) if panes else []
+    hashes = {p["pane_id"]: hashlib.sha256(text.encode()).hexdigest()[:16] for p, _, text, _, _ in gathered}
+    tracked = update_screen_state(dict(hashes), write, min_sample_s)
+    lock_by_cwd = {}
+    if doc["lock"]["holder"] and doc["lock"]["holder"]["owner_cwd"]:
+        lock_by_cwd[doc["lock"]["holder"]["owner_cwd"]] = {"role": "holder", "age_min": doc["lock"]["holder"]["age_min"]}
+    for w in doc["lock"]["waiters"]:
+        if w["owner_cwd"] and w["owner_cwd"] not in lock_by_cwd:
+            lock_by_cwd[w["owner_cwd"]] = {"role": "waiter", "age_min": w["age_min"]}
+    for p, skip, text, err, git in gathered:
+        scr = screen_tells(text)
+        tr = tracked.get(p["pane_id"], {})
+        lock_role = lock_by_cwd.get(p.get("cwd"))
+        rec = {k: p.get(k) for k in ("pane_id", "label", "cwd", "headless", "headless_state", "model", "topic",
+                                     "idle_for_secs", "ready", "paused", "user_active", "console_active", "connected")}
+        rec.update({"skip_reason": skip, "screen": {"read": bool(text), "hash": hashes.get(p["pane_id"]),
+                                                    "consecutive_same": tr.get("consecutive_same", 1),
+                                                    "sampled": tr.get("sampled"), "error": err, **scr},
+                    "git": git, "lock": lock_role, "history": hist.get(p.get("pane_id"), {})})
+        cat, conf, why = suggest(rec, scr, lock_role, tr.get("consecutive_same", 1))
+        rec["suggested"] = {"category": cat, "confidence": conf, "why": why}
+        doc["panes"].append(rec)
+    doc["panes"].sort(key=lambda r: str(r.get("label")))
+    if write:
+        try:
+            out = reports_dir() / "tick-snapshot.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(doc, ensure_ascii=False))
+            tmp.replace(out)
+        except OSError:
+            pass
+    return doc
+
+
+def lane_name(doc, cwd):
+    if cwd == "xo":
+        return "XO"
+    for p in doc["panes"]:
+        if p.get("cwd") == cwd:
+            return p.get("label") or cwd
+    return cwd or "?"
+
+
+def render(doc) -> str:
+    pl, lk = doc["plan"], doc["lock"]
+    lines = [f"SNAPSHOT {doc['ts']} broker={'ok' if doc['broker']['ok'] else 'DOWN (' + str(doc['broker']['error']) + ')'} "
+             f"panes={len(doc['panes'])} slots={len(doc['slots']) if isinstance(doc['slots'], list) else '?'} "
+             f"plan={pl['state'] or 'NONE'} freeze={'ON' if pl['frozen'] else 'OFF'} "
+             f"master_plan_sha={pl['master_plan_sha']} ({pl['master_plan_sha_tool']})"]
+    if lk["inode"] is None:
+        lines.append("lock: no cargo lock file")
+    else:
+        h = lk["holder"]
+        lines.append("lock: " + (f"holder {lane_name(doc, h['owner_cwd'])} {h['age_min']}m" if h else "free")
+                     + (" · waiters " + ", ".join(f"{lane_name(doc, w['owner_cwd'])} {w['age_min']}m" for w in lk["waiters"])
+                        if lk["waiters"] else ""))
+    for p in doc["panes"]:
+        g, s, sg = p["git"], p["screen"], p["suggested"]
+        state = (p.get("headless_state") or "?") if p.get("headless") else ("spinner" if s["spinner"] else "pty")
+        gtxt = (f"{g['branch']}@{g['head']} dirty={g['dirty_count']} untracked={g['untracked_count']}"
+                + (f" ahead={g['ahead']}" if g.get("ahead") else "")) if g.get("available") else "git n/a"
+        lines.append(f"  {str(p['label'])[:14]:14s} {state:9s} idle {int(p.get('idle_for_secs') or 0) // 60:>3}m "
+                     f"same={s['consecutive_same']} {gtxt} nudges30={p['history'].get('nudges_30m', 0)} "
+                     f"→ {sg['category'] or 'SKIP'}{'/' + sg['confidence'] if sg['confidence'] else ''}: {sg['why']}"
+                     f"  [id {p.get('pane_id')}]")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-state-write", action="store_true")
+    ap.add_argument("--min-sample-s", type=int, default=600)
+    ap.add_argument("--from-json", help="fixture file (tests)")
+    a = ap.parse_args()
+    src = Fixture(a.from_json) if a.from_json else Live()
+    doc = build(src, write=not a.no_state_write, min_sample_s=a.min_sample_s)
+    print(json.dumps(doc, ensure_ascii=False) if a.json else render(doc))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

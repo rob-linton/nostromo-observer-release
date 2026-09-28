@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""nostromo-floor-selftest.py — prove nostromo-floor.py computes CLOSE-OR-BLOCK from exit codes.
+"""nostromo-floor-selftest.py — prove nostromo-floor.py computes its verdict from exit codes.
 
-Builds throwaway gate scripts that exit with chosen codes and asserts BOTH directions: the
-floor BLOCKS on a real blocking-gate finding, on a crashed gate and on a missing gate, and it
-does NOT block on VACUOUS (exit 2) or on an info gate's failure. A runner that only ever said
-CLEAR (or only ever said BLOCKED) fails this test.
+Builds throwaway gate scripts that exit with chosen codes and asserts BOTH directions.
+
+Harness v2 semantics (restored with NOSTROMO_FLOOR_BLOCKING=1, the rollback lever — every case
+below that asserts BLOCKED runs in that mode): the floor BLOCKS on a real blocking-gate finding,
+on a crashed gate and on a missing gate, and it does NOT block on VACUOUS (exit 2) or on an info
+gate's failure. A runner that only ever said CLEAR (or only ever said BLOCKED) fails this test.
+
+Harness v3 (the default, operator ruling 2026-09-28 "advisory only"): the same findings are
+reported as ATTENTION, `blocking` is always empty and the runner exits 0 (cases V*). The gates run
+concurrently (case PAR measures wall time) and `--fast` reuses a fresh cached verdict for the two
+slow gates, invalidated by TTL, by a newer input, and by a different gates dir (cases CACHE*).
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -16,6 +23,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 FLOOR = HERE / "nostromo-floor.py"
@@ -24,10 +32,12 @@ ALL = ("controller-clone-fresh", "unmerged-work", "claim-vs-rerun", "deploy-curr
 FAILS = []
 
 
-def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: int = 1, bodies: dict = None):
+def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: int = 1, bodies: dict = None,
+        legacy: bool = True):
     """codes: slug -> exit code (default 0). omit: slugs whose script is not created.
     lines: slug -> stdout the stub prints (default a neutral stub line; may be multi-line).
     history: if a list, receives the parsed floor-history.jsonl rows after `runs` floor runs.
+    legacy: True runs with NOSTROMO_FLOOR_BLOCKING=1 (the v2 semantics these cases pin).
     NOSTROMO_INSTRUMENTS_DIR points the floor's history at the temp dir, never a live one."""
     lines = lines or {}
     with tempfile.TemporaryDirectory() as d:
@@ -42,7 +52,11 @@ def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: in
             else:
                 p.write_text(f"import sys\nprint({text!r})\nsys.exit({rc})\n")
         inst = pathlib.Path(d) / "instruments"
-        env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(inst))
+        env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(inst), NOSTROMO_REPORTS_DIR=str(pathlib.Path(d) / "rep"),
+                   BUILD_TRAIN_DIR=str(pathlib.Path(d) / "train"))
+        env.pop("NOSTROMO_FLOOR_BLOCKING", None)
+        if legacy:
+            env["NOSTROMO_FLOOR_BLOCKING"] = "1"
         for _ in range(runs):
             r = subprocess.run([sys.executable, str(FLOOR), "--json", "--gates-dir", d],
                                capture_output=True, text=True, env=env)
@@ -211,8 +225,130 @@ with tempfile.TemporaryDirectory() as d:
     check("Q: the next run records the new version and does not repeat the change",
           "SERVED VERSION: 2026.09.28.020333" in t2.stdout and "CHANGED" not in t2.stdout)
 
+# ---------------------------------------------------------------- v3 ADVISORY (the default)
+rc, j = run({}, legacy=False)
+check("V1: advisory, all gates 0 -> CLEAR, exit 0, mode advisory",
+      rc == 0 and j["close_or_block"] == "CLEAR" and j["mode"] == "advisory" and j["attention"] == [])
+rc, j = run({"escalation-aging": 1, "claim-vs-rerun": 1}, legacy=False)
+check("V2: advisory, blocking-class findings -> ATTENTION, blocking [], exit 0 (nothing blocks)",
+      rc == 0 and j["close_or_block"] == "ATTENTION" and j["blocking"] == []
+      and "escalation-aging:FAIL" in j["attention"] and "claim-vs-rerun:FAIL" in j["attention"])
+rc, j = run({}, omit=("close-without-fix",), legacy=False)
+check("V3: advisory, a MISSING gate is still reported (GATE-ERROR in attention), exit 0",
+      rc == 0 and "close-without-fix:GATE-ERROR" in j["attention"])
+rc, j = run({"deploy-current": 1}, legacy=False)
+check("V4: advisory, an info gate's failure is reported but never raises ATTENTION",
+      rc == 0 and j["close_or_block"] == "CLEAR" and j["gates"]["deploy-current"]["verdict"] == "FAIL")
+hist = []
+rc, j = run({"escalation-aging": 1}, history=hist, legacy=False)
+check("V5: an advisory history row records mode, attention, run and duration",
+      bool(hist) and hist[-1]["mode"] == "advisory" and hist[-1]["attention"] == ["escalation-aging:FAIL"]
+      and hist[-1]["run"] == "full" and isinstance(hist[-1].get("duration_s"), (int, float)))
+
+
+def _gates_dir(d, codes=None, sleep=0.0):
+    codes = codes or {}
+    for slug in ALL:
+        (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text(
+            f"import sys, time\ntime.sleep({sleep})\nprint('[I0 {slug}] rc={codes.get(slug, 0)}')\n"
+            f"sys.exit({codes.get(slug, 0)})\n")
+
+
+def _floor(d, *extra, env_extra=None):
+    env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "instruments"),
+               NOSTROMO_REPORTS_DIR=str(pathlib.Path(d) / "rep"), BUILD_TRAIN_DIR=str(pathlib.Path(d) / "train"))
+    env.pop("NOSTROMO_FLOOR_BLOCKING", None)
+    env.update(env_extra or {})
+    r = subprocess.run([sys.executable, str(FLOOR), "--json", "--gates-dir", d, *extra],
+                       capture_output=True, text=True, env=env)
+    return r.returncode, json.loads(r.stdout)
+
+
+# PAR: seven gates that each sleep 1.5 s. Run in sequence they need >= 10.5 s; concurrently ~1.5 s.
+with tempfile.TemporaryDirectory() as d:
+    _gates_dir(d, sleep=1.5)
+    t0 = time.monotonic()
+    rc, j = _floor(d)
+    wall = time.monotonic() - t0
+    check(f"PAR: the gates run concurrently (7 x 1.5 s gates finished in {wall:.1f}s, < 6 s)",
+          wall < 6.0 and len(j["gates"]) == 7)
+
+# CACHE: the slow gates' verdict is reused only by --fast, only while fresh, only for the same gates
+# dir, and only when no input changed after it was recorded.
+with tempfile.TemporaryDirectory() as d:
+    rep = pathlib.Path(d) / "rep"; (rep / "instruments").mkdir(parents=True)
+    _gates_dir(d)                                   # claim-vs-rerun passes on the full run
+    rc, j = _floor(d)
+    check("CACHE0: a full run records both slow gates in the cache, uncached",
+          (pathlib.Path(d) / "instruments" / "floor-gate-cache.json").is_file()
+          and not j["gates"]["claim-vs-rerun"]["cached"])
+    _gates_dir(d, codes={"claim-vs-rerun": 1, "close-without-fix": 1})   # the gates would now FAIL
+    rc, j = _floor(d, "--fast")
+    check("CACHE1: --fast reuses the fresh cached PASS (cached true, age_min present)",
+          j["gates"]["claim-vs-rerun"]["rc"] == 0 and j["gates"]["claim-vs-rerun"]["cached"]
+          and "age_min" in j["gates"]["claim-vs-rerun"] and j["gates"]["close-without-fix"]["cached"])
+    rc, j = _floor(d, "--fast")
+    check("CACHE1b: a cache hit does not refresh the cache (the next --fast still reuses the original)",
+          j["gates"]["claim-vs-rerun"]["cached"])
+    rc, j = _floor(d)
+    check("CACHE2: without --fast the gate re-runs (rc 1, uncached) and refreshes the cache",
+          j["gates"]["claim-vs-rerun"]["rc"] == 1 and not j["gates"]["claim-vs-rerun"]["cached"])
+    _gates_dir(d)                                   # gates pass again; cache holds rc 1
+    rc, j = _floor(d, "--fast", env_extra={"NOSTROMO_FLOOR_CACHE_TTL_MIN": "0"})
+    check("CACHE3: TTL 0 disables reuse (the gate re-runs and passes)",
+          j["gates"]["claim-vs-rerun"]["rc"] == 0 and not j["gates"]["claim-vs-rerun"]["cached"])
+    _gates_dir(d, codes={"claim-vs-rerun": 1})
+    time.sleep(1.1)
+    (pathlib.Path(d) / "instruments" / "reruns.jsonl").write_text('{"x":1}\n')   # a new receipt
+    rc, j = _floor(d, "--fast")
+    check("CACHE4: a re-run receipt newer than the cache invalidates it (re-run -> rc 1)",
+          j["gates"]["claim-vs-rerun"]["rc"] == 1 and not j["gates"]["claim-vs-rerun"]["cached"])
+    check("CACHE4b: close-without-fix, whose inputs did not change, is still reused",
+          j["gates"]["close-without-fix"]["cached"])
+    time.sleep(1.1)
+    (rep / "escalations.jsonl").write_text('{"id":"e1","severity":"high"}\n')
+    rc, j = _floor(d, "--fast")
+    check("CACHE5: a newer escalations.jsonl invalidates close-without-fix only",
+          not j["gates"]["close-without-fix"]["cached"] and j["gates"]["claim-vs-rerun"]["cached"])
+    with tempfile.TemporaryDirectory() as d2:
+        _gates_dir(d2, codes={"claim-vs-rerun": 1})
+        env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "instruments"),
+                   NOSTROMO_REPORTS_DIR=str(rep), BUILD_TRAIN_DIR=str(pathlib.Path(d) / "train"))
+        env.pop("NOSTROMO_FLOOR_BLOCKING", None)
+        r = subprocess.run([sys.executable, str(FLOOR), "--json", "--fast", "--gates-dir", d2],
+                           capture_output=True, text=True, env=env)
+        j = json.loads(r.stdout)
+        check("CACHE6: a cache recorded for another gates dir is never reused",
+              not j["gates"]["claim-vs-rerun"]["cached"] and j["gates"]["claim-vs-rerun"]["rc"] == 1)
+
+# HUNG: a gate that hangs AND started a child is cut off at its timeout, reads GATE-ERROR (never a
+# pass), and the whole process group dies with it (a subprocess.run timeout orphans the child).
+with tempfile.TemporaryDirectory() as d:
+    _gates_dir(d)
+    pidf = pathlib.Path(d) / "child.pid"
+    (pathlib.Path(d) / "nostromo-instrument-deploy-current.py").write_text(
+        "import subprocess, time\n"
+        f"c = subprocess.Popen(['sleep', '120'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open({str(pidf)!r}, 'w').write(str(c.pid))\n"
+        "time.sleep(60)\n")
+    t0 = time.monotonic()
+    rc, j = _floor(d, env_extra={"NOSTROMO_FLOOR_GATE_TIMEOUT_S": "2"})
+    wall = time.monotonic() - t0
+    time.sleep(0.3)
+    # Dead = no /proc entry or a zombie (a killed orphan is reparented to PID 1, which may not
+    # reap it in a container; a zombie runs nothing).
+    try:
+        st = pathlib.Path(f"/proc/{int(pidf.read_text())}/status").read_text()
+        child_alive = "\nState:\tZ" not in st
+    except (OSError, ValueError):
+        child_alive = False
+    check(f"HUNG: a hung gate is cut off at its timeout ({wall:.1f}s) and reads GATE-ERROR",
+          wall < 10 and j["gates"]["deploy-current"]["verdict"] == "GATE-ERROR" and rc == 0)
+    check("HUNG: the hung gate's child process was killed with it (no orphan)", not child_alive)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
     sys.exit(1)
-print("SELFTEST PASSED: CLOSE-OR-BLOCK is computed from exit codes in both directions")
+print("SELFTEST PASSED: the floor verdict is computed from exit codes in both directions, in both "
+      "modes (v3 advisory default, v2 blocking via NOSTROMO_FLOOR_BLOCKING=1); gates run concurrently; "
+      "the slow-gate cache reuses only fresh, same-dir, input-unchanged verdicts")

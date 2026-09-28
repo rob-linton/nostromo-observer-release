@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Self-test for bin/nostromo-loop-stats.py on a fixture reports dir and two throwaway git repos.
+
+Pins each measurement against a known answer: ticks are grouped by gaps (and a 90-minute hole is a
+dead window); the no-op share; an identical nudge sent three times is listed and a varied one is not;
+an unchanged screen with no action for four ticks is a possible missed hang, while the same streak
+categorized busy_stuck is not; escalations split by class with closes counted separately; backlog
+opened/closed/open-now; panel fires and tokens; floor median/p90/flagged share; and the effort split
+(panel-driven / promotion / other harness commits against execution-repo commits, and the share).
+An empty decision log exits 2 (VACUOUS), never a clean report.
+Run: python3 bin/nostromo-loop-stats-selftest.py   (exit 0 = all pass)
+"""
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import datetime
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+TOOL = pathlib.Path(__file__).resolve().with_name("nostromo-loop-stats.py")
+FAILS = []
+
+
+def check(name, cond):
+    print(("PASS " if cond else "FAIL ") + name)
+    if not cond:
+        FAILS.append(name)
+
+
+D = pathlib.Path(tempfile.mkdtemp(prefix="loopstats-selftest-"))
+R = D / "rep"
+(R / "instruments").mkdir(parents=True)
+NOW = datetime.datetime.now().astimezone().replace(microsecond=0)
+ago = lambda m: (NOW - datetime.timedelta(minutes=m)).isoformat()  # noqa: E731
+
+
+def jl(path, rows):
+    pathlib.Path(path).write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+# Ticks at 300,285,270,255 min ago, then a 90-min hole, then 165,150,135,120,105,90 — ten ticks.
+tick_ages = [300, 285, 270, 255, 165, 150, 135, 120, 105, 90]
+rows = []
+for i, age in enumerate(tick_ages):
+    # w1: the same nudge on the first three ticks, then idle rows
+    rows.append({"ts": ago(age), "pane_id": "p1", "label": "w1", "category": "idle_prompt",
+                 "action": "send_input" if i < 3 else "none",
+                 "payload": "[orchestrator] continue with S3.2" if i < 3 else "", "screen_hash": f"h1-{i}"})
+    # w2: an identical screen, no action, categorized busy_progressing on every tick -> missed hang
+    rows.append({"ts": ago(age), "pane_id": "p2", "label": "w2", "category": "busy_progressing",
+                 "action": "none", "screen_hash": "same2"})
+    # w3: identical screen but correctly busy_stuck -> NOT a missed hang
+    rows.append({"ts": ago(age), "pane_id": "p3", "label": "w3", "category": "busy_stuck",
+                 "action": "none", "screen_hash": "same3"})
+    # w4: three nudges with different payloads -> not a repeated nudge
+    rows.append({"ts": ago(age), "pane_id": "p4", "label": "w4", "category": "idle_prompt",
+                 "action": "send_input" if i < 3 else "none", "payload": f"[orchestrator] step {i}" if i < 3 else "",
+                 "screen_hash": f"h4-{i}"})
+old = [{"ts": ago(60 * 30), "pane_id": "p1", "label": "w1", "category": "error", "action": "none"}]
+jl(R / f"orchestrator-{NOW.strftime('%Y-%m-%d')}.jsonl", rows)
+jl(R / "orchestrator-2020-01-01.jsonl", old)          # outside the window
+jl(R / "escalations.jsonl", [
+    {"ts": ago(200), "id": "e1", "class": "delivery", "severity": "high"},
+    {"ts": ago(190), "id": "e2", "class": "harness", "severity": "minor"},
+    {"ts": ago(180), "id": "e3", "severity": "critical"},
+    {"ts": ago(100), "id": "e2", "class": "harness", "state": "stood_down", "resolution": "decision"},
+    {"ts": ago(60 * 40), "id": "e0", "class": "delivery", "severity": "high"}])
+jl(R / "harness-backlog.jsonl", [
+    {"ts": ago(60 * 40), "type": "item", "id": "b0"},
+    {"ts": ago(200), "type": "item", "id": "b1"}, {"ts": ago(150), "type": "item", "id": "b2"},
+    {"ts": ago(120), "type": "close", "id": "b1", "state": "done"}])
+jl(R / "adversarial-cost.jsonl", [{"ts": ago(240), "tokens": 1200000, "phase": "deep"},
+                                  {"ts": ago(60 * 40), "tokens": 900000, "phase": "deep"}])
+jl(R / "instruments" / "floor-history.jsonl",
+   [{"ts": ago(290 - 15 * k), "duration_s": d, "close_or_block": c, "run": "fast"}
+    for k, (d, c) in enumerate([(2.0, "CLEAR"), (3.0, "ATTENTION"), (4.0, "CLEAR"), (40.0, "CLEAR")])])
+
+
+def git(repo, *args, env=None):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env)
+
+
+def mkrepo(name, commits):
+    repo = D / name
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "t@t")
+    git(repo, "config", "user.name", "t")
+    git(repo, "remote", "add", "origin", f"https://example.invalid/{name}.git")
+    for i, (msg, fname) in enumerate(commits):
+        (repo / fname).parent.mkdir(parents=True, exist_ok=True)
+        (repo / fname).write_text(f"{i}\n")
+        git(repo, "add", fname)
+        stamp = ago(200 - i)
+        env = dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+        git(repo, "commit", "-q", "-m", msg, env=env)
+    return repo
+
+
+harness = mkrepo("obs", [("fix(floor): close panel3da2:C0 finding", "bin/a.py"),
+                         ("docs: tighten rule", "CLAUDE.md"),
+                         ("docs(claude-md): promote the lock lesson", "CLAUDE.md"),
+                         ("fix(tick): reap on timeout", "bin/b.py"),
+                         ("fix: escalation tick-1215:lane-dead", "bin/c.py")])
+product = mkrepo("sd", [(f"feat: S{i}", f"src/f{i}.rs") for i in range(15)])
+ENV = dict(os.environ, NOSTROMO_REPORTS_DIR=str(R), NOSTROMO_INSTRUMENTS_DIR=str(R / "instruments"),
+           NOSTROMO_OBSERVER_REPO=str(harness))
+
+
+def stats(*args, env=ENV):
+    r = subprocess.run([sys.executable, "-B", str(TOOL), "--json", "--hours", "6", *args],
+                       capture_output=True, text=True, env=env)
+    return r.returncode, json.loads(r.stdout)
+
+
+rc, j = stats("--exec-clone", str(product))
+c = j["cadence"]
+check("exit 0 with rows", rc == 0 and j["vacuous"] is False)
+check("ten ticks grouped by gap, 40 rows, 4 per tick", c["ticks"] == 10 and c["rows"] == 40 and c["rows_per_tick"] == 4.0)
+check("dead windows: 60 min before the first tick, the 90-min hole, and 90 min since the last tick (loop not ticking now)",
+      sorted(d["minutes"] for d in c["dead_windows"]) == [60, 90, 90])
+check("rows older than the window are ignored", "error" not in j["categories"]["mix"])
+check("no-op share = 34 of 40", j["categories"]["noop_share"] == round(34 / 40, 2))
+rn = j["repeated_nudges"]
+check("an identical nudge sent 3x to w1 is listed; w4's varied nudges are not",
+      len(rn) == 1 and rn[0]["pane"] == "w1" and rn[0]["count"] == 3)
+mh = {h["pane"]: h for h in j["missed_hangs"]}
+check("w2: identical screen, no action, busy_progressing for 10 ticks -> possible missed hang",
+      "w2" in mh and mh["w2"]["ticks"] == 10)
+check("w3: the same streak categorized busy_stuck is NOT a missed hang", "w3" not in mh)
+check("w1/w4 (changing screens) are not missed hangs", "w1" not in mh and "w4" not in mh)
+e = j["escalations"]
+check("escalations: filed by class incl. unclassed, a close counted separately, old rows ignored",
+      e["filed"] == {"delivery": 1, "harness": 1, "unclassed": 1} and e["closed"] == {"harness": 1}
+      and e["filed_by_severity"] == {"high": 1, "minor": 1, "critical": 1})
+b = j["backlog"]
+check("backlog: 2 opened and 1 closed in the window, 2 open now (b0 from earlier + b2)",
+      b["opened"] == 2 and b["closed"] == 1 and b["open_now"] == 2)
+check("panel: one fire in the window with its tokens", j["panel"]["fires"] == 1 and j["panel"]["tokens"] == 1200000)
+f = j["floor"]
+check("floor: 4 runs, median 3.5s, p90 40s, flagged 0.25", f["runs"] == 4 and f["median_s"] == 3.5
+      and f["p90_s"] == 40.0 and f["flagged_share"] == 0.25)
+ef = j["effort"]
+check("effort: harness commits split panel-driven 2 / promotion 2 / other 1",
+      ef["harness"] == {"commits": 5, "panel_driven": 2, "promotion": 2, "other": 1})
+check("effort: 15 product commits and harness_share 5/20 = 0.25",
+      ef["product"]["commits"] == 15 and ef["harness_share"] == 0.25)
+rc, j2 = stats("--exec-clone", str(harness))
+check("an execution clone that IS the harness repo is not counted as product",
+      j2["effort"]["product"] is None and any("no execution clone" in n for n in j2["effort"]["notes"]))
+txt = subprocess.run([sys.executable, "-B", str(TOOL), "--hours", "6", "--exec-clone", str(product)],
+                     capture_output=True, text=True, env=ENV).stdout
+check("the text view carries the share and the missed hang",
+      "harness_share 0.25" in txt and "w2 10 ticks as busy_progressing" in txt)
+check("loop-stats.json is written", (R / "loop-stats.json").is_file())
+E = D / "empty"
+E.mkdir()
+rc, j3 = stats("--no-git", env=dict(ENV, NOSTROMO_REPORTS_DIR=str(E), NOSTROMO_INSTRUMENTS_DIR=str(E)))
+check("an empty decision log exits 2 (VACUOUS), never a clean report", rc == 2 and j3["vacuous"] is True)
+
+print()
+if FAILS:
+    print(f"SELFTEST FAILED: {len(FAILS)} case(s)")
+    sys.exit(1)
+print("SELFTEST PASSED: loop cadence, no-ops, repeated nudges, missed hangs, escalations, backlog, panel, floor, effort split")
