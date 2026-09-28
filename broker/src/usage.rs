@@ -1101,10 +1101,26 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 ///    account is at/over the threshold the most-empty one below 100% is taken,
 ///    because any live login beats a dead one.
 ///
+/// **5-hour headroom outranks weekly headroom** (escalation
+/// tick2252:failover-picked-89pct-account). "Most empty" is the MAX of the 5h
+/// and weekly utilizations, so an account at 0% 5h / 82% weekly scores 82 and
+/// loses to any account whose 5h is anywhere below 82, however close to the cap.
+/// On 2026-09-28 12:37Z the fleet was moved onto account07@example.com (78% 5h
+/// / 63% weekly at 12:29, 89% 5h five minutes after the swap) instead of
+/// account06@example.com (0% 5h / 82% weekly), and the 900 s cooldown then held it
+/// there at 89-94% for 18 minutes. So in BOTH priorities a candidate whose 5h
+/// window is within [`FIVE_HOUR_HEADROOM_MARGIN_PCT`] of the threshold is chosen
+/// only when no candidate with real 5h headroom exists; among candidates on the
+/// same side of that line the old ordering (weekly headroom included) stands.
+/// When every candidate is near its 5h cap, the relieve still happens (the
+/// pre-fix behaviour): the active account is already at/over the threshold, and
+/// a candidate below it has strictly more runway than staying put.
+///
 /// Across BOTH priorities, an account whose email is in `prefer_last_emails` is
 /// deprioritised: it is compared as a primary sort key so a non-preferred-last
 /// account always wins when one is eligible, and such an account is picked only
-/// as a last resort (see `UsageConfig::prefer_last_emails`).
+/// as a last resort (see `UsageConfig::prefer_last_emails`). The 5h-headroom
+/// test is the next key, so it orders accounts within each of those two groups.
 fn select_swap_target<'a>(
     results: &'a [AccountUsage],
     active_key: &str,
@@ -1118,11 +1134,15 @@ fn select_swap_target<'a>(
 
     // 1. Prime any freshly-reset (0% weekly) account, regardless of the active
     //    account's utilization. Non-prefer-last accounts win over prefer-last
-    //    ones; within a tier, most 5h headroom wins.
+    //    ones; within a tier, most 5h headroom wins. A 0%-weekly account whose
+    //    5h window is near the cap is not primed while the active account is
+    //    healthy (it would be swapped straight off again); it can still be a
+    //    relieve target below.
     if let Some(t) = results
         .iter()
         .filter(eligible)
         .filter(|u| u.seven_day.utilization <= 0.0)
+        .filter(|u| !near_five_hour_cap(u, threshold))
         .min_by(|a, b| {
             is_prefer_last(a, prefer_last_emails)
                 .cmp(&is_prefer_last(b, prefer_last_emails))
@@ -1150,24 +1170,60 @@ fn select_swap_target<'a>(
     if !active_dead && active_util < threshold {
         return None;
     }
-    let below = pick_most_empty(results, &eligible, windows, prefer_last_emails, threshold);
+    let below = pick_most_empty(
+        results,
+        &eligible,
+        windows,
+        prefer_last_emails,
+        threshold,
+        threshold,
+    );
     if below.is_some() || !active_dead {
         return below;
     }
     // Dead active login and every eligible reserve is at/over the threshold: any
     // live login beats a dead one (operator 2026-09-24: include accounts even if
     // they are over 90%). Only a fully capped (100%) reserve is skipped.
-    pick_most_empty(results, &eligible, windows, prefer_last_emails, 100.0)
+    pick_most_empty(
+        results,
+        &eligible,
+        windows,
+        prefer_last_emails,
+        100.0,
+        threshold,
+    )
+}
+
+/// How far below the swap threshold a candidate's 5-HOUR utilization must be
+/// for it to count as having real 5h headroom (percentage points). With the
+/// default 90% threshold, a candidate at 75% or more is "near its 5h cap".
+///
+/// Sized from the 2026-09-28 burn: the fleet moved an active account's 5h
+/// window by roughly 0.4-0.65 points a minute (account_org.aus 76% -> 85% -> 90%
+/// from 12:15Z to 12:37Z; account_beta 89% -> 94% from 12:42Z to 12:54Z), about
+/// 6-10 points across one 900 s swap cooldown. A 15-point
+/// margin keeps a new target below the threshold for the whole cooldown with
+/// room to spare, so the fleet can move again when the cooldown ends rather
+/// than sitting on a capped account.
+const FIVE_HOUR_HEADROOM_MARGIN_PCT: f64 = 15.0;
+
+/// Whether `u`'s 5h window is at, over or within
+/// [`FIVE_HOUR_HEADROOM_MARGIN_PCT`] of `threshold`.
+fn near_five_hour_cap(u: &AccountUsage, threshold: f64) -> bool {
+    u.five_hour.utilization >= threshold - FIVE_HOUR_HEADROOM_MARGIN_PCT
 }
 
 /// The most-empty account among `results` that passes `eligible` and sits below
-/// `ceiling`; non-prefer-last accounts win over prefer-last ones.
+/// `ceiling`. Sort keys, in order: non-prefer-last before prefer-last; an
+/// account with real 5h headroom (see [`near_five_hour_cap`], judged against
+/// `threshold`) before one near its 5h cap; then the lowest max utilization.
 fn pick_most_empty<'a>(
     results: &'a [AccountUsage],
     eligible: &dyn Fn(&&AccountUsage) -> bool,
     windows: &[String],
     prefer_last_emails: &[String],
     ceiling: f64,
+    threshold: f64,
 ) -> Option<&'a AccountUsage> {
     results
         .iter()
@@ -1176,6 +1232,9 @@ fn pick_most_empty<'a>(
         .min_by(|a, b| {
             is_prefer_last(a, prefer_last_emails)
                 .cmp(&is_prefer_last(b, prefer_last_emails))
+                .then_with(|| {
+                    near_five_hour_cap(a, threshold).cmp(&near_five_hour_cap(b, threshold))
+                })
                 .then_with(|| {
                     max_util_over_windows(a, windows)
                         .partial_cmp(&max_util_over_windows(b, windows))
@@ -1930,6 +1989,145 @@ mod tests {
             t2.account_key, "personal",
             "prefer-last chosen only as a last resort"
         );
+    }
+
+    /// tick2252:failover-picked-89pct-account. The 2026-09-28 12:37Z shape:
+    /// active account_org.aus at 90% 5h; account07@example.com near its 5h cap
+    /// (78% at 12:29, 89% by 12:42); account06@example.com at 0% 5h / 82%
+    /// weekly; account03@example.com at 0% 5h / 91% weekly. The account with
+    /// 5h headroom must win for every near-cap 5h value the account_beta account
+    /// could have held at 12:37, including the 89% reported afterwards.
+    #[test]
+    fn relieve_prefers_5h_headroom_over_weekly_headroom_2237_case() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        for account_beta_5h in [75.0, 78.0, 80.0, 81.0, 82.0, 85.0, 89.0] {
+            let results = vec![
+                mk_acct("account_org.aus", 90.0, 55.0, true, UsageState::Fresh, true),
+                mk_acct("account_beta", account_beta_5h, 64.0, false, UsageState::Fresh, true),
+                mk_acct("account_gamma", 0.0, 82.0, false, UsageState::Fresh, true),
+                mk_acct("account_delta", 0.0, 91.0, false, UsageState::Fresh, true),
+            ];
+            let t = select_swap_target(&results, "account_org.aus", 90.0, &w, &[]).unwrap();
+            assert_eq!(
+                t.account_key, "account_gamma",
+                "account_beta at {account_beta_5h}% 5h must lose to account_gamma at 0% 5h / 82% weekly"
+            );
+        }
+    }
+
+    #[test]
+    fn near_5h_cap_loses_even_with_far_better_weekly_headroom() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 93.0, 40.0, true, UsageState::Fresh, true),
+            mk_acct("near", 76.0, 10.0, false, UsageState::Fresh, true),
+            mk_acct("roomy", 10.0, 85.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "roomy");
+    }
+
+    #[test]
+    fn weekly_headroom_still_orders_candidates_that_all_have_5h_headroom() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 93.0, 40.0, true, UsageState::Fresh, true),
+            mk_acct("a", 70.0, 30.0, false, UsageState::Fresh, true),
+            mk_acct("b", 0.0, 85.0, false, UsageState::Fresh, true),
+        ];
+        // Both have real 5h headroom (< 75): the old most-empty rule stands,
+        // max(70,30)=70 beats max(0,85)=85.
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "a");
+    }
+
+    #[test]
+    fn five_hour_headroom_boundary_is_threshold_minus_margin() {
+        let a = mk_acct("a", 74.9, 0.0, false, UsageState::Fresh, true);
+        let b = mk_acct("b", 75.0, 0.0, false, UsageState::Fresh, true);
+        assert!(!near_five_hour_cap(&a, 90.0));
+        assert!(near_five_hour_cap(&b, 90.0));
+        // The margin follows a configured threshold.
+        let c = mk_acct("c", 64.9, 0.0, false, UsageState::Fresh, true);
+        let d = mk_acct("d", 65.0, 0.0, false, UsageState::Fresh, true);
+        assert!(!near_five_hour_cap(&c, 80.0));
+        assert!(near_five_hour_cap(&d, 80.0));
+    }
+
+    /// Every candidate near its 5h cap: keep the pre-fix behaviour and relieve
+    /// to the most-empty one below the threshold. The active account is
+    /// already at/over the threshold, so any candidate below it has more
+    /// runway than staying put.
+    #[test]
+    fn all_candidates_near_5h_cap_still_relieve_to_the_most_empty() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 92.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("a", 85.0, 40.0, false, UsageState::Fresh, true),
+            mk_acct("b", 80.0, 70.0, false, UsageState::Fresh, true),
+            // Over the threshold on the weekly: still never a target.
+            mk_acct("c", 0.0, 95.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "b");
+    }
+
+    /// The headroom preference never resurrects an unusable account: a 0% 5h
+    /// account that is Stale, errored, logged out, disabled or lent (no
+    /// refresh token) is still skipped, and the near-cap fresh one is taken.
+    #[test]
+    fn headroom_preference_keeps_unusable_candidates_excluded() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 91.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("near", 85.0, 60.0, false, UsageState::Fresh, true),
+            mk_acct("stale", 0.0, 10.0, false, UsageState::Stale, true),
+            mk_acct("errored", 0.0, 10.0, false, UsageState::Error, true),
+            mk_acct("dead", 0.0, 10.0, false, UsageState::NeedsLogin, true),
+            mk_acct("off", 0.0, 10.0, false, UsageState::Fresh, false),
+            mk_acct("lent", 0.0, 10.0, false, UsageState::Fresh, true),
+        ];
+        let own = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a", "refreshToken": "r"}),
+            ..Default::default()
+        };
+        let lent = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a"}),
+            ..Default::default()
+        };
+        let mut vault = BTreeMap::new();
+        for k in ["active", "near", "stale", "errored", "dead", "off"] {
+            vault.insert(k.to_string(), own.clone());
+        }
+        vault.insert("lent".to_string(), lent);
+        let c = auto_swap_candidates(&results, "active", &refresh_capable_keys(&vault));
+        let t = select_swap_target(&c, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "near");
+    }
+
+    #[test]
+    fn prime_skips_a_zero_weekly_account_near_its_5h_cap() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
+            mk_acct("fresh_near", 80.0, 0.0, false, UsageState::Fresh, true),
+        ];
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+    }
+
+    /// Order of keys: the operator's prefer-last list first, then 5h headroom.
+    #[test]
+    fn prefer_last_still_outranks_5h_headroom() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let prefer = vec!["personal@example.com".to_string()];
+        let mut results = vec![
+            mk_acct("active", 92.0, 50.0, true, UsageState::Fresh, true),
+            mk_acct("personal", 0.0, 5.0, false, UsageState::Fresh, true),
+            mk_acct("near", 80.0, 40.0, false, UsageState::Fresh, true),
+        ];
+        results[1].email = Some("personal@example.com".into());
+        let t = select_swap_target(&results, "active", 90.0, &w, &prefer).unwrap();
+        assert_eq!(t.account_key, "near");
     }
 
     #[test]
