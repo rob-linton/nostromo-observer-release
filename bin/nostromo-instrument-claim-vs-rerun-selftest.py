@@ -703,6 +703,21 @@ with tempfile.TemporaryDirectory() as _d:
            _json.loads(_log.read_text().splitlines()[-1]).get("written_by")),
           (True, "bin/nostromo-rerun-receipt.sh"))
 
+# The wrapper accepts a claimed PIPELINE run as a shell -c script (Phase 0 option A review re-runs),
+# and still refuses a claimed command that only sits inside a quoted string (panel5771:C2).
+with tempfile.TemporaryDirectory() as _d:
+    _sp.run(["git", "init", "-q", _d], check=True)
+    _log = pathlib.Path(_d) / "r.jsonl"
+    (pathlib.Path(_d) / "v.txt").write_text("X VERDICT=PASS\n")
+    _pipe = "set -o pipefail; cat v.txt | grep 'X VERDICT=PASS'"
+    def _run(script):
+        return _sp.run(["bash", str(_WRAPPER), "--claim-ref", "7501", "--by", "xo", "--claimed-by", "lane",
+                        "--claimed-cmd", _pipe, "--tree", _d, "--log", str(_log), "--", "bash", "-c", script],
+                       capture_output=True, text=True).returncode
+    check("PIPE-WORDS a claimed pipeline run as the bash -c script is accepted and passes (rc 0)", _run(_pipe), 0)
+    check("PIPE-WORDS-RED the same pipeline only inside a quoted echo is still refused (rc 2)",
+          _run("echo \"" + _pipe + "\""), 2)
+
 # OD-61 — a read of GitHub's own CI record (bin/nostromo-main-ci-at.py, `gh pr checks`) corroborates a
 # claim ABOUT ci ("main CI green") and nothing else.
 _CIA = "python3 bin/nostromo-main-ci-at.py ExampleOrg/sampleproject 2026-09-25T17:18:49Z"

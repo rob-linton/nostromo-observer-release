@@ -401,6 +401,10 @@ try:
     want = shlex.split(claimed)
 except ValueError:
     want = claimed.split()
+# The script words below drop trailing shell punctuation (`|`, `;`, `&&`); normalise the claimed
+# words the same way, or a claimed pipeline (`set -o pipefail; claude -p ... | grep ...`) can never
+# match its own run. Quoted strings stay one word on both sides, so panel5771:C2 still holds.
+want = [w.rstrip(";&|)") for w in want if w.rstrip(";&|)")]
 shells = {"bash", "sh", "zsh", "dash"}
 words, seen_shell, prev = [], False, ""
 for a in argv:
