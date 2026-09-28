@@ -1178,6 +1178,12 @@ def analyze(path: pathlib.Path):
             and not (f["ts"] is not None and g["ts"] is not None and g["ts"] < f["ts"])
             and _same_escalation(f, g)
             and not is_closure_row(g)
+            # A later instance that is itself CLOSED is not a later OPEN instance
+            # (panel3a3d:C0): a re-file of a critical at a lower severity, closed by a
+            # stand-down that is legal only for the lower tier, used to absorb the critical
+            # row here, so the critical left the gate with no honoured close of its own.
+            and not resolved_by_standdown(g)
+            and resolution_of(g) is None
         ]
         if later_same:
             n_superseded += 1
@@ -1211,7 +1217,9 @@ def analyze(path: pathlib.Path):
                 _first = max(_kin, key=lambda g: g["age_h"])
                 if age_h is None or _first["age_h"] > age_h:
                     age_h, opened = _first["age_h"], _first
-        thr_h = _sev_threshold(f["row"], hours)
+        # The STRICTEST severity in the open streak sets the threshold (panel3a3d:C0): reading
+        # it from the newest row let a critical re-filed as 'minor' age at 8 h instead of 1 h.
+        thr_h = min(_sev_threshold(g["row"], hours) for g in streak)
         if age_h is not None and age_h <= thr_h:
             n_open_young += 1
             continue

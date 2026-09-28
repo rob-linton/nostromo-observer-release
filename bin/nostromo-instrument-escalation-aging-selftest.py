@@ -710,6 +710,21 @@ with tempfile.TemporaryDirectory() as d:
     check("U1: close CLI lets a superseded close name an escalation filed with state: open",
           r.returncode == 0 and '"closes"' in pu.read_text())
 
+# panel3a3d:C0 - a critical must not leave the gate through a lower-severity re-file.
+rc, aged = run([esc_at("outage", 3, severity="critical", id="lh-crit"),
+                esc_at("outage", 0.5, severity="minor", id="lh-crit"),
+                c5_close("lh-crit", WHY40, "stood_down", hours_ago=0.2)], legacy=False)
+check("C3A-RED: a critical re-filed as minor and then stood down still ages (rc=1)",
+      "lh-crit" in aged and rc == 1)
+rc, aged = run([esc_at("outage", 3, severity="critical", id="lh-thr"),
+                esc_at("outage", 0.3, severity="minor", id="lh-thr")], legacy=False)
+check("C3A-RED-2: a critical streak re-filed as minor ages at the critical threshold (rc=1)",
+      "lh-thr" in aged and rc == 1)
+rc, aged = run([esc_at("outage", 3, severity="minor", id="lh-minor"),
+                esc_at("outage", 0.3, severity="minor", id="lh-minor")], legacy=False)
+check("C3A-CONTROL: a minor streak 3 h old is still young at the minor threshold (rc=0)",
+      "lh-minor" not in aged and rc == 0)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
