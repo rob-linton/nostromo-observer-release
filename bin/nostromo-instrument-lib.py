@@ -270,7 +270,10 @@ _PLAN_TEXT: dict = {}
 _OD_DEF_RE = r"^[ \t]*[-*][ \t]*(?:\*\*)?{od}(?![0-9])"
 
 
-def od_verified(text: str, names=None) -> tuple:
+CRITICAL_DOWNGRADE_RE = r"\bdowngrad"
+
+
+def od_verified(text: str, names=None, require=None) -> tuple:
     """-> (True, "OD-<n>") when `text` cites an operator-decision id that MASTER_PLAN.md DEFINES
     as an open question, else (False, why). The ONE check for operator authority a close may lean
     on (adversary panel wf_8b4b380d-fc0 C5b): "operator ruled" is a sentence anyone can type; an
@@ -282,7 +285,11 @@ def od_verified(text: str, names=None) -> tuple:
     plan, so a close could cite a closed OD or one that has nothing to do with the escalation. Now
     the OD must have its own definition line (a list item starting `OD-<n>`, bold or not), that line must not be marked
     [CLOSED …], and when `names` (the escalation's id(s)) is given the definition line must name
-    one of them: the plan has to say which decision the escalation is waiting on."""
+    one of them: the plan has to say which decision the escalation is waiting on.
+
+    `require` (a regex) additionally demands that the definition line carry a specific ruling.
+    CRITICAL_DOWNGRADE_RE uses it: an operator ruling that downgrades named critical escalations
+    (OD-17, 2026-09-28) is the one way a critical may be stood down."""
     ods = list(dict.fromkeys(m.upper() for m in _OD_RE.findall(str(text or ""))))
     plan = master_plan_path()
     if not ods:
@@ -310,6 +317,9 @@ def od_verified(text: str, names=None) -> tuple:
         if want and not any(re.search(r"(?<![A-Za-z0-9_:-])" + re.escape(n) + r"(?![A-Za-z0-9_-])",
                                       line, re.I) for n in want):
             why.append(f"{od}'s line does not name {', '.join(want)}")
+            continue
+        if require and not re.search(require, line, re.I):
+            why.append(f"{od}'s line does not carry the required ruling ({require})")
             continue
         return True, od
     return False, f"cites {', '.join(ods)}, but " + "; ".join(why)
