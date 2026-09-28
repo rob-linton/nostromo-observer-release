@@ -181,6 +181,11 @@ def strip_heredocs(cmd: str) -> str:
     return "\n".join(out)
 
 
+# Shell keywords that can precede a simple command inside if/while/until/for/case blocks, and a
+# case-arm pattern such as `x)` or `*)`. `!` negates a pipeline.
+_LEAD = re.compile(r"^(?:(?:then|do|else|elif|if|while|until|time|!)(?=\s|$)\s*|case\s+\S+\s+in(?=\s|$)\s*|[^\s()]+\)\s+)")
+
+
 def segments(cmd: str) -> list:
     """Split a command line into simple commands at ; & | and newlines, but never inside quotes or a
     $(...) substitution, so quoted prose (a commit -m message) stays one argument of its command."""
@@ -227,6 +232,14 @@ def problem_in(cmd: str) -> str:
     anc = None
     for seg in segments(strip_heredocs(cmd)):
         seg = seg.strip().lstrip("({").strip()
+        # A kill inside a compound command starts its segment with a shell keyword (`then kill $P`,
+        # `do kill $p`, `if kill $p`) or a case pattern (`x) kill $p`). Strip those so the command
+        # itself is judged (panel4ef5:K0: `for p in $(pgrep -x systemd); do kill $p; done` passed).
+        while True:
+            m = _LEAD.match(seg)
+            if not m:
+                break
+            seg = seg[m.end():].lstrip("({").strip()
         if not seg:
             continue
         try:

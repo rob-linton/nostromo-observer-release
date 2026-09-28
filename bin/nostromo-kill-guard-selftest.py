@@ -47,6 +47,13 @@ def main():
         ("computed kill on its own line", "cd /tmp\nkill -TERM $P"),
         ("computed kill after a heredoc", "cat > /tmp/zz <<'EOF'\nhello\nEOF\nkill $P"),
         ("quoted computed PID", 'kill -TERM "$P"'),
+        ("computed kill in a for/do loop (panel4ef5:K0)", "for p in $(pgrep -x systemd); do kill $p; done"),
+        ("computed kill after then (panel4ef5:K0)", "T=4381; if true; then kill $T; fi"),
+        ("computed kill in an if condition", "if kill $P; then echo ok; fi"),
+        ("computed kill after else", "if false; then :; else kill -KILL $T; fi"),
+        ("computed kill in a while loop", "while read p; do kill -TERM $p; done < /tmp/zz"),
+        ("computed kill in a case arm", "case $x in y) kill $P;; esac"),
+        ("the 20:41 crew command shape", "T=2310213; if [ \"$id\" = ok ]; then kill -KILL $T && echo sent; fi"),
     ]
     if sysd:
         red.append(("the user systemd manager by number", f"kill {sysd}"))
@@ -63,6 +70,8 @@ def main():
         ("grep for the word", "grep -n kill notes.txt"),
         ("pkill of nothing", "pkill -f zz-no-such-process-zz"),
         ("job spec", "kill %1"),
+        ("literal PID inside an if block", "if true; then kill 999997; fi"),
+        ("keyword-named word that is not a kill", "echo done; echo then"),
         ("heredoc prose naming the refused forms",
          "python3 - <<'PY'\nnote = 'xargs kill and kill $P are refused'\nPY"),
         ("heredoc with a line that starts with kill",
