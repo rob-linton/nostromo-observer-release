@@ -17,7 +17,7 @@ reasons are in [loop-rationale.md](loop-rationale.md).
 | Green-claim corroboration | Only an XO re-run receipt | Also a green build train at the PR's head sha |
 | Adversary panel | Fired from /tick and /super-tick; "no issues = failed audit"; all findings → escalations | /super-tick only; clean result allowed; delivery lenses by default (`mode: "harness"` for the harness); findings classed and routed |
 | /tick housekeeping | ~10 tool calls | `bin/nostromo-tick-prelude.py` (one call) + `bin/nostromo-tick-snapshot.py` |
-| Loop files | tick.md 104 KB, super-tick.md 79 KB | 32 KB and 22 KB |
+| Loop files | tick.md 104 KB, super-tick.md 79 KB | 18 KB and 22 KB; doctrine CLAUDE.md already states is not repeated, and rules for rare situations moved to [tick-reference.md](tick-reference.md) |
 | CLAUDE.md promotions | Hourly, new bullets, crew dispatched to land them | Daily batch merged into existing bullets (net growth ≤ 0); a proposal file during a plan |
 | Loop measurement | Model read 24 h of log by hand | `bin/nostromo-loop-stats.py`, including the harness/product commit split |
 
