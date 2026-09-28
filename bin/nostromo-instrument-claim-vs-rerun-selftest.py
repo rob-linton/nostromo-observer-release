@@ -1534,9 +1534,9 @@ try:
           getattr(m, "_entry_matches", lambda *a: True)(
               {"claim": {"refs": ["7936"], "claim_ts": "None", "phrase": "p"}},
               {"refs": ["7936"], "ts": None, "phrase": "p"}), False)
-    # ---- The COMMITTED list: exactly one entry, OD-69 for #7901, with the values of the live finding and receipt.
-    # The expected literals are typed here from the live data (claim-vs-rerun.json + reruns.jsonl, 2026-09-29), an
-    # oracle the file itself does not maintain.
+    # ---- The COMMITTED list: exactly two entries, OD-69 for #7901 and OD-71 for #7806, with the values of the live
+    # findings and receipts. The expected literals are typed here from the live data (claim-vs-rerun.json +
+    # reruns.jsonl: OD-69 on 2026-09-29 00:4x, OD-71 on 2026-09-29 01:5x), an oracle the file itself does not maintain.
     _live = pathlib.Path(__file__).resolve().with_name("nostromo-operator-rulings.json")
     try:
         _doc = _json.loads(_live.read_text())
@@ -1544,14 +1544,21 @@ try:
         _doc = {}
     _rl = _doc.get("rulings") if isinstance(_doc, dict) else None
     _got = None
-    if isinstance(_rl, list) and len(_rl) == 1 and isinstance(_rl[0], dict):
-        _e0 = _rl[0]
-        _got = (_e0.get("od"), sorted((_e0.get("claim") or {}).get("refs") or []), (_e0.get("claim") or {}).get("claim_ts"),
-                (_e0.get("claim") or {}).get("phrase"), _e0.get("covers_kinds"),
-                [(x.get("ts"), x.get("claimed_cmd"), x.get("head_sha")) for x in _e0.get("evidence") or []])
-    check("OD69-LIVE-ENTRY the committed list holds exactly OD-69 for #7901 on the 21:06:12 receipt", _got,
-          ("OD-69", ["7901", "bb0985fe65b28942e84ee7706aafc2244a53948a"], "2026-09-23T12:11:04Z",
-           "plan-check verdict=pass", ["test"], [("2026-09-28T21:06:12+10:00", "check-gv0-classify.sh", "3b90f22ab")]))
+    if isinstance(_rl, list) and all(isinstance(_e0, dict) for _e0 in _rl):
+        _got = [(_e0.get("od"), sorted((_e0.get("claim") or {}).get("refs") or []),
+                 (_e0.get("claim") or {}).get("claim_ts"), (_e0.get("claim") or {}).get("phrase"),
+                 _e0.get("covers_kinds"),
+                 [(x.get("ts"), x.get("claimed_cmd"), x.get("head_sha")) for x in _e0.get("evidence") or []],
+                 _e0.get("label"))
+                for _e0 in _rl]
+    check("LIVE-ENTRIES the committed list holds exactly OD-69 (#7901) and OD-71 (#7806), on their pinned receipts", _got,
+          [("OD-69", ["7901", "bb0985fe65b28942e84ee7706aafc2244a53948a"], "2026-09-23T12:11:04Z",
+            "plan-check verdict=pass", ["test"], [("2026-09-28T21:06:12+10:00", "check-gv0-classify.sh", "3b90f22ab")],
+            "named check script re-run at the merge commit: 183 passed, 0 failed"),
+           ("OD-71", ["7806", "abbe0a3ff59b1ef3569779c3c45f21df9cb455d5"], "2026-09-22T19:54:30Z",
+            "unparsed verdict 5/5 (test)", ["test"],
+            [("2026-09-29T01:49:51+10:00", "bash /var/tmp/xo-cvr/od71-recon.sh", "d6347beef")],
+            "reconstructed, count differs (7 found, 5 claimed)")])
 finally:
     if _old_plan is None:
         _os.environ.pop("NOSTROMO_MASTER_PLAN", None)
