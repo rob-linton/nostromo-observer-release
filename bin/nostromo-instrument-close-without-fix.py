@@ -1645,6 +1645,21 @@ def analyze(path: pathlib.Path):
                    key=lambda v: v[0], default=None)
         _sup_ok = _t is not None and _later is not None and _later > _t
         _ret_ok = _t is not None and _ret is not None and _ret[0] > _t
+        # OD-39 (operator ruling 2026-09-28): a claim keyed on a reason SHARED by several
+        # escalations resolves to none of them, so no later close could ever withdraw it. It is
+        # withdrawn when EVERY escalation with that reason filed before the claim has a later
+        # honoured decision close BY ITS ID. "Every" keeps a close on one of them from discharging
+        # a claim about the others.
+        if not _ret_ok and _esc is None and _t is not None:
+            _by_id, _by_reason = _esc_table(rows)
+            for _name in _target_candidates(r):
+                _ks = {k for k, ts in _by_reason.get(_name, ()) if ts is None or ts <= _t}
+                if len(_ks) > 1:
+                    _rets = [retracted_by_key.get(("esc", k)) for k in _ks]
+                    if all(v is not None and v[0] > _t for v in _rets):
+                        _ret = max(_rets, key=lambda v: v[0])
+                        _ret_ok = True
+                    break
         if _ret_ok and (not _sup_ok or _ret[0] >= _later):
             retracted.append({"closes": _ident(r)[:120], "claim_ts": _close_ts(r) or "(no ts)",
                               "retracted_by": _ret[2], "state": _ret[1],
