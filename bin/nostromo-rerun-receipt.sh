@@ -68,6 +68,10 @@ fi
 # expected outcome and this script exits 0 when the RED reproduces, 1 when the pre-fix tree
 # passes (the test did not detect the defect). I7 never counts a red receipt as green.
 #
+# --claim-ts <iso> PINS THE ROW TO ONE CLAIM (OD-61). A ref such as a pane label is shared by every
+# tick's decision row for that lane, so an unpinned receipt clears all of them at once. Copy the
+# claim's `ts` from the finding; I7 then matches the row only to the claim made at that time.
+#
 # --waive RECORDS A DECISION NOT TO RE-RUN (panel wf_0139ed28-138 C2). I7 now keeps an
 # uncorroborated claim as a finding after it leaves the 24 h window (EXPIRED-UNCORROBORATED), so
 # waiting no longer clears it. When a claim genuinely cannot or need not be re-run, write a waiver:
@@ -107,6 +111,7 @@ ORCH="${NOSTROMO_REPORTS_DIR:-$HOME/src/nostromo-observer/reports/orchestrator}"
 LOG="${NOSTROMO_RERUN_LOG:-$ORCH/instruments/reruns.jsonl}"
 CLAIM_REF="" BY="" CLAIMED_BY="" ORACLE="same" NOTE="" CLAIMED_CMD="" TREE="." EXPECT="green"
 WAIVE=0 REASON="" ARTREAD=0 PR="" ARTIFACTS=() TRAIN="${NOSTROMO_RERUN_TRAIN:-}"
+CLAIM_TS=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -125,6 +130,7 @@ while [ $# -gt 0 ]; do
     --artifact)   ARTIFACTS+=("${2:-}"); shift 2 ;;
     --reason)     REASON="${2:-}"; shift 2 ;;
     --train)      TRAIN="${2:-}"; shift 2 ;;
+    --claim-ts)   CLAIM_TS="${2:-}"; shift 2 ;;
     --)           shift; break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -132,6 +138,13 @@ done
 
 [ -n "$CLAIM_REF" ] || { echo "--claim-ref is required (what claim this re-run is about)" >&2; exit 2; }
 [ -n "$BY" ]        || { echo "--by is required (who ran it)" >&2; exit 2; }
+# --claim-ts pins this row to the ONE claim made at that time (OD-61): I7 then matches it only to
+# that claim, never to every claim that shares its ref (a pane label is shared by every tick's row).
+if [ -n "$CLAIM_TS" ]; then
+  python3 -c 'import sys,datetime; datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00"))' "$CLAIM_TS" 2>/dev/null \
+    || { echo "--claim-ts must be an ISO-8601 time, copied from the finding (got '$CLAIM_TS')" >&2; exit 2; }
+fi
+export NOSTROMO_RECEIPT_CLAIM_TS="$CLAIM_TS"
 
 norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]//g'; }
 
@@ -225,6 +238,9 @@ row = {
               "It is NOT a re-run: the measurement they record happened once and is not repeated.",
     "written_by": "bin/nostromo-rerun-receipt.sh",
 }
+import os as _os
+if _os.environ.get("NOSTROMO_RECEIPT_CLAIM_TS", "").strip():
+    row["claim_ts"] = _os.environ["NOSTROMO_RECEIPT_CLAIM_TS"].strip()
 with open(log, "a") as fh:
     fh.write(json.dumps(row) + "\n")
 print(f"[artifact-read] claim={ref} by={by} PR {pr} @ {merge[:12]}: {len(arts)} artifact(s) read -> {log}")
@@ -259,6 +275,9 @@ row = {
               "lists it on its own WAIVED line.",
     "written_by": "bin/nostromo-rerun-receipt.sh",
 }
+import os as _os
+if _os.environ.get("NOSTROMO_RECEIPT_CLAIM_TS", "").strip():
+    row["claim_ts"] = _os.environ["NOSTROMO_RECEIPT_CLAIM_TS"].strip()
 with open(log, "a") as fh:
     fh.write(json.dumps(row) + "\n")
 print(f"[waiver] claim={ref} by={by} WAIVED (not re-run) -> {log}")
@@ -436,6 +455,9 @@ row = {
     "red_reproduced": (int(code) != 0) if expect == "red" else None,
     "written_by": "bin/nostromo-rerun-receipt.sh",
 }
+import os as _os
+if _os.environ.get("NOSTROMO_RECEIPT_CLAIM_TS", "").strip():
+    row["claim_ts"] = _os.environ["NOSTROMO_RECEIPT_CLAIM_TS"].strip()
 with open(log, "a") as fh:
     fh.write(json.dumps(row) + "\n")
 mark = {"self": "REFUSED", "reproduced": "reproduced", "corroborated": "corroborated"}[indep]

@@ -1101,7 +1101,7 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
     covered_roots = set()
     _unknown_counted = False
     for r in green:
-        hit = next((rr for rr in r["refs"] if _ref_match(rr, c["refs"])), None)
+        hit = next((rr for rr in r["refs"] if _ref_match(rr, c["refs"])), None) if _pin_ok(r, c) else None
         if hit is None:
             continue
         linked_refs.add(hit)
@@ -1116,7 +1116,7 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
         # or tool on the same claim is a different check and is not affected.
         _rc = _norm_cmd((r.get("raw") or {}).get("cmd"))
         _wk = [n for n in (negatives or [])
-               if any(_ref_match(rr, c["refs"]) for rr in n["refs"])
+               if _pin_ok(n, c) and any(_ref_match(rr, c["refs"]) for rr in n["refs"])
                and _weakens(_norm_cmd((n.get("raw") or {}).get("cmd")), _rc)]
         if _wk:
             _WEAKENED.append({"claim": c["label"], "cmd": _rc[:80], "by": r.get("by"),
@@ -1209,7 +1209,7 @@ def _waiver_for(c: dict, waivers: list):
     _order = sorted(enumerate(waivers), reverse=True,
                     key=lambda iw: (iw[1]["ts"] is not None, iw[1]["ts"] or 0, iw[0]))
     for _, w in _order:
-        if not any(_ref_match(rr, c["refs"]) for rr in w["refs"]):
+        if not _pin_ok(w, c) or not any(_ref_match(rr, c["refs"]) for rr in w["refs"]):
             continue
         if c["ts_dt"] is not None and (w["ts"] is None or w["ts"] < c["ts_dt"]):
             continue
@@ -1676,6 +1676,18 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
     return claims, None
 
 
+def _pin_ok(r: dict, c: dict) -> bool:
+    """A receipt or waiver that carries `claim_ts` (bin/nostromo-rerun-receipt.sh --claim-ts) is
+    about ONE claim: it matches only the claim made at that time. Without it a ref shared by many
+    claims (a pane label, a pane_id) discharged every claim of that lane at once (OD-61)."""
+    ct = (r.get("raw") or {}).get("claim_ts")
+    if not ct:
+        return True
+    pt = _aware(lib.parse_ts(ct))
+    cd = _aware(c.get("ts_dt"))
+    return pt is not None and cd is not None and abs((pt - cd).total_seconds()) < 1.0
+
+
 def _ref_match(receipt_ref: str, claim_refs: list) -> bool:
     if not receipt_ref:
         return False
@@ -1927,12 +1939,12 @@ def main() -> None:
                 nc = _norm_cmd((n.get("raw") or {}).get("cmd"))
                 for g in green:
                     if (g.get("ts") is not None and n.get("ts") is not None and g["ts"] > n["ts"]
-                            and any(_ref_match(rr, c["refs"]) for rr in g["refs"])
+                            and _pin_ok(g, c) and any(_ref_match(rr, c["refs"]) for rr in g["refs"])
                             and ncc and _norm_cmd((g.get("raw") or {}).get("claimed_cmd")) == ncc
                             and not _weakens(nc, _norm_cmd((g.get("raw") or {}).get("cmd")))):
                         return True
                 return False
-            refuted = any(any(_ref_match(rr, c["refs"]) for rr in n["refs"]) and not _refute_lifted(n)
+            refuted = any(_pin_ok(n, c) and any(_ref_match(rr, c["refs"]) for rr in n["refs"]) and not _refute_lifted(n)
                           for n in negatives)
             waived.append({"claim": c["label"], "claim_ts": c["ts"], "by": w.get("by"),
                            "waived_at": w["raw"].get("ts"), "expired": c["expired"],
@@ -1946,7 +1958,7 @@ def main() -> None:
             if not refuted:
                 continue
             _neg_ts = max((n["ts"] for n in negatives if n.get("ts") is not None
-                           and any(_ref_match(rr, c["refs"]) for rr in n["refs"])), default=None)
+                           and _pin_ok(n, c) and any(_ref_match(rr, c["refs"]) for rr in n["refs"])), default=None)
             if str(w["raw"].get("reason") or "").startswith("REFUTED:") and w.get("ts") is not None \
                     and _neg_ts is not None and w["ts"] > _neg_ts:
                 waived[-1]["acknowledged"] = True

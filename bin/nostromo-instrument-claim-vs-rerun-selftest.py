@@ -655,6 +655,35 @@ _neg2 = _receipt("7501", "error: 3 failed", code=1, ts=_ago(hours=2))
 rc, out, fnd = _gate(_P30, [_neg2], waive=[("7501", "xo", _WHY)])
 check("KILLED-RED a real failure (exit 1) still refutes", "WAIVED-REFUTED PR #7501" in out, True)
 
+# OD-61 — a receipt pinned with claim_ts (wrapper --claim-ts) clears only the claim made at that time.
+# Without it a lane-label ref, shared by every tick's row for that lane, cleared all of them at once.
+_rA = {"ts": _ago(hours=30), "label": "w3", "pane_id": "p3", "reasoning_summary": "w3 reports tests green"}
+_rB = {"ts": _ago(hours=29), "label": "w3", "pane_id": "p3", "reasoning_summary": "w3 again reports tests green"}
+rc, out, fnd = _gate([], [_receipt("w3")], rows=[_rA, _rB])
+check("PIN-CONTROL an unpinned lane-label receipt clears both claims (rest, rc 2)", rc, 2)
+_pinA = dict(_receipt("w3"), claim_ts=_rA["ts"])
+rc, out, fnd = _gate([], [_pinA], rows=[_rA, _rB])
+check("PIN-RED a receipt pinned to one claim leaves the other a finding (rc 1, 1 finding)", (rc, len(fnd)), (1, 1))
+check("PIN-RED2 ...and the finding left is the claim it was not pinned to",
+      "again" in (fnd[0].get("claim", "") if fnd else ""), True)
+_pinB = dict(_receipt("w3"), claim_ts=_rB["ts"])
+rc, out, fnd = _gate([], [_pinA, _pinB], rows=[_rA, _rB])
+check("PIN-GREEN one pinned receipt per claim clears both (rest, rc 2)", rc, 2)
+_pinX = dict(_receipt("w3"), claim_ts="2026-01-01T00:00:00+00:00")
+rc, out, fnd = _gate([], [_pinX], rows=[_rA, _rB])
+check("PIN-NONE a receipt pinned to a time no claim has clears nothing (rc 1, 2 findings)", (rc, len(fnd)), (1, 2))
+_pinW = dict(_receipt("w3"), waived=True, reason=_WHY, exit_code=None, claim_ts=_rA["ts"])
+rc, out, fnd = _gate([], [_pinW], rows=[_rA, _rB])
+check("PIN-WAIVE a pinned waiver covers only its own claim (rc 1, 1 finding)", (rc, len(fnd)), (1, 1))
+with tempfile.TemporaryDirectory() as _d:
+    _log = pathlib.Path(_d) / "r.jsonl"
+    _w = lambda ts: _sp.run(["bash", str(_WRAPPER), "--waive", "--claim-ref", "w3", "--by", "xo", "--reason", _WHY,
+                             "--claim-ts", ts, "--log", str(_log)], capture_output=True, text=True).returncode
+    check("PIN-W a malformed --claim-ts is refused (rc 2)", _w("yesterday"), 2)
+    check("PIN-W2 a valid --claim-ts is accepted (rc 0)", _w(_rA["ts"]), 0)
+    check("PIN-W3 ...and the row records it as claim_ts",
+          _json.loads(_log.read_text().splitlines()[-1]).get("claim_ts"), _rA["ts"])
+
 # part (c), panel41f9:C9 — an XO artifact-read of an evidence-only PR, written by the wrapper.
 _ART = dict(_receipt("7501"), artifact_read=True, evidence_only=True, exit_code=None, pr="7501",
             merge_commit="7501abcdef0123", artifacts=[{"path": "reports/x.txt", "sha256": "0" * 64, "bytes": 3}],
