@@ -20,8 +20,14 @@ It refuses (exit 2, reason on stderr, which Claude Code shows the model) a Bash 
 passes untouched. Any internal error ALLOWS the command (a crashed guard must never block all Bash);
 that is logged to ~/.observer-term-review/kill-guard.log.
 
-It is a heuristic over the command text: it blocks the pattern that caused the outage, not every
-possible kill (a kill inside a script file run with `bash script.sh` is not inspected).
+It also looks inside wrappers (panelee35:C2): `bash|sh|zsh -c '...'`, `eval "..."`, inline
+python/perl/ruby/node code that calls kill, `find -exec kill`, and the text of a script FILE run as
+`bash|sh <file>` (file text is checked only for the outage-class patterns, since a script's cleanup
+trap legitimately kills its own children by variable). It refuses `systemctl --user
+exit|halt|poweroff|isolate|...`, `systemctl --user stop|kill|restart` of a fleet or desktop unit, and
+`loginctl terminate-user|kill-user|terminate-session|...`, none of which contain the word kill.
+It is still a heuristic over the command text, not a sandbox: a sufficiently indirect kill (a binary
+that signals, a script generated and run in two separate commands) can pass.
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -226,8 +232,26 @@ def segments(cmd: str) -> list:
     return out
 
 
-def problem_in(cmd: str) -> str:
-    if not re.search(r"\b(kill|pkill|killall)\b", cmd):
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+INTERPRETERS = {"python", "python3", "perl", "ruby", "node", "php"}
+# `systemctl --user` verbs that end the user manager (and every process under it) outright.
+SYSTEMCTL_USER_FATAL = {"exit", "halt", "poweroff", "reboot", "kexec", "isolate", "emergency", "rescue",
+                        "default", "soft-reboot"}
+# `systemctl --user stop|kill|restart` of a unit whose name matches these takes the fleet or desktop down.
+PROTECTED_UNIT = re.compile(r"(nostromo|gnome|gdm|dbus|session|graphical|xdg-desktop|org\.gnome)", re.I)
+LOGINCTL_FATAL = {"terminate-user", "kill-user", "terminate-session", "kill-session", "terminate-seat"}
+# The gate: a command mentioning none of these cannot reach a check below.
+GATE = re.compile(r"\b(kill|pkill|killall|killpg|systemctl|loginctl|bash|sh|zsh|dash|ksh|eval)\b")
+
+
+def problem_in(cmd: str, depth: int = 0, strict: bool = True) -> str:
+    """Return why `cmd` could take the fleet down, or "".
+
+    `strict` is False for the text of a script FILE a command runs (panelee35:C2: `sh /tmp/k.sh`
+    was never inspected). A script legitimately kills its own children by variable in a cleanup trap,
+    so file text is checked only for the outage-class patterns: a literal ancestor, protected or
+    init/group PID, a protected pkill/killall, `systemctl --user exit`, `loginctl terminate-user`."""
+    if depth > 3 or not GATE.search(cmd):
         return ""
     anc = None
     for seg in segments(strip_heredocs(cmd)):
@@ -250,8 +274,61 @@ def problem_in(cmd: str) -> str:
         if not toks:
             continue
         head = os.path.basename(toks[0])
+        # panelee35:C2: a kill wrapped in `bash -c '...'`, `eval "..."`, inline python/perl, `find
+        # -exec kill`, a script file, or a user-manager/session stop with no `kill` word at all passed.
+        if head in SHELLS:
+            rest = toks[1:]
+            if "-c" in rest:
+                j = rest.index("-c")
+                p = problem_in(rest[j + 1] if j + 1 < len(rest) else "", depth + 1, strict)
+                if p:
+                    return f"inside `{head} -c`: {p}"
+                continue
+            path = next((t for t in rest if not t.startswith("-")), None)
+            if path and os.path.isfile(path):
+                try:
+                    with open(path, errors="replace") as f:
+                        text = f.read(400_000)
+                except OSError:
+                    text = ""
+                p = problem_in(text, depth + 1, False)
+                if p:
+                    return f"script {path}: {p}"
+            continue
+        if head == "eval":
+            p = problem_in(" ".join(toks[1:]), depth + 1, strict)
+            if p:
+                return f"inside `eval`: {p}"
+            continue
+        if head == "systemctl" and "--user" in toks:
+            verbs = [t for t in toks[1:] if not t.startswith("-")]
+            if verbs and verbs[0] in SYSTEMCTL_USER_FATAL:
+                return f"`systemctl --user {verbs[0]}` ends the user manager and every process under it"
+            if verbs and verbs[0] in ("stop", "kill", "restart", "try-restart", "reload-or-restart") and \
+                    any(PROTECTED_UNIT.search(u) for u in verbs[1:]):
+                return f"`systemctl --user {verbs[0]}` of a fleet or desktop unit ({' '.join(verbs[1:])})"
+            continue
+        if head == "loginctl":
+            hit = next((t for t in toks[1:] if t in LOGINCTL_FATAL), None)
+            if hit:
+                return f"`loginctl {hit}` ends a login session and every process in it"
+            continue
+        if not strict:
+            if head not in ("kill", "pkill", "killall"):
+                continue
+        else:
+            if head == "find" and "-exec" in toks and any(
+                    os.path.basename(t) in ("kill", "pkill", "killall") for t in toks):
+                return "`find -exec kill` signals PIDs computed at run time"
+            if head in INTERPRETERS or re.match(r"^python3?(\.\d+)?$", head):
+                code = " ".join(toks[1:])
+                if re.search(r"\b(os\.)?kill(pg)?\s*\(|\bkill\b", code) and \
+                        any(t in ("-c", "-e", "-E") for t in toks[1:]):
+                    return (f"a kill inside inline {head} code; use the shell `kill` with a literal "
+                            "PID you checked instead")
+                continue
         if head == "xargs":
-            if any(os.path.basename(t) in ("kill", "pkill", "killall") for t in toks[1:]):
+            if strict and any(os.path.basename(t) in ("kill", "pkill", "killall") for t in toks[1:]):
                 return "`xargs kill` signals PIDs computed at run time"
             continue
         if head not in ("kill", "pkill", "killall"):
@@ -261,6 +338,8 @@ def problem_in(cmd: str) -> str:
         if head == "kill":
             m = re.search(r"\bkill\b(.*)$", seg, re.S)
             if m and re.search(r"[$`]", m.group(1)):
+                if not strict:
+                    continue  # a script's own cleanup trap kills its children by variable
                 if re.search(r"(^|\s)(-0|-s\s+0)(\s|$)", m.group(1)):
                     continue
                 return "a kill target is computed at run time ($VAR, $(...) or backticks)"
