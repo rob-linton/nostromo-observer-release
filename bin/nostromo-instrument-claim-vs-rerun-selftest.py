@@ -644,6 +644,16 @@ check("C5-REFUTED-RED a waiver over a failed re-run prints WAIVED-REFUTED", "WAI
 check("C5-REFUTED-RED2 ...and the verdict counts it", "1 refuted" in out.lower(), True)
 rc, out, fnd = _gate(_P30, [], waive=[("7501", "xo", _WHY)])
 check("C5-REFUTED-GREEN a waiver with no failed re-run is a plain WAIVED line", ("WAIVED PR #7501" in out, "REFUTED" in out), (True, False))
+# tick1417:pr7947-rerun-refused-cmd-not-named — a re-run killed by a signal (exit 143) measured nothing,
+# so it must not refute the claim; a real failure (exit 1) still does.
+_kill = _receipt("7501", "Terminated", code=143, ts=_ago(hours=2))
+rc, out, fnd = _gate(_P30, [_kill], waive=[("7501", "xo", _WHY)])
+check("KILLED-GREEN a SIGTERM-killed re-run does not refute (plain WAIVED line)", ("WAIVED PR #7501" in out, "REFUTED" in out), (True, False))
+rc, out, fnd = _gate(_P30, [_kill])
+check("KILLED-GREEN2 unwaived, a killed re-run discharges nothing (rc 1) and is listed as a killed run", (rc, "killed run (exit 143)" in out), (1, True))
+_neg2 = _receipt("7501", "error: 3 failed", code=1, ts=_ago(hours=2))
+rc, out, fnd = _gate(_P30, [_neg2], waive=[("7501", "xo", _WHY)])
+check("KILLED-RED a real failure (exit 1) still refutes", "WAIVED-REFUTED PR #7501" in out, True)
 
 # part (c), panel41f9:C9 — an XO artifact-read of an evidence-only PR, written by the wrapper.
 _ART = dict(_receipt("7501"), artifact_read=True, evidence_only=True, exit_code=None, pr="7501",

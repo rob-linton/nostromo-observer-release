@@ -646,6 +646,9 @@ def _all_claim_phrases(text_lower: str) -> list:
 _MEASURED_BY = "bin/nostromo-rerun-receipt.sh"
 
 
+_KILLED_CODES = (124, 130, 137, 143)
+
+
 def _receipt_quality(r: dict, code) -> str:
     """'green' | 'negative' | 'red' | 'unusable' | 'unmeasured'.
 
@@ -702,6 +705,11 @@ def _receipt_quality(r: dict, code) -> str:
         return "red"
     if code == 0:
         return "green"
+    # A re-run stopped by a signal or a timeout (124 timeout, 130 SIGINT, 137 SIGKILL, 143 SIGTERM)
+    # never finished, so it measured nothing: it is no verdict on the claim, not a failed test
+    # (tick1417:pr7947-rerun-refused-cmd-not-named: two SIGTERM-killed runs refuted #7947 for days).
+    if code in _KILLED_CODES:
+        return "unusable"
     if code is not None:
         return "negative"
     return "unusable"
@@ -1227,6 +1235,8 @@ def _unusable_why(r: dict) -> str:
         return "oracle mismatch: the command re-run does not contain the command claimed"
     if problem == "no-run":
         return "compile-only re-run: the command ran with --no-run, so no test executed"
+    if r.get("exit_code") in _KILLED_CODES:
+        return f"killed run (exit {r.get('exit_code')}): stopped by a signal or timeout before it finished, so no verdict"
     return "measured row with no exit_code"
 
 
