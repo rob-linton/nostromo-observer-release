@@ -550,6 +550,20 @@ def res_run(rows, claim_ts=R_CLAIM, **kw):
     return rc, v, out, any(f.get("ts") == claim_ts for f in v.get("findings", []))
 
 
+# OD-39: a fix claim keyed on a reason two escalations share resolves to neither; it is withdrawn only
+# when EVERY escalation with that reason filed before it has a later honoured decision close by id.
+SHARED = "od39-shared-outage"
+SH_CLAIM = close(SHARED, R_CLAIM_TEXT, ts=R_CLAIM)
+rc, v, out, open_ = res_run([id_esc("od39-a", SHARED), id_esc("od39-b", SHARED), SH_CLAIM,
+                             close("od39-a", WITHDRAW, state="stood_down", ts=R_RETRACT),
+                             close("od39-b", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("OD39-a: a shared-reason fix claim is RETRACTED when every escalation with that reason is "
+      "withdrawn by id", not open_ and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = res_run([id_esc("od39-a", SHARED), id_esc("od39-b", SHARED), SH_CLAIM,
+                             close("od39-a", WITHDRAW, state="stood_down", ts=R_RETRACT)])
+check("OD39-b: withdrawing only ONE of the escalations sharing the reason does NOT retract it",
+      open_ and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
+
 PROSE_CLAIM = close(RES_A, R_CLAIM_TEXT, ts=R_CLAIM)            # pre-#767: closes = reason prose
 rc, v, out, open_ = res_run([id_esc("res-a-id", RES_A), PROSE_CLAIM,
                              close("res-a-id", WITHDRAW, state="stood_down", ts=R_RETRACT)])
