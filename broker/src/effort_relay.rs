@@ -13,7 +13,10 @@
 //! `/effort` reply (`⎿  Set effort level to max …`, lingers in scrollback) and,
 //! on some setups, a custom status-line field. [`EffortTracker`] adopts a level
 //! only when one of these CHANGES between polls, and remembers it, so a faded
-//! badge or a stale line never flips the reading. See [`EffortSignals`].
+//! badge or a stale line never flips the reading. The banner is a fallback: it
+//! is reprinted when the XO's screen is cleared (an auto-compaction), so once
+//! an explicit signal has set the level a banner can no longer change it. See
+//! [`EffortSignals`] and [`EffortTracker`].
 //!
 //! Where a worker's effort is read from: a headless worker's newest `/effort`
 //! result in its NDJSON (its opening `/effort current` turn reports the launch
@@ -172,25 +175,49 @@ pub fn extract_effort_from_screen(screen: &str) -> Option<String> {
 /// CHANGES (appears, or shows a different level) — so a confirmation line that
 /// lingers in scrollback can never override a newer change seen on the badge or
 /// banner, and a fading badge or a banner scrolling out changes nothing. The
-/// last adopted level is kept while no signal changes. When several change in
-/// one poll the priority is badge > banner > confirm > status.
+/// last adopted level is kept while no signal changes.
+///
+/// The session BANNER is a fallback only (escalation panel4ef5:K2). A banner
+/// that returns to the screen after it scrolled away or the screen was cleared
+/// is, to this tracker, a signal that "appeared" (absent → present), i.e. a
+/// change, and it was adopted even when it carried the old launch level. On
+/// 2026-09-28 the XO's auto-compaction (transcript `compact_boundary` at
+/// 08:52:02Z) was followed four seconds later by the relay moving every worker
+/// from the operator's `/effort high` back to `xhigh`, the launch level
+/// (broker.log 08:52:06Z). The post-compaction screen itself was not captured;
+/// the reprinted header banner is the only signal that could carry `xhigh`
+/// there without the XO really being at `xhigh`. So once an EXPLICIT signal (the badge, a typed `/effort` reply,
+/// or a status-line field) has set the level, a banner change is ignored: a
+/// banner that reappears after a clear cannot be told apart from one that shows
+/// a genuinely new level. A genuinely new session is still followed: claude shows
+/// the badge at session start, and a new controller pane gets a fresh tracker.
+/// Until an explicit signal has been seen, the banner sets the level as before.
+///
+/// When several signals change in one poll the priority is
+/// badge > confirm > status > banner.
 #[derive(Debug, Default)]
 pub struct EffortTracker {
     prev: EffortSignals,
     current: Option<String>,
+    /// An explicit signal (badge, `/effort` reply, status field) has set the
+    /// level at least once; from then on the banner no longer can.
+    explicit_seen: bool,
 }
 
 impl EffortTracker {
     pub fn observe(&mut self, screen: &str) -> Option<String> {
         let s = effort_signals(screen);
-        let pairs = [
+        let changed = |new: &Option<String>, old: &Option<String>| new.is_some() && new != old;
+        let explicit = [
             (&s.badge, &self.prev.badge),
-            (&s.banner, &self.prev.banner),
             (&s.confirm, &self.prev.confirm),
             (&s.status, &self.prev.status),
         ];
-        if let Some((new, _)) = pairs.iter().find(|(new, old)| new.is_some() && new != old) {
+        if let Some((new, _)) = explicit.iter().find(|(new, old)| changed(new, old)) {
             self.current = (*new).clone();
+            self.explicit_seen = true;
+        } else if !self.explicit_seen && changed(&s.banner, &self.prev.banner) {
+            self.current = s.banner.clone();
         }
         self.prev = s;
         self.current.clone()
@@ -412,6 +439,91 @@ mod tests {
         // A NEW /effort reply (different level) is adopted.
         let s = format!("{}\n{}", confirm("max"), confirm("low"));
         assert_eq!(t.observe(&s).as_deref(), Some("low"));
+    }
+
+    /// The XO's screen right after an auto-compaction: claude clears the
+    /// screen and reprints the header, whose banner carries the LAUNCH level.
+    fn compacted_screen(banner: &str) -> String {
+        format!("{banner}\n\n✻ Conversation compacted · ctrl+o for history\n\n❯ \n{MODE_NO_BADGE}")
+    }
+
+    /// panel4ef5:K2: the operator's `/effort high` must survive an XO
+    /// auto-compaction that reprints the launch-level (`xhigh`) banner.
+    #[test]
+    fn operator_level_survives_a_compaction_banner_reprint() {
+        let mut t = EffortTracker::default();
+        // Startup at the launch level.
+        let s = format!("{BANNER_OLD}\n{BADGE_XHIGH}");
+        assert_eq!(t.observe(&s).as_deref(), Some("xhigh"));
+        // Operator types /effort high; the header banner is static.
+        let s = format!(
+            "{BANNER_OLD}\n{}\n  ⏵⏵ bypass permissions on   ● high · /effort",
+            confirm("high")
+        );
+        assert_eq!(t.observe(&s).as_deref(), Some("high"));
+        // Work scrolls the banner and the reply out; the badge fades.
+        assert_eq!(t.observe(MODE_NO_BADGE).as_deref(), Some("high"));
+        // Mid-clear poll, then the reprinted header with the launch level.
+        assert_eq!(t.observe("").as_deref(), Some("high"));
+        assert_eq!(
+            t.observe(&compacted_screen(BANNER_OLD)).as_deref(),
+            Some("high"),
+            "a banner reprinted by a compaction must not undo the operator's level"
+        );
+        // It stays there while the reprinted banner lingers or scrolls out.
+        assert_eq!(
+            t.observe(&compacted_screen(BANNER_OLD)).as_deref(),
+            Some("high")
+        );
+        assert_eq!(t.observe(MODE_NO_BADGE).as_deref(), Some("high"));
+    }
+
+    /// Same, when the banner HAD re-rendered at the operator's level before
+    /// the compaction: the reprint showing a different (launch) level still
+    /// must not win over the explicit `/effort` reply.
+    #[test]
+    fn operator_level_survives_a_compaction_even_when_the_banner_tracked_it() {
+        let mut t = EffortTracker::default();
+        assert_eq!(t.observe(BANNER_OLD).as_deref(), Some("xhigh"));
+        let high_banner = "▝▜██████▀  Opus 4.8 with high effort · Claude Max";
+        let s = format!("{high_banner}\n{}", confirm("high"));
+        assert_eq!(t.observe(&s).as_deref(), Some("high"));
+        assert_eq!(t.observe(MODE_NO_BADGE).as_deref(), Some("high"));
+        assert_eq!(
+            t.observe(&compacted_screen(BANNER_OLD)).as_deref(),
+            Some("high")
+        );
+    }
+
+    /// With no explicit signal ever seen, the banner is still the source, and a
+    /// banner change is still followed (the pre-fix behaviour, kept).
+    #[test]
+    fn banner_alone_still_sets_and_changes_the_level() {
+        let mut t = EffortTracker::default();
+        assert_eq!(t.observe(BANNER_OLD).as_deref(), Some("xhigh"));
+        assert_eq!(t.observe(BANNER_MAX).as_deref(), Some("max"));
+        assert_eq!(t.observe(MODE_NO_BADGE).as_deref(), Some("max"));
+    }
+
+    /// A genuinely new session shows the badge at startup, and that is still
+    /// followed after an explicit level was set.
+    #[test]
+    fn a_new_session_badge_still_overrides_the_operator_level() {
+        let mut t = EffortTracker::default();
+        assert_eq!(t.observe(&confirm("high")).as_deref(), Some("high"));
+        assert_eq!(t.observe(MODE_NO_BADGE).as_deref(), Some("high"));
+        let s = format!("{BANNER_OLD}\n{BADGE_XHIGH}");
+        assert_eq!(t.observe(&s).as_deref(), Some("xhigh"));
+    }
+
+    /// In one poll an explicit signal outranks a banner (e.g. the relay
+    /// starts while an old header and a newer `/effort` reply are both on
+    /// screen).
+    #[test]
+    fn explicit_reply_outranks_banner_in_the_same_poll() {
+        let mut t = EffortTracker::default();
+        let s = format!("{BANNER_OLD}\n{}", confirm("high"));
+        assert_eq!(t.observe(&s).as_deref(), Some("high"));
     }
 
     #[test]
