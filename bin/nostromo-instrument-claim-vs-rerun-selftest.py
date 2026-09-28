@@ -1125,6 +1125,187 @@ check("REVIEW-CLAIMKIND '7/7 check_your_work pass' is a review claim, not a test
       m._claim_kind("7/7 check_your_work pass"), "review")
 check("REVIEW-CLAIMKIND-CONTROL '12/12 pass' stays a test claim", m._claim_kind("12/12 pass"), "test")
 
+
+# ================================================================================================
+# BUILD TRAIN (2026-09-29): ONE measured run written by bin/nostromo-rerun-receipt.sh discharges
+# SEVERAL claims. --claim-ref / --claimed-cmd repeat as ordered pairs; the command runs once and the
+# wrapper writes one row per pair sharing run_id. Every RED arm below asserts the SPECIFIC refusal
+# (the old wrapper also exits 2 on an unknown flag, which must not pass for these arms).
+# ================================================================================================
+with tempfile.TemporaryDirectory(dir="/var/tmp" if os.path.isdir("/var/tmp") else None) as _td:
+    _td = pathlib.Path(_td)
+    _tr = _td / "repo"
+    _tr.mkdir()
+
+    def _tg(*a):
+        return _sp.run(["git", "-C", str(_tr), *a], capture_output=True, text=True, check=True).stdout.strip()
+
+    _tg("init", "-q", "-b", "main"); _tg("config", "user.email", "t@t"); _tg("config", "user.name", "t")
+    (_tr / "scripts").mkdir()
+    for _nm in ("a", "b", "c"):
+        (_tr / "scripts" / f"test-{_nm}.sh").write_text(f"echo 'suite {_nm}: 3 passed'\n")
+    (_tr / "scripts" / "test-big.sh").write_text("echo 'test result: ok. 656 passed; 0 failed'\n")
+    (_tr / "scripts" / "test-fail.sh").write_text("echo boom; exit 1\n")
+    _tg("add", "-A"); _tg("commit", "-qm", "base")
+    _base = _tg("rev-parse", "HEAD")
+    # Two member PR branches off main, then a UNION train commit that MERGES both (not a squash).
+    _tg("checkout", "-qb", "pr-a"); (_tr / "a.txt").write_text("a\n"); _tg("add", "-A"); _tg("commit", "-qm", "A")
+    _ha = _tg("rev-parse", "HEAD")
+    _tg("checkout", "-q", "main"); _tg("checkout", "-qb", "pr-b"); (_tr / "b.txt").write_text("b\n")
+    _tg("add", "-A"); _tg("commit", "-qm", "B")
+    _hb = _tg("rev-parse", "HEAD")
+    _tg("checkout", "-q", "main"); _tg("checkout", "-qb", "train")
+    _tg("merge", "-q", "--no-edit", _ha); _tg("merge", "-q", "--no-edit", _hb)
+    _htrain = _tg("rev-parse", "HEAD")
+    # An unrelated head the train does NOT contain.
+    _tg("checkout", "-q", "main"); _tg("checkout", "-qb", "pr-x"); (_tr / "x.txt").write_text("x\n")
+    _tg("add", "-A"); _tg("commit", "-qm", "X")
+    _hx = _tg("rev-parse", "HEAD")
+    _tg("checkout", "-q", "train")
+
+    _CA, _CB, _CC = "bash scripts/test-a.sh", "bash scripts/test-b.sh", "bash scripts/test-c.sh"
+    _TRAIN3 = ("set -o pipefail; rc=0; bash scripts/test-a.sh || rc=1; bash scripts/test-b.sh || rc=1; "
+               "bash scripts/test-c.sh || rc=1; touch ran.marker; exit $rc")
+    _n_log = [0]
+
+    def _train(pairs, script, *extra, by="xo"):
+        """pairs: [(ref, claimed_cmd, [extra per-pair flags])]. -> (rc, stderr, rows, ran)."""
+        _n_log[0] += 1
+        log = _td / f"train{_n_log[0]}.jsonl"
+        marker = _tr / "ran.marker"
+        if marker.exists():
+            marker.unlink()
+        argv = ["bash", str(_WRAPPER), "--by", by, "--tree", str(_tr), "--log", str(log), *extra]
+        for ref, cc, more in pairs:
+            argv += ["--claim-ref", ref, "--claimed-cmd", cc, *more]
+        p = _sp.run(argv + ["--", "bash", "-c", script], capture_output=True, text=True)
+        rows = [_json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+        return p.returncode, p.stderr, rows, marker.exists()
+
+    # T1 GREEN: one run, three claims -> three rows, ONE measurement.
+    rc, err, rows, ran = _train([("7601", _CA, ["--claimed-by", "w1"]), ("7602", _CB, ["--claimed-by", "w2"]),
+                                 ("7603", _CC, ["--claimed-by", "w3"])], _TRAIN3)
+    check("TRAIN-GREEN a grouped run exits with the run's own code (rc 0) and runs once", (rc, ran), (0, True))
+    check("TRAIN-GREEN2 ...and writes one row per pair, in order",
+          [(r.get("claim_ref"), r.get("claimed_cmd"), r.get("claimed_by"), r.get("group_index")) for r in rows],
+          [("7601", _CA, "w1", 1), ("7602", _CB, "w2", 2), ("7603", _CC, "w3", 3)])
+    check("TRAIN-GREEN3 ...all sharing run_id, group_size, exit code, output hash, clone, HEAD and timing",
+          len({(r.get("run_id"), r.get("group_size"), r.get("exit_code"), r.get("output_sha256"), r.get("clone"),
+                r.get("head_sha"), r.get("duration_ms"), r.get("cmd")) for r in rows}) == 1
+          and bool(rows) and bool(rows[0].get("run_id")) and rows[0].get("group_size") == 3, True)
+    check("TRAIN-GREEN4 ...each row passes the oracle test on its own (usable, green)",
+          [m._receipt_quality(r, r.get("exit_code")) for r in rows], ["green"] * 3)
+
+    # T2 end to end: the real gate discharges each of the three PR claims from those three rows.
+    def _tpr(num, cc, body="tests green"):
+        return {"number": num, "headRefName": "prd-lane", "title": f"fix: lane work #{num}",
+                "body": f"{body}\nran: {cc}", "mergedAt": _ago(hours=2),
+                "mergeCommit": {"oid": f"{num:04d}abcdef0123"}, "statusCheckRollup": []}
+    _P3 = [_tpr(7601, _CA), _tpr(7602, _CB), _tpr(7603, _CC)]
+    rc, out, fnd = _gate(_P3, [])
+    check("TRAIN-E2E-CONTROL three uncorroborated PR claims FAIL with no receipt (rc 1, 3 findings)",
+          (rc, len(fnd)), (1, 3))
+    rc, out, fnd = _gate(_P3, rows)
+    check("TRAIN-E2E-GREEN one grouped run discharges each of the 3 claims (rc 0, no findings)", (rc, fnd), (0, []))
+    rc, out, fnd = _gate(_P3, rows[:2])
+    check("TRAIN-E2E-RED a row discharges only its OWN claim (#7603 without its row stays a finding)",
+          (rc, [f.get("label") for f in fnd]), (1, ["PR #7603"]))
+    rc, out, fnd = _gate(_P3, [dict(r, by="w1") for r in rows])
+    check("TRAIN-E2E-RED2 independence is still per row (a lane re-run, claimant unknown -> rc 1)", rc, 1)
+
+    # T3 C3 count check is NOT relaxed for a train: the tail is the whole run's.
+    rc, err, crows, ran = _train([("7611", _CA, []), ("7612", "bash scripts/test-big.sh", [])],
+                                 "set -o pipefail; bash scripts/test-a.sh; bash scripts/test-big.sh")
+    _P74 = [_tpr(7611, _CA, "cargo test: 74 passed, 0 failed")]
+    rc, out, fnd = _gate(_P74, crows)
+    check("TRAIN-COUNT a member claiming 74 passed is NOT discharged by a train tail of 656 (rc 1)", rc, 1)
+    check("TRAIN-COUNT2 ...reported as COUNT-MISMATCH naming the build train",
+          "COUNT-MISMATCH PR #7611" in out and "build train" in out, True)
+    rc, err, crows2, ran = _train([("7611", _CA, []), ("7612", "bash scripts/test-big.sh", [])],
+                                  "set -o pipefail; bash scripts/test-big.sh; echo 'a: 74 passed'; bash scripts/test-a.sh")
+    rc, out, fnd = _gate(_P74, crows2)
+    check("TRAIN-COUNT-GREEN ...and is discharged when the train prints that member's own count (rc 0)", rc, 0)
+
+    # T4 a failed train is a failure for EVERY member: no member is corroborated by it.
+    rc, err, frows, ran = _train([("7601", _CA, []), ("7602", "bash scripts/test-fail.sh", [])],
+                                 "set -o pipefail; rc=0; bash scripts/test-a.sh || rc=1; bash scripts/test-fail.sh || rc=1; exit $rc")
+    check("TRAIN-FAIL a failing train exits 1 and records exit 1 on both rows",
+          (rc, [r.get("exit_code") for r in frows]), (1, [1, 1]))
+    rc, out, fnd = _gate(_P3[:1], frows)
+    check("TRAIN-FAIL2 ...so it discharges no member, not even the one whose script passed (rc 1)", rc, 1)
+
+    # T5 RED: a grouped run missing one claimed command is refused BEFORE it runs.
+    rc, err, rows5, ran = _train([("7601", _CA, []), ("7602", _CB, []), ("7604", "bash scripts/test-d.sh", [])],
+                                 _TRAIN3)
+    check("TRAIN-RED-MISSING a train that does not run one claimed command is refused (rc 2), nothing ran",
+          (rc, "does not run as a command in the train" in err, ran, len(rows5)), (2, True, False, 0))
+    # T6 RED: mismatched pair counts.
+    rc, err, rows6, ran = _train([("7601", _CA, []), ("7602", _CB, [])], _TRAIN3, "--claim-ref", "7603")
+    check("TRAIN-RED-PAIRS 3 --claim-ref with 2 --claimed-cmd is refused (rc 2), nothing ran",
+          (rc, "must come in pairs" in err, ran, len(rows6)), (2, True, False, 0))
+    rc, err, rows6b, ran = _train([("7601", _CA, [])], _TRAIN3, "--claimed-cmd", _CB)
+    check("TRAIN-RED-PAIRS2 1 --claim-ref with 2 --claimed-cmd is refused (rc 2), nothing ran",
+          (rc, "must come in pairs" in err, ran, len(rows6b)), (2, True, False, 0))
+    rc, err, rows6c, ran = _train([("7601", _CA, ["--claimed-by", "w1"]), ("7602", _CB, ["--claimed-by", "w2"]),
+                                   ("7603", _CC, [])], _TRAIN3)
+    check("TRAIN-RED-BY --claimed-by given 2 times for 3 pairs is refused (rc 2)",
+          (rc, "given 2 times for 3 pairs" in err, ran), (2, True, False))
+    # T7 RED: a self pair is refused before the train is spent.
+    rc, err, rows7, ran = _train([("7601", _CA, ["--claimed-by", "w1"]), ("7602", _CB, ["--claimed-by", "xo"]),
+                                  ("7603", _CC, ["--claimed-by", "w3"])], _TRAIN3)
+    check("TRAIN-RED-SELF a pair whose claimant is the runner is refused (rc 3), nothing ran",
+          (rc, "by == claimed-by" in err, ran, len(rows7)), (3, True, False, 0))
+    # T8 member heads: an ancestor is accepted and recorded; a head the train lacks is refused.
+    _two = [("7601", _CA, ["--member-head", _ha]), ("7602", _CB, ["--member-head", _hb])]
+    _TRAIN2 = "set -o pipefail; rc=0; bash scripts/test-a.sh || rc=1; bash scripts/test-b.sh || rc=1; touch ran.marker; exit $rc"
+    rc, err, hrows, ran = _train(_two, _TRAIN2)
+    check("TRAIN-HEAD-GREEN member heads that the union tree contains are accepted (rc 0)", (rc, ran), (0, True))
+    check("TRAIN-HEAD-GREEN2 ...and recorded as full shas on their own rows",
+          [r.get("member_head") for r in hrows], [_ha, _hb])
+    rc, err, hrows2, ran = _train([("7601", _CA, ["--member-head", _ha]), ("7602", _CB, ["--member-head", _hx[:9]])],
+                                  _TRAIN2)
+    check("TRAIN-HEAD-RED a member head that is NOT an ancestor of the tree HEAD is refused (rc 2), nothing ran",
+          (rc, "not an ancestor of the tree's HEAD" in err, ran, len(hrows2)), (2, True, False, 0))
+    rc, err, hrows3, ran = _train([("7601", _CA, ["--member-head", "HEAD"]), ("7602", _CB, ["--member-head", _hb])],
+                                  _TRAIN2)
+    check("TRAIN-HEAD-RED2 a ref name (HEAD) is not accepted as a member head (rc 2)",
+          (rc, "must be a commit sha" in err, ran), (2, True, False))
+    rc, err, hrows4, ran = _train([("7601", _CA, ["--member-head", _ha])], _TRAIN2)
+    check("TRAIN-HEAD-RED3 --member-head on a single claim is checked the same way (ancestor: rc 0)",
+          (rc, [r.get("member_head") for r in hrows4], "run_id" in (hrows4[0] if hrows4 else {})),
+          (0, [_ha], False))
+    # I7's own head check (not member_head) accepts a union train that MERGED the PR, and still
+    # rejects a train that does not contain the PR head.
+    _saved_dirs = m._REPO_DIRS
+    m._REPO_DIRS = {"fx/train": str(_tr)}
+    try:
+        _hc = lambda h: {"number": 7601, "repo": "fx/train", "head_sha": h}
+        check("TRAIN-I7HEAD each member's head is an ancestor of the train row's head_sha (no problem)",
+              [m._head_problem(_hc(h), r) for h, r in zip((_ha, _hb), hrows)], ["", ""])
+        check("TRAIN-I7HEAD-RED a PR head the train did not include is wrong-head for I7",
+              m._head_problem(_hc(_hx), (hrows or [{}])[0]).startswith("wrong-head"), True)
+        check("TRAIN-I7HEAD-IGNORES-MEMBER-HEAD a forged member_head does not change I7's verdict",
+              m._head_problem(_hc(_hx), dict((hrows or [{}])[0], member_head=_hx)).startswith("wrong-head"), True)
+    finally:
+        m._REPO_DIRS = _saved_dirs
+    # T9 the single-pair form writes exactly the row it always did: the same keys in the same order
+    # and no train fields (a byte-for-byte before/after run is in the PR that added the train).
+    _n_log[0] += 1
+    _sl = _td / "single.jsonl"
+    _sp_rc = _sp.run(["bash", str(_WRAPPER), "--claim-ref", "#7601", "--by", "xo", "--claimed-by", "w1",
+                      "--claimed-cmd", _CA, "--tree", str(_tr), "--log", str(_sl), "--", "bash", "scripts/test-a.sh"],
+                     capture_output=True, text=True).returncode
+    _srow = [_json.loads(x) for x in _sl.read_text().splitlines()] if _sl.exists() else []
+    check("TRAIN-SINGLE the single-pair form is unchanged: one row, the historic keys in order",
+          (_sp_rc, [list(r.keys()) for r in _srow]),
+          (0, [["ts", "claim_ref", "cmd", "exit_code", "by", "claimed_by", "independence", "oracle", "proves",
+                "limits", "clone", "head_sha", "tree_prefix", "duration_ms", "output_sha256", "output_tail",
+                "claimed_cmd", "oracle_mismatch", "note", "expect", "red_reproduced", "written_by"]]))
+    check("TRAIN-SINGLE2 ...with the historic values",
+          [(r["claim_ref"], r["cmd"], r["exit_code"], r["claimed_by"], r["independence"], r["claimed_cmd"],
+            r["oracle_mismatch"], r["output_tail"]) for r in _srow],
+          [("#7601", "bash scripts/test-a.sh", 0, "w1", "reproduced", _CA, False, "suite a: 3 passed")])
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))
