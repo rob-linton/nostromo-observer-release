@@ -273,7 +273,11 @@ _PLAN_TEXT: dict = {}
 _OD_DEF_RE = r"^[ \t]*(?:[-*]|\|)[ \t]*(?:\*\*)?{od}(?![0-9])"
 
 
-CRITICAL_DOWNGRADE_RE = r"\bdowngrad"
+# paneld5c2:C3 (2026-09-28): the bare substring also matched a NEGATION ("The operator did not say to
+# downgrade critical X"), so a line recording that NO downgrade was given stood the critical down. A line
+# with a negation within 40 characters before "downgrad" (same clause) now carries no ruling; this fails
+# closed on a line that mixes a real downgrade with a negated mention.
+CRITICAL_DOWNGRADE_RE = r"^(?!.*(?:\bnot|\bnever|\bno|n't)\b[^.;]{0,40}\bdowngrad).*\bdowngrad"
 
 # OD-25 (operator, 2026-09-28): a critical escalation may close operator_gated on an OD the operator has
 # RULED on. The definition line must carry the ruling (a "RULED <date>" or "✅ RULED" marker the XO writes

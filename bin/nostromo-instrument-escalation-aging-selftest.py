@@ -760,6 +760,20 @@ with tempfile.TemporaryDirectory() as d:
           r1.returncode != 0 and r2.returncode == 0 and '"od25-ruled"' in pe.read_text()
           and '"closes": "od25-open"' not in pe.read_text())
 
+# paneld5c2:C3: a line that records the operator did NOT downgrade a critical must not stand it down.
+PLAN.write_text(PLAN.read_text()
+                + "- **OD-43 — [ANSWERED] keep the rules. The operator did not say to downgrade critical dg-neg**\n"
+                + "- **OD-44 — [ANSWERED] the operator downgrades critical dg-pos to high**\n")
+WHY_DG = "the operator's answer on OD-{n} is recorded in the plan; standing this one down on that record"
+rc, aged = run([esc_at("outage", 3, severity="critical", id="dg-neg"),
+                c5_close("dg-neg", WHY_DG.format(n=43) + " (OD-43)", "stood_down")], legacy=False)
+check("C3-RED: a NEGATED downgrade line ('did not say to downgrade') does not stand a critical down (rc=1)",
+      "dg-neg" in aged and rc == 1)
+rc, aged = run([esc_at("outage", 3, severity="critical", id="dg-pos"),
+                c5_close("dg-pos", WHY_DG.format(n=44) + " (OD-44)", "stood_down")], legacy=False)
+check("C3-GREEN: a line where the operator downgrades the critical stands it down (rc=0)",
+      "dg-pos" not in aged and rc == 0)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")
