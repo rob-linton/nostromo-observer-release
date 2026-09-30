@@ -14,6 +14,9 @@ fi
 # permanently stale while the controller reads that file AT LAUNCH. The catch was
 # manual; this is the codification, so a revert to any shape-based test goes RED.
 #
+# It also drives PART 3's fast-forward block (the shared clone's resync, used in step 0
+# and after each merge), since promotions now land in skill files as well.
+#
 # It drives the classifier EXTRACTED VERBATIM from the shipped skill markdown, not
 # a retyped copy — so doc and behaviour cannot drift apart without failing here.
 # Everything runs in a per-user throwaway dir. It never reads or writes any real
@@ -124,6 +127,15 @@ check "ahead: origin never moved" "$d/shared" ahead
 d=$(setup caseD); git -C "$d/shared" fetch -q origin main
 check "identical" "$d/shared" identical
 
+# ---------------------------------------------------------------- STALE COPY (not drift)
+# an earlier surgical resync left a copy of a version origin/main has had; origin then
+# moved again. That is staleness: it must read behind, never diverged (a false page).
+d=$(setup caseG); promote_extending_a_bullet "$d"; git -C "$d/shared" fetch -q origin main
+git -C "$d/shared" show origin/main:CLAUDE.md > "$d/shared/CLAUDE.md"
+printf -- '- bullet one, now extended with the promoted learning\n- bullet two\n- bullet three (new)\n- a later promotion\n' > "$d/seed/CLAUDE.md"
+git -C "$d/seed" commit -qam later; git -C "$d/seed" push -q origin HEAD:main; git -C "$d/shared" fetch -q origin main
+check "stale surgical copy, origin moved again" "$d/shared" behind
+
 # ---------------------------------------------------------------- ledger hash form
 # Defect 2: the promote ledger deduped by BASENAME, so an EDITED memory file could
 # never be re-promoted. The fix keys it by content hash. Extract the hash form FROM
@@ -154,6 +166,112 @@ H1="$(h)"; printf 'one, now extended\n' > "$H/a/s.md"; H2="$(h)"
 if [ -n "$H1" ] && [ "$H1" != "$H2" ]
 then ok  "ledger hash moves when a memory file is EDITED (absent clone tolerated)"
 else bad "ledger hash is blind to an edit — update-dedup defect is back"; fi
+
+# ---------------------------------------------------------------- fast-forward the shared clone
+# Promotions land in skill files, and a NEW file only reaches the shared clone by a
+# fast-forward: a surgically written copy is untracked, and git refuses every later
+# fast-forward over it, even when the bytes match; a CLAUDE.md that is dirty against
+# HEAD blocks it the same way. The block is EXTRACTED VERBATIM from the skill.
+FFB="$ROOT/ff.sh"
+if python3 - "$SKILL" "$FFB" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+key = "Fast-forward the shared clone"
+if key not in s:
+    sys.exit("marker '%s' not found in skill" % key)
+blk = s[s.index(key):].split("```")[1]
+blk = "\n".join(l[3:] if l.startswith("   ") else l for l in blk.splitlines()).strip()
+open(dst, "w").write(blk + "\n")
+PY
+then :; else bad "could not extract the fast-forward block from the skill"; fi
+if [ ! -s "$FFB" ]; then bad "extracted fast-forward block is EMPTY"; fi
+grep -q 'merge --ff-only' "$FFB" || bad "extracted block never fast-forwards"
+grep -q 'rev-list --count origin/main..HEAD' "$FFB" || bad "extracted block does not check for local commits"
+grep -q 'abbrev-ref HEAD' "$FFB" || bad "extracted block does not check the branch"
+grep -q 'checkout -- CLAUDE.md' "$FFB" || bad "extracted block cannot heal a CLAUDE.md that blocks the fast-forward"
+
+ff()   { REPO="$1" OVERWRITE_OK="$2" bash "$FFB" 2>/dev/null; }
+blob() { git -C "$1" hash-object "$2"; }
+at_origin() { [ "$(git -C "$1" rev-parse HEAD)" = "$(git -C "$1" rev-parse origin/main)" ]; }
+promote_new_skill() {            # $1 = case dir: origin gains a NEW skill file (CLAUDE.md untouched)
+  mkdir -p "$1/seed/.nostromo-review-agent/skills/demo"
+  printf 'skill v1\n' > "$1/seed/.nostromo-review-agent/skills/demo/SKILL.md"
+  git -C "$1/seed" add -A; git -C "$1/seed" commit -qm promote; git -C "$1/seed" push -q origin HEAD:main
+}
+ship_edits_claude_md() {         # $1 = case dir, $2 = a line another ship adds to CLAUDE.md
+  printf -- '%s\n' "$2" >> "$1/seed/CLAUDE.md"
+  git -C "$1/seed" commit -qam "another ship"; git -C "$1/seed" push -q origin HEAD:main
+}
+
+d=$(setup caseF1); promote_new_skill "$d"; out=$(ff "$d/shared" yes)
+if printf '%s' "$out" | grep -q 'fast-forwarded' && at_origin "$d/shared" \
+   && [ -f "$d/shared/.nostromo-review-agent/skills/demo/SKILL.md" ] && [ -z "$(git -C "$d/shared" status --porcelain)" ]
+then ok  "ff: a clean clone fast-forwards; the NEW skill file arrives; tree clean"
+else bad "ff: a clean clone did not fast-forward cleanly ($out)"; fi
+
+d=$(setup caseF2)
+printf 'notes v1\n' > "$d/seed/notes.md"; git -C "$d/seed" add notes.md
+git -C "$d/seed" commit -qm notes; git -C "$d/seed" push -q origin HEAD:main
+git -C "$d/shared" pull -q --ff-only origin main
+printf 'notes v1\nlocal edit in progress\n' > "$d/shared/notes.md"
+promote_new_skill "$d"; out=$(ff "$d/shared" yes)
+if printf '%s' "$out" | grep -q 'fast-forwarded' && grep -q 'local edit in progress' "$d/shared/notes.md" \
+   && [ -f "$d/shared/.nostromo-review-agent/skills/demo/SKILL.md" ]
+then ok  "ff: an unrelated uncommitted edit survives the fast-forward"
+else bad "ff: an unrelated uncommitted edit was lost or blocked the fast-forward ($out)"; fi
+
+d=$(setup caseF3); ship_edits_claude_md "$d" "- from another ship"
+git -C "$d/shared" fetch -q origin main; git -C "$d/shared" show origin/main:CLAUDE.md > "$d/shared/CLAUDE.md"
+promote_new_skill "$d"; out=$(ff "$d/shared" yes)
+if printf '%s' "$out" | grep -q 'fast-forwarded' && at_origin "$d/shared" \
+   && [ -f "$d/shared/.nostromo-review-agent/skills/demo/SKILL.md" ] && [ -z "$(git -C "$d/shared" status --porcelain)" ]
+then ok  "ff: a stale identical copy of CLAUDE.md is healed, and the skill still arrives"
+else bad "ff: a stale identical copy of CLAUDE.md kept the clone stuck ($out)"; fi
+
+d=$(setup caseF4); ship_edits_claude_md "$d" "- ship A"
+git -C "$d/shared" fetch -q origin main; git -C "$d/shared" show origin/main:CLAUDE.md > "$d/shared/CLAUDE.md"
+ship_edits_claude_md "$d" "- ship B"; promote_new_skill "$d"; out=$(ff "$d/shared" yes)
+if printf '%s' "$out" | grep -q 'fast-forwarded' && at_origin "$d/shared" && grep -q 'ship B' "$d/shared/CLAUDE.md"
+then ok  "ff: an older stale copy is healed too; the clone reaches origin/main"
+else bad "ff: an older stale copy blocked the clone ($out)"; fi
+
+d=$(setup caseF5); H0=$(git -C "$d/shared" rev-parse HEAD)
+printf -- '- written mid-flight\n' >> "$d/shared/CLAUDE.md"; KEPT=$(blob "$d/shared" CLAUDE.md)
+ship_edits_claude_md "$d" "- upstream"; out=$(ff "$d/shared" no)
+if printf '%s' "$out" | grep -q 'SKIPPED' && [ "$(blob "$d/shared" CLAUDE.md)" = "$KEPT" ] \
+   && [ "$(git -C "$d/shared" rev-parse HEAD)" = "$H0" ]
+then ok  "ff: a mid-flight write is kept byte for byte when upstream also changed CLAUDE.md"
+else bad "ff: a mid-flight write was overwritten or the clone moved ($out)"; fi
+
+d=$(setup caseF6); printf -- '- written mid-flight\n' >> "$d/shared/CLAUDE.md"; KEPT=$(blob "$d/shared" CLAUDE.md)
+promote_new_skill "$d"; out=$(ff "$d/shared" no)
+if printf '%s' "$out" | grep -q 'fast-forwarded' && [ "$(blob "$d/shared" CLAUDE.md)" = "$KEPT" ] \
+   && [ -f "$d/shared/.nostromo-review-agent/skills/demo/SKILL.md" ]
+then ok  "ff: a mid-flight write survives a fast-forward that does not touch CLAUDE.md"
+else bad "ff: a mid-flight write was lost, or the skill did not arrive ($out)"; fi
+
+d=$(setup caseF7); git -C "$d/shared" checkout -q -b feature; KEPT=$(blob "$d/shared" CLAUDE.md)
+ship_edits_claude_md "$d" "- upstream"; out=$(ff "$d/shared" yes)
+if [ "$(git -C "$d/shared" rev-parse --abbrev-ref HEAD)" = feature ] \
+   && [ "$(git -C "$d/shared" rev-list --count feature..origin/main)" -ge 1 ] \
+   && [ "$(blob "$d/shared" CLAUDE.md)" = "$KEPT" ] && printf '%s' "$out" | grep -q 'SKIPPED'
+then ok  "ff: a clone on another branch is left alone"
+else bad "ff: a clone on another branch was moved or written ($out)"; fi
+
+d=$(setup caseF8); printf 'local\n' > "$d/shared/local.txt"; git -C "$d/shared" add local.txt
+git -C "$d/shared" commit -qm "local commit"; H0=$(git -C "$d/shared" rev-parse HEAD)
+ship_edits_claude_md "$d" "- upstream"; out=$(ff "$d/shared" yes)
+if [ "$(git -C "$d/shared" rev-parse HEAD)" = "$H0" ] && printf '%s' "$out" | grep -q 'refused' \
+   && git -C "$d/shared" show origin/main:CLAUDE.md | cmp -s - "$d/shared/CLAUDE.md"
+then ok  "ff: main with a local commit is never moved; CLAUDE.md is refreshed surgically"
+else bad "ff: main with a local commit was moved, or CLAUDE.md not refreshed ($out)"; fi
+
+d=$(setup caseF9); mkdir -p "$d/shared/.nostromo-review-agent/skills/demo"; printf 'my draft\n' > "$d/shared/.nostromo-review-agent/skills/demo/SKILL.md"
+promote_new_skill "$d"; out=$(ff "$d/shared" yes)
+if grep -q 'my draft' "$d/shared/.nostromo-review-agent/skills/demo/SKILL.md" && printf '%s' "$out" | grep -q 'untracked'
+then ok  "ff: an untracked collision refuses the fast-forward, keeps the file and names the reason"
+else bad "ff: an untracked collision was clobbered or the reason hidden ($out)"; fi
 
 echo "---- pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]
