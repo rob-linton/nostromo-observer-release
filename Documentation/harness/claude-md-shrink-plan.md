@@ -1,13 +1,16 @@
 # Plan: shrink CLAUDE.md into an index backed by skills
 
-Status, 2026-10-01: all six decisions settled (section 8). P0 done; PR-A merged (#977). PR-B built (P2):
-the new homes, reviewed row by row by five coverage reviewers and one accuracy reviewer, with their fixes
-applied. PR-C (P3–P6) has not started.
+Status, 2026-10-01: all six decisions settled (section 8). P0 done; PR-A merged (#977); PR-B merged (#978),
+reviewed row by row by five coverage reviewers and one accuracy reviewer; the global `~/.claude/CLAUDE.md`
+trimmed (52,094 → 7,993 bytes). PR-C (P3–P5) built: CLAUDE.md is the index (178 lines, 12,801 characters),
+parity passes, 31 references repointed, six descriptions trimmed, the adherence probes run. It merges once
+PR-A has reached every ship's clone (P1 exit).
 Companion files in this directory:
 
 - `claude-md-inventory.tsv`: every one of the 642 blocks in today's CLAUDE.md, with its line, size and
   one destination each (legend in the appendix).
-- `claude-md-proposed-index.md`: the proposed new CLAUDE.md, in full.
+- `claude-md-proposed-index.md`: the proposed new CLAUDE.md, in full. PR-C made it CLAUDE.md and removed
+  this copy (`git show source-revision-1162:Documentation/harness/claude-md-proposed-index.md`).
 
 ## 1. Summary
 
@@ -143,7 +146,7 @@ section 4.
 
 ### 3.5 What stays in CLAUDE.md
 
-See `claude-md-proposed-index.md`. It covers what the repo is; where knowledge lives and the placement
+See CLAUDE.md (it was `claude-md-proposed-index.md` until PR-C). It covers what the repo is; where knowledge lives and the placement
 rule; the persona and the frozen wire-value glossary (`flagbridge/src/role.rs` cites it); directives 0–4
 at 3–5 lines each; how the XO works (orchestrate, decide, escalate, comprehensive option, two-strike
 trigger, both halves, trust the box, mandatory directives, operator reports); Slack policy in one
@@ -379,9 +382,10 @@ Exit: every row that is not `KEEP`, `drop:*` or `heading` has its content at its
 marked `verified`. `check-claude-instructions.py` reports no frontmatter failures, and every new
 description is 400 characters or fewer.
 
-### P3. Rewrite CLAUDE.md as the index (PR-C)
+### P3. Rewrite CLAUDE.md as the index (PR-C) — built 2026-10-01
 1. Replace CLAUDE.md with `claude-md-proposed-index.md` as refined in review, staying at 200 lines and
-   20,000 characters or less. Fill in `<PRE_INDEX_SHA>` with the SHA from P0 step 2.
+   20,000 characters or less. Fill in `<PRE_INDEX_SHA>` with PR-C's base (P0 step 2): `source-revision-1162`, PR-B's merge,
+   whose CLAUDE.md is the last full text.
 2. Run `bin/skillmove-parity.py --base <the commit before PR-B> --allow
    Documentation/harness/claude-md-parity-allow.txt --haystack .claude/commands --haystack .claude/skills
    --haystack .claude/rules --haystack Documentation/harness/tick-reference.md`. The base makes the diff span
@@ -392,7 +396,7 @@ description is 400 characters or fewer.
 3. Fetch just before pushing. If another ship changed CLAUDE.md meanwhile, move those additions to their
    owning skills in this PR.
 
-### P4. Repoint every reference (PR-C)
+### P4. Repoint every reference (PR-C) — built 2026-10-01
 
 Run `git grep -n 'CLAUDE\.md' -- ':!Documentation/harness/claude-md-*'` and review every hit (86 files on
 2026-09-30): each that names a section which moves gets repointed. The known ones:
@@ -418,7 +422,7 @@ Run `git grep -n 'CLAUDE\.md' -- ':!Documentation/harness/claude-md-*'` and revi
 
 Exit: no reference points to a section that no longer exists.
 
-### P5. Trim skill descriptions (PR-C)
+### P5. Trim skill descriptions (PR-C) — built 2026-10-01
 The seven new skills add about 2.9K characters of listing (`skill-authoring` already landed in PR-A,
 along with shorter quoted descriptions for `nostromo-watchdog` and `nostromo-bus`). Rewriting the six
 longest remaining entries to 400 or fewer, in the "what, then Use when..." form and quoted, saves about
@@ -524,13 +528,18 @@ week.
 - **Found during PR-B, for the harness backlog:**
   - `bin/nostromo-credguard.sh restore-flagxo` copies the operator's credentials into the Flag XO login, the
     two-files-one-grant failure behind the 2026-09-07 outage; the skills now say not to use it; delete it.
-  - The XO recovery kickstarter (`term/lib/main.dart`, `_kickstarterPrompt`) asks for `/orchestrate` then
-    `/loop 10m /tick`, which starts two loops; it should ask for `/orchestrate` only.
+  - The XO recovery kickstarter (`term/lib/main.dart`, `_kickstarterPrompt`) asked for `/orchestrate` then
+    `/loop 10m /tick`, which starts two loops: fixed in PR-C.
+  - Headless crew never receive bus events (no pty: the term drops them; the broker counts them delivered).
+  - `broker/src/questions.rs` uses `last_term_to_server` as its human-keystroke check, which the term's 8 s
+    heartbeat always passes; I22 still asserts the retired Flag Bridge autodeploy timer.
   - `bin/nostromo-instrument-visual-signoff.py` (I16) is not in the floor, so nothing runs it.
   - sampleproject still has `Documentation/_internal/orchestrator-team-memory.md`; the memory-sync scribe now
     writes to owning skills, so retire the file or name it as the target.
 - **The per-worker sprint-progress line** (an operator memory directive, and a CLAUDE.md bullet) was never
-  in `tick.md`; its plan paths are from May 2026. Whether `/tick` should print it is the operator's call.
+  in `tick.md`; its plan paths are from May 2026. The operator retired it on 2026-10-01; don't re-add it.
+- **Unmarked worker pickers** follow directive 1 (pick; escalate only a high-severity, out-of-scope or
+  unknowable choice): operator ruling 2026-10-01.
 - **Skillgate** for MCP injection tools (D2).
 
 ## Appendix: inventory legend

@@ -316,7 +316,7 @@ def _run_gate(gates_dir: pathlib.Path, slug: str) -> dict:
         limit = int(os.environ["NOSTROMO_FLOOR_GATE_TIMEOUT_S"])
     try:
         # Its own process group: a timeout kills the gate AND anything it started (a
-        # subprocess.run timeout kills only the direct child; CLAUDE.md, orphaned builds).
+        # subprocess.run timeout kills only the direct child; shared-box skill, Processes.md: orphaned builds).
         p = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, start_new_session=True)
     except Exception as exc:  # noqa: BLE001 — any launch failure is a gate error, never a pass

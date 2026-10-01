@@ -23,7 +23,8 @@
 /// controller-side curl tooling (nostromo-watchdog, coordination-hints checks)
 /// reads `$OBSERVER_TERM_BROKER_URL`, so a controller reaches its own broker port
 /// rather than a hardcoded 8910 — this is what lets multiple logged-in NOSTROMO
-/// instances run on one host (see repo-root setup.sh / CLAUDE.md).
+/// instances run on one host (see repo-root setup.sh and the nostromo-stack
+/// skill, MultiInstance.md).
 library;
 
 import 'dart:io';

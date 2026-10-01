@@ -38,7 +38,7 @@ MECHANICAL DEFINITIONS (chosen here, so the verdict is reproducible)
       analysable). A row is in-window when `newest_ts - row_ts <= window`.
     * A live pair is suppressed only when BOTH panes report a parseable-and-
       DIFFERENT git remote (normalised scheme/user/`.git`-suffix away) — the
-      shared-remote rule from CLAUDE.md. Unknown/junk remotes stay permissive,
+      shared-remote rule from tick.md Step 6. Unknown/junk remotes stay permissive,
       so a missing field can never hide a collision.
     * LANE canonicalisation: `cso-w6`, `w6`, `w6-dead` all fold to `w6`.
 

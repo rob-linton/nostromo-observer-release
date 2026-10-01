@@ -1672,7 +1672,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
         'for this repo, and you have LOST all in-conversation memory of what you '
         'were doing — the files on disk are now your only source of truth. '
         'Before taking ANY orchestration action, rebuild situational awareness: '
-        '(1) read CLAUDE.md for your full operating doctrine; '
+        '(1) read CLAUDE.md (an index of your operating doctrine) and load the '
+        'skills it names when a situation calls for them, starting with pane-ops; '
         '(2) read MASTER_PLAN.md and ORCHESTRATOR_STATUS.md; '
         '(3) read the most recent files under reports/orchestrator/ '
         '(orchestrator-*.jsonl, super-tick-*.md, coordination-hints.json, '
@@ -1680,9 +1681,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
         '(4) inspect every worker pane via the broker MCP tools (list_panes, '
         'get_pane_status, read_screen) to see what each worker is doing right '
         'now; (5) reconcile what you find, update ORCHESTRATOR_STATUS.md, then '
-        'resume management by restarting the loops: run /orchestrate then '
-        '/loop 10m /tick (and /super-orchestrate + /loop 1h /super-tick if it was '
-        'running). Do not skip the disk read — your in-memory plan is gone.';
+        'resume management: run CronList, then start only the loops that are '
+        'missing (/nostromo-standup starts all three; singly, /orchestrate starts '
+        '/loop 15m /tick, /super-orchestrate starts /loop 1h /super-tick, and the '
+        'watchdog is /loop 1h /nostromo-watchdog). Never run two /tick loops. '
+        'Do not skip the disk read — your in-memory plan is gone.';
   }
 
   /// Intercept key events BEFORE xterm.dart's keytab / shortcut handlers.

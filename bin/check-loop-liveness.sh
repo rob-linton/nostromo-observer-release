@@ -9,7 +9,7 @@ fi
 # Closes the `loops-running` instrument gap (adversary panel wsuo52bfr F2 / critic-2):
 # `loops-running` had check_cmd:null and sat permanently UNKNOWN — the single most
 # consequential directive ("make sure tick and super-tick are running") had NO mechanical
-# liveness detector, so a silent /loop stall (CLAUDE.md: "20-40 min, no ticks") raised no
+# liveness detector, so a silent /loop stall (pane-ops skill, Recovery.md: 20-40 min, no ticks) raised no
 # alarm. The observable: /tick appends one decision row per pane per tick to
 # reports/orchestrator/orchestrator-YYYY-MM-DD.jsonl every ~10 min, so the NEWEST row's
 # mtime is a direct liveness signal for the reactive loop.

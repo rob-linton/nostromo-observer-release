@@ -19,7 +19,7 @@
 //!    mode performs it. Writes use Claude's own `proper-lockfile` mkdir-lock at
 //!    `${configDir}.lock` (an `flock` would NOT interlock).
 //!
-//! ## Safety invariants (see CLAUDE.md / the plan)
+//! ## Safety invariants (see the `/account-usage` skill / the plan)
 //! - Determine the active login FRESH every cycle; **never refresh the active
 //!   account** (that would rotate Claude Code's live token dead). Only refresh
 //!   *inactive* accounts, whose refresh token the vault alone holds.

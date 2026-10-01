@@ -474,8 +474,8 @@ coexisting with other logins. **Isolation model:** different Unix users are
 isolated for free (each `$HOME` gives its own `~/.observer` + `~/.observer-term`);
 the only shared resource is TCP ports, and `setup.sh` tags those per-login. The
 authoritative detail is in the repo — **read, don't re-derive**:
-`RUNSHEET.md` (full step-by-step + troubleshooting) and `CLAUDE.md` →
-"Parallel multi-session instances".
+`RUNSHEET.md` (full step-by-step + troubleshooting) and
+`.claude/skills/nostromo-stack/MultiInstance.md`.
 
 ```bash
 # clone the control repo (+ any worker project repos alongside)

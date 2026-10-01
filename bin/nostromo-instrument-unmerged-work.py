@@ -16,8 +16,9 @@ WHAT IT DETECTS
                            merge state is not yet computed) and has been
                            open longer than NOSTROMO_PR_STALE_MIN minutes.
                            A green PR is finished work; leaving it open converts
-                           finished work back into risk (CLAUDE.md: "land a
-                           GREEN PR before cutting the next branch").
+                           finished work back into risk (fleet-coordination skill,
+                           Merges.md: "land a green PR before cutting the next
+                           branch").
     3. `held_green_draft` — an OPEN DRAFT PR, open > NOSTROMO_PR_STALE_MIN, whose
                            checks all pass and which has no conflicts. A plan that
                            holds finished PRs as drafts (a sequencing gate) made

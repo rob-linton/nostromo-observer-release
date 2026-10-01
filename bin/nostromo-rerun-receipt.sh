@@ -7,8 +7,8 @@ fi
 # nostromo-rerun-receipt — record that somebody INDEPENDENTLY re-ran a green claim.
 #
 # WHY THIS EXISTS. I7 `claim-vs-rerun` has been red all night: green claims get relayed
-# onward and the relay adds authority without adding evidence. CLAUDE.md: "a controller
-# endorsement is NOT a second observation". The fix cannot be "remember to write a receipt" —
+# onward and the relay adds authority without adding evidence. verification skill: "agreeing with a
+# claim adds no evidence". The fix cannot be "remember to write a receipt" —
 # that is the resolution that keeps failing. This makes a conforming receipt one command.
 #
 # WHAT INDEPENDENCE MEANS HERE, and what it does NOT.

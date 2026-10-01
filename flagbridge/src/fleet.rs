@@ -17,7 +17,7 @@ use crate::adapter::SlotsView;
 use crate::model::{ConsoleRecord, Health, LinkPath, PaneSummary, Summary, UnpairReason};
 
 /// A turn frozen this long while `ready==false` is HUNG, not BUSY (§9.4.3, the
-/// busy-stuck tell). Six minutes, as `CLAUDE.md`'s busy_stuck threshold.
+/// busy-stuck tell). Six minutes, as `/tick` Step 5's busy_stuck threshold for a frozen stream.
 pub const HUNG_FROZEN_SECS: i64 = 360;
 
 /// The XO's state, derived (§9.4.3). Never reported by the ship.

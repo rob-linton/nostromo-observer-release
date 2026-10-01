@@ -9,7 +9,7 @@ fi
 # (or an explicit ref) via the GitHub API — FETCH-FREE, no local clone dependency.
 #
 # WHY: several intent-ledger checks used to `git -C <clone> grep origin/main` a LOCAL
-# clone whose origin/main can be hours stale (CLAUDE.md doctrine: "a check that reads a
+# clone whose origin/main can be hours stale (verification skill, WritingChecks.md: "a check that reads a
 # LOCAL origin/main ref without fetching is VACUOUS"). This hits the real remote every
 # run, so a regression merged after any clone's last pull is caught immediately.
 #

@@ -59,7 +59,7 @@ def reports_dir() -> pathlib.Path:
 
 def run(argv, timeout):
     """Run one step in its own process group, so a timeout kills everything it started (a
-    subprocess.run timeout kills only the direct child and orphans its children; CLAUDE.md)."""
+    subprocess.run timeout kills only the direct child and orphans its children; shared-box skill, Processes.md)."""
     t0 = time.monotonic()
     try:
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

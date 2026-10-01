@@ -196,7 +196,7 @@ fi
 # this term spawns, and self-heals if anything ever flips it back to
 # fullscreen. Load/dump JSON so hooks/statusLine and every other key survive;
 # back up before changing; idempotent (only writes when the value differs).
-# Never fails startup. See CLAUDE.md "Terminal renderer".
+# Never fails startup. See the nostromo-stack skill (Renderer.md).
 # --------------------------------------------------------------------------
 ensure_tui_default() {
   command -v python3 >/dev/null 2>&1 || {

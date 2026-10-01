@@ -11,7 +11,7 @@ THE REAL FAILURE IT CAME FROM
     test, an interactive verifier, /check-your-work and a controller audit
     Workflow — and produced an unreadable file for every restricted reader.
     Every gate measured the wrong property, and the orchestrator relayed the
-    worker's own "GREEN/done" onward as fact. CLAUDE.md's standing rules:
+    worker's own "GREEN/done" onward as fact. The standing rules (verification skill, SKILL.md and Claims.md):
     "a controller endorsement is NOT a second observation", "a commit message /
     self-reported fix-status is a claim, not a result — run the guard before
     repeating it", and "trust the box, not the green". This instrument is the

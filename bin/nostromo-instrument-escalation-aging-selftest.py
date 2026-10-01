@@ -9,8 +9,8 @@ I10 read neither. Two bugs compounded it: `_pointer_target` matched the AUTHORSH
 `resolved_by` (it starts "resol") and returned the author as the target, shadowing `ref`;
 and the indexed target kept the ref's original case while the lookup key is lowercased, so
 every upper-cased ref (`..._RETRACTED`, `..._FINAL`) indexed under a key the lookup could
-never form. This is the "close vocabulary the reader does not accept" defect that CLAUDE.md
-documents at length — a fix recorded in a vocabulary the reader rejects is invisible.
+never form. This is the "close vocabulary the reader does not accept" defect that the verification
+skill documents (WritingChecks.md) — a fix recorded in a vocabulary the reader rejects is invisible.
 
 The test drives the REAL instrument as a subprocess against synthetic escalations logs in a
 temp NOSTROMO_REPORTS_DIR, and asserts BOTH halves: a genuine disposition CLOSES its target

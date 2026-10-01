@@ -16,10 +16,10 @@ parallel**, on macOS or Linux. It has two independent stacks that share this rep
 You can run either stack alone. `./startup.sh` brings up the v2 stack (broker +
 observerd daemon + one terminal + remote bridge) in one command.
 
-> **New to this repo?** Read `QUICKSTART.md` for the five-minute path, `PLAN.md` +
-> `STATUS.md` for observerd's design and phase state, `SECURITY.md` for the threat
-> model, and `CLAUDE.md` for the full architecture + the orchestrator operating
-> doctrine. The rest of this file is install + run.
+> **New to this repo?** Read `QUICKSTART.md` for the five-minute path, `PLAN.md`
+> for observerd's design, `SECURITY.md` for the threat
+> model, and `CLAUDE.md` for an overview, the orchestrator's core rules and an
+> index of the skills that hold the rest of its doctrine. The rest of this file is install + run.
 
 ---
 

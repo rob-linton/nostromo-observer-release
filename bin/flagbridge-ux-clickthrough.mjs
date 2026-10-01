@@ -20,7 +20,7 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 //   did_what_it_says  a per-control expectation, checked. `#colhide` must actually hide
 //             #rightcol; COLS 3 must actually produce 3 columns. Without this the test only
 //             proves a click was accepted, which is the adjacent property again.
-//   clean     MULTI-CHANNEL error scan (CLAUDE.md): a rendered error state does NOT trip a
+//   clean     MULTI-CHANNEL error scan (verification skill, UX.md): a rendered error state does NOT trip a
 //             runtime-error detector, so every step scans the DOM for red/error text AND
 //             collects console errors AND uncaught exceptions. One channel is not proof.
 //

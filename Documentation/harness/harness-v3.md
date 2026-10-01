@@ -18,7 +18,7 @@ reasons are in [loop-rationale.md](loop-rationale.md).
 | Adversary panel | Fired from /tick and /super-tick; "no issues = failed audit"; all findings → escalations | /super-tick only; clean result allowed; delivery lenses by default (`mode: "harness"` for the harness); findings classed and routed; a failed lens, verifier or critic is reported and the run is never "clean"; an unanswered finding is UNVERIFIED (filed marked so), never refuted |
 | /tick housekeeping | ~10 tool calls | `bin/nostromo-tick-prelude.py` (one call) + `bin/nostromo-tick-snapshot.py` |
 | Loop files | tick.md 104 KB, super-tick.md 79 KB | 18 KB and 12 KB; doctrine CLAUDE.md already states is not repeated, and rules for rare situations moved to [tick-reference.md](tick-reference.md) |
-| CLAUDE.md promotions | Hourly, new bullets, crew dispatched to land them | Daily batch merged into existing bullets (net growth ≤ 0); a proposal file during a plan |
+| CLAUDE.md promotions | Hourly, new bullets, crew dispatched to land them | Daily batch to the skill or path rule that owns each learning (since PR-A, 2026-09-30); a proposal file during a plan |
 | Loop measurement | Model read 24 h of log by hand | `bin/nostromo-loop-stats.py`, including the harness/product commit split |
 | Plan-fidelity fan-out | The XO authored the Workflow script inline every hour | Checked in as `.claude/workflows/plan-fidelity.mjs` (≤5 agents), called with args |
 
@@ -27,7 +27,7 @@ reasons are in [loop-rationale.md](loop-rationale.md).
 1. `git pull --ff-only` in the controller clone. The loop files are re-read on the next fire.
 2. At a quiet moment, relaunch the XO session so it re-reads `CLAUDE.md` (read once at launch) and loads
    the freeze hook from `.claude/settings.json`. If the relaunch method also restarts crew panes
-   (`./term/startup.sh --restart` does), follow CLAUDE.md's checkpoint-and-hold rule for the crew first.
+   (`./term/startup.sh --restart` does), follow the checkpoint-and-hold rule (`pane-ops` skill, Crash.md) for the crew first.
    The hook is a project setting, so every ship that pulls gets it; worker clones are unaffected unless
    they hold their own `MASTER_PLAN.md`.
 3. Check: `python3 bin/nostromo-plan-state.py` prints the plan state and whether the freeze is on;

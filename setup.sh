@@ -332,7 +332,7 @@ NOSTROMO_INFORM_MIRROR=${NOSTROMO_INFORM_MIRROR:-full}
 # ONLY uncomment (and tag with -$N) if ONE user runs SEVERAL clones and wants
 # fully separate runtime state. NOTE: the orchestrator slash-commands reference
 # ~/.observer-term-review/... literally, so a tagged NOSTROMO_REVIEW_OBSERVER_TERM_DIR needs those read
-# via \$NOSTROMO_REVIEW_OBSERVER_TERM_DIR too — see CLAUDE.md "Parallel multi-session instances".
+# via \$NOSTROMO_REVIEW_OBSERVER_TERM_DIR too — see .nostromo-review-agent/skills/nostromo-stack/MultiInstance.md.
 # NOSTROMO_REVIEW_OBSERVER_TERM_DIR=\$HOME/.observer-term-$N
 # OBSERVER_DIR=\$HOME/.observer-$N
 

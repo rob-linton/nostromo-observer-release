@@ -20,8 +20,8 @@ fi
 set -uo pipefail
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MP="$R/MASTER_PLAN.md"
-# ORCHESTRATOR_STATUS.md is the loop's authoritative recovery-memory of the fleet (CLAUDE.md: "the
-# orchestrator's memory of the fleet"; the fatal-context recovery kickstarter reads it FIRST). The
+# ORCHESTRATOR_STATUS.md is the loop's authoritative recovery-memory of the fleet (CLAUDE.md directive 0: "the
+# fleet's memory"; the fatal-context recovery kickstarter reads it right after CLAUDE.md). The
 # current MASTER_PLAN is a lean "current plan only" doc that no longer carries lane blocks, so
 # ownership is recorded in the STATUS file — that is where the loop actually reads it back after a
 # compaction, which is the exact failure mode this check guards. Read it as the primary source.
