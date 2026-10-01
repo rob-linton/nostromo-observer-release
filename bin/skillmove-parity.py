@@ -21,8 +21,8 @@ Haystack:
     destination already held the text, or when the new homes landed in an earlier PR (PR-B before PR-C):
         bin/skillmove-parity.py --base <commit before PR-B> \
             --haystack .nostromo-review-agent/commands --haystack Documentation/harness/tick-reference.md
-  * never: this programme's own bookkeeping (the inventory, the plan and the proposed index), the
-    allow-list file, or an untracked copy of CLAUDE.md (CLAUDE.md.bak and the like). They quote the old
+  * never: this programme's own bookkeeping (the inventory, the plan, the proposed index and the
+    committed allow-list), the allow-list file, or an untracked copy of CLAUDE.md (CLAUDE.md.bak and the like). They quote the old
     text, so they would satisfy every token and prove nothing. Paths are compared after resolving
     symlinks, so a different spelling of the same file is still excluded.
 
@@ -48,6 +48,7 @@ BOOKKEEPING = {
     "Documentation/harness/claude-md-inventory.tsv",
     "Documentation/harness/claude-md-shrink-plan.md",
     "Documentation/harness/claude-md-proposed-index.md",
+    "Documentation/harness/claude-md-parity-allow.txt",  # quotes every allowed token; never evidence
 }
 BACKTICK = re.compile(r"`([^` \n]{3,})`")
 ALLCAPS = re.compile(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]{2,}\b")

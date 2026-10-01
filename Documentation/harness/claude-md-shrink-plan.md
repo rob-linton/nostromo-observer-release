@@ -1,8 +1,8 @@
 # Plan: shrink CLAUDE.md into an index backed by skills
 
-Status, 2026-09-30: critiqued with `/dev-check-plan` and its findings applied; all six decisions settled
-(section 8); P0 done and PR-A (which carries this plan) built as P1 describes. PR-B and PR-C have not
-started.
+Status, 2026-10-01: all six decisions settled (section 8). P0 done; PR-A merged (#977). PR-B built (P2):
+the new homes, reviewed row by row by five coverage reviewers and one accuracy reviewer, with their fixes
+applied. PR-C (P3–P6) has not started.
 Companion files in this directory:
 
 - `claude-md-inventory.tsv`: every one of the 642 blocks in today's CLAUDE.md, with its line, size and
@@ -341,7 +341,7 @@ Exit: PR-A is merged and has reached every ship's clone before PR-C merges. Conf
 or ask each ship over `#nostromo-bus`. A ship still running the old watchdog would merge learnings back
 into CLAUDE.md sections that PR-C deletes.
 
-### P2. Build the new homes (PR-B; additive, CLAUDE.md untouched)
+### P2. Build the new homes (PR-B; additive, CLAUDE.md untouched) — built 2026-10-01
 For each destination in `claude-md-inventory.tsv`:
 1. Pull its rows, e.g. `awk -F'\t' '$3=="pane-ops"' claude-md-inventory.tsv`. Blocks are split at
    paragraph boundaries, so each row has one destination. Where a row still feeds a second home, its
@@ -363,6 +363,11 @@ For each destination in `claude-md-inventory.tsv`:
    only what applies everywhere: disk hygiene, commit attribution and the SSM pointer. It is not in git,
    so its before/after sizes and the backup path go in PR-B's body.
 
+   **As done (2026-10-01):** the trim waits until PR-B is merged, so the moved rules are never absent.
+   sampleproject clones on this Mac load the global file, so the eight rules sampleproject does not carry yet
+   (`sampleproject-handover.md`) stay in it, in a short "pending sampleproject handover" block, until a sampleproject
+   lane lands them; everything else in the two private blocks is removed (52,094 bytes before).
+
 This can run in parallel: 3–4 subagents in isolated worktrees, one per skill group, each given its rows
 and section 4, with the main session integrating. Each agent reports the rows it verified in its own
 list, and the main session fills the TSV's `verified` column, which avoids merge conflicts on the TSV.
@@ -377,10 +382,13 @@ description is 400 characters or fewer.
 ### P3. Rewrite CLAUDE.md as the index (PR-C)
 1. Replace CLAUDE.md with `claude-md-proposed-index.md` as refined in review, staying at 200 lines and
    20,000 characters or less. Fill in `<PRE_INDEX_SHA>` with the SHA from P0 step 2.
-2. Run `bin/skillmove-parity.py --base <the commit before PR-B> --haystack .claude/commands --haystack
-   Documentation/harness/tick-reference.md`. The base makes the diff span both PRs; the haystack covers
-   destinations that held the text before PR-B (`tick.md`, `super-tick.md` and the rest). Every
-   identifier removed from CLAUDE.md must be found, or be allow-listed with a reason named in the PR.
+2. Run `bin/skillmove-parity.py --base <the commit before PR-B> --allow
+   Documentation/harness/claude-md-parity-allow.txt --haystack .claude/commands --haystack .claude/skills
+   --haystack .claude/rules --haystack Documentation/harness/tick-reference.md`. The base makes the diff span
+   both PRs; the haystack covers every destination, including those that held the text before PR-B
+   (`tick.md`, `super-tick.md` and the rest). Every identifier removed from CLAUDE.md must be found, or be
+   allow-listed with a reason (the allow-list groups its 95 entries by reason). PR-B ran this simulated
+   (CLAUDE.md swapped for the index) and it passed.
 3. Fetch just before pushing. If another ship changed CLAUDE.md meanwhile, move those additions to their
    owning skills in this PR.
 
@@ -391,11 +399,13 @@ Run `git grep -n 'CLAUDE\.md' -- ':!Documentation/harness/claude-md-*'` and revi
 
 | Reference | New target |
 |---|---|
-| `.claude/commands/tick.md` lines 10, 19, 55, 73, 153, 157, 254 | `pane-ops` (decision tree, injection rules, provenance ladder); Slack policy inline in Step 0.5; tick-reference (git-push broadcast; the floor gates' meanings, line 55) |
+| `.claude/commands/tick.md` lines 10, 19, 55, 166, 267 (as of PR-B; the Slack policy and the git-push broadcast pointers were fixed in PR-B) | `pane-ops` (decision tree line 19, injection rules line 166, provenance ladder line 267); tick-reference §13 (the floor gates' meanings, line 55) |
 | `setup.sh:330`, `.env.example:18, 50` ("Parallel multi-session instances") | `nostromo-stack/MultiInstance.md` |
 | `term/startup.sh:194` ("Terminal renderer") | `nostromo-stack/Renderer.md` |
 | `bin/nostromo-floor.py:315` (comment: a subprocess timeout kills only the direct child) | `shell-git` |
-| `.claude/commands/super-tick.md:143` (two-strike payload) | `fleet-coordination/Decisions.md` |
+| `.claude/commands/super-tick.md:143` (two-strike payload) | Done in PR-B |
+| `.claude/commands/account-usage.md:188` ("the `integration_test` beauty pass in CLAUDE.md") | `verification/UX.md` |
+| `.claude/commands/new-master-plan.md:294` ("the CLAUDE.md live-status" block) | `tick.md` / `super-tick.md` Step 8 |
 | `.claude/commands/blockers.md:117, 145` (phantom-GO doctrine); `:123` (MASTER_PLAN live block) | `pane-ops/Driving.md`; `tick.md` |
 | `.claude/commands/report.md:191` ("Why reports/orchestrator/") | `nostromo-stack/Startup.md` (`:97`, test both halves, stays valid) |
 | `.claude/commands/harness-review.md`, `nostromo-watchdog.md`, `nostromo-reset.md` | Wording that assumes CLAUDE.md holds the doctrine |
@@ -511,6 +521,16 @@ week.
   deployment hosts, §31 no Rust builds in Docker, §35 no LTO by default, §38 secrets). Some items, like
   the Phase 3 and Phase 4 budgets, may be out of date. The work itself is P2 step 6.
 - **Auto-memory pointers** on each XO login (P4, optional).
+- **Found during PR-B, for the harness backlog:**
+  - `bin/nostromo-credguard.sh restore-flagxo` copies the operator's credentials into the Flag XO login, the
+    two-files-one-grant failure behind the 2026-09-07 outage; the skills now say not to use it; delete it.
+  - The XO recovery kickstarter (`term/lib/main.dart`, `_kickstarterPrompt`) asks for `/orchestrate` then
+    `/loop 10m /tick`, which starts two loops; it should ask for `/orchestrate` only.
+  - `bin/nostromo-instrument-visual-signoff.py` (I16) is not in the floor, so nothing runs it.
+  - sampleproject still has `Documentation/_internal/orchestrator-team-memory.md`; the memory-sync scribe now
+    writes to owning skills, so retire the file or name it as the target.
+- **The per-worker sprint-progress line** (an operator memory directive, and a CLAUDE.md bullet) was never
+  in `tick.md`; its plan paths are from May 2026. Whether `/tick` should print it is the operator's call.
 - **Skillgate** for MCP injection tools (D2).
 
 ## Appendix: inventory legend

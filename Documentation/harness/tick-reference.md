@@ -74,13 +74,16 @@ was reached: say so, never report it as delivered.
 
 ## 9. Slack: the legacy direct `-ask` path
 
-A per-login ship (no `NOSTROMO_CALLSIGN`) gets `callsign-required` from `ask_operator`, and a broker without
-the Fleet-Inbox tools has none of them. Then: post the question to `<ask>` yourself (leading with `🛰️`),
-record it in `reports/orchestrator/slack-open-questions.json` (`{questions:[{id, posted_ts, question,
-severity, status, answered_where, answer_summary, ack_posted_ts}]}`), take answers from the direct `<ask>`
-poll (they arrive as operator messages), and ack each answered question with a `🛰️` post: routine →
-`🛰️ Got it — <restate> → <what you're doing now>.`; a GO → `🛰️ Got your GO — proceeding now: <honest
-one-line picture + what you're doing>.` One ack per question.
+A per-login ship (no `NOSTROMO_CALLSIGN`) gets `{"error":"callsign-required"}` from `ask_operator`, and a
+broker without the Fleet-Inbox tools has none of them. (Where `ask_operator` works, its `options_json` keys
+are numbers, `{"key":1,…}`; a quoted number is accepted, a name like `"go"` is refused.) Then: post the
+question to `<ask>` yourself (leading with `🛰️`), record it in
+`reports/orchestrator/slack-open-questions.json`
+(`{questions:[{id, posted_ts, question, severity, status, answered_where, answer_summary, ack_posted_ts}]}`),
+take answers from the direct `<ask>` poll (they arrive as operator messages; each `slack_poll` returns
+`latest_ts`, the next `since_ts`), and ack each answered question with a `🛰️` post: routine →
+`🛰️ Got it — <restate> → <what you're doing now>.`; a GO →
+`🛰️ Got your GO — proceeding now: <honest one-line picture + what you're doing>.` One ack per question.
 
 ## 10. Topic overlap between lanes
 
@@ -107,3 +110,106 @@ notification "topic overlap: <a> and <b>" with title "orchestrator"' 2>/dev/null
   `PLAN_STATE: IN_FLIGHT` the file is frozen with the rest of `bin/`, so the operator lands it (their own
   commit, or a `/harness-review` window). Put the ruling text you need in front of them with the claim's refs
   and the evidence receipts' timestamps.
+
+## 12. A lane landed on a branch other lanes track (git-push broadcast)
+
+When two or more lanes share a `git_remote_url` (two clones of one repo) and one lands a commit on a branch
+the others track (a push to it, or a PR merged into `main`), every other lane on that remote gets a pull
+heads-up in the same tick, so their trees do not drift apart:
+- **Detect** after the snapshot refresh: compare each lane's `git rev-parse HEAD` and, when tracking is set,
+  `origin/<branch>` with the previous tick's `last_observed_head` / `last_observed_origin_branch_head` in
+  `pane-state.json`. A lane pushing its own PR branch is not a trigger; only a branch the other lane tracks
+  (usually `main`) moving is.
+- **Send** each other lane on that remote, as one line (`send_input` plus `send_control(enter)`):
+  ```
+  [orchestrator] heads-up: <other lane> just pushed/merged to <remote> (commit <short sha>). At your next
+  safe checkpoint (end of the current sub-step, before your next commit), run git pull --rebase. No need
+  to interrupt an edit.
+  ```
+- **Once per (source sha, target lane)**, recorded in `reports/orchestrator/git-push-broadcasts.jsonl`
+  (`{ts, source_pane, target_pane, source_sha, broadcast_action_result}`); check it before sending.
+- **Skip** a paused, user-active, console-active or not-ready lane and retry on the first tick it clears;
+  defer one tick for a lane in the middle of a git operation itself (editing under `**/.git/**`, or just
+  sent a commit, push or pull). The heads-up uses that lane's one action for the tick.
+- This runs alongside the file-collision check; neither replaces the other.
+
+## 13. Floor gates, escalations and receipts (Harness v3)
+
+The floor (`bin/nostromo-floor.py`; gates controller-clone-fresh, unmerged-work, claim-vs-rerun,
+deploy-current, category-vocabulary, escalation-aging, close-without-fix) is advisory: it prints `CLEAR` or
+`ATTENTION` and blocks nothing (`NOSTROMO_FLOOR_BLOCKING=1` restores the v2 behaviour as a rollback). While
+MASTER_PLAN says `PLAN_STATE: IN_FLIGHT`, `bin/nostromo-freeze-guard.py` refuses harness edits; defects go to
+`bin/nostromo-harness-backlog.py` and the operator lands them with `/harness-review`. Never answer a finding
+with a new rule, gate or check script. `bin/nostromo-loop-stats.py` reports the harness vs product split.
+
+- **Logs are append-only.** Correct a wrong decision-log or `escalations.jsonl` row by appending a correction
+  that names it, never by rewriting it, and never to clear a gate. A row's own schema defect (the
+  category-vocabulary gate) is discharged by appending, after the bad row,
+  `{"row_type":"correction","corrects":{"ts":…,"pane_id":…},"reason":"<at least 20 chars>"}`; a green
+  claim is never discharged that way.
+- **Closing an escalation.**
+  - Use `bin/nostromo-escalation-close.py --match`, which matches a row's `reason` or `id` exactly
+    (case-insensitive), never its label or a substring. Pass a long unicode `reason` through a Python
+    subprocess, not the shell.
+  - File every escalation with a short stable `id` (`<runid>_<sev>:<slug>`), and close an id-bearing row by
+    its id. The CLI refuses a prose match on such a row, and a close stamped after `ID_CLOSE_CUTOFF`
+    (2026-09-23T16:00Z) that reaches it only through its prose is reported `id-row-closed-by-shared-reason`
+    and does not count. A row with no id is closed by passing its whole `reason` verbatim.
+  - Free text never closes an escalation. A later row of the same kind closes it only with a structured close:
+    a truthy resolution field (`resolved`, `resolved_at`, `resolution`) or a close-class `state` /
+    `disposition` (what the close CLI writes: resolved, superseded, stood_down, operator_gated). A
+    `RESOLVED` in `reason` or `screen_excerpt` closes nothing. The one kind the CLI cannot match, the empty
+    identity `('','')` (no label, no reason, no id; an id-only row is closed by its id), is closed by hand
+    with a row carrying a truthy `resolution` field.
+  - The aging gate is `bin/nostromo-instrument-escalation-aging.py` (closure logic in `resolution_of` and
+    `_structured_close`; selftest `bin/nostromo-instrument-escalation-aging-selftest.py`). Re-run it after a
+    close and confirm the open count dropped; the CLI's exit 0 is not proof.
+- **Stand-downs.** Stand down only what is genuinely operator-gated or decided, with its evidence. A close
+  that claims a fix (for example "fixed", "landed", "corrected", "merged", "committed", "added", "removed",
+  "updated", "moved", "now says"; the full list is `FIX_MARKERS` in
+  `bin/nostromo-instrument-close-without-fix.py`) must cite an artifact made in the escalation's window that
+  names the escalation id: a PR title or body, the message of a commit touching the cited file, or the cited
+  SHA's own message. Re-close a flagged close honestly, citing the real artifact (`#PR`, file or SHA), or as a
+  decision close with none of those words, which the gate reports as `retracted`. When the condition is
+  gone but no artifact named the escalation, close it as a decision, with at least 40 characters of
+  evidence in the reason: `stood_down` (refused for a critical escalation and for an operator question,
+  an `opq:` id), or `superseded` into a still-open escalation of the same or higher severity. Never edit an
+  already-merged PR's title or body, or amend a merged commit, to add an escalation id after the fact. (The
+  gate is I8, selftest `bin/nostromo-instrument-close-without-fix-selftest.py`, added under a one-time
+  operator carve-out on 2026-09-17: do not delete it as stray re-instrumentation.)
+- **claim-vs-rerun.** A lane's green claim on this plan needs independent corroboration:
+  - a green build train containing the PR at its exact head sha (read from
+    `${BUILD_TRAIN_DIR}/results/*.json`; a `--no-run`, compile-only, zero-test or killed step does not
+    count), or
+  - an XO re-run through
+    `bin/nostromo-rerun-receipt.sh --claim-ref <a printed ref> --by xo --claimed-by <lane> --claimed-cmd '<the literal claimed command>' -- <a command containing it>`,
+    which measures the exit code (a hand-typed receipt is `unmeasured`). `--claimed-cmd` must be the literal
+    command, contained verbatim in the command run. `claim_ref` must exactly equal one of the refs the
+    finding prints (for a claim in the XO's own row, the pane label and `pane_id`, not the sha; a ref of 40
+    characters or fewer is taken verbatim). The receipt must be later than the claim; a stated count that
+    differs is `COUNT-MISMATCH`.
+
+  An uncorroborated claim does not clear by ageing: once it leaves the 24-hour live window
+  (`NOSTROMO_CLAIM_WINDOW_H`) it stays a finding, marked `EXPIRED-UNCORROBORATED`, for the rest of the 7-day
+  look-back, and only a receipt, a train or a `--waive --reason '<at least 40 chars>'` row
+  discharges it. Repeating a worker's "12/12 green" in your own `reasoning_summary` makes it your claim:
+  write rows neutrally unless you re-ran it. Claims are attributed to the plan by `floor-config.json`
+  `execution_branch_include`; prove any change to it red and green against the live PR corpus.
+- **Before merging a change that widens what a floor gate sees**, run the new gate against the live log from
+  the branch and discharge every newly visible finding first.
+- **unmerged-work's PASS does not cover everything.** It sees pushed branches, open PRs and committed local
+  branches in the worker clones that match the plan allowlist; uncommitted or untracked files, and local
+  branches outside the allowlist, are invisible to it. Check `git ls-remote origin <branch>` and expand every
+  `??` entry per clone before treating it as "nothing unpreserved".
+- **A cost or compliance gate must be scoped to the current plan**; a retired program's gate reports a false
+  clean. A confirmed panel finding that bears on a gate is fixed before that gate is passed, never carried
+  past it as "optional".
+- **Gate scripts.** The floor finds a gate only as `bin/nostromo-instrument-<slug>.py` and runs it with
+  Python (the old `nostromo-instruments.sh` runner was retired in v2), so a shell check needs a Python
+  wrapper. Gates report through `bin/nostromo-instrument-lib.py`, which turns `checked==0` into VACUOUS: a
+  wrapper must report the real count (`checked>=1`), or a pass looks like a gate that stopped looking.
+- **Keep the loop files current with the gate scripts.** After resyncing gate scripts from `origin/main`,
+  resync `tick.md` and `super-tick.md` too (they are re-read each fire); better, fast-forward the clone. For
+  a clone that is behind, dirty and 0 ahead: `git stash push -- <your local diffs>`,
+  `git checkout HEAD -- <files already resynced by hand>`, `git pull --ff-only`, `git stash pop`, then
+  confirm `git rev-list --count HEAD..origin/main` is 0. Never `reset --hard` a shared tree.
