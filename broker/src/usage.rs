@@ -26,6 +26,11 @@
 //! - The vault ([`Vault`], `~/.nostromo-review-term/usage-accounts.json`, 0600) holds
 //!   secrets and is NEVER serialized outward. [`AccountUsage`] carries only
 //!   derived numbers + labels.
+//! - **A 429 from the usage endpoint silences that account until its Retry-After
+//!   has passed** (operator rule, 2026-10-04): no usage request, no refresh, no
+//!   credentials read. The instant is persisted in the vault so a restart does
+//!   not re-ask. See [`retry_after_backoff_secs`] and the gate at the top of
+//!   `poll_one`.
 
 use crate::state::{observer_term_dir, AppState};
 use crate::time_util::now_millis;
@@ -58,6 +63,20 @@ const USER_AGENT: &str = "claude-cli/2.1.235 (nostromo-usage)";
 /// assumed abandoned and stolen. Matches proper-lockfile's 10s default.
 const LOCK_STALE_MS: i64 = 10_000;
 const LOCK_MAX_TRIES: u32 = 6;
+
+/// Backoff after a 429 whose `Retry-After` is missing or unreadable: ten minutes. The values
+/// seen from this endpoint were 415 s, 1172 s and 1782 s, and asking again too early is what
+/// made the 1172 s grow to 1782 s (2026-10-01), so a guess errs long rather than short. Ten
+/// minutes is still short enough that a lost header costs only a few skipped readings.
+pub const DEFAULT_RETRY_AFTER_SECS: u64 = 600;
+/// Ceiling on any usage backoff, parsed from a header or restored from the vault, so one bad
+/// header (or a vault copied from a host whose clock is ahead) cannot stop the poller from
+/// measuring an account for a day.
+pub const MAX_RETRY_AFTER_SECS: u64 = 6 * 3600;
+/// Random extra wait added to a Retry-After, in ms (1-5 s), so the retry does not land on the
+/// exact second the server's window opens.
+const RETRY_AFTER_JITTER_MIN_MS: i64 = 1_000;
+const RETRY_AFTER_JITTER_MAX_MS: i64 = 5_000;
 
 // ---- config --------------------------------------------------------------
 
@@ -320,6 +339,17 @@ pub struct AccountUsage {
     /// When these numbers were last successfully refreshed, epoch ms.
     pub updated_at_ms: i64,
     pub state: UsageState,
+    /// Epoch ms before which the poller will not ask the usage endpoint about this account,
+    /// because its last request got a 429. 0 = not rate-limited. While it is set the row is
+    /// `Stale` and carries its last-known numbers, so a reader should show "rate-limited,
+    /// next try <this time>" rather than "never measured".
+    #[serde(default)]
+    pub rate_limited_until_ms: i64,
+    /// The backoff that 429 set, in seconds: the server's Retry-After, or
+    /// [`DEFAULT_RETRY_AFTER_SECS`] when it sent none we could read, capped at
+    /// [`MAX_RETRY_AFTER_SECS`]. 0 when not rate-limited.
+    #[serde(default)]
+    pub retry_after_secs: i64,
 }
 
 pub type UsageStore = ArcSwap<Vec<AccountUsage>>;
@@ -353,6 +383,16 @@ pub struct VaultEntry {
     /// NOT excluded = enabled) keeps every account in the pool by default.
     #[serde(default)]
     pub excluded_from_auto: bool,
+    /// The usage endpoint's 429 backoff for this account: epoch ms before which `poll_one`
+    /// sends it no usage request (and neither refreshes its token nor reads the credentials
+    /// file for it). 0 = none. Persisted here for the same reason as `Vault::last_swap_ms`:
+    /// it is broker-derived runtime state that is still true after a restart, and nobody else
+    /// would tell the broker again, so a restart would otherwise re-ask at once. Not a secret.
+    #[serde(default)]
+    pub rate_limited_until_ms: i64,
+    /// The seconds that backoff was set for (see `AccountUsage::retry_after_secs`).
+    #[serde(default)]
+    pub retry_after_secs: i64,
 }
 
 impl VaultEntry {
@@ -392,18 +432,34 @@ pub struct Vault {
     /// swapped, which is exactly the old behaviour.
     #[serde(default)]
     pub last_swap_ms: i64,
+    /// Where `save()` writes. `None` (always, outside tests) = the real
+    /// `~/.nostromo-review-term/usage-accounts.json`. Never serialized.
+    ///
+    /// Tests set a throwaway path through [`Vault::for_test`]. Before this existed, any test
+    /// that reached `save_or_warn` on `AppState::for_test()` (e.g. `set_account_auto`) wrote
+    /// its EMPTY test vault over the operator's live vault whenever `cargo test` ran without
+    /// `NOSTROMO_REVIEW_OBSERVER_TERM_DIR` set, and a broker restart before the next poll re-saved it would
+    /// have lost every inactive account's refresh token.
+    #[serde(skip)]
+    pub save_path: Option<PathBuf>,
 }
 
 impl Vault {
-    fn path() -> anyhow::Result<PathBuf> {
+    fn default_path() -> anyhow::Result<PathBuf> {
         Ok(observer_term_dir()?.join("usage-accounts.json"))
     }
 
     pub fn load() -> Self {
-        match Self::path()
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-        {
+        match Self::default_path() {
+            Ok(p) => Self::load_from(&p),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// `load()` from an explicit path (the restart round-trip test reads back the file a
+    /// previous "broker" wrote).
+    pub fn load_from(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path).ok() {
             Some(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
                 tracing::warn!("usage-accounts.json unreadable ({e}); starting empty");
                 Self::default()
@@ -412,9 +468,26 @@ impl Vault {
         }
     }
 
+    /// An empty vault whose `save()` goes to a unique throwaway file, never the live vault.
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("nostromo-usage-vault-test-{}", std::process::id()))
+            .join(format!("usage-accounts-{n}.json"));
+        Self {
+            save_path: Some(path),
+            ..Self::default()
+        }
+    }
+
     /// Atomic 0600 persist (tmp + fsync + rename), mirroring `LayoutStore::save`.
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::path()?;
+        let path = match &self.save_path {
+            Some(p) => p.clone(),
+            None => Self::default_path()?,
+        };
         let dir = path
             .parent()
             .map(PathBuf::from)
@@ -575,20 +648,131 @@ pub fn build_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
+/// Why a usage request produced no numbers. A 429 is its own case because it changes what
+/// the poller may do next: nothing, for that account, until the Retry-After has passed.
+#[derive(Debug)]
+enum UsageFetchError {
+    /// HTTP 429. `retry_after` is the raw `Retry-After` value when the server sent one that
+    /// is valid header text; `None` otherwise.
+    RateLimited {
+        retry_after: Option<String>,
+    },
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for UsageFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited { retry_after } => write!(
+                f,
+                "usage endpoint 429 Too Many Requests (Retry-After {})",
+                retry_after.as_deref().unwrap_or("missing")
+            ),
+            Self::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<reqwest::Error> for UsageFetchError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Other(e.into())
+    }
+}
+
 async fn fetch_usage(
     client: &reqwest::Client,
+    usage_url: &str,
     access_token: &str,
-) -> anyhow::Result<UsageResponse> {
+) -> Result<UsageResponse, UsageFetchError> {
     let resp = client
-        .get(USAGE_URL)
+        .get(usage_url)
         .bearer_auth(access_token)
         .header("anthropic-beta", OAUTH_BETA)
         .send()
         .await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("usage endpoint {}", resp.status());
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        return Err(UsageFetchError::RateLimited { retry_after });
+    }
+    if !status.is_success() {
+        return Err(UsageFetchError::Other(anyhow::anyhow!(
+            "usage endpoint {status}"
+        )));
     }
     Ok(resp.json::<UsageResponse>().await?)
+}
+
+/// Seconds from `now_ms` until the server says to retry, from a `Retry-After` value
+/// (RFC 9110 §10.2.3): `delta-seconds`, or an HTTP-date in any of the three forms RFC 9110
+/// requires a recipient to accept. `None` when the value is neither (empty, negative,
+/// fractional, a malformed date). A date already in the past is `Some(0)`: the server says
+/// "now", and the poll interval is the floor anyway. A delta too long for a `u64` saturates;
+/// it is absurdly large, not unreadable, and the caller caps it.
+fn parse_retry_after_secs(value: &str, now_ms: i64) -> Option<u64> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(v.parse::<u64>().unwrap_or(u64::MAX));
+    }
+    let when = httpdate::parse_http_date(v).ok()?;
+    let when_ms =
+        i64::try_from(when.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+    let delta_ms = when_ms.saturating_sub(now_ms);
+    if delta_ms <= 0 {
+        return Some(0);
+    }
+    // Round up: a date 0.4 s ahead still means "not yet".
+    Some(((delta_ms + 999) / 1000) as u64)
+}
+
+/// The backoff, in seconds, to apply after a 429 whose `Retry-After` header is `header`:
+/// the parsed value capped at [`MAX_RETRY_AFTER_SECS`], or [`DEFAULT_RETRY_AFTER_SECS`] when
+/// the header is missing or unreadable.
+fn retry_after_backoff_secs(header: Option<&str>, now_ms: i64) -> u64 {
+    match header.and_then(|h| parse_retry_after_secs(h, now_ms)) {
+        Some(secs) => secs.min(MAX_RETRY_AFTER_SECS),
+        None => DEFAULT_RETRY_AFTER_SECS,
+    }
+}
+
+/// The "do not poll before" instant for a backoff of `secs` plus `jitter_ms`, never more than
+/// [`MAX_RETRY_AFTER_SECS`] past `now_ms` (so a fresh stamp is never one the restore-time
+/// cap in [`effective_backoff_until_ms`] would cut).
+fn backoff_until_ms(now_ms: i64, secs: u64, jitter_ms: i64) -> i64 {
+    let max_ms = (MAX_RETRY_AFTER_SECS as i64) * 1000;
+    let want_ms = (secs.min(MAX_RETRY_AFTER_SECS) as i64) * 1000 + jitter_ms.max(0);
+    now_ms.saturating_add(want_ms.min(max_ms))
+}
+
+/// The backoff a stored stamp still imposes at `now_ms`: 0 when there is none or it has
+/// passed; the stamp itself when it is within [`MAX_RETRY_AFTER_SECS`]; otherwise exactly
+/// `now + MAX_RETRY_AFTER_SECS`. The caller persists a cut stamp, so the cap is applied once
+/// and the backoff then runs out; capping afresh every cycle would never let it expire.
+pub fn effective_backoff_until_ms(stored_until_ms: i64, now_ms: i64) -> i64 {
+    if stored_until_ms <= now_ms {
+        return 0;
+    }
+    let cap = now_ms.saturating_add((MAX_RETRY_AFTER_SECS as i64) * 1000);
+    stored_until_ms.min(cap)
+}
+
+/// Epoch ms as local RFC 3339 for log lines ("until 2026-10-05T00:41:12+11:00").
+fn fmt_local_ms(ms: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(ms as i128 * 1_000_000)
+        .ok()
+        .and_then(|t| {
+            t.to_offset(crate::time_util::local_offset())
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| ms.to_string())
 }
 
 async fn fetch_profile(
@@ -722,7 +906,7 @@ async fn run_cycle(
     let mut results: Vec<AccountUsage> = Vec::new();
     for key in keys {
         let is_active = active_key.as_deref() == Some(key.as_str());
-        let usage = poll_one(state, &key, is_active, ident_cache).await;
+        let usage = poll_one(state, &key, is_active, ident_cache, USAGE_URL).await;
         results.push(usage);
     }
     // Deterministic order: active first, then by label (shared with the instant
@@ -799,11 +983,13 @@ async fn resolve_identity(
 
 /// Poll usage for a single vaulted account. Uses the file token for the active
 /// account (never refreshes it); refreshes inactive accounts when near expiry.
+/// `usage_url` is [`USAGE_URL`] in production; tests point it at a local fake.
 async fn poll_one(
     state: &AppState,
     account_key: &str,
     is_active: bool,
     ident_cache: &mut std::collections::HashMap<String, Identity>,
+    usage_url: &str,
 ) -> AccountUsage {
     let cfg = &state.usage_config;
     let client = &state.usage_http;
@@ -817,6 +1003,59 @@ async fn poll_one(
         (entry, token)
     };
     let last_known = last_known_usage(state, account_key).await;
+
+    // 0. The 429 backoff gate. It sits ABOVE all token handling, so a rate-limited account
+    //    gets no usage request, no refresh and no credentials read until its Retry-After has
+    //    passed, on the active path (file token) and the inactive path (refresh) alike.
+    //    Operator rule 2026-10-04; on 2026-10-01 asking every 180 s through a 429 grew the
+    //    Retry-After from 1172 s to 1782 s and kept the active account unmeasured for hours.
+    let now = now_millis();
+    let until = effective_backoff_until_ms(entry.rate_limited_until_ms, now);
+    if until != entry.rate_limited_until_ms {
+        // Expired (→ 0) or cut back to the 6 h cap: write the corrected stamp down, so a cut
+        // stamp runs out instead of being re-cut forever and the file says what is in force.
+        if until > 0 {
+            tracing::warn!(
+                account = %label_for(cfg, &entry),
+                stored_until_ms = entry.rate_limited_until_ms,
+                until = %fmt_local_ms(until),
+                until_ms = until,
+                "usage 429 backoff was stamped more than {MAX_RETRY_AFTER_SECS} s ahead (a bad \
+                 Retry-After, a clock moved back, or a vault from another host); cut to the cap"
+            );
+        }
+        let mut vault = state.usage_vault.lock().await;
+        if let Some(e) = vault.accounts.get_mut(account_key) {
+            e.rate_limited_until_ms = until;
+            if until == 0 {
+                e.retry_after_secs = 0;
+            } else {
+                e.retry_after_secs = e.retry_after_secs.min(MAX_RETRY_AFTER_SECS as i64);
+            }
+        }
+        vault.save_or_warn("poll cycle: usage 429 backoff expired or capped");
+    }
+    if until > 0 {
+        tracing::debug!(
+            account_key,
+            until_ms = until,
+            "usage 429 backoff in force; not polling this account"
+        );
+        // Stale with last-known numbers, exactly as a failed fetch reads: failover never
+        // treats it as a measured (let alone 0%) account.
+        let mut u = degraded(
+            account_key,
+            label_for(cfg, &entry),
+            entry.email.clone(),
+            entry.subscription_type.clone(),
+            is_active,
+            !entry.excluded_from_auto,
+            &last_known,
+        );
+        u.rate_limited_until_ms = until;
+        u.retry_after_secs = entry.retry_after_secs.min(MAX_RETRY_AFTER_SECS as i64);
+        return u;
+    }
 
     // Decide which token to use.
     let mut needs_login = false;
@@ -881,6 +1120,8 @@ async fn poll_one(
             auto_enabled,
             updated_at_ms: entry.last_ok_ms,
             state: UsageState::NeedsLogin,
+            rate_limited_until_ms: 0,
+            retry_after_secs: 0,
         };
     }
 
@@ -896,7 +1137,7 @@ async fn poll_one(
         );
     };
 
-    match fetch_usage(client, &token).await {
+    match fetch_usage(client, usage_url, &token).await {
         Ok(u) => {
             let five = u
                 .five_hour
@@ -911,6 +1152,9 @@ async fn poll_one(
                 let mut vault = state.usage_vault.lock().await;
                 if let Some(e) = vault.accounts.get_mut(account_key) {
                     e.last_ok_ms = now;
+                    // A measurement ends any backoff.
+                    e.rate_limited_until_ms = 0;
+                    e.retry_after_secs = 0;
                 }
                 vault.save_or_warn("poll cycle: per-account usage refresh");
             }
@@ -925,7 +1169,54 @@ async fn poll_one(
                 auto_enabled,
                 updated_at_ms: now,
                 state: UsageState::Fresh,
+                rate_limited_until_ms: 0,
+                retry_after_secs: 0,
             }
+        }
+        Err(UsageFetchError::RateLimited { retry_after }) => {
+            use rand::Rng;
+            let now = now_millis();
+            let secs = retry_after_backoff_secs(retry_after.as_deref(), now);
+            let jitter_ms =
+                rand::thread_rng().gen_range(RETRY_AFTER_JITTER_MIN_MS..=RETRY_AFTER_JITTER_MAX_MS);
+            let until = backoff_until_ms(now, secs, jitter_ms);
+            {
+                let mut vault = state.usage_vault.lock().await;
+                if let Some(e) = vault.accounts.get_mut(account_key) {
+                    e.rate_limited_until_ms = until;
+                    e.retry_after_secs = secs as i64;
+                }
+                vault.save_or_warn("poll cycle: usage 429 backoff");
+            }
+            // WARN, not debug: this is the line that says why an account reads unmeasured.
+            // The header is server text, not a credential; it is clipped only to bound the line.
+            let header: String = retry_after
+                .as_deref()
+                .unwrap_or("missing")
+                .chars()
+                .take(64)
+                .collect();
+            tracing::warn!(
+                account = %label,
+                retry_after = %header,
+                backoff_secs = secs,
+                until = %fmt_local_ms(until),
+                until_ms = until,
+                "usage endpoint answered 429 for this account; no usage request for it until {}",
+                fmt_local_ms(until)
+            );
+            let mut u = degraded(
+                account_key,
+                label,
+                email,
+                subscription_type,
+                is_active,
+                auto_enabled,
+                &last_known,
+            );
+            u.rate_limited_until_ms = until;
+            u.retry_after_secs = secs as i64;
+            u
         }
         Err(e) => {
             tracing::debug!("usage fetch failed for {account_key}: {e}");
@@ -999,6 +1290,9 @@ fn degraded(
         auto_enabled,
         updated_at_ms: last_known.as_ref().map(|u| u.updated_at_ms).unwrap_or(0),
         state: UsageState::Stale,
+        // The 429 paths set these on the returned row; every other degraded read has none.
+        rate_limited_until_ms: 0,
+        retry_after_secs: 0,
     }
 }
 
@@ -1664,11 +1958,34 @@ mod tests {
             auto_enabled: true,
             updated_at_ms: 1_787_000_000_000,
             state: UsageState::Fresh,
+            rate_limited_until_ms: 1_787_000_415_000,
+            retry_after_secs: 415,
         };
         let s = serde_json::to_string(&u).unwrap();
         assert!(!s.contains("accessToken") && !s.contains("access_token"));
         assert!(!s.contains("refreshToken") && !s.contains("refresh_token"));
         assert!(!s.contains("sk-ant"));
+    }
+
+    /// The 429 backoff is readable in `GET /usage` (and the term's `usage_feed`) under these
+    /// exact names, and a row from an older broker (no such keys) still decodes as "none".
+    #[test]
+    fn account_usage_exposes_the_rate_limit_fields_by_name() {
+        let mut u = mk_usage("a", true);
+        u.rate_limited_until_ms = 1_787_000_415_000;
+        u.retry_after_secs = 415;
+        let v: serde_json::Value = serde_json::to_value(&u).unwrap();
+        assert_eq!(
+            v["rate_limited_until_ms"],
+            serde_json::json!(1_787_000_415_000i64)
+        );
+        assert_eq!(v["retry_after_secs"], serde_json::json!(415));
+
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("rate_limited_until_ms");
+        old.as_object_mut().unwrap().remove("retry_after_secs");
+        let back: AccountUsage = serde_json::from_value(old).unwrap();
+        assert_eq!((back.rate_limited_until_ms, back.retry_after_secs), (0, 0));
     }
 
     #[test]
@@ -1718,6 +2035,8 @@ mod tests {
             auto_enabled: true,
             updated_at_ms: 0,
             state: UsageState::Fresh,
+            rate_limited_until_ms: 0,
+            retry_after_secs: 0,
         }
     }
 
@@ -1768,6 +2087,8 @@ mod tests {
             auto_enabled: auto,
             updated_at_ms: 0,
             state: st,
+            rate_limited_until_ms: 0,
+            retry_after_secs: 0,
         }
     }
 
@@ -2557,5 +2878,474 @@ mod tests {
         assert!(!state.usage.load_full()[0].auto_enabled, "disabled");
         set_account_auto(&state, "a", true).await;
         assert!(state.usage.load_full()[0].auto_enabled, "re-enabled");
+    }
+
+    // ---- 429 backoff: a local fake of api/oauth/usage that counts requests ----------------
+
+    /// What the fake usage endpoint answers. `RateLimited(None)` omits Retry-After.
+    #[derive(Clone)]
+    enum FakeReply {
+        RateLimited(Option<&'static str>),
+        Ok,
+    }
+
+    struct FakeUsage {
+        url: String,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        reply: std::sync::Arc<std::sync::Mutex<FakeReply>>,
+    }
+
+    impl FakeUsage {
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+        fn set(&self, r: FakeReply) {
+            *self.reply.lock().unwrap() = r;
+        }
+    }
+
+    /// Serve a fake `GET /api/oauth/usage` on 127.0.0.1:<ephemeral>. Every request is counted
+    /// BEFORE it is answered, so `hits()` is the number of requests the poller actually sent.
+    async fn fake_usage_endpoint(initial: FakeReply) -> FakeUsage {
+        use axum::response::IntoResponse;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reply = std::sync::Arc::new(std::sync::Mutex::new(initial));
+        let (h, r) = (hits.clone(), reply.clone());
+        let app = axum::Router::new().route(
+            "/api/oauth/usage",
+            axum::routing::get(move || {
+                let (h, r) = (h.clone(), r.clone());
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let now = r.lock().unwrap().clone();
+                    match now {
+                        FakeReply::RateLimited(Some(ra)) => (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [(axum::http::header::RETRY_AFTER, ra)],
+                            "{\"error\":\"rate_limited\"}",
+                        )
+                            .into_response(),
+                        FakeReply::RateLimited(None) => (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            "{\"error\":\"rate_limited\"}",
+                        )
+                            .into_response(),
+                        FakeReply::Ok => (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            USAGE_SAMPLE,
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FakeUsage {
+            url: format!("http://{addr}/api/oauth/usage"),
+            hits,
+            reply,
+        }
+    }
+
+    /// A for_test state holding one INACTIVE account whose (fake) access token is a day from
+    /// expiry, so `poll_one` neither refreshes it nor reads any credentials file: the only
+    /// network call it can make is the usage request to the fake.
+    async fn state_with_inactive_account(key: &str) -> crate::state::AppState {
+        let state = crate::state::AppState::for_test();
+        let mut v = state.usage_vault.lock().await;
+        v.accounts.insert(
+            key.to_string(),
+            VaultEntry {
+                account_key: key.to_string(),
+                email: Some(format!("{key}@example.com")),
+                raw_oauth: serde_json::json!({
+                    "accessToken": "fake-access-not-a-token",
+                    "refreshToken": "fake-refresh-not-a-token",
+                }),
+                expires_at_ms: now_millis() + 24 * 3600 * 1000,
+                ..Default::default()
+            },
+        );
+        drop(v);
+        state
+    }
+
+    /// The operator's rule (2026-10-04): on a 429, read the Retry-After and do not ask again
+    /// until it has elapsed. The old poller asked again on the very next cycle (and every 180 s
+    /// after), which is how Retry-After grew from 1172 s to 1782 s on 2026-10-01.
+    #[tokio::test]
+    async fn a_429_stops_all_requests_for_that_account_until_retry_after() {
+        let fake = fake_usage_endpoint(FakeReply::RateLimited(Some("415"))).await;
+        let state = state_with_inactive_account("acct").await;
+        let mut cache = std::collections::HashMap::new();
+
+        // 1. The first poll asks once and is told 429, Retry-After 415.
+        poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 1, "the first poll sends exactly one request");
+
+        // 2. The next cycles are inside the 415 s: NO request at all.
+        poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(
+            fake.hits(),
+            1,
+            "a rate-limited account must not be asked again before its Retry-After has elapsed"
+        );
+
+        // The row says so, and the instant is Retry-After plus 1-5 s of jitter.
+        let after = now_millis();
+        assert_eq!(u.retry_after_secs, 415);
+        assert!(
+            u.rate_limited_until_ms >= after + 415_000 - 1_000
+                && u.rate_limited_until_ms <= after + 415_000 + 5_000,
+            "until {} is not now+415s+jitter (now {after})",
+            u.rate_limited_until_ms
+        );
+        assert_eq!(
+            u.state,
+            UsageState::Stale,
+            "backed off reads Stale, never Fresh"
+        );
+        // It is in the vault, which is what survives a restart.
+        let stored = state.usage_vault.lock().await.accounts["acct"].clone();
+        assert_eq!(stored.rate_limited_until_ms, u.rate_limited_until_ms);
+        assert_eq!(stored.retry_after_secs, 415);
+
+        // 3. Once the instant has passed (moved into the past here), the next poll asks again,
+        //    and a good answer ends the backoff everywhere.
+        state
+            .usage_vault
+            .lock()
+            .await
+            .accounts
+            .get_mut("acct")
+            .unwrap()
+            .rate_limited_until_ms = now_millis() - 1;
+        fake.set(FakeReply::Ok);
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(
+            fake.hits(),
+            2,
+            "a request is sent once the backoff has passed"
+        );
+        assert_eq!(u.state, UsageState::Fresh);
+        assert_eq!((u.rate_limited_until_ms, u.retry_after_secs), (0, 0));
+        let stored = state.usage_vault.lock().await.accounts["acct"].clone();
+        assert_eq!(
+            (stored.rate_limited_until_ms, stored.retry_after_secs),
+            (0, 0)
+        );
+    }
+
+    /// The ACTIVE account's path (file token) honours the same gate: no request, and no read of
+    /// the credentials file either, because the gate sits above all token handling.
+    #[tokio::test]
+    async fn a_backed_off_active_account_is_not_polled_either() {
+        let fake = fake_usage_endpoint(FakeReply::Ok).await;
+        let state = state_with_inactive_account("act").await;
+        let until = now_millis() + 60_000;
+        {
+            let mut v = state.usage_vault.lock().await;
+            let e = v.accounts.get_mut("act").unwrap();
+            e.rate_limited_until_ms = until;
+            e.retry_after_secs = 60;
+        }
+        let mut cache = std::collections::HashMap::new();
+        let u = poll_one(&state, "act", true, &mut cache, &fake.url).await;
+        assert_eq!(
+            fake.hits(),
+            0,
+            "the active account is not asked while backed off"
+        );
+        assert!(u.is_active);
+        assert_eq!(u.state, UsageState::Stale);
+        assert_eq!((u.rate_limited_until_ms, u.retry_after_secs), (until, 60));
+    }
+
+    /// No usable Retry-After: back off for the documented default, not zero and not forever.
+    #[tokio::test]
+    async fn a_429_without_retry_after_backs_off_for_the_default() {
+        let fake = fake_usage_endpoint(FakeReply::RateLimited(None)).await;
+        let state = state_with_inactive_account("acct").await;
+        let mut cache = std::collections::HashMap::new();
+        let before = now_millis();
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(u.retry_after_secs, DEFAULT_RETRY_AFTER_SECS as i64);
+        assert!(u.rate_limited_until_ms >= before + 600_000 + 1_000);
+        assert!(u.rate_limited_until_ms <= now_millis() + 600_000 + 5_000);
+        poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 1);
+    }
+
+    /// The backoff survives a broker restart: a new broker that loads the vault the old one
+    /// wrote sends no request either.
+    #[tokio::test]
+    async fn a_429_backoff_survives_a_broker_restart() {
+        let fake = fake_usage_endpoint(FakeReply::RateLimited(Some("1782"))).await;
+        let old = state_with_inactive_account("acct").await;
+        let mut cache = std::collections::HashMap::new();
+        let u = poll_one(&old, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 1);
+        let written = old.usage_vault.lock().await.save_path.clone().unwrap();
+
+        // "Restart": a fresh state whose vault is read back from the file the old one saved.
+        let new = crate::state::AppState::for_test();
+        {
+            let mut v = new.usage_vault.lock().await;
+            let save_path = v.save_path.clone();
+            *v = Vault::load_from(&written);
+            v.save_path = save_path;
+            assert_eq!(
+                v.accounts["acct"].rate_limited_until_ms,
+                u.rate_limited_until_ms
+            );
+            assert_eq!(v.accounts["acct"].retry_after_secs, 1782);
+        }
+        let mut cache = std::collections::HashMap::new();
+        let u2 = poll_one(&new, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(
+            fake.hits(),
+            1,
+            "the restarted broker must not re-ask inside the backoff"
+        );
+        assert_eq!(u2.rate_limited_until_ms, u.rate_limited_until_ms);
+        let _ = std::fs::remove_file(&written);
+    }
+
+    /// A stamp absurdly far ahead (a bad header, or a vault from a host with a skewed clock) is
+    /// cut to 6 h ONCE and written down, so it then runs out; it still sends no request now.
+    #[tokio::test]
+    async fn an_absurd_persisted_backoff_is_cut_to_six_hours_and_saved() {
+        let fake = fake_usage_endpoint(FakeReply::Ok).await;
+        let state = state_with_inactive_account("acct").await;
+        let year = 365 * 24 * 3600 * 1000i64;
+        {
+            let mut v = state.usage_vault.lock().await;
+            let e = v.accounts.get_mut("acct").unwrap();
+            e.rate_limited_until_ms = now_millis() + year;
+            e.retry_after_secs = 365 * 24 * 3600;
+        }
+        let mut cache = std::collections::HashMap::new();
+        let before = now_millis();
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        let six_h = (MAX_RETRY_AFTER_SECS as i64) * 1000;
+        assert_eq!(fake.hits(), 0, "still backed off, just not for a year");
+        assert!(u.rate_limited_until_ms >= before + six_h);
+        assert!(u.rate_limited_until_ms <= now_millis() + six_h);
+        assert_eq!(u.retry_after_secs, MAX_RETRY_AFTER_SECS as i64);
+        let (stored, path) = {
+            let v = state.usage_vault.lock().await;
+            (v.accounts["acct"].clone(), v.save_path.clone().unwrap())
+        };
+        assert_eq!(
+            stored.rate_limited_until_ms, u.rate_limited_until_ms,
+            "the cut is saved"
+        );
+        let on_disk = Vault::load_from(&path);
+        assert_eq!(
+            on_disk.accounts["acct"].rate_limited_until_ms, u.rate_limited_until_ms,
+            "and reaches the file"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Failover never reads a backed-off account as 0%: it keeps its last-known numbers, it
+    /// is Stale (so never a swap target), and an active account kept at a high last-known
+    /// figure still has a fresh reserve chosen for it.
+    #[tokio::test]
+    async fn a_backed_off_account_keeps_last_known_numbers_and_is_never_a_target() {
+        let fake = fake_usage_endpoint(FakeReply::RateLimited(Some("415"))).await;
+        let state = state_with_inactive_account("acct").await;
+        let mut seen = mk_acct("acct", 40.0, 0.0, false, UsageState::Fresh, true);
+        seen.updated_at_ms = 1_787_000_000_000;
+        state.usage.store(std::sync::Arc::new(vec![seen]));
+        let mut cache = std::collections::HashMap::new();
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(u.five_hour.utilization, 40.0, "last-known 5h kept");
+        assert_eq!(
+            u.updated_at_ms, 1_787_000_000_000,
+            "measurement time is the old one"
+        );
+        assert_eq!(u.state, UsageState::Stale);
+
+        // A 0%-weekly last-known reading would be primed if it counted as measured; it must not.
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let healthy = vec![
+            mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
+            u.clone(),
+        ];
+        assert!(select_swap_target(&healthy, "active", 90.0, &w, &[]).is_none());
+        let hot = vec![
+            mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
+            u,
+            mk_acct("fresh", 60.0, 60.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&hot, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "fresh");
+    }
+
+    // ---- Retry-After parsing (pure) ------------------------------------------------------
+
+    const NOW: i64 = 1_791_158_400_000; // 2026-10-05T00:00:00Z
+
+    fn http_date(ms: i64) -> String {
+        httpdate::fmt_http_date(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64))
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds() {
+        assert_eq!(parse_retry_after_secs("415", NOW), Some(415));
+        assert_eq!(parse_retry_after_secs(" 1172 ", NOW), Some(1172));
+        assert_eq!(parse_retry_after_secs("0", NOW), Some(0));
+        assert_eq!(retry_after_backoff_secs(Some("1782"), NOW), 1782);
+    }
+
+    #[test]
+    fn retry_after_parses_an_http_date_in_all_three_forms() {
+        let in_10_min = http_date(NOW + 600_000);
+        assert!(in_10_min.ends_with(" GMT"), "IMF-fixdate: {in_10_min}");
+        assert_eq!(parse_retry_after_secs(&in_10_min, NOW), Some(600));
+        // NOW + 600 s = 2026-10-05T00:10:00Z, a Monday.
+        assert_eq!(
+            parse_retry_after_secs("Mon, 05 Oct 2026 00:10:00 GMT", NOW),
+            Some(600)
+        );
+        assert_eq!(
+            parse_retry_after_secs("Monday, 05-Oct-26 00:10:00 GMT", NOW),
+            Some(600)
+        );
+        assert_eq!(
+            parse_retry_after_secs("Mon Oct  5 00:10:00 2026", NOW),
+            Some(600)
+        );
+        // A part second still rounds UP: "not yet" is never read as "now".
+        assert_eq!(parse_retry_after_secs(&in_10_min, NOW - 400), Some(601));
+        // A date already past means "now", not garbage.
+        assert_eq!(
+            parse_retry_after_secs(&http_date(NOW - 60_000), NOW),
+            Some(0)
+        );
+        assert_eq!(retry_after_backoff_secs(Some(&in_10_min), NOW), 600);
+    }
+
+    #[test]
+    fn retry_after_missing_or_garbage_uses_the_default() {
+        assert_eq!(DEFAULT_RETRY_AFTER_SECS, 600);
+        assert_eq!(retry_after_backoff_secs(None, NOW), 600);
+        for bad in [
+            "",
+            "   ",
+            "soon",
+            "-5",
+            "1.5",
+            "415s",
+            "Mon, 99 Foo 2026 00:00:00 GMT",
+        ] {
+            assert_eq!(
+                parse_retry_after_secs(bad, NOW),
+                None,
+                "{bad:?} must not parse"
+            );
+            assert_eq!(retry_after_backoff_secs(Some(bad), NOW), 600, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn retry_after_absurd_values_are_capped_at_six_hours() {
+        assert_eq!(MAX_RETRY_AFTER_SECS, 21_600);
+        assert_eq!(retry_after_backoff_secs(Some("21600"), NOW), 21_600);
+        assert_eq!(retry_after_backoff_secs(Some("21601"), NOW), 21_600);
+        assert_eq!(retry_after_backoff_secs(Some("999999999"), NOW), 21_600);
+        // Too many digits for a u64: absurd, not garbage, so capped rather than defaulted.
+        assert_eq!(
+            retry_after_backoff_secs(Some("99999999999999999999999"), NOW),
+            21_600
+        );
+        let in_3_days = http_date(NOW + 3 * 24 * 3600 * 1000);
+        assert_eq!(retry_after_backoff_secs(Some(&in_3_days), NOW), 21_600);
+        // And the instant built from it never passes the cap, jitter included.
+        assert_eq!(
+            backoff_until_ms(NOW, 21_600, 5_000),
+            NOW + 21_600_000,
+            "jitter cannot push past the cap"
+        );
+        assert_eq!(backoff_until_ms(NOW, 415, 3_000), NOW + 418_000);
+    }
+
+    #[test]
+    fn a_stored_backoff_expires_or_is_capped() {
+        let six_h = 21_600_000i64;
+        assert_eq!(effective_backoff_until_ms(0, NOW), 0, "none");
+        assert_eq!(
+            effective_backoff_until_ms(NOW - 1, NOW),
+            0,
+            "past = expired"
+        );
+        assert_eq!(
+            effective_backoff_until_ms(NOW, NOW),
+            0,
+            "at the instant = expired"
+        );
+        assert_eq!(effective_backoff_until_ms(-5, NOW), 0, "nonsense negative");
+        assert_eq!(effective_backoff_until_ms(NOW + 1, NOW), NOW + 1);
+        assert_eq!(effective_backoff_until_ms(NOW + six_h, NOW), NOW + six_h);
+        assert_eq!(
+            effective_backoff_until_ms(NOW + six_h + 1, NOW),
+            NOW + six_h,
+            "capped"
+        );
+        assert_eq!(
+            effective_backoff_until_ms(i64::MAX, NOW),
+            NOW + six_h,
+            "capped"
+        );
+        // A fresh stamp is never one the cap would cut (so it is not rewritten next cycle).
+        let fresh = backoff_until_ms(NOW, 21_600, 5_000);
+        assert_eq!(effective_backoff_until_ms(fresh, NOW), fresh);
+    }
+
+    /// The vault carries the backoff through serde, and a vault from before these fields still
+    /// loads, as "no backoff".
+    #[test]
+    fn vault_round_trips_the_usage_backoff_and_tolerates_older_files() {
+        let mut v = Vault::default();
+        v.accounts.insert(
+            "acct".into(),
+            VaultEntry {
+                account_key: "acct".into(),
+                rate_limited_until_ms: NOW + 415_000,
+                retry_after_secs: 415,
+                ..Default::default()
+            },
+        );
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(
+            !json.contains("save_path"),
+            "the test redirect is never serialized"
+        );
+        let back: Vault = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.accounts["acct"].rate_limited_until_ms, NOW + 415_000);
+        assert_eq!(back.accounts["acct"].retry_after_secs, 415);
+
+        let old = r#"{"accounts":{"acct":{"account_key":"acct","raw_oauth":{}}},"last_swap_ms":0}"#;
+        let old: Vault = serde_json::from_str(old).unwrap();
+        assert_eq!(old.accounts["acct"].rate_limited_until_ms, 0);
+        assert_eq!(old.accounts["acct"].retry_after_secs, 0);
+    }
+
+    /// A test state never writes the operator's live vault: its saves go to a throwaway file.
+    #[tokio::test]
+    async fn test_state_vault_saves_to_a_throwaway_file() {
+        let state = crate::state::AppState::for_test();
+        let path = state.usage_vault.lock().await.save_path.clone();
+        let path = path.expect("for_test vault must carry a save_path");
+        assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+        assert!(state.usage_vault.lock().await.save_or_warn("test"));
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
     }
 }

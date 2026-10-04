@@ -254,7 +254,8 @@ impl AppState {
                 geometry_req_seq: AtomicU64::new(1),
                 usage: UsageStore::from_pointee(Vec::new()),
                 usage_config: UsageConfig::default(),
-                usage_vault: Mutex::new(Vault::default()),
+                // for_test(): saves go to a throwaway file, never the operator's live vault.
+                usage_vault: Mutex::new(Vault::for_test()),
                 usage_autoswap: AtomicBool::new(false),
                 // Seeded from the same source as the real constructor (an empty vault, so
                 // 0) rather than a hardcoded 0, so the two cannot drift apart.
