@@ -76,7 +76,9 @@ jl(R / "harness-backlog.jsonl", [   # the real writer's field is row_type (bin/n
     {"ts": ago(120), "row_type": "close", "id": "b1", "state": "done"}])
 jl(R / "adversarial-narrow.jsonl", [
     {"ts": ago(age), "phase": "narrow", "claims_checked": [{"claim": "c", "held": held}]}
-    for age, held in ((300, True), (285, False), (270, "unverified"))])
+    for age, held in ((300, True), (285, False), (270, "unverified"))]
+   # an older row shape: claims as plain strings, no verdict (st0231 crashed here)
+   + [{"ts": ago(260), "phase": "narrow", "claims_checked": ["w1 merged #9", "w2 idle"]}])
 jl(R / "adversarial-cost.jsonl", [{"ts": ago(240), "tokens": 1200000, "phase": "deep"},
                                   {"ts": ago(60 * 40), "tokens": 900000, "phase": "deep"}])
 jl(R / "instruments" / "floor-history.jsonl",
@@ -110,11 +112,16 @@ harness = mkrepo("obs", [("fix(floor): close panel3da2:C0 finding", "bin/a.py"),
                          ("docs(claude-md): promote the lock lesson", "CLAUDE.md"),
                          ("fix(tick): reap on timeout", "bin/b.py"),
                          ("fix: escalation tick-1215:lane-dead", "bin/c.py")])
-product = mkrepo("sd", [(f"feat: S{i}", f"src/f{i}.rs") for i in range(15)])
+# 15 squash merges on the product repo's main: #100-#104 from this plan's PR/acp1- branches, the rest from
+# another programme (PR/cbr-), plus one merge commit from an acp1 branch.
+product = mkrepo("sd", [(f"feat: S{i} (#{100 + i})", f"src/f{i}.rs") for i in range(15)]
+                 + [("Merge pull request #200 from ExampleOrg/PR/acp1-gate-x", "src/m.rs")])
+HEADS = D / "heads.json"
+HEADS.write_text(json.dumps({str(100 + i): ("PR/acp1-feed-s%d" % i if i < 5 else "PR/cbr-c-%d" % i) for i in range(15)}))
 PLAN = D / "plan.md"
-PLAN.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n")
+PLAN.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\nLanes push PR/acp1- branches; a peer ships PR/cbr- ones; PR/acp1-feed\n")
 ENV = dict(os.environ, NOSTROMO_REPORTS_DIR=str(R), NOSTROMO_INSTRUMENTS_DIR=str(R / "instruments"),
-           NOSTROMO_OBSERVER_REPO=str(harness), NOSTROMO_MASTER_PLAN=str(PLAN))
+           NOSTROMO_OBSERVER_REPO=str(harness), NOSTROMO_MASTER_PLAN=str(PLAN), NOSTROMO_PR_HEADS=str(HEADS))
 
 
 def stats(*args, env=ENV):
@@ -146,8 +153,8 @@ check("escalations: filed by class incl. unclassed, a close counted separately, 
 b = j["backlog"]
 check("backlog: 2 opened and 1 closed in the window, 2 open now (b0 from earlier + b2)",
       b["opened"] == 2 and b["closed"] == 1 and b["open_now"] == 2)
-check("narrow: 3 rows for 10 ticks, one claim held:false, one unverified",
-      j["narrow"] == {"rows": 3, "ticks": 10, "held_false": 1, "unverified": 1})
+check("narrow: 4 rows for 10 ticks (one with plain-string claims), one claim held:false, one unverified",
+      j["narrow"] == {"rows": 4, "ticks": 10, "held_false": 1, "unverified": 1})
 check("panel: one fire in the window with its tokens", j["panel"]["fires"] == 1 and j["panel"]["tokens"] == 1200000)
 f = j["floor"]
 check("floor: 4 runs, median 3.5s, p90 40s, flagged 0.25", f["runs"] == 4 and f["median_s"] == 3.5
@@ -155,15 +162,20 @@ check("floor: 4 runs, median 3.5s, p90 40s, flagged 0.25", f["runs"] == 4 and f[
 ef = j["effort"]
 check("effort: harness commits split panel-driven 2 / promotion 2 / other 1",
       ef["harness"] == {"commits": 5, "panel_driven": 2, "promotion": 2, "other": 1})
-check("effort: 15 product commits and harness_share 5/20 = 0.25",
-      ef["product"]["commits"] == 15 and ef["harness_share"] == 0.25)
+check("effort: only the plan's PR/acp1- merges count as product (6 of 16 on main), harness_share 5/11",
+      ef["product"]["commits"] == 6 and ef["product"]["repo_commits"] == 16
+      and ef["product"]["branch_prefix"] == "PR/acp1-" and ef["harness_share"] == round(5 / 11, 2))
+rc, j5 = stats("--exec-clone", str(product), env=dict(ENV, NOSTROMO_PR_HEADS=str(D / "missing.json")))
+check("PRs unreadable: product commits are not attributed (None), never every commit on main",
+      j5["effort"]["product"]["commits"] is None and j5["effort"]["harness_share"] is None
+      and any("not attributed" in n for n in j5["effort"]["notes"]))
 rc, j2 = stats("--exec-clone", str(harness))
 check("an execution clone that IS the harness repo is not counted as product",
       j2["effort"]["product"] is None and any("no execution clone" in n for n in j2["effort"]["notes"]))
 txt = subprocess.run([sys.executable, "-B", str(TOOL), "--hours", "6", "--exec-clone", str(product)],
                      capture_output=True, text=True, env=ENV).stdout
 check("the text view carries the share and the missed hang",
-      "harness_share 0.25" in txt and "w2 10 ticks as busy_progressing" in txt)
+      "harness_share 0.45" in txt and "w2 10 ticks as busy_progressing" in txt)
 check("loop-stats.json is written", (R / "loop-stats.json").is_file())
 E = D / "empty"
 E.mkdir()

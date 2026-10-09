@@ -74,6 +74,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$SCRIPT_DIR"
 cd "$REPO_ROOT"
 
+# One OOM-killed build must not stop the whole stack: re-exec under OOMPolicy=continue.
+. "$REPO_ROOT/bin/nostromo-oom-scope.sh"; nostromo_oom_scope_reexec "$SCRIPT_DIR/startup.sh" "$@"
+
 ENV_FILE="$REPO_ROOT/.env"
 BACKEND_DIR="$REPO_ROOT/backend"
 DAEMON_BIN_DEBUG="$BACKEND_DIR/target/debug/nostromo-observer"

@@ -117,6 +117,29 @@ class Live:
             return {"cwd": cwd, "ppid": None, "age_s": None} if cwd else None
         return {"cwd": cwd, "ppid": ppid, "age_s": round(age)}
 
+    def train_state(self):
+        """(queue entries, consumed cursor, claims) from the build train's spool dir, or None."""
+        d = pathlib.Path(os.environ.get("NOSTROMO_BUILD_TRAIN_DIR", "/var/tmp/build-train"))
+        try:
+            lines = (d / "queue.jsonl").read_text(errors="replace").splitlines()
+        except OSError:
+            return None
+        queue = []
+        for ln in lines:
+            try:
+                queue.append(json.loads(ln))
+            except ValueError:
+                queue.append({})
+        try:
+            cur = int((d / "consumed").read_text().strip() or "0")
+        except (OSError, ValueError):
+            cur = 0
+        try:
+            claims = json.loads((d / "claims.json").read_text())
+        except (OSError, ValueError):
+            claims = []
+        return queue, cur, claims if isinstance(claims, list) else []
+
     def git(self, cwd, *args):
         try:
             p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10)
@@ -143,7 +166,13 @@ class Fixture(Live):
         return self.d.get("locks_text", "")
 
     def lock_inode(self, path):
-        return self.d.get("lock_inode")
+        if "lock_inodes" in self.d:
+            return self.d["lock_inodes"].get(path)
+        return None if path.endswith((".slot1", ".slot2")) else self.d.get("lock_inode")
+
+    def train_state(self):
+        t = self.d.get("train")
+        return (t.get("queue", []), t.get("consumed", 0), t.get("claims", [])) if t else None
 
     def proc(self, pid):
         return (self.d.get("procs") or {}).get(str(pid))
@@ -182,10 +211,15 @@ def plan_facts():
 
 
 def lock_facts(src, panes):
+    """Holder and waiters of the cargo lock AND of build-lock.sh's slot files. Under the two-slot build-lock.sh
+    the lock itself is held SHARED by flock(1) children that have exited, and jobs queue on `<lock>.slot1/2`
+    (panelwf964117:M2, panelwf6ea0da:C4), so the slots are where a lane's wait shows."""
     path = os.environ.get("NOSTROMO_CARGO_LOCK", "/tmp/nostromo-cargo.lock")
     ino = src.lock_inode(path)
-    out = {"path": path, "inode": ino, "holder": None, "waiters": []}
-    if ino is None:
+    out = {"path": path, "inode": ino, "holder": None, "waiters": [], "slots": []}
+    slot_inos = {src.lock_inode(f"{path}.slot{n}"): f"slot{n}" for n in (1, 2)}
+    slot_inos.pop(None, None)
+    if ino is None and not slot_inos:
         return out
     cwds = sorted({p.get("cwd") for p in panes if p.get("cwd")}, key=len, reverse=True)
 
@@ -204,18 +238,54 @@ def lock_facts(src, panes):
             pid, seen = pr.get("ppid"), seen + 1
         return None
 
+    slots = {name: {"slot": name, "inode": i, "holder": None, "waiters": []} for i, name in slot_inos.items()}
     for line in src.locks_text().splitlines():
         m = LOCK_RX.match(line)
-        if not m or int(m.group(6)) != int(ino):
+        if not m:
+            continue
+        lino = int(m.group(6))
+        if ino is not None and lino == int(ino):
+            tgt = out
+        elif lino in slot_inos:
+            tgt = slots[slot_inos[lino]]
+        else:
             continue
         pid = int(m.group(3))
         pr = src.proc(pid) or {}
         rec = {"pid": pid, "owner_cwd": owner(pid), "age_min": round((pr.get("age_s") or 0) / 60, 1)}
         if m.group(1):
-            out["waiters"].append(rec)
-        elif out["holder"] is None:
-            out["holder"] = rec
+            tgt["waiters"].append(rec)
+        elif tgt["holder"] is None:
+            tgt["holder"] = rec
+    out["slots"] = [slots[k] for k in sorted(slots)]
     return out
+
+
+def train_facts(src, panes):
+    """Per lane: its build-train queue entries still pending (not yet claimed by a train) and running (claimed by a
+    live train that has not finished). A lane whose turn only polls the train looks busy (panelwf665b57:C3)."""
+    st = src.train_state()
+    if st is None:
+        return None
+    queue, cur, claims = st
+    live = [c for c in claims if isinstance(c, dict) and (c.get("done") or src.proc(c.get("pid")))]
+    taken = {i for c in live for i in c.get("idx", [])}
+    running = {i for c in live if not c.get("done") for i in c.get("idx", [])}
+    t = now()
+    lanes = {}
+    for i in range(cur, len(queue)):
+        e = queue[i] if isinstance(queue[i], dict) else {}
+        lane = e.get("lane")
+        if not lane or (i in taken and i not in running):
+            continue
+        r = lanes.setdefault(lane, {"pending": 0, "running": 0, "oldest_min": None})
+        r["running" if i in running else "pending"] += 1
+        try:
+            age = round((t - datetime.datetime.fromisoformat(e["ts"])).total_seconds() / 60)
+            r["oldest_min"] = age if r["oldest_min"] is None else max(r["oldest_min"], age)
+        except (KeyError, TypeError, ValueError):
+            pass
+    return {"consumed": cur, "queued": len(queue), "lanes": lanes}
 
 
 def git_facts(src, cwd):
@@ -237,8 +307,11 @@ def git_facts(src, cwd):
             continue
         dirty.append(path)
     ab = (src.git(cwd, "rev-list", "--left-right", "--count", "@{u}...HEAD") or "").split()
+    # Committed work collides too: lanes commit as they go, so a clean tree says nothing (panelwf964117:K1).
+    branch_files = [f for f in (src.git(cwd, "diff", "--name-only", "origin/main...HEAD") or "").splitlines() if f]
     return {"available": True, "remote": remote.strip(), "branch": branch, "head": head,
             "dirty_count": len(dirty), "dirty": dirty[:10], "untracked_count": untracked,
+            "branch_files_count": len(branch_files), "branch_files": branch_files[:200], "files": dirty + branch_files,
             "behind": int(ab[0]) if len(ab) == 2 else None, "ahead": int(ab[1]) if len(ab) == 2 else None}
 
 
@@ -324,6 +397,20 @@ def screen_tells(text):
 
 
 def suggest(p, scr, lock_role, same, tokens_same=0):
+    """_suggest(), then the build train: a lane with train work pending or running whose turn shows no change is
+    waiting on the build queue (`queued_on_lock`), and a moving one is only `medium` (it may just be polling)."""
+    cat, conf, why = _suggest(p, scr, lock_role, same, tokens_same)
+    tr = p.get("train") or {}
+    if cat != "busy_progressing" or not (tr.get("pending") or tr.get("running")) or \
+            (lock_role and lock_role["role"] == "holder"):
+        return cat, conf, why
+    q = f"nodee train: {tr.get('pending', 0)} pending, {tr.get('running', 0)} running, oldest {tr.get('oldest_min')}m"
+    if same >= 2:
+        return "queued_on_lock", "medium", f"{q}; turn unchanged {same} samples — waiting on the build queue"
+    return cat, "medium" if conf == "high" else conf, f"{why}; {q} — read whether it is only polling the train"
+
+
+def _suggest(p, scr, lock_role, same, tokens_same=0):
     """(category, confidence, why) — a starting point for the model, from the facts above.
     Confidence is `high` only when the facts leave little doubt; anything unchanged for two samples
     or more is at most `medium`, so the tick reads that lane's screen before trusting the label."""
@@ -427,6 +514,10 @@ def build(src, write=True, min_sample_s=600):
     panes = [p for p in panes if p.get("role", "worker") == "worker"]
     doc["plan"] = plan_facts()
     doc["lock"] = lock_facts(src, panes)
+    try:
+        doc["train"] = train_facts(src, panes)
+    except Exception as exc:  # noqa: BLE001
+        doc["train"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
     hist = decision_history([p.get("pane_id") for p in panes])
 
     def per_pane(p):
@@ -449,13 +540,23 @@ def build(src, write=True, min_sample_s=600):
     lock_by_cwd = {}
     if doc["lock"]["holder"] and doc["lock"]["holder"]["owner_cwd"]:
         lock_by_cwd[doc["lock"]["holder"]["owner_cwd"]] = {"role": "holder", "age_min": doc["lock"]["holder"]["age_min"]}
-    for w in doc["lock"]["waiters"]:
+    for sl in doc["lock"]["slots"]:
+        h = sl["holder"]
+        if h and h["owner_cwd"] and h["owner_cwd"] not in lock_by_cwd:
+            lock_by_cwd[h["owner_cwd"]] = {"role": "holder", "age_min": h["age_min"], "slot": sl["slot"]}
+    for w in doc["lock"]["waiters"] + [w for sl in doc["lock"]["slots"] for w in sl["waiters"]]:
         if w["owner_cwd"] and w["owner_cwd"] not in lock_by_cwd:
             lock_by_cwd[w["owner_cwd"]] = {"role": "waiter", "age_min": w["age_min"]}
+    train_lanes = (doc.get("train") or {}).get("lanes") or {}
+    touched = {}
     for p, skip, text, err, git in gathered:
         scr = screen_tells(text)
         tr = tracked.get(p["pane_id"], {})
         lock_role = lock_by_cwd.get(p.get("cwd"))
+        files = git.pop("files", [])
+        if git.get("available"):
+            for f in set(files):
+                touched.setdefault((git["remote"], f), []).append(p.get("label"))
         rec = {k: p.get(k) for k in ("pane_id", "label", "cwd", "headless", "headless_state", "model", "topic",
                                      "idle_for_secs", "ready", "paused", "user_active", "console_active", "connected")}
         rec.update({"skip_reason": skip, "screen": {"read": bool(text), "hash": hashes.get(p["pane_id"]),
@@ -463,11 +564,15 @@ def build(src, write=True, min_sample_s=600):
                                                     "tokens": tokens.get(p["pane_id"]),
                                                     "tokens_same": tr.get("tokens_same", 0),
                                                     "sampled": tr.get("sampled"), "error": err, **scr},
-                    "git": git, "lock": lock_role, "history": hist.get(p.get("pane_id"), {})})
+                    "git": git, "lock": lock_role, "train": train_lanes.get(p.get("label")),
+                    "history": hist.get(p.get("pane_id"), {})})
         cat, conf, why = suggest(rec, scr, lock_role, tr.get("consecutive_same", 1), tr.get("tokens_same", 0))
         rec["suggested"] = {"category": cat, "confidence": conf, "why": why}
         doc["panes"].append(rec)
     doc["panes"].sort(key=lambda r: str(r.get("label")))
+    # Files two or more lanes on one remote have changed, dirty OR committed on their branch (tick Step 6).
+    doc["overlaps"] = sorted(({"file": f, "lanes": sorted(map(str, ls))} for (_, f), ls in touched.items() if len(ls) > 1),
+                             key=lambda o: o["file"])
     if write:
         try:
             out = reports_dir() / "tick-snapshot.json"
@@ -502,10 +607,24 @@ def render(doc) -> str:
         lines.append("lock: " + (f"holder {lane_name(doc, h['owner_cwd'])} {h['age_min']}m" if h else "free")
                      + (" · waiters " + ", ".join(f"{lane_name(doc, w['owner_cwd'])} {w['age_min']}m" for w in lk["waiters"])
                         if lk["waiters"] else ""))
+    for sl in lk.get("slots") or []:
+        h = sl["holder"]
+        if h or sl["waiters"]:
+            lines.append(f"lock {sl['slot']}: " + (f"holder {lane_name(doc, h['owner_cwd'])} {h['age_min']}m" if h else "free")
+                         + (" · waiters " + ", ".join(f"{lane_name(doc, w['owner_cwd'])} {w['age_min']}m"
+                                                       for w in sl["waiters"]) if sl["waiters"] else ""))
+    tr = doc.get("train") or {}
+    if tr.get("lanes"):
+        lines.append("train: " + ", ".join(f"{k} {v['pending']} pending/{v['running']} running (oldest {v['oldest_min']}m)"
+                                           for k, v in sorted(tr["lanes"].items())))
+    if doc.get("overlaps"):
+        lines.append(f"overlaps ({len(doc['overlaps'])} files changed by 2+ lanes): "
+                     + "; ".join(f"{o['file']} [{', '.join(o['lanes'])}]" for o in doc["overlaps"][:12]))
     for p in doc["panes"]:
         g, s, sg = p["git"], p["screen"], p["suggested"]
         state = (p.get("headless_state") or "?") if p.get("headless") else ("spinner" if s["spinner"] else "pty")
-        gtxt = (f"{g['branch']}@{g['head']} dirty={g['dirty_count']} untracked={g['untracked_count']}"
+        gtxt = (f"{g['branch']}@{g['head']} dirty={g['dirty_count']} branch_files={g['branch_files_count']} "
+                f"untracked={g['untracked_count']}"
                 + (f" ahead={g['ahead']}" if g.get("ahead") else "")) if g.get("available") else "git n/a"
         lines.append(f"  {str(p['label'])[:14]:14s} {state:9s} idle {int(p.get('idle_for_secs') or 0) // 60:>3}m "
                      f"same={s['consecutive_same']} {gtxt} nudges30={p['history'].get('nudges_30m', 0)} "
