@@ -448,12 +448,24 @@ def links(text, tokens) -> str:
     return ""
 
 
-def link_for(close_at, esc_rows):
+class Link(list):
+    """The tokens an artifact must name, plus the escalation's filing time and its own text. A PR that
+    merged BEFORE the escalation was filed cannot name it; it links the other way round, when the
+    escalation names the PR (close-without-fix-prefinding-fix: panelwfad5963:C1/C4 cite #9516)."""
+    filed_at = None
+    esc_text = ""
+
+
+def link_for(close_at, esc_rows, filed_at=None):
     """None when this close predates LINK_REQUIRED_SINCE (no link needed, history kept), else the
     tokens an artifact must name. An undateable close cannot be proven old, so it needs a link."""
     if close_at is not None and close_at < link_required_since():
         return None
-    return link_tokens(esc_rows)
+    out = Link(link_tokens(esc_rows))
+    out.filed_at = _utc(filed_at)
+    out.esc_text = "\n".join(str(v) for r in esc_rows or () if isinstance(r, dict)
+                             for k, v in r.items() if isinstance(v, str) and k not in ("closes", "close_reason"))
+    return out
 
 
 def _link_desc(link) -> str:
@@ -983,6 +995,11 @@ def _pr_view_backs(n, slug, role, rx, v, win, link=None):
                                f"#{n} in {slug} merged {_iso(m)}; its title or body names the "
                                f"escalation only in text edited in AFTER the merge "
                                f"({_link_desc(link)}), which does not back a close")
+            filed = getattr(link, "filed_at", None)
+            if filed is not None and m < filed and re.search(r"#" + re.escape(str(n)) + r"(?!\d)",
+                                                             getattr(link, "esc_text", "")):
+                return True, (f"#{n} ({slug}, merged {_iso(m)}, before the escalation was filed at "
+                              f"{_iso(filed)}; the escalation itself names #{n})")
             return False, ("pr-unlinked", f"#{n} in {slug} merged {_iso(m)}, inside the window, but "
                                           f"its title and body do not name the escalation "
                                           f"({_link_desc(link)})")
@@ -1435,7 +1452,7 @@ def close_backed(close_row, filed_at, close_at=None, esc_row=None, esc_rows=None
         if t:
             rows = [{"id": t} if len(t) <= 60 and " " not in t else {"reason": t}]
     a = assess(_justification(close_row), evidence_window(filed_at, close_at),
-               link_for(close_at, rows))
+               link_for(close_at, rows, filed_at))
     return a["backed"], a
 
 
@@ -1530,7 +1547,7 @@ def analyze(path: pathlib.Path):
                 esc_rows = [{"id": t} if len(t) <= 60 and " " not in t else {"reason": t}] if t else []
             close_at = _parse_close_ts(r)
             _assessed[i] = assess(_justification(r), evidence_window(_filed_at(rows, i), close_at),
-                                  link_for(close_at, esc_rows))
+                                  link_for(close_at, esc_rows, _filed_at(rows, i)))
         return _assessed[i]
 
     checked = len(examined)  # real close rows examined — never padded

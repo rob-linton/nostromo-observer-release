@@ -245,8 +245,10 @@ def panel(since):
 def narrow(since, ticks):
     """Coverage of /tick's narrow self-check: how many ticks left a row, and how many claims failed."""
     rows = in_window(jsonl(reports_dir() / "adversarial-narrow.jsonl"), since)
-    held_false = sum(1 for _, r in rows for c in (r.get("claims_checked") or []) if c.get("held") is False)
-    unverified = sum(1 for _, r in rows for c in (r.get("claims_checked") or []) if c.get("held") == "unverified")
+    # Older rows hold claims as plain strings (no verdict); only dict claims carry `held` (st0231).
+    claims = [c for _, r in rows for c in (r.get("claims_checked") or []) if isinstance(c, dict)]
+    held_false = sum(1 for c in claims if c.get("held") is False)
+    unverified = sum(1 for c in claims if c.get("held") == "unverified")
     return {"rows": len(rows), "ticks": len(ticks), "held_false": held_false, "unverified": unverified}
 
 
@@ -286,6 +288,40 @@ def git_log(cwd, since, ref):
         commits.append({"sha": parts[0].strip()[:9], "subject": parts[1], "body": parts[2],
                         "files": [ln.strip() for ln in parts[3].splitlines() if ln.strip()]})
     return commits
+
+
+def plan_branch_prefix():
+    """The plan's branch prefix (`PR/acp1-`): NOSTROMO_PLAN_BRANCH_PREFIX, else the commonest `PR/<tag>-` in MASTER_PLAN."""
+    if os.environ.get("NOSTROMO_PLAN_BRANCH_PREFIX"):
+        return os.environ["NOSTROMO_PLAN_BRANCH_PREFIX"]
+    plan = pathlib.Path(os.environ.get("NOSTROMO_MASTER_PLAN") or (REPO / "MASTER_PLAN.md"))
+    try:
+        found = collections.Counter(re.findall(r"\bPR/[A-Za-z0-9]+-", plan.read_text(errors="replace")))
+    except OSError:
+        return None
+    return found.most_common(1)[0][0] if found else None
+
+
+def pr_heads(cwd, since):
+    """{PR number: head branch} for PRs merged into main since `since` (NOSTROMO_PR_HEADS: a JSON fixture file)."""
+    if os.environ.get("NOSTROMO_PR_HEADS"):
+        return {int(k): v for k, v in json.loads(pathlib.Path(os.environ["NOSTROMO_PR_HEADS"]).read_text()).items()}
+    day = since.astimezone(datetime.timezone.utc).date().isoformat()
+    p = subprocess.run(["gh", "pr", "list", "--state", "merged", "--base", "main", "--search", f"merged:>={day}",
+                        "--json", "number,headRefName", "--limit", "1000"],
+                       cwd=str(cwd), capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or "").strip()[:160] or f"gh pr list rc={p.returncode}")
+    return {int(d["number"]): d["headRefName"] for d in json.loads(p.stdout)}
+
+
+def head_of(c, heads):
+    """A first-parent commit's PR head branch: from a merge commit's subject, else its squash suffix `(#N)`."""
+    m = re.match(r"Merge pull request #(\d+) from [^/\s]+/(\S+)", c["subject"])
+    if m:
+        return m.group(2)
+    m = re.search(r"\(#(\d+)\)\s*$", c["subject"])
+    return heads.get(int(m.group(1))) if m else None
 
 
 def ref_for(cwd):
@@ -336,18 +372,29 @@ def effort(since, exec_clones):
                          timeout=10).stdout.strip()
     by_remote.pop(obs, None)
     if by_remote:
-        total, per = 0, {}
+        # The product repo's main also carries other programmes' merges; only this plan's branches are the
+        # fleet's product work (panelwf270701:M2 — counting all of main overstated it ~27x).
+        prefix = plan_branch_prefix()
+        total, fleet, per, attributed = 0, 0, {}, bool(prefix)
         for remote, c in sorted(by_remote.items()):
             try:
-                n = len(git_log(c, since, ref_for(c)))
-                per[remote] = n
-                total += n
+                commits = git_log(c, since, ref_for(c))
+                total += len(commits)
+                if attributed:
+                    heads = pr_heads(c, since)
+                    n = sum(1 for cm in commits if (head_of(cm, heads) or "").startswith(prefix))
+                    per[remote] = n
+                    fleet += n
             except Exception as exc:  # noqa: BLE001
                 out["notes"].append(f"{remote} UNREAD: {exc}")
-        out["product"] = {"commits": total, "by_repo": per}
+                attributed = False
+        if not attributed:
+            out["notes"].append("plan branch prefix unknown or PRs unread: product commits not attributed")
+        out["product"] = {"commits": fleet if attributed else None, "repo_commits": total, "by_repo": per,
+                          "branch_prefix": prefix}
     elif not out["notes"] or "execution clones UNREAD" not in " ".join(out["notes"]):
         out["notes"].append("no execution clone found (pass --exec-clone)")
-    if out["harness"] is not None and out["product"] is not None:
+    if out["harness"] is not None and out["product"] is not None and out["product"]["commits"] is not None:
         h, p = out["harness"]["commits"], out["product"]["commits"]
         out["harness_share"] = round(h / (h + p), 2) if (h + p) else None
     return out
@@ -385,7 +432,8 @@ def render(doc):
         h, pr = ef["harness"], ef["product"]
         L.append("effort: harness " + (f"{h['commits']} commits (panel-driven {h['panel_driven']}, promotion "
                                        f"{h['promotion']}, other {h['other']})" if h else "UNREAD")
-                 + " · product " + (f"{pr['commits']} commits {pr['by_repo']}" if pr else "UNREAD")
+                 + " · product " + (f"{na(pr['commits'])} commits on {pr['branch_prefix'] or '?'}* of "
+                                    f"{pr['repo_commits']} on main {pr['by_repo']}" if pr else "UNREAD")
                  + (f" · harness_share {ef['harness_share']}" if ef["harness_share"] is not None else ""))
         L += [f"  note: {n}" for n in ef["notes"]]
     return "\n".join(L)

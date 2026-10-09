@@ -843,6 +843,16 @@ check("C0-GREEN-2: a PR whose title named the escalation at merge still backs it
 ok, rc, v = c1("c1-hist-blind", [esc_id("c1-hist-blind"), close("c1-hist-blind", "fixed by #7809, merged on main")])
 check("C0-RED-3: an unreadable edit history is CANNOT-SEE, never a backing (pr-edit-history-unreadable)",
       ok and ("c1-hist-blind", "pr-edit-history-unreadable") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+# close-without-fix-prefinding-fix: a PR that merged BEFORE the escalation was filed cannot name it. It links when
+# the escalation itself names the PR (panelwfad5963:C1/C4 cite "#9516 (bc7af79a8)"); otherwise it stays unlinked.
+_pre = dict(esc_id("c1-prefind"), screen_excerpt="the gate went PASS again at #7801 (bc7af79a8)")
+ok, rc, v = c1("c1-prefind", [_pre, close("c1-prefind", "fixed on main by #7801 before this was filed")])
+check("C1-GREEN-6: a PR that merged before the escalation was filed backs it when the escalation names that PR",
+      not ok and rc == 0, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = c1("c1-prefind-no", [esc_id("c1-prefind-no"),
+                                 close("c1-prefind-no", "fixed on main by #7801 before this was filed")])
+check("C1-RED-6: ... and does NOT back it when the escalation does not name the PR (pr-unlinked)",
+      ok and ("c1-prefind-no", "pr-unlinked") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
 # SHAs: the commit's own message must name the escalation.
 ok, rc, v = c1("c1-sha", [esc_id("c1-sha"), close("c1-sha", f"fixed in commit {SHA_UNLINKED[:10]}")])
 check("C1-RED-3: an in-window commit whose message does not name the escalation does NOT back it "

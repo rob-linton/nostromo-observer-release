@@ -13,6 +13,10 @@ controller (2026-08-02: 42 of 44 queued prompts were invisible). Read all three 
 corpus. Turns Claude Code stamps with a non-human turnOrigin ('scheduled' /loop and CronCreate fires,
 'peer', 'task_notification', 'auto_continuation') are NOT the operator, and a queue enqueue whose text
 matches one of those is dropped too (panelee88:K0); an explicit turnOrigin=="human" turn always counts.
+An AskUserQuestion answer (a tool_result whose toolUseResult carries `answers`) is how the operator rules in
+/blockers, so each answer counts as an operator message. Records of one text fold together only when they
+land within FOLD_S seconds of each other (a queued prompt's three records); the same text typed again later
+is a separate act and keeps its own timestamp (panelwf964117:M8, panelwfc2370a:M1).
 
 Usage:  nostromo-operator-prompts.py [--hours 72] [--json]
 Output: OPERATOR_MSGS=<n>  (and per-shape counts), then one "[ts] text" block per message.
@@ -34,6 +38,25 @@ import re
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+FOLD_S = 120
+
+
+def _when(ts):
+    try:
+        return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _fold(stamps):
+    """One timestamp per burst: records of one text within FOLD_S of the previous record are one act."""
+    out, last = [], None
+    for ts in sorted(set(stamps)):
+        w = _when(ts)
+        if last is None or w is None or (w - last).total_seconds() > FOLD_S:
+            out.append(ts)
+        last = w
+    return out
 
 
 def _slash(t):
@@ -56,7 +79,7 @@ def extract(hours: float = 72.0) -> dict:
     reports = os.environ.get("NOSTROMO_REPORTS_DIR") or os.path.join(repo, "reports", "orchestrator")
     cut = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).isoformat()
     seen, nonhuman, certain = {}, set(), {}
-    shapes = {"user": 0, "queued_attachment": 0, "queue_operation": 0, "slack": 0, "slash": 0}
+    shapes = {"user": 0, "queued_attachment": 0, "queue_operation": 0, "slack": 0, "slash": 0, "answer": 0}
     errors = []
     files = glob.glob(os.path.join(pdir, "*.jsonl"))
     for f in files:                      # ALL files: a queued prompt may live in an older session
@@ -75,6 +98,16 @@ def extract(hours: float = 72.0) -> dict:
                 if ts < cut:
                     continue            # filter by RECORD time, not file mtime
                 typ, t, shape = r.get("type"), None, None
+                tur = r.get("toolUseResult")
+                if typ == "user" and isinstance(tur, dict) and isinstance(tur.get("answers"), dict):
+                    notes = tur.get("annotations") if isinstance(tur.get("annotations"), dict) else {}
+                    for q, ans in tur["answers"].items():
+                        n = notes.get(q)
+                        n = (n.get("notes") or "").strip() if isinstance(n, dict) else ""
+                        t = f"[answer] {str(q).strip()[:300]} -> {ans}" + (f" (notes: {n})" if n else "")
+                        shapes["answer"] += 1
+                        certain.setdefault(t, []).append(ts)
+                    continue
                 if typ == "attachment":
                     a = r.get("attachment") or {}
                     if (a.get("origin") or {}).get("kind") == "human":
@@ -90,7 +123,10 @@ def extract(hours: float = 72.0) -> dict:
                         shape = "user"
                         if r.get("turnOrigin") not in (None, "human"):
                             if t and t.strip():
-                                nonhuman.add(_slash(t.strip()))
+                                n = _slash(t.strip())
+                                nonhuman.add(n)
+                                if n.startswith("[slash] "):
+                                    nonhuman.add(n[len("[slash] "):])  # its enqueue holds the bare command
                             continue
                 if not t or not isinstance(t, str):
                     continue
@@ -109,10 +145,9 @@ def extract(hours: float = 72.0) -> dict:
                     shapes["slash"] += 1
                 if shape:
                     shapes[shape] += 1
-                if typ == "user" and r.get("turnOrigin") == "human" and (t not in certain or ts < certain[t]):
-                    certain[t] = ts
-                if t not in seen or ts < seen[t]:
-                    seen[t] = ts
+                if typ == "user" and r.get("turnOrigin") == "human":
+                    certain.setdefault(t, []).append(ts)
+                seen.setdefault(t, []).append(ts)
     corpus = os.path.join(reports, "slack-ask-corpus.jsonl")
     try:
         if os.path.exists(corpus):
@@ -129,16 +164,15 @@ def extract(hours: float = 72.0) -> dict:
                     continue
                 t = "[slack] " + t
                 shapes["slack"] += 1
-                if t not in seen or iso < seen[t]:
-                    seen[t] = iso
+                seen.setdefault(t, []).append(iso)
     except Exception as exc:  # noqa: BLE001 — never silently swallow: a blind extractor is the defect
         errors.append(f"SLACK_CORPUS_READ_ERROR={exc}")
-    for t in list(seen):
-        if t in nonhuman:
-            del seen[t]                  # an enqueue of the XO's own scheduled prompt is not the operator
-    for t, ts in certain.items():
-        seen[t] = ts                     # an explicit turnOrigin=human turn is the operator
-    msgs = sorted((v, k) for k, v in seen.items())
+    msgs = []
+    for t in set(seen) | set(certain):
+        # an enqueue of the XO's own scheduled prompt is not the operator; an explicit human turn always is
+        stamps = ([] if t in nonhuman else seen.get(t, [])) + certain.get(t, [])
+        msgs += [(ts, t) for ts in _fold(stamps)]
+    msgs.sort()
     return {"count": len(msgs), "hours": hours, "project_dir": pdir, "files": len(files), "shapes": shapes,
             "errors": errors, "messages": [{"ts": ts, "text": t} for ts, t in msgs]}
 
@@ -155,7 +189,7 @@ def main() -> int:
         s = d["shapes"]
         print(f"OPERATOR_MSGS={d['count']} (window {a.hours:g} h; {d['files']} session file(s) in {d['project_dir']}; "
               f"user {s['user']} · queued {s['queued_attachment']} · enqueue {s['queue_operation']} · "
-              f"slack {s['slack']} · slash {s['slash']})")
+              f"slack {s['slack']} · slash {s['slash']} · answer {s['answer']})")
         for e in d["errors"]:
             print(f"WARN {e}")
         if d["count"] == 0:

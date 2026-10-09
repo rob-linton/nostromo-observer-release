@@ -50,6 +50,9 @@ TERM_DIR="$SCRIPT_DIR"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$TERM_DIR"
 
+# One OOM-killed build must not stop the whole stack: re-exec under OOMPolicy=continue.
+. "$REPO_ROOT/bin/nostromo-oom-scope.sh"; nostromo_oom_scope_reexec "$SCRIPT_DIR/startup.sh" "$@"
+
 ENV_FILE="$REPO_ROOT/.env"
 
 # --------------------------------------------------------------------------

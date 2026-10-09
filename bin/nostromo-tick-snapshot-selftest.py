@@ -174,6 +174,60 @@ snap2(fleet({"q4": "[assistant] waiting on the workflow"}))
 d = snap2(fleet({"q4": "[assistant] waiting on the workflow"}))
 check("... and after 4 unchanged samples it is suggested busy_stuck", d["s4"]["suggested"]["category"] == "busy_stuck")
 
+# Build queues the lanes really wait in (panelwf964117:M2, panelwf6ea0da:C4, panelwf665b57:C3) and committed overlaps
+# (panelwf964117:K1). Under build-lock.sh the lock is held SHARED by exited flock children; jobs queue on slot files.
+R3 = D / "rep3"
+R3.mkdir()
+ENV3 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R3))
+ts = lambda m: (T - datetime.timedelta(minutes=m)).isoformat()  # noqa: E731
+LK = "/tmp/nostromo-cargo.lock"
+f3 = {"panes": [pane("r1", "l1", "/src/l1"), pane("r2", "l2", "/src/l2"), pane("r3", "l3", "/src/l3"),
+                pane("r4", "l4", "/src/l4")],
+      "slots": [], "screens": {k: "[assistant] polling the train" for k in ("r1", "r2", "r3", "r4")},
+      "lock_inodes": {LK: 4242, LK + ".slot1": 5001, LK + ".slot2": 5002},
+      "locks_text": ("1: FLOCK  ADVISORY  READ 111 00:1f:4242 0 EOF\n"        # exited flock child, shared
+                     "2: FLOCK  ADVISORY  WRITE 400 00:1f:5001 0 EOF\n"       # l4 holds slot 1
+                     "3: -> FLOCK  ADVISORY  WRITE 410 00:1f:5001 0 EOF\n"),  # l1 waits on slot 1
+      "procs": {"400": {"cwd": "/src/l4", "ppid": 1, "age_s": 300}, "410": {"cwd": "/src/l1", "ppid": 1, "age_s": 420},
+                "777": {"cwd": "/var/tmp/build-train", "ppid": 1, "age_s": 900}},
+      "train": {"consumed": 2, "claims": [{"train_id": "t1", "pid": 777, "idx": [2], "done": False},
+                                          {"train_id": "t0", "pid": 1, "idx": [0, 1], "done": True}],
+                "queue": [{"lane": "l2", "ts": ts(300)}, {"lane": "l3", "ts": ts(290)},
+                          {"lane": "l2", "ts": ts(40)}, {"lane": "l3", "ts": ts(25)}]},
+      "git": {c: {"config --get remote.origin.url": "member8dc7eb7@example.invalid:ExampleOrg/sampleproject.git\n",
+                  "rev-parse --abbrev-ref": f"PR/{c[-2:]}\n", "rev-parse --short": "abc\n", "status --porcelain": "",
+                  "rev-list": "0\t0\n", "diff --name-only origin/main...HEAD": d}
+              for c, d in (("/src/l1", "scripts/lane.sh\nsrc/a.rs\n"), ("/src/l2", "scripts/lane.sh\n"),
+                           ("/src/l3", "src/b.rs\n"), ("/src/l4", "")) }}
+fx3 = D / "fx3.json"
+fx3.write_text(json.dumps(f3))
+
+
+def snap3():
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx3), "--min-sample-s", "0"],
+                       capture_output=True, text=True, env=ENV3)
+    return json.loads(r.stdout)
+
+
+snap3()
+j5 = snap3()
+q = {x["label"]: x for x in j5["panes"]}
+check("a lane waiting on build-lock slot 1 -> queued_on_lock (the main lock shows only a dead shared holder)",
+      q["l1"]["suggested"]["category"] == "queued_on_lock" and q["l1"]["lock"]["role"] == "waiter")
+check("the slot-1 holder is named as holder", q["l4"]["lock"] == {"role": "holder", "age_min": 5.0, "slot": "slot1"})
+check("train facts: l2 has 1 running entry, l3 1 pending; done and consumed entries do not count",
+      j5["train"]["lanes"] == {"l2": {"pending": 0, "running": 1, "oldest_min": 40},
+                               "l3": {"pending": 1, "running": 0, "oldest_min": 25}})
+check("an unchanged turn with train work in flight -> queued_on_lock, not busy_progressing",
+      q["l2"]["suggested"]["category"] == "queued_on_lock" and q["l3"]["suggested"]["category"] == "queued_on_lock"
+      and "nodee train" in q["l3"]["suggested"]["why"])
+check("files changed on two lanes' committed branches are an overlap even with clean trees",
+      j5["overlaps"] == [{"file": "scripts/lane.sh", "lanes": ["l1", "l2"]}] and q["l1"]["git"]["dirty_count"] == 0)
+txt3 = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx3), "--no-state-write"],
+                      capture_output=True, text=True, env=ENV3).stdout
+check("the text view names the slot queue, the train and the overlap",
+      "lock slot1: holder l4" in txt3 and "waiters l1" in txt3 and "l3 1 pending" in txt3 and "scripts/lane.sh [l1, l2]" in txt3)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")
