@@ -21,7 +21,8 @@ fi
 #      a live compiler is using; whole targets only for idle clones);
 #   2. the frozen-usage check: if EVERY logged-in account's broker reading is older than
 #      FROZEN_MIN (30) minutes, restart the broker in place (bin/nostromo-broker-restart-nobuild.sh),
-#      at most once per BOUNCE_COOLDOWN_MIN (60) minutes;
+#      at most once per BOUNCE_COOLDOWN_MIN (60) minutes; never for an account in a 429 back-off
+#      (its `rate_limited_until_ms` ahead or under BACKOFF_GRACE_MIN past): that is logged only;
 #   3. resume a controller stopped by a usage limit once the broker's active account is usable
 #      (3b: on a revoked login, swap the broker to a refresh-capable account; panel222b:C0)
 #      (a rate_limit stop only; never a deliberate stop), at most once per 30 minutes;
@@ -44,6 +45,7 @@ LOG="$STATE_DIR/outside-guard.log"
 STAMP="$STATE_DIR/.outside-guard-last-bounce"
 FROZEN_MIN="${NOSTROMO_GUARD_FROZEN_MIN:-30}"
 BOUNCE_COOLDOWN_MIN="${NOSTROMO_GUARD_BOUNCE_COOLDOWN_MIN:-60}"
+BACKOFF_GRACE_MIN="${NOSTROMO_GUARD_BACKOFF_GRACE_MIN:-5}"   # bin/nostromo-usage.py BACKOFF_GRACE_MIN
 DRY=0
 UNIT_SRC="$REPO/ops/systemd"
 UNIT_DST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -83,8 +85,8 @@ if [ -n "${NOSTROMO_USAGE_JSON_FILE:-}" ]; then
 else
   usage="$(timeout 30 python3 "$REPO/bin/nostromo-usage.py" --json --no-record 2>/dev/null)"
 fi
-verdict="$(printf '%s' "$usage" | FROZEN_MIN="$FROZEN_MIN" python3 -c '
-import json, os, sys
+verdict="$(printf '%s' "$usage" | FROZEN_MIN="$FROZEN_MIN" BACKOFF_GRACE_MIN="$BACKOFF_GRACE_MIN" python3 -c '
+import datetime, json, os, sys, time
 try:
     d = json.load(sys.stdin)
 except Exception:
@@ -92,27 +94,58 @@ except Exception:
 if d.get("error"):
     print("unmeasured"); sys.exit(0)
 lim = float(os.environ["FROZEN_MIN"])
+now_ms = time.time() * 1000
+grace_ms = float(os.environ["BACKOFF_GRACE_MIN"]) * 60000
+def backoff(a):
+    # outside-guard-bounces-broker-on-429 (12 + 13 Oct): a non-zero rate_limited_until_ms means the
+    # last poll answered 429 and the broker is waiting out Retry-After (#982). Retry-After is almost
+    # always 0, so the stamp is a few seconds past the 429 and is history until the next 180 s poll:
+    # count it while ahead or under BACKOFF_GRACE_MIN past. Older, the poller stopped after a 429.
+    try:
+        u = float(a.get("rate_limited_until_ms") or 0)
+    except (TypeError, ValueError):
+        return False
+    return u > 0 and u > now_ms - grace_ms
+def bo(accts):
+    out = []
+    for a in accts:
+        u = float(a.get("rate_limited_until_ms"))
+        out.append("%s until %s (Retry-After %ss)" % (a.get("email"),
+                   datetime.datetime.fromtimestamp(u / 1000).strftime("%H:%M"), a.get("retry_after_secs", "?")))
+    return "backoff " + ", ".join(out)
 live = [a for a in d.get("accounts") or [] if a.get("state") != "needs_login"]
 # An INACTIVE account with no measurement age was never measured by this broker (a borrowed
 # login): it cannot show a freeze, so it is left out rather than blinding the check
 # (panel89b9:C0 - two borrowed logins read "unmeasured" on every run from 11:11 on 2026-09-26).
 act_none = [a for a in live if a.get("active") and a.get("measured_age_min") is None]
+inback = [a for a in live if backoff(a)]
 live = [a for a in live if a.get("measured_age_min") is not None]
 ages = [a.get("measured_age_min") for a in live]
-if not live or act_none:
+if act_none and all(backoff(a) for a in act_none):
+    # outside-guard-bounce-unmeasurable-active-2026-10-03: after a restart the active account has no
+    # reading at all while its 429 back-off runs; that is not a broker fault either.
+    print(bo(act_none))
+elif not live or act_none:
     print("unmeasured")
 elif all(x > lim for x in ages):
-    print("frozen %s" % ",".join("%g" % x for x in ages))
+    # Every reading old, but a fresh 429 stamp proves the poller ran within the grace: not frozen.
+    print(bo(inback) if inback else "frozen %s" % ",".join("%g" % x for x in ages))
 elif any(a.get("active") and a.get("measured_age_min") > lim for a in live):
     # The ACTIVE account alone can freeze while the reserves keep refreshing (panelwf63a9:K2:
-    # 3 h 20 min on 2026-09-24). Failover reads only that account, so this is a freeze too.
-    act = [a.get("measured_age_min") for a in live if a.get("active")]
-    print("frozen active %s" % ",".join("%g" % x for x in act))
+    # 3 h 20 min on 2026-09-24). Failover reads only that account, so this is a freeze too,
+    # unless that account itself is in a 429 back-off (a reserve in back-off excuses nothing).
+    act = [a for a in live if a.get("active") and a.get("measured_age_min") > lim]
+    if all(backoff(a) for a in act):
+        print(bo(act))
+    else:
+        print("frozen active %s" % ",".join("%g" % a.get("measured_age_min") for a in act))
 else:
     print("ok")
 ' 2>/dev/null)"
 verdict="${verdict:-unmeasured}"
 case "$verdict" in
+  backoff*)
+    log "usage: 429 back-off on ${verdict#backoff }; the broker waits out Retry-After itself (#982), a restart cannot fix a 429: NO bounce" ;;
   frozen*)
     now=$(date +%s); last=0
     [ -f "$STAMP" ] && last=$(cat "$STAMP" 2>/dev/null || echo 0)

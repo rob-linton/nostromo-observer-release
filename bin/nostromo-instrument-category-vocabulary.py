@@ -93,6 +93,7 @@ from __future__ import annotations
 
 import collections
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -142,7 +143,8 @@ MIN_CORRECTION_REASON_CHARS = 20
 # let 18 rows carry a hand-typed `6bdd648390a8` — a digest of no plan version that ever
 # existed — while this gate stayed green. A row's `master_plan_sha` must now be 12-64 hex
 # chars AND the leading hex of the sha256 (or blake3) digest of the current MASTER_PLAN.md or
-# of a MASTER_PLAN snapshot the loop keeps (reports/orchestrator/**/MASTER_PLAN*.md).
+# of a MASTER_PLAN snapshot the loop keeps (reports/orchestrator/**/MASTER_PLAN*.md), or one recorded
+# in reports/orchestrator/master-plan-digests.jsonl (the tick snapshot's append-only digest history).
 #
 # Rows written BEFORE this cutoff are exempt from the VALUE check (presence/emptiness still
 # applies): until 2026-09-24 the writers switched between b3sum and sha256 without recording
@@ -153,6 +155,7 @@ MIN_CORRECTION_REASON_CHARS = 20
 PLAN_SHA_CHECK_FROM = "2026-09-24T00:00:00+10:00"
 PLAN_SHA_RE = re.compile(r"^[0-9a-f]{12,64}$")
 MAX_PLAN_SNAPSHOTS = 500
+PLAN_DIGEST_HISTORY = "master-plan-digests.jsonl"   # written by bin/nostromo-tick-snapshot.py
 
 
 def _blake3_hex(path: pathlib.Path) -> str:
@@ -191,6 +194,29 @@ def plan_digests() -> tuple:
             used.append(p)
         except Exception:  # noqa: BLE001
             continue
+    # i14-plan-sha-unknown-after-plan-edit: a live-status edit to the gitignored plan keeps no copy, so rows
+    # stamped before it read unknown (~300 rows, 14 Oct). bin/nostromo-tick-snapshot.py appends every digest
+    # it stamps to this append-only history; a recorded digest is a real plan version.
+    hist = lib.reports_dir() / PLAN_DIGEST_HISTORY
+    try:
+        lines = hist.read_text(errors="replace").splitlines() if hist.is_file() else []
+    except OSError:
+        lines = []
+    recorded = 0
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        for fld in ("sha256", "blake3"):
+            v = str(r.get(fld) or "").strip().lower()
+            if PLAN_SHA_RE.match(v):
+                digests.setdefault(v, f"{PLAN_DIGEST_HISTORY}@{r.get('ts')}")
+                recorded += 1
+    if recorded:
+        used.append(hist)
     return digests, used
 
 
@@ -492,8 +518,8 @@ def main() -> None:
                     "plan_files_hashed": len(plan_files),
                     "why": (
                         f"`master_plan_sha` on {n} row(s) is not the sha256/blake3 digest of the "
-                        f"current MASTER_PLAN.md or of any of the {len(plan_files)} kept MASTER_PLAN "
-                        "snapshot(s). A value that matches no plan version shows the field was "
+                        f"current MASTER_PLAN.md, of any of the {len(plan_files)} kept MASTER_PLAN "
+                        f"snapshot(s), or of a version recorded in {PLAN_DIGEST_HISTORY}. A value that matches no plan version shows the field was "
                         "written, not that the plan was read (panelwf0139:C6: 6bdd648390a8 was "
                         "hand-typed on 18 rows). Discharge a known row with a correction row."
                     ),

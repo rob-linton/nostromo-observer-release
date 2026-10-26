@@ -51,6 +51,15 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              immediately previous snapshot.
     STALE_MIN         = 15   an account whose broker measurement (`updated_at_ms`) is older than
                              15 minutes is flagged STALE: the broker's number is not current.
+    BACKOFF_GRACE_MIN = 5    429 BACK-OFF (#982; usage-429-prelude-display). GET /usage gives each
+                             account `rate_limited_until_ms` / `retry_after_secs`; non-zero means its
+                             last poll answered 429 and the broker waits out Retry-After itself. The
+                             account is `backoff_429` while that stamp is ahead OR passed under 5 min
+                             ago: 1228 of 1229 429s in broker.log carried Retry-After 0, so the stamp
+                             sits 1-5 s past the 429 and is already history for most of the 180 s poll
+                             interval (13 Oct 05:59: 91 s past). Older than that, the poller stopped
+                             after a 429. A back-off is reported (unmeasured, no restart: a restart
+                             cannot fix a 429), never budget_pressure.
     WEEKLY RUNWAY     (adversary panel wf_8b4b380d-fc0 C8: the HOLD-AT-6 ruling rested on a one-off
                              "~18-23 fleet-hours" figure that nothing ever re-measured; the real burn
                              was 2.5-3x higher.) Every run computes `weekly_runway`: the weekly points
@@ -88,6 +97,7 @@ WEEKLY_HIGH_PCT = 85.0
 HEADROOM_5H_MAX = 90.0
 MIN_BASELINE_MIN = 5.0
 STALE_MIN = 15.0
+BACKOFF_GRACE_MIN = 5.0
 RESERVE_DRAIN_PTS = 10.0       # an INACTIVE account whose 5h % rose this much ...
 RESERVE_DRAIN_MIN = 15.0       # ... over at least this many minutes, in one 5h window, is being
                                # spent by another consumer (panelwf7eb:K6)
@@ -149,6 +159,8 @@ def _snapshot(usage: dict, now: datetime) -> dict:
             "d7_reset_ms": sd.get("resets_at_ms"),
             "state": a.get("state"),
             "updated_at_ms": a.get("updated_at_ms"),
+            "rate_limited_until_ms": a.get("rate_limited_until_ms") or 0,
+            "retry_after_secs": a.get("retry_after_secs") or 0,
         })
     return {"ts": now.isoformat(timespec="seconds"), "source": "broker /usage",
             "autoswap": usage.get("autoswap"), "accounts": accts}
@@ -341,6 +353,11 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
             "projected_5h_cap_in_min": None, "projected_swap_in_min": None,
             "projected_swap_local": None, "trend": "no earlier snapshot",
         }
+        until = _num(a.get("rate_limited_until_ms")) or 0.0
+        rec["rate_limited_until_ms"] = a.get("rate_limited_until_ms") or 0
+        rec["retry_after_secs"] = a.get("retry_after_secs") or 0
+        rec["rate_limited_until_local"] = _local(until) if until else None
+        rec["backoff_429"] = bool(until and until > now_ms - BACKOFF_GRACE_MIN * 60000.0)
         if not _num(a.get("updated_at_ms")):
             # Never measured (panel89b9:C2): report it as stale, and never as headroom below.
             rec["stale"] = True
@@ -409,6 +426,10 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                 rise0 = h5 - float(p0["h5"])
                 if over >= RESERVE_DRAIN_MIN and rise0 >= RESERVE_DRAIN_PTS:
                     rec["reserve_drain"] = {"rise_pts": round(rise0, 1), "over_min": round(over)}
+        if rec["backoff_429"]:
+            # usage-429-prelude-display: a live 429 back-off, not a frozen poller or an unmeasured login.
+            rec["trend"] = (f"unmeasured: 429 back-off until {rec['rate_limited_until_local']} "
+                            f"(Retry-After {rec['retry_after_secs']}s; the broker re-polls itself, no restart)")
         out_accts.append(rec)
 
     active = next((r for r in out_accts if r["active"]), None)
@@ -456,6 +477,7 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         "reasons": reasons,
         "autoswap": snap.get("autoswap"),
         "stale_accounts": [r["email"] for r in out_accts if r["stale"]],
+        "backoff_accounts": [r["email"] for r in out_accts if r["backoff_429"]],
         "unusable_accounts": [r["email"] for r in out_accts if r["unusable"]],
         "reserve_drain_accounts": [r["email"] for r in out_accts if r.get("reserve_drain")],
         "source": "bin/nostromo-usage.py (measured this run)",
@@ -475,8 +497,12 @@ def _human(res: dict, recorded) -> str:
             flags.append("UNUSABLE")
         if r.get("reserve_drain"):
             flags.append(f"RESERVE DRAIN +{r['reserve_drain']['rise_pts']:g}/{r['reserve_drain']['over_min']}m while inactive")
+        if r.get("backoff_429"):
+            flags.append(f"429 back-off until {r['rate_limited_until_local']} "
+                         f"(Retry-After {r['retry_after_secs']}s), no restart")
         if r["stale"]:
-            flags.append(f"STALE broker reading {r['measured_age_min']:g}m old")
+            flags.append("STALE broker reading " + ("never taken" if r["measured_age_min"] is None
+                                                    else f"{r['measured_age_min']:g}m old"))
         line = (f"{mark} {r['email']}: 5h {_fmt(r['five_hour_pct'])} (resets {r['five_hour_resets_local']}) "
                 f"| 7d {_fmt(r['seven_day_pct'])}")
         if r["delta_min"] is not None:
@@ -492,7 +518,7 @@ def _human(res: dict, recorded) -> str:
             line += f" | {SWAP_THRESHOLD_PCT:g}% SWAP in ~{r['projected_swap_in_min']}m"
         if r["projected_5h_cap_local"]:
             line += f" | 5h CAP projected {r['projected_5h_cap_local']} (~{r['projected_5h_cap_in_min']}m)"
-        elif r["trend"] not in ("measured", "no earlier snapshot"):
+        elif r["trend"] not in ("measured", "no earlier snapshot") and not r.get("backoff_429"):
             line += f" | {r['trend']}"
         if flags:
             line += " | " + ", ".join(flags)

@@ -23,7 +23,9 @@ fi
 #
 # Thresholds (env-tunable): DISK_WARN_PCT (default 85), DISK_RECOVER_PCT (90).
 # DRY_RUN=1 previews without deleting. Exit 0 ALWAYS (fire-and-forget; never
-# blocks the tick).
+# blocks the tick). On Linux, cargo targets under /var/tmp are REPORTED, never
+# deleted (RECLAIM_VARTMP_ROOTS, default /var/tmp; RECLAIM_VARTMP_MIN_MB, 1024;
+# RECLAIM_OS overrides `uname -s` for the selftest).
 set -uo pipefail
 
 # Source the repo .env so DISK_WARN_PCT / DISK_RECOVER_PCT overrides take effect regardless of caller.
@@ -206,6 +208,48 @@ target_build_busy() {  # $1 = target dir, $2 = clone dir; true if a live compile
 }
 _RUNNING_EXES="$( for _l in /proc/[0-9]*/exe; do readlink "$_l" 2>/dev/null; done | sort -u )"
 
+# /var/tmp CARGO TARGETS: REPORT ONLY (reclaim-disk-misses-var-tmp-targets). On 2026-10-06 04:07 the
+# guard said "pressure is ELSEWHERE" at 91% and offered macOS tmutil advice on this Linux box, while
+# an idle 30.9 GiB /var/tmp/wauth/train-target (a build train's CARGO_TARGET_DIR) sat unseen; the XO
+# freed it by hand (91% -> 81%). These belong to other lanes and harnesses and may be a live union's
+# target, so they are listed, never deleted here. A cargo target is a dir with debug/ or release/
+# plus .rustc_info.json or a CACHEDIR.TAG that says cargo: uv caches and venvs write the same
+# CACHEDIR.TAG signature (/var/tmp/cbr-*/uv-cache, venv). "last write" is the newest mtime of the
+# target's top-level dirs (deps/, .fingerprint/, build/), not a full scan.
+_OS="${RECLAIM_OS:-$(uname -s)}"
+report_vartmp_targets() {
+  [ "$_OS" = "Linux" ] || return 0
+  local min_kb=$(( ${RECLAIM_VARTMP_MIN_MB:-1024} * 1024 )) now d kb newest note rows=() found=" "
+  now=$(date +%s)
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ -d "$d/debug" ] || [ -d "$d/release" ] || continue
+    [ -f "$d/.rustc_info.json" ] || grep -qs 'created by cargo' "$d/CACHEDIR.TAG" || continue
+    _nested=0; for _f in $found; do case "$d" in "$_f"/*) _nested=1;; esac; done
+    [ "$_nested" = 1 ] && continue
+    found="$found$d "
+    kb=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+    [ -n "$kb" ] && [ "$kb" -ge "$min_kb" ] || continue
+    newest=$(stat -c %Y "$d" "$d"/debug "$d"/release "$d"/debug/deps "$d"/release/deps "$d"/debug/.fingerprint \
+             "$d"/release/.fingerprint "$d"/debug/build "$d"/release/build 2>/dev/null | sort -n | tail -1)
+    note=""
+    target_build_busy "$d" "$d" && note=" LIVE COMPILER uses it"
+    target_queued "$d" "$d" && note=" queued on the cargo lock"
+    rows+=("$kb|$d|$(( (now - ${newest:-$now}) / 3600 ))|$note")
+  done < <(for _r in ${RECLAIM_VARTMP_ROOTS:-/var/tmp}; do
+             find "$_r" -maxdepth 4 \( -name CACHEDIR.TAG -o -name .rustc_info.json \) -printf '%h\n' 2>/dev/null
+           done | sort -u)
+  if [ "${#rows[@]}" -eq 0 ]; then
+    echo "reclaim-disk:   no cargo target >= ${RECLAIM_VARTMP_MIN_MB:-1024} MiB under ${RECLAIM_VARTMP_ROOTS:-/var/tmp}"
+    return 0
+  fi
+  echo "reclaim-disk: /var/tmp cargo targets, largest first (REPORT ONLY: never deleted by this guard):"
+  printf '%s\n' "${rows[@]}" | sort -t'|' -k1,1 -rn | while IFS='|' read -r kb d age note; do
+    echo "reclaim-disk:   /var/tmp cargo target $d $(awk -v k="$kb" 'BEGIN{ if (k >= 1048576) printf "%.1fG", k/1048576; else printf "%.0fM", k/1024 }'), last write ${age}h ago$note"
+  done
+  echo "reclaim-disk:   before deleting a /var/tmp cargo target, check every /proc/*/environ, cwd and cmdline (and the scripts they name) for its path; lsof missed a live union on 2026-10-11: grep -lsF <path> /proc/[0-9]*/environ /proc/[0-9]*/cmdline; ls -l /proc/[0-9]*/cwd 2>/dev/null | grep -F <path>. Only then: cargo clean --target-dir <path>"
+}
+
 # Every CHECKOUT of every clone: the clone itself plus each of its git worktrees (2026-09-24).
 # Lanes build in worktrees (sampleproject5-wt-g028, sampleproject6-g060, ~/.cache/nostromo-gap-wt/…),
 # and a worktree without a shared CARGO_TARGET_DIR grows its own 8-30 GB target/. The clone-only
@@ -307,19 +351,24 @@ done <<< "$_CHECKOUTS"
 if [ "${#ROWS[@]}" -eq 0 ] && [ -n "$skipped" ]; then
   # Every target/ is in use or skip-listed: never delete a live build's target/.
   echo "reclaim-disk: every target/ is in use or skip-listed; NOT removing any. The gentle phase above freed what it could. $(used_pct)% used, avail $(avail). Free space elsewhere or spin down an idle clone."
+  report_vartmp_targets
   exit 0
 fi
 
 if [ "${#ROWS[@]}" -eq 0 ]; then
   # No reclaimable target/ dirs — MEASURE the top non-target consumers so the operator
   # gets concrete numbers, not a vague "elsewhere" (2026-08-14: the real hog was 24 TM
-  # local snapshots holding ~287 GB — invisible to a `du ~` scan).
-  SNAPS=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c com.apple)
+  # local snapshots holding ~287 GB — invisible to a `du ~` scan). The Time Machine advice is macOS
+  # only (reclaim-disk-misses-var-tmp-targets: it was offered on Linux); Linux lists /var/tmp targets.
   echo "reclaim-disk: no target/ dirs to clean — pressure is ELSEWHERE (${U}% used, avail $(avail))."
-  echo "reclaim-disk:   TOP SUSPECT — ${SNAPS:-0} Time Machine LOCAL snapshots. On macOS these RETAIN deleted blocks, so clearing target/ frees NOTHING in df until they are thinned."
-  echo "reclaim-disk:   reclaim (reversible; TM regenerates next backup):  sudo tmutil deletelocalsnapshots /"
-  echo "reclaim-disk:   ⚠ APFS reclaims snapshot space ASYNCHRONOUSLY — the df IMMEDIATELY after the delete lags; re-measure after ~30-60s before concluding it did not help (2026-08-14: a same-second df showed only ~1 GB freed while ~287 GB was reclaiming)."
-  echo "reclaim-disk:   other candidates per global CLAUDE.md: iOS sims (/Library/Developer/CoreSimulator), Docker.raw, ~/Library/Caches. ~/.Trash=${TRASH:-0}."
+  if [ "$_OS" = "Darwin" ]; then
+    SNAPS=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c com.apple)
+    echo "reclaim-disk:   TOP SUSPECT — ${SNAPS:-0} Time Machine LOCAL snapshots. On macOS these RETAIN deleted blocks, so clearing target/ frees NOTHING in df until they are thinned."
+    echo "reclaim-disk:   reclaim (reversible; TM regenerates next backup):  sudo tmutil deletelocalsnapshots /"
+    echo "reclaim-disk:   ⚠ APFS reclaims snapshot space ASYNCHRONOUSLY — the df IMMEDIATELY after the delete lags; re-measure after ~30-60s before concluding it did not help (2026-08-14: a same-second df showed only ~1 GB freed while ~287 GB was reclaiming)."
+    echo "reclaim-disk:   other candidates per global CLAUDE.md: iOS sims (/Library/Developer/CoreSimulator), Docker.raw, ~/Library/Caches. ~/.Trash=${TRASH:-0}."
+  fi
+  report_vartmp_targets
   exit 0
 fi
 
@@ -342,5 +391,7 @@ while IFS='|' read -r kb path; do
 done < <(printf '%s\n' "${ROWS[@]}" | sort -t'|' -k1,1 -rn)
 
 echo "reclaim-disk: cleaned:${cleaned:- none}; now $(used_pct)% used (avail $(avail))"
+cur=$(used_pct)
+[ "$DRY" != "1" ] && [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ] && report_vartmp_targets
 [ -n "$TRASH" ] && echo "reclaim-disk: NOTE ~/.Trash=${TRASH} — Finder → Empty Bin to reclaim more (NOT auto-emptied; user data)"
 exit 0

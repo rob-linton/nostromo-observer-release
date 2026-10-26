@@ -644,7 +644,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'. context is an optional full plain-English context paragraph shown ABOVE the question in the console (the situation, why it's asked, what each choice implies) so the operator can decide without the terminal. options_json is an optional JSON array of {key,label,effect,recommended?} choices where key is the option's NUMBER (1, 2, 3 … — the digit the operator presses; a numeric string like \"1\" is accepted, a name like \"go\" is not) — put the PREFERRED option first with \"recommended\":true and the console badges it, ending in an implicit 'Something else…' free-text fallback. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}."
+        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'. context is an optional full plain-English context paragraph shown ABOVE the question in the console (the situation, why it's asked, what each choice implies) so the operator can decide without the terminal. options_json is an optional JSON array of {key,label,effect,recommended?} choices where key is the option's NUMBER (1, 2, 3 … — the digit the operator presses; a numeric string like \"1\" is accepted, a name like \"go\" is not) — put the PREFERRED option first with \"recommended\":true and the console badges it, ending in an implicit 'Something else…' free-text fallback. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}; a question that cannot be minted yet (e.g. no callsign) returns {ok:false,error,spooled:true,spool_id} and is held and retried, expiring unsent after 24h."
     )]
     async fn ask_operator(
         &self,
@@ -692,7 +692,11 @@ impl TermBroker {
             // The question could not be minted but has NOT been lost. `ok:false` still,
             // because no id exists to answer — but `spooled` says the question survived,
             // which a bare error string could never distinguish from deletion.
-            crate::questions::AskOutcome::Spooled { reason, pending } => {
+            crate::questions::AskOutcome::Spooled {
+                reason,
+                pending,
+                id,
+            } => {
                 self.audit_question(AuditKind::QuestionAsked, "spooled", args.question.len())
                     .await;
                 Ok(tool_ok(json!({
@@ -700,7 +704,8 @@ impl TermBroker {
                     "error": reason,
                     "spooled": true,
                     "pending": pending,
-                    "note": "the question is HELD on disk and will be re-attempted every 20s until it mints — it is delayed, not lost. poll_answers reports it as pending_asks."
+                    "spool_id": id,
+                    "note": "the question is HELD on disk and will be re-attempted every 20s until it mints — it is delayed, not lost. poll_answers reports it as pending_asks. withdraw_question(spool_id) drops it unsent; it also expires unsent after NOSTROMO_PENDING_ASK_MAX_AGE_SECS (default 24h)."
                 })))
             }
             crate::questions::AskOutcome::Rejected { reason } => Ok(tool_err(reason)),
@@ -708,7 +713,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Withdraw an open Fleet-Inbox question the XO resolved itself. An already-answered question refuses withdraw (ack it instead). Returns {ok} or {ok:false,error}."
+        description = "Withdraw an open Fleet-Inbox question the XO resolved itself. An already-answered question refuses withdraw (ack it instead). Also takes a spooled ask's spool_id (spool-<n>, from ask_operator or poll_answers pending_asks[].id): it leaves the spool and is never posted. Returns {ok} or {ok:false,error}."
     )]
     async fn withdraw_question(
         &self,
@@ -725,7 +730,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Poll the Fleet Inbox for the XO: returns {answers:[answered-but-unacked question objects], open_ids:[...], flag_candidates:[{id,candidates}]} regardless of any cursor, so a cleared/overflowed XO re-orients each tick. Act on each answer, then ack_question(id). ALSO returns pending_asks: questions this ship COULD NOT mint (e.g. the broker has no NOSTROMO_CALLSIGN) and is holding on disk, each with attempts + undelivered_for_ms + last_error. A non-empty pending_asks is a first-class finding: the fleet has a question nobody can see yet. Fix the named fault and it mints itself within 20s."
+        description = "Poll the Fleet Inbox for the XO: returns {answers:[answered-but-unacked question objects], open_ids:[...], flag_candidates:[{id,candidates}]} regardless of any cursor, so a cleared/overflowed XO re-orients each tick. Act on each answer, then ack_question(id). ALSO returns pending_asks: questions this ship COULD NOT mint (e.g. the broker has no NOSTROMO_CALLSIGN) and is holding on disk, each with id (spool-<n>) + attempts + undelivered_for_ms + expires_in_ms + last_error. A non-empty pending_asks is a first-class finding: the fleet has a question nobody can see yet. Fix the named fault and it mints itself within 20s; withdraw_question(id) drops one that is no longer wanted; one older than NOSTROMO_PENDING_ASK_MAX_AGE_SECS (default 24h) expires unsent and is counted in pending_expired."
     )]
     async fn poll_answers(
         &self,
@@ -755,6 +760,7 @@ impl TermBroker {
             "flag_candidates": flag_candidates,
             "pending_asks": pending_asks,
             "pending_overflow": store.pending_overflow,
+            "pending_expired": store.pending_expired,
         })))
     }
 

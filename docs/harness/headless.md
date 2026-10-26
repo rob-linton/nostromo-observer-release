@@ -14,6 +14,9 @@ Bus.md). Effort, model and the opening turn: `nostromo-stack` skill, Effort.md.
   goes in the brief: block within the turn (run the job in the foreground under
   `flock /tmp/nostromo-cargo.lock`, or poll its result file in a bounded loop) and act in the same turn;
   if a background job is slow, abandon it and carry on with what you have.
+- **A running `Monitor` holds back `CronCreate` wakes in a headless session until it ends.** A crew
+  session that relies on a scheduled wake must not leave a long `Monitor` open; bound it, or stop it before
+  ending the turn.
 - **A turn that ends takes its cleanup trap with it.** The shell that owns a `trap teardown EXIT` exits
   with the turn, so a trap protects nothing once the turn ends. A turn that starts something that costs
   money or must be reclaimed has to stay in the turn until that thing is gone; if it cannot finish, it

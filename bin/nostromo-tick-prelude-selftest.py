@@ -67,7 +67,8 @@ USAGE = {"budget_pressure": True, "reasons": ["active projected 5h cap in 18 min
 MAINCI = {"ts": "t", "repos": ["ExampleOrg/sampleproject"], "error": None, "red": [{"repo": "ExampleOrg/sampleproject", "name": "CI Nightly", "run_id": 123456789,
                               "conclusion": "failure", "filed": False}], "unread": []}
 stub("reclaim-disk.sh", 'echo "reclaim-disk: RECOVER 93% used (avail 20G) >= 90%"\n'
-                        'echo "reclaim-disk: cleaned: sampleproject3 sampleproject5; now 78% used (avail 90G)"\n', "sh")
+                        'echo "reclaim-disk: cleaned: sampleproject3 sampleproject5; now 78% used (avail 90G)"\n'
+                        'echo "reclaim-disk:   /var/tmp cargo target /var/tmp/wauth/train-target 30.9G, last write 14h ago"\n', "sh")
 stub("reap-rust-analyzer.sh", 'echo "reap: pid=42 mem=7000MB  (rust-analyzer over per-process cap 6000MB)"\n'
                               'echo "reap-rust-analyzer: killed=1 ra_watched=0"\n', "sh")
 stub("nostromo-outside-guard.sh", 'echo "installed nostromo-outside-guard.timer"\n', "sh")
@@ -99,6 +100,8 @@ check("exit 0", r.returncode == 0)
 check(f"steps run concurrently: 9 groups of 1-2 one-second stubs finish in {secs:.1f}s (< 6s)", secs < 6)
 check("disk RECOVER surfaced as ACTION with the cleaned line",
       "disk: ACTION" in out and "RECOVER 93%" in out and "cleaned: sampleproject3" in out)
+check("disk: a reported /var/tmp cargo target is surfaced (reclaim-disk-misses-var-tmp-targets)",
+      "/var/tmp cargo target /var/tmp/wauth/train-target 30.9G" in out)
 check("reap: the kill count is surfaced", "reap: killed=1" in out)
 check("guard: an inactive timer is installed", "nostromo-outside-guard.sh --install" in calls and "install rc=0" in out)
 check("usage: sync runs BEFORE the measurement",
@@ -174,6 +177,24 @@ _frozen = dict(USAGE, accounts=[dict(USAGE["accounts"][0], measured_age_min=47.0
 r3 = prelude("--only", "usage", env=env)[0]
 check("an active reading 47 min old prints the mechanical 'usage poller FROZEN' line with its age",
       "usage poller FROZEN: active reading 47.0m old" in r3.stdout and "every account older" in r3.stdout)
+# ...but an active account in a live 429 back-off is the broker waiting out Retry-After (#982), which a
+# restart cannot fix (usage-429-prelude-display): say "unmeasured: 429 back-off until", never PRIORITY ONE.
+_bo = dict(USAGE, accounts=[dict(USAGE["accounts"][0], measured_age_min=47.0, stale=True, backoff_429=True,
+                                 rate_limited_until_ms=1, rate_limited_until_local="01:29", retry_after_secs=3600),
+                            USAGE["accounts"][1]])
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_bo!r}))\n")
+r5 = prelude("--only", "usage", env=env)[0]
+check("an active account in a 429 back-off prints 'unmeasured: 429 back-off until 01:29' and no restart advice",
+      "unmeasured: 429 back-off until 01:29" in r5.stdout and "PRIORITY ONE" not in r5.stdout
+      and "usage poller FROZEN" not in r5.stdout and "no restart" in r5.stdout)
+_bo2 = dict(USAGE, accounts=[dict(USAGE["accounts"][0], measured_age_min=None, stale=True, never_measured=True,
+                                  backoff_429=True, rate_limited_until_ms=1, rate_limited_until_local="01:29",
+                                  retry_after_secs=600), USAGE["accounts"][1]])
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_bo2!r}))\n")
+r6 = prelude("--only", "usage", env=env)[0]
+check("a never-measured active account in back-off reads '429 back-off', not 'never measured' + PRIORITY ONE",
+      "429 back-off until 01:29" in r6.stdout and "never measured" not in r6.stdout.split("reserve")[0]
+      and "PRIORITY ONE" not in r6.stdout)
 
 # A descendant that LEFT the process group (setsid) and still holds the pipes must not hang the prelude.
 GRAND = D / "grandchild.pid"

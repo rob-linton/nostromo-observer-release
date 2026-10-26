@@ -14,7 +14,8 @@ corpus. Turns Claude Code stamps with a non-human turnOrigin ('scheduled' /loop 
 'peer', 'task_notification', 'auto_continuation') are NOT the operator, and a queue enqueue whose text
 matches one of those is dropped too (panelee88:K0); an explicit turnOrigin=="human" turn always counts.
 An AskUserQuestion answer (a tool_result whose toolUseResult carries `answers`) is how the operator rules in
-/blockers, so each answer counts as an operator message. Records of one text fold together only when they
+/blockers, so each answer counts as an operator message; isMeta companion rows (a Read image's caption, a skill
+body) never do, and a one-character Slack answer ('1') does. Records of one text fold together only when they
 land within FOLD_S seconds of each other (a queued prompt's three records); the same text typed again later
 is a separate act and keeps its own timestamp (panelwf964117:M8, panelwfc2370a:M1).
 
@@ -128,6 +129,10 @@ def extract(hours: float = 72.0) -> dict:
                                 if n.startswith("[slash] "):
                                     nonhuman.add(n[len("[slash] "):])  # its enqueue holds the bare command
                             continue
+                        # isMeta rows are Claude Code's own companions (a Read image's '[Image: …]' caption, a skill
+                        # body, a Skill-tool invocation), never typed by the operator (operator-prompts-counts-meta-images).
+                        if r.get("isMeta") and r.get("turnOrigin") != "human":
+                            continue
                 if not t or not isinstance(t, str):
                     continue
                 t = _slash(t.strip())
@@ -160,7 +165,7 @@ def extract(hours: float = 72.0) -> dict:
                 if iso < cut:
                     continue
                 t = (r.get("text") or "").strip()
-                if len(t) < 2:
+                if not t:               # a bare '1' is a multiple-choice ruling (panelwf2d3909:C4)
                     continue
                 t = "[slack] " + t
                 shapes["slack"] += 1

@@ -18,11 +18,12 @@ Facts per worker pane (broker HTTP, the same data list_panes returns):
                 spinner's token count and how many samples it has been frozen,
                 the last lines, and pty tells (spinner, empty prompt, permission prompt, context-full)
   git           branch, short HEAD, dirty tracked files (filtered as tick.md filters them), untracked
-                count, ahead/behind of its upstream (no fetch)
+                count, ahead/behind of its upstream (no fetch), from the worktree of the clone the lane's tool
+                calls named last (`tree`, `tree_source`, `tree_why`; the clone root when none)
   lock          holder / waiter on the shared cargo lock, with wait or hold minutes
   history       nudges in the last 30 min and the last 3 categories, from the decision log
-Fleet facts: plan state + freeze, MASTER_PLAN sha (b3sum when installed, else sha256, tool named),
-slots, and the lock queue.
+Fleet facts: plan state + freeze, MASTER_PLAN sha (b3sum when installed, else sha256, tool named; also at the top
+level, and each new digest appended to master-plan-digests.jsonl for I14), slots, and the lock queue.
 
 Usage:  nostromo-tick-snapshot.py [--json] [--no-state-write] [--min-sample-s 600]
         nostromo-tick-snapshot.py --from-json FIXTURE   (tests: panes/slots/screens/locks/procs/git)
@@ -54,6 +55,7 @@ PERMISSION_RX = re.compile(r"Do you want to (proceed|make this edit|create)|❯\
 CONTEXT_FULL_RX = re.compile(r"Context left until auto-compact:\s*0%|context (window )?(is )?full|Prompt is too long", re.I)
 PROMPT_LINE_RX = re.compile(r"^\s*[│|]?\s*❯\s?(.*?)\s*[│|]?\s*$")
 IGNORED_DIRTY = ("node_modules/", "target/", "build/", ".DS_Store")
+TRANSCRIPT_TAIL_BYTES = 3_000_000
 
 
 def now():
@@ -147,6 +149,35 @@ class Live:
             return None
         return p.stdout if p.returncode == 0 else None
 
+    def tool_calls(self, cwd):
+        """The inputs of the tool calls in the tail of the newest Claude Code transcript for `cwd`, oldest first
+        (fixtures use the same files, under NOSTROMO_CLAUDE_PROJECTS). Tool RESULTS are left out: a `git worktree
+        list` result names every tree."""
+        projects = os.environ.get("NOSTROMO_CLAUDE_PROJECTS") or os.path.expanduser("~/.nostromo-review-agent/projects")
+        d = pathlib.Path(projects) / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        try:
+            newest = max(d.glob("*.jsonl"), key=lambda f: f.stat().st_mtime)
+            with open(newest, "rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - TRANSCRIPT_TAIL_BYTES))
+                lines = fh.read().decode(errors="replace").splitlines()[1 if size > TRANSCRIPT_TAIL_BYTES else 0:]
+        except (OSError, ValueError):
+            return []
+        calls = []
+        for ln in lines:
+            if '"tool_use"' not in ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            content = (r.get("message") or {}).get("content") if r.get("type") == "assistant" else None
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    calls.append(json.dumps(b.get("input"), ensure_ascii=False))
+        return calls
+
 
 class Fixture(Live):
     def __init__(self, path):
@@ -189,25 +220,51 @@ class Fixture(Live):
 
 
 # ------------------------------------------------------------------ helpers
-def plan_facts():
+def plan_facts(write=True):
     import importlib.util
     spec = importlib.util.spec_from_file_location("ps", pathlib.Path(__file__).with_name("nostromo-plan-state.py"))
     ps = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ps)
     st = ps.status()
-    sha, tool = None, None
+    sha, tool, b3 = None, None, None
     try:
         data = ps.plan_path().read_bytes()
-        if shutil.which("b3sum"):
-            p = subprocess.run(["b3sum", "--no-names"], input=data, capture_output=True, timeout=10)
-            if p.returncode == 0 and p.stdout.strip():
-                sha, tool = p.stdout.decode().split()[0][:12], "b3sum"
-        if not sha:
-            sha, tool = hashlib.sha256(data).hexdigest()[:12], "sha256"
     except OSError:
-        pass
+        data = None
+    if data is not None:
+        full = hashlib.sha256(data).hexdigest()
+        # Any b3sum failure (a timeout, undecodable output) falls back to sha256: only OSError was caught, so one
+        # would raise out of here and crash the whole snapshot (tick-snapshot-master-plan-sha-null).
+        try:
+            if shutil.which("b3sum"):
+                p = subprocess.run(["b3sum", "--no-names"], input=data, capture_output=True, timeout=10)
+                out = p.stdout.decode().split()[0] if p.returncode == 0 and p.stdout.strip() else ""
+                if re.fullmatch(r"[0-9a-f]{64}", out):
+                    b3 = out
+        except Exception:  # noqa: BLE001
+            b3 = None
+        sha, tool = (b3[:12], "b3sum") if b3 else (full[:12], "sha256")
+        if write:
+            record_plan_digest(full, b3)
     return {"state": st.get("plan_state"), "frozen": st.get("frozen"), "freeze_why": st.get("why"),
             "master_plan_sha": sha, "master_plan_sha_tool": tool}
+
+
+def record_plan_digest(sha256_hex, b3_hex):
+    """Append a plan digest the snapshot has not stamped before to master-plan-digests.jsonl (append-only). The plan
+    is gitignored and live-status edits keep no copy, so without this I14 reads every row stamped before an edit as
+    unknown_plan_sha (~300 rows, i14-plan-sha-unknown-after-plan-edit)."""
+    path = reports_dir() / "master-plan-digests.jsonl"
+    try:
+        known = path.read_text(errors="replace") if path.is_file() else ""
+        if sha256_hex in known:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"ts": now().isoformat(), "sha256": sha256_hex, "blake3": b3_hex,
+                                 "source": "tick-snapshot"}) + "\n")
+    except OSError:
+        pass
 
 
 def lock_facts(src, panes):
@@ -313,6 +370,48 @@ def git_facts(src, cwd):
             "dirty_count": len(dirty), "dirty": dirty[:10], "untracked_count": untracked,
             "branch_files_count": len(branch_files), "branch_files": branch_files[:200], "files": dirty + branch_files,
             "behind": int(ab[0]) if len(ab) == 2 else None, "ahead": int(ab[1]) if len(ab) == 2 else None}
+
+
+def lane_tree(src, clone):
+    """(tree, source, why): the tree a lane works in. Lanes work in /var/tmp worktrees of their clone while the pane's
+    cwd, its process cwd and its transcript cwd all stay on the clone root, a stale main, so git facts from the root
+    left `overlaps` always empty (panelwf7438f9:C4). The lane's tree is the one of the clone's worktrees (root
+    included) its own tool calls named last; in a call naming both, the linked worktree wins (a `git -C <root>
+    worktree add` names both). The build train's shared trees are not a lane's."""
+    if not clone:
+        return clone, "clone_root", "pane has no cwd"
+    train = os.environ.get("NOSTROMO_BUILD_TRAIN_DIR", "/var/tmp/build-train").rstrip("/")
+    root = clone.rstrip("/")
+    trees = [ln[len("worktree "):].strip() for ln in (src.git(clone, "worktree", "list", "--porcelain") or "").splitlines()
+             if ln.startswith("worktree ")]
+    trees = [t for t in trees if t != train and not t.startswith(train + "/")]
+    if not any(t != root for t in trees):
+        return clone, "clone_root", "the clone has no linked worktrees"
+    calls = src.tool_calls(clone)
+    if not calls:
+        return clone, "clone_root", "no tool calls in the lane's transcript to place it in a worktree"
+    pats = {t: re.compile(re.escape(t) + r"(?![A-Za-z0-9._-])") for t in trees}
+    for call in reversed(calls):
+        named = [t for t in trees if t in call and pats[t].search(call)]
+        linked = [t for t in named if t != root]
+        if linked:
+            # several linked trees in one call: the one named last in it
+            return max(linked, key=lambda t: max(m.start() for m in pats[t].finditer(call))), "worktree", \
+                "the worktree the lane's tool calls named last"
+        if named:
+            return clone, "clone_root", "the lane's tool calls named the clone root last"
+    return clone, "clone_root", "the lane's recent tool calls name none of the clone's worktrees"
+
+
+def lane_git_facts(src, clone):
+    tree, source, why = lane_tree(src, clone)
+    g = git_facts(src, tree) if tree != clone else {"available": False}
+    if tree != clone and not g.get("available"):
+        tree, source, why = clone, "clone_root", f"worktree {tree} unreadable; fell back to the clone root"
+    if tree == clone:
+        g = git_facts(src, clone)
+    g.update({"tree": tree, "tree_source": source, "tree_why": why})
+    return g
 
 
 def decision_history(pane_ids):
@@ -512,7 +611,10 @@ def build(src, write=True, min_sample_s=600):
     except Exception as exc:  # noqa: BLE001
         doc["slots_error"] = f"{type(exc).__name__}: {exc}"[:200]
     panes = [p for p in panes if p.get("role", "worker") == "worker"]
-    doc["plan"] = plan_facts()
+    doc["plan"] = plan_facts(write)
+    # Mirrored at the top level: the row writer read `snap.get("master_plan_sha")` there and stamped null on every
+    # row for a day (7 Oct) while the nested value was set (tick-snapshot-master-plan-sha-null).
+    doc["master_plan_sha"], doc["master_plan_sha_tool"] = doc["plan"]["master_plan_sha"], doc["plan"]["master_plan_sha_tool"]
     doc["lock"] = lock_facts(src, panes)
     try:
         doc["train"] = train_facts(src, panes)
@@ -529,7 +631,7 @@ def build(src, write=True, min_sample_s=600):
             err = None
         except Exception as exc:  # noqa: BLE001
             text, err = "", f"{type(exc).__name__}: {exc}"[:120]
-        return p, skip, text, err, git_facts(src, p.get("cwd"))
+        return p, skip, text, err, lane_git_facts(src, p.get("cwd"))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(panes)))) as pool:
         gathered = list(pool.map(per_pane, panes)) if panes else []
@@ -625,7 +727,8 @@ def render(doc) -> str:
         state = (p.get("headless_state") or "?") if p.get("headless") else ("spinner" if s["spinner"] else "pty")
         gtxt = (f"{g['branch']}@{g['head']} dirty={g['dirty_count']} branch_files={g['branch_files_count']} "
                 f"untracked={g['untracked_count']}"
-                + (f" ahead={g['ahead']}" if g.get("ahead") else "")) if g.get("available") else "git n/a"
+                + (f" ahead={g['ahead']}" if g.get("ahead") else "")
+                + (f" wt={g['tree']}" if g.get("tree_source") == "worktree" else "")) if g.get("available") else "git n/a"
         lines.append(f"  {str(p['label'])[:14]:14s} {state:9s} idle {int(p.get('idle_for_secs') or 0) // 60:>3}m "
                      f"same={s['consecutive_same']} {gtxt} nudges30={p['history'].get('nudges_30m', 0)} "
                      f"→ {sg['category'] or 'SKIP'}{'/' + sg['confidence'] if sg['confidence'] else ''}: {sg['why']}"
