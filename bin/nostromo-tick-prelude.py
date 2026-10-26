@@ -175,7 +175,8 @@ def summarize(g) -> list:
     rc_bad = any(r["rc"] not in (0,) for r in rs)
     if n == "disk":
         out = last["out"].splitlines()
-        act = [l for l in out if re.search(r"RECOVER|ELSEWHERE|cleaned:|tmutil|every target/ is in use", l)]
+        # "/var/tmp cargo target": reclaim-disk-misses-var-tmp-targets (report-only rows and the /proc check).
+        act = [l for l in out if re.search(r"RECOVER|ELSEWHERE|cleaned:|tmutil|every target/ is in use|/var/tmp cargo target", l)]
         warn = [l for l in out if "WARN" in l or "NOTE" in l]
         state = ("ACTION: note it in chat; re-nudge any lane that was building on a cleaned clone" if act
                  else "warn" if warn else "ok")
@@ -211,12 +212,14 @@ def summarize(g) -> list:
         accts = u.get("accounts") or []
         act = next((a for a in accts if a.get("active")), None)
         age = lambda a: a.get("measured_age_min") if isinstance(a.get("measured_age_min"), (int, float)) else None  # noqa: E731
+        bo = lambda a: a.get("backoff_429") is True  # noqa: E731  (nostromo-usage.py: a live 429 back-off, #982)
         fmt = lambda a: (f"{a.get('email')} 5h {a.get('five_hour_pct')}%"  # noqa: E731
                          + (f" ({a['delta_5h_pct']:+g})" if isinstance(a.get("delta_5h_pct"), (int, float)) else "")
                          + f" wk {a.get('seven_day_pct')}%"
                          + (f" cap in {a['projected_5h_cap_in_min']}m" if a.get("projected_5h_cap_in_min") is not None else "")
                          + (f" swap in {a['projected_swap_in_min']}m" if a.get("projected_swap_in_min") is not None else "")
-                         + (f" measured {age(a):g}m ago" if age(a) is not None else " never measured")
+                         + (f" measured {age(a):g}m ago" if age(a) is not None else "" if bo(a) else " never measured")
+                         + (f" unmeasured: 429 back-off until {a.get('rate_limited_until_local')}" if bo(a) else "")
                          + (" STALE" if a.get("stale") else "") + (" UNUSABLE" if a.get("unusable") else ""))
         wr = u.get("weekly_runway") or {}
         head = (f"usage: pressure={u.get('budget_pressure')} active {fmt(act) if act else 'NONE'}"
@@ -224,8 +227,15 @@ def summarize(g) -> list:
         res = [head] + lines
         # The poller is FROZEN when the active account's reading (or every account's) is older than 30 min or
         # was never taken: the numbers above are then history, and the cap gates must not trust them.
-        old = lambda a: age(a) is None or age(a) > FROZEN_MIN  # noqa: E731
-        if (act is not None and old(act)) or (accts and all(old(a) for a in accts)):
+        # An account in a 429 back-off is the broker waiting out Retry-After, which no restart fixes
+        # (usage-429-prelude-display; the outside guard's bounces of 3, 12 and 13 Oct): it is unmeasured,
+        # never FROZEN, and a fresh 429 on any account proves the poller ran, so "every account" is not frozen.
+        old = lambda a: (age(a) is None or age(a) > FROZEN_MIN) and not bo(a)  # noqa: E731
+        if act is not None and bo(act) and (age(act) is None or age(act) > FROZEN_MIN):
+            res.insert(1, f"  usage UNMEASURED: active {act.get('email')} in a 429 back-off until "
+                          f"{act.get('rate_limited_until_local')} (Retry-After {act.get('retry_after_secs')}s); "
+                          "the broker re-polls it itself, no restart (a restart cannot fix a 429); cap gates skip its numbers")
+        elif (act is not None and old(act)) or (accts and all(old(a) for a in accts)):
             res.insert(1, f"  usage poller FROZEN: active reading "
                           f"{'never taken' if act is None or age(act) is None else str(age(act)) + 'm old'}"
                           f"{', every account older than ' + str(FROZEN_MIN) + 'm' if accts and all(old(a) for a in accts) else ''}"

@@ -16,6 +16,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -227,6 +228,102 @@ txt3 = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx3), "--no
                       capture_output=True, text=True, env=ENV3).stdout
 check("the text view names the slot queue, the train and the overlap",
       "lock slot1: holder l4" in txt3 and "waiters l1" in txt3 and "l3 1 pending" in txt3 and "scripts/lane.sh [l1, l2]" in txt3)
+
+# tick-snapshot-master-plan-sha-null: the XO's row writer read `snap.get("master_plan_sha")` at the top level while
+# the snapshot nested it under `plan`, so rows carried null for a day (7 Oct). i14-plan-sha-unknown-after-plan-edit:
+# every digest the snapshot stamps is appended once to master-plan-digests.jsonl so I14 still knows it after an edit.
+R4 = D / "rep4"
+R4.mkdir()
+P4 = D / "plan4.md"
+P4.write_text("# P\n`PLAN_STATE: COMPLETE`\n")
+ENV4 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R4), NOSTROMO_MASTER_PLAN=str(P4))
+
+
+def snap4(env=ENV4):
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(bad)], capture_output=True, text=True, env=env)
+    return json.loads(r.stdout) if r.stdout.strip() else {"rc": r.returncode, "err": r.stderr[-300:]}
+
+
+def history():
+    h = R4 / "master-plan-digests.jsonl"
+    return [json.loads(x) for x in h.read_text().splitlines()] if h.is_file() else []
+
+
+j6 = snap4()
+check("the snapshot stamps master_plan_sha at the top level too (the shape the row writer reads)",
+      j6.get("master_plan_sha") and j6.get("master_plan_sha") == (j6.get("plan") or {}).get("master_plan_sha"))
+snap4()
+h1 = history()
+import hashlib  # noqa: E402
+full1 = hashlib.sha256(P4.read_bytes()).hexdigest()
+check("each plan digest is recorded once in master-plan-digests.jsonl, full length with a timestamp",
+      len(h1) == 1 and h1[0].get("sha256") == full1 and h1[0].get("ts"))
+P4.write_text("# P\n`PLAN_STATE: COMPLETE`\nlive status edit\n")
+snap4()
+h2 = history()
+check("a plan edit appends the new digest and keeps the old one",
+      [x.get("sha256") for x in h2] == [full1, hashlib.sha256(P4.read_bytes()).hexdigest()])
+BIN = D / "fakebin"
+BIN.mkdir()
+(BIN / "b3sum").write_text("#!/bin/sh\nprintf '\\377\\376 not hex\\n'\n")
+(BIN / "b3sum").chmod(0o755)
+j7 = snap4(dict(ENV4, PATH=f"{BIN}:{os.environ.get('PATH', '')}"))
+check("a b3sum that misbehaves falls back to sha256 instead of dropping the sha",
+      (j7.get("plan") or {}).get("master_plan_sha_tool") == "sha256" and len(j7.get("master_plan_sha") or "") == 12)
+
+# panelwf7438f9:C4: lanes work in /var/tmp worktrees of their clone, but git facts came from the clone root (a stale
+# main, branch_files_count 0), so `overlaps` was always empty. The lane's tree is the newest worktree of its clone that
+# its own tool calls name; a tool RESULT listing every worktree must not count.
+R5 = D / "rep5"
+R5.mkdir()
+TX = D / "projects"
+
+
+def tx_rows(*paths, listing=None):
+    out = []
+    for p in paths:
+        out.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": f"git -C {p} status && cargo test"}}]}})
+    if listing:
+        out.append({"type": "user", "message": {"content": [{"type": "tool_result", "content": listing}]}})
+    return "".join(json.dumps(r) + "\n" for r in out)
+
+
+for cwd, body in (("/src/m1", tx_rows("/wt/m1-a/src", "/wt/m1-b", listing="/src/m1 abc [main]\n/wt/m1-a x [PR/a]\n")),
+                  ("/src/m2", tx_rows("/wt/m2-x/backend/x.rs"))):
+    pd = TX / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    pd.mkdir(parents=True)
+    (pd / "s.jsonl").write_text(body)
+
+
+def gitd(branch, files):
+    return {"config --get remote.origin.url": "member8dc7eb7@example.invalid:ExampleOrg/sampleproject.git\n", "rev-parse --abbrev-ref": f"{branch}\n",
+            "rev-parse --short": "abc\n", "status --porcelain": "", "rev-list": "0\t1\n",
+            "diff --name-only origin/main...HEAD": files}
+
+
+WTL = "worktree /src/{0}\nHEAD a\nbranch refs/heads/main\n\nworktree /wt/{0}-{1}\nHEAD b\nbranch refs/heads/PR/{1}\n\n"
+f5 = {"panes": [pane("t1", "m1", "/src/m1"), pane("t2", "m2", "/src/m2"), pane("t3", "m3", "/src/m3")],
+      "slots": [], "screens": {},
+      "git": {"/src/m1": dict(gitd("main", ""), **{"worktree list": WTL.format("m1", "a")
+                                                   + "worktree /wt/m1-b\nHEAD c\nbranch refs/heads/PR/b\n\n"}),
+              "/wt/m1-a": gitd("PR/a", "docs/a.md\n"), "/wt/m1-b": gitd("PR/b", "src/shared.rs\nsrc/b.rs\n"),
+              "/src/m2": dict(gitd("main", ""), **{"worktree list": WTL.format("m2", "x")}),
+              "/wt/m2-x": gitd("PR/x", "src/shared.rs\n"),
+              "/src/m3": dict(gitd("main", ""), **{"worktree list": "worktree /src/m3\nHEAD a\nbranch refs/heads/main\n\n"})}}
+fx5 = D / "fx5.json"
+fx5.write_text(json.dumps(f5))
+r5 = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx5), "--min-sample-s", "0"], capture_output=True,
+                    text=True, env=dict(ENV, NOSTROMO_REPORTS_DIR=str(R5), NOSTROMO_CLAUDE_PROJECTS=str(TX)))
+j8 = json.loads(r5.stdout)
+w = {x["label"]: x["git"] for x in j8["panes"]}
+check("a lane's git facts come from the worktree its tool calls used last, not the clone root",
+      w["m1"].get("branch") == "PR/b" and w["m1"].get("tree") == "/wt/m1-b" and w["m1"].get("tree_source") == "worktree"
+      and w["m2"].get("tree") == "/wt/m2-x")
+check("a tool result listing every worktree does not pick the lane's tree", w["m1"].get("tree") != "/wt/m1-a")
+check("files two lanes change in their worktrees are an overlap", j8["overlaps"] == [{"file": "src/shared.rs", "lanes": ["m1", "m2"]}])
+check("a lane with no worktree in its transcript falls back to the clone root and says so",
+      w["m3"].get("tree") == "/src/m3" and w["m3"].get("tree_source") == "clone_root" and w["m3"].get("tree_why"))
 
 print()
 if FAILS:

@@ -246,5 +246,47 @@ recM2 = next(r for r in resM2["accounts"] if r["email"] == "act")
 check("M GREEN: a slow climb that reaches 90% only after the reset projects no swap",
       recM2.get("projected_swap_in_min") is None, f"swap={recM2.get('projected_swap_in_min')}")
 
+# N (usage-429-prelude-display, outside-guard-bounces-broker-on-429*): since #982 GET /usage carries
+# rate_limited_until_ms / retry_after_secs while the broker waits out a 429. They must reach the
+# --json output and the human line, so no reader takes a live back-off for a frozen poller.
+def acctN(email, until_ms, retry, active=True, measured=NOW - 31 * timedelta(minutes=1)):
+    a = acct(email, 40.0, measured, 48, active=active, state="stale")
+    a["rate_limited_until_ms"], a["retry_after_secs"] = until_ms, retry
+    return a
+snN = m._snapshot({"accounts": [{"email": "x", "is_active": True, "state": "stale", "updated_at_ms": MS(NOW),
+                                 "rate_limited_until_ms": MS(NOW + H), "retry_after_secs": 3600}]}, NOW)
+check("N RED: _snapshot carries rate_limited_until_ms and retry_after_secs from GET /usage",
+      snN["accounts"][0].get("rate_limited_until_ms") == MS(NOW + H) and snN["accounts"][0].get("retry_after_secs") == 3600,
+      f"snapshot account={snN['accounts'][0]}")
+# 12 Oct 00:57 shape: Retry-After 3600, active measured 31 min ago, back-off 32 min ahead.
+resN = run([], snap(NOW, [acctN("x", MS(NOW + 32 * timedelta(minutes=1)), 3600)]))
+recN = resN["accounts"][0]
+check("N RED: an account in a live 429 back-off reports it in --json (until, Retry-After, backoff_429)",
+      recN.get("rate_limited_until_ms") == MS(NOW + 32 * timedelta(minutes=1)) and recN.get("retry_after_secs") == 3600
+      and recN.get("backoff_429") is True and resN.get("backoff_accounts") == ["x"],
+      f"rec={ {k: recN.get(k) for k in ('rate_limited_until_ms', 'retry_after_secs', 'backoff_429')} } "
+      f"backoff_accounts={resN.get('backoff_accounts')}")
+hN = m._human(resN, None)
+check("N RED: the human line says '429 back-off until HH:MM, no restart'",
+      f"429 back-off until {m._local(MS(NOW + 32 * timedelta(minutes=1)))}" in hN and "no restart" in hN, hN.splitlines()[0])
+check("N GREEN: a back-off is not budget_pressure (only the documented thresholds set it)",
+      not any("429" in r for r in resN["reasons"]), f"reasons={resN['reasons']}")
+# 13 Oct 05:59 shape: Retry-After 0 (1228 of 1229 429s in broker.log), so the stamp is only 1-5 s past
+# the 429 and is already 91 s in the past while the poller re-asks every 180 s. Still a back-off.
+resN2 = run([], snap(NOW, [acctN("x", MS(NOW - 91 * timedelta(seconds=1)), 0)]))
+check("N RED: a Retry-After 0 stamp 91 s past (re-polled every 3 min) is still a 429 back-off",
+      resN2["accounts"][0].get("backoff_429") is True, f"backoff_429={resN2['accounts'][0].get('backoff_429')}")
+resN3 = run([], snap(NOW, [acctN("x", MS(NOW - 20 * timedelta(minutes=1)), 0)]))
+check("N GREEN: a stamp 20 min past (the poller stopped after a 429) is NOT a back-off",
+      resN3["accounts"][0].get("backoff_429") is False and not resN3.get("backoff_accounts"),
+      f"backoff_429={resN3['accounts'][0].get('backoff_429')}")
+resN4 = run([], snap(NOW, [acctN("x", 0, 0)]))
+check("N GREEN: rate_limited_until_ms 0 is no back-off", resN4["accounts"][0].get("backoff_429") is False,
+      f"backoff_429={resN4['accounts'][0].get('backoff_429')}")
+nmN = acctN("x", MS(NOW + 10 * timedelta(minutes=1)), 600); nmN["updated_at_ms"] = 0
+resN5 = run([], snap(NOW, [nmN]))
+check("N RED: a never-measured account in back-off reads 'unmeasured: 429 back-off until', not 'never measured'",
+      "unmeasured: 429 back-off until" in resN5["accounts"][0]["trend"], f"trend={resN5['accounts'][0]['trend']}")
+
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)

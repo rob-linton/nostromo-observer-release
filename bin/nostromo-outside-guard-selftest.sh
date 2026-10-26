@@ -33,6 +33,11 @@ fi
 #   A4 every other account borrowed                   -> "NO refresh-capable account"
 #   A5 a 401 younger than the grace                   -> no AUTH line
 #   A6 a swap inside the cooldown                     -> "swap to local@x SKIPPED"
+#   K1 active in a live 429 back-off (12 Oct)          -> "429 back-off", no restart
+#   K2 all old, Retry-After 0 stamp 91 s past (13 Oct) -> "429 back-off", no restart
+#   K3 active never measured, in back-off              -> "429 back-off", not "could not measure"
+#   K4 a 429 stamp 20 min past (poller stopped)        -> restart (non-vacuity)
+#   K5 a reserve in back-off, the active frozen        -> restart
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -85,6 +90,28 @@ check H3 h2 absent "restart the broker"
 # ...but an ACTIVE account with no measurement age still reads as unmeasured.
 run h4 '{"accounts":[{"email":"a@x","state":"stale","measured_age_min":null,"active":true},{"email":"b@x","state":"fresh","measured_age_min":1.0,"active":false}]}'
 check H4 h4 present "could not measure"
+# K1-K6 (outside-guard-bounces-broker-on-429*, outside-guard-bounce-unmeasurable-active-2026-10-03):
+# an account whose last poll answered 429 is the broker waiting out Retry-After (#982), not a frozen
+# poller. A restart cannot fix it (it rotated every pane id on 3, 12 and 13 Oct): log it, never bounce.
+nowms=$(( $(date +%s) * 1000 ))
+# K1, 12 Oct 00:57 shape: active measured 31 min ago, Retry-After 3600, back-off 32 min ahead.
+run k1 "{\"accounts\":[{\"email\":\"a@x\",\"state\":\"stale\",\"measured_age_min\":31,\"active\":true,\"rate_limited_until_ms\":$(( nowms + 1920000 )),\"retry_after_secs\":3600},{\"email\":\"r@x\",\"state\":\"fresh\",\"measured_age_min\":1.1,\"active\":false}]}"
+check K1a k1 absent "restart the broker"
+check K1b k1 present "429 back-off"
+# K2, 13 Oct 05:59 shape: every account old, Retry-After 0, the stamp 91 s past (re-polled every 3 min).
+run k2 "{\"accounts\":[{\"email\":\"a@x\",\"state\":\"stale\",\"measured_age_min\":45,\"active\":true,\"rate_limited_until_ms\":$(( nowms - 91000 )),\"retry_after_secs\":0},{\"email\":\"r@x\",\"state\":\"stale\",\"measured_age_min\":40,\"active\":false}]}"
+check K2a k2 absent "restart the broker"
+check K2b k2 present "429 back-off"
+# K3: the active account never measured (after a restart) while in back-off: back-off, not "could not measure".
+run k3 "{\"accounts\":[{\"email\":\"a@x\",\"state\":\"stale\",\"measured_age_min\":null,\"active\":true,\"rate_limited_until_ms\":$(( nowms + 600000 )),\"retry_after_secs\":600},{\"email\":\"r@x\",\"state\":\"fresh\",\"measured_age_min\":1.0,\"active\":false}]}"
+check K3a k3 present "429 back-off"
+check K3b k3 absent "could not measure"
+# K4 non-vacuity: a stamp 20 min past means the poller stopped after a 429; that is a freeze again.
+run k4 "{\"accounts\":[{\"email\":\"a@x\",\"state\":\"stale\",\"measured_age_min\":45,\"active\":true,\"rate_limited_until_ms\":$(( nowms - 1200000 )),\"retry_after_secs\":0},{\"email\":\"r@x\",\"state\":\"fresh\",\"measured_age_min\":1.1,\"active\":false}]}"
+check K4 k4 present "DRY would restart the broker"
+# K5: a RESERVE in back-off does not excuse a frozen ACTIVE account (only the account's own 429 does).
+run k5 "{\"accounts\":[{\"email\":\"a@x\",\"state\":\"stale\",\"measured_age_min\":45,\"active\":true},{\"email\":\"r@x\",\"state\":\"stale\",\"measured_age_min\":1.1,\"active\":false,\"rate_limited_until_ms\":$(( nowms + 600000 )),\"retry_after_secs\":600}]}"
+check K5 k5 present "DRY would restart the broker"
 
 # Controller resume (step 3). A usable active account, a limit-stopped transcript, a controller pane.
 tx() {  # $1 case dir, $2 minutes ago, $3 kind: limit|normal, $4 add a trailing system record (1/0)

@@ -23,6 +23,10 @@ fi
 #   B3  a waiter whose cwd is elsewhere but whose ARGUMENTS name the clone: its target is not swept
 #   (B1 is RED on the pre-fix guard, which counted every lock waiter as a live build; B3 is RED
 #   on the guard that read only the waiter's cwd and environment.)
+#   V1-V8 (reclaim-disk-misses-var-tmp-targets): on Linux, with no clone target to clean, the guard
+#   REPORTS (never deletes) idle cargo targets under /var/tmp with size and age, and the /proc check
+#   to run before deleting one; a uv cache with the same CACHEDIR.TAG signature is not a cargo target;
+#   no macOS tmutil advice on Linux; Darwin keeps it. V6 runs NON-dry and proves nothing was deleted.
 #
 # RED on the pre-fix guard (A2-A4 fail: it iterated the six clone names only), GREEN on the fix.
 #   bash bin/reclaim-disk-selftest.sh [path/to/reclaim-disk.sh]
@@ -69,8 +73,9 @@ cp "$SUT" "$F/bin/reclaim-disk.sh" || exit 2
 OUT="$(HOME="$F" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 RC=$?
 
-fail=0
+fail=0; n=0
 check() {  # $1 = id, $2 = expect (present|absent), $3 = fixed string
+  n=$((n+1))
   if printf '%s\n' "$OUT" | grep -qF -- "$3"; then got=present; else got=absent; fi
   if [ "$got" = "$2" ]; then echo "PASS $1 ($2: ${3#$F/})"
   else echo "FAIL $1 (expected $2, got $got: ${3#$F/})"; fail=1; fi
@@ -81,7 +86,7 @@ check A3 present "DRY would rm $W2/target/release/incremental"
 check A4 present "DRY would rm $STALE"
 check A5 absent  "$FRESH"
 check A7 present "DRY would rm $HALFHOUR"
-if [ "$RC" -eq 0 ]; then echo "PASS A6 (exit 0 with a missing worktree dir)"
+n=$((n+1)); if [ "$RC" -eq 0 ]; then echo "PASS A6 (exit 0 with a missing worktree dir)"
 else echo "FAIL A6 (exit $RC)"; fail=1; fi
 
 # B1/B2: a fixture cargo lock with one holder and one waiter (tick-disk-guard-blind-under-lock-queue).
@@ -128,9 +133,37 @@ check B4 absent "DRY would rm $C/backend/target/debug/incremental"
 check B4b absent "sampleproject/backend/target(queued on the cargo lock)"   # holding, not waiting: the arm tests a HOLDER
 cleanup_locks
 
+# V1-V8: /var/tmp cargo targets (2026-10-06 04:07: 91% used, "pressure is ELSEWHERE" plus macOS tmutil
+# advice on this Linux box, while an idle 30.9 GiB /var/tmp/wauth/train-target sat unreported).
+H2="$F/home2"; VT="$F/vartmp"; mkdir -p "$H2" || exit 2
+CARGO_TAG='Signature: 8a477f597d28d172789f06886806bc55
+# This file is a cache directory tag created by cargo.'
+TRAIN="$VT/wauth/train-target"; WT="$VT/review-wt/broker/target"; UV="$VT/cbr-e/uv-cache"; TINY="$VT/tiny/target"
+mkdir -p "$TRAIN/debug/deps" "$WT/debug/deps" "$UV/archive-v0" "$TINY/debug" || exit 2
+printf '%s\n' "$CARGO_TAG" > "$TRAIN/CACHEDIR.TAG"; echo '{}' > "$TRAIN/.rustc_info.json"
+printf '%s\n' "$CARGO_TAG" > "$WT/CACHEDIR.TAG"                       # a worktree target: tag + debug/, no .rustc_info.json
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$UV/CACHEDIR.TAG"  # uv/venv write the same signature, no debug/
+printf '%s\n' "$CARGO_TAG" > "$TINY/CACHEDIR.TAG"
+head -c 3145728 /dev/urandom > "$TRAIN/debug/deps/libbig.rlib"; head -c 2097152 /dev/urandom > "$WT/debug/deps/libwt.rlib"
+head -c 3145728 /dev/urandom > "$UV/archive-v0/blob"
+find "$TRAIN" "$WT" -exec touch -d '14 hours ago' {} +
+VARGS=(HOME="$H2" RECLAIM_VARTMP_ROOTS="$VT" RECLAIM_VARTMP_MIN_MB=1 DISK_WARN_PCT=1 DISK_RECOVER_PCT=2)
+OUT="$(env "${VARGS[@]}" RECLAIM_OS=Linux DRY_RUN=0 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check V1 present "/var/tmp cargo target $TRAIN"
+check V2 present "/var/tmp cargo target $WT"
+check V3 absent  "$UV"
+check V4 absent  "$TINY "
+check V5 present "last write 14h ago"
+check V6 present "/proc/[0-9]*/environ"
+check V7 absent  "tmutil"
+n=$((n+1)); if [ -f "$TRAIN/debug/deps/libbig.rlib" ] && [ -f "$WT/debug/deps/libwt.rlib" ]; then echo "PASS V8 (report only: nothing under /var/tmp deleted on a non-dry run)"
+else echo "FAIL V8 (a /var/tmp target was deleted)"; fail=1; fi
+OUT="$(env "${VARGS[@]}" RECLAIM_OS=Darwin DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check V9 present "tmutil deletelocalsnapshots"
+
 if [ "$fail" -ne 0 ]; then
   echo "--- guard output ---"; printf '%s\n' "$OUT" | sed "s#$F#<fixture>#g"
   echo "selftest: FAIL"; exit 1
 fi
-echo "selftest: PASS (13/13)"
+echo "selftest: PASS ($n/$n)"
 exit 0

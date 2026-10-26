@@ -1393,7 +1393,10 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 ///    most-empty to least-empty automatically. A DEAD active login (NeedsLogin)
 ///    is relieved whatever its last-known utilization, and if every eligible
 ///    account is at/over the threshold the most-empty one below 100% is taken,
-///    because any live login beats a dead one.
+///    because any live login beats a dead one. Likewise a CAPPED active login
+///    (100% on either window) with no eligible account below the threshold
+///    moves to the eligible account with the most headroom on both windows
+///    that is not itself capped.
 ///
 /// **5-hour headroom outranks weekly headroom** (escalation
 /// tick2252:failover-picked-89pct-account). "Most empty" is the MAX of the 5h
@@ -1458,10 +1461,11 @@ fn select_swap_target<'a>(
     //    while two fresh reserves were available (escalation panel7c9e:K0).
     let active = results.iter().find(|u| u.account_key == active_key);
     let active_dead = active.is_some_and(|a| a.state == UsageState::NeedsLogin);
+    let active_capped = active.is_some_and(is_capped);
     let active_util = active
         .map(|a| max_util_over_windows(a, windows))
         .unwrap_or(0.0);
-    if !active_dead && active_util < threshold {
+    if !active_dead && !active_capped && active_util < threshold {
         return None;
     }
     let below = pick_most_empty(
@@ -1472,20 +1476,55 @@ fn select_swap_target<'a>(
         threshold,
         threshold,
     );
-    if below.is_some() || !active_dead {
+    if below.is_some() {
         return below;
     }
-    // Dead active login and every eligible reserve is at/over the threshold: any
-    // live login beats a dead one (operator 2026-09-24: include accounts even if
-    // they are over 90%). Only a fully capped (100%) reserve is skipped.
-    pick_most_empty(
-        results,
-        &eligible,
-        windows,
-        prefer_last_emails,
-        100.0,
-        threshold,
-    )
+    if active_dead {
+        // Dead active login and every eligible reserve is at/over the threshold: any
+        // live login beats a dead one (operator 2026-09-24: include accounts even if
+        // they are over 90%). Only a fully capped (100%) reserve is skipped.
+        return pick_most_empty(
+            results,
+            &eligible,
+            windows,
+            prefer_last_emails,
+            100.0,
+            threshold,
+        );
+    }
+    if active_capped {
+        // CAPPED active login (100% on either window) and every eligible reserve is
+        // at/over the threshold: a reserve at 91% still has work in it and the active
+        // has none. On 2026-10-14 operator2 hit 100% weekly with 7 reserves at or
+        // above 90%, auto-swap on, and the fleet sat still until the XO hand-swapped
+        // (escalation failover-stuck-all-reserves-at-threshold). Take the reserve with
+        // the most headroom across BOTH windows, never one that is itself capped. A
+        // live active between the threshold and 100% still stays put.
+        return results
+            .iter()
+            .filter(|u| eligible(u))
+            .filter(|u| !is_capped(u))
+            .min_by(|a, b| {
+                is_prefer_last(a, prefer_last_emails)
+                    .cmp(&is_prefer_last(b, prefer_last_emails))
+                    .then_with(|| {
+                        max_util_all_windows(a)
+                            .partial_cmp(&max_util_all_windows(b))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+    }
+    None
+}
+
+/// The higher of the 5h and weekly utilizations, whatever `swap_windows` says.
+fn max_util_all_windows(u: &AccountUsage) -> f64 {
+    u.five_hour.utilization.max(u.seven_day.utilization)
+}
+
+/// Whether `u` is at its cap (100%) on either window, so it can do no work now.
+fn is_capped(u: &AccountUsage) -> bool {
+    max_util_all_windows(u) >= 100.0
 }
 
 /// How far below the swap threshold a candidate's 5-HOUR utilization must be
@@ -1599,18 +1638,16 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
     };
     let target_key = target.account_key.clone();
     let target_label = target.label.clone();
-    let priming = target.seven_day.utilization <= 0.0;
+    let why = if target.seven_day.utilization <= 0.0 {
+        "prime 0% weekly"
+    } else if max_util_over_windows(target, &cfg.swap_windows) >= cfg.swap_threshold_pct {
+        "relieve capped active; no reserve under threshold"
+    } else {
+        "relieve active"
+    };
 
     if !state.usage_autoswap.load(Ordering::Relaxed) {
-        tracing::info!(
-            "manual mode — swap to {} suggested ({})",
-            target_label,
-            if priming {
-                "prime 0% weekly"
-            } else {
-                "relieve active"
-            }
-        );
+        tracing::info!("manual mode — swap to {} suggested ({})", target_label, why);
         return;
     }
 
@@ -1621,15 +1658,7 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
         return;
     }
     match perform_swap(state, &target_key).await {
-        Ok(()) => tracing::info!(
-            "auto-swapped active account → {} ({})",
-            target_key,
-            if priming {
-                "prime 0% weekly"
-            } else {
-                "relieve active"
-            }
-        ),
+        Ok(()) => tracing::info!("auto-swapped active account → {} ({})", target_key, why),
         Err(e) => tracing::warn!("auto-swap failed: {e}"),
     }
 }
@@ -2235,6 +2264,75 @@ mod tests {
         let results = vec![
             mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
             mk_acct("high", 20.0, 93.0, false, UsageState::Fresh, true),
+        ];
+        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+    }
+
+    #[test]
+    fn capped_active_with_every_reserve_over_threshold_takes_the_most_headroom() {
+        // failover-stuck-all-reserves-at-threshold, 2026-10-14 11:10: operator2 at 100%
+        // weekly, autoswap on, every reserve at or above 90%, no swap; the XO hand-swapped.
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let mut limited = mk_acct("rate_limited", 0.0, 10.0, false, UsageState::Stale, true);
+        limited.rate_limited_until_ms = i64::MAX;
+        let results = vec![
+            mk_acct("operator2", 40.0, 100.0, true, UsageState::Fresh, true),
+            mk_acct("r97", 10.0, 97.0, false, UsageState::Fresh, true),
+            mk_acct("r91", 20.0, 91.0, false, UsageState::Fresh, true),
+            mk_acct("r94", 5.0, 94.0, false, UsageState::Fresh, true),
+            mk_acct("capped", 0.0, 100.0, false, UsageState::Fresh, true),
+            // More headroom than any of the above, but none of them is usable.
+            mk_acct("dead", 0.0, 5.0, false, UsageState::NeedsLogin, true),
+            mk_acct("unmeasured", 0.0, 0.0, false, UsageState::Stale, true),
+            limited,
+            mk_acct("off", 0.0, 1.0, false, UsageState::Fresh, false),
+        ];
+        let t = select_swap_target(&results, "operator2", 90.0, &w, &[])
+            .expect("a capped active account must fail over to the reserve with most headroom");
+        assert_eq!(t.account_key, "r91");
+    }
+
+    #[test]
+    fn capped_active_still_prefers_a_reserve_under_the_threshold() {
+        // Unchanged behaviour: with a reserve below the threshold, the old relieve
+        // ordering decides, and the over-threshold fallback never runs.
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 40.0, 100.0, true, UsageState::Fresh, true),
+            mk_acct("r91", 10.0, 91.0, false, UsageState::Fresh, true),
+            mk_acct("r85", 50.0, 85.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "r85");
+    }
+
+    #[test]
+    fn capped_on_a_window_outside_swap_windows_still_fails_over() {
+        // 100% on the 5h window stops the account even when only the weekly window
+        // arms the threshold trigger.
+        let w = vec!["seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 100.0, 60.0, true, UsageState::Fresh, true),
+            mk_acct("r92", 10.0, 92.0, false, UsageState::Fresh, true),
+            // Weekly 91 (most headroom on the armed window) but 5h at its cap.
+            mk_acct("capped5h", 100.0, 91.0, false, UsageState::Fresh, true),
+        ];
+        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        assert_eq!(
+            t.account_key, "r92",
+            "never onto a reserve capped on a window"
+        );
+    }
+
+    #[test]
+    fn capped_active_with_no_usable_reserve_does_not_swap() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let results = vec![
+            mk_acct("active", 40.0, 100.0, true, UsageState::Fresh, true),
+            mk_acct("capped", 0.0, 100.0, false, UsageState::Fresh, true),
+            mk_acct("dead", 0.0, 5.0, false, UsageState::NeedsLogin, true),
+            mk_acct("stale", 0.0, 5.0, false, UsageState::Stale, true),
+            mk_acct("off", 0.0, 5.0, false, UsageState::Fresh, false),
         ];
         assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
     }

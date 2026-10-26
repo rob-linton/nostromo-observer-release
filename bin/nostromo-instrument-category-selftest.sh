@@ -553,6 +553,24 @@ rc="$(run_i14)"
 if [ "$rc" = 1 ]; then ok "C6 RED: the same sha FAILS once its snapshot is gone (the check reads the files)"
 else bad "C6: a sha with no backing file passed -> exit $rc: $(v_detail)"; fi
 
+# i14-plan-sha-unknown-after-plan-edit: a live-status edit to the gitignored plan changes its digest and keeps
+# no copy, so rows stamped with the pre-edit sha read unknown (~300 rows, 14 Oct). The tick snapshot appends
+# every digest it stamps to master-plan-digests.jsonl; a digest recorded there is a real plan version.
+printf '# the plan before a live-status edit\n' > "$ROOT/plan/pre-edit.md"
+PREFULL="$($PY -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$ROOT/plan/pre-edit.md")"
+rm -f "$ROOT/plan/pre-edit.md"
+printf '{"ts":"%s","sha256":"%s","source":"tick-snapshot"}\n' "$NOW" "$PREFULL" > "$LOGDIR/master-plan-digests.jsonl"
+write_rows "{\"master_plan_sha\":\"${PREFULL:0:12}\"}" '{}'
+rc="$(run_i14)"
+if [ "$rc" = 0 ]; then ok "C6 GREEN: the sha of a pre-edit plan recorded in master-plan-digests.jsonl PASSes"
+else bad "C6: a recorded pre-edit plan digest was flagged unknown_plan_sha -> exit $rc: $(v_detail)"; fi
+write_rows '{"master_plan_sha":"6bdd648390a8"}'
+rc="$(run_i14)"
+if [ "$rc" = 1 ] && i14_has '"kind": "provenance_unknown_plan_sha"'; then
+  ok "C6 RED: with a digest history present, a sha it does not record still FAILS"
+else bad "C6: the digest history let an unrecorded sha pass -> exit $rc: $(v_detail)"; fi
+rm -f "$LOGDIR/master-plan-digests.jsonl"
+
 # a full-length sha256 is accepted as well as the 12-char prefix
 FULL="$($PY -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$ROOT/plan/MASTER_PLAN.md")"
 write_rows "{\"master_plan_sha\":\"$FULL\"}"

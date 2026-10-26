@@ -2,8 +2,10 @@
 """Self-test for bin/nostromo-operator-prompts.py on a throwaway project dir with every record shape.
 
 Kept: a human turn, a queued prompt (attachment origin.kind=human, folded with its enqueue), a typed
-slash command (twice, 6 h apart: two acts), an AskUserQuestion answer, a Slack -ask corpus row. Dropped: a scheduled /loop turn AND its queue enqueue, an empty queued-user record, a
-system-reminder, the term's [recovery] kickstarter, anything older than the window. Zero messages is
+slash command (twice, 6 h apart: two acts), an AskUserQuestion answer, Slack -ask corpus rows (a bare '1'
+included). Dropped: a scheduled /loop turn AND its queue enqueue, an empty queued-user record, a
+system-reminder, the term's [recovery] kickstarter, isMeta companions (a Read image caption, a skill body),
+anything older than the window. Zero messages is
 VACUOUS (exit 2), never "no drift".
 Run: python3 bin/nostromo-operator-prompts-selftest.py   (exit 0 = all pass)
 """
@@ -64,9 +66,23 @@ rows = [
     {"type": "user", "timestamp": N, "toolUseResult": {"questions": [], "answers": {"Land the fix now?": "Land fix, malformed proof later"},
      "annotations": {"Land the fix now?": {"notes": "and tell w-xtr"}}},
      "message": {"role": "user", "content": [{"type": "tool_result", "content": "Your questions have been answered: ..."}]}},
+    # The XO's Read of a PNG: the tool_result carries the image, and an isMeta turnCompanion row carries its
+    # '[Image: …]' caption (07efc6da line 18374). Neither is the operator (operator-prompts-counts-meta-images).
+    {"type": "user", "timestamp": N, "message": {"role": "user", "content": [{"type": "tool_result", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0K"}}]}]}},
+    {"type": "user", "timestamp": N, "isMeta": True, "turnCompanion": True,
+     "message": {"role": "user", "content": "[Image: original 2064x1152, displayed at 2000x1116. Multiply coordinates by 1.03 to map to original image.]"}},
+    # A skill body and a Skill-tool invocation are isMeta companions too, not typed slash commands.
+    {"type": "user", "timestamp": N, "isMeta": True, "turnCompanion": True,
+     "message": {"role": "user", "content": [{"type": "text", "text": "Base directory for this skill: /x/.nostromo-review-agent/skills/pane-ops"}]}},
+    {"type": "user", "timestamp": N, "isMeta": True, "turnCompanion": True,
+     "message": {"role": "user", "content": "<command-message>workflow-authoring</command-message>\n<command-name>workflow-authoring</command-name>"}},
 ]
 (P / "s1.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-(D / "rep" / "slack-ask-corpus.jsonl").write_text(json.dumps({"ts": str(time.time()), "text": "ship it"}) + "\n")
+# reviewer answers multiple-choice questions with a bare '1' (panelwf2d3909:C4): a one-character answer is a ruling.
+(D / "rep" / "slack-ask-corpus.jsonl").write_text(json.dumps({"ts": str(time.time()), "text": "ship it"}) + "\n"
+                                                  + json.dumps({"ts": str(time.time()), "text": "1"}) + "\n"
+                                                  + json.dumps({"ts": str(time.time()), "text": "  "}) + "\n")
 env = dict(os.environ, NOSTROMO_CLAUDE_PROJECTS=str(D / "projects"), NOSTROMO_OBSERVER_REPO=REPO,
            NOSTROMO_REPORTS_DIR=str(D / "rep"))
 r = subprocess.run([sys.executable, str(TOOL), "--json"], capture_output=True, text=True, env=env)
@@ -76,7 +92,11 @@ check("exit 0 with messages", r.returncode == 0)
 ANSWER = "[answer] Land the fix now? -> Land fix, malformed proof later (notes: and tell w-xtr)"
 check("keeps the human turn, the queued prompt, both typed slash commands, the answer and the Slack row",
       sorted(texts) == sorted(["STOP DRIFTING and fix the deploy", "queued: go the recommendation",
-                               "[slash] /blockers", "[slash] /blockers", ANSWER, "[slack] ship it"]))
+                               "[slash] /blockers", "[slash] /blockers", ANSWER, "[slack] ship it", "[slack] 1"]))
+check("a one-character Slack answer is kept; a blank one is not", "[slack] 1" in texts and j["shapes"]["slack"] == 2)
+check("drops the Read image tool_result and its isMeta '[Image: …]' caption", not any("[Image" in t for t in texts))
+check("drops isMeta skill bodies and Skill-tool invocation markup",
+      not any(t.startswith("Base directory") or "workflow-authoring" in t for t in texts))
 check("a repeated slash command keeps both timestamps",
       sorted(m["ts"] for m in j["messages"] if m["text"] == "[slash] /blockers") == sorted([EARLIER, N]))
 check("a queued prompt's attachment and enqueue fold into one message", texts.count("queued: go the recommendation") == 1)
@@ -86,7 +106,7 @@ check("drops the enqueue of a scheduled fire recorded as command markup",
       not any(t.endswith("/super-tick") for t in texts))
 check("drops system-reminder, [recovery], empty and out-of-window records",
       not any(("system-reminder" in t) or t.startswith("[recovery]") or t == "" or "too old" in t for t in texts))
-check("per-shape counts are reported", j["shapes"]["queued_attachment"] == 1 and j["shapes"]["slack"] == 1)
+check("per-shape counts are reported", j["shapes"]["queued_attachment"] == 1 and j["shapes"]["slack"] == 2)
 env2 = dict(env, NOSTROMO_CLAUDE_PROJECTS=str(D / "none"), NOSTROMO_REPORTS_DIR=str(D / "none"))
 r = subprocess.run([sys.executable, str(TOOL)], capture_output=True, text=True, env=env2)
 check("zero messages is VACUOUS and exits 2", r.returncode == 2 and "VACUOUS" in r.stdout)

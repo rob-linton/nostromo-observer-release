@@ -25,6 +25,13 @@ pub const MAX_QUESTION_BYTES: usize = 4 * 1024;
 /// COUNTED (`pending_overflow`), never silently discarded, because silence is the defect
 /// this whole mechanism exists to remove.
 pub const MAX_PENDING: usize = 50;
+/// How long a spooled question may wait to mint before it EXPIRES unsent (24 h; override
+/// with `NOSTROMO_PENDING_ASK_MAX_AGE_SECS`). Without it a per-login ship held 4 decided
+/// questions from closed plans for up to 7 days (2026-10-06..10-11), every one of them
+/// ready to post the moment a callsign was set. A question that old is history, not a
+/// blocker: the ship has asked again, or decided, through another path by then.
+pub const PENDING_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+pub const PENDING_MAX_AGE_ENV: &str = "NOSTROMO_PENDING_ASK_MAX_AGE_SECS";
 pub const MAX_ANSWER_BYTES: usize = 2 * 1024;
 pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -103,6 +110,11 @@ where
 /// inbox; this guards the ones that never got in.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PendingAsk {
+    /// Stable handle (`spool-<n>`) returned by `ask_operator` and listed in `pending_asks`,
+    /// so `withdraw_question` can clear a question that never got a minted id. Empty only
+    /// in a file written before ids existed; `load` assigns one.
+    #[serde(default)]
+    pub id: String,
     pub question: String,
     pub severity: Severity,
     #[serde(default)]
@@ -125,8 +137,13 @@ pub enum AskOutcome {
     /// Minted. The id is live in the inbox.
     Minted(String),
     /// Could not mint for a reason that may clear (no callsign yet, rate cap, open cap).
-    /// The question is on disk and the next poll re-attempts it.
-    Spooled { reason: String, pending: usize },
+    /// The question is on disk and the next poll re-attempts it. `id` is the spool handle
+    /// `withdraw_question` takes; `None` only when the spool was full (counted, not held).
+    Spooled {
+        reason: String,
+        pending: usize,
+        id: Option<String>,
+    },
     /// Could not mint for a reason retrying will never fix (too long). Not spooled —
     /// but still reported, because a rejection the caller ignores is a lost question too.
     Rejected { reason: String },
@@ -138,6 +155,19 @@ fn is_retriable(reason: &str) -> bool {
     reason == "callsign-required"
         || reason.starts_with("rate-limited")
         || reason.starts_with("open-cap")
+}
+
+/// The spool's max age from `NOSTROMO_PENDING_ASK_MAX_AGE_SECS`, else [`PENDING_MAX_AGE_MS`].
+pub fn pending_max_age_ms() -> i64 {
+    pending_max_age_from(std::env::var(PENDING_MAX_AGE_ENV).ok().as_deref())
+}
+
+/// A missing, unparsable or non-positive value falls back to the default.
+fn pending_max_age_from(secs: Option<&str>) -> i64 {
+    secs.and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|s| *s > 0)
+        .map(|s| s.saturating_mul(1000))
+        .unwrap_or(PENDING_MAX_AGE_MS)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -228,6 +258,12 @@ pub struct QuestionStore {
     /// severity-0 fact: the ship has been unable to ask for long enough to overflow.
     #[serde(default)]
     pub pending_overflow: u64,
+    /// Highest spool handle ever issued (`spool-<n>`), so a handle is never reused.
+    #[serde(default)]
+    pub pending_counter: u64,
+    /// How many spooled questions expired unsent (older than the max age).
+    #[serde(default)]
+    pub pending_expired: u64,
 }
 
 impl QuestionStore {
@@ -242,13 +278,51 @@ impl QuestionStore {
         let Ok(path) = Self::path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&path) {
+        let mut store: Self = match std::fs::read_to_string(&path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
                 tracing::warn!("questions.json unreadable ({e}); starting empty");
                 Self::default()
             }),
             Err(_) => Self::default(),
+        };
+        // A file written before spool ids existed: give each held question its handle.
+        store.assign_pending_ids();
+        store
+    }
+
+    fn next_pending_id(&mut self) -> String {
+        self.pending_counter += 1;
+        format!("spool-{}", self.pending_counter)
+    }
+
+    /// Give every held question without a handle one.
+    pub fn assign_pending_ids(&mut self) {
+        for i in 0..self.pending.len() {
+            if self.pending[i].id.is_empty() {
+                self.pending[i].id = self.next_pending_id();
+            }
         }
+    }
+
+    /// Drop every held question older than `max_age_ms` (from its first attempt), COUNTED
+    /// in `pending_expired` and logged once here. An expired question is never sent.
+    pub fn expire_pending(&mut self, now: i64, max_age_ms: i64) -> Vec<PendingAsk> {
+        let (expired, kept): (Vec<PendingAsk>, Vec<PendingAsk>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| now - p.first_attempt_ms >= max_age_ms);
+        self.pending = kept;
+        for p in &expired {
+            self.pending_expired += 1;
+            tracing::warn!(
+                id = %p.id,
+                age_ms = now - p.first_attempt_ms,
+                attempts = p.attempts,
+                last_error = %p.last_error,
+                question = %p.question.chars().take(80).collect::<String>(),
+                "spooled question EXPIRED unsent — older than the max age; it will never be posted"
+            );
+        }
+        expired
     }
 
     /// Atomically persist (`.tmp` + fsync + rename, 0600) — same discipline as
@@ -306,6 +380,7 @@ impl QuestionStore {
         ) {
             Ok(id) => AskOutcome::Minted(id),
             Err(reason) if is_retriable(&reason) => {
+                self.assign_pending_ids();
                 let norm = normalize(&redact(question));
                 // Same dedup rule as the inbox: a parked XO re-asking every tick must not
                 // fill the spool any more than it may fill the question list.
@@ -317,15 +392,26 @@ impl QuestionStore {
                     p.attempts += 1;
                     p.last_attempt_ms = now;
                     p.last_error = reason.clone();
+                    let id = Some(p.id.clone());
                     let pending = self.pending.len();
-                    return AskOutcome::Spooled { reason, pending };
+                    return AskOutcome::Spooled {
+                        reason,
+                        pending,
+                        id,
+                    };
                 }
                 if self.pending.len() >= MAX_PENDING {
                     self.pending_overflow += 1;
                     let pending = self.pending.len();
-                    return AskOutcome::Spooled { reason, pending };
+                    return AskOutcome::Spooled {
+                        reason,
+                        pending,
+                        id: None,
+                    };
                 }
+                let id = self.next_pending_id();
                 self.pending.push(PendingAsk {
+                    id: id.clone(),
                     question: redact(question),
                     severity,
                     context: redact(context),
@@ -336,7 +422,11 @@ impl QuestionStore {
                     last_error: reason.clone(),
                 });
                 let pending = self.pending.len();
-                AskOutcome::Spooled { reason, pending }
+                AskOutcome::Spooled {
+                    reason,
+                    pending,
+                    id: Some(id),
+                }
             }
             Err(reason) => AskOutcome::Rejected { reason },
         }
@@ -344,8 +434,11 @@ impl QuestionStore {
 
     /// Re-attempt every held question. Called on the broker's 20 s inbox cycle, so a fault
     /// that clears turns into a real question without anyone remembering to retry.
+    /// Expires (never sends) any held question older than [`pending_max_age_ms`] first.
     /// Returns the ids that minted.
     pub fn drain_pending(&mut self, instance_id: &str, callsign: &str, now: i64) -> Vec<String> {
+        self.assign_pending_ids();
+        self.expire_pending(now, pending_max_age_ms());
         if self.pending.is_empty() {
             return Vec::new();
         }
@@ -380,10 +473,13 @@ impl QuestionStore {
     /// why. Empty when nothing is held, so a consumer can treat non-empty as the finding
     /// without interpreting anything.
     pub fn pending_report(&self, now: i64) -> Vec<serde_json::Value> {
+        let max_age = pending_max_age_ms();
         self.pending
             .iter()
             .map(|p| {
                 serde_json::json!({
+                    "id": p.id,
+                    "expires_in_ms": (max_age - (now - p.first_attempt_ms)).max(0),
                     "question": p.question,
                     "severity": p.severity,
                     "context": p.context,
@@ -523,8 +619,22 @@ impl QuestionStore {
     }
 
     /// Withdraw an open question (the XO resolved it itself). An answered record
-    /// refuses a withdraw — the XO must ack it.
+    /// refuses a withdraw — the XO must ack it. A spooled question's handle
+    /// (`spool-<n>`) is accepted too: it leaves the spool and is never sent.
     pub fn withdraw(&mut self, id: &str) -> Result<(), String> {
+        if let Some(i) = self
+            .pending
+            .iter()
+            .position(|p| !p.id.is_empty() && p.id == id)
+        {
+            let p = self.pending.remove(i);
+            tracing::info!(
+                id,
+                attempts = p.attempts,
+                "spooled question withdrawn — it will never be posted"
+            );
+            return Ok(());
+        }
         let seq = self.next_seq();
         let q = self.get_mut(id).ok_or("unknown-question")?;
         match q.status {
@@ -941,7 +1051,9 @@ mod tests {
                 1_000,
             );
             match &out {
-                AskOutcome::Spooled { reason, pending } => {
+                AskOutcome::Spooled {
+                    reason, pending, ..
+                } => {
                     assert_eq!(reason, "callsign-required", "the real fault, named");
                     assert_eq!(*pending, 1);
                 }
@@ -1043,6 +1155,174 @@ mod tests {
             store.pending_report(2_000).is_empty(),
             "and nothing reported"
         );
+    }
+
+    // ---- stale spooled asks (backlog spooled-asks-never-expire, 2026-10-06..10-11) ------
+    //
+    // Measured: a per-login ship (no callsign) held 4 decided legacy questions from closed
+    // plans as pending_asks for up to 7 days (attempts 33125, undelivered_for_ms 638325861),
+    // with a WARN every 20 s, no id withdraw_question could take, and every one of them
+    // would have minted the moment a callsign was set.
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    #[test]
+    fn a_spooled_ask_older_than_the_max_age_never_mints() {
+        let mut s = QuestionStore::default();
+        s.ask_durable(
+            "iid",
+            "",
+            "decided legacy question",
+            Severity::High,
+            "",
+            vec![],
+            1_000,
+        );
+        // Seven days later a callsign appears. The question is from a closed plan.
+        let minted = s.drain_pending("iid", "DALLAS", 1_000 + 7 * DAY_MS);
+        assert!(
+            minted.is_empty(),
+            "a week-old spooled ask must not mint: {minted:?}"
+        );
+        assert!(s.questions.is_empty(), "nothing reached the inbox");
+        assert!(
+            s.pending.is_empty(),
+            "and it left the spool rather than being held for ever"
+        );
+    }
+
+    #[test]
+    fn a_spooled_ask_carries_an_id_that_withdraw_clears() {
+        let mut s = QuestionStore::default();
+        s.ask_durable(
+            "iid",
+            "",
+            "already decided in the terminal",
+            Severity::Routine,
+            "",
+            vec![],
+            1_000,
+        );
+        let report = s.pending_report(2_000);
+        let id = report[0]["id"]
+            .as_str()
+            .expect("a spooled ask names an id in pending_asks")
+            .to_string();
+        s.withdraw(&id)
+            .expect("withdraw accepts a spooled ask's id");
+        assert!(s.pending.is_empty(), "the withdrawn ask left the spool");
+        assert!(
+            s.drain_pending("iid", "DALLAS", 3_000).is_empty(),
+            "and never mints once a callsign is set"
+        );
+    }
+
+    #[test]
+    fn an_old_spool_entry_without_an_id_gets_one_on_load() {
+        with_term_dir(|dir| {
+            // The pre-id persisted shape, verbatim field names.
+            std::fs::write(
+                dir.join("questions.json"),
+                r#"{"counter":0,"seq":0,"questions":[],"pending":[
+                    {"question":"legacy one","severity":"high","first_attempt_ms":1000,
+                     "last_attempt_ms":2000,"attempts":2,"last_error":"callsign-required"},
+                    {"question":"legacy two","severity":"routine","first_attempt_ms":1000,
+                     "last_attempt_ms":2000,"attempts":2,"last_error":"callsign-required"}]}"#,
+            )
+            .unwrap();
+            let s = QuestionStore::load();
+            assert_eq!(s.pending.len(), 2, "the old file still loads");
+            let a = serde_json::to_value(&s.pending[0]).unwrap()["id"].clone();
+            let b = serde_json::to_value(&s.pending[1]).unwrap()["id"].clone();
+            assert!(
+                a.as_str().is_some_and(|x| !x.is_empty()),
+                "assigned an id: {a}"
+            );
+            assert!(
+                b.as_str().is_some_and(|x| !x.is_empty()),
+                "assigned an id: {b}"
+            );
+            assert_ne!(a, b, "ids are distinct");
+        });
+    }
+
+    #[test]
+    fn ask_durable_returns_the_spool_id_and_a_re_ask_keeps_it() {
+        let mut s = QuestionStore::default();
+        let first = s.ask_durable(
+            "iid",
+            "",
+            "same question",
+            Severity::Routine,
+            "",
+            vec![],
+            1_000,
+        );
+        let again = s.ask_durable(
+            "iid",
+            "",
+            "  SAME   question ",
+            Severity::Routine,
+            "",
+            vec![],
+            2_000,
+        );
+        let other = s.ask_durable(
+            "iid",
+            "",
+            "another question",
+            Severity::Routine,
+            "",
+            vec![],
+            3_000,
+        );
+        let id_of = |o: &AskOutcome| match o {
+            AskOutcome::Spooled { id: Some(id), .. } => id.clone(),
+            o => panic!("expected a spooled id, got {o:?}"),
+        };
+        assert_eq!(
+            id_of(&first),
+            s.pending[0].id,
+            "the caller gets the handle withdraw takes"
+        );
+        assert_eq!(
+            id_of(&first),
+            id_of(&again),
+            "a re-ask is the same spooled question"
+        );
+        assert_ne!(id_of(&first), id_of(&other));
+        // An id that is neither spooled nor minted is still refused.
+        assert_eq!(s.withdraw("spool-999"), Err("unknown-question".to_string()));
+    }
+
+    #[test]
+    fn expiry_is_bounded_by_first_attempt_and_counted() {
+        let mut s = QuestionStore::default();
+        s.ask_durable("iid", "", "old", Severity::Routine, "", vec![], 0);
+        s.ask_durable("iid", "", "new", Severity::Routine, "", vec![], DAY_MS / 2);
+        // A re-ask does not refresh the age: the clock runs from the FIRST attempt.
+        s.ask_durable("iid", "", "old", Severity::Routine, "", vec![], DAY_MS - 1);
+        assert!(
+            s.expire_pending(DAY_MS - 1, DAY_MS).is_empty(),
+            "1 ms short: kept"
+        );
+        let gone = s.expire_pending(DAY_MS, DAY_MS);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].question, "old");
+        assert_eq!(s.pending.len(), 1, "the younger question is still held");
+        assert_eq!(s.pending_expired, 1, "expiry is counted, not silent");
+        // While held, the report says when it will expire.
+        assert_eq!(s.pending_report(DAY_MS)[0]["expires_in_ms"], DAY_MS / 2);
+    }
+
+    #[test]
+    fn max_age_env_value_parses_or_falls_back() {
+        assert_eq!(pending_max_age_from(None), PENDING_MAX_AGE_MS);
+        assert_eq!(pending_max_age_from(Some("3600")), 3_600_000);
+        assert_eq!(pending_max_age_from(Some(" 60 ")), 60_000);
+        assert_eq!(pending_max_age_from(Some("0")), PENDING_MAX_AGE_MS);
+        assert_eq!(pending_max_age_from(Some("-5")), PENDING_MAX_AGE_MS);
+        assert_eq!(pending_max_age_from(Some("a day")), PENDING_MAX_AGE_MS);
     }
 
     #[test]
