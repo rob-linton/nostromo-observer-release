@@ -774,6 +774,145 @@ rc, aged = run([esc_at("outage", 3, severity="critical", id="dg-pos"),
 check("C3-GREEN: a line where the operator downgrades the critical stands it down (rc=0)",
       "dg-pos" not in aged and rc == 0)
 
+# ============================================================================================
+# RESOLVED BY MERGE (harness-review 2026-10-27; ~7 panel findings 2026-10-09..13): an escalation
+# whose own text cites a PR that MERGED after its newest filing stayed open and aged, so the gate
+# FAILed on every tick and the overdue list was mostly stale. Such a row is now reported in
+# `resolved_by_merge` (id, PR, merged_at), not aged; nothing is closed for it. Fail closed: a PR
+# merged before the filing, an open PR, an absent PR or an unanswerable lookup leaves it aged.
+# Merge state comes from the NOSTROMO_I8_PR_JSON fixture here (never the real gh).
+# ============================================================================================
+PRS["7201"] = {"state": "MERGED", "headRefName": "fix-a", "mergedAt": _ago(1)}
+PRS["7202"] = {"state": "MERGED", "headRefName": "fix-b", "mergedAt": _ago(5)}
+PRS["7203"] = {"state": "OPEN", "headRefName": "fix-c", "mergedAt": None}
+PRS["7204"] = {"lookup_failed": True}
+PRS["7205"] = {"state": "MERGED", "headRefName": "fix-e", "mergedAt": _ago(3)}
+PRS["7206"] = {"state": "MERGED", "headRefName": "fix-f", "mergedAt": _ago(1)}
+PRS["7207"] = {"state": "MERGED", "headRefName": "fix-g", "mergedAt": _ago(1)}
+v = {}
+rc, aged = run([esc_at("panel_finding", 3, label="panel", severity="high", id="rbm-after",
+                       screen_excerpt="SX.4b (PR #7201) is the fix and is still unmerged")], verdict=v, legacy=False)
+rbm = (v.get("json") or {}).get("resolved_by_merge") or []
+check("RBM-1: an escalation citing a PR merged AFTER its filing is not aged (rc=0)",
+      "rbm-after" not in aged and rc == 0)
+check("RBM-1b: it is listed in resolved_by_merge with id, PR and merged_at",
+      any(r.get("id") == "rbm-after" and "7201" in str(r.get("pr")) and r.get("merged_at") for r in rbm))
+check("RBM-1c: stdout says bin/nostromo-escalation-close.py closes it (the gate writes no close)",
+      "RESOLVED-BY-MERGE" in v.get("stdout", "") and re.search(r"RESOLVED-BY-MERGE rbm-after .*nostromo-escalation-close\.py --state resolved --match 'rbm-after'",
+                v.get("stdout", "")) is not None)
+rc, aged = run([esc_at("panel_finding", 3, label="panel", severity="high", id="rbm-before",
+                       screen_excerpt="#7202 merged without gate lines")], legacy=False)
+check("RBM-2: a PR merged BEFORE the filing does not resolve it (still aged, rc=1)", "rbm-before" in aged and rc == 1)
+rc, aged = run([esc_at("see PR #7203", 3, label="panel", severity="high", id="rbm-open")], legacy=False)
+check("RBM-3: a cited PR that is still OPEN does not resolve it (still aged)", "rbm-open" in aged and rc == 1)
+rc, aged = run([esc_at("panel_finding", 3, label="panel", severity="high", id="rbm-unknown",
+                       screen_excerpt="fixed by #7204")], legacy=False)
+check("RBM-4: a PR whose state cannot be looked up leaves it aged (fail closed)", "rbm-unknown" in aged and rc == 1)
+rc, aged = run([esc_at("panel_finding", 3, label="panel", severity="high", id="rbm-absent",
+                       screen_excerpt="fixed by #7299")], legacy=False)
+check("RBM-5: a cited number that is no PR leaves it aged", "rbm-absent" in aged and rc == 1)
+rc, aged = run([esc_at("panel_finding", 5, label="panel", severity="high", id="rbm-refiled",
+                       screen_excerpt="fix is #7205"),
+                esc_at("panel_finding", 1, label="panel", severity="high", id="rbm-refiled",
+                       screen_excerpt="re-filed: still broken on main")], legacy=False)
+check("RBM-6: a re-file AFTER the cited merge keeps it aged (the merge did not fix it)",
+      "rbm-refiled" in aged and rc == 1)
+rc, aged = run([esc_at("panel_finding", 3, label="panel", severity="high", id="rbm-url",
+                       screen_excerpt="fix: https://github.com/test/observer/pull/7206")], legacy=False)
+check("RBM-7: a github pull URL cite in the right repo resolves it", "rbm-url" not in aged and rc == 0)
+rc, aged = run([esc_at("panel_finding", 3, label="panel", severity="high", id="rbm-repo",
+                       screen_excerpt="fix: other/elsewhere#7207")], legacy=False)
+check("RBM-8: an owner/repo#N cite is looked up in THAT repo only (7207 merged elsewhere: still aged)",
+      "rbm-repo" in aged and rc == 1)
+
+# Every aged item carries what tick.md's overdue line prints: id, severity, age (hours), owner.
+v = {}
+rc, aged = run([esc_at("drift", 3, label="w-train", severity="high", id="own-label"),
+                {"ts": _ago(3), "id": "own-field", "owner": "w-gate", "severity": "critical", "finding": "f"},
+                {"ts": _ago(3), "id": "own-none", "severity": "critical", "finding": "g"}], verdict=v, legacy=False)
+fnd = {f.get("id"): f for f in (v.get("json") or {}).get("findings", [])}
+check("OWN-1: each aged item carries id, severity, age_h and owner",
+      all(k in fnd.get(i, {}) for i in ("own-label", "own-field", "own-none")
+          for k in ("id", "severity", "age_h", "owner"))
+      and isinstance(fnd.get("own-label", {}).get("age_h"), (int, float)))
+check("OWN-2: owner is the row's owner field, else its label/lane, else 'unowned'",
+      fnd.get("own-field", {}).get("owner") == "w-gate" and fnd.get("own-label", {}).get("owner") == "w-train"
+      and fnd.get("own-none", {}).get("owner") == "unowned")
+check("OWN-3: stdout prints one AGED line per item with id, severity, age and owner",
+      re.search(r"AGED own-label severity=high age=3\.\d+h owner=w-train", v.get("stdout", "")) is not None)
+
+# The live path (no fixture): ONE batched `gh api graphql` call for every cited PR, its answers
+# cached under the instrument's output dir, and a gh failure fails closed. gh here is a fake.
+FAKE_BIN = FIXDIR / "fakebin"
+FAKE_BIN.mkdir()
+(FAKE_BIN / "gh").write_text(r'''#!/usr/bin/env python3
+import json, os, re, sys
+a = sys.argv[1:]
+log = os.environ.get("FAKE_GH_LOG")
+if log:
+    with open(log, "a") as fh:
+        fh.write(" ".join(a[:2]) + "\n")
+if a[:2] == ["auth", "token"]:
+    print("fake"); sys.exit(0)
+if a[:2] != ["api", "graphql"]:
+    sys.exit(1)
+if os.environ.get("FAKE_GH_MODE") == "fail":
+    sys.stderr.write("gh: API rate limit exceeded\n"); sys.exit(1)
+q = next(x[6:] for x in a if x.startswith("query="))
+answers = json.load(open(os.environ["FAKE_GH_ANSWERS"]))
+data, errors = {}, []
+for blk in re.finditer(r'(r\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\) \{(.*?)\}\s*\}', q, re.S):
+    ra, slug = blk.group(1), blk.group(2) + "/" + blk.group(3)
+    data[ra] = {}
+    for pm in re.finditer(r"(p\d+): pullRequest\(number: (\d+)\)", blk.group(4)):
+        got = answers.get(f"{slug}#{pm.group(2)}")
+        data[ra][pm.group(1)] = got
+        if got is None:
+            errors.append({"type": "NOT_FOUND", "path": [ra, pm.group(1)], "message": "Could not resolve"})
+print(json.dumps({"data": data, "errors": errors} if errors else {"data": data}))
+sys.exit(1 if errors else 0)
+''')
+(FAKE_BIN / "gh").chmod(0o755)
+
+
+def run_live(d, rows, mode=""):
+    """Run I10 in the persistent dir `d` with the fake gh and no PR fixture -> (rc, aged, gh calls, json)."""
+    d = pathlib.Path(d)
+    (d / "escalations.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (d / "answers.json").write_text(json.dumps({
+        "test/observer#7301": {"number": 7301, "state": "MERGED", "mergedAt": _ago(1)}}))
+    log = d / "gh.log"
+    log.write_text("")
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    env.update(NOSTROMO_REPORTS_DIR=str(d), NOSTROMO_REPO_ROOT=str(OBS), NOSTROMO_MASTER_PLAN=str(PLAN),
+               PATH=f"{FAKE_BIN}:{os.environ.get('PATH', '')}", FAKE_GH_LOG=str(log),
+               FAKE_GH_ANSWERS=str(d / "answers.json"), FAKE_GH_MODE=mode)
+    r = subprocess.run([sys.executable, str(I10)], capture_output=True, text=True, env=env)
+    LAST.update(rc=r.returncode, out=r.stdout, err=r.stderr)
+    aged = {x.lower() for x in re.findall(r"--match '([^']*)' --state", r.stdout)}
+    calls = [ln for ln in log.read_text().splitlines() if ln.startswith("api graphql")]
+    try:
+        js = json.loads((d / "instruments" / "escalation-aging.json").read_text())
+    except Exception:
+        js = {}
+    return r.returncode, aged, len(calls), js
+
+
+LIVE_ROWS = [esc_at("panel_finding", 3, label="panel", severity="high", id="gql-merged", screen_excerpt="fix #7301"),
+             esc_at("panel_finding", 3, label="panel", severity="high", id="gql-absent", screen_excerpt="fix #7302")]
+with tempfile.TemporaryDirectory() as d:
+    rc, aged, calls, js = run_live(d, LIVE_ROWS)
+    check("GQL-1: the live path resolves a merged cite and ages an absent one, in ONE graphql call",
+          "gql-merged" not in aged and "gql-absent" in aged and rc == 1 and calls == 1
+          and any(r.get("id") == "gql-merged" for r in js.get("resolved_by_merge") or []))
+    rc, aged, calls, js = run_live(d, LIVE_ROWS)
+    check("GQL-2: a second run answers from the cache (0 graphql calls), same verdict",
+          "gql-merged" not in aged and "gql-absent" in aged and calls == 0)
+with tempfile.TemporaryDirectory() as d:
+    rc, aged, calls, js = run_live(d, LIVE_ROWS, mode="fail")
+    check("GQL-3: a failed gh lookup fails closed: both stay aged",
+          "gql-merged" in aged and "gql-absent" in aged and rc == 1)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

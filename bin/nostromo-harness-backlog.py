@@ -9,25 +9,30 @@ with open work, a false "done"/"green" on product work, a merge-sequencing breac
 irreversible / security issue) still go to escalations.jsonl, where the floor lists them with their
 ages — advisory, never blocking.
 
-File: <reports>/harness-backlog.jsonl (append-only; gitignored runtime). Row types:
+File: <reports>/harness-backlog.jsonl (append-only; gitignored runtime). It holds HARNESS defects only:
+program/delivery findings below an escalation go to <reports>/delivery-findings.jsonl (same rows, plus
+`note` and `class`), which the XO reads with `list --delivery` and dispatches to the owning lane or closes
+(operator ruling 2026-10-09: program findings do not belong in the harness backlog). Row types:
   {"row_type":"item", ts, id, severity, source, title, detail, evidence}   — a defect (first sighting)
   {"row_type":"seen", ts, id, source}                                       — a later re-sighting
   {"row_type":"close", ts, id, state, reason, by}                           — done | dropped | merged
 
 Usage:
   add --id ID --severity critical|high|med|minor --source SRC --title T [--detail D] [--evidence E]
-  close --id ID --state done|dropped|merged --reason R [--by operator|xo]
-  list [--open] [--json]
+  close [--delivery] --id ID --state done|dropped|merged --reason R [--by operator|xo]
+  list [--delivery] [--open] [--since ISO] [--json]     (--delivery: the delivery-findings file)
   import-panel FILE --run RUNID [--max-escalations 5] [--dry-run]
       File a returned adversary-panel result (the Workflow's output JSON) mechanically:
         confirmed + class delivery + severity critical/major    -> escalations.jsonl (advisory)
         UNVERIFIED (no verdict, or past the verify cap) + class
           delivery + severity critical/major                    -> escalations.jsonl, marked UNVERIFIED
-        confirmed + class harness (or no class)                 -> this backlog
-        critic items, every minor, unverified harness findings  -> this backlog (marked)
-      Delivery escalations share one cap (--max-escalations, confirmed first); the rest go to the backlog,
-      marked "overflow". Each filed row's id is panel<run>:<k><n>; re-importing the same run files nothing
-      twice. A file that is not a panel result (no `lenses_run`) is refused (exit 2), never read as empty;
+        delivery minor (confirmed or unverified), delivery overflow
+          past the cap, critic items without class harness      -> delivery-findings.jsonl (marked)
+        harness (or no class): confirmed, unverified, minor,
+          and critic items with class harness                   -> this backlog (marked)
+      Delivery escalations share one cap (--max-escalations, confirmed first); the rest go to
+      delivery-findings, marked "overflow". Each filed row's id is panel<run>:<k><n>; re-importing the same
+      run files nothing twice (checked against both files), and an overflowed item is never promoted. A file that is not a panel result (no `lenses_run`) is refused (exit 2), never read as empty;
       failed lenses, a failed verifier or critic are printed so they reach the digest.
 """
 import argparse
@@ -50,6 +55,10 @@ def reports_dir() -> pathlib.Path:
 
 def backlog_path() -> pathlib.Path:
     return reports_dir() / "harness-backlog.jsonl"
+
+
+def delivery_path() -> pathlib.Path:
+    return reports_dir() / "delivery-findings.jsonl"
 
 
 def now() -> str:
@@ -77,10 +86,10 @@ def append(path: pathlib.Path, row: dict) -> None:
         fh.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
 
 
-def state() -> dict:
+def state(path: pathlib.Path = None) -> dict:
     """id -> aggregated item {id, severity, source, title, detail, first_ts, last_seen, sightings, state, closed_*}."""
     items = {}
-    for r in read_rows(backlog_path()):
+    for r in read_rows(path or backlog_path()):
         i = str(r.get("id") or "").strip()
         if not i:
             continue
@@ -89,6 +98,7 @@ def state() -> dict:
             it = items.setdefault(i, {"id": i, "sightings": 0, "state": "open"})
             if "first_ts" not in it:
                 it.update({k: r.get(k) for k in ("severity", "source", "title", "detail", "evidence")})
+                it.update({k: r[k] for k in ("note", "class") if k in r})
                 it["first_ts"] = r.get("ts")
             it["sightings"] += 1
             it["last_seen"] = r.get("ts")
@@ -125,29 +135,47 @@ def cmd_add(a) -> int:
 
 
 def cmd_close(a) -> int:
-    if a.id not in state():
-        print(f"REFUSED: no backlog item {a.id!r}", file=sys.stderr)
+    path = delivery_path() if a.delivery else backlog_path()
+    if a.id not in state(path):
+        print(f"REFUSED: no {'delivery finding' if a.delivery else 'backlog item'} {a.id!r}", file=sys.stderr)
         return 2
     if len(a.reason.strip()) < 10:
         print("REFUSED: --reason must say why (>= 10 chars)", file=sys.stderr)
         return 2
-    append(backlog_path(), {"row_type": "close", "ts": now(), "id": a.id, "state": a.state,
+    append(path, {"row_type": "close", "ts": now(), "id": a.id, "state": a.state,
                             "reason": a.reason.strip()[:500], "by": a.by})
     print(f"closed: {a.id} -> {a.state}")
     return 0
 
 
+def _ts(v):
+    try:
+        t = datetime.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.astimezone()
+
+
 def cmd_list(a) -> int:
-    items = sorted(state().values(), key=lambda x: (SEVERITIES.index(x.get("severity") or "minor")
+    path = delivery_path() if a.delivery else backlog_path()
+    allitems = state(path)
+    items = sorted(allitems.values(), key=lambda x: (SEVERITIES.index(x.get("severity") or "minor")
                                                    if (x.get("severity") or "minor") in SEVERITIES else 9,
                                                    x.get("first_ts") or ""))
     if a.open:
         items = [x for x in items if x["state"] == "open"]
+    if a.since:
+        cut = _ts(a.since)
+        if cut is None:
+            print(f"REFUSED: --since {a.since!r} is not an ISO timestamp", file=sys.stderr)
+            return 2
+        items = [x for x in items if (_ts(x.get("first_ts")) or cut) >= cut]
     if a.json:
         print(json.dumps(items, ensure_ascii=False))
         return 0
-    n_open = sum(1 for x in state().values() if x["state"] == "open")
-    print(f"harness backlog: {n_open} open ({len(state())} total) — {backlog_path()}")
+    n_open = sum(1 for x in allitems.values() if x["state"] == "open")
+    print(f"{'delivery findings' if a.delivery else 'harness backlog'}: {n_open} open ({len(allitems)} total)"
+          f"{f', {len(items)} shown' if a.since else ''} — {path}")
     for x in items:
         print(f"  [{x['state']:7s}] {x.get('severity') or '?':8s} {x['id']}: {(x.get('title') or '')[:110]}"
               f" (x{x['sightings']}, first {str(x.get('first_ts'))[:16]}, src {x.get('source')})")
@@ -190,10 +218,11 @@ def cmd_import_panel(a) -> int:
     run = re.sub(r"[^A-Za-z0-9]", "", a.run)[:8] or "run"
     esc_path = reports_dir() / "escalations.jsonl"
     existing_esc = {str(r.get("id")) for r in read_rows(esc_path) if r.get("id")}
-    existing_bl = set(state())
-    filed_esc, filed_bl, skipped = [], [], 0
+    existing_bl = set(state()) | set(state(delivery_path()))   # either file: never file an id twice
+    filed_esc, filed_bl, filed_dl, skipped = [], [], [], 0
 
-    def to_backlog(i, f, note, sev=None):
+    def to_backlog(i, f, note, sev=None, delivery=False):
+        """delivery=True -> delivery-findings.jsonl (the XO dispatches it); else the harness backlog."""
         nonlocal skipped
         if i in existing_bl:
             skipped += 1
@@ -203,12 +232,15 @@ def cmd_import_panel(a) -> int:
                "source": f"panel:{run}", "title": str(f.get("claim") or f.get("title") or "")[:300],
                "detail": (f"[{note}] lens={f.get('lens')} consequence: {f.get('consequence') or ''}")[:2000],
                "evidence": str(f.get("citation") or "")[:500]}
-        filed_bl.append(row)
+        if delivery:
+            row.update({"note": note, "class": str(f.get("class") or "delivery").lower()})
+        (filed_dl if delivery else filed_bl).append(row)
 
     n = 0
 
     def file_finding(i, f, verified: bool, why_unverified: str = ""):
-        """Delivery critical/major -> an escalation (shared cap); anything else -> the backlog."""
+        """Delivery critical/major -> an escalation (shared cap); other delivery -> delivery-findings;
+        harness -> the backlog."""
         nonlocal n, skipped
         cls = str(f.get("class") or (f.get("verdict") or {}).get("class") or "harness").lower()
         sev = str(f.get("severity") or "major").lower()
@@ -219,10 +251,10 @@ def cmd_import_panel(a) -> int:
                 skipped += 1
                 return
             if i in existing_bl:
-                skipped += 1    # it overflowed to the backlog on an earlier import: never promote it later
+                skipped += 1    # it overflowed on an earlier import: never promote it later
                 return
             if n >= a.max_escalations:
-                to_backlog(i, f, f"{tag}delivery overflow beyond the per-run escalation cap")
+                to_backlog(i, f, f"{tag}delivery overflow beyond the per-run escalation cap", delivery=True)
                 return
             n += 1
             corr = (f.get("verdict") or {}).get("corrected_claim") if verified else None
@@ -235,9 +267,10 @@ def cmd_import_panel(a) -> int:
                                                  + f" — cite: {f.get('citation') or ''}"
                                                  + f" — consequence: {f.get('consequence') or ''}")[:500]})
         elif verified:
-            to_backlog(i, f, "confirmed harness finding" if cls != "delivery" else "confirmed delivery finding (minor)")
+            to_backlog(i, f, "confirmed harness finding" if cls != "delivery" else "confirmed delivery finding (minor)",
+                       delivery=cls == "delivery")
         else:
-            to_backlog(i, f, f"UNVERIFIED {cls} finding ({why_unverified or 'not checked'})")
+            to_backlog(i, f, f"UNVERIFIED {cls} finding ({why_unverified or 'not checked'})", delivery=cls == "delivery")
 
     # Confirmed first so they take the escalation cap before unverified ones.
     for k, f in enumerate(doc.get("confirmed") or []):
@@ -247,18 +280,23 @@ def cmd_import_panel(a) -> int:
     for k, f in enumerate(doc.get("unverified_overflow") or []):
         file_finding(f"panel{run}:U{k}", f, False, "past the verify cap")
     for k, f in enumerate(doc.get("critic") or []):
-        to_backlog(f"panel{run}:K{k}", f, "completeness critic (advisory, unverified)")
+        to_backlog(f"panel{run}:K{k}", f, "completeness critic (advisory, unverified)",
+                   delivery=str(f.get("class") or "").lower() != "harness")
     for k, f in enumerate(doc.get("minor") or []):
-        to_backlog(f"panel{run}:M{k}", f, f"minor {str(f.get('class') or 'harness').lower()} (unverified)")
+        mcls = str(f.get("class") or "harness").lower()
+        to_backlog(f"panel{run}:M{k}", f, f"minor {mcls} (unverified)", delivery=mcls == "delivery")
 
     if not a.dry_run:
         for r in filed_esc:
             append(esc_path, r)
+        for r in filed_dl:
+            append(delivery_path(), r)
         for r in filed_bl:
             append(backlog_path(), r)
     verb = "would file" if a.dry_run else "filed"
     n_unv = sum(1 for r in filed_esc if r.get("verified") is False)
-    print(f"panel {run}: {verb} {len(filed_esc)} delivery escalation(s) (advisory; {n_unv} UNVERIFIED) and "
+    print(f"panel {run}: {verb} {len(filed_esc)} delivery escalation(s) (advisory; {n_unv} UNVERIFIED), "
+          f"{len(filed_dl)} delivery finding(s) (for the XO to dispatch) and "
           f"{len(filed_bl)} harness backlog item(s); {skipped} already filed")
     failed = [str(x) for x in (doc.get("failed_lenses") or [])]
     if failed:
@@ -272,6 +310,8 @@ def cmd_import_panel(a) -> int:
                                               for c in (doc.get("coverage") or []) if isinstance(c, dict)))
     for r in filed_esc:
         print(f"  ESCALATION {r['id']} [{r['severity']}] {r['screen_excerpt'][:140]}")
+    for r in filed_dl:
+        print(f"  delivery   {r['id']} [{r['severity']}] {r['title'][:140]}")
     for r in filed_bl:
         print(f"  backlog    {r['id']} [{r['severity']}] {r['title'][:140]}")
     return 0
@@ -288,12 +328,15 @@ def main() -> int:
     p.add_argument("--detail", default="")
     p.add_argument("--evidence", default="")
     p = sub.add_parser("close")
+    p.add_argument("--delivery", action="store_true")
     p.add_argument("--id", required=True)
     p.add_argument("--state", choices=("done", "dropped", "merged"), required=True)
     p.add_argument("--reason", required=True)
     p.add_argument("--by", default="operator")
     p = sub.add_parser("list")
+    p.add_argument("--delivery", action="store_true")
     p.add_argument("--open", action="store_true")
+    p.add_argument("--since", default="")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("import-panel")
     p.add_argument("file")

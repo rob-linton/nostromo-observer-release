@@ -75,9 +75,19 @@ ENV KNOBS
   NOSTROMO_INSTRUMENTS_DIR   where the verdict JSON is written (via lib)
   NOSTROMO_I10_BACKING_SINCE test hook: the ISO instant the C0 backing rule starts at (default
                              BACKING_REQUIRED_SINCE; the /tick FLOOR runs with no env)
+  NOSTROMO_I10_PR_CACHE_TTL_H hours an OPEN / CLOSED / ABSENT PR state is cached (default 1)
+  NOSTROMO_I8_PR_JSON        test hook (close-without-fix's): PR views instead of gh
+
+RESOLVED BY MERGE (harness-review 2026-10-27; see _PR_CITE_RX): an aged escalation whose own rows
+  cite a PR (#N, owner/repo#N, PR #N, a github pull URL) that MERGED after its newest filing is
+  listed in the verdict's `resolved_by_merge` (id, pr, merged_at) and does not count toward FAIL.
+  Nothing is closed: bin/nostromo-escalation-close.py writes the close (the printed `close_with`).
+  An unknown or unreachable PR state leaves the escalation aged (fail closed). Every finding
+  carries id, severity, age_h and owner (owner / lane / label, else "unowned").
 
 EXIT  0 = pass, 1 = unresolved rows past threshold, 2 = VACUOUS (a FAILURE).
-Read-only: opens one file, mutates nothing, touches no git state.
+Read-only on the log and git: it writes only its verdict and its PR-state cache
+(instruments/escalation-aging-pr-cache.json), and asks gh for the state of cited PRs.
 """
 from __future__ import annotations
 
@@ -91,6 +101,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 from datetime import datetime, timezone
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
@@ -460,6 +471,15 @@ def _ident(row) -> str:
     return (_s_get(row, "id") or _s_get(row, "reason") or "").strip()
 
 
+def _owner(row) -> str:
+    """Who an escalation waits on: its `owner`, else its `lane`, else its `label`, else 'unowned'."""
+    for k in ("owner", "lane", "label"):
+        v = _s_get(row, k)
+        if v:
+            return v
+    return "unowned"
+
+
 def _key(row):
     """The identity a row is grouped and closed under.
 
@@ -772,6 +792,8 @@ def _malformed_finding(path: pathlib.Path, n: int, snippet: str) -> dict:
     return {
         "ts": f"(malformed line {n} - undateable, reported fail-closed)",
         "instances": 1,
+        "id": f"(malformed line {n})",
+        "owner": "unowned",
         "severity": "(unreadable)",
         "threshold_h": 0.0,
         "label": f"(malformed line {n})",
@@ -781,6 +803,182 @@ def _malformed_finding(path: pathlib.Path, n: int, snippet: str) -> dict:
         "close_with": (f"repair line {n} of {path} into one valid JSON object (a gitignored runtime "
                        "log), then close the escalation it holds with bin/nostromo-escalation-close.py"),
     }
+
+
+# --- RESOLVED BY MERGE (harness-review 2026-10-27) ----------------------------------------------
+# Escalations stayed open after the fix they cite had merged, so this gate FAILed on every tick and
+# the overdue list was mostly stale (one parse: 129 open, critical 11 / high 92; panelwf0d0352:C1
+# cited PR #9798 and stayed open after it merged). An aged escalation whose OWN rows cite a PR that
+# MERGED after its newest filing is reported in `resolved_by_merge` and not aged. This gate closes
+# nothing: bin/nostromo-escalation-close.py writes the close. Fail closed: a PR merged before the
+# filing, an open or absent PR, or a lookup that could not be answered leaves the escalation aged.
+# PR state comes from close-without-fix's sources (its NOSTROMO_I8_PR_JSON fixture, its repo list,
+# its merged-PR cache), then ONE batched `gh api graphql` call per 100 PRs, cached in
+# instruments/escalation-aging-pr-cache.json (MERGED forever; OPEN / CLOSED / ABSENT for
+# NOSTROMO_I10_PR_CACHE_TTL_H hours, default 1; failed lookups never).
+_PR_CITE_RX = re.compile(
+    r"github\.com/(?P<us>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(?P<un>\d{1,6})(?!\d)"
+    r"|(?<![A-Za-z0-9_./-])(?P<rs>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<rn>\d{1,6})\b"
+    r"|(?<![A-Za-z0-9_/&#])#(?P<bn>\d{1,6})\b")
+_SLUG_OK = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GQL_CHUNK = 100
+_FAILED = "FAILED"
+
+
+def _pr_cites(row) -> set:
+    """{(slug lowercased or '' for a bare #N, 'N')} cited in any string field of the row but `ts`."""
+    out = set()
+    if not isinstance(row, dict):
+        return out
+    for k, v in row.items():
+        if k == "ts" or not isinstance(v, str):
+            continue
+        for m in _PR_CITE_RX.finditer(v):
+            slug = (m.group("us") or m.group("rs") or "").lower()
+            n = m.group("un") or m.group("rn") or m.group("bn")
+            if n and int(n) > 0:
+                out.add((slug, str(int(n))))
+    return out
+
+
+def _pr_cache_path():
+    return lib.instruments_dir() / "escalation-aging-pr-cache.json"
+
+
+def _pr_cache_ttl_s() -> float:
+    try:
+        return float(os.environ.get("NOSTROMO_I10_PR_CACHE_TTL_H", "1")) * 3600
+    except ValueError:
+        return 3600.0
+
+
+def _gql_lookup(pairs) -> dict:
+    """{(slug, n): view | None (absent) | _FAILED} for every pair, in batched `gh api graphql` calls."""
+    out = {}
+    pairs = sorted(set(pairs))
+    for i in range(0, len(pairs), _GQL_CHUNK):
+        chunk = pairs[i:i + _GQL_CHUNK]
+        by_slug: dict = {}
+        for slug, n in chunk:
+            by_slug.setdefault(slug, []).append(n)
+        aliases, parts = {}, []
+        for ri, (slug, nums) in enumerate(sorted(by_slug.items())):
+            owner, name = slug.split("/", 1)
+            fields = " ".join(f"p{n}: pullRequest(number: {n}) {{ number state mergedAt }}" for n in nums)
+            parts.append(f'r{ri}: repository(owner: "{owner}", name: "{name}") {{ {fields} }}')
+            for n in nums:
+                aliases[(slug, n)] = (f"r{ri}", f"p{n}")
+        rc, o, e = lib.run(["gh", "api", "graphql", "-f", "query=query { " + " ".join(parts) + " }"],
+                           timeout=30)
+        try:
+            body = json.loads(o) if o.strip() else {}
+        except Exception:
+            body = {}
+        data = body.get("data") if isinstance(body, dict) else None
+        data = data if isinstance(data, dict) else {}
+        missing = {tuple(x.get("path") or ()) for x in (body.get("errors") or [])
+                   if isinstance(x, dict) and x.get("type") == "NOT_FOUND"} if isinstance(body, dict) else set()
+        for pair, (ra, pa) in aliases.items():
+            repo = data.get(ra)
+            if repo is None:
+                out[pair] = None if (ra,) in missing else _FAILED
+            elif not isinstance(repo, dict) or pa not in repo:
+                out[pair] = _FAILED
+            elif repo[pa] is None:
+                out[pair] = None if (ra, pa) in missing else _FAILED
+            elif isinstance(repo[pa], dict):
+                out[pair] = {"state": repo[pa].get("state"), "mergedAt": repo[pa].get("mergedAt")}
+            else:
+                out[pair] = _FAILED
+    return out
+
+
+def _merge_views(cites) -> tuple:
+    """-> ({(cite slug, n): [(repo slug, view | None | _FAILED), ...]}, blind_reason or '').
+
+    A bare #N is looked up in every repo close-without-fix knows (observer, execution, also-audit);
+    an owner/repo#N or pull-URL cite only in the repo it names."""
+    i8 = _i8()
+    if i8 is None:
+        return {}, f"close-without-fix could not be loaded ({_I8_ERR})"
+    try:
+        repos = [r[0].lower() for r in i8._pr_repos()]
+    except Exception as exc:  # noqa: BLE001
+        return {}, f"repo list unreadable: {type(exc).__name__}: {exc}"
+    want = {c: ([c[0]] if c[0] else repos) for c in cites}
+    if os.environ.get("NOSTROMO_I8_PR_JSON"):
+        res = {}
+        for c, slugs in want.items():
+            got = {}
+            for slug, role, _rx, v in i8._pr_views(c[1]):
+                slug = slug.lower()
+                if slug in slugs and (c[0] or role != "unconfigured"):
+                    got[slug] = _FAILED if v.get("_lookup_failed") else v
+            res[c] = [(s, got.get(s)) for s in slugs]
+        return res, ""
+    if not i8._gh_available():
+        return {}, "gh has no stored credential"
+    try:
+        cache = json.loads(_pr_cache_path().read_text())
+        cache = cache if isinstance(cache, dict) else {}
+    except Exception:
+        cache = {}
+    now, ttl = time.time(), _pr_cache_ttl_s()
+    known, ask = {}, set()
+    for slugs_n in {(s, c[1]) for c, slugs in want.items() for s in slugs}:
+        slug, n = slugs_n
+        if not _SLUG_OK.match(slug):
+            known[slugs_n] = _FAILED
+            continue
+        ent = cache.get(f"{slug}#{n}")
+        if isinstance(ent, dict) and (ent.get("state") == "MERGED"
+                                      or 0 <= now - float(ent.get("at") or 0) <= ttl):
+            known[slugs_n] = None if ent.get("state") == "ABSENT" else ent
+            continue
+        hit = i8._merged_cache_get(slug, n)
+        if isinstance(hit, dict) and str(hit.get("state", "")).upper() == "MERGED":
+            known[slugs_n] = hit
+            continue
+        ask.add(slugs_n)
+    if ask:
+        got = _gql_lookup(ask)
+        for pair, v in got.items():
+            known[pair] = v
+            if v is _FAILED:
+                continue
+            cache[f"{pair[0]}#{pair[1]}"] = {"at": now, "state": "ABSENT" if v is None else
+                                             str(v.get("state") or "").upper(),
+                                             "mergedAt": None if v is None else v.get("mergedAt")}
+        try:
+            p = _pr_cache_path()
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(json.dumps(cache))
+            os.replace(tmp, p)
+        except OSError:
+            pass  # the cache only saves calls; failing to write it never changes a verdict
+    return {c: [(s, known.get((s, c[1]), _FAILED)) for s in slugs] for c, slugs in want.items()}, ""
+
+
+def _cite_verdict(views, newest) -> tuple:
+    """-> ('merged', merged_at, slug) when PR merged after `newest` in every repo it exists in,
+    else ('unknown', why) or ('not', why). Any failed lookup is unknown: fail closed."""
+    if any(v is _FAILED for _s, v in views):
+        return ("unknown", "lookup failed in " + ", ".join(s for s, v in views if v is _FAILED))
+    found = [(s, v) for s, v in views if isinstance(v, dict)]
+    if not found:
+        return ("not", "no such PR")
+    merged = []
+    for s, v in found:
+        if str(v.get("state", "")).upper() != "MERGED":
+            return ("not", f"{s} is {v.get('state') or 'not merged'}")
+        at = _aware(lib.parse_ts(v.get("mergedAt")))
+        if at is None:
+            return ("unknown", f"{s} has no parseable mergedAt")
+        if newest is None or at <= newest:
+            return ("not", f"{s} merged {v.get('mergedAt')}, before the newest filing")
+        merged.append((at, s, v.get("mergedAt")))
+    at, s, raw = max(merged)
+    return ("merged", raw, s)
 
 
 def analyze(path: pathlib.Path):
@@ -1159,6 +1357,7 @@ def analyze(path: pathlib.Path):
         return ok
 
     findings, n_resolved, n_open_young, n_resolution_rows = [], 0, 0, 0
+    pending = []   # (finding, PR cites of its streak, newest filing ts): aged unless resolved by merge
     n_superseded = 0
     open_idx = set()   # escalation rows that stay OPEN — the ones an un-honoured close matters to
     for f in facts:
@@ -1246,6 +1445,9 @@ def analyze(path: pathlib.Path):
         finding = {
             "ts": opened["ts_raw"] or f["ts_raw"] or "(no ts — undateable, reported fail-closed)",
             "instances": len(streak),
+            # id, severity, age_h and owner are what /tick's overdue line prints (tick.md).
+            "id": _ident(f["row"]) or "(unnamed)",
+            "owner": _owner(f["row"]),
             "severity": _severity(f["row"]) or "(none)",
             "threshold_h": round(thr_h, 2),
             # `id` for the finding shape, so the operator sees WHICH finding is aging
@@ -1269,6 +1471,46 @@ def analyze(path: pathlib.Path):
         }
         if why_open:
             finding["unhonoured_closes"] = why_open[:5]
+        cites = set()
+        for g in streak:
+            cites |= _pr_cites(g.get("row"))
+        newest = max((g["ts"] for g in streak if g["ts"] is not None), default=None)
+        if f["ts"] is None:
+            newest = None   # the newest filing is undateable: no merge can be shown to follow it
+        pending.append((finding, cites, newest))
+
+    # RESOLVED BY MERGE: one batched lookup for every PR the aged escalations cite (see _merge_views).
+    resolved_by_merge, merge_blind = [], ""
+    all_cites = {c for _f, cs, nw in pending if nw is not None for c in cs}
+    views, merge_blind = _merge_views(all_cites) if all_cites else ({}, "")
+    for finding, cites, newest in pending:
+        hit, notes = None, []
+        for c in sorted(cites):
+            pr = (f"{c[0]}#{c[1]}" if c[0] else f"#{c[1]}")
+            if newest is None:
+                notes.append(f"{pr}: newest filing undateable")
+                continue
+            if c not in views:
+                notes.append(f"{pr}: unknown ({merge_blind or 'not looked up'})")
+                continue
+            verdict = _cite_verdict(views[c], newest)
+            if verdict[0] == "merged":
+                hit = {"id": finding["id"], "pr": f"{verdict[2]}#{c[1]}", "merged_at": verdict[1],
+                       "severity": finding["severity"], "owner": finding["owner"],
+                       "filed": finding["ts"],
+                       # `--state` first: an aged finding's close_with is `--match <id> --state ...`,
+                       # and a reader that picks aged ids out of stdout by that shape must not
+                       # count this one.
+                       "close_with": ("bin/nostromo-escalation-close.py --state resolved --match %r "
+                                      "--reason 'fixed by %s#%s, merged %s'"
+                                      % (finding["id"], verdict[2], c[1], verdict[1]))}
+                break
+            notes.append(f"{pr}: {verdict[0]} ({verdict[1]})")
+        if hit:
+            resolved_by_merge.append(hit)
+            continue
+        if notes:
+            finding["merge_check"] = "; ".join(notes)[:300]
         findings.append(finding)
 
     findings.extend(malformed_findings)
@@ -1293,6 +1535,8 @@ def analyze(path: pathlib.Path):
         "undated": undated,
         "malformed": len(malformed),
         "unhonoured": open_unhonoured,
+        "resolved_by_merge": resolved_by_merge,
+        "merge_blind": merge_blind,
     }
 
 
@@ -1334,6 +1578,24 @@ def main() -> None:
                       f"{u['escalation'][:60]!r}: {u['why'][:160]}")
         tail += "; %d close(s) NOT honoured (%s)" % (
             len(unh), ", ".join(f"{k}x{v}" for k, v in sorted(by_rule.items())))
+    rbm = result.get("resolved_by_merge") or []
+    if rbm:
+        # Not aged, and not closed either: this gate is read-only, the close CLI writes the close.
+        for r in rbm[:10]:
+            print(f"    RESOLVED-BY-MERGE {r['id']} ({r['severity']}, owner {r['owner']}): {r['pr']} "
+                  f"merged {r['merged_at']} after it was filed; close it with {r['close_with']}")
+        if len(rbm) > 10:
+            print(f"    RESOLVED-BY-MERGE +{len(rbm) - 10} more (verdict JSON `resolved_by_merge`)")
+        tail += (f"; {len(rbm)} not aged: resolved by a PR merged after filing (close each with "
+                 f"bin/nostromo-escalation-close.py)")
+    if result.get("merge_blind"):
+        tail += f"; merge state unreadable ({result['merge_blind'][:60]}), PR cites count as aged"
+    # One line per aged item with what /tick's overdue line prints: id, severity, age, owner.
+    for f in findings[:25]:
+        age = "undateable" if f.get("age_h") is None else f"{f['age_h']}h"
+        print(f"    AGED {f.get('id')} severity={f.get('severity')} age={age} owner={f.get('owner')}")
+    if len(findings) > 25:
+        print(f"    AGED +{len(findings) - 25} more (verdict JSON `findings`: id, severity, age_h, owner)")
     if findings:
         oldest = findings[0].get("age_h")
         oldest = "undateable" if oldest is None else oldest
@@ -1354,7 +1616,11 @@ def main() -> None:
                   f"({result['n_resolved']} resolved, {result['n_open_young']} open but recent{tail})")
 
     lib.emit(ident=IDENT, slug=SLUG, checked=checked, findings=findings,
-             detail=detail[:280], inputs=[path])
+             detail=detail[:280], inputs=[path],
+             extra={"resolved_by_merge": rbm, "merge_blind": result.get("merge_blind") or ""},
+             # 300, not 220: `id` and `owner` sort before `label`, and the lifecycle proof reads
+             # each finding's label from this listing.
+             finding_chars=300)
 
 
 if __name__ == "__main__":

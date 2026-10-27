@@ -371,6 +371,101 @@ check("a bare flock under a shell that only mentions build-lock.sh keeps its own
 check("a pty lane whose spinner turn waits on the lock grades queued_on_lock, not busy_progressing",
       z["z4"]["lock"] == {"role": "waiter", "age_min": 20.0} and z["z4"]["suggested"]["category"] == "queued_on_lock")
 
+# Remote runs (panel findings 2026-10-10..14): lanes build on shared build VMs through the product repo's
+# `scripts/build_train.py remote-run`, with stderr in a per-run file. The snapshot saw only the local cargo lock and the
+# build-train queue, so it graded w-gate queued_on_lock for 9+ rows while its battery built on build1, and w-feed
+# busy_progressing for an hour while its run only sat queued. The run's log says which: `REMOTE-RUN requesting <vm>`
+# then `QUEUE HOLDER {...}\tWAITING {...}` lines while it waits for the VM lock (queued), `HELD` / `REMOTE-RUN START`
+# once it builds (running), `REMOTE-RUN END rc=` / `REMOTE-RUN-EXIT=` when it is done (ended). The LAST marker wins.
+R7 = D / "rep7"
+R7.mkdir()
+ENV7 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R7))
+utc = lambda m: (T - datetime.timedelta(minutes=m)).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+HOLD = json.dumps({"id": "nodeb-operator1-4056810-5094", "holder_host": "nodeb-operator1", "lane": "train-owner",
+                   "purpose": "train train-20261013T025920Z", "since_utc": utc(50)})
+WAIT = json.dumps({"id": "nodec-operator1-310902-19202", "holder_host": "nodec-operator1", "lane": "train-owner",
+                   "purpose": "remote-run 6efd175df00f89a63141dff00282d7e639b4f2f0", "since_utc": utc(25)})
+LOG_Q = ("REMOTE-RUN dirs target=/home/reviewer/x/remote-target-v1 clone=$HOME/x/remote-clone\n"
+         "REMOTE-RUN clone ready: x/remote-clone\n"
+         "REMOTE-RUN requesting build1 builder@192.0.2.202:/tmp/BUILD-VM-IN-USE.lock (queue; then /tmp/rb-slot1.lock)\n"
+         + f"QUEUE HOLDER {HOLD}\tWAITING {WAIT}\t\n" * 3)
+LOG_R = (LOG_Q + "HELD\nDISKGUARD before 71 92521914368 /home/reviewer/x/remote-target-v2\n"
+         f"REMOTE-RUN START host=nodee-build1 sha={'a' * 40} head={'a' * 40} cwd=. utc={utc(40)} pg=ok redis=PONG\n"
+         "   Compiling nostromo-core v0.1.0\ntest suite::case_17 ... ok\n")
+LOG_E = LOG_R + f"REMOTE-RUN END rc=1 secs=7102 utc={utc(2)} pg=ok redis=PONG load=0.96\nREMOTE-RUN-EXIT=1\n"
+RR = ["python3", "scripts/build_train.py", "remote-run", "--sha", "a" * 40, "--", "cargo", "test"]
+f7 = {"panes": [pane("v1", "v1", "/src/v1"), pane("v2", "v2", "/src/v2"), pane("v3", "v3", "/src/v3"),
+                pane("v4", "v4", "/src/v4")],
+      "slots": [], "screens": {k: f"[assistant] {k} waiting on the remote run" for k in ("v1", "v2", "v3", "v4")},
+      "train": {"consumed": 0, "claims": [], "queue": [{"lane": "v2", "ts": ts(30)}]},
+      "procs": {
+          # v1: claude -> zsh -c -> timeout -> python, all on one log: ONE queued run, waiting 25 min
+          "700": {"cwd": "/src/v1", "ppid": 1, "age_s": 9000, "cmdline": ["claude"]},
+          "701": {"cwd": "/var/tmp/wt-v1", "ppid": 700, "age_s": 1500,
+                  "cmdline": ["/bin/zsh", "-c", "timeout 3h python3 scripts/build_train.py remote-run --sha x 2>run/remote.err"]},
+          "702": {"cwd": "/var/tmp/wt-v1", "ppid": 701, "age_s": 1500, "cmdline": ["timeout", "3h"] + RR,
+                  "fds": {"2": "/var/tmp/v1/run/remote.err", "1": "pipe:[4242]"}},
+          "703": {"cwd": "/var/tmp/wt-v1", "ppid": 702, "age_s": 1499, "cmdline": RR,
+                  "fds": {"2": "/var/tmp/v1/run/remote.err", "1": "pipe:[4242]"}},
+          # v2: stderr a pipe, stdout the log (fd 1 fallback); building on build1 for 40 min
+          "710": {"cwd": "/src/v2", "ppid": 1, "age_s": 9000, "cmdline": ["claude"]},
+          "711": {"cwd": "/var/tmp/wt-v2", "ppid": 710, "age_s": 4000, "cmdline": RR,
+                  "fds": {"2": "pipe:[99]", "1": "/var/tmp/v2/run/remote.out"}},
+          # v3: disowned (ppid 1, cwd outside the clone); found by its log under the pane's cwd
+          "720": {"cwd": "/var/tmp/elsewhere", "ppid": 1, "age_s": 8000, "cmdline": ["/usr/bin/python3", "-u"] + RR[1:],
+                  "fds": {"2": "/src/v3/run/remote.err"}},
+          # v4: only a shell whose -c text NAMES the script; not a remote run
+          "730": {"cwd": "/src/v4", "ppid": 1, "age_s": 600,
+                  "cmdline": ["/bin/zsh", "-c", "python3 scripts/build_train.py remote-run --sha x 2>e"],
+                  "fds": {"2": "/var/tmp/v4/e"}}},
+      "files": {"/var/tmp/v1/run/remote.err": LOG_Q, "/var/tmp/v2/run/remote.out": LOG_R, "/src/v3/run/remote.err": LOG_E,
+                "/var/tmp/v4/e": LOG_Q},
+      "file_age_s": {"/var/tmp/v1/run/remote.err": 20, "/var/tmp/v2/run/remote.out": 60, "/src/v3/run/remote.err": 120},
+      "git": {}}
+fx7 = D / "fx7.json"
+fx7.write_text(json.dumps(f7))
+
+
+def snap7():
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx7), "--min-sample-s", "0"],
+                       capture_output=True, text=True, env=ENV7)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        print(r.stderr[-800:])
+        return {"panes": []}
+
+
+j10a = snap7()
+va = {x["label"]: x for x in j10a["panes"]}
+j10 = snap7()                                               # second sample: every transcript unchanged
+v = {x["label"]: x for x in j10["panes"]}
+rr = {k: (x.get("remote_run") or {}) for k, x in v.items()}
+cat7 = {k: x["suggested"]["category"] for k, x in v.items()}
+check("a remote run whose log ends in QUEUE HOLDER lines is queued, on its VM, dated from its process (25 min)",
+      rr.get("v1", {}).get("state") == "queued" and rr["v1"].get("vm") == "build1"
+      and rr["v1"].get("log") == "/var/tmp/v1/run/remote.err" and rr["v1"].get("age_min") == 25.0)
+check("... and names the VM lock's holder", "train-owner" in str(rr.get("v1", {}).get("holder")))
+check("a timeout/python chain on one log is ONE run, and a shell that only names the script is none",
+      rr.get("v1", {}).get("count") == 1 and not v["v4"].get("remote_run"))
+check("a lane whose open turn only waits on a queued remote run -> queued_on_lock (moving and unchanged alike)",
+      cat7["v1"] == "queued_on_lock" and va["v1"]["suggested"]["category"] == "queued_on_lock"
+      and "build1" in v["v1"]["suggested"]["why"])
+check("a log with REMOTE-RUN START after the queue lines is running, on the START host (fd 1 fallback)",
+      rr.get("v2", {}).get("state") == "running" and rr["v2"].get("host") == "nodee-build1"
+      and rr["v2"].get("log") == "/var/tmp/v2/run/remote.out" and rr["v2"].get("age_min") == 40.0)
+check("... and its lane is busy, NOT queued_on_lock, even with train work pending on an unchanged turn",
+      cat7["v2"] == "busy_progressing" and "remote run" in v["v2"]["suggested"]["why"])
+check("a log ending REMOTE-RUN-EXIT is ended with its rc; a disowned run is found by its log under the pane cwd",
+      rr.get("v3", {}).get("state") == "ended" and rr["v3"].get("rc") == 1 and rr["v3"].get("log") == "/src/v3/run/remote.err")
+check("an ended remote run leaves the lane's category alone but says so",
+      cat7["v3"] == "busy_progressing" and "remote run ended rc=1" in v["v3"]["suggested"]["why"])
+check("a pane with no remote run keeps its category", cat7["v4"] == "busy_progressing" and v["v4"].get("remote_run") is None)
+txt7 = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx7), "--no-state-write"],
+                      capture_output=True, text=True, env=ENV7).stdout
+check("the text view names each lane's remote run", "remote-run: v1 queued build1" in txt7
+      and "v2 running nodee-build1" in txt7 and "v3 ended rc=1" in txt7)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")

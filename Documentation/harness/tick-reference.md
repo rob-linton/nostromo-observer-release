@@ -213,3 +213,17 @@ with a new rule, gate or check script. `bin/nostromo-loop-stats.py` reports the 
   a clone that is behind, dirty and 0 ahead: `git stash push -- <your local diffs>`,
   `git checkout HEAD -- <files already resynced by hand>`, `git pull --ff-only`, `git stash pop`, then
   confirm `git rev-list --count HEAD..origin/main` is 0. Never `reset --hard` a shared tree.
+
+## 14. Writing the status: operator items, carried facts, logged risks
+
+- **Before listing an item under "Needs the operator"**, check the operator's answers
+  (`bin/nostromo-operator-prompts.py --hours 72`) and MASTER_PLAN's rulings: a broker `pending_ask` stuck on
+  `callsign-required` may be long answered, and "Slack unconfigured" can be the operator's own ruling. Read
+  a red CI job's failed log (`gh run view <id> --log-failed`) before naming its cause.
+- **Re-derive every status line and lane topic from its source each tick.** Reuse a writer script's code,
+  never its sentences: re-read the nightly journal, the train JSONs and logs, PR state and queue holds. Text
+  carried from the previous tick reports a finished run as still running (four lanes logged "at rest pending
+  night 3" for two hours after night 3 had finished).
+- **A risk the tick logs is a risk the tick acts on.** When a tick sees a known failure precondition (a long
+  remote run started under its disk floor, a nightly due with its token missing), stop or move it that
+  tick, or ask the operator; writing it down and doing nothing costs the run, the slot and often the VM.
