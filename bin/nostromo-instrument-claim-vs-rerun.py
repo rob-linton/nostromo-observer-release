@@ -1990,6 +1990,7 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
     if include_rx is False:          # the execution repo: its own allowlist
         include_rx = _branch_include_rx()
     cite_rx = _title_cite_rx()
+    cite_slug = repo_slug or ("" if repo_tag else _exec_repo())
     for pr in prs:
         # WHO MADE THIS CLAIM. Every PR in this fleet is authored by the same GitHub
         # account (measured 2026-09-07: 12/12 = review-maintainer), so `author` cannot identify a
@@ -1999,8 +2000,11 @@ def _pr_claims_from(prs, now, window_h: float, include_rx=False, repo_tag: str =
         if not num:
             continue
         # PLAN-SUBJECT filter (F2): on the shared execution repo, exclude a PR whose branch
-        # is not this plan's. Counted + surfaced, never silently dropped.
-        if include_rx is not None and not include_rx.search(str(pr.get("headRefName") or "")):
+        # is not this plan's. Counted + surfaced, never silently dropped. A PR MASTER_PLAN cites
+        # is this plan's whatever its branch (panelwf813d7b:M7: #9289 on PR/l6-lake-coi-row-9241);
+        # a bare cite names the execution repo only, so an also-audit repo needs `owner/repo#N`.
+        if include_rx is not None and not lib.plan_owns_pr(num, pr.get("headRefName"), include_rx,
+                                                           cite_slug, bare=not repo_tag):
             if cite_rx is None or not cite_rx.search(str(pr.get("title") or "")):
                 _STATS["pr_excluded_other_plan"] += 1
                 continue

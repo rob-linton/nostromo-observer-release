@@ -50,7 +50,7 @@ if ORIGIN:
 
 def env(**extra):
     e = dict(os.environ, NOSTROMO_MASTER_PLAN=str(PLAN), NOSTROMO_REPORTS_DIR=str(REP), HOME=str(TMP))
-    for k in ("NOSTROMO_FREEZE_GUARD", "CLAUDECODE"):
+    for k in ("NOSTROMO_FREEZE_GUARD", "CLAUDECODE", "OBSERVER_TERM_SPAWN_ROLE"):
         e.pop(k, None)
     e.update(extra)
     return e
@@ -258,6 +258,89 @@ r = subprocess.run([sys.executable, str(GUARD)], input=json.dumps(
     {"tool_name": "Bash", "tool_input": {"command": "git commit -m x"}, "cwd": R}), capture_output=True, text=True, env=env())
 check("a refusal tells the model to use the backlog and the operator",
       r.returncode == 2 and "nostromo-harness-backlog.py add" in r.stderr and "/harness-review" in r.stderr)
+
+# ---- crew never run sudo (crew-passwordless-sudo, 2026-10-03: sampleproject4/5 crew ran `sudo systemctl start`).
+# A worker (OBSERVER_TERM_SPAWN_ROLE=worker) is refused sudo / doas in every form, frozen or not and with the
+# freeze switched off; text that only MENTIONS sudo, and the XO's own sudo, still pass. cwd is a repo outside
+# the observer repo so no freeze rule can decide an arm.
+SUDO_BLOCK = [
+    "sudo systemctl start sampleproject-proxy",
+    "sudo -n true",
+    "/usr/bin/sudo -n systemctl start x",
+    "doas reboot",
+    "sudo",
+    "\\sudo ls",
+    "FOO=1 sudo ls",
+    "env FOO=1 sudo ls",
+    "env -i sudo ls",
+    "timeout 10 sudo -n ls",
+    "timeout -s KILL 5 sudo ls",
+    "nohup sudo ls &",
+    "nice -n 5 sudo ls",
+    "setsid sudo ls",
+    "time sudo ls",
+    "command sudo ls",
+    "exec sudo ls",
+    "stdbuf -oL sudo ls",
+    "ls && sudo ls",
+    "true; sudo ls",
+    "false || sudo ls",
+    "echo x | sudo tee /etc/x",
+    "cd /tmp\nsudo ls",
+    "(sudo ls)",
+    "{ sudo ls; }",
+    "bash -c 'sudo systemctl start x'",
+    "sh -lc \"cd /tmp && sudo ls\"",
+    "bash -c 'bash -c \"sudo ls\"'",
+    "eval sudo ls",
+    "echo \"$(sudo cat /etc/shadow)\"",
+    "echo `sudo id`",
+    "flock /tmp/l sudo ls",
+    "flock /tmp/l -c 'sudo ls'",
+    "find /tmp -name x -exec sudo rm {} \\;",
+    "echo /etc/x | xargs sudo rm",
+    "echo /etc/x | xargs -n1 sudo rm",
+    "S=sudo; $S ls",
+    "$(which sudo) -n ls",
+    "`command -v sudo` ls",
+    "bash <<'EOF'\nsudo systemctl start x\nEOF",
+    "env -S 'sudo ls'",
+]
+SUDO_ALLOW = [
+    "grep -rn 'sudo' /etc/hosts",
+    "grep -n sudo docs/x.md",
+    "rg -n 'sudo -n' .",
+    "git commit -m 'docs: crew never run sudo; hand root work to the XO'",
+    "echo \"use sudo only from the XO\"",
+    "echo sudo | grep sudo",
+    "cat > /tmp/x.md <<'EOF'\nsudo systemctl start x\nEOF",
+    "which sudo",
+    "command -v sudo",
+    "ls -l /usr/bin/sudo",
+    "man sudo",
+    "python3 x.py --note sudo",
+    "sudoku --solve",
+    "pseudo ls",
+    "journalctl -t sudo --since today",
+]
+WORKER = {"OBSERVER_TERM_SPAWN_ROLE": "worker"}
+for st in ("IN_FLIGHT", "COMPLETE"):
+    set_plan(st)
+    for c in SUDO_BLOCK:
+        check(f"CREW ({st}) refuses: {c!r}", bash(c, cwd=OTHER, **WORKER) == 2)
+    for c in SUDO_ALLOW:
+        check(f"CREW ({st}) allows: {c!r}", bash(c, cwd=OTHER, **WORKER) == 0)
+    check(f"XO ({st}, no role) allows its own sudo", all(bash(c, cwd=OTHER) == 0 for c in SUDO_BLOCK))
+    check(f"XO ({st}, role=controller) allows its own sudo",
+          all(bash(c, cwd=OTHER, OBSERVER_TERM_SPAWN_ROLE="controller") == 0 for c in SUDO_BLOCK))
+check("CREW sudo stays refused with NOSTROMO_FREEZE_GUARD=off (a mandatory rule, not a toggle)",
+      bash("sudo -n true", cwd=OTHER, NOSTROMO_FREEZE_GUARD="off", **WORKER) == 2)
+r = subprocess.run([sys.executable, str(GUARD)], input=json.dumps(
+    {"tool_name": "Bash", "tool_input": {"command": "sudo -n systemctl start x"}, "cwd": str(OTHER)}),
+    capture_output=True, text=True, env=env(**WORKER))
+check("a crew sudo refusal names sudo and hands root work back to the XO",
+      r.returncode == 2 and "sudo" in r.stderr and "XO" in r.stderr and "HARNESS FREEZE" not in r.stderr)
+set_plan("IN_FLIGHT")
 
 # ---- plan-state CLI: --check, grants, audit
 p = subprocess.run([sys.executable, str(STATE), "--check"], capture_output=True, text=True, env=env())

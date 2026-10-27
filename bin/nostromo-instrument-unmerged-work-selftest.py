@@ -186,6 +186,24 @@ with tempfile.TemporaryDirectory() as d:
     check("C5 control: with no allowlist the prefix still scopes branches (no PR/g finding)",
           "PR/g005a-rest-withhold" not in rep5)
 
+    # --- F2 (panelwfd58218:M0): a plan PR on a branch the allowlist misses ------------
+    # #9289 sat open on PR/l6-lake-coi-row-9241 while the gate said '0 open PRs'. The plan cites it, so it is
+    # this plan's; #9290 is cited only as another repo's PR, so it stays out.
+    plan = tmp / "plan.md"
+    plan.write_text("# plan\n- [x] [S9.1] Resume #9289 (zero-leak) ✅ (PR: #9289)\n"
+                    "- [x] [S9.2] docs ✅ (PR: someone/else#9290)\n")
+    cited = OPEN_PRS + [
+        {"number": 9289, "headRefName": "PR/l6-lake-coi-row-9241", "mergeable": "MERGEABLE",
+         "mergeStateStatus": "CLEAN", "createdAt": OLD, "title": "lake coi", "isDraft": False},
+        {"number": 9290, "headRefName": "PR/other-repo-cite", "mergeable": "MERGEABLE",
+         "mergeStateStatus": "CLEAN", "createdAt": OLD, "title": "other", "isDraft": False}]
+    run(tmp, "^(?:sampleorg/|PR/g)", open_prs=cited, extra_env={"NOSTROMO_MASTER_PLAN": str(plan)})
+    stale_f2 = {f.get("pr") for f in json.loads((tmp / "inst" / "unmerged-work.json").read_text())["findings"]
+                if f.get("kind") == "stale_green_pr"}
+    check("F2 RED: an open PR the plan cites is this plan's even on an off-allowlist branch", 9289 in stale_f2)
+    check("F2 GREEN: a PR cited only for another repo stays out of scope", 9290 not in stale_f2)
+    check("F2 GREEN: the uncited peer PR stays out of scope", 7916 not in stale_f2)
+
     # --- K3 (panelwf7eb:K3): unpushed local work, clones derived when unconfigured -----
     # floor-config here has no worker_clone_paths, so before the fix step 4b never ran.
     ex = tmp / "exec"

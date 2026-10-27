@@ -288,13 +288,21 @@ def summarize(g) -> list:
             return [f"main CI: UNREAD this tick (rc={last['rc']})"]
         if m.get("error") or not m.get("repos"):
             return [f"main CI: UNREAD this tick — {m.get('error') or 'no repository read'}; never report main as green"]
+        # A newest run still in progress is never green; one with a failed job is in `red` already
+        # (prelude-main-ci-cache-green-over-failed-nightly).
+        ip = m.get("in_progress") or []
         res = [f"main CI ({'cached ' + str(m.get('cached_age_min')) + 'm' if 'cached_age_min' in m else 'fresh'}): "
                + (f"{len(m.get('red') or [])} red" if m.get("red")
-                  else "no red among the runs read" if m.get("unread") else "newest main runs green")
+                  else "no red among the runs read" if m.get("unread") or ip else "newest main runs green")
+               + (f", {len(ip)} in progress (not green yet)" if ip else "")
                + (f", {len(m.get('unread') or [])} UNREAD/stale (not green)" if m.get("unread") else "")]
         for r in m.get("red") or []:
-            res.append(f"  RED {r.get('repo')} {r.get('name')} run {r.get('run_id')} {r.get('conclusion')}"
+            verdict = (f"failing (in progress; failed: {', '.join(map(str, (r.get('failed_jobs') or [])[:4]))})"
+                       if r.get("in_progress") else r.get("conclusion"))
+            res.append(f"  RED {r.get('repo')} {r.get('name')} run {r.get('run_id')} {verdict}"
                        + ("" if r.get("filed") else f" UNFILED -> file tick-main-ci-{r.get('run_id')} (outage)"))
+        res += [f"  IN PROGRESS {r.get('repo')} {r.get('name')} run {r.get('run_id')} {r.get('status')}"
+                + (f" ({r.get('jobs_error')})" if r.get("jobs_error") else "") for r in ip[:4]]
         res += [f"  UNREAD {u}" for u in (m.get("unread") or [])[:4]]
         return res
     if n == "snapshot":

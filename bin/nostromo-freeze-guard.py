@@ -33,8 +33,13 @@ commits in 14 days were panel/escalation-driven self-fixes). Any internal error 
 crashed guard must never block all tools) and is logged to ~/.observer-term-review/freeze-guard.log.
 NOSTROMO_FREEZE_GUARD=off in the hook's environment disables it for a session.
 
+Crew never run sudo (crew-passwordless-sudo): whatever the plan state, and with NOSTROMO_FREEZE_GUARD=off,
+a Bash call that runs sudo or doas is refused when the hook's environment has
+OBSERVER_TERM_SPAWN_ROLE=worker. The XO (no worker role) is unaffected. See crew_refusal().
+
 Install: .nostromo-review-agent/settings.json in this repo wires it for sessions started in this repo (the XO).
-Worker panes run in other repos and never see it.
+Worker panes run in other repos and never see it unless their launch wires it too, so the crew sudo
+rule binds only crew sessions whose settings register this hook.
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -841,6 +846,165 @@ def check_bash(cmd: str, cwd, _depth: int = 0, _vars=None):
     return None
 
 
+# ---- crew never run sudo (crew-passwordless-sudo) ---------------------------------------------
+# 2026-10-03 14:08-14:09 (journalctl): crew in the sampleproject4 / sampleproject5 clones ran `sudo systemctl
+# start`, and this host's sudo answered without a password; the no-sudo rule was prose only. A WORKER
+# (OBSERVER_TERM_SPAWN_ROLE=worker, set on every broker-spawned crew claude) is refused sudo / doas in
+# every form this parser sees: direct or by path, behind env / timeout / nohup / nice / flock / xargs /
+# find -exec, after any separator, inside bash -c / eval / $(…) / a heredoc fed to a shell, or through a
+# variable or $(which sudo). A word that only mentions sudo (a grep pattern, a commit message, a data
+# heredoc) is an argument and passes. The XO (no worker role) is unaffected. A mandatory rule, so neither
+# NOSTROMO_FREEZE_GUARD=off nor the plan state touches it. Like the freeze, a guardrail and not a sandbox:
+# an interpreter (python3 -c 'subprocess.run(["sudo", …])') is not inspected.
+ROOT_CMDS = {"sudo", "doas"}
+WRAPPER_VALUE_OPTS = {"timeout": {"-s", "--signal", "-k", "--kill-after"}, "nice": {"-n", "--adjustment"},
+                      "ionice": {"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"},
+                      "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+                      "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+                      "time": {"-f", "--format", "-o", "--output"}, "exec": {"-a"}}
+XARGS_VALUE_OPTS = {"-n", "-I", "-P", "-L", "-d", "-a", "-E", "-s", "--max-args", "--replace", "--max-procs",
+                    "--max-lines", "--delimiter", "--arg-file", "--eof", "--max-chars"}
+FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+
+
+def _mentions_root(cmd: str) -> bool:
+    toks, _ = _tokens(cmd)
+    return any(os.path.basename(t) in ROOT_CMDS for t in toks)
+
+
+def _shell_heredoc_bodies(cmd: str):
+    """Heredoc bodies on a line that runs a shell reading stdin (`bash <<EOF`, `cat <<EOF | sh`): those
+    bodies are commands, not data. _strip_heredocs drops every body, which is right for writes only."""
+    lines, i, out = cmd.split("\n"), 0, []
+    while i < len(lines):
+        line = lines[i]
+        delims = [m.group(2) for m in HEREDOC_RX.finditer(line)]
+        i += 1
+        runs_shell = False
+        if delims:
+            for seg in _segments(_tokens(HEREDOC_RX.sub(" ", line))[0]):
+                words = _split_redirs(seg)[0]
+                while words and (ASSIGN_RX.match(words[0]) or os.path.basename(words[0]) in WRAPPERS - ROOT_CMDS):
+                    words = words[1:]
+                if words and os.path.basename(words[0]) in SHELLS and not any(
+                        re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t) for t in words[1:]):
+                    runs_shell = True
+        for d in delims:
+            body = []
+            while i < len(lines) and lines[i].strip() != d:
+                body.append(lines[i])
+                i += 1
+            i += 1
+            if runs_shell:
+                out.append("\n".join(body))
+    return out
+
+
+def _root_in_words(words, vars_, inners, depth):
+    """Why one simple command runs sudo / doas, or None. Peels assignments and wrappers to the command
+    that actually runs, recursing into the commands a shell, eval, flock, xargs or find -exec would run."""
+    while words:
+        while words and ASSIGN_RX.match(words[0]):
+            words = words[1:]
+        if not words:
+            return None
+        text, _ = _expand(words[0], vars_, None)
+        head = os.path.basename(text)
+        if head in ROOT_CMDS:
+            return f"`{head}`" + ("" if words[0] == head else f" (written {words[0]!r})")
+        if SUBST_VAR in text and any(_mentions_root(x) for x in inners):
+            return "a command named by a substitution that looks up sudo / doas (`$(which sudo) …`)"
+        rest = words[1:]
+        if head in WRAPPERS:
+            if head == "command" and any(t in ("-v", "-V") for t in rest[:2]):
+                return None                                    # a lookup, not a run
+            opts = WRAPPER_VALUE_OPTS.get(head, set())
+            while rest and rest[0].startswith("-") and rest[0] != "-":
+                if head == "env" and (rest[0] in ("-S", "--split-string") and len(rest) > 1
+                                      or rest[0].startswith("--split-string=")):
+                    why = sudo_reason(rest[1] if "=" not in rest[0] else rest[0].split("=", 1)[1], depth + 1, vars_)
+                    if why:
+                        return why
+                rest = rest[2:] if rest[0] in opts else rest[1:]
+            if head == "timeout" and rest:
+                rest = rest[1:]                                # the duration
+            words = rest
+            continue
+        if head == "flock":
+            while rest and rest[0].startswith("-"):
+                if rest[0] in ("-c", "--command") and len(rest) > 1:
+                    return sudo_reason(rest[1], depth + 1, vars_)
+                rest = rest[2:] if rest[0] in ("-w", "--timeout", "-E", "--conflict-exit-code") else rest[1:]
+            rest = rest[1:]                                    # the lock file
+            if rest and rest[0] in ("-c", "--command") and len(rest) > 1:
+                return sudo_reason(rest[1], depth + 1, vars_)
+            words = rest
+            continue
+        if head in SHELLS:
+            ci = next((i for i, t in enumerate(rest) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t)), None)
+            arg = next((t for t in rest[ci + 1:] if not t.startswith("-")), None) if ci is not None else None
+            return sudo_reason(arg, depth + 1, vars_) if arg is not None else None
+        if head == "eval":
+            return sudo_reason(" ".join(rest), depth + 1, vars_)
+        if head == "xargs":
+            while rest and rest[0].startswith("-"):
+                rest = rest[2:] if rest[0] in XARGS_VALUE_OPTS else rest[1:]
+            words = rest
+            continue
+        if head == "find":
+            for i, t in enumerate(rest):
+                if t in FIND_EXEC:
+                    sub = []
+                    for u in rest[i + 1:]:
+                        if u in (";", "\\;", "+"):
+                            break
+                        sub.append(u)
+                    why = _root_in_words(sub, vars_, inners, depth)
+                    if why:
+                        return why
+        return None
+    return None
+
+
+def sudo_reason(cmd: str, _depth: int = 0, _vars=None):
+    """-> why a Bash command runs sudo / doas, or None."""
+    if _depth > MAX_DEPTH or not cmd:
+        return None
+    for body in _shell_heredoc_bodies(cmd):
+        why = sudo_reason(body, _depth + 1, _vars)
+        if why:
+            return why + " (in a heredoc fed to a shell)"
+    cmd, inners = _presub(_strip_heredocs(cmd))
+    vars_ = dict(_vars or {})
+    for inner in inners:
+        why = sudo_reason(inner, _depth + 1, vars_)
+        if why:
+            return why + " (inside a command substitution)"
+    toks, lexed = _tokens(cmd)
+    for seg in _segments(toks):
+        words, _outs = _split_redirs(seg, lexed)
+        body = words[1:] if words and words[0] in ("export", "local", "declare", "readonly", "typeset") else words
+        if body and all(ASSIGN_RX.match(t) for t in body):
+            for t in body:
+                name, val = ASSIGN_RX.match(t).groups()
+                text, unresolved = _expand(val, vars_, None)
+                vars_[name] = UNKNOWN if unresolved else text
+            continue
+        why = _root_in_words(words, vars_, inners, _depth)
+        if why:
+            return why
+    return None
+
+
+def crew_refusal(payload: dict):
+    """-> why a WORKER's tool call is refused for running sudo / doas, or None (the XO is never refused)."""
+    if os.environ.get("OBSERVER_TERM_SPAWN_ROLE", "").strip().lower() != "worker":
+        return None
+    if (payload.get("tool_name") or "") != "Bash":
+        return None
+    return sudo_reason(str((payload.get("tool_input") or {}).get("command") or ""))
+
+
 def _settings_content(tool: str, ti: dict) -> str:
     """The text a settings edit adds OR replaces: removing a hook entry changes hooks as much as adding one."""
     if tool == "Write":
@@ -884,6 +1048,20 @@ def main() -> int:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         return 0
+    try:
+        crew = crew_refusal(payload)
+    except Exception as exc:  # noqa: BLE001 — never block on a guard bug
+        _log(f"guard error (allowed): crew sudo check: {type(exc).__name__}: {exc}")
+        crew = None
+    if crew:
+        sys.stderr.write(
+            f"CREW SUDO GUARD: refused — this command runs {crew}.\n"
+            "Crew sessions (OBSERVER_TERM_SPAWN_ROLE=worker) never run sudo or doas, in any form: root on this "
+            "host is the XO's alone. Do not work around this (no other path, wrapper or interpreter). Hand the "
+            "root-only step back to the XO: say in your report exactly which command needs root and why, and "
+            "carry on with the work that does not need it.\n")
+        _log(f"refused (crew sudo): {crew}")
+        return 2
     try:
         why = decide(payload)
     except Exception as exc:  # noqa: BLE001 — never block on a guard bug

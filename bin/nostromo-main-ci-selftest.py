@@ -59,14 +59,44 @@ fake = {
                   "runs": {("5", "push"): [{"head_branch": "main", "created_at": iso(2), "event": "push", "status": "completed",
                                             "conclusion": "success", "head_sha": "ddd", "id": 666666666}]},
                   "runs_fail": ["6"]},
+    # prelude-main-ci-cache-green-over-failed-nightly: newest main runs still in progress. The nightly already has a
+    # failed job (an older run of it completed green); CI has none yet; Docs is queued and its jobs cannot be read.
+    "o/running": {"workflows": [{"id": 11, "name": "CI Nightly", "state": "active"}, {"id": 12, "name": "CI", "state": "active"},
+                                {"id": 13, "name": "Lint", "state": "active"}, {"id": 14, "name": "Docs", "state": "active"}],
+                  "runs": {("11", "schedule"): [{"head_branch": "main", "created_at": iso(1), "event": "schedule",
+                                                 "status": "in_progress", "conclusion": None, "head_sha": "eee", "id": 391031418},
+                                                {"head_branch": "main", "created_at": iso(25), "event": "schedule",
+                                                 "status": "completed", "conclusion": "success", "head_sha": "fff", "id": 391031400}],
+                           ("12", "push"): [{"head_branch": "main", "created_at": iso(0.5), "event": "push", "status": "in_progress",
+                                             "conclusion": None, "head_sha": "eee", "id": 391031419}],
+                           ("13", "push"): [{"head_branch": "main", "created_at": iso(2), "event": "push", "status": "completed",
+                                             "conclusion": "success", "head_sha": "eee", "id": 391031420}],
+                           ("14", "workflow_dispatch"): [{"head_branch": "main", "created_at": iso(0.2), "event": "workflow_dispatch",
+                                                          "status": "queued", "conclusion": None, "head_sha": "eee", "id": 391031421}]},
+                  "jobs": {"391031418": [{"name": "Clippy", "status": "completed", "conclusion": "failure"},
+                                         {"name": "Test", "status": "in_progress", "conclusion": None}],
+                           "391031419": [{"name": "Build", "status": "in_progress", "conclusion": None},
+                                         {"name": "Fmt", "status": "completed", "conclusion": "success"}]}},
+    "o/runok": {"workflows": [{"id": 21, "name": "CI", "state": "active"}],
+                "runs": {("21", "push"): [{"head_branch": "main", "created_at": iso(0.5), "event": "push", "status": "in_progress",
+                                           "conclusion": None, "head_sha": "ggg", "id": 391031430}]},
+                "jobs": {"391031430": [{"name": "Build", "status": "in_progress", "conclusion": None}]}},
 }
 (D / "fake.json").write_text(json.dumps({k: {"workflows": v["workflows"], "runs": {f"{a}|{b}": r for (a, b), r in v["runs"].items()},
-                                             "runs_fail": v.get("runs_fail", [])}
+                                             "runs_fail": v.get("runs_fail", []), "jobs": v.get("jobs", {})}
                                          for k, v in fake.items()}))
+CALLS = D / "gh-calls.log"
 (D / "bin" / "gh").write_text(f"""#!/usr/bin/env python3
 import json, re, sys
 F = json.load(open({str(D / 'fake.json')!r}))
 path = sys.argv[2] if len(sys.argv) > 2 else ""
+open({str(CALLS)!r}, "a").write(path + "\\n")
+j = re.match(r"repos/([^/]+/[^/]+)/actions/runs/(\\d+)/jobs", path)
+if j:
+    jobs = F.get(j.group(1), {{}}).get("jobs", {{}}).get(j.group(2))
+    if jobs is None:
+        sys.stderr.write("HTTP 502: Bad Gateway"); sys.exit(1)
+    print(json.dumps({{"total_count": len(jobs), "jobs": jobs}})); sys.exit(0)
 m = re.match(r"repos/([^/]+/[^/]+)/actions/workflows(?:/(\\d+)/runs\\?event=(\\w+))?", path)
 repo = m.group(1) if m else ""
 if repo not in F:
@@ -133,6 +163,40 @@ check("broker down: the text view says UNREAD, never green", "UNREAD" in txt and
                                                     "repos": [], "results": [], "error": "old failure"}))
 r = subprocess.run([sys.executable, str(TOOL), "--json", "--max-age-min", "30"], capture_output=True, text=True, env=env_down)
 check("a cached UNREAD result is never reused as the answer", "cached_age_min" not in json.loads(r.stdout))
+
+# prelude-main-ci-cache-green-over-failed-nightly (2026-10-18): the prelude printed "newest main runs green" (cached)
+# while CI Nightly 39103141812 was in progress with Clippy already failed; it then completed red.
+# The incident's cache: a fresh main-ci.json whose newest nightly run is in_progress with no conclusion.
+(D / "rep" / "main-ci.json").write_text(json.dumps({
+    "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "repos": ["o/running"], "error": None,
+    "results": [{"repo": "o/running", "error": None, "stale": False,
+                 "workflows": [{"name": "CI Nightly", "event": "schedule", "created_at": iso(1), "status": "in_progress",
+                                "conclusion": None, "head_sha": "eee", "run_id": 391031418, "scheduled": True,
+                                "partial": False}]}]}))
+CALLS.write_text("")
+ji = run("--repos", "o/running", "--max-age-min", "30")
+check("a cached result holding an in-progress run is not reused (re-read instead)", "cached_age_min" not in ji)
+ired = {r["run_id"]: r for r in ji.get("red", [])}
+check("an in-progress newest run with a failed job is RED (failing, in progress), naming the job",
+      391031418 in ired and ired[391031418].get("in_progress") is True and ired[391031418].get("failed_jobs") == ["Clippy"])
+check("... and an older completed green run of the same workflow does not stand in for it",
+      [w["run_id"] for w in ji["results"][0]["workflows"] if w["name"] == "CI Nightly"] == [391031418])
+running = {r["run_id"]: r for r in ji.get("in_progress", [])}
+check("an in-progress run with no failed job yet (and a queued run) is listed IN PROGRESS, not red",
+      set(running) == {391031419, 391031421} and 391031419 not in ired and 391031421 not in ired)
+check("a queued run whose jobs cannot be read says so, still in progress",
+      running.get(391031421, {}).get("jobs_error") and not running.get(391031419, {}).get("jobs_error"))
+jobcalls = sorted(ln.split("/runs/")[1].split("/")[0] for ln in CALLS.read_text().splitlines() if "/jobs" in ln)
+check("the jobs API is called only for runs not completed, once each",
+      jobcalls == ["391031418", "391031419", "391031421"])
+j2r = run("--repos", "o/running", "--max-age-min", "30")
+check("the fresh in-progress result is not reused from cache on the next tick either", "cached_age_min" not in j2r)
+txt = subprocess.run([sys.executable, str(TOOL), "--repos", "o/running"], capture_output=True, text=True, env=ENV).stdout
+check("text view: the failing in-progress run is RED with its failed job, and nothing says all green",
+      "1 red" in txt and "in progress" in txt and "Clippy" in txt and "391031418" in txt and "all newest" not in txt)
+txt = subprocess.run([sys.executable, str(TOOL), "--repos", "o/runok"], capture_output=True, text=True, env=ENV).stdout
+check("text view: an in-progress run with no failed job reads IN PROGRESS, never green",
+      "1 in progress" in txt and "IN PROGRESS o/runok CI" in txt and "all newest" not in txt)
 
 print()
 if FAILS:

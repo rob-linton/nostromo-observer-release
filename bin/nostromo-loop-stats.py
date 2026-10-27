@@ -6,7 +6,8 @@ Harness v3. /super-tick Step 1d.2 used to ask the model to read ~24 h of decisio
 how much of the fleet's output was harness work rather than product work. This measures it.
 
 It reports, over a window (default 24 h):
-  cadence      ticks (decision rows grouped by gaps > 5 min), rows per tick, dead windows > 45 min
+  cadence      ticks (decision rows grouped by gaps > 5 min), rows per tick, dead windows > 45 min; a window
+               the operator stood the loops down for (loop-events.jsonl) is reported as stood_down instead
   categories   the category mix and the no-op share (action `none`)
   nudges       the same payload sent to the same pane >= 3 times (an ineffective nudge)
   missed hangs a pane whose screen_hash stayed identical for >= 4 ticks with no action and a
@@ -36,6 +37,7 @@ import argparse
 import collections
 import datetime
 import glob
+import importlib.util
 import json
 import os
 import pathlib
@@ -47,6 +49,11 @@ import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 HARNESS_REPO = pathlib.Path(os.environ.get("NOSTROMO_OBSERVER_REPO") or REPO)   # the selftest points it at a fixture
+# The instruments' shared lib, for the one plan-membership test of a PR (lib.plan_owns_pr).
+_s = importlib.util.spec_from_file_location("nostromo_instrument_lib",
+                                            pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py"))
+lib = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(lib)
 TICK_GAP_MIN = 5
 DEAD_WINDOW_MIN = 45
 NUDGE_REPEAT = 3
@@ -126,20 +133,68 @@ def group_ticks(rows):
     return ticks
 
 
-def cadence(ticks, since, now):
+def stood_down_spans(now):
+    """[(from, to)]: each span the loops were stood down, /nostromo-standdown to the next /nostromo-standup (or
+    now, while still down), from loop-events.jsonl, which those two commands append to. Read whole, not
+    windowed: a stand-down that began before the window still covers it."""
+    events = [(parse_ts(r.get("ts")), str(r.get("action") or "")) for r in jsonl(reports_dir() / "loop-events.jsonl")]
+    spans, start = [], None
+    for t, act in sorted((e for e in events if e[0]), key=lambda e: e[0]):
+        if act == "standdown" and start is None:
+            start = t
+        elif act == "standup" and start is not None:
+            spans.append((start, t))
+            start = None
+    if start is not None:
+        spans.append((start, now))
+    return spans
+
+
+def _outside(a, b, spans):
+    """The parts of [a, b] that no span covers."""
+    segs = [(a, b)]
+    for s, e in spans:
+        nxt = []
+        for x, y in segs:
+            if e <= x or s >= y:
+                nxt.append((x, y))
+                continue
+            if s > x:
+                nxt.append((x, s))
+            if e < y:
+                nxt.append((e, y))
+        segs = nxt
+    return segs
+
+
+def cadence(ticks, since, now, spans=()):
     starts = [tk[0][0] for tk in ticks]
-    dead = []
+    dead, stood = [], []
     edges = [since] + starts + [now]
     for a, b in zip(edges, edges[1:]):
         gap = (b - a).total_seconds() / 60
-        if gap > DEAD_WINDOW_MIN:
-            dead.append({"from": a.isoformat(timespec="minutes"), "to": b.isoformat(timespec="minutes"),
-                         "minutes": round(gap)})
+        if gap <= DEAD_WINDOW_MIN:
+            continue
+        segs = _outside(a, b, spans)
+        if segs != [(a, b)]:
+            # An operator stand-down is not an outage (panelwf4abd4d:M3, panelwfdb891c:M6, panelwf9e4967:M6): the
+            # window is reported as stood_down. A part outside every stand-down that is itself over the threshold
+            # stays dead, so loops that never came back after /nostromo-standup still read as an outage.
+            stood.append({"from": a.isoformat(timespec="minutes"), "to": b.isoformat(timespec="minutes"),
+                          "minutes": round(gap),
+                          "stood_down_minutes": round(gap - sum((y - x).total_seconds() / 60 for x, y in segs))})
+        for x, y in segs:
+            m = (y - x).total_seconds() / 60
+            if m > DEAD_WINDOW_MIN:
+                dead.append({"from": x.isoformat(timespec="minutes"), "to": y.isoformat(timespec="minutes"),
+                             "minutes": round(m)})
     sizes = [len(tk) for tk in ticks]
     return {"ticks": len(ticks), "rows": sum(sizes),
             "rows_per_tick": round(sum(sizes) / len(sizes), 1) if sizes else 0,
             "dead_windows": sorted(dead, key=lambda d: -d["minutes"])[:8],
-            "dead_minutes": sum(d["minutes"] for d in dead)}
+            "dead_minutes": sum(d["minutes"] for d in dead),
+            "stood_down_windows": sorted(stood, key=lambda d: -d["minutes"])[:8],
+            "stood_down_minutes": sum(d["stood_down_minutes"] for d in stood)}
 
 
 def pane_name(r):
@@ -324,6 +379,21 @@ def head_of(c, heads):
     return heads.get(int(m.group(1))) if m else None
 
 
+def pr_number(c):
+    """A first-parent commit's PR number: a merge commit's `#N`, else its squash suffix `(#N)`."""
+    m = re.match(r"Merge pull request #(\d+) ", c["subject"]) or re.search(r"\(#(\d+)\)\s*$", c["subject"])
+    return int(m.group(1)) if m else None
+
+
+def execution_slug():
+    """floor-config's `execution_repo` (lowercased), the repo a bare `#N` plan cite names, or ''."""
+    try:
+        cfg = json.loads((reports_dir() / "floor-config.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    return str(cfg.get("execution_repo") or "").lower() if isinstance(cfg, dict) else ""
+
+
 def ref_for(cwd):
     p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--verify", "-q", "origin/main"],
                        capture_output=True, text=True, timeout=20)
@@ -373,16 +443,23 @@ def effort(since, exec_clones):
     by_remote.pop(obs, None)
     if by_remote:
         # The product repo's main also carries other programmes' merges; only this plan's branches are the
-        # fleet's product work (panelwf270701:M2 — counting all of main overstated it ~27x).
+        # fleet's product work (panelwf270701:M2 — counting all of main overstated it ~27x). A merge whose PR
+        # MASTER_PLAN cites is the plan's too, whatever its branch (panelwf8f17e2:M2: 3 counted of 6 plan PRs).
         prefix = plan_branch_prefix()
-        total, fleet, per, attributed = 0, 0, {}, bool(prefix)
+        prefix_rx = re.compile("^" + re.escape(prefix)) if prefix else None
+        exec_slug = execution_slug()
+        total, fleet, per, attributed = 0, 0, {}, bool(prefix) or any(lib.plan_pr_cites())
         for remote, c in sorted(by_remote.items()):
             try:
                 commits = git_log(c, since, ref_for(c))
                 total += len(commits)
                 if attributed:
                     heads = pr_heads(c, since)
-                    n = sum(1 for cm in commits if (head_of(cm, heads) or "").startswith(prefix))
+                    slug = lib.origin_slug(c)
+                    # A bare `#N` cite names the execution repo: floor-config's, else the only product repo.
+                    bare = slug == exec_slug if exec_slug else len(by_remote) == 1
+                    n = sum(1 for cm in commits
+                            if lib.plan_owns_pr(pr_number(cm), head_of(cm, heads), prefix_rx, slug, bare))
                     per[remote] = n
                     fleet += n
             except Exception as exc:  # noqa: BLE001
@@ -410,6 +487,11 @@ def render(doc):
          f"cadence: {c['ticks']} ticks, {c['rows']} rows ({c['rows_per_tick']}/tick), "
          f"{len(c['dead_windows'])} dead window(s) > {DEAD_WINDOW_MIN}m totalling {c['dead_minutes']}m"]
     L += [f"  dead {d['from']} -> {d['to']} ({d['minutes']}m)" for d in c["dead_windows"][:4]]
+    if c["stood_down_windows"]:
+        L.append(f"stood down (operator /nostromo-standdown, not an outage): {len(c['stood_down_windows'])} window(s), "
+                 f"{c['stood_down_minutes']}m left out of the dead total")
+        L += [f"  stood_down {d['from']} -> {d['to']} ({d['minutes']}m, {d['stood_down_minutes']}m stood down)"
+              for d in c["stood_down_windows"][:4]]
     L.append(f"categories: {', '.join(f'{k} {v}' for k, v in cat['mix'].items()) or 'none'} · no-op share {na(cat['noop_share'])}")
     L.append(f"repeated nudges (>= {NUDGE_REPEAT}x same pane+payload): {len(doc['repeated_nudges'])}")
     L += [f"  {n['pane']} x{n['count']} {n['first'][11:]}..{n['last'][11:]}: {n['payload'][:90]}" for n in doc["repeated_nudges"][:4]]
@@ -432,7 +514,7 @@ def render(doc):
         h, pr = ef["harness"], ef["product"]
         L.append("effort: harness " + (f"{h['commits']} commits (panel-driven {h['panel_driven']}, promotion "
                                        f"{h['promotion']}, other {h['other']})" if h else "UNREAD")
-                 + " · product " + (f"{na(pr['commits'])} commits on {pr['branch_prefix'] or '?'}* of "
+                 + " · product " + (f"{na(pr['commits'])} commits on {pr['branch_prefix'] or '?'}* or plan-cited, of "
                                     f"{pr['repo_commits']} on main {pr['by_repo']}" if pr else "UNREAD")
                  + (f" · harness_share {ef['harness_share']}" if ef["harness_share"] is not None else ""))
         L += [f"  note: {n}" for n in ef["notes"]]
@@ -451,7 +533,7 @@ def main() -> int:
     rows = decision_rows(since)
     ticks = group_ticks(rows)
     doc = {"ts": now.isoformat(timespec="seconds"), "hours": a.hours,
-           "cadence": cadence(ticks, since, now), "categories": categories(rows),
+           "cadence": cadence(ticks, since, now, stood_down_spans(now)), "categories": categories(rows),
            "repeated_nudges": repeated_nudges(rows), "missed_hangs": missed_hangs(ticks),
            "escalations": escalations(since), "backlog": backlog(since), "panel": panel(since),
            "floor": floor(since), "narrow": narrow(since, ticks),

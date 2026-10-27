@@ -38,6 +38,15 @@ fi
 #   K3 active never measured, in back-off              -> "429 back-off", not "could not measure"
 #   K4 a 429 stamp 20 min past (poller stopped)        -> restart (non-vacuity)
 #   K5 a reserve in back-off, the active frozen        -> restart
+#   X1 xo-silent row, decision rows resumed            -> one stood_down close with the gap recorded
+#   X2 the next run                                    -> no second close
+#   X3 still silent (no row after the gap began)       -> no close
+#   X4 resumed, but the row was filed < 5 min ago      -> no close yet (escalation-aging refuses it)
+#   X5 resumed by a floor run only                     -> closed, resumed_by floor-run
+#   X6 the row already carries a decision close        -> no guard close
+#   X6b/c an unbacked hand `resolved` close (M6 shape) -> the guard closes it; escalation-aging agrees
+#   X7 escalation-aging reads the X1 row as resolved, the X3 row as open
+#   X8 a critical guard row (auth-stopped) is never closed by this step
 # Exit 0 = all pass, 1 = a check failed.
 set -uo pipefail
 G="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/nostromo-outside-guard.sh"
@@ -223,6 +232,87 @@ au a5 1 0; runa a5
 check A5 a5 absent "auth-stopped"
 au a6 20 0; date +%s > "$F/a6/.outside-guard-last-authswap"; runa a6
 check A6 a6 present "swap to local@x SKIPPED"
+
+# X1-X8 (panelwfe9a99a:M4, panelwf2e97e5:M6, panelwfd58218:M4, panelwf0670d8:M1): an xo-silent outage
+# row is closed by the guard itself once decision rows or floor runs resume, in the stood_down shape
+# escalation-aging honours, with the gap recorded; never while the silence holds, and once per row.
+I10="$(dirname "$G")/nostromo-instrument-escalation-aging.py"
+xo() {  # $1 case dir, $2 min ago the silence began, $3 min ago the row was filed, $4 min ago of the first
+        # resumed row ("" = still silent), $5 where it resumed: dec|floor
+  mkdir -p "$F/$1/instruments"; printf '{"accounts":[]}' > "$F/$1/usage.json"
+  from="$(date -d "-$2 min" --iso-8601=seconds)"
+  printf '{"ts":"%s","pane_id":"x"}\n' "$from" >> "$F/$1/orchestrator-$(date -d "-$2 min" +%Y-%m-%d).jsonl"
+  echo "$from" > "$F/$1/.outside-guard-last-silent"; echo "$from" > "$F/$1/from"
+  printf '{"ts":"%s","pane_id":"ctrl","label":"ctrl","severity":"high","state":"open","id":"outside-guard:xo-silent-%s","reason":"outage: no controller decision row or floor run for 60 min (newest row %s)."}\n' \
+    "$(date -d "-$3 min" --iso-8601=seconds)" "$from" "$from" > "$F/$1/escalations.jsonl"
+  [ -n "$4" ] || return 0
+  to="$(date -d "-$4 min" --iso-8601=seconds)"; echo "$to" > "$F/$1/to"
+  if [ "$5" = floor ]; then
+    printf '{"ts":"%s","close_or_block":"CLEAR"}\n' "$to" > "$F/$1/instruments/floor-history.jsonl"
+  else
+    printf '{"ts":"%s","pane_id":"x"}\n' "$to" >> "$F/$1/orchestrator-$(date -d "-$4 min" +%Y-%m-%d).jsonl"
+  fi
+}
+runx() {
+  NOSTROMO_USAGE_JSON_FILE="$F/$1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/$1" \
+    NOSTROMO_CONTROLLER_PROJECT_DIR="$F/$1/none" bash "$G" --dry-run >/dev/null 2>&1
+  echo $? > "$F/$1/rc"
+}
+closes() {  # $1 case dir: the number of rows that close an xo-silent id
+  c=$(grep -c '"closes": "outside-guard:xo-silent-' "$F/$1/escalations.jsonl" 2>/dev/null); echo "${c:-0}"
+}
+xo x1 130 70 10 dec
+printf '{"ts":"%s","pane_id":"ctrl","label":"ctrl","severity":"critical","state":"open","id":"outside-guard:auth-stopped-2026-10-23T13:07:21.391Z","reason":"outage: 401"}\n' \
+  "$(date -d '-70 min' --iso-8601=seconds)" >> "$F/x1/escalations.jsonl"
+runx x1
+check X1a x1 present "stood down outage row outside-guard:xo-silent-"
+n=$((n+1)); if FROM="$(cat "$F/x1/from")" TO="$(cat "$F/x1/to")" python3 -c '
+import json, os, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+c = [r for r in rows if str(r.get("closes", "")).startswith("outside-guard:xo-silent-")]
+ok = (len(c) == 1 and c[0]["closes"] == "outside-guard:xo-silent-" + os.environ["FROM"]
+      and c[0]["state"] == "stood_down" and c[0]["label"] == "resolution" and c[0]["by"] == "outside-guard"
+      and c[0]["gap_from"] == os.environ["FROM"] and c[0]["gap_to"] == os.environ["TO"]
+      and c[0]["resumed_ts"] == os.environ["TO"] and c[0]["gap_min"] == 120 and c[0]["resumed_by"] == "decision-row"
+      and len(c[0]["close_reason"]) >= 40)
+sys.exit(0 if ok else 1)
+' "$F/x1/escalations.jsonl"; then echo "PASS X1b (one stood_down close, gap 120 min recorded)"; else echo "FAIL X1b (close row missing or wrong)"; fail=1; fi
+runx x1
+n=$((n+1)); c=$(closes x1); if [ "$c" = 1 ]; then echo "PASS X2 (closed once)"; else echo "FAIL X2 ($c closes)"; fail=1; fi
+xo x3 130 70 "" dec; runx x3
+n=$((n+1)); c=$(closes x3); if [ "$c" = 0 ]; then echo "PASS X3 (still silent: not closed)"; else echo "FAIL X3 ($c closes)"; fail=1; fi
+xo x4 70 2 1 dec; runx x4
+n=$((n+1)); c=$(closes x4); if [ "$c" = 0 ]; then echo "PASS X4 (filed < 5 min ago: not closed yet)"; else echo "FAIL X4 ($c closes)"; fail=1; fi
+xo x5 130 70 10 floor; runx x5
+n=$((n+1)); if grep -q '"resumed_by": "floor-run"' "$F/x5/escalations.jsonl" 2>/dev/null && [ "$(closes x5)" = 1 ]; then echo "PASS X5 (resumed by a floor run: closed)"; else echo "FAIL X5 ($(closes x5) closes)"; fail=1; fi
+xo x6 130 70 10 dec
+printf '{"ts":"%s","label":"resolution","closes":"outside-guard:xo-silent-%s","state":"stood_down","close_reason":"the XO recorded this outage by hand with its cause from the journal"}\n' \
+  "$(date -d '-5 min' --iso-8601=seconds)" "$(cat "$F/x6/from")" >> "$F/x6/escalations.jsonl"
+runx x6
+n=$((n+1)); c=$(grep -c '"by": "outside-guard"' "$F/x6/escalations.jsonl"); if [ "$c" = 0 ]; then echo "PASS X6 (an existing stood_down close is left alone)"; else echo "FAIL X6 ($c guard closes)"; fail=1; fi
+# X6b/c (panelwf2e97e5:M6, live 2026-10-05): a hand `resolved` close with no backing artifact is refused by
+# escalation-aging (resolved-unbacked), so the row stayed overdue. The guard still closes it.
+xo x6b 130 70 10 dec
+printf '{"ts":"%s","label":"resolution","closes":"outside-guard:xo-silent-%s","state":"resolved","close_reason":"Cause from data: power loss; the previous boot journal ends mid-stream."}\n' \
+  "$(date -d '-5 min' --iso-8601=seconds)" "$(cat "$F/x6b/from")" >> "$F/x6b/escalations.jsonl"
+runx x6b
+n=$((n+1)); c=$(grep -c '"by": "outside-guard"' "$F/x6b/escalations.jsonl"); if [ "$c" = 1 ]; then echo "PASS X6b (an unbacked resolved close does not stop the guard close)"; else echo "FAIL X6b ($c guard closes)"; fail=1; fi
+aged() {  # $1 escalations file: the rows escalation-aging reports open past a 0.5 h high threshold
+  # (close_with names each by its id; the guard's rows all carry label "ctrl")
+  NOSTROMO_ESCALATION_AGE_H=1 python3 -c '
+import importlib.util, pathlib, sys
+s = importlib.util.spec_from_file_location("i10", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+print(" ".join(f.get("close_with", "") for f in m.analyze(pathlib.Path(sys.argv[2])).get("findings", [])))
+' "$I10" "$1" 2>&1
+}
+n=$((n+1)); a1="$(aged "$F/x1/escalations.jsonl")"; a3="$(aged "$F/x3/escalations.jsonl")"
+case "$a1" in *xo-silent*) x7=open ;; *) x7=resolved ;; esac
+case "$a3" in *outside-guard:xo-silent-*) x7n=open ;; *) x7n=resolved ;; esac
+if [ "$x7" = resolved ] && [ "$x7n" = open ]; then echo "PASS X7 (escalation-aging: X1 row resolved, X3 row still open)"
+else echo "FAIL X7 (escalation-aging: X1 $x7 [$a1], X3 $x7n [$a3])"; fail=1; fi
+n=$((n+1)); a6="$(aged "$F/x6b/escalations.jsonl")"
+case "$a6" in *xo-silent*) echo "FAIL X6c (escalation-aging: X6b row still open [$a6])"; fail=1 ;; *) echo "PASS X6c (escalation-aging: X6b row resolved)" ;; esac
+n=$((n+1)); if grep -q '"closes": "outside-guard:auth-stopped' "$F/x1/escalations.jsonl"; then echo "FAIL X8 (critical auth-stopped row closed)"; fail=1; else echo "PASS X8 (critical auth-stopped row left open)"; fi
 
 echo "selftest: $([ $fail = 0 ] && echo PASS || echo FAIL) ($n checks)"
 exit $fail

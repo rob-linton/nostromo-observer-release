@@ -333,6 +333,93 @@ def od_verified(text: str, names=None, require=None) -> tuple:
     return False, f"cites {', '.join(ods)}, but " + "; ".join(why)
 
 
+# Which PRs are THIS plan's. Lanes' branch names drift, so a branch regex alone missed the plan's own PRs:
+# #9289 on PR/l6-lake-coi-row-9241 under `^PR/secfix-` (panelwfd58218:M0, panelwf813d7b:M7), #10572 on
+# PR/s2.5-source-map-js-1-2-2 (panelwfbd15fd:M5), #10694 on PR/dod2-npm-ls-braces-literal (panelwf3ad3a2:M7),
+# and loop-stats' product count (panelwf8f17e2:M2). A PR also belongs to the plan when MASTER_PLAN cites its
+# number in a PR anchor. The anchors are check-plan-stage-ledger.py's own regexes (PR_RE, FOREIGN_PR_RE),
+# loaded from that file, so the ledger check and these gates cannot read the plan's PR anchors differently;
+# _PR_LIST_RE adds the rest of a list anchor, `(PR: #10082, #10083)`. A bare `#N` elsewhere on a step line
+# is NOT a cite: the live plan's step lines also name alerts, issues and peer PRs ("from peer #10223",
+# "#10534 ... outside this plan"), and admitting those let a peer PR back a close.
+_PR_LIST_RE = re.compile(r"PR:\s*(#\d+(?:\s*(?:,|&|\band\b)\s*#\d+)+)")
+_LEDGER = None
+_CITES: dict = {}
+
+
+def _ledger():
+    """check-plan-stage-ledger.py as a module, or None (warned once on stderr) when it cannot load."""
+    global _LEDGER
+    if _LEDGER is None:
+        try:
+            import importlib.util
+            p = pathlib.Path(__file__).resolve().with_name("check-plan-stage-ledger.py")
+            spec = importlib.util.spec_from_file_location("nostromo_stage_ledger", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _LEDGER = mod
+        except Exception as exc:  # noqa: BLE001
+            _LEDGER = False
+            print(f"    WARN: cannot load check-plan-stage-ledger.py ({exc}): plan PR cites not read",
+                  file=sys.stderr)
+    return _LEDGER or None
+
+
+def plan_pr_cites() -> tuple:
+    """-> (bare, foreign): the PR numbers MASTER_PLAN cites in a PR anchor. `bare` = {N} from `PR: #N` (or
+    `(PR: #N`, or each `#N` of a list `PR: #N, #M`) anywhere in the plan; a bare cite names the plan's
+    execution repo, as in the ledger check. `foreign` = {(owner/repo lowercased, N)} from `PR: owner/repo#N`.
+    A missing plan or parser reads as no cites, so the branch arm alone decides (the prior behaviour)."""
+    plan = master_plan_path()
+    try:
+        st = plan.stat()
+        key = (str(plan), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return frozenset(), frozenset()
+    if key not in _CITES:
+        led = _ledger()
+        try:
+            text = plan.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        bare, foreign = set(), set()
+        if led is not None and text:
+            bare |= {int(n) for n in led.PR_RE.findall(text)}
+            bare |= {int(n) for lst in _PR_LIST_RE.findall(text) for n in re.findall(r"#(\d+)", lst)}
+            foreign |= {(s.lower(), int(n)) for s, n in led.FOREIGN_PR_RE.findall(text)}
+        _CITES[key] = (frozenset(bare), frozenset(foreign))
+    return _CITES[key]
+
+
+def plan_cites_pr(number, repo_slug: str = "", bare: bool = True) -> bool:
+    """True when MASTER_PLAN cites PR `number` of `repo_slug`. `bare` says `repo_slug` is the plan's
+    execution repo, which a bare `#N` cite names; an `owner/repo#N` cite matches only that repo."""
+    try:
+        n = int(number)
+    except (TypeError, ValueError):
+        return False
+    b, f = plan_pr_cites()
+    return (bare and n in b) or (bool(repo_slug) and (str(repo_slug).lower(), n) in f)
+
+
+def plan_owns_pr(number, head, include_rx, repo_slug: str = "", bare: bool = True) -> bool:
+    """The ONE plan-membership test for a PR: its branch matches the plan's allowlist (`include_rx`, a
+    compiled regex or None) OR MASTER_PLAN cites it ([plan_cites_pr]). A None allowlist matches nothing
+    here; what an unset allowlist means (no scoping, or no attribution) stays the caller's rule."""
+    if include_rx is not None and include_rx.search(str(head or "")):
+        return True
+    return plan_cites_pr(number, repo_slug, bare)
+
+
+def origin_slug(repo) -> str:
+    """`owner/name` (lowercased) of a clone's origin, by the ledger check's own parse, or ''."""
+    led = _ledger()
+    try:
+        return (led.origin_slug(str(repo)) or "") if led is not None else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 

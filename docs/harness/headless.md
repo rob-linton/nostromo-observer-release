@@ -11,8 +11,8 @@ Bus.md). Effort, model and the opening turn: `nostromo-stack` skill, Effort.md.
 - **A headless worker that ends its turn to wait for background work hangs.** It will not be re-invoked
   when a `run_in_background` task, a build, a Workflow or a Monitor finishes. Tell: `idle`, a dirty tree,
   and a transcript ending on "waiting for the build" while its `cargo` or `rustc` is still alive. The fix
-  goes in the brief: block within the turn (run the job in the foreground under
-  `flock /tmp/nostromo-cargo.lock`, or poll its result file in a bounded loop) and act in the same turn;
+  goes in the brief: block within the turn (run the job in the foreground under the cargo lock, or poll
+  its result file in a bounded loop) and act in the same turn;
   if a background job is slow, abandon it and carry on with what you have.
 - **A running `Monitor` holds back `CronCreate` wakes in a headless session until it ends.** A crew
   session that relies on a scheduled wake must not leave a long `Monitor` open; bound it, or stop it before

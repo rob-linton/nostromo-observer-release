@@ -177,6 +177,32 @@ txt = subprocess.run([sys.executable, "-B", str(TOOL), "--hours", "6", "--exec-c
 check("the text view carries the share and the missed hang",
       "harness_share 0.45" in txt and "w2 10 ticks as busy_progressing" in txt)
 check("loop-stats.json is written", (R / "loop-stats.json").is_file())
+# F2 (panelwf8f17e2:M2): plan PRs on off-prefix branches. The plan cites #105 as `(PR: #105)`, #106/#107 as a
+# list anchor, #109 as `PR: <this repo>#109` and #108 only for ANOTHER repo, and merely mentions peer #110 on a
+# step line; all six are on PR/cbr- branches.
+PLAN2 = D / "plan2.md"
+PLAN2.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\nLanes push PR/acp1- branches.\nL6 resumed the old fix (PR: #105).\n"
+                 "- [x] [S2.1] ✅ merged (PR: #106, #107)\n- [x] [S2.2] ✅ docs (PR: other/repo#108)\n"
+                 "- [x] [S2.3] ✅ (PR: example.invalid/sd#109)\n"
+                 "- [x] [S2.4] ✅ alert #12 in tests from peer #110 (artifact: /tmp/x)\n")
+rc, j6 = stats("--exec-clone", str(product), env=dict(ENV, NOSTROMO_MASTER_PLAN=str(PLAN2)))
+check("F2: a merge whose PR the plan cites counts as product even off the PR/acp1- prefix (6 + #105-#107 + #109; "
+      "#108 is cited for another repo only; peer #110 is only mentioned on a step line)",
+      j6["effort"]["product"]["commits"] == 10)
+# F4 (panelwf4abd4d:M3, panelwfdb891c:M6, panelwf9e4967:M6): an operator stand-down is not an outage. Spans:
+# 370..355 min ago (overlaps the leading 60-min edge, leaving 55 min still dead), 250..170 (covers the 90-min hole)
+# and 85..now (still stood down: covers the trailing 90 min).
+jl(R / "loop-events.jsonl", [{"ts": ago(370), "action": "standdown", "by": "operator"},
+                             {"ts": ago(355), "action": "standup", "by": "operator"},
+                             {"ts": ago(250), "action": "standdown", "by": "operator"},
+                             {"ts": ago(170), "action": "standup", "by": "operator"},
+                             {"ts": ago(85), "action": "standdown", "by": "operator"}])
+rc, j7 = stats("--no-git")
+c7 = j7["cadence"]
+check("F4: windows overlapping a stand-down are reported as stood_down, apart from dead windows",
+      sorted(d["minutes"] for d in c7.get("stood_down_windows", [])) == [60, 90, 90])
+check("F4: only the 55 min of the leading edge outside any stand-down stays dead, and dead_minutes leaves the rest out",
+      [d["minutes"] for d in c7["dead_windows"]] == [55] and c7["dead_minutes"] == 55)
 E = D / "empty"
 E.mkdir()
 rc, j3 = stats("--no-git", env=dict(ENV, NOSTROMO_REPORTS_DIR=str(E), NOSTROMO_INSTRUMENTS_DIR=str(E)))
