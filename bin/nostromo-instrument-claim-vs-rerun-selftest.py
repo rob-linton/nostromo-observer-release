@@ -477,6 +477,42 @@ finally:
     else:
         _os.environ["NOSTROMO_I7_TITLE_CITE"] = _old
 
+# 16b. F2 (panelwf813d7b:M7, panelwfbd15fd:M5, panelwf3ad3a2:M7): this plan's own PRs merged on branches
+#      `^PR/secfix-` misses (#9289 PR/l6-lake-coi-row-9241, #10572 PR/s2.5-source-map-js-1-2-2). A PR the plan
+#      cites in a PR anchor (`(PR: #N)`, or a list `(PR: #N, #M)`) is this plan's; a cite for ANOTHER repo admits
+#      nothing here, and a peer PR a step line merely mentions (`from peer #10223`) is not a cite.
+_f2plan = pathlib.Path(tempfile.mkdtemp(prefix="cvr-f2-")) / "MASTER_PLAN.md"
+_f2plan.write_text("# plan\n- [x] [S9.1] Resume #9289 ✅ (PR: #9289)\n- [x] [S2.5] drop the hold pin ✅ (PR: #10572)\n"
+                   "- [x] [S3.4] two halves ✅ (PR: #10082, #10083)\n- [x] [S8.4] docs ✅ (PR: other/repo#10694)\n"
+                   "- [x] [S3.6] #409 in tests from peer #10223 ✅ (artifact: /tmp/x)\n")
+_f2 = [_pr(9289, "PR/l6-lake-coi-row-9241", "fix: zero-leak #9241"),
+       _pr(10223, "PR/peer-iceberg-tests", "peer tests"),   # a step line names it as PEER work: not a cite
+       _pr(10572, "PR/s2.5-source-map-js-1-2-2", "deps: source-map-js 1.2.2"),
+       _pr(10083, "PR/second-half", "fix: second half"),
+       _pr(10694, "PR/dod2-npm-ls-braces-literal", "docs(security): DoD-2"),
+       _pr(10014, "PR/secfix-L6-s3.2-log-injection", "fix: log injection"),
+       _pr(9999, "PR/peer-programme", "peer work")]
+_oldp, _oldt = _os.environ.get("NOSTROMO_MASTER_PLAN"), _os.environ.get("NOSTROMO_I7_TITLE_CITE")
+_os.environ["NOSTROMO_MASTER_PLAN"] = str(_f2plan)
+_os.environ["NOSTROMO_I7_TITLE_CITE"] = ""
+try:
+    _cl, _ = m._pr_claims_from(_f2, _now, 24, include_rx=_re2.compile("^PR/secfix-", _re2.I),
+                               repo_slug="ExampleOrg/sampleproject")
+    check("F2 a PR the plan cites is admitted off the branch allowlist; the allowlist arm still holds",
+          sorted(c["label"] for c in _cl), ["PR #10014", "PR #10083", "PR #10572", "PR #9289"])
+    _cl, _ = m._pr_claims_from([_pr(10694, "PR/dod2-npm-ls-braces-literal", "docs")], _now, 24,
+                               include_rx=_re2.compile("^PR/x-", _re2.I), repo_tag="repo", repo_slug="other/repo")
+    check("F2 an `owner/repo#N` cite admits that repo's PR", [c["label"] for c in _cl], ["PR repo#10694"])
+    _cl, _ = m._pr_claims_from([_pr(9289, "PR/l6-lake-coi-row-9241", "x")], _now, 24,
+                               include_rx=_re2.compile("^PR/x-", _re2.I), repo_tag="repo", repo_slug="other/repo")
+    check("F2 a bare cite names the execution repo only, never an also-audit repo", _cl, [])
+finally:
+    for _k, _v in (("NOSTROMO_MASTER_PLAN", _oldp), ("NOSTROMO_I7_TITLE_CITE", _oldt)):
+        if _v is None:
+            _os.environ.pop(_k, None)
+        else:
+            _os.environ[_k] = _v
+
 # 17. "passes" as a NOUN is not a verdict (ExampleOrg-deployment#157, 2026-09-24): a worklog PR saying
 #     "Earlier passes ran at b747204" became a blocking test claim. A verb use still counts.
 _cl, _ = m._pr_claims_from([_mk(9157, "Anchor rule: re-read at base aaacd84. Earlier passes ran at b747204 and 27f840d.")],

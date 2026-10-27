@@ -392,8 +392,11 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
     if not isinstance(open_prs, list):
         open_prs = []
     if _binc:
-        open_prs = [p for p in open_prs if isinstance(p, dict)
-                    and p.get("headRefName") and _binc.search(p["headRefName"])]
+        # A PR MASTER_PLAN cites as `owner/repo#N` for this repo is the plan's whatever its branch
+        # (panelwfd58218:M0); a bare `#N` names the execution repo, not this one.
+        _slug = lib.origin_slug(repo_dir)
+        open_prs = [p for p in open_prs if isinstance(p, dict) and p.get("headRefName")
+                    and lib.plan_owns_pr(p.get("number"), p["headRefName"], _binc, _slug, bare=False)]
     if not gh_ok:
         return ([{"kind": "extra_repo_unavailable", "repo": tag,
                   "detail": f"gh unusable in {repo_dir} ({gh_note[:48]}) — {len(branches)} branches unresolved, DEGRADED"}],
@@ -540,23 +543,28 @@ def main() -> None:
             gh_ok, gh_note = False, "gh returned a non-list payload"
         open_prs = []
 
+    audit_slug = lib.origin_slug(audit_dir) if audit_dir != root else ""
     if audit_dir != root and exec_include is not None and open_prs:
         # A SHARED execution repo carries peer programmes' open PRs under the same author
         # (PR/ice-l1-... #7916 was reported as this plan's stale green PR). Scope open PRs by
-        # the same allowlist as the dangling-branch check (panelwf0139:C5).
+        # the same allowlist as the dangling-branch check (panelwf0139:C5). A PR MASTER_PLAN
+        # cites is this plan's whatever its branch: #9289 sat open on PR/l6-lake-coi-row-9241
+        # while this gate said '0 open PRs' (panelwfd58218:M0).
         open_prs = [
             p for p in open_prs
             if isinstance(p, dict) and isinstance(p.get("headRefName"), str)
-            and exec_include.search(p["headRefName"])
+            and lib.plan_owns_pr(p.get("number"), p["headRefName"], exec_include, audit_slug)
         ]
 
     if plan_since and open_prs:
         # Only the CURRENT plan's PRs count. A shared fleet account carries prior programs'
         # long-open PRs (milcis/classification/adh…); those are not this plan's unmerged work.
-        # createdAt is ISO-8601, so a lexical compare is a date compare.
+        # createdAt is ISO-8601, so a lexical compare is a date compare. A PR the plan cites is
+        # its own even when an earlier plan opened it (#9289, resumed by this plan).
         open_prs = [
             p for p in open_prs
-            if isinstance(p, dict) and str(p.get("createdAt", "")) >= plan_since
+            if isinstance(p, dict) and (str(p.get("createdAt", "")) >= plan_since
+                                        or lib.plan_cites_pr(p.get("number"), audit_slug))
         ]
 
     findings = []

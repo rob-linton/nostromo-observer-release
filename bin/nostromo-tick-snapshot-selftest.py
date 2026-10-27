@@ -325,6 +325,52 @@ check("files two lanes change in their worktrees are an overlap", j8["overlaps"]
 check("a lane with no worktree in its transcript falls back to the clone root and says so",
       w["m3"].get("tree") == "/src/m3" and w["m3"].get("tree_source") == "clone_root" and w["m3"].get("tree_why"))
 
+# panelwf08dafe:C0 (also panelwf77643d:C0, panelwf776bdc:C0, panelwf4941ca:C7): build-lock.sh re-queues every POLL=5 s
+# with a fresh `flock -w 5` child, so a waiter dated from the /proc/locks pid always read age_min 0.0 while its lane had
+# waited 20+ min. A waiter (and a holder) is dated from the nearest build-lock.sh wrapper above that pid; a bare flock,
+# or a shell that only MENTIONS build-lock.sh in its -c text, keeps the pid's own age.
+R6 = D / "rep6"
+R6.mkdir()
+BL = ["bash", "/src/z1/scripts/build-lock.sh", "env", "CARGO_BUILD_JOBS=2", "cargo", "test"]
+f6 = {"panes": [pane("u1", "z1", "/src/z1"), pane("u2", "z2", "/src/z2"), pane("u3", "z3", "/src/z3"),
+                pane("u4", "z4", "/src/z4", headless=False, headless_state=None)],
+      "slots": [], "screens": {"u4": SPIN},
+      "lock_inodes": {LK: 4242, LK + ".slot1": 5001, LK + ".slot2": 5002},
+      "locks_text": ("1: FLOCK  ADVISORY  WRITE 620 00:1f:5001 0 EOF\n"          # z2's wrapper holds slot 1
+                     "2: -> FLOCK  ADVISORY  WRITE 610 00:1f:5001 0 EOF\n"       # z1 queued 25 min, child 2 s old
+                     "3: -> FLOCK  ADVISORY  WRITE 640 00:1f:5001 0 EOF\n"       # z4 (pty) queued 20 min
+                     "4: -> FLOCK  ADVISORY  WRITE 630 00:1f:4242 0 EOF\n"),     # z3: a bare flock, 3 min
+      "procs": {"610": {"cwd": "/var/tmp/wt-z1", "ppid": 600, "age_s": 2, "cmdline": ["flock", "-w", "5", "6"]},
+                "600": {"cwd": "/var/tmp/wt-z1", "ppid": 590, "age_s": 1500, "cmdline": BL},
+                "590": {"cwd": "/src/z1", "ppid": 1, "age_s": 9000,
+                        "cmdline": ["/bin/zsh", "-c", "scripts/build-lock.sh cargo test"]},
+                "620": {"cwd": "/src/z2", "ppid": 615, "age_s": 1, "cmdline": ["flock", "-n", "6"]},
+                "615": {"cwd": "/src/z2", "ppid": 1, "age_s": 1800,
+                        "cmdline": ["/usr/bin/bash", "scripts/build-lock.sh", "--each", "cargo build"]},
+                "640": {"cwd": "/src/z4", "ppid": 635, "age_s": 4, "cmdline": ["flock", "-w", "5", "6"]},
+                "635": {"cwd": "/src/z4", "ppid": 1, "age_s": 1200, "cmdline": BL},
+                "630": {"cwd": "/src/z3", "ppid": 625, "age_s": 180,
+                        "cmdline": ["flock", "/tmp/nostromo-cargo.lock", "cargo", "test"]},
+                "625": {"cwd": "/src/z3", "ppid": 1, "age_s": 7200,
+                        "cmdline": ["/bin/zsh", "-c", "flock /tmp/nostromo-cargo.lock cargo test # not build-lock.sh"]}},
+      "git": {}}
+fx6 = D / "fx6.json"
+fx6.write_text(json.dumps(f6))
+r6 = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx6), "--min-sample-s", "0"], capture_output=True,
+                    text=True, env=dict(ENV, NOSTROMO_REPORTS_DIR=str(R6)))
+j9 = json.loads(r6.stdout)
+z = {x["label"]: x for x in j9["panes"]}
+check("a build-lock.sh waiter is dated from its wrapper (25 min), not its 2 s flock child",
+      z["z1"]["lock"] == {"role": "waiter", "age_min": 25.0})
+check("... and its lane, an open headless turn, grades queued_on_lock with the real wait in the why",
+      z["z1"]["suggested"]["category"] == "queued_on_lock" and "25.0 min" in z["z1"]["suggested"]["why"])
+check("a build-lock.sh slot holder is dated from its wrapper too",
+      z["z2"]["lock"] == {"role": "holder", "age_min": 30.0, "slot": "slot1"})
+check("a bare flock under a shell that only mentions build-lock.sh keeps its own age",
+      z["z3"]["lock"] == {"role": "waiter", "age_min": 3.0})
+check("a pty lane whose spinner turn waits on the lock grades queued_on_lock, not busy_progressing",
+      z["z4"]["lock"] == {"role": "waiter", "age_min": 20.0} and z["z4"]["suggested"]["category"] == "queued_on_lock")
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")

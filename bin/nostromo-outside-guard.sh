@@ -450,4 +450,93 @@ print(json.dumps({"ts": ts, "pane_id": "ctrl", "label": "ctrl", "severity": "hig
 ' >> "$ESC" 2>/dev/null
     fi ;;
 esac
+
+# 5. Close a silent-controller row once the controller is back (panelwfe9a99a:M4, panelwf2e97e5:M6,
+# panelwfd58218:M4, panelwf0670d8:M1). Step 4 opened xo-silent rows and nothing closed them, so the
+# escalation-aging gate kept every past outage as an overdue open row long after the XO returned.
+# The condition is mechanical: the row's id names the newest row before the silence, and the outage
+# is over once a decision row or floor run is stamped after it. The close is the shape
+# bin/nostromo-escalation-close.py writes, state stood_down (the condition cleared; no code fixed it,
+# so a `resolved` close would need a backing artifact the guard cannot cite), with the gap as fields:
+# gap_from, gap_to (= resumed_ts, the first resumed row), gap_min, resumed_by. Never while the silence
+# holds; never under 6 min after filing (escalation-aging refuses a decision close under 5); once per
+# row, and not after a decision close (stood_down / superseded / operator_gated) someone else wrote. A
+# hand `resolved` close does not stop it: unbacked, escalation-aging refuses it (resolved-unbacked;
+# the 2026-10-04 power-loss row of panelwf2e97e5:M6 stayed overdue that way). The critical guard rows
+# (auth-stopped, resume-failed) are left open: escalation-aging honours no stand-down of a critical,
+# so they close by a backed resolve or a named supersede (panel266a:C0).
+ESC="${NOSTROMO_GUARD_ESCALATIONS:-$STATE_DIR/escalations.jsonl}"
+back="$(ESC="$ESC" DEC_DIR="$DEC_DIR" python3 -c '
+import datetime, glob, json, os
+P = "outside-guard:xo-silent-"
+esc, d = os.environ["ESC"], os.environ["DEC_DIR"]
+def ts(s):
+    try:
+        t = datetime.datetime.fromisoformat(str(s))
+    except Exception:
+        return None
+    return t if t.tzinfo else t.astimezone()
+rows = []
+try:
+    for l in open(esc, errors="ignore"):
+        try:
+            r = json.loads(l)
+        except Exception:
+            continue
+        if isinstance(r, dict):
+            rows.append(r)
+except OSError:
+    raise SystemExit
+closed, opened = set(), {}
+for r in rows:
+    c = str(r.get("closes") or "").strip()
+    if not c and str(r.get("reason") or "").startswith("resolved:"):
+        c = str(r.get("reason"))[len("resolved:"):].strip()
+    if c:
+        if r.get("by") == "outside-guard" or str(r.get("state") or "") in ("stood_down", "superseded", "operator_gated"):
+            closed.add(c)
+    elif str(r.get("id") or "").startswith(P) and r.get("state") == "open":
+        opened.setdefault(str(r["id"]), r)
+now = datetime.datetime.now().astimezone().replace(microsecond=0)
+todo = []
+for i, r in opened.items():
+    frm, filed = ts(i[len(P):]) if "T" in i[len(P):] else None, ts(r.get("ts"))
+    if i in closed or frm is None or filed is None or (now - filed).total_seconds() < 360:
+        continue
+    todo.append((i, frm))
+if not todo:
+    raise SystemExit
+day = (min(f for _, f in todo) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+seen = []
+srcs = [(f, "decision-row") for f in sorted(glob.glob(os.path.join(d, "orchestrator-*.jsonl")))
+        if os.path.basename(f)[len("orchestrator-"):] >= day]
+for f, kind in srcs + [(os.path.join(d, "instruments", "floor-history.jsonl"), "floor-run")]:
+    try:
+        for l in open(f, errors="ignore"):
+            try:
+                t = ts(json.loads(l)["ts"])
+            except Exception:
+                continue
+            if t is not None:
+                seen.append((t, kind))
+    except OSError:
+        continue
+with open(esc, "a") as fh:
+    for i, frm in todo:
+        after = [s for s in seen if s[0] > frm]
+        if not after:
+            continue    # still silent: the condition that opened the row holds
+        to, kind = min(after, key=lambda s: s[0])
+        gap = (to - frm).total_seconds() / 60
+        stamp = now.isoformat()
+        fh.write(json.dumps({"ts": stamp, "label": "resolution", "reason": "resolved:" + i, "closes": i,
+          "state": "stood_down", "by": "outside-guard", "closed_at": stamp, "closes_n": 1,
+          "close_reason": "stood down by the outside guard: the controller is back, so this outage no longer holds. "
+            "Silent %.0f min, from %s to the first %s at %s. The cause belongs in the record from the journal." % (
+            gap, frm.isoformat(), kind.replace("-", " "), to.isoformat()),
+          "gap_from": frm.isoformat(), "gap_to": to.isoformat(), "gap_min": round(gap),
+          "resumed_ts": to.isoformat(), "resumed_by": kind}) + "\n")
+        print("BACK after %.0f min silent (%s to %s, %s); stood down outage row %s" % (gap, frm.isoformat(), to.isoformat(), kind, i))
+' 2>/dev/null)"
+[ -n "$back" ] && printf '%s\n' "$back" | while IFS= read -r l; do log "controller: $l"; done
 exit 0

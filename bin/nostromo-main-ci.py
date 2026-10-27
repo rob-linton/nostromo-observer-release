@@ -13,6 +13,9 @@ script. The rules it encodes, each from a real miss:
   * a repo whose newest scheduled run is more than 48 h old reads STALE, never green;
   * a red newest run (failure / timed_out / startup_failure) that no escalation names by run id is
     listed as UNFILED so the tick files it (id `tick-main-ci-<runid>`);
+  * a newest run still in progress is never green: its jobs are read (runs/{id}/jobs, only for such runs), one
+    with a job already failed is RED "failing (in progress)", one without is IN PROGRESS, and a cached result
+    holding one is never reused (prelude-main-ci-cache-green-over-failed-nightly);
   * a runs query that FAILS is a hole, never "no runs": the workflow is listed UNREAD, a repo none of
     whose runs could be read is UNREAD, and a result with any hole is never cached.
 Results are cached in reports/orchestrator/main-ci.json; --max-age-min reuses a fresh cache (the
@@ -78,6 +81,22 @@ def slot_repos():
     return sorted(repos)
 
 
+def running(w):
+    """The run has not completed (queued, in_progress, waiting...): it has no conclusion yet, so it is never green."""
+    return (w.get("status") or "completed") != "completed"
+
+
+def failed_jobs(repo, run_id):
+    """(names of the jobs already failed, error) for a run still in progress. Only such runs are asked, so a tick
+    spends one jobs call per running workflow (prelude-main-ci-cache-green-over-failed-nightly: CI Nightly
+    39103141812 read green while Clippy had already failed)."""
+    try:
+        jobs = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs") or []
+    except Exception as exc:  # noqa: BLE001
+        return [], f"jobs UNREAD: {exc}"[:160]
+    return [j.get("name") for j in jobs if (j.get("conclusion") or "") in RED], None
+
+
 def read_repo(repo):
     out = {"repo": repo, "workflows": [], "error": None, "stale": False}
     try:
@@ -107,10 +126,13 @@ def read_repo(repo):
             unread_wf.append({"name": wf.get("name"), "errors": errs})
         if best is None:
             continue
-        out["workflows"].append({"name": wf.get("name"), "event": best.get("event"), "created_at": best.get("created_at"),
-                                 "status": best.get("status"), "conclusion": best.get("conclusion"),
-                                 "head_sha": (best.get("head_sha") or "")[:9], "run_id": best.get("id"),
-                                 "scheduled": had_sched, "partial": bool(errs)})
+        w = {"name": wf.get("name"), "event": best.get("event"), "created_at": best.get("created_at"),
+             "status": best.get("status"), "conclusion": best.get("conclusion"),
+             "head_sha": (best.get("head_sha") or "")[:9], "run_id": best.get("id"),
+             "scheduled": had_sched, "partial": bool(errs)}
+        if running(w):
+            w["failed_jobs"], w["jobs_error"] = failed_jobs(repo, best.get("id"))
+        out["workflows"].append(w)
     if unread_wf:
         out["unread_workflows"] = unread_wf
         if wfs and not out["workflows"] and len(unread_wf) == len(wfs):
@@ -144,8 +166,11 @@ def main() -> int:
         try:
             c = json.loads(cache.read_text())
             age = (now() - datetime.datetime.fromisoformat(c["ts"])).total_seconds() / 60
-            # A cached read that saw no repo (broker down, gh failing) is never reused as an answer.
+            # A cached read that saw no repo (broker down, gh failing) is never reused as an answer, and nor is one
+            # holding a run still in progress: its verdict was unknown when read (an in-progress nightly was reused
+            # as green for 30 min, prelude-main-ci-cache-green-over-failed-nightly).
             if age <= a.max_age_min and c.get("repos") and not c.get("error") \
+                    and not any(running(w) for res in c.get("results") or [] for w in res.get("workflows") or []) \
                     and (not a.repos or sorted(a.repos.split(",")) == c.get("repos")):
                 doc = c
                 doc["cached_age_min"] = round(age, 1)
@@ -172,7 +197,7 @@ def main() -> int:
         except OSError:
             pass
     filed = filed_run_ids()
-    red, unread = [], []
+    red, unread, in_progress = [], [], []
     for res in doc["results"]:
         if res.get("error") or res.get("stale"):
             unread.append(f"{res['repo']}: {res.get('error') or 'STALE (newest scheduled main run ' + str(res.get('newest_scheduled_age_h')) + ' h old)'}")
@@ -181,11 +206,15 @@ def main() -> int:
             unread.append(f"{res['repo']}: UNREAD runs for {len(res['unread_workflows'])} workflow(s) ({names}): "
                           f"{res['unread_workflows'][0]['errors'][0]}")
         for w in res["workflows"]:
-            if (w.get("conclusion") or "") in RED:
-                red.append({**w, "repo": res["repo"], "filed": str(w.get("run_id")) in filed})
+            # A run still in progress with a job already failed is red now (it will not complete green); one with no
+            # failed job yet is IN PROGRESS, never green.
+            if (w.get("conclusion") or "") in RED or (running(w) and w.get("failed_jobs")):
+                red.append({**w, "repo": res["repo"], "filed": str(w.get("run_id")) in filed, "in_progress": running(w)})
+            elif running(w):
+                in_progress.append({**w, "repo": res["repo"]})
     if doc.get("error"):
         unread.insert(0, f"ALL: {doc['error']}")
-    doc["red"], doc["unread"] = red, unread
+    doc["red"], doc["unread"], doc["in_progress"] = red, unread, in_progress
     if a.json:
         print(json.dumps(doc))
         return 0
@@ -193,11 +222,18 @@ def main() -> int:
     if doc.get("error"):
         print(hdr + f"UNREAD — {doc['error']}")
         return 0
-    print(hdr + (f"{len(red)} red" if red else "no red among the runs read" if unread else "all newest main runs green")
+    print(hdr + (f"{len(red)} red" if red else "no red among the runs read" if unread or in_progress
+                 else "all newest main runs green")
+          + (f", {len(in_progress)} in progress (not green yet)" if in_progress else "")
           + (f", {len(unread)} UNREAD/stale (not green)" if unread else ""))
     for r in red:
-        print(f"  RED {r['repo']} {r['name']} {r['event']} {r['created_at'][:16]} {r['conclusion']} run {r['run_id']}"
+        verdict = (f"failing (in progress; failed: {', '.join(map(str, r['failed_jobs'][:4]))})" if r.get("in_progress")
+                   else r["conclusion"])
+        print(f"  RED {r['repo']} {r['name']} {r['event']} {r['created_at'][:16]} {verdict} run {r['run_id']}"
               + ("" if r["filed"] else "  <- UNFILED: file it this tick as tick-main-ci-" + str(r["run_id"])))
+    for r in in_progress:
+        print(f"  IN PROGRESS {r['repo']} {r['name']} {r['event']} {r['created_at'][:16]} {r['status']} run {r['run_id']}"
+              + (f" ({r['jobs_error']})" if r.get("jobs_error") else ", no failed job yet"))
     for u in unread:
         print(f"  UNREAD {u}")
     return 0

@@ -20,7 +20,8 @@ Facts per worker pane (broker HTTP, the same data list_panes returns):
   git           branch, short HEAD, dirty tracked files (filtered as tick.md filters them), untracked
                 count, ahead/behind of its upstream (no fetch), from the worktree of the clone the lane's tool
                 calls named last (`tree`, `tree_source`, `tree_why`; the clone root when none)
-  lock          holder / waiter on the shared cargo lock, with wait or hold minutes
+  lock          holder / waiter on the shared cargo lock, with wait or hold minutes (from the build-lock.sh wrapper
+                above the flock pid when there is one)
   history       nudges in the last 30 min and the last 3 categories, from the decision log
 Fleet facts: plan state + freeze, MASTER_PLAN sha (b3sum when installed, else sha256, tool named; also at the top
 level, and each new digest appended to master-plan-digests.jsonl for I14), slots, and the lock queue.
@@ -104,11 +105,15 @@ class Live:
             return None
 
     def proc(self, pid):
-        """{cwd, ppid, age_s} for a pid, or None."""
+        """{cwd, ppid, age_s, cmdline} for a pid, or None."""
         try:
             cwd = os.readlink(f"/proc/{pid}/cwd")
         except OSError:
             cwd = None
+        try:
+            argv = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+        except OSError:
+            argv = []
         try:
             stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
             fields = stat.rsplit(")", 1)[1].split()
@@ -116,8 +121,8 @@ class Live:
             uptime = float(pathlib.Path("/proc/uptime").read_text().split()[0])
             age = uptime - start_ticks / os.sysconf("SC_CLK_TCK")
         except (OSError, ValueError, IndexError):
-            return {"cwd": cwd, "ppid": None, "age_s": None} if cwd else None
-        return {"cwd": cwd, "ppid": ppid, "age_s": round(age)}
+            return {"cwd": cwd, "ppid": None, "age_s": None, "cmdline": argv} if cwd else None
+        return {"cwd": cwd, "ppid": ppid, "age_s": round(age), "cmdline": argv}
 
     def train_state(self):
         """(queue entries, consumed cursor, claims) from the build train's spool dir, or None."""
@@ -295,7 +300,20 @@ def lock_facts(src, panes):
             pid, seen = pr.get("ppid"), seen + 1
         return None
 
-    slots = {name: {"slot": name, "inode": i, "holder": None, "waiters": []} for i, name in slot_inos.items()}
+    def age_min(pr):
+        """Minutes since the nearest build-lock.sh wrapper at or above process `pr` started, else its own age. The
+        wrapper re-queues every POLL=5 s with a fresh `flock -w 5` child, so that child's age read 0.0 for a lane that
+        had waited 20+ min (panelwf08dafe:C0, panelwf77643d:C0). Only argv[0..1] count: a shell whose -c text merely
+        names the script is not the wrapper."""
+        cur, seen = pr, 0
+        while cur and seen < 40:
+            if any(os.path.basename(a) == "build-lock.sh" for a in (cur.get("cmdline") or [])[:2]):
+                return round((cur.get("age_s") or 0) / 60, 1)
+            p, seen = cur.get("ppid"), seen + 1
+            cur = src.proc(p) if p else None
+        return round((pr.get("age_s") or 0) / 60, 1)
+
+    slots ={name: {"slot": name, "inode": i, "holder": None, "waiters": []} for i, name in slot_inos.items()}
     for line in src.locks_text().splitlines():
         m = LOCK_RX.match(line)
         if not m:
@@ -309,7 +327,7 @@ def lock_facts(src, panes):
             continue
         pid = int(m.group(3))
         pr = src.proc(pid) or {}
-        rec = {"pid": pid, "owner_cwd": owner(pid), "age_min": round((pr.get("age_s") or 0) / 60, 1)}
+        rec = {"pid": pid, "owner_cwd": owner(pid), "age_min": age_min(pr)}
         if m.group(1):
             tgt["waiters"].append(rec)
         elif tgt["holder"] is None:
@@ -545,6 +563,10 @@ def _suggest(p, scr, lock_role, same, tokens_same=0):
     if scr["spinner"]:
         if holder:
             return "busy_progressing", "medium", f"spinner, holds the cargo lock {lock_role['age_min']} min (building)"
+        # A pty turn blocked in build-lock.sh shows a spinner too; it read busy_progressing, then busy_stuck
+        # (panelwf4941ca:C7, panelwf776bdc:C0).
+        if lock_role and lock_role["role"] == "waiter":
+            return "queued_on_lock", "medium", f"spinner, waiting on the cargo lock {lock_role['age_min']} min"
         if same >= 2:
             frozen = f", token count frozen {tokens_same} samples" if tokens_same >= 2 else ""
             return "busy_stuck", "medium", f"spinner on unchanged content for {same} samples{frozen}"

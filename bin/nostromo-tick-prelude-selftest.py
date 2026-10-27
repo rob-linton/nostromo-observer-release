@@ -212,6 +212,23 @@ check(f"a setsid'd grandchild holding the pipes does not hang the prelude ({secs
       secs4 < 15 and "floor: DID NOT REPORT (rc=timeout)" in r4.stdout
       and "output lost" in (R / "tick-prelude" / "floor.out").read_text())
 
+# prelude-main-ci-cache-green-over-failed-nightly: "newest main runs green" was printed while CI Nightly 39103141812 was in
+# progress with Clippy already failed. A run still in progress is never green; one with a failed job is RED.
+_mc = {"ts": "t", "repos": ["ExampleOrg/sampleproject"], "error": None, "unread": [], "red": [],
+       "in_progress": [{"repo": "ExampleOrg/sampleproject", "name": "CI", "run_id": 391031430, "status": "in_progress"}]}
+(B / "nostromo-main-ci.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_mc!r}))\n")
+r7 = prelude("--only", "mainci", env=env)[0]
+check("main CI with a newest run still in progress (no failed job) says IN PROGRESS, never green",
+      "1 in progress (not green yet)" in r7.stdout and "IN PROGRESS ExampleOrg/sampleproject CI run 391031430" in r7.stdout
+      and "runs green" not in r7.stdout)
+_mc = dict(_mc, in_progress=[], red=[{"repo": "ExampleOrg/sampleproject", "name": "CI Nightly", "run_id": 39103141812,
+                                      "conclusion": None, "in_progress": True, "failed_jobs": ["Clippy"], "filed": False}])
+(B / "nostromo-main-ci.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_mc!r}))\n")
+r8 = prelude("--only", "mainci", env=env)[0]
+check("an in-progress run with a failed job prints RED 'failing (in progress)' with the job, never 'None'",
+      "RED ExampleOrg/sampleproject CI Nightly run 39103141812 failing (in progress; failed: Clippy)" in r8.stdout
+      and "tick-main-ci-39103141812" in r8.stdout and "None" not in r8.stdout and "runs green" not in r8.stdout)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")

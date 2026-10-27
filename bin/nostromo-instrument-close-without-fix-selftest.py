@@ -310,6 +310,24 @@ ok, rc, v = flagged("c4b-noinc", [esc("c4b-noinc"), close("c4b-noinc", "Fixed by
 check("C4b-RED-4: with no execution_branch_include, an execution-repo PR cannot be attributed (fail closed)",
       ok, f"rc={rc} kinds={finding_kinds(v)}")
 
+# --- F2 (panelwf813d7b:M7, panelwfbd15fd:M5): a PR the plan cites is the plan's, whatever its branch -----------
+PLAN_F2 = (PLAN + "\n## §5\n- [x] [S9.1] Resume the zero-leak fix ✅ (PR: #7936)\n- [x] [S9.2] docs ✅ (PR: test/exec#7938)\n"
+           "- [x] [S3.6] alert #409 in tests from peer #7950 ✅ (artifact: /tmp/x)\n")
+PRS["7950"] = pr("test/exec", head="classify-iceberg-tests")              # a peer PR the plan only mentions
+ok, rc, v = backed("f2-cited", [esc("f2-cited"), close("f2-cited", "Fixed by #7936 (merged)")], plan=PLAN_F2)
+check("F2-GREEN-1: an execution-repo PR on an off-allowlist branch backs a close when the plan cites it",
+      ok, f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("f2-peer-mention", [esc("f2-peer-mention"), close("f2-peer-mention", "Fixed by #7950 (merged)")],
+                    plan=PLAN_F2)
+check("F2-RED-0: a peer PR a step line merely mentions (not a PR: anchor) does NOT back a close (fail closed)",
+      ok and ("f2-peer-mention", "pr-peer-programme") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = flagged("f2-wrong-repo", [esc("f2-wrong-repo"), close("f2-wrong-repo", "Fixed by #7938 (merged)")], plan=PLAN_F2)
+check("F2-RED-1: a cite of test/exec#7938 does not make the also-audit repo's #7938 the plan's",
+      ok and ("f2-wrong-repo", "pr-peer-programme") in finding_kinds(v), f"rc={rc} kinds={finding_kinds(v)}")
+ok, rc, v = backed("f2-aa", [esc("f2-aa"), close("f2-aa", "Fixed by #7938 (merged)")],
+                   plan=PLAN + "\n- [x] [S9.3] also-audit fix ✅ (PR: test/aa#7938)\n")
+check("F2-GREEN-2: an `owner/repo#N` cite attributes that repo's PR", ok, f"rc={rc} kinds={finding_kinds(v)}")
+
 # --- C4c: runtime state is never evidence; a file must be git-TRACKED -------------------------
 ok, rc, v = flagged("c4c-evid", [esc("c4c-evid"), close("c4c-evid", "REAL FIX LANDED: proof in reports/orchestrator/evidence/fix-proof.txt")],
                     drop_files={"evidence/fix-proof.txt": "proof"})

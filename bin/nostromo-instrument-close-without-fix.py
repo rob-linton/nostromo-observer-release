@@ -962,10 +962,13 @@ def _pr_view_backs(n, slug, role, rx, v, win, link=None):
     if role == "unconfigured":
         return False, ("pr-peer-programme", f"#{n} is in {slug}, which is not the observer, "
                                             f"execution or an also-audit repo")
-    if role != "observer" and rx is None:
+    # A PR MASTER_PLAN cites is this plan's whatever its branch (panelwf813d7b:M7: #9289 on
+    # PR/l6-lake-coi-row-9241 under `^PR/secfix-`). A bare cite names the execution repo only.
+    cited = role != "observer" and lib.plan_cites_pr(n, slug, bare=(role == "execution"))
+    if role != "observer" and rx is None and not cited:
         return False, ("pr-peer-programme", f"#{n} is in the {role} repo {slug}, which has no valid "
                                             f"branch allowlist, so it cannot be tied to this plan")
-    if role != "observer" and not rx.search(head):
+    if role != "observer" and not cited and not rx.search(head):
         return False, ("pr-peer-programme", f"#{n} in {slug} is on branch {head!r}, outside this "
                                             f"plan's allowlist {rx.pattern!r} (another programme's PR)")
     m = _parse(v.get("mergedAt"))
