@@ -19,7 +19,8 @@ if (typeof process !== "undefined" && process.env.NOSTROMO_LIVE_OPT_IN !== "1") 
 //   * the result carries next_offset for the launcher to persist.
 // Then it feeds results through `nostromo-harness-backlog.py import-panel --dry-run` and checks the routing:
 // confirmed delivery major -> escalation; unverified delivery major -> escalation marked UNVERIFIED;
-// reclassified harness, unverified harness, minors and critic -> backlog; a non-panel file -> exit 2.
+// reclassified harness, unverified harness and harness minors -> backlog; a delivery critic item ->
+// delivery-findings; a non-panel file -> exit 2.
 // Run: node bin/nostromo-adversary-panel-selftest.js   (exit 0 = all pass)
 'use strict'
 const fs = require('fs')
@@ -146,11 +147,13 @@ const P = { obs: '/obs', sd: '/sd' };
     '--run', 'wf_selftest', '--dry-run'], { env: { ...process.env, NOSTROMO_REPORTS_DIR: tmp }, encoding: 'utf8' })
   const esc = txt.split('\n').filter(l => /^\s+ESCALATION /.test(l))
   const bl = txt.split('\n').filter(l => /^\s+backlog /.test(l))
+  const dl = txt.split('\n').filter(l => /^\s+delivery /.test(l))
   check('import: the two confirmed delivery findings become escalations',
     esc.length === 2 && esc.some(l => /operator ruled no AWS/.test(l)) && esc.some(l => /\[critical\].*lane w2 idle/.test(l)))
-  check('import: the reclassified harness finding, the minor, the critic item and the unverified harness finding go to the backlog',
+  check('import: the reclassified harness finding, the minor and the unverified harness finding go to the backlog; the delivery critic item to delivery-findings',
     bl.some(l => /tick\.md wording drift/.test(l)) && bl.some(l => /minor nit/.test(l))
-    && bl.some(l => /:K0 .*release evidence/.test(l)) && bl.some(l => /:V0 .*floor gate reads stale cache/.test(l)))
+    && dl.some(l => /:K0 .*release evidence/.test(l)) && !bl.some(l => /release evidence/.test(l))
+    && bl.some(l => /:V0 .*floor gate reads stale cache/.test(l)))
 
   // Failures are never clean, and unverified delivery findings still reach the operator.
   const { r: rl } = await run({ ...P }, { 'lens:intent': null, 'lens:evidence': () => { throw new Error('rate limited') },

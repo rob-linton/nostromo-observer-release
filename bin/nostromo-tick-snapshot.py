@@ -23,6 +23,8 @@ Facts per worker pane (broker HTTP, the same data list_panes returns):
   lock          holder / waiter on the shared cargo lock, with wait or hold minutes (from the build-lock.sh wrapper
                 above the flock pid when there is one)
   history       nudges in the last 30 min and the last 3 categories, from the decision log
+  remote_run    a live `build_train.py remote-run` the lane owns: queued / running / ended from the last marker in
+                its stderr log (fd 2, else fd 1), the VM, the VM lock's holder, its age and the log path
 Fleet facts: plan state + freeze, MASTER_PLAN sha (b3sum when installed, else sha256, tool named; also at the top
 level, and each new digest appended to master-plan-digests.jsonl for I14), slots, and the lock queue.
 
@@ -57,6 +59,14 @@ CONTEXT_FULL_RX = re.compile(r"Context left until auto-compact:\s*0%|context (wi
 PROMPT_LINE_RX = re.compile(r"^\s*[│|]?\s*❯\s?(.*?)\s*[│|]?\s*$")
 IGNORED_DIRTY = ("node_modules/", "target/", "build/", ".DS_Store")
 TRANSCRIPT_TAIL_BYTES = 3_000_000
+REMOTE_LOG_HEAD = 8_192
+REMOTE_LOG_TAIL = 262_144
+# build_train.py remote-run's log markers (stderr): requesting <vm> / QUEUE HOLDER = waiting for the VM lock, HELD /
+# START = holds the VM and builds, END rc= / -EXIT= = done. The LAST one in the log is the run's state.
+REMOTE_MARK_RX = re.compile(r"^(?:REMOTE-RUN requesting (?P<vm>\S+)|(?P<queue>QUEUE HOLDER )|(?P<held>HELD)\s*$"
+                            r"|REMOTE-RUN START\b(?P<start>.*)|REMOTE-RUN END\b(?P<end>.*)|REMOTE-RUN-EXIT=(?P<exit>-?\d+))")
+REMOTE_STATE = {"vm": "queued", "queue": "queued", "held": "running", "start": "running", "end": "ended", "exit": "ended"}
+REMOTE_LOG_FRESH_S = 1200
 
 
 def now():
@@ -123,6 +133,41 @@ class Live:
         except (OSError, ValueError, IndexError):
             return {"cwd": cwd, "ppid": None, "age_s": None, "cmdline": argv} if cwd else None
         return {"cwd": cwd, "ppid": ppid, "age_s": round(age), "cmdline": argv}
+
+    def pids(self):
+        try:
+            return [int(n) for n in os.listdir("/proc") if n.isdigit()]
+        except OSError:
+            return []
+
+    def cmdline(self, pid):
+        try:
+            return [a for a in pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0") if a]
+        except OSError:
+            return []
+
+    def fd_file(self, pid, fd):
+        """The regular file open on fd `fd` of `pid`, or None (a pipe, a tty, a deleted file, no access)."""
+        try:
+            t = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            return None
+        return t if t.startswith("/") and os.path.isfile(t) else None
+
+    def read_log(self, path):
+        """(head, tail, seconds since last write) of a log: the first REMOTE_LOG_HEAD bytes and the last
+        REMOTE_LOG_TAIL bytes (whole lines only), or None."""
+        try:
+            with open(path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                head = fh.read(REMOTE_LOG_HEAD).decode(errors="replace")
+                fh.seek(max(0, st.st_size - REMOTE_LOG_TAIL))
+                tail = fh.read().decode(errors="replace")
+        except OSError:
+            return None
+        if st.st_size > REMOTE_LOG_TAIL:
+            tail = tail.split("\n", 1)[1] if "\n" in tail else ""
+        return head, tail, max(0, round(datetime.datetime.now().timestamp() - st.st_mtime))
 
     def train_state(self):
         """(queue entries, consumed cursor, claims) from the build train's spool dir, or None."""
@@ -213,6 +258,20 @@ class Fixture(Live):
     def proc(self, pid):
         return (self.d.get("procs") or {}).get(str(pid))
 
+    def pids(self):
+        return [int(k) for k in (self.d.get("procs") or {}) if str(k).isdigit()]
+
+    def cmdline(self, pid):
+        return list((self.proc(pid) or {}).get("cmdline") or [])
+
+    def fd_file(self, pid, fd):
+        t = ((self.proc(pid) or {}).get("fds") or {}).get(str(fd))
+        return t if t in (self.d.get("files") or {}) else None
+
+    def read_log(self, path):
+        text = (self.d.get("files") or {}).get(path)
+        return None if text is None else (text, text, (self.d.get("file_age_s") or {}).get(path, 0))
+
     def git(self, cwd, *args):
         g = (self.d.get("git") or {}).get(cwd)
         if g is None:
@@ -272,6 +331,31 @@ def record_plan_digest(sha256_hex, b3_hex):
         pass
 
 
+def pane_cwds(panes):
+    return sorted({p.get("cwd") for p in panes if p.get("cwd")}, key=len, reverse=True)
+
+
+def under(path, cwd):
+    return path == cwd or path.startswith(cwd.rstrip("/") + "/")
+
+
+def owner_of(src, pid, cwds):
+    """The pane cwd (or "xo") a process belongs to: the first process at or above `pid` whose cwd is in one."""
+    seen = 0
+    while pid and seen < 40:
+        pr = src.proc(pid)
+        if not pr:
+            return None
+        c = pr.get("cwd") or ""
+        if under(c, str(REPO)):
+            return "xo"
+        for pc in cwds:
+            if under(c, pc):
+                return pc
+        pid, seen = pr.get("ppid"), seen + 1
+    return None
+
+
 def lock_facts(src, panes):
     """Holder and waiters of the cargo lock AND of build-lock.sh's slot files. Under the two-slot build-lock.sh
     the lock itself is held SHARED by flock(1) children that have exited, and jobs queue on `<lock>.slot1/2`
@@ -283,22 +367,10 @@ def lock_facts(src, panes):
     slot_inos.pop(None, None)
     if ino is None and not slot_inos:
         return out
-    cwds = sorted({p.get("cwd") for p in panes if p.get("cwd")}, key=len, reverse=True)
+    cwds = pane_cwds(panes)
 
     def owner(pid):
-        seen = 0
-        while pid and seen < 40:
-            pr = src.proc(pid)
-            if not pr:
-                return None
-            c = pr.get("cwd") or ""
-            if c == str(REPO) or c.startswith(str(REPO) + "/"):
-                return "xo"
-            for pc in cwds:
-                if c == pc or c.startswith(pc.rstrip("/") + "/"):
-                    return pc
-            pid, seen = pr.get("ppid"), seen + 1
-        return None
+        return owner_of(src, pid, cwds)
 
     def age_min(pr):
         """Minutes since the nearest build-lock.sh wrapper at or above process `pr` started, else its own age. The
@@ -361,6 +433,113 @@ def train_facts(src, panes):
         except (KeyError, TypeError, ValueError):
             pass
     return {"consumed": cur, "queued": len(queue), "lanes": lanes}
+
+
+def is_remote_run(argv):
+    """argv runs `build_train.py remote-run` (directly or under timeout/env/nice). A shell whose -c text merely names
+    the script is one argument, so it does not count."""
+    for i, a in enumerate(argv):
+        if os.path.basename(a) == "build_train.py":
+            return "remote-run" in argv[i + 1:]
+    return False
+
+
+def parse_remote_log(head, tail):
+    """State and details of a remote run from its log: the LAST marker decides the state."""
+    out = {"state": "unknown", "marker": None, "vm": None, "host": None, "start_utc": None, "end_utc": None,
+           "rc": None, "holder": None}
+    for text in (head, tail):
+        for ln in (text or "").splitlines():
+            m = REMOTE_MARK_RX.match(ln.rstrip("\r"))
+            if not m:
+                continue
+            kind = m.lastgroup
+            out["state"], out["marker"] = REMOTE_STATE[kind], ln[:120]
+            if kind == "vm":
+                out.update(vm=m.group("vm"), host=None, start_utc=None, end_utc=None, rc=None, holder=None)
+            elif kind == "queue":
+                try:
+                    h = json.loads(ln[len("QUEUE HOLDER "):].split("\t", 1)[0])
+                    out["holder"] = f"{h.get('lane')}@{h.get('holder_host')}: {h.get('purpose')}"[:120]
+                except (ValueError, AttributeError):
+                    pass
+            elif kind == "start":
+                hm, um = re.search(r"\bhost=(\S+)", m.group("start")), re.search(r"\butc=(\S+)", m.group("start"))
+                out["host"], out["start_utc"] = hm and hm.group(1), um and um.group(1)
+            elif kind == "end":
+                rm, um = re.search(r"\brc=(-?\d+)", m.group("end")), re.search(r"\butc=(\S+)", m.group("end"))
+                out["rc"], out["end_utc"] = rm and int(rm.group(1)), um and um.group(1)
+            elif kind == "exit":
+                out["rc"] = int(m.group("exit"))
+    return out
+
+
+def minutes_since_utc(stamp, t):
+    try:
+        return round((t - datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds() / 60, 1)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def remote_run_facts(src, panes):
+    """Live `build_train.py remote-run` processes, each with its owning pane cwd and the state its log shows (queued
+    on the VM lock, running, ended). The lock and train facts never saw these, so a lane building on a build VM read
+    queued_on_lock and one only queued read busy_progressing (panel findings 2026-10-10..14). The log is the regular
+    file on the run's stderr (stdout as fallback); a timeout/env wrapper and its python child are one run."""
+    cwds = pane_cwds(panes)
+    if not cwds:
+        return []
+    t = now()
+    found = {}
+    for pid in src.pids():
+        if is_remote_run(src.cmdline(pid)):
+            found[pid] = src.proc(pid) or {}
+    runs = []
+    for pid, pr in found.items():
+        if pr.get("ppid") in found:     # the inner process of a wrapper chain: its top carries the run
+            continue
+        chain, log = [pid], None
+        while True:
+            log = log or src.fd_file(chain[-1], 2) or src.fd_file(chain[-1], 1)
+            kids = [k for k, kp in found.items() if kp.get("ppid") == chain[-1]]
+            if not kids or len(chain) > 8:
+                break
+            chain.append(kids[0])
+        owner = owner_of(src, pid, cwds)
+        if owner is None and log:
+            owner = next((pc for pc in cwds if under(log, pc)), None)
+        if owner is None or owner == "xo":
+            continue
+        rec = {"pid": pid, "owner_cwd": owner, "log": log, "log_age_s": None}
+        got = src.read_log(log) if log else None
+        info = parse_remote_log(got[0] if got else "", got[1] if got else "")
+        if got:
+            rec["log_age_s"] = got[2]
+        age = pr.get("age_s")
+        if info["state"] == "running" and info["start_utc"]:
+            since, age_min = info["start_utc"], minutes_since_utc(info["start_utc"], t)
+        elif info["state"] == "ended" and info["end_utc"]:
+            since, age_min = info["end_utc"], minutes_since_utc(info["end_utc"], t)
+        else:   # queued (or no log): the process's own age is the wait
+            since = (t - datetime.timedelta(seconds=age)).isoformat() if age is not None else None
+            age_min = round(age / 60, 1) if age is not None else None
+        rec.update({"state": info["state"], "vm": info["vm"], "host": info["host"], "since": since, "age_min": age_min,
+                    "rc": info["rc"], "holder": info["holder"] if info["state"] == "queued" else None,
+                    "marker": info["marker"]})
+        runs.append(rec)
+    return sorted(runs, key=lambda r: (r["owner_cwd"], r["pid"]))
+
+
+REMOTE_RANK = {"running": 0, "queued": 1, "ended": 2, "unknown": 3}
+
+
+def pane_remote_run(runs, cwd):
+    """The pane's most active remote run (running > queued > ended > unknown) with how many it has, or None."""
+    mine = [r for r in runs if r["owner_cwd"] == cwd]
+    if not mine:
+        return None
+    top = min(mine, key=lambda r: (REMOTE_RANK.get(r["state"], 9), -(r.get("age_min") or 0)))
+    return dict({k: v for k, v in top.items() if k != "owner_cwd"}, count=len(mine))
 
 
 def git_facts(src, cwd):
@@ -514,6 +693,38 @@ def screen_tells(text):
 
 
 def suggest(p, scr, lock_role, same, tokens_same=0):
+    """_suggest(), then the build train (train_suggest), then the lane's remote run (remote_suggest)."""
+    cat, conf, why = train_suggest(p, scr, lock_role, same, tokens_same)
+    return remote_suggest(p, cat, conf, why, lock_role, same)
+
+
+def remote_suggest(p, cat, conf, why, lock_role, same):
+    """A lane whose remote run is RUNNING is building, so busy, never queued_on_lock (and not busy_stuck while the
+    run's log is still being written). One whose open turn has only a QUEUED remote run waits on a shared build
+    resource: queued_on_lock. An ended run only adds a note. Other categories keep their label and gain the fact."""
+    rr = p.get("remote_run")
+    if not rr or cat is None:
+        return cat, conf, why
+    where, la = rr.get("host") or rr.get("vm") or "a build VM", rr.get("log_age_s")
+    if rr["state"] == "running":
+        txt = f"remote run building on {where} {rr.get('age_min')} min, log written {la} s ago"
+        if cat == "queued_on_lock" or (cat == "busy_stuck" and la is not None and la <= REMOTE_LOG_FRESH_S):
+            return "busy_progressing", "medium", f"{txt} — not queued (was {cat}: {why})"
+        return cat, conf, f"{why}; {txt}"
+    if rr["state"] == "queued":
+        txt = f"remote run queued on the {where} VM lock {rr.get('age_min')} min" + \
+              (f" behind {rr['holder']}" if rr.get("holder") else "")
+        if cat in ("busy_progressing", "busy_stuck") and not (lock_role and lock_role["role"] == "holder"):
+            if same >= 2 or cat == "busy_stuck":
+                return "queued_on_lock", "medium", f"{txt}; turn unchanged {same} samples"
+            return "queued_on_lock", "low", f"{txt}; turn moving — confirm it is only waiting on the run"
+        return cat, conf, f"{why}; {txt}"
+    if rr["state"] == "ended":
+        return cat, conf, f"{why}; remote run ended rc={rr.get('rc')} on {where} — read its result in {rr.get('log')}"
+    return cat, conf, f"{why}; remote run pid {rr.get('pid')} has no readable log markers ({rr.get('log') or 'no log file'})"
+
+
+def train_suggest(p, scr, lock_role, same, tokens_same=0):
     """_suggest(), then the build train: a lane with train work pending or running whose turn shows no change is
     waiting on the build queue (`queued_on_lock`), and a moving one is only `medium` (it may just be polling)."""
     cat, conf, why = _suggest(p, scr, lock_role, same, tokens_same)
@@ -642,6 +853,10 @@ def build(src, write=True, min_sample_s=600):
         doc["train"] = train_facts(src, panes)
     except Exception as exc:  # noqa: BLE001
         doc["train"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    try:
+        doc["remote_runs"] = remote_run_facts(src, panes)
+    except Exception as exc:  # noqa: BLE001
+        doc["remote_runs"], doc["remote_runs_error"] = [], f"{type(exc).__name__}: {exc}"[:200]
     hist = decision_history([p.get("pane_id") for p in panes])
 
     def per_pane(p):
@@ -689,6 +904,7 @@ def build(src, write=True, min_sample_s=600):
                                                     "tokens_same": tr.get("tokens_same", 0),
                                                     "sampled": tr.get("sampled"), "error": err, **scr},
                     "git": git, "lock": lock_role, "train": train_lanes.get(p.get("label")),
+                    "remote_run": pane_remote_run(doc["remote_runs"], p.get("cwd")),
                     "history": hist.get(p.get("pane_id"), {})})
         cat, conf, why = suggest(rec, scr, lock_role, tr.get("consecutive_same", 1), tr.get("tokens_same", 0))
         rec["suggested"] = {"category": cat, "confidence": conf, "why": why}
@@ -741,6 +957,15 @@ def render(doc) -> str:
     if tr.get("lanes"):
         lines.append("train: " + ", ".join(f"{k} {v['pending']} pending/{v['running']} running (oldest {v['oldest_min']}m)"
                                            for k, v in sorted(tr["lanes"].items())))
+    rrs = [(p["label"], p["remote_run"]) for p in doc["panes"] if p.get("remote_run")]
+    if rrs:
+        lines.append("remote-run: " + ", ".join(
+            f"{lb} {r['state']}" + (f" rc={r['rc']}" if r.get("rc") is not None else "")
+            + f" {r.get('host') or r.get('vm') or '?'} {r.get('age_min')}m"
+            + (f" (+{r['count'] - 1} more)" if r.get("count", 1) > 1 else "")
+            for lb, r in rrs))
+    if doc.get("remote_runs_error"):
+        lines.append(f"remote-run: error {doc['remote_runs_error']}")
     if doc.get("overlaps"):
         lines.append(f"overlaps ({len(doc['overlaps'])} files changed by 2+ lanes): "
                      + "; ".join(f"{o['file']} [{', '.join(o['lanes'])}]" for o in doc["overlaps"][:12]))

@@ -14,6 +14,9 @@ Bus.md). Effort, model and the opening turn: `nostromo-stack` skill, Effort.md.
   goes in the brief: block within the turn (run the job in the foreground under the cargo lock, or poll
   its result file in a bounded loop) and act in the same turn;
   if a background job is slow, abandon it and carry on with what you have.
+  A Bash poll is cut at the tool's default limit (about 2 min foreground, about 30 min in the background)
+  whatever its own loop says: pass an explicit `timeout` on a long poll, and use one poll that exits when
+  any watched result lands.
 - **A running `Monitor` holds back `CronCreate` wakes in a headless session until it ends.** A crew
   session that relies on a scheduled wake must not leave a long `Monitor` open; bound it, or stop it before
   ending the turn.

@@ -593,8 +593,14 @@ def emit(
     detail: str,
     inputs: list,
     vacuous_reason: str = "",
+    extra: dict | None = None,
+    finding_chars: int = 220,
 ) -> None:
     """Write the verdict and exit with the contract's code.
+
+    `extra`: further top-level verdict keys an instrument reports beside its findings (e.g.
+    escalation-aging's `resolved_by_merge`). It never replaces a key set here.
+    `finding_chars`: how much of each finding's JSON the stdout listing prints.
 
     THE NON-VACUITY GUARD LIVES HERE: `checked == 0` is forced to VACUOUS no
     matter what the caller thought, so an instrument whose input dried up can
@@ -655,6 +661,8 @@ def emit(
         "vacuous_kind": vacuous_kind,
         "missing_inputs": missing_inputs,
     }
+    for k, val in (extra or {}).items():
+        verdict.setdefault(k, val)
     out = instruments_dir() / f"{slug}.json"
     tmp = out.with_suffix(".json.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -673,7 +681,7 @@ def emit(
         f"reports={reports_dir()} <- {reports_dir_origin()} :: {detail}"
     )
     for f in findings[:10]:
-        print(f"    - {f if isinstance(f, str) else json.dumps(f, sort_keys=True)[:220]}")
+        print(f"    - {f if isinstance(f, str) else json.dumps(f, sort_keys=True)[:finding_chars]}")
     sys.exit(EXIT[status])
 
 
