@@ -17,15 +17,23 @@ Steps (grouped; a group runs in order, groups run concurrently):
   floor     nostromo-floor.py --fast --json      (advisory; slow gates cached, see the floor)
   lanes     nostromo-lane-reports.py --ack       (the lanes' unread end-of-turn reports -> a file to Read)
   mainci    nostromo-main-ci.py --json --max-age-min 30
-  snapshot  nostromo-tick-snapshot.py            (per-pane facts + suggested category)
+  snapshot  nostromo-tick-snapshot.py            (per-pane facts + suggested category; JSON to tick-prelude/snapshot.json)
   plan      nostromo-plan-state.py --json ; nostromo-harness-backlog.py list --open --json
+  xo        nostromo-tick-write.py --check-xo    (am I the XO, my pinned address, the Slack cursors)
+  slack     GET /slack/raw for the ask and plan channels since their cursors (read-only; cursors never move
+            here): the operator's new messages printed in full, the ask poll merged into the corpus
+            (slack-corpus-merge.py, not on --diagnose)
+Then one QUIET=yes/no line: tick.md's quiet tick (every lane busy/queued at high confidence or skipped, no
+lane-report item, no operator message, nothing for the operator), short of poll_answers(), an MCP call.
+A lane-report file of at most LANE_INLINE_MAX bytes is printed inline, whole, saving the Read turn.
 
 Usage:  nostromo-tick-prelude.py [--diagnose] [--only a,b] [--json]
   --diagnose  a hand-run for diagnosis: skips the side-effecting steps (disk, reap, guard install,
               account sync) and reads lane reports WITHOUT acking them.
 Outputs: reports/orchestrator/tick-prelude/<step>.out (full text), tick-prelude.json (summary).
 Env: NOSTROMO_PRELUDE_BIN (script dir; tests point it at stubs), NOSTROMO_REPORTS_DIR,
-     NOSTROMO_PRELUDE_TIMEOUTS (JSON per-step timeout override, seconds).
+     NOSTROMO_PRELUDE_TIMEOUTS (JSON per-step timeout override, seconds), NOSTROMO_PRELUDE_SLACK_JSON (a file of
+     {channel: /slack/raw payload} used instead of the broker; tests), NOSTROMO_FLEET_CHANNELS.
 Exit 0 always: a failed step is reported, never raised (DIRECTIVE #1 — the tick must go on).
 """
 import os as _nostromo_os
@@ -35,6 +43,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 import argparse
 import concurrent.futures
 import datetime
+import getpass
 import json
 import os
 import pathlib
@@ -44,6 +53,8 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PY = sys.executable
@@ -116,7 +127,10 @@ def steps(diagnose: bool) -> dict:
         "snapshot": [[PY, str(b / "nostromo-tick-snapshot.py")] + (["--no-state-write"] if diagnose else [])],
         "plan": [[PY, str(b / "nostromo-plan-state.py"), "--json"],
                  [PY, str(b / "nostromo-harness-backlog.py"), "list", "--open", "--json"]],
+        "xo": [[PY, str(b / "nostromo-tick-write.py"), "--check-xo"]],
+        "slack": "slack",
     }
+    s["snapshot"][0] += ["--write-json", str(reports_dir() / "tick-prelude" / "snapshot.json")]
     if diagnose:
         for k in ("disk", "reap", "guard"):
             s[k] = "skipped"
@@ -125,7 +139,9 @@ def steps(diagnose: bool) -> dict:
 
 
 TIMEOUTS = {"disk": 300, "reap": 120, "guard": 60, "usage": 240, "floor": 480, "lanes": 120, "mainci": 240,
-            "snapshot": 120, "plan": 30}
+            "snapshot": 120, "plan": 30, "xo": 20, "slack": 40}
+LANE_INLINE_MAX = 8000   # bytes: a lane-report file this small is printed whole in the prelude, never in part
+SLACK_TEXT_MAX = 2000    # chars of one operator message printed; the whole payload is in tick-prelude/slack.out
 FROZEN_MIN = 30   # a usage reading older than this means the broker's poller has stopped (tick.md Step 0)
 
 
@@ -149,11 +165,117 @@ def run_group(name, spec, diagnose):
         if st["out"].strip().splitlines()[:1] != ["active"]:
             res.append(run(["bash", str(bin_dir() / "nostromo-outside-guard.sh"), "--install"], timeout_for("guard")))
         return {"name": name, "results": res}
+    if spec == "slack":
+        t0 = time.monotonic()
+        out = slack_fetch(diagnose)
+        return {"name": name, "results": [{"rc": 0, "out": json.dumps(out), "s": round(time.monotonic() - t0, 1)}]}
     res = []
     for argv in spec:
         per = timeout_for(name) if len(spec) == 1 else max(1, timeout_for(name) // len(spec))
         res.append(run(argv, per))
     return {"name": name, "results": res}
+
+
+def slack_fetch(diagnose):
+    """{kind: {channel, since, ok, error, latest_ts, operator: [{ts, text}]}} for the ask and plan channels: GET
+    /slack/raw (the broker's slack_poll history) since each cursor in reports/orchestrator/slack-<kind>-cursor.json.
+    Read-only: the cursors move only in the Step 8 write. No cursor, no fetch (tick.md: seed it to now). The ask
+    payload is merged into the operator corpus through slack-corpus-merge.py's stdin, except on --diagnose."""
+    fleet = os.environ.get("NOSTROMO_FLEET_CHANNELS") == "1"
+    fx = os.environ.get("NOSTROMO_PRELUDE_SLACK_JSON")
+    base = (os.environ.get("OBSERVER_TERM_BROKER_URL") or "http://127.0.0.1:8910").rstrip("/")
+    try:
+        tok = (pathlib.Path(os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") or os.path.expanduser("~/.observer-term-review")) / "token") \
+            .read_text().strip()
+    except OSError:
+        tok = ""
+    out = {}
+    for kind in ("ask", "plan"):
+        ch = f"nostromo-fleet-{kind}" if fleet else f"nostromo-{getpass.getuser()}-{kind}"
+        rec = {"channel": ch, "since": None, "ok": False, "error": None, "latest_ts": None, "operator": []}
+        out[kind] = rec
+        try:
+            rec["since"] = json.loads((reports_dir() / f"slack-{kind}-cursor.json").read_text()).get("since_ts")
+        except (OSError, ValueError, AttributeError):
+            pass
+        if not rec["since"]:
+            rec["error"] = "no cursor (seed it to now in the Step 8 write)"
+            continue
+        try:
+            if fx:
+                payload = json.loads(pathlib.Path(fx).read_text()).get(ch) or {}
+            else:
+                req = urllib.request.Request(f"{base}/slack/raw?channel={urllib.parse.quote(ch)}"
+                                             f"&since={urllib.parse.quote(str(rec['since']))}",
+                                             headers={"Authorization": f"Bearer {tok}", "Host": "127.0.0.1"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    payload = json.loads(r.read().decode())
+        except Exception as exc:  # noqa: BLE001
+            rec["error"] = f"{type(exc).__name__}: {exc}"[:160]
+            continue
+        if not payload.get("ok", True) or payload.get("error"):
+            rec["error"] = str(payload.get("error") or "ok:false")[:160]
+            continue
+        rec["ok"], rec["latest_ts"] = True, payload.get("latest_ts")
+        for m in payload.get("messages") or []:
+            text = (m.get("text") or "").strip()
+            if (m.get("author_kind") == "user" and m.get("is_operator") is True and text
+                    and not text.startswith(("🛰️", ":satellite:"))):
+                rec["operator"].append({"ts": m.get("ts"), "text": text})
+        if kind == "ask" and not diagnose:
+            got = run_stdin([PY, str(bin_dir() / "slack-corpus-merge.py")], json.dumps(payload), 20)
+            rec["corpus"] = (got.strip().splitlines() or ["?"])[-1][:160]
+    return out
+
+
+def run_stdin(argv, data, timeout):
+    try:
+        p = subprocess.run(argv, input=data, capture_output=True, text=True, timeout=timeout, cwd=str(REPO))
+        return p.stdout or p.stderr
+    except Exception as exc:  # noqa: BLE001
+        return f"corpus merge failed: {type(exc).__name__}: {exc}"
+
+
+def quiet_verdict(groups, lines):
+    """tick.md's quiet tick, from this prelude's facts: every lane busy_progressing/queued_on_lock at high confidence
+    or skipped, no lane-report item, no new operator message, and nothing for the operator (a new critical, a changed
+    served version, usage pressure/frozen/failover, a disk ACTION, an unfiled red main run). poll_answers() is an MCP
+    call the prelude cannot make, so it still decides."""
+    why, text = [], "\n".join(lines)
+    if "snapshot" in groups:
+        try:
+            doc = json.loads((reports_dir() / "tick-prelude" / "snapshot.json").read_text())
+            if doc.get("ts", "") < datetime.datetime.fromtimestamp(START).astimezone().isoformat()[:19]:
+                raise ValueError("stale")
+            for p in doc.get("panes") or []:
+                sg = p.get("suggested") or {}
+                if sg.get("category") is None:
+                    continue
+                if not (sg.get("category") in ("busy_progressing", "queued_on_lock") and sg.get("confidence") == "high"):
+                    why.append(f"{p.get('label')} {sg.get('category')}/{sg.get('confidence')}")
+        except (OSError, ValueError, TypeError):
+            why.append("snapshot JSON unread")
+    else:
+        why.append("no snapshot")
+    if "lanes" not in groups or not re.search(r"^lane reports: none new$", text, re.M):
+        why.append("lane reports to act on" if "lanes" in groups else "lane reports not read")
+    for kind, rec in ((json.loads(groups["slack"]["results"][0]["out"]) if "slack" in groups else {}) or {}).items():
+        if rec.get("operator"):
+            why.append(f"{len(rec['operator'])} operator message(s) in {kind}")
+        elif not rec.get("ok"):
+            why.append(f"slack {kind} unread")
+    why += [f"{g} not run" for g in ("slack", "floor", "usage", "mainci") if g not in groups]
+    for pat, w in (("NEW CRITICAL", "a new critical"), ("SERVED VERSION CHANGED", "served version changed"),
+                   ("usage poller FROZEN", "usage poller frozen"), ("pressure=True", "usage pressure"),
+                   ("\n  failover:", "a failover line"), ("new account(s) lent", "an account lent"),
+                   ("disk: ACTION", "disk ACTION"), ("UNFILED", "an unfiled red main run"),
+                   ("floor: DID NOT REPORT", "the floor did not report"), ("xo: NO", "not the XO")):
+        if pat in "\n" + text:
+            why.append(w)
+    if why:
+        return f"QUIET=no ({'; '.join(why[:12])})"
+    return "QUIET=yes (every lane busy/queued at high or skipped, no lane report, no operator message, nothing for " \
+           "the operator) — unless poll_answers() returns an answer"
 
 
 def _json(out):
@@ -213,13 +335,16 @@ def summarize(g) -> list:
         act = next((a for a in accts if a.get("active")), None)
         age = lambda a: a.get("measured_age_min") if isinstance(a.get("measured_age_min"), (int, float)) else None  # noqa: E731
         bo = lambda a: a.get("backoff_429") is True  # noqa: E731  (nostromo-usage.py: a live 429 back-off, #982)
+        left = lambda a: (f"{int(a['rate_limited_remaining_s']) // 60}m {int(a['rate_limited_remaining_s']) % 60}s left"  # noqa: E731
+                          if isinstance(a.get("rate_limited_remaining_s"), (int, float)) and a["rate_limited_remaining_s"] > 0
+                          else "stamp passed; the broker's next poll re-asks")
         fmt = lambda a: (f"{a.get('email')} 5h {a.get('five_hour_pct')}%"  # noqa: E731
                          + (f" ({a['delta_5h_pct']:+g})" if isinstance(a.get("delta_5h_pct"), (int, float)) else "")
                          + f" wk {a.get('seven_day_pct')}%"
                          + (f" cap in {a['projected_5h_cap_in_min']}m" if a.get("projected_5h_cap_in_min") is not None else "")
                          + (f" swap in {a['projected_swap_in_min']}m" if a.get("projected_swap_in_min") is not None else "")
                          + (f" measured {age(a):g}m ago" if age(a) is not None else "" if bo(a) else " never measured")
-                         + (f" unmeasured: 429 back-off until {a.get('rate_limited_until_local')}" if bo(a) else "")
+                         + (f" unmeasured: 429 back-off until {a.get('rate_limited_until_local')} ({left(a)})" if bo(a) else "")
                          + (" STALE" if a.get("stale") else "") + (" UNUSABLE" if a.get("unusable") else ""))
         wr = u.get("weekly_runway") or {}
         head = (f"usage: pressure={u.get('budget_pressure')} active {fmt(act) if act else 'NONE'}"
@@ -233,7 +358,7 @@ def summarize(g) -> list:
         old = lambda a: (age(a) is None or age(a) > FROZEN_MIN) and not bo(a)  # noqa: E731
         if act is not None and bo(act) and (age(act) is None or age(act) > FROZEN_MIN):
             res.insert(1, f"  usage UNMEASURED: active {act.get('email')} in a 429 back-off until "
-                          f"{act.get('rate_limited_until_local')} (Retry-After {act.get('retry_after_secs')}s); "
+                          f"{act.get('rate_limited_until_local')} ({left(act)}; Retry-After {act.get('retry_after_secs')}s); "
                           "the broker re-polls it itself, no restart (a restart cannot fix a 429); cap gates skip its numbers")
         elif (act is not None and old(act)) or (accts and all(old(a) for a in accts)):
             res.insert(1, f"  usage poller FROZEN: active reading "
@@ -279,6 +404,14 @@ def summarize(g) -> list:
         if total == 0:
             return ["lane reports: none new"]
         if path:
+            # A short file is printed here WHOLE (never in part: a cut could hide a report) and saves the Read turn.
+            try:
+                body = pathlib.Path(path).read_text(errors="replace")
+            except OSError:
+                body = None
+            if body is not None and len(body.encode()) <= LANE_INLINE_MAX:
+                return ([f"lane reports: {total} new — the whole file {path} follows inline (cursor already advanced):"]
+                        + [f"  | {l}" for l in body.rstrip("\n").splitlines()] + ["  | (end of lane reports)"])
             return ([f"lane reports: {total} new — Read {path} in full before acting (cursor already advanced)"]
                     + [f"  {l.strip()[:120]}" for l in out if l.startswith("  ")][:10])
         return [f"lane reports: {total} unread (diagnose run: cursor NOT advanced) — see {reports_dir() / 'tick-prelude' / 'lanes.out'}"]
@@ -291,11 +424,21 @@ def summarize(g) -> list:
         # A newest run still in progress is never green; one with a failed job is in `red` already
         # (prelude-main-ci-cache-green-over-failed-nightly).
         ip = m.get("in_progress") or []
+        # A repo with no workflow run on main has no CI to be green (panelwf8fa802:M9, panelwfa722de:M5: samplecluster's
+        # mainci.out read "workflows": [] while this printed "newest main runs green"); its gate is the build train.
+        rres = m.get("results") or []
+        none = [str(r.get("repo")) for r in rres if not r.get("error") and not r.get("workflows")
+                and not r.get("unread_workflows")]
+        verdict = (f"{len(m.get('red') or [])} red" if m.get("red")
+                   else "no red among the runs read" if m.get("unread") or ip
+                   else None if rres and len(none) == len(rres)
+                   else "newest main runs green" + (" on the repos that have CI" if none else ""))
         res = [f"main CI ({'cached ' + str(m.get('cached_age_min')) + 'm' if 'cached_age_min' in m else 'fresh'}): "
-               + (f"{len(m.get('red') or [])} red" if m.get("red")
-                  else "no red among the runs read" if m.get("unread") or ip else "newest main runs green")
+               + (verdict or "no CI")
                + (f", {len(ip)} in progress (not green yet)" if ip else "")
-               + (f", {len(m.get('unread') or [])} UNREAD/stale (not green)" if m.get("unread") else "")]
+               + (f", {len(m.get('unread') or [])} UNREAD/stale (not green)" if m.get("unread") else "")
+               + (f"; {', '.join(none)} has no CI workflow runs on main: not green, the build train is the gate"
+                  if none else "")]
         for r in m.get("red") or []:
             verdict = (f"failing (in progress; failed: {', '.join(map(str, (r.get('failed_jobs') or [])[:4]))})"
                        if r.get("in_progress") else r.get("conclusion"))
@@ -305,17 +448,47 @@ def summarize(g) -> list:
                 + (f" ({r.get('jobs_error')})" if r.get("jobs_error") else "") for r in ip[:4]]
         res += [f"  UNREAD {u}" for u in (m.get("unread") or [])[:4]]
         return res
+    if n == "xo":
+        return [l for l in last["out"].strip().splitlines() if l.startswith(("xo:", "slack cursors:"))][:2] \
+            or [f"xo: CHECK FAILED (rc={last['rc']}): {last['out'].strip()[:160]}"]
+    if n == "slack":
+        d = _json(last["out"]) or {}
+        res = ["slack: " + " · ".join(
+            f"{k} " + (f"{len(r['operator'])} new operator message(s) since {r['since']} (latest_ts {r.get('latest_ts') or 'none newer'})"
+                       if r.get("ok") else f"UNREAD ({r.get('error')})")
+            for k, r in d.items()) + " — the cursors move only in the Step 8 write"]
+        for k, r in d.items():
+            res += [f"  OPERATOR {k} {m['ts']}: {m['text'][:SLACK_TEXT_MAX]}"
+                    + (" [cut; full text in tick-prelude/slack.out]" if len(m["text"]) > SLACK_TEXT_MAX else "")
+                    for m in r.get("operator") or []]
+            if r.get("corpus"):
+                res.append(f"  {k} corpus: {r['corpus']} (Step 8 needs no slack_raw for it)")
+        return res
     if n == "snapshot":
         return (last["out"].strip().splitlines() or [f"snapshot: no output (rc={last['rc']})"])[:40]
     if n == "plan":
         p = _json(rs[0]["out"]) if rs else None
         bl = _json(rs[1]["out"]) if len(rs) > 1 else None
+        # The open TOTAL, with any since-count labelled as one: a status once said "Backlog: 1 open", a --since count,
+        # while 89 were open (panelwfc8678e:M4).
+        recent = None
+        if isinstance(bl, list):
+            cut = datetime.datetime.now().astimezone() - datetime.timedelta(hours=24)
+            recent = 0
+            for i in bl:
+                try:
+                    ft = datetime.datetime.fromisoformat(str((i or {}).get("first_ts")))
+                    recent += (ft if ft.tzinfo else ft.astimezone()) >= cut
+                except (ValueError, TypeError, AttributeError):
+                    pass
         return [f"plan: {(p or {}).get('plan_state') or 'NONE'} · harness freeze {'ON' if (p or {}).get('frozen') else 'OFF'}"
-                + (f" · harness backlog {len(bl)} open" if isinstance(bl, list) else "")]
+                + (f" · harness backlog {len(bl)} open in total ({recent} of them first filed in the last 24 h)"
+                   if isinstance(bl, list) else "")]
     return [f"{n}: rc={last['rc']}" + (" (FAILED)" if rc_bad else "")]
 
 
-ORDER = ("plan", "snapshot", "floor", "usage", "mainci", "lanes", "disk", "reap", "guard")
+ORDER = ("xo", "plan", "snapshot", "floor", "usage", "mainci", "lanes", "slack", "disk", "reap", "guard")
+START = time.time()
 
 
 def main() -> int:
@@ -347,6 +520,10 @@ def main() -> int:
                 lines += summarize(groups[n])
             except Exception as exc:  # noqa: BLE001
                 lines.append(f"{n}: summary failed ({type(exc).__name__}: {exc}) — read {outdir}/{n}.out")
+    try:
+        lines.append(quiet_verdict(groups, lines))
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"QUIET=no (verdict failed: {type(exc).__name__}: {exc})")
     summary = {"ts": datetime.datetime.now().astimezone().isoformat(), "duration_s": total, "diagnose": a.diagnose,
                "steps": {n: {"rc": [r["rc"] for r in g["results"]], "s": [r["s"] for r in g["results"]],
                              "skipped": bool(g.get("skipped"))} for n, g in groups.items()},

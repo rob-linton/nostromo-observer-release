@@ -1352,6 +1352,27 @@ def _i10():
     return _I10
 
 
+# A DECISION close that says outright it is not a fix ("an operating decision, not a fix", "no
+# harness fix landed", "no fix claimed") claims none, whatever change it reports: its "moved" or
+# "landed" describes what happened, not a fix of this escalation. Without this the honest stand-down
+# that withdrew an unbacked fix claim was itself read as an unbacked fix claim, so it could never
+# retract the first one (close-without-fix-stood-down-panel-counted: panelwf46be9e:C1, 2026-10-07).
+# A resolved close is never read this way: only a decision close may disclaim.
+NO_FIX_RX = re.compile(r"\bnot a fix\b|\bno fix\b|\bno (?:[a-z0-9]+ )?fix(?:es)? (?:landed|claimed|made)\b"
+                       r"|\bno code artifact\b")
+
+
+def _claims_fix(row, just) -> bool:
+    """True when close `row` (justification `just`) claims a fix: a fix marker, unless it is a
+    decision close that disclaims one (NO_FIX_RX). escalation-aging unloadable: the marker decides."""
+    if not _has_marker(just, FIX_MARKERS):
+        return False
+    i10 = _i10()
+    if i10 is None or i10._close_state(row) not in i10.DECISION_STATES:
+        return True
+    return not NO_FIX_RX.search(_norm(just))
+
+
 def _escalation_rows(rows: list, idx: int) -> list:
     """[(row, ts)] of the escalation rows the close at rows[idx] names, filed at or before it
     (see _named_rows: its resolved escalation's rows plus raw-name matches)."""
@@ -1373,7 +1394,7 @@ def retraction_problem(rows: list, idx: int, esc_names=None):
     state = i10._close_state(row)
     if state not in i10.DECISION_STATES:
         return f"its state is {state!r}, not a decision close"
-    if _has_marker(_justification(row), FIX_MARKERS):
+    if _claims_fix(row, _justification(row)):
         return "it still claims a fix, so it must be backed rather than retract"
     escs = _escalation_rows(rows, idx)
     if not escs:
@@ -1616,7 +1637,7 @@ def analyze(path: pathlib.Path):
         just = _justification(r)
         strong = _has_marker(just, STRONG_EXEMPT)
         weak = _has_marker(just, WEAK_EXEMPT)
-        fix = _has_marker(just, FIX_MARKERS)
+        fix = _claims_fix(r, just)
         operator = _has_marker(just, OPERATOR_MARKERS)
         od_ok, od_why = _od_verified(just, _target_of(r)) if operator and not strong else (False, "")
 

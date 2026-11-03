@@ -50,7 +50,12 @@ def commit_file(repo, path, text, msg):
 GH = r'''#!/usr/bin/env python3
 import os, sys
 a = sys.argv[1:]
-if "--state" in a and a[a.index("--state") + 1] == "merged":
+if a[:1] == ["api"] and "/commits/" in a[1]:
+    sha = a[1].split("/commits/")[1].split("/")[0]
+    merged = os.environ.get("I2_FAKE_MERGED_HEADS", "").split()
+    print('[{"number": 130, "merged_at": "2026-11-01T02:32:15Z", "head": {"sha": "%s"}}]' % sha
+          if sha in merged else "[]")
+elif "--state" in a and a[a.index("--state") + 1] == "merged":
     head = a[a.index("--head") + 1] if "--head" in a else ""
     print('[{"number": 1}]' if head == "sampleorg/merged" else "[]")
 else:
@@ -223,6 +228,25 @@ with tempfile.TemporaryDirectory() as d:
           "PR/prd-local-unpushed" in rep6)
     check("K3 GREEN: an unpushed branch outside the plan allowlist is NOT reported",
           "scratch/outside-plan" not in rep6)
+
+    # --- M9 (panelwf8cf64f:M9): a local branch whose tip IS a merged PR's head is landed ----------
+    # The remote branch is deleted at merge (upstream [gone]), so its commits sit on no origin ref;
+    # on 3 Nov all 10 'unpushed' flags were tips of merged PRs (#130, #136, #149, ...).
+    git(ex, "checkout", "-q", "-b", "PR/prd-squash-merged", "origin/main")
+    (ex / "merged.txt").write_text("merged as a squash\n")
+    git(ex, "add", "merged.txt")
+    subprocess.run(["git", *GIT_ID, "commit", "-q", "-m", "squash-merged upstream"], cwd=ex, env=old_env, check=True)
+    _mtip = git(ex, "rev-parse", "HEAD")
+    git(ex, "checkout", "-q", "main")
+    rc9, out9, rep9 = run(tmp, r"^(?:prd-|PR/g[01]\d\d[a-z]?-)", open_prs=[],
+                          extra_env={"I2_FAKE_MERGED_HEADS": _mtip})
+    check("M9 GREEN: a local branch whose tip is a merged PR's head is NOT reported as unpushed",
+          "PR/prd-squash-merged" not in rep9)
+    check("M9 RED: a local branch whose tip is no merged PR's head is still reported",
+          "PR/prd-local-unpushed" in rep9)
+    rc9b, out9b, rep9b = run(tmp, r"^(?:prd-|PR/g[01]\d\d[a-z]?-)", open_prs=[])
+    check("M9 RED2: with no merged PR at that tip the same branch IS reported",
+          "PR/prd-squash-merged" in rep9b)
 
 print()
 if FAILS:

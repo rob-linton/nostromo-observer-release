@@ -27,7 +27,7 @@ set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
-SKILL="$REPO_ROOT/.nostromo-review-agent/commands/nostromo-watchdog.md"
+SKILL="$REPO_ROOT/Documentation/harness/watchdog-daily.md"
 ROOT="${TMPDIR:-/tmp}/nostromo-watchdog-selftest-$(id -un)"
 rm -rf "$ROOT"; mkdir -p "$ROOT"
 CLASSIFY="$ROOT/classify.sh"

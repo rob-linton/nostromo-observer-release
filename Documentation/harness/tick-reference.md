@@ -227,3 +227,49 @@ with a new rule, gate or check script. `bin/nostromo-loop-stats.py` reports the 
 - **A risk the tick logs is a risk the tick acts on.** When a tick sees a known failure precondition (a long
   remote run started under its disk floor, a nightly due with its token missing), stop or move it that
   tick, or ask the operator; writing it down and doing nothing costs the run, the slot and often the VM.
+
+## 15. Slack mechanics (channel setup, the mirror, plans, the bus)
+
+- **Resolve:** channel ids are cached in `reports/orchestrator/slack-channels.json` (pass names to
+  `slack_send`/`slack_poll` to resolve; atomic write). In fleet mode (`NOSTROMO_FLEET_CHANNELS=1`) the set is
+  `#nostromo-fleet-{inform,ask,plan}` plus `#nostromo-bus`, and `-inform`/`-plan` posts lead with `[<CALLSIGN>]`.
+- **Slack unusable** → one deduped plain-English terminal line (`slack-setup-notice.json`) saying exactly what
+  to fix: the broker's Slack token, the three private `nostromo-<login>-{inform,ask,plan}` channels, and
+  inviting the broker's bot to them (`broker/SLACK.md`). Never a failed tick.
+- **Mirror → `<inform>`:** this tick's new activity since `slack-inform-cursor.json`, one post, nothing if
+  unchanged (`NOSTROMO_INFORM_MIRROR=headline` → the headline only).
+- **Answers:** `flag_candidates` from `poll_answers()` are never operator input. (An `[inbox] … poll_answers
+  now` wake nudge is planned; the broker does not send it yet.) Re-check open questions every tick against
+  MASTER_PLAN's standing orders.
+- **Directives:** pipe the raw `<ask>` poll into `python3 bin/slack-corpus-merge.py` (the Step 8 writer does it
+  from `slack_raw`) and advance the cursor (`cursors`).
+- **No Fleet-Inbox tools, or `callsign-required`** → the legacy path (§9); no Slack at all → §8.
+- **Plans:** an operator's new plan in `<plan>` (addressed to this ship in fleet mode) is adopted into
+  MASTER_PLAN, acked (`🛰️ Got the new plan — starting: …`), and checked with `/dev-check-plan` before the first
+  dispatch; one arriving mid-plan → `ask_operator` whether to switch. Post one line when a plan STARTS and one
+  when it FINISHES, plus material progress.
+- **Bus** (fleet mode): the `/nostromo-bus` skill (poll, ingest, ≤2 high-signal posts; never wait on another
+  instance).
+
+## 16. Filing and closing escalations
+
+Escalations are advisory and cover delivery problems only. Append what you detect this tick to
+`reports/orchestrator/escalations.jsonl`, before the Step 8 write (then pass `"refloor": true` so the status
+floor line is current):
+
+```json
+{"ts":"...","pane_id":"...","label":"...","id":"<stable, e.g. tick-<label>-<reason>>","class":"delivery","severity":"<critical|high|med|minor>","reason":"<denylist|drift|loop_break|busy_stuck_unrecovered|topic_overlap_persistent|xo_fault|over_claim|outage>","screen_excerpt":"<≤500 chars, secrets redacted>"}
+```
+
+`denylist`, `outage` → critical; `busy_stuck_unrecovered`, `drift`, `xo_fault`, `over_claim` → high;
+`loop_break` → med; `topic_overlap_persistent` → minor. `xo_fault`: your own error; `over_claim`: a green /
+done / deployed statement the evidence does not support; `outage`: a death, cap kill, stall or dead window.
+Redact `AKIA…`, `sk-…`, `ghp_…`, `xox?-…` tokens. Close with
+`bin/nostromo-escalation-close.py --match <id> --state resolved|stood_down|superseded --reason '<what you did>'`
+once actually resolved or decided (a `resolved` close names the artifact; the close rules are in §13).
+
+## 17. A brand-new pane
+
+A pane showing the banner and an empty `❯` with no conversation gets `/config promptSuggestionEnabled=false`
+plus Enter before any brief, so its first turn cannot leave a suggestion in the box (`nostromo-stack` skill,
+Renderer.md).

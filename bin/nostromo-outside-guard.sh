@@ -20,7 +20,8 @@ fi
 #   1. bin/reclaim-disk.sh with its normal thresholds (gentle phase first; never touches a target
 #      a live compiler is using; whole targets only for idle clones);
 #   2. the frozen-usage check: if EVERY logged-in account's broker reading is older than
-#      FROZEN_MIN (30) minutes, restart the broker in place (bin/nostromo-broker-restart-nobuild.sh),
+#      FROZEN_MIN (30) minutes, restart the broker in place (bin/nostromo-broker-restart-nobuild.sh, run
+#      in its own systemd user scope so the new broker is not left in this unit's cgroup),
 #      at most once per BOUNCE_COOLDOWN_MIN (60) minutes; never for an account in a 429 back-off
 #      (its `rate_limited_until_ms` ahead or under BACKOFF_GRACE_MIN past): that is logged only;
 #   3. resume a controller stopped by a usage limit once the broker's active account is usable
@@ -143,6 +144,22 @@ else:
     print("ok")
 ' 2>/dev/null)"
 verdict="${verdict:-unmeasured}"
+# outside-guard-broker-in-unit-cgroup (journal 4 Oct 23:23-23:27, 31 Oct 21:35-21:39: "Unit process ...
+# (nostromo-broker) remains running after unit stopped"). setsid leaves the session, not the cgroup, so a bounce
+# from this oneshot service left the new broker inside nostromo-outside-guard.service, alive only because the
+# unit says KillMode=process; any stop of the unit with the default KillMode=control-group kills it. The helper
+# now runs in its own transient user scope, as startup.sh starts the stack (bin/nostromo-oom-scope.sh), so the
+# broker it starts lives outside this unit. Without systemd-run or a user manager it runs as before.
+restart_broker() {  # prints the restart helper's output; returns its exit code
+  local helper="${NOSTROMO_GUARD_RESTART_HELPER:-$REPO/bin/nostromo-broker-restart-nobuild.sh}"
+  if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    # systemd-run --scope execs the helper itself, so the timeout also bounds a wedged user manager.
+    timeout 60 systemd-run --user --scope --quiet --collect -p OOMPolicy=continue \
+      --unit="nostromo-broker-bounce-$(date -u +%Y%m%dT%H%M%SZ)-$$" -- bash "$helper"
+  else
+    timeout 60 bash "$helper"
+  fi
+}
 case "$verdict" in
   backoff*)
     log "usage: 429 back-off on ${verdict#backoff }; the broker waits out Retry-After itself (#982), a restart cannot fix a 429: NO bounce" ;;
@@ -157,7 +174,7 @@ case "$verdict" in
     else
       log "usage: $verdict min old; restarting the broker in place"
       echo "$now" > "$STAMP"
-      r="$(timeout 60 bash "$REPO/bin/nostromo-broker-restart-nobuild.sh" 2>&1)"; rc=$?
+      r="$(restart_broker 2>&1)"; rc=$?
       log "usage: broker restart rc=$rc: $(printf '%s' "$r" | tail -1)"
     fi ;;
   unmeasured)

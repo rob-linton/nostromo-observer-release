@@ -66,7 +66,27 @@ REMOTE_LOG_TAIL = 262_144
 REMOTE_MARK_RX = re.compile(r"^(?:REMOTE-RUN requesting (?P<vm>\S+)|(?P<queue>QUEUE HOLDER )|(?P<held>HELD)\s*$"
                             r"|REMOTE-RUN START\b(?P<start>.*)|REMOTE-RUN END\b(?P<end>.*)|REMOTE-RUN-EXIT=(?P<exit>-?\d+))")
 REMOTE_STATE = {"vm": "queued", "queue": "queued", "held": "running", "start": "running", "end": "ended", "exit": "ended"}
+# samplecluster's tools/build-train/remote-cargo (remote_cargo.py, stderr; panelwf850c81:M0): `another job of lane L is running;
+# waiting for it` (the lane's own earlier job), offcard_build's `[builder] <utc> <lane> WAIT|START|SHARED|CLAIMED ...`
+# (the builder held, starting or claimed; the sync follows), `synced N files` (then the builder-side lane lock,
+# eviction, a slot), `all slots busy; waiting` = queued; `lane L slot S of N` = building; `exit N = <meaning>` = done.
+# Each branch is one outer group, so `lastgroup` names it.
+RC_MARK_RX = re.compile(r"^(?:(?P<rcwait>remote-cargo: another job of lane \S+ is running; waiting for it)"
+                        r"|(?P<rcbuilder>\[builder\] \S+ \S+ (?:WAIT|START|SHARED|CLAIMED) .*)"
+                        r"|(?P<rcsynced>remote-cargo: synced .*)"
+                        r"|(?P<rcslots>remote-cargo: all slots busy; waiting)"
+                        r"|(?P<rcslot>remote-cargo: lane \S+ slot (?P<slot>\d+) of (?P<slots>\d+)\b.*)"
+                        r"|(?P<rcexit>remote-cargo: exit (?P<code>-?\d+) = .*))")
+RC_STATE = {"rcwait": "queued", "rcbuilder": "queued", "rcsynced": "queued", "rcslots": "queued", "rcslot": "running",
+            "rcexit": "ended"}
+RC_WAIT = {"rcwait": "the lane's earlier remote-cargo job", "rcbuilder": "the x86 builder (held, starting or syncing)",
+           "rcsynced": "a builder slot (lane lock, eviction, slot)", "rcslots": "a builder slot (all busy)"}
 REMOTE_LOG_FRESH_S = 1200
+# A lane's /var/tmp tree named `<prefix>-<label>` (samplecluster: /var/tmp/samplecluster-<lane>/<worktree>) belongs to the pane with that
+# label, even when no ancestor of the process sits in the pane's cwd (panelwf8032ab:M5: owner_cwd null for samplecluster's
+# `cargo xtask ci` in /var/tmp/samplecluster-samplecluster/wt-s1).
+LANE_TREE_RX = re.compile(r"^/var/tmp/[A-Za-z0-9]+-(?P<lane>[A-Za-z0-9._-]+)(?:/|$)")
+TRAIN_STALL_MIN = 15   # registrations no train has picked up for this long, with no runner, are a stalled train
 
 
 def now():
@@ -75,6 +95,21 @@ def now():
 
 def reports_dir() -> pathlib.Path:
     return pathlib.Path(os.environ.get("NOSTROMO_REPORTS_DIR") or (REPO / "reports" / "orchestrator"))
+
+
+def train_dir() -> pathlib.Path:
+    """The build train's spool: $NOSTROMO_BUILD_TRAIN_DIR, else floor-config.json `build_train_dir`, else sampleproject's
+    /var/tmp/build-train. The default alone read a train idle since 14 Oct while samplecluster's ran (panelwfc02e74:K2)."""
+    env = os.environ.get("NOSTROMO_BUILD_TRAIN_DIR")
+    if env:
+        return pathlib.Path(env)
+    try:
+        cfg = json.loads((reports_dir() / "floor-config.json").read_text())
+        if isinstance(cfg, dict) and isinstance(cfg.get("build_train_dir"), str) and cfg["build_train_dir"].strip():
+            return pathlib.Path(cfg["build_train_dir"].strip())
+    except (OSError, ValueError):
+        pass
+    return pathlib.Path("/var/tmp/build-train")
 
 
 # ------------------------------------------------------------------ sources (live or fixture)
@@ -154,6 +189,24 @@ class Live:
             return None
         return t if t.startswith("/") and os.path.isfile(t) else None
 
+    def fd_holders(self, path):
+        """Pids with a file descriptor open on `path`: who still holds a flock whose /proc/locks pid has exited (an
+        orphan child, e.g. a `sleep`, inherits the open file description; cargo-lock-orphan-holder)."""
+        out = []
+        for pid in self.pids():
+            try:
+                fds = os.listdir(f"/proc/{pid}/fd")
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if os.readlink(f"/proc/{pid}/fd/{fd}") == path:
+                        out.append(pid)
+                        break
+                except OSError:
+                    continue
+        return out
+
     def read_log(self, path):
         """(head, tail, seconds since last write) of a log: the first REMOTE_LOG_HEAD bytes and the last
         REMOTE_LOG_TAIL bytes (whole lines only), or None."""
@@ -170,8 +223,11 @@ class Live:
         return head, tail, max(0, round(datetime.datetime.now().timestamp() - st.st_mtime))
 
     def train_state(self):
-        """(queue entries, consumed cursor, claims) from the build train's spool dir, or None."""
-        d = pathlib.Path(os.environ.get("NOSTROMO_BUILD_TRAIN_DIR", "/var/tmp/build-train"))
+        """The build train's spool dir, or None: {dir, queue, consumed, claims, results, waiting}. sampleproject's train
+        records claims.json (`claims`, a list); samplecluster's has none (`claims` None) and records each run in
+        results/train-<utc>.json (`results`: train_id, verdict, members[{pr, sha, lane}], age_min) and the members
+        held off GitHub checks in waiting.jsonl (`waiting`)."""
+        d = train_dir()
         try:
             lines = (d / "queue.jsonl").read_text(errors="replace").splitlines()
         except OSError:
@@ -186,11 +242,37 @@ class Live:
             cur = int((d / "consumed").read_text().strip() or "0")
         except (OSError, ValueError):
             cur = 0
+        claims = None
+        if (d / "claims.json").exists():
+            try:
+                claims = json.loads((d / "claims.json").read_text())
+            except (OSError, ValueError):
+                claims = []
+            claims = claims if isinstance(claims, list) else []
+        results, waiting, t = [], [], datetime.datetime.now().timestamp()
+        if claims is None:
+            for f in (d / "results").glob("train-*.json"):
+                if f.name.endswith(".merge.json"):
+                    continue
+                try:
+                    r = json.loads(f.read_text())
+                    r["age_min"] = round((t - f.stat().st_mtime) / 60)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(r, dict):
+                    results.append(r)
+            try:
+                waiting = [json.loads(ln) for ln in (d / "waiting.jsonl").read_text().splitlines() if ln.strip()]
+            except (OSError, ValueError):
+                waiting = []
+        return {"dir": str(d), "queue": queue, "consumed": cur, "claims": claims, "results": results, "waiting": waiting}
+
+    def train_members(self, d):
+        """members.txt (`pr sha lane` lines): the union a live samplecluster `train.sh run` is building."""
         try:
-            claims = json.loads((d / "claims.json").read_text())
-        except (OSError, ValueError):
-            claims = []
-        return queue, cur, claims if isinstance(claims, list) else []
+            return (pathlib.Path(d) / "members.txt").read_text(errors="replace").splitlines()
+        except OSError:
+            return []
 
     def git(self, cwd, *args):
         try:
@@ -228,6 +310,35 @@ class Live:
                     calls.append(json.dumps(b.get("input"), ensure_ascii=False))
         return calls
 
+    def transcript_turn(self, cwd):
+        """{ended, ts, age_s} from the newest transcript for `cwd`: `ended` True when its last user/assistant record is
+        an assistant message with stop_reason end_turn (bookkeeping rows after it do not count), False mid-turn, None
+        when unreadable. After a broker restart a headless pane reads `starting` until its next turn, idle or not
+        (snapshot-starting-masks-idle-after-bounce)."""
+        projects = os.environ.get("NOSTROMO_CLAUDE_PROJECTS") or os.path.expanduser("~/.nostromo-review-agent/projects")
+        d = pathlib.Path(projects) / re.sub(r"[^A-Za-z0-9]", "-", cwd or "")
+        try:
+            newest = max(d.glob("*.jsonl"), key=lambda f: f.stat().st_mtime)
+            age = max(0, round(datetime.datetime.now().timestamp() - newest.stat().st_mtime))
+            with open(newest, "rb") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - REMOTE_LOG_TAIL))
+                lines = fh.read().decode(errors="replace").splitlines()
+        except (OSError, ValueError):
+            return None
+        for ln in reversed(lines):
+            if '"assistant"' not in ln and '"user"' not in ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if r.get("type") not in ("user", "assistant") or r.get("isSidechain"):
+                continue
+            stop = (r.get("message") or {}).get("stop_reason") if r.get("type") == "assistant" else None
+            return {"ended": stop == "end_turn", "ts": r.get("timestamp"), "age_s": age}
+        return {"ended": None, "ts": None, "age_s": age}
+
 
 class Fixture(Live):
     def __init__(self, path):
@@ -253,7 +364,14 @@ class Fixture(Live):
 
     def train_state(self):
         t = self.d.get("train")
-        return (t.get("queue", []), t.get("consumed", 0), t.get("claims", [])) if t else None
+        return {"dir": t.get("dir", "/fixture/train"), "queue": t.get("queue", []), "consumed": t.get("consumed", 0),
+                "claims": t.get("claims"), "results": t.get("results", []), "waiting": t.get("waiting", [])} if t else None
+
+    def train_members(self, d):
+        return list((self.d.get("train") or {}).get("members") or [])
+
+    def fd_holders(self, path):
+        return list((self.d.get("fd_holders") or {}).get(path) or [])
 
     def proc(self, pid):
         return (self.d.get("procs") or {}).get(str(pid))
@@ -339,8 +457,14 @@ def under(path, cwd):
     return path == cwd or path.startswith(cwd.rstrip("/") + "/")
 
 
-def owner_of(src, pid, cwds):
-    """The pane cwd (or "xo") a process belongs to: the first process at or above `pid` whose cwd is in one."""
+def pane_lanes(panes):
+    """label -> pane cwd, for LANE_TREE_RX."""
+    return {str(p["label"]): p["cwd"] for p in panes if p.get("label") and p.get("cwd")}
+
+
+def owner_of(src, pid, cwds, lanes=None):
+    """The pane cwd (or "xo") a process belongs to: the first process at or above `pid` whose cwd is in one, or in a
+    /var/tmp/<prefix>-<label>/ lane tree (LANE_TREE_RX) of a pane in `lanes`."""
     seen = 0
     while pid and seen < 40:
         pr = src.proc(pid)
@@ -352,6 +476,9 @@ def owner_of(src, pid, cwds):
         for pc in cwds:
             if under(c, pc):
                 return pc
+        m = LANE_TREE_RX.match(c)
+        if m and lanes and m.group("lane") in lanes:
+            return lanes[m.group("lane")]
         pid, seen = pr.get("ppid"), seen + 1
     return None
 
@@ -367,10 +494,10 @@ def lock_facts(src, panes):
     slot_inos.pop(None, None)
     if ino is None and not slot_inos:
         return out
-    cwds = pane_cwds(panes)
+    cwds, lanes = pane_cwds(panes), pane_lanes(panes)
 
     def owner(pid):
-        return owner_of(src, pid, cwds)
+        return owner_of(src, pid, cwds, lanes)
 
     def age_min(pr):
         """Minutes since the nearest build-lock.sh wrapper at or above process `pr` started, else its own age. The
@@ -392,14 +519,21 @@ def lock_facts(src, panes):
             continue
         lino = int(m.group(6))
         if ino is not None and lino == int(ino):
-            tgt = out
+            tgt, lpath = out, path
         elif lino in slot_inos:
             tgt = slots[slot_inos[lino]]
+            lpath = f"{path}.{tgt['slot']}"
         else:
             continue
         pid = int(m.group(3))
-        pr = src.proc(pid) or {}
-        rec = {"pid": pid, "owner_cwd": owner(pid), "age_min": age_min(pr)}
+        pr = src.proc(pid)
+        rec = {"pid": pid, "owner_cwd": owner(pid), "age_min": age_min(pr or {}),
+               "cmd": " ".join((pr or {}).get("cmdline") or [])[:80] or None}
+        if pr is None and not m.group(1):
+            # The pid that took the lock has exited; whoever inherited its open file still holds it. Named, with its
+            # lane, but never graded as that lane building (cargo-lock-orphan-holder: "holder ?" for 3 min).
+            rec["orphan_fd_holders"] = [{"pid": h, "cmd": " ".join(src.cmdline(h))[:80] or None, "owner_cwd": owner(h)}
+                                        for h in src.fd_holders(lpath)[:4]]
         if m.group(1):
             tgt["waiters"].append(rec)
         elif tgt["holder"] is None:
@@ -414,46 +548,141 @@ def train_facts(src, panes):
     st = src.train_state()
     if st is None:
         return None
-    queue, cur, claims = st
-    live = [c for c in claims if isinstance(c, dict) and (c.get("done") or src.proc(c.get("pid")))]
-    taken = {i for c in live for i in c.get("idx", [])}
-    running = {i for c in live if not c.get("done") for i in c.get("idx", [])}
+    queue, cur, claims = st["queue"], st["consumed"], st["claims"]
     t = now()
-    lanes = {}
-    for i in range(cur, len(queue)):
-        e = queue[i] if isinstance(queue[i], dict) else {}
-        lane = e.get("lane")
-        if not lane or (i in taken and i not in running):
-            continue
-        r = lanes.setdefault(lane, {"pending": 0, "running": 0, "oldest_min": None})
-        r["running" if i in running else "pending"] += 1
+
+    def age_of(e):
         try:
-            age = round((t - datetime.datetime.fromisoformat(e["ts"])).total_seconds() / 60)
-            r["oldest_min"] = age if r["oldest_min"] is None else max(r["oldest_min"], age)
+            return round((t - datetime.datetime.fromisoformat(e["ts"])).total_seconds() / 60)
         except (KeyError, TypeError, ValueError):
+            return None
+
+    lanes, unrun = {}, []
+
+    def count(lane, kind, age):
+        r = lanes.setdefault(lane, {"pending": 0, "running": 0, "oldest_min": None})
+        r[kind] = r.get(kind, 0) + 1
+        if age is not None and kind != "waiting":
+            r["oldest_min"] = age if r["oldest_min"] is None else max(r["oldest_min"], age)
+
+    if claims is not None:      # sampleproject: claims.json says which queue lines a train took
+        live = [c for c in claims if isinstance(c, dict) and (c.get("done") or src.proc(c.get("pid")))]
+        taken = {i for c in live for i in c.get("idx", [])}
+        running = {i for c in live if not c.get("done") for i in c.get("idx", [])}
+        runner = next(({"pid": c.get("pid"), "train_id": c.get("train_id")} for c in live if not c.get("done")), None)
+        last = None
+        for i in range(cur, len(queue)):
+            e = queue[i] if isinstance(queue[i], dict) else {}
+            lane = e.get("lane")
+            if not lane or (i in taken and i not in running):
+                continue
+            count(lane, "running" if i in running else "pending", age_of(e))
+            if i not in running:
+                unrun.append(age_of(e))
+    else:
+        # samplecluster (tools/build-train/train.sh): a run builds the newest registration of each PR after the cursor (the
+        # XO's TRAIN_ONLY runs leave the cursor alone), records each run in results/<id>.json and holds members failing
+        # GitHub checks in waiting.jsonl. A registration is pending until a run has built that PR head; while a
+        # `train.sh run` lives, members.txt is the union it is building.
+        newest = {}
+        for e in queue[cur:]:
+            if isinstance(e, dict) and e.get("pr") is not None:
+                newest[e["pr"]] = e
+        built = {(m.get("pr"), m.get("sha")) for r in st["results"] for m in r.get("members") or [] if isinstance(m, dict)}
+        waiting = {(w.get("pr"), w.get("sha")) for w in st["waiting"] if isinstance(w, dict)}
+        rp = next((p for p in src.pids() if is_train_run(src.cmdline(p))), None)
+        runner, members = None, set()
+        if rp is not None:
+            pr_ = src.proc(rp) or {}
+            log = src.fd_file(rp, 1) or src.fd_file(rp, 2)
+            runner = {"pid": rp, "age_min": round((pr_.get("age_s") or 0) / 60, 1),
+                      "train_id": pathlib.Path(log).stem if log else None}
+            members = {int(w[0]) for w in (ln.split() for ln in src.train_members(st["dir"])) if w and w[0].isdigit()}
+        done = sorted(st["results"], key=lambda r: r.get("age_min") if r.get("age_min") is not None else 1e9)
+        last = ({"train_id": done[0].get("train_id"), "verdict": done[0].get("verdict"), "ended_min": done[0].get("age_min")}
+                if done else None)
+        for pr, e in newest.items():
+            lane, key = e.get("lane"), (pr, e.get("sha"))
+            if not lane:
+                continue
+            if runner and pr in members:
+                count(lane, "running", age_of(e))
+            elif key in waiting:
+                count(lane, "waiting", None)
+            elif key not in built:
+                count(lane, "pending", age_of(e))
+                unrun.append(age_of(e))
+    out = {"dir": st["dir"], "format": "claims" if claims is not None else "results", "consumed": cur,
+           "queued": len(queue), "lanes": lanes, "runner": runner}
+    if claims is None:
+        out["last_train"] = last
+    # Liveness (tick-prelude-train-liveness: 6 lines sat 3 h with no runner while every lane looked busy): lines no run
+    # has built and no runner is building, and for how long. For samplecluster only lines registered after the last run STARTED
+    # count (an older unbuilt line was that run's to skip: merged, stale, or left out by TRAIN_ONLY), dated from the
+    # later of the oldest such line and the last run's end.
+    ages = [a for a in unrun if a is not None]
+    if claims is None and last:
+        try:
+            began = (t - datetime.datetime.strptime(str(last["train_id"])[len("train-"):], "%Y%m%dT%H%M%SZ")
+                     .replace(tzinfo=datetime.timezone.utc)).total_seconds() / 60
+            ages = [a for a in ages if a < began]
+        except (TypeError, ValueError):
             pass
-    return {"consumed": cur, "queued": len(queue), "lanes": lanes}
+    idle = None
+    if ages and runner is None:
+        idle = max(ages)
+        if claims is None and last and last.get("ended_min") is not None:
+            idle = min(idle, last["ended_min"])
+    out["liveness"] = {"unbuilt": len(unrun), "unbuilt_oldest_min": max((a for a in unrun if a is not None), default=None),
+                       "new_unbuilt": len(ages), "no_runner_min": idle,
+                       "stalled": idle is not None and idle >= TRAIN_STALL_MIN}
+    return out
+
+
+def is_train_run(argv):
+    """argv runs samplecluster's `train.sh run` (bash train.sh run); a shell whose -c text names it is one argument."""
+    for i, a in enumerate(argv):
+        if os.path.basename(a) == "train.sh":
+            return argv[i + 1:i + 2] == ["run"]
+    return False
 
 
 def is_remote_run(argv):
-    """argv runs `build_train.py remote-run` (directly or under timeout/env/nice). A shell whose -c text merely names
-    the script is one argument, so it does not count."""
+    """argv runs `build_train.py remote-run` or a remote-cargo job (`remote-cargo|remote_cargo.py [opts] -- cargo ...`;
+    its `status` and `reap` are not jobs), directly or under timeout/env/nice. A shell whose -c text merely names the
+    script is one argument, so it does not count."""
     for i, a in enumerate(argv):
-        if os.path.basename(a) == "build_train.py":
+        b = os.path.basename(a)
+        if b == "build_train.py":
             return "remote-run" in argv[i + 1:]
+        if b in ("remote-cargo", "remote_cargo.py"):
+            return "--" in argv[i + 1:]
     return False
 
 
 def parse_remote_log(head, tail):
     """State and details of a remote run from its log: the LAST marker decides the state."""
     out = {"state": "unknown", "marker": None, "vm": None, "host": None, "start_utc": None, "end_utc": None,
-           "rc": None, "holder": None}
+           "rc": None, "holder": None, "wait": None}
     for text in (head, tail):
         for ln in (text or "").splitlines():
-            m = REMOTE_MARK_RX.match(ln.rstrip("\r"))
+            ln = ln.rstrip("\r")
+            rc = RC_MARK_RX.match(ln)
+            if rc:
+                kind = rc.lastgroup
+                out["state"], out["marker"] = RC_STATE[kind], ln[:120]
+                if kind != "rcexit":
+                    out.update(vm="remote-cargo", rc=None, end_utc=None, start_utc=None, holder=None,
+                               host=f"builder slot {rc.group('slot')}/{rc.group('slots')}" if kind == "rcslot" else None)
+                out["wait"] = RC_WAIT.get(kind)
+                if kind == "rcexit":
+                    out["rc"] = int(rc.group("code"))
+                continue
+            m = REMOTE_MARK_RX.match(ln)
             if not m:
                 continue
             kind = m.lastgroup
+            out["wait"] = None
             out["state"], out["marker"] = REMOTE_STATE[kind], ln[:120]
             if kind == "vm":
                 out.update(vm=m.group("vm"), host=None, start_utc=None, end_utc=None, rc=None, holder=None)
@@ -486,7 +715,7 @@ def remote_run_facts(src, panes):
     on the VM lock, running, ended). The lock and train facts never saw these, so a lane building on a build VM read
     queued_on_lock and one only queued read busy_progressing (panel findings 2026-10-10..14). The log is the regular
     file on the run's stderr (stdout as fallback); a timeout/env wrapper and its python child are one run."""
-    cwds = pane_cwds(panes)
+    cwds, lanes = pane_cwds(panes), pane_lanes(panes)
     if not cwds:
         return []
     t = now()
@@ -505,9 +734,10 @@ def remote_run_facts(src, panes):
             if not kids or len(chain) > 8:
                 break
             chain.append(kids[0])
-        owner = owner_of(src, pid, cwds)
+        owner = owner_of(src, pid, cwds, lanes)
         if owner is None and log:
-            owner = next((pc for pc in cwds if under(log, pc)), None)
+            lm = LANE_TREE_RX.match(log)
+            owner = next((pc for pc in cwds if under(log, pc)), None) or (lm and lanes.get(lm.group("lane")))
         if owner is None or owner == "xo":
             continue
         rec = {"pid": pid, "owner_cwd": owner, "log": log, "log_age_s": None}
@@ -525,7 +755,7 @@ def remote_run_facts(src, panes):
             age_min = round(age / 60, 1) if age is not None else None
         rec.update({"state": info["state"], "vm": info["vm"], "host": info["host"], "since": since, "age_min": age_min,
                     "rc": info["rc"], "holder": info["holder"] if info["state"] == "queued" else None,
-                    "marker": info["marker"]})
+                    "wait": info["wait"] if info["state"] == "queued" else None, "marker": info["marker"]})
         runs.append(rec)
     return sorted(runs, key=lambda r: (r["owner_cwd"], r["pid"]))
 
@@ -577,7 +807,7 @@ def lane_tree(src, clone):
     worktree add` names both). The build train's shared trees are not a lane's."""
     if not clone:
         return clone, "clone_root", "pane has no cwd"
-    train = os.environ.get("NOSTROMO_BUILD_TRAIN_DIR", "/var/tmp/build-train").rstrip("/")
+    train = str(train_dir()).rstrip("/")
     root = clone.rstrip("/")
     trees = [ln[len("worktree "):].strip() for ln in (src.git(clone, "worktree", "list", "--porcelain") or "").splitlines()
              if ln.startswith("worktree ")]
@@ -612,8 +842,10 @@ def lane_git_facts(src, clone):
 
 
 def decision_history(pane_ids):
-    """pane_id -> {nudges_30m, last_categories, last_action, last_action_ts}."""
-    out = {p: {"nudges_30m": 0, "last_categories": [], "last_action": None, "last_action_ts": None} for p in pane_ids}
+    """pane_id -> {nudges_30m, last_categories, last_action, last_action_ts, topic, topic_ts}: `topic` is the newest
+    non-empty `topic` the tick wrote in a decision row, the lane's current task."""
+    out = {p: {"nudges_30m": 0, "last_categories": [], "last_action": None, "last_action_ts": None,
+               "topic": None, "topic_ts": None} for p in pane_ids}
     rd = reports_dir()
     t = now()
     files = [rd / f"orchestrator-{(t - datetime.timedelta(days=d)).strftime('%Y-%m-%d')}.jsonl" for d in (1, 0)]
@@ -633,6 +865,8 @@ def decision_history(pane_ids):
             h = out[pid]
             if r.get("category"):
                 h["last_categories"] = (h["last_categories"] + [r["category"]])[-3:]
+            if isinstance(r.get("topic"), str) and r["topic"].strip():
+                h["topic"], h["topic_ts"] = r["topic"].strip(), r.get("ts")
             act = r.get("action")
             if act and act not in ("none", "escalate"):
                 h["last_action"], h["last_action_ts"] = act, r.get("ts")
@@ -712,7 +946,8 @@ def remote_suggest(p, cat, conf, why, lock_role, same):
             return "busy_progressing", "medium", f"{txt} — not queued (was {cat}: {why})"
         return cat, conf, f"{why}; {txt}"
     if rr["state"] == "queued":
-        txt = f"remote run queued on the {where} VM lock {rr.get('age_min')} min" + \
+        txt = (f"remote run waiting for {rr['wait']} {rr.get('age_min')} min" if rr.get("wait") else
+               f"remote run queued on the {where} VM lock {rr.get('age_min')} min") + \
               (f" behind {rr['holder']}" if rr.get("holder") else "")
         if cat in ("busy_progressing", "busy_stuck") and not (lock_role and lock_role["role"] == "holder"):
             if same >= 2 or cat == "busy_stuck":
@@ -732,7 +967,7 @@ def train_suggest(p, scr, lock_role, same, tokens_same=0):
     if cat != "busy_progressing" or not (tr.get("pending") or tr.get("running")) or \
             (lock_role and lock_role["role"] == "holder"):
         return cat, conf, why
-    q = f"nodee train: {tr.get('pending', 0)} pending, {tr.get('running', 0)} running, oldest {tr.get('oldest_min')}m"
+    q = f"build train: {tr.get('pending', 0)} pending, {tr.get('running', 0)} running, oldest {tr.get('oldest_min')}m"
     if same >= 2:
         return "queued_on_lock", "medium", f"{q}; turn unchanged {same} samples — waiting on the build queue"
     return cat, "medium" if conf == "high" else conf, f"{why}; {q} — read whether it is only polling the train"
@@ -766,6 +1001,13 @@ def _suggest(p, scr, lock_role, same, tokens_same=0):
             if same >= 2:
                 return "busy_progressing", "low", f"turn open, transcript unchanged for {same} samples — read it"
             return "busy_progressing", "high", "turn in flight, transcript moving"
+        tt = p.get("transcript_turn") or {}
+        if hs == "starting" and tt.get("ended"):
+            # The broker reads `starting` until a pane's first turn after the broker started, so a bounce masks
+            # every idle lane (snapshot-starting-masks-idle-after-bounce).
+            return "idle_prompt", "medium", (f"headless_state=starting, but its transcript's last turn ended "
+                                             f"(at {tt.get('ts')}, written {(tt.get('age_s') or 0) // 60} min ago): "
+                                             "idle since before the broker started — give it work")
         return "busy_progressing", "low", f"headless_state={hs} (warming up)"
     if scr["permission_prompt"]:
         return "permission_prompt", "high", "permission prompt on screen"
@@ -868,13 +1110,14 @@ def build(src, write=True, min_sample_s=600):
             err = None
         except Exception as exc:  # noqa: BLE001
             text, err = "", f"{type(exc).__name__}: {exc}"[:120]
-        return p, skip, text, err, lane_git_facts(src, p.get("cwd"))
+        tt = src.transcript_turn(p.get("cwd")) if p.get("headless") and p.get("headless_state") == "starting" else None
+        return p, skip, text, err, lane_git_facts(src, p.get("cwd")), tt
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(panes)))) as pool:
         gathered = list(pool.map(per_pane, panes)) if panes else []
     hashes = {p["pane_id"]: hashlib.sha256(stable_text(text).encode()).hexdigest()[:16]
-              for p, _, text, _, _ in gathered if text}
-    tokens = {p["pane_id"]: token_count(text) for p, _, text, _, _ in gathered if text}
+              for p, _, text, _, _, _ in gathered if text}
+    tokens = {p["pane_id"]: token_count(text) for p, _, text, _, _, _ in gathered if text}
     tracked = update_screen_state(dict(hashes), write, min_sample_s, tokens)
     lock_by_cwd = {}
     if doc["lock"]["holder"] and doc["lock"]["holder"]["owner_cwd"]:
@@ -888,7 +1131,7 @@ def build(src, write=True, min_sample_s=600):
             lock_by_cwd[w["owner_cwd"]] = {"role": "waiter", "age_min": w["age_min"]}
     train_lanes = (doc.get("train") or {}).get("lanes") or {}
     touched = {}
-    for p, skip, text, err, git in gathered:
+    for p, skip, text, err, git, tt in gathered:
         scr = screen_tells(text)
         tr = tracked.get(p["pane_id"], {})
         lock_role = lock_by_cwd.get(p.get("cwd"))
@@ -898,6 +1141,16 @@ def build(src, write=True, min_sample_s=600):
                 touched.setdefault((git["remote"], f), []).append(p.get("label"))
         rec = {k: p.get(k) for k in ("pane_id", "label", "cwd", "headless", "headless_state", "model", "topic",
                                      "idle_for_secs", "ready", "paused", "user_active", "console_active", "connected")}
+        # The broker's topic is the lane's spawn brief and is never updated; the tick's newest decision-row topic is
+        # its current task (panelwfc02e74:M4, panelwfc6a618:M3: 31 Oct briefs shown on 3 Nov).
+        h = hist.get(p.get("pane_id")) or {}
+        rec["topic_brief"] = p.get("topic")
+        if h.get("topic"):
+            rec["topic"], rec["topic_source"] = h["topic"], f"decision row {h.get('topic_ts')}"
+        else:
+            rec["topic_source"] = "broker (spawn brief)"
+        if tt is not None:
+            rec["transcript_turn"] = tt
         rec.update({"skip_reason": skip, "screen": {"read": bool(text), "hash": hashes.get(p["pane_id"]),
                                                     "consecutive_same": tr.get("consecutive_same", 1),
                                                     "tokens": tokens.get(p["pane_id"]),
@@ -934,6 +1187,19 @@ def lane_name(doc, cwd):
     return cwd or "?"
 
 
+def lock_who(doc, r):
+    """A lock holder or waiter by lane; with no lane, its pid and command, and for a holder whose pid has exited, the
+    orphan that still holds its file (cargo-lock-orphan-holder), never a bare `?`."""
+    if r.get("owner_cwd"):
+        return lane_name(doc, r["owner_cwd"])
+    if "orphan_fd_holders" in r:
+        hs = r["orphan_fd_holders"]
+        return (f"pid {r['pid']} (exited; held by orphan " + ", ".join(
+            f"`{h.get('cmd') or '?'}` pid {h['pid']}" + (f" of {lane_name(doc, h['owner_cwd'])}" if h.get("owner_cwd") else "")
+            for h in hs) + ")") if hs else f"pid {r['pid']} (exited; no process holds the file now)"
+    return f"pid {r['pid']} `{r.get('cmd') or '?'}`"
+
+
 def render(doc) -> str:
     pl, lk = doc["plan"], doc["lock"]
     lines = [f"SNAPSHOT {doc['ts']} broker={'ok' if doc['broker']['ok'] else 'DOWN (' + str(doc['broker']['error']) + ')'} "
@@ -944,24 +1210,37 @@ def render(doc) -> str:
         lines.append("lock: no cargo lock file")
     else:
         h = lk["holder"]
-        lines.append("lock: " + (f"holder {lane_name(doc, h['owner_cwd'])} {h['age_min']}m" if h else "free")
-                     + (" · waiters " + ", ".join(f"{lane_name(doc, w['owner_cwd'])} {w['age_min']}m" for w in lk["waiters"])
+        lines.append("lock: " + (f"holder {lock_who(doc, h)} {h['age_min']}m" if h else "free")
+                     + (" · waiters " + ", ".join(f"{lock_who(doc, w)} {w['age_min']}m" for w in lk["waiters"])
                         if lk["waiters"] else ""))
     for sl in lk.get("slots") or []:
         h = sl["holder"]
         if h or sl["waiters"]:
-            lines.append(f"lock {sl['slot']}: " + (f"holder {lane_name(doc, h['owner_cwd'])} {h['age_min']}m" if h else "free")
-                         + (" · waiters " + ", ".join(f"{lane_name(doc, w['owner_cwd'])} {w['age_min']}m"
+            lines.append(f"lock {sl['slot']}: " + (f"holder {lock_who(doc, h)} {h['age_min']}m" if h else "free")
+                         + (" · waiters " + ", ".join(f"{lock_who(doc, w)} {w['age_min']}m"
                                                        for w in sl["waiters"]) if sl["waiters"] else ""))
     tr = doc.get("train") or {}
     if tr.get("lanes"):
-        lines.append("train: " + ", ".join(f"{k} {v['pending']} pending/{v['running']} running (oldest {v['oldest_min']}m)"
+        lines.append("train: " + ", ".join(f"{k} {v['pending']} pending/{v['running']} running"
+                                           + (f"/{v['waiting']} waiting on GitHub checks" if v.get("waiting") else "")
+                                           + (f" (oldest {v['oldest_min']}m)" if v.get("oldest_min") is not None else "")
                                            for k, v in sorted(tr["lanes"].items())))
+    if tr.get("liveness"):
+        lv, rn, lt = tr["liveness"], tr.get("runner"), tr.get("last_train")
+        lines.append(f"train liveness ({tr.get('dir')}): "
+                     + (f"runner pid {rn['pid']} {rn.get('train_id') or ''} {rn.get('age_min', '?')}m" if rn else "no runner")
+                     + (f" · last {lt['train_id']} {lt['verdict']} ended {lt['ended_min']}m ago" if lt else "")
+                     + f" · {lv['unbuilt']} unbuilt registration(s)"
+                     + (f" (oldest {lv['unbuilt_oldest_min']}m)" if lv.get("unbuilt_oldest_min") is not None else "")
+                     + (f", {lv['new_unbuilt']} since the last run started" if tr.get("format") == "results" else "")
+                     + (f" · STALLED: queued lines with no runner for {lv['no_runner_min']}m" if lv.get("stalled")
+                        else f" · no runner for {lv['no_runner_min']}m" if lv.get("no_runner_min") is not None else ""))
     rrs = [(p["label"], p["remote_run"]) for p in doc["panes"] if p.get("remote_run")]
     if rrs:
         lines.append("remote-run: " + ", ".join(
             f"{lb} {r['state']}" + (f" rc={r['rc']}" if r.get("rc") is not None else "")
-            + f" {r.get('host') or r.get('vm') or '?'} {r.get('age_min')}m"
+            + (f" waiting for {r['wait']}" if r.get("wait") else f" {r.get('host') or r.get('vm') or '?'}")
+            + f" {r.get('age_min')}m"
             + (f" (+{r['count'] - 1} more)" if r.get("count", 1) > 1 else "")
             for lb, r in rrs))
     if doc.get("remote_runs_error"):
@@ -989,9 +1268,16 @@ def main() -> int:
     ap.add_argument("--no-state-write", action="store_true")
     ap.add_argument("--min-sample-s", type=int, default=600)
     ap.add_argument("--from-json", help="fixture file (tests)")
+    ap.add_argument("--write-json", help="also write the JSON here, --no-state-write or not (the prelude's QUIET line)")
     a = ap.parse_args()
     src = Fixture(a.from_json) if a.from_json else Live()
     doc = build(src, write=not a.no_state_write, min_sample_s=a.min_sample_s)
+    if a.write_json:
+        try:
+            pathlib.Path(a.write_json).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(a.write_json).write_text(json.dumps(doc, ensure_ascii=False))
+        except OSError:
+            pass
     print(json.dumps(doc, ensure_ascii=False) if a.json else render(doc))
     return 0
 

@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""nostromo-tick-write.py — every /tick end-of-tick write in ONE call (tick.md Step 8).
+
+A tick used to spend four to six tool turns on its routine writes (decision rows, pane-state, the narrow
+self-check, ORCHESTRATOR_STATUS.md, the summary build, a Read of push.json, set_harness_summary), and each
+turn re-reads the XO's whole context (median ~600K tokens). This does them all from one JSON document on
+stdin, in this order, and writes NOTHING unless every row is valid:
+
+  1. confirms this session is the XO (OBSERVER_TERM_PANE_ID set, OBSERVER_TERM_SPAWN_ROLE unset, and the
+     pane id == the broker's /healthz active_controller_pane_id); otherwise exit 3, nothing written;
+  2. builds one decision row per snapshot lane (tick-snapshot.json): the XO's entry for that label, or,
+     for a lane the XO did not list, a quiet default taken from the snapshot, allowed only when the lane is
+     skipped or its suggestion is busy_progressing / queued_on_lock at confidence high (anything else
+     needs the XO's own entry, so an idle lane can never be defaulted past). ts, master_plan_sha, the
+     screen fields, git_remote_url and headless_state come from the snapshot, never from the XO;
+  3. validates every row against tick.md's own vocabularies (Step 5 categories and the row-contract block,
+     read through nostromo-instrument-lib.py, the same parser the category-vocabulary instrument uses);
+  4. appends the rows (+ corrections) to orchestrator-<date>.jsonl, merges pane-state.json, appends the
+     narrow self-check row, rewrites reports/orchestrator/xo-session.json (the XO's messaging address);
+  5. optionally re-runs the floor (--fast), then prepends this tick's block to ORCHESTRATOR_STATUS.md and
+     rewrites its header; `{{FLOOR}}` in the block becomes the newest floor-history verdict verbatim and
+     `{{LANES}}` the per-lane lines;
+  6. runs bin/nostromo-summary-build.py and pushes its payload with the broker's set_harness_summary tool
+     over the XO's own MCP endpoint ($NOSTROMO_BROKER_MCP_URL, bearer $OBSERVER_TERM_TOKEN, never printed).
+
+Input (stdin, JSON):
+  {"lanes": {"<label>": {"category", "topic", "step", "ask", "action", "payload", "action_result",
+                         "collision_heads_ups", "currently_editing", "tick_bias_applied",
+                         "reasoning_summary", "pane_state": {...merged into pane-state.json}}},
+   "corrections": [{"corrects": {"ts", "pane_id"}, "reason"}],
+   "narrow": {"claims_checked": [{"claim", "ground_truth", "held"}], "drift_found": []},
+   "status": {"headline": "<one line>", "block": "<markdown; may hold {{FLOOR}} and {{LANES}}>"},
+   "session_name": "<ListAgents 'This session is <name>' — needed only when the address changed>",
+   "slack_raw": <a slack_poll result, piped to bin/slack-corpus-merge.py>,
+   "cursors": {"slack-ask-cursor.json": "<ts>", "slack-plan-cursor.json": "<ts>"},
+   "refloor": false, "xo_note": "<one line>", "push": true}
+
+Usage:
+  bin/nostromo-tick-write.py --check-xo     one line: am I the XO, and my pinned address (exit 0 / 3)
+  bin/nostromo-tick-write.py < tick.json    the writes (exit 0 ok, 2 invalid input, 3 not the XO)
+Env (selftest): NOSTROMO_REPO_ROOT, NOSTROMO_REPORTS_DIR, NOSTROMO_STATUS_FILE, NOSTROMO_TICK_SKILL,
+  NOSTROMO_SUMMARY_CMD (replaces the summary builder; must write the payload path given as its last arg).
+"""
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import datetime, importlib.util, json, os, pathlib, re, subprocess, sys, tempfile, urllib.request
+
+_p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
+_s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
+lib = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(lib)
+
+REPO = lib.repo_root()
+R = pathlib.Path(lib.reports_dir())
+STATUS = pathlib.Path(os.environ.get("NOSTROMO_STATUS_FILE") or REPO / "ORCHESTRATOR_STATUS.md")
+QUIET_OK = {"busy_progressing", "queued_on_lock"}
+SHA_RE = re.compile(r"^[0-9a-f]{12,64}$")
+
+
+def aw(path, text):
+    """Atomic write: a reader never sees a half-written file."""
+    path = pathlib.Path(path)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def check_xo():
+    """-> (is_xo, reason, pane_id)."""
+    pane = os.environ.get("OBSERVER_TERM_PANE_ID", "")
+    if not pane:
+        return False, "no OBSERVER_TERM_PANE_ID: not a term session", ""
+    if os.environ.get("OBSERVER_TERM_SPAWN_ROLE"):
+        return False, f"OBSERVER_TERM_SPAWN_ROLE={os.environ['OBSERVER_TERM_SPAWN_ROLE']}: a crew session", pane
+    base = os.environ.get("OBSERVER_TERM_BROKER_URL", "")
+    if not base:
+        return False, "no OBSERVER_TERM_BROKER_URL", pane
+    try:
+        hz = json.load(urllib.request.urlopen(base.rstrip("/") + "/healthz", timeout=5))
+    except Exception as e:  # noqa: BLE001
+        return False, f"broker /healthz unreadable ({e})", pane
+    active = hz.get("active_controller_pane_id")
+    if active != pane:
+        return False, f"broker's active controller is {active}, this pane is {pane}", pane
+    return True, "active controller", pane
+
+
+def xo_session(now, pane, session_name):
+    """Rewrite xo-session.json; the name is carried while the messaging address is unchanged."""
+    path = R / "xo-session.json"
+    try:
+        prev = json.load(open(path))
+    except Exception:
+        prev = {}
+    addr = "uds:" + os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+    name = session_name or (prev.get("session_name") if prev.get("address") == addr else "") or ""
+    doc = {"ts": now, "pane_id": pane, "address": addr, "claude_pid": os.environ.get("CLAUDE_PID", ""),
+           "session_name": name or "UNKNOWN (run ListAgents and pass session_name)"}
+    aw(path, json.dumps(doc, indent=1) + "\n")
+    return doc
+
+
+def floor_line():
+    try:
+        rows = (R / "instruments" / "floor-history.jsonl").read_text(errors="ignore").splitlines()
+        f = json.loads([r for r in rows if r.strip()][-1])
+    except Exception as e:  # noqa: BLE001
+        return f"UNREAD (floor-history: {e})"
+    s = f"{f.get('close_or_block')} " + ", ".join(f.get("attention") or [])
+    if f.get("blocking"):
+        s += " · blocking: " + ", ".join(map(str, f["blocking"]))
+    return s + f" ({f.get('mode')}, {f.get('ts')})"
+
+
+def mcp_call(tool, arguments):
+    url, tok = os.environ.get("NOSTROMO_BROKER_MCP_URL", ""), os.environ.get("OBSERVER_TERM_TOKEN", "")
+    if not url or not tok:
+        raise RuntimeError("NOSTROMO_BROKER_MCP_URL or OBSERVER_TERM_TOKEN unset")
+
+    def post(body, sid=None):
+        h = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
+             "Accept": "application/json, text/event-stream"}
+        if sid:
+            h["Mcp-Session-Id"] = sid
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=h)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw, sid2 = resp.read().decode(), resp.headers.get("mcp-session-id") or ""
+        ds = [l[6:] for l in raw.splitlines() if l.startswith("data: ") and l[6:].strip()]
+        m = re.search(r"\{.*\}", ds[-1] if ds else raw, re.S)
+        return (json.loads(m.group(0)) if m else {}), sid2
+
+    _, sid = post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                              "clientInfo": {"name": "nostromo-tick-write", "version": "1"}}})
+    post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+    r, _ = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": tool, "arguments": arguments}}, sid)
+    return json.loads(r["result"]["content"][0]["text"])
+
+
+def idle_str(secs):
+    if not isinstance(secs, (int, float)):
+        return "idle ?"
+    return f"idle {int(secs) // 60}m" if secs >= 60 else f"idle {int(secs)}s"
+
+
+def build_rows(doc, snap, ps, now):
+    """-> (rows, lane_lines, defaulted, errors)."""
+    known, verr = lib.tick_categories()
+    vocabs, _fields, cerr = lib.tick_row_contract()
+    if verr or cerr:
+        return [], [], 0, [f"tick.md vocabulary unreadable: {verr or cerr}"]
+    sha = str(snap.get("master_plan_sha") or "").strip()
+    errs = [] if SHA_RE.match(sha) else [f"snapshot master_plan_sha {sha!r} is not a plan digest"]
+    given = dict(doc.get("lanes") or {})
+    panes = snap.get("panes") or []
+    labels = {p.get("label") for p in panes}
+    errs += [f"lane {l!r} is not in the snapshot" for l in given if l not in labels]
+    rows, lines, defaulted = [], [], 0
+    for p in panes:
+        lab, pid = p.get("label"), p.get("pane_id")
+        sug = p.get("suggested") or {}
+        e = given.get(lab)
+        if e is None:
+            if p.get("skip_reason"):
+                e = {"category": sug.get("category") or "unclear",
+                     "reasoning_summary": f"skipped: {p['skip_reason']}"}
+            elif sug.get("category") in QUIET_OK and sug.get("confidence") == "high":
+                e = {"category": sug["category"], "reasoning_summary": f"quiet: {sug.get('why') or 'snapshot'}"}
+            else:
+                errs.append(f"lane {lab!r} needs an explicit entry (snapshot suggests "
+                            f"{sug.get('category')}/{sug.get('confidence')}; only a skipped lane or a high-"
+                            f"confidence {'/'.join(sorted(QUIET_OK))} lane may default)")
+                continue
+            defaulted += 1
+        topic = e.get("topic") or (ps.get(pid) or {}).get("last_topic") or p.get("topic") or ""
+        sc = p.get("screen") or {}
+        row = {"ts": now, "pane_id": pid, "label": lab, "category": e.get("category")}
+        if sc.get("read"):
+            row.update(screen_read=True, screen_hash=str(sc.get("hash") or "")[:16],
+                       screen_delta_from_last=(sc.get("consecutive_same") == 1))
+        else:
+            row["screen_read"] = False
+        row.update(topic=topic[:80], currently_editing=e.get("currently_editing") or [],
+                   git_remote_url=re.sub(r"\.git$", "", str((p.get("git") or {}).get("remote") or "")),
+                   action=e.get("action") or "none", payload=e.get("payload") or "",
+                   action_result=e.get("action_result") or {},
+                   collision_heads_ups=e.get("collision_heads_ups") or [],
+                   tick_bias_applied=e.get("tick_bias_applied") or "none",
+                   reasoning_summary=str(e.get("reasoning_summary") or "").strip(), master_plan_sha=sha)
+        if p.get("headless"):
+            row["headless_state"] = p.get("headless_state")
+        if row["category"] not in known:
+            errs.append(f"lane {lab!r}: category {row['category']!r} is not one of {sorted(known)}")
+        for fld, allowed in vocabs.items():
+            if row.get(fld) not in allowed:
+                errs.append(f"lane {lab!r}: {fld} {row.get(fld)!r} is not one of {sorted(allowed)}")
+        if not row["reasoning_summary"]:
+            errs.append(f"lane {lab!r}: empty reasoning_summary")
+        rows.append(row)
+        skip = f" · SKIP {p['skip_reason']}" if p.get("skip_reason") else ""
+        step = f" · {e['step']}" if e.get("step") else ""
+        lines.append(f"- [{lab}] {row['category']} · {topic[:80]}{step} · {idle_str(p.get('idle_for_secs'))}"
+                     f" · ask: {e.get('ask') or 'none'} · {row['action']}{skip}")
+    return rows, lines, defaulted, errs
+
+
+def main():
+    if "--check-xo" in sys.argv[1:]:
+        ok, why, pane = check_xo()
+        try:
+            cur = json.load(open(R / "xo-session.json"))
+        except Exception:
+            cur = {}
+        addr = "uds:" + os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+        print(f"xo: {'YES' if ok else 'NO'} ({why}) pane={pane or '-'} address={addr} pinned_name="
+              f"{cur.get('session_name') if cur.get('address') == addr else 'NONE (run ListAgents)'}"
+              + ("" if ok else " -> read-only run: no pane actions, Slack posts or report writes"))
+        cur_ts = {}
+        for n in ("ask", "plan"):
+            try:
+                cur_ts[n] = json.load(open(R / f"slack-{n}-cursor.json")).get("since_ts")
+            except Exception:
+                cur_ts[n] = None
+        print(f"slack cursors: ask={cur_ts['ask'] or 'unset (seed to now)'} plan={cur_ts['plan'] or 'unset'}")
+        return 0 if ok else 3
+    try:
+        doc = json.load(sys.stdin)
+    except Exception as e:  # noqa: BLE001
+        print(f"tick-write: input is not JSON ({e}); nothing written"); return 2
+    ok, why, pane = check_xo()
+    if not ok:
+        print(f"tick-write: NOT the XO ({why}); nothing written"); return 3
+    now = datetime.datetime.now().astimezone().replace(microsecond=0)
+    nows = now.isoformat()
+    try:
+        snap = json.load(open(R / "tick-snapshot.json"))
+    except Exception as e:  # noqa: BLE001
+        print(f"tick-write: snapshot unreadable ({e}); nothing written"); return 2
+    ps_path = R / "pane-state.json"
+    try:
+        ps = json.load(open(ps_path))
+    except Exception:
+        ps = {}
+    rows, lines, defaulted, errs = build_rows(doc, snap, ps, nows)
+    narrow = doc.get("narrow") or {}
+    claims = narrow.get("claims_checked")
+    if not isinstance(claims, list) or not claims:
+        errs.append("narrow.claims_checked is empty: re-derive at least this tick's load-bearing claim")
+    elif any(c.get("held") not in (True, False, "unverified") for c in claims):
+        errs.append("narrow: every claim's held is true, false or \"unverified\"")
+    st = doc.get("status") or {}
+    if not str(st.get("headline") or "").strip() or not str(st.get("block") or "").strip():
+        errs.append("status.headline and status.block are required")
+    corr = doc.get("corrections") or []
+    for c in corr:
+        if not (c.get("corrects") or {}).get("pane_id") or len(str(c.get("reason") or "")) < 20:
+            errs.append("a correction needs corrects.pane_id and a reason of >= 20 chars")
+    if errs:
+        print("tick-write: INVALID, nothing written:\n  " + "\n  ".join(errs)); return 2
+
+    with open(R / f"orchestrator-{now.date().isoformat()}.jsonl", "a") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+        for c in corr:
+            f.write(json.dumps({"row_type": "correction", "corrects": c["corrects"], "reason": c["reason"],
+                                "ts": nows}) + "\n")
+    live = {p.get("pane_id") for p in snap.get("panes") or []}
+    if live:
+        ps = {k: v for k, v in ps.items() if k in live}
+    for r in rows:
+        e = ps.get(r["pane_id"]) or {}
+        e.update(label=r["label"], last_categories=(e.get("last_categories") or [])[-4:] + [r["category"]],
+                 last_topic=r["topic"])
+        e.update((doc.get("lanes") or {}).get(r["label"], {}).get("pane_state") or {})
+        ps[r["pane_id"]] = e
+    aw(ps_path, json.dumps(ps, indent=1) + "\n")
+    with open(R / "adversarial-narrow.jsonl", "a") as f:
+        f.write(json.dumps({"ts": nows, "phase": "narrow", "tick": nows, "claims_checked": claims,
+                            "drift_found": narrow.get("drift_found") or []}) + "\n")
+    xs = xo_session(nows, pane, doc.get("session_name"))
+    if doc.get("slack_raw"):
+        subprocess.run([sys.executable, str(REPO / "bin" / "slack-corpus-merge.py")], cwd=str(REPO),
+                       input=doc["slack_raw"] if isinstance(doc["slack_raw"], str) else json.dumps(doc["slack_raw"]),
+                       capture_output=True, text=True, timeout=60)
+    for name, ts in (doc.get("cursors") or {}).items():
+        if re.fullmatch(r"slack-[a-z]+-cursor\.json", name) and ts:
+            aw(R / name, json.dumps({"since_ts": str(ts)}) + "\n")
+
+    if doc.get("refloor"):
+        subprocess.run([sys.executable, str(REPO / "bin" / "nostromo-floor.py"), "--fast"],
+                       cwd=str(REPO), capture_output=True, timeout=600)
+    stamp = now.strftime("%Y-%m-%d %H:%M %Z")
+    block = str(st["block"]).replace("{{FLOOR}}", floor_line()).replace("{{LANES}}", "\n".join(lines))
+    try:
+        old = STATUS.read_text()
+    except Exception:
+        old = ""
+    if old.startswith("# Orchestrator status"):
+        old = old.split("\n", 1)[1] if "\n" in old else ""
+    aw(STATUS, f"# Orchestrator status — {stamp} — {st['headline'].strip()}\n\n## Tick {stamp}\n"
+               f"{block.strip()}\n\n{old.lstrip()}")
+
+    push = "skipped"
+    if doc.get("push", True):
+        out = R / "tick-write-push.json"
+        cmd = (os.environ["NOSTROMO_SUMMARY_CMD"].split() if os.environ.get("NOSTROMO_SUMMARY_CMD") else
+               [sys.executable, str(REPO / "bin" / "nostromo-summary-build.py"), "--xo-note",
+                str(doc.get("xo_note") or "")[:300], "--push-out"]) + [str(out)]
+        b = subprocess.run(cmd, cwd=str(REPO), capture_output=True, text=True, timeout=300)
+        if b.returncode != 0 or not out.exists():
+            push = f"FAILED: summary build rc={b.returncode} {b.stderr.strip()[-200:]}"
+        else:
+            for l in b.stdout.strip().splitlines()[-2:]:
+                print("  " + l)
+            try:
+                res = mcp_call("set_harness_summary", {"summary_json": out.read_text()})
+                push = "ok" if res.get("ok") else f"REJECTED: {res.get('error')}"
+            except Exception as e:  # noqa: BLE001
+                push = f"FAILED: {e}"
+        if push != "ok":
+            push += " (harness-summary.json on disk is the backstop)"
+    print(f"tick-write: {len(rows)} rows ({defaulted} quiet defaults), {len(corr)} corrections, pane-state, "
+          f"narrow ({len(claims)} claims), status block {stamp}, xo-session {xs['session_name']}; "
+          f"summary push {push}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

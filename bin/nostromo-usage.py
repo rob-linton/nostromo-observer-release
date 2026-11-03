@@ -358,6 +358,8 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         rec["retry_after_secs"] = a.get("retry_after_secs") or 0
         rec["rate_limited_until_local"] = _local(until) if until else None
         rec["backoff_429"] = bool(until and until > now_ms - BACKOFF_GRACE_MIN * 60000.0)
+        # seconds the broker still waits before it re-polls; 0 once the stamp has passed (the next poll re-asks)
+        rec["rate_limited_remaining_s"] = max(0, round((until - now_ms) / 1000.0)) if until else 0
         if not _num(a.get("updated_at_ms")):
             # Never measured (panel89b9:C2): report it as stale, and never as headroom below.
             rec["stale"] = True
@@ -484,6 +486,13 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
     }
 
 
+def backoff_left(r) -> str:
+    """The 429 back-off's time remaining, in words."""
+    left = r.get("rate_limited_remaining_s") or 0
+    return (f"{left // 60}m {left % 60}s left" if left >= 60 else f"{left}s left") if left > 0 \
+        else "stamp passed; the broker's next poll re-asks"
+
+
 def _fmt(v, suffix="%"):
     return "?" if v is None else f"{v:g}{suffix}"
 
@@ -498,8 +507,8 @@ def _human(res: dict, recorded) -> str:
         if r.get("reserve_drain"):
             flags.append(f"RESERVE DRAIN +{r['reserve_drain']['rise_pts']:g}/{r['reserve_drain']['over_min']}m while inactive")
         if r.get("backoff_429"):
-            flags.append(f"429 back-off until {r['rate_limited_until_local']} "
-                         f"(Retry-After {r['retry_after_secs']}s), no restart")
+            flags.append(f"429 back-off until {r['rate_limited_until_local']} ({backoff_left(r)}; "
+                         f"Retry-After {r['retry_after_secs']}s), no restart")
         if r["stale"]:
             flags.append("STALE broker reading " + ("never taken" if r["measured_age_min"] is None
                                                     else f"{r['measured_age_min']:g}m old"))

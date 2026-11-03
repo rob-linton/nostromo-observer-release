@@ -287,6 +287,11 @@ nmN = acctN("x", MS(NOW + 10 * timedelta(minutes=1)), 600); nmN["updated_at_ms"]
 resN5 = run([], snap(NOW, [nmN]))
 check("N RED: a never-measured account in back-off reads 'unmeasured: 429 back-off until', not 'never measured'",
       "unmeasured: 429 back-off until" in resN5["accounts"][0]["trend"], f"trend={resN5['accounts'][0]['trend']}")
+check("N RED: the back-off's time remaining is in --json (32 min = 1920 s) and the human line ('32m 0s left')",
+      recN.get("rate_limited_remaining_s") == 1920 and "32m 0s left" in hN, f"remaining={recN.get('rate_limited_remaining_s')}")
+check("N GREEN: a passed stamp has 0 s left and says the next poll re-asks",
+      resN2["accounts"][0].get("rate_limited_remaining_s") == 0 and "next poll re-asks" in m._human(resN2, None),
+      f"remaining={resN2['accounts'][0].get('rate_limited_remaining_s')}")
 
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)

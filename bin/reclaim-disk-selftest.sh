@@ -161,6 +161,34 @@ else echo "FAIL V8 (a /var/tmp target was deleted)"; fail=1; fi
 OUT="$(env "${VARGS[@]}" RECLAIM_OS=Darwin DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 check V9 present "tmutil deletelocalsnapshots"
 
+# P1 (reclaim-disk-proc-race-noise): a compiler that exits between pgrep and the /proc read. A stub pgrep names a
+# pid that has already exited; the guard must not print the shell's "No such file or directory" for it.
+mkdir -p "$F/stub" || exit 2
+sleep 0 & DEAD=$!; wait "$DEAD"
+printf '#!/bin/sh\necho %s\n' "$DEAD" > "$F/stub/pgrep"; chmod +x "$F/stub/pgrep"
+OUT="$(PATH="$F/stub:$PATH" HOME="$F" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check P1 absent "No such file or directory"
+check P1b present "DRY would rm $C/backend/target/debug/incremental"   # non-vacuity: the guard got past the scan
+
+# O1-O4 (disk-guard-blind-to-active-incremental, 2026-11-01): checkouts outside the CLONES list (the samplecluster lanes)
+# hold GBs of incremental/. With no clone target to clean the guard must list them, say which is safe to remove
+# (no live compiler, no cargo-lock holder) and which is a live build, and delete neither, even on a non-dry run.
+H3="$F/home3"; OI="$H3/src/samplecluster/target/debug/incremental"; BI="$H3/src/samplecluster2-wt/target/debug/incremental"
+mkdir -p "$OI" "$BI" "$F/vt-empty" || exit 2
+"${G[@]}" -C "$H3/src/samplecluster" init -q && "${G[@]}" -C "$H3/src/samplecluster2-wt" init -q || exit 2
+head -c 2097152 /dev/zero > "$OI/cache.bin"; head -c 2097152 /dev/zero > "$BI/cache.bin"
+LOCK5="$F/cargo5.lock"; : > "$LOCK5"
+(cd "$H3/src/samplecluster2-wt" && exec flock "$LOCK5" sleep 60) >/dev/null 2>&1 & PIDS=($!)   # holder: a live build there
+sleep 0.5
+OUT="$(HOME="$H3" NOSTROMO_CARGO_LOCK="$LOCK5" RECLAIM_VARTMP_ROOTS="$F/vt-empty" RECLAIM_OTHER_MIN_MB=1 \
+       RECLAIM_OS=Linux DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=0 bash "$F/bin/reclaim-disk.sh" 2>&1)"
+cleanup_locks
+check O1 present "$OI 2M, no live compiler or cargo-lock holder: safe to remove"
+check O2 present "$BI 2M, LIVE BUILD"
+check O3 present "outside this guard's clones"
+n=$((n+1)); if [ -f "$OI/cache.bin" ] && [ -f "$BI/cache.bin" ]; then echo "PASS O4 (report only: neither incremental/ deleted on a non-dry run)"
+else echo "FAIL O4 (an incremental/ outside the guard's clones was deleted)"; fail=1; fi
+
 if [ "$fail" -ne 0 ]; then
   echo "--- guard output ---"; printf '%s\n' "$OUT" | sed "s#$F#<fixture>#g"
   echo "selftest: FAIL"; exit 1

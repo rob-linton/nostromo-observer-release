@@ -913,6 +913,17 @@ with tempfile.TemporaryDirectory() as d:
     check("GQL-3: a failed gh lookup fails closed: both stay aged",
           "gql-merged" in aged and "gql-absent" in aged and rc == 1)
 
+# CORR — a `row_type: correction` row amends an earlier row's text; it is not an escalation and
+# never ages (escalation-aging-reads-correction-rows: the 31 Oct 22:40 correction rows were AGED).
+# Shapes copied from escalations.jsonl rows 3-4 of 2026-10-31.
+_corr = {"row_type": "correction", "ts": _ago(40), "corrects": {"closes": "x", "closed_at": _ago(41)},
+         "reason": "Time stamp in the close reason is wrong: it says 22:5x; the close was at 22:4x."}
+_corr2 = {"row_type": "correction", "ts": _ago(40), "corrects": {"row_type": "correction", "ts": _ago(40)},
+          "reason": "Exact times: the stood_down close row closed_at 22:40:11."}
+rc, aged = run([_corr, _corr2, esc_at("still_open", 40, label="panel", severity="high", id="corr-real")])
+check("CORR: correction rows never age, and a real old escalation beside them still does",
+      aged == {"corr-real"} and rc == 1)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s): {FAILS}")

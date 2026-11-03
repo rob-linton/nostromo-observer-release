@@ -229,6 +229,138 @@ check("an in-progress run with a failed job prints RED 'failing (in progress)' w
       "RED ExampleOrg/sampleproject CI Nightly run 39103141812 failing (in progress; failed: Clippy)" in r8.stdout
       and "tick-main-ci-39103141812" in r8.stdout and "None" not in r8.stdout and "runs green" not in r8.stdout)
 
+# F4 (panelwf8fa802:M9, panelwfa722de:M5): samplecluster's mainci.out had "workflows": [] (ci.yml is workflow_dispatch only)
+# and the prelude printed "newest main runs green". No workflow run on main is no CI, never green.
+_mc = {"ts": "t", "repos": ["review-maintainer/samplecluster"], "error": None, "cached_age_min": 16.7, "red": [], "unread": [],
+       "in_progress": [], "results": [{"repo": "review-maintainer/samplecluster", "workflows": [], "error": None, "stale": False}]}
+(B / "nostromo-main-ci.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_mc!r}))\n")
+r9 = prelude("--only", "mainci", env=env)[0]
+check("F4: a repo with no workflow runs on main prints no CI and that the build train is the gate, never green",
+      "review-maintainer/samplecluster has no CI workflow runs on main: not green, the build train is the gate" in r9.stdout
+      and "green" not in r9.stdout.replace("not green", ""))
+_mc["repos"].append("ExampleOrg/sampleproject")
+_mc["results"].append({"repo": "ExampleOrg/sampleproject", "workflows": [{"name": "CI", "conclusion": "success"}], "error": None})
+(B / "nostromo-main-ci.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_mc!r}))\n")
+r10 = prelude("--only", "mainci", env=env)[0]
+check("F4: with one CI repo and one without, green is claimed only for the repos that have CI",
+      "newest main runs green on the repos that have CI" in r10.stdout and "review-maintainer/samplecluster has no CI" in r10.stdout)
+
+# panelwfc8678e:M4: the status said "Backlog: 1 open" (a --since count) while 89 were open. The prelude's count is the
+# open total, and a since-count is labelled as one.
+import datetime  # noqa: E402
+_now = datetime.datetime.now().astimezone()
+_bl = [{"id": "a", "first_ts": (_now - datetime.timedelta(hours=1)).isoformat()},
+       {"id": "b", "first_ts": (_now - datetime.timedelta(days=3)).isoformat()}, {"id": "c", "first_ts": "2026-10-01T00:00"}]
+(B / "nostromo-harness-backlog.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_bl!r}))\n")
+r11 = prelude("--only", "plan", env=env)[0]
+check("backlog: the open total, with the 24 h count labelled as a subset",
+      "harness backlog 3 open in total (1 of them first filed in the last 24 h)" in r11.stdout)
+
+# usage-429-prelude-display: the back-off's time remaining is printed, and never a restart.
+_bo3 = dict(USAGE, budget_pressure=False, reasons=[],
+            accounts=[dict(USAGE["accounts"][0], measured_age_min=47.0, backoff_429=True, rate_limited_until_local="01:29",
+                           retry_after_secs=900, rate_limited_remaining_s=754), USAGE["accounts"][1]])
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_bo3!r}))\n")
+r12 = prelude("--only", "usage", env=env)[0]
+check("429: the back-off prints its time remaining (12m 34s left) and no restart",
+      "429 back-off until 01:29 (12m 34s left" in r12.stdout and "PRIORITY ONE" not in r12.stdout)
+
+# Extra prelude items (tick.md efficiency): the --check-xo lines, the Slack ask/plan fetch since the cursors (the
+# operator's messages in full, bots and 🛰️ posts dropped, the ask payload merged into the corpus except on --diagnose),
+# a short lane-report file inline, and the QUIET verdict.
+Q = D / "quiet"
+QB, QR = Q / "bin", Q / "rep"
+for d in (QB, QR):
+    d.mkdir(parents=True)
+for f in B.iterdir():
+    (QB / f.name).write_text(f.read_text())
+    (QB / f.name).chmod(0o755)
+QCALLS = Q / "corpus.log"
+
+
+def qstub(name, body):
+    (QB / name).write_text("#!/usr/bin/env python3\nimport json, sys, time, os, pathlib\n" + body)
+    (QB / name).chmod(0o755)
+
+
+LANES = [{"label": "w1", "suggested": {"category": "busy_progressing", "confidence": "high"}},
+         {"label": "w2", "suggested": {"category": "queued_on_lock", "confidence": "high"}},
+         {"label": "w3", "suggested": {"category": None, "confidence": None}}]
+
+
+def qsnap(lanes):
+    qstub("nostromo-tick-snapshot.py", "a = sys.argv\np = a[a.index('--write-json') + 1]\nimport datetime\n"
+          "pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True)\n"
+          f"pathlib.Path(p).write_text(json.dumps({{'ts': datetime.datetime.now().astimezone().isoformat(), 'panes': {lanes!r}}}))\n"
+          "print('SNAPSHOT panes=3')\n")
+
+
+qsnap(LANES)
+qstub("nostromo-floor.py", "print(json.dumps({'mode': 'advisory', 'close_or_block': 'CLEAR', 'duration_s': 1, 'gates': {}}))\n")
+qstub("nostromo-usage.py", "print(json.dumps({'budget_pressure': False, 'reasons': [], 'accounts': [{'email': 'a@x', "
+      "'active': True, 'five_hour_pct': 10, 'seven_day_pct': 20, 'measured_age_min': 2.0}]}))\n")
+qstub("sync-claude-accounts.py", "print('sync: nothing to lend')\n")
+qstub("reclaim-disk.sh", "")
+(QB / "reclaim-disk.sh").write_text("#!/usr/bin/env bash\necho 'reclaim-disk: 40% used'\n")
+qstub("nostromo-main-ci.py", "print(json.dumps({'repos': ['x/y'], 'error': None, 'red': [], 'unread': [], 'in_progress': [], "
+      "'results': [{'repo': 'x/y', 'workflows': [{'name': 'CI'}]}]}))\n")
+qstub("nostromo-lane-reports.py", "print('lane-reports: 0 report(s) across 0 lane(s)')\n")
+qstub("nostromo-tick-write.py", "print('xo: YES (pane matches) pane=p address=uds:/x pinned_name=xo-1')\n"
+      "print('slack cursors: ask=100.0 plan=200.0')\n")
+qstub("slack-corpus-merge.py", f"open({str(QCALLS)!r}, 'a').write(sys.stdin.read() + '\\n')\n"
+      "print('slack-corpus-merge: +1 new operator msg(s); corpus now 9 total -> x')\n")
+(QR / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "100.0"}))
+(QR / "slack-plan-cursor.json").write_text(json.dumps({"since_ts": "200.0"}))
+SLACK = Q / "slack.json"
+user = __import__("getpass").getuser()
+
+
+def slack(ask_msgs):
+    SLACK.write_text(json.dumps({f"nostromo-{user}-ask": {"ok": True, "latest_ts": "101.0", "messages": ask_msgs},
+                                 f"nostromo-{user}-plan": {"ok": True, "latest_ts": "200.0", "messages": []}}))
+
+
+slack([{"ts": "100.5", "text": "🛰️ our own post", "author_kind": "user", "is_operator": True},
+       {"ts": "100.6", "text": "a bot", "author_kind": "bot", "is_operator": False, "bot_id": "B1"}])
+QENV = dict(ENV, NOSTROMO_PRELUDE_BIN=str(QB), NOSTROMO_REPORTS_DIR=str(QR), NOSTROMO_PRELUDE_SLACK_JSON=str(SLACK))
+QENV.pop("NOSTROMO_FLEET_CHANNELS", None)
+rq = prelude(env=QENV)[0].stdout
+check("xo: the --check-xo lines (XO verdict, pinned address, Slack cursors) are printed",
+      "xo: YES (pane matches)" in rq and "slack cursors: ask=100.0 plan=200.0" in rq)
+check("slack: bots and our own 🛰️ posts are not operator messages; the latest_ts is given for the Step 8 cursors",
+      "ask 0 new operator message(s) since 100.0 (latest_ts 101.0)" in rq and "OPERATOR" not in rq)
+check("QUIET=yes when every lane is busy/queued at high or skipped and nothing needs the operator",
+      "QUIET=yes" in rq and "poll_answers()" in rq)
+qsnap(LANES + [{"label": "w4", "suggested": {"category": "idle_prompt", "confidence": "medium"}}])
+slack([{"ts": "100.7", "text": "GO on the merge " + "x" * 30, "author_kind": "user", "is_operator": True}])
+QCALLS.write_text("")
+rq2 = prelude(env=QENV)[0].stdout
+check("slack: a new operator message is printed in full, and the ask payload is merged into the corpus",
+      "OPERATOR ask 100.7: GO on the merge" in rq2 and "ask corpus: slack-corpus-merge: +1" in rq2
+      and "GO on the merge" in QCALLS.read_text())
+check("QUIET=no names an idle lane and the operator message",
+      "QUIET=no" in rq2 and "w4 idle_prompt/medium" in rq2 and "1 operator message(s) in ask" in rq2)
+QCALLS.write_text("")
+rq3 = prelude("--diagnose", env=QENV)[0].stdout
+check("--diagnose still reads Slack but never merges the corpus",
+      "OPERATOR ask 100.7" in rq3 and QCALLS.read_text() == "")
+SMALL = QR / "lane-reports" / "lane-reports-small.txt"
+SMALL.parent.mkdir()
+SMALL.write_text("===== w1 (/src/w1): 1 unread report(s)\n--- 2026-11-03T06:21:56Z\n#527 merged as abc123\n")
+BIG = QR / "lane-reports" / "lane-reports-big.txt"
+BIG.write_text("x" * 9000 + "\n")
+for path, name in ((SMALL, "small"), (BIG, "big")):
+    qstub("nostromo-lane-reports.py", f"print('lane-reports: 1 report(s) across 1 lane(s) written to {path}')\n"
+          "print('  w1: 1 report(s), from line 2')\n")
+    out_l = prelude("--only", "lanes", env=QENV)[0].stdout
+    if name == "small":
+        check("lanes: a short report file is printed inline, whole, with no Read needed",
+              "the whole file" in out_l and "  | #527 merged as abc123" in out_l and "(end of lane reports)" in out_l
+              and "Read " not in out_l)
+    else:
+        check("lanes: a report file over the inline limit is never cut: the XO is told to Read it",
+              f"Read {BIG} in full" in out_l and "x" * 100 not in out_l)
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")

@@ -7,6 +7,10 @@ an unchanged screen with no action for four ticks is a possible missed hang, whi
 categorized busy_stuck is not; escalations split by class with closes counted separately; backlog
 opened/closed/open-now; panel fires and tokens; floor median/p90/flagged share; and the effort split
 (panel-driven / promotion / other harness commits against execution-repo commits, and the share).
+F5-F9: time before the plan went IN_FLIGHT is at_rest, not dead; a 30-min gap is a missed tick; each dead window
+names its loop-outage row or says it has none (a lane outage or an old close does not count); progress leaves
+RETIRED / NOT_SELECTED rows out of the ratio and a recount out of the delta; zero harness commits under the freeze
+gives no commit share.
 An empty decision log exits 2 (VACUOUS), never a clean report.
 Run: python3 bin/nostromo-loop-stats-selftest.py   (exit 0 = all pass)
 """
@@ -90,7 +94,7 @@ def git(repo, *args, env=None):
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env)
 
 
-def mkrepo(name, commits):
+def mkrepo(name, commits, base=200):
     repo = D / name
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
@@ -101,7 +105,7 @@ def mkrepo(name, commits):
         (repo / fname).parent.mkdir(parents=True, exist_ok=True)
         (repo / fname).write_text(f"{i}\n")
         git(repo, "add", fname)
-        stamp = ago(200 - i)
+        stamp = ago(base - i)
         env = dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
         git(repo, "commit", "-q", "-m", msg, env=env)
     return repo
@@ -161,7 +165,10 @@ check("floor: 4 runs, median 3.5s, p90 40s, flagged 0.25", f["runs"] == 4 and f[
       and f["p90_s"] == 40.0 and f["flagged_share"] == 0.25)
 ef = j["effort"]
 check("effort: harness commits split panel-driven 2 / promotion 2 / other 1",
-      ef["harness"] == {"commits": 5, "panel_driven": 2, "promotion": 2, "other": 1})
+      {k: ef["harness"].get(k) for k in ("commits", "panel_driven", "promotion", "other")}
+      == {"commits": 5, "panel_driven": 2, "promotion": 2, "other": 1})
+check("F9: the harness side carries the audit spend (panel tokens in the window), not only commits",
+      ef["harness"].get("audit_tokens") == 1200000 and ef["harness"].get("audit_fires") == 1)
 check("effort: only the plan's PR/acp1- merges count as product (6 of 16 on main), harness_share 5/11",
       ef["product"]["commits"] == 6 and ef["product"]["repo_commits"] == 16
       and ef["product"]["branch_prefix"] == "PR/acp1-" and ef["harness_share"] == round(5 / 11, 2))
@@ -203,6 +210,70 @@ check("F4: windows overlapping a stand-down are reported as stood_down, apart fr
       sorted(d["minutes"] for d in c7.get("stood_down_windows", [])) == [60, 90, 90])
 check("F4: only the 55 min of the leading edge outside any stand-down stays dead, and dead_minutes leaves the rest out",
       [d["minutes"] for d in c7["dead_windows"]] == [55] and c7["dead_minutes"] == 55)
+# F5-F7 (panelwfc02e74:M1, panelwf8fa802:M7, tick-missed-0512, loop-dead-window-no-outage-row-1013), on their own
+# reports dir. PLAN_STATE went NONE -> IN_FLIGHT 300 min ago; ticks at 240..180, a 30-min gap (180 -> 150), ticks to
+# 105, a 90-min hole (105 -> 15), then 15 and 5. The guard filed an xo-silent row inside the hole; a lane's red-train
+# `outage` and a close of an older outage sit inside the 300 -> 240 window and must not count for it.
+R2 = D / "rep2"
+(R2 / "instruments").mkdir(parents=True)
+jl(R2 / f"orchestrator-{NOW.strftime('%Y-%m-%d')}.jsonl",
+   [{"ts": ago(a), "pane_id": "p1", "label": "w1", "category": "busy_progressing", "action": "none", "screen_hash": f"x{a}"}
+    for a in (240, 225, 210, 195, 180, 150, 135, 120, 105, 15, 5)])
+jl(R2 / "harness-freeze.jsonl", [{"ts": ago(300), "action": "plan_state_change", "from": "NONE", "to": "IN_FLIGHT"}])
+jl(R2 / "escalations.jsonl", [
+    {"ts": ago(45), "label": "ctrl", "id": "outside-guard:xo-silent-hole", "reason": "outage: no controller decision row"},
+    {"ts": ago(250), "label": "samplecluster4", "id": "tick-train-red", "reason": "outage"},
+    {"ts": ago(260), "label": "resolution", "closes": "outside-guard:xo-silent-old", "state": "stood_down",
+     "gap_from": ago(60 * 30)}])
+ENV2 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R2), NOSTROMO_INSTRUMENTS_DIR=str(R2 / "instruments"))
+rc, j8 = stats("--no-git", env=ENV2)
+c8 = j8["cadence"]
+check("F5: the 60 min before the plan went IN_FLIGHT is at_rest, not dead",
+      [(d["minutes"], d.get("at_rest_minutes")) for d in c8.get("at_rest_windows", [])] == [(120, 60)])
+check("F5: only the in-flight parts stay dead: 300 -> 240 (60 min) and the 90-min hole",
+      sorted(d["minutes"] for d in c8["dead_windows"]) == [60, 90] and c8["dead_minutes"] == 150)
+check("F6: a 30-min gap on the 15-min cadence is one missed tick",
+      c8.get("missed_ticks") == 1 and [d["minutes"] for d in c8.get("missed_tick_gaps", [])] == [30])
+out8 = {d["minutes"]: d.get("outage") for d in c8["dead_windows"]}
+check("F7: the hole names the guard's xo-silent row; the pre-hole window has none (a lane outage and an old close "
+      "do not count)", out8 == {90: "outside-guard:xo-silent-hole", 60: None} and c8.get("dead_without_outage_row") == 1)
+txt8 = subprocess.run([sys.executable, "-B", str(TOOL), "--hours", "6", "--no-git"], capture_output=True, text=True,
+                      env=ENV2).stdout
+check("F7: the text view says NO outage escalation row, and shows the missed tick and the at_rest window",
+      "NO outage escalation row" in txt8 and "missed ticks" in txt8 and "at_rest " in txt8)
+# F8 (panelwfdc88d0:M1): progress. A RETIRED row ticked [x] and a NOT_SELECTED row are out of the ratio.
+PLAN3 = D / "plan3.md"
+PLAN3.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n- [x] [S0.1] **WP-1** done (PR: #1)\n"
+                 "- [ ] [S0.2] **WP-2** NOT_SELECTED (D18): optional\n- [x] [S0.3] **WP-3** RETIRED: moved to WP-9\n"
+                 "- [ ] [S0.4] **WP-4** open\n- [ ] **DoD-1** not a step row\n")
+ENV3 = dict(ENV2, NOSTROMO_MASTER_PLAN=str(PLAN3))
+(R2 / "loop-stats.json").unlink()
+rc, j9 = stats("--no-git", env=ENV3)
+pg = j9.get("progress") or {}
+check("F8: 1 of 2 in-scope steps ticked (50%); the ticked RETIRED row and the NOT_SELECTED row are out of scope",
+      (pg.get("ticked"), pg.get("scope"), pg.get("pct"), pg.get("out_of_scope")) == (1, 2, 50.0, {"NOT_SELECTED": 1, "RETIRED": 1}))
+# The baseline (10 h ago, before the window) had S0.3 in scope and unticked. Now S0.3 is retired (still [x]), S0.4 is
+# ticked, and a new S0.5 arrives already ticked: one step delivered (S0.4); S0.3 leaving and S0.5 entering are a recount.
+(R2 / "loop-stats.json").write_text(json.dumps({"progress": {"history": [
+    {"ts": ago(600), "ticked": ["S0.1"], "scope": ["S0.1", "S0.3", "S0.4"]}]}}))
+PLAN3.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n- [x] [S0.1] **WP-1** done (PR: #1)\n"
+                 "- [ ] [S0.2] **WP-2** NOT_SELECTED (D18): optional\n- [x] [S0.3] **WP-3** RETIRED: moved to WP-9\n"
+                 "- [x] [S0.4] **WP-4** done (PR: #4)\n- [x] [S0.5] **WP-5** re-planned in, ticked\n")
+rc, j10 = stats("--no-git", env=ENV3)
+pg = j10.get("progress") or {}
+check("F8: delivered since the baseline = 1 (S0.4); the retired S0.3 and the new pre-ticked S0.5 are a recount, not delivery",
+      (pg.get("delta_ticked"), pg.get("newly_ticked"), pg.get("recount")) ==
+      (1, ["S0.4"], {"entered_scope": ["S0.5"], "left_scope": ["S0.3"]}))
+rc, j11 = stats("--no-git", env=ENV3)
+check("F8: a re-run with no plan change keeps the old baseline (history is change-only)",
+      (j11.get("progress") or {}).get("delta_ticked") == 1 and len((j11.get("progress") or {}).get("history", [])) == 2)
+# F9 (panelwf78c547:C0): under the freeze no harness commit lands, so 0 harness commits must not read as share 0.0.
+harness0 = mkrepo("obs0", [("fix: an old harness change", "bin/z.py")], base=60 * 30)
+rc, j12 = stats("--exec-clone", str(product), env=dict(ENV, NOSTROMO_OBSERVER_REPO=str(harness0)))
+ef12 = j12["effort"]
+check("F9: 0 harness commits with the plan IN_FLIGHT gives no commit share (the freeze), and says so with the audit spend",
+      ef12["harness"]["commits"] == 0 and ef12["product"]["commits"] == 6 and ef12["harness_share"] is None
+      and any("harness frozen" in n and "1,200,000 tokens" in n for n in ef12["notes"]))
 E = D / "empty"
 E.mkdir()
 rc, j3 = stats("--no-git", env=dict(ENV, NOSTROMO_REPORTS_DIR=str(E), NOSTROMO_INSTRUMENTS_DIR=str(E)))

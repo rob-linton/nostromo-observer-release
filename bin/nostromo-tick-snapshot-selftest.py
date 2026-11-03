@@ -221,7 +221,7 @@ check("train facts: l2 has 1 running entry, l3 1 pending; done and consumed entr
                                "l3": {"pending": 1, "running": 0, "oldest_min": 25}})
 check("an unchanged turn with train work in flight -> queued_on_lock, not busy_progressing",
       q["l2"]["suggested"]["category"] == "queued_on_lock" and q["l3"]["suggested"]["category"] == "queued_on_lock"
-      and "nodee train" in q["l3"]["suggested"]["why"])
+      and "build train" in q["l3"]["suggested"]["why"])
 check("files changed on two lanes' committed branches are an overlap even with clean trees",
       j5["overlaps"] == [{"file": "scripts/lane.sh", "lanes": ["l1", "l2"]}] and q["l1"]["git"]["dirty_count"] == 0)
 txt3 = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx3), "--no-state-write"],
@@ -465,6 +465,172 @@ txt7 = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx7), "--no
                       capture_output=True, text=True, env=ENV7).stdout
 check("the text view names each lane's remote run", "remote-run: v1 queued build1" in txt7
       and "v2 running nodee-build1" in txt7 and "v3 ended rc=1" in txt7)
+
+# samplecluster (harness-review 2026-11-03). panelwfc02e74:K2: the train dir came only from the env, defaulting to sampleproject's
+# stale /var/tmp/build-train; floor-config.json `build_train_dir` names samplecluster's, the env still wins.
+R8 = D / "rep8"
+R8.mkdir()
+TD = D / "samplecluster-train"
+(TD / "results").mkdir(parents=True)
+(TD / "queue.jsonl").write_text("".join(json.dumps({"ts": ts(m), "lane": "n1", "pr": n, "sha": f"{n:040d}", "note": ""}) + "\n"
+                                        for m, n in ((90, 1), (30, 2), (20, 3))))
+(TD / "consumed").write_text("1\n")
+(R8 / "floor-config.json").write_text(json.dumps({"build_train_dir": str(TD)}))
+LIVE8 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R8), OBSERVER_TERM_BROKER_URL="http://127.0.0.1:9", NOSTROMO_REVIEW_OBSERVER_TERM_DIR=str(D))
+LIVE8.pop("NOSTROMO_BUILD_TRAIN_DIR", None)
+
+
+def live8(env):
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--no-state-write"], capture_output=True, text=True, env=env)
+    try:
+        return json.loads(r.stdout).get("train") or {}
+    except ValueError:
+        return {"err": r.stderr[-300:]}
+
+
+t8 = live8(LIVE8)
+check("K2: the train dir comes from floor-config.json build_train_dir (samplecluster's results format, its queue read)",
+      t8.get("dir") == str(TD) and t8.get("queued") == 3 and t8.get("format") == "results")
+check("K2: NOSTROMO_BUILD_TRAIN_DIR still overrides floor-config", live8(dict(LIVE8, NOSTROMO_BUILD_TRAIN_DIR=str(D / "none"))) == {})
+
+# samplecluster's train: newest registration per PR after the cursor; built when a results/<id>.json lists that PR head as a
+# member, waiting when waiting.jsonl holds it, running when a live `train.sh run` has it in members.txt. Liveness:
+# lines registered after the last run started, with no runner, for how long (tick-prelude-train-liveness).
+# T1 (panelwf850c81:M0): lanes build through tools/build-train/remote-cargo, whose stderr markers say queued (lane job,
+# builder, synced, all slots busy) / building (slot S of N) / done (exit N). panelwf8032ab:M5: a process in
+# /var/tmp/samplecluster-<lane>/ belongs to that lane with no ancestor in its cwd. cargo-lock-orphan-holder: the lock pid has
+# exited and an orphan `sleep` holds the file. T3: topics from the newest decision row; `starting` after a broker bounce.
+R9 = D / "rep9"
+R9.mkdir()
+TX9 = D / "projects9"
+for cwd, rowsx in (("/src/n6", [{"type": "user", "message": {"content": "go"}},
+                                {"type": "assistant", "timestamp": "2026-11-03T00:29:45Z",
+                                 "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}},
+                                {"type": "last-prompt"}, {"type": "queue-operation"}]),
+                   ("/src/n7", [{"type": "assistant", "message": {"stop_reason": "tool_use", "content": []}},
+                                {"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}}])):
+    pd = TX9 / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    pd.mkdir(parents=True)
+    (pd / "s.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rowsx))
+RC = ["python3", "-I", "/var/tmp/samplecluster-n1/wt-a/tools/build-train/remote_cargo.py", "--lane", "n1", "--", "cargo", "xtask", "ci"]
+LOG_RCQ = ("remote-cargo: another job of lane n1 is running; waiting for it\n"
+           "[builder] 2026-11-03T06:23:10Z n1 SHARED samplecluster-x86-cross-build (--allow-shared, non-exclusive) purpose=x\n"
+           "remote-cargo: synced 5857 files (0 pruned, 137 changed since the lane's last sync) at 8b92614893f0 in 13.6 s\n"
+           "remote-cargo: all slots busy; waiting\n")
+LOG_RCR = LOG_RCQ + "remote-cargo: lane n2 slot 3 of 4, -j 16, rustc 1.98.1 (48a229cea 2026-09-01)\ntest a ... ok\n"
+LOG_RCE = LOG_RCR + "test result: ok.\nremote-cargo: exit 0 = cargo's own status\n"
+f9 = {"panes": [pane("x1", "n1", "/src/n1"), pane("x2", "n2", "/src/n2"), pane("x3", "n3", "/src/n3"),
+                pane("x4", "n4", "/src/n4"), pane("x5", "n5", "/src/n5"),
+                pane("x6", "n6", "/src/n6", headless_state="starting", idle_for_secs=120, topic="31 Oct brief"),
+                pane("x7", "n7", "/src/n7", headless_state="starting", idle_for_secs=120), pane("x8", "n8", "/src/n8")],
+      "slots": [], "screens": {k: "[assistant] building" for k in ("x1", "x2", "x3", "x4", "x5")},
+      "lock_inode": 4242,
+      "locks_text": ("1: FLOCK  ADVISORY  WRITE 1651331 00:1f:4242 0 EOF\n"        # exited; its sleep child holds the file
+                     "2: -> FLOCK  ADVISORY  WRITE 2823518 00:1f:4242 0 EOF\n"),   # n4's ci in /var/tmp/samplecluster-n4/wt-s1
+      "fd_holders": {"/tmp/nostromo-cargo.lock": [1655525]},
+      "procs": {"1655525": {"cwd": "/src/n5", "ppid": 1, "age_s": 200, "cmdline": ["sleep", "600"]},
+                "2823518": {"cwd": "/var/tmp/samplecluster-n4/wt-s1", "ppid": 1, "age_s": 600,
+                            "cmdline": ["cargo", "xtask", "ci", "-j", "2"]},
+                # n1: orphaned (ppid 1), cwd and log only under /var/tmp/samplecluster-n1/: waiting for a builder slot
+                "800": {"cwd": "/var/tmp/samplecluster-n1/wt-a", "ppid": 1, "age_s": 480, "cmdline": RC,
+                        "fds": {"2": "/var/tmp/samplecluster-n1/ci.log", "1": "/var/tmp/samplecluster-n1/ci.log"}},
+                "810": {"cwd": "/src/n2", "ppid": 1, "age_s": 900, "cmdline": ["timeout", "3000", "tools/build-train/remote-cargo",
+                                                                               "--lane", "n2", "--", "cargo", "test"],
+                        "fds": {"2": "/var/tmp/n2.log"}},
+                "811": {"cwd": "/src/n2", "ppid": 810, "age_s": 900, "cmdline": RC[:2] + ["/src/n2/tools/build-train/remote_cargo.py"]
+                        + RC[3:], "fds": {"2": "/var/tmp/n2.log"}},
+                "820": {"cwd": "/src/n3", "ppid": 1, "age_s": 3000, "cmdline": RC, "fds": {"2": "/src/n3/ci.log"}},
+                "830": {"cwd": "/tmp/remote-cargo-1000", "ppid": 1, "age_s": 9000,
+                        "cmdline": ["/usr/bin/python3", "-I", "/src/n3/tools/build-train/remote_cargo.py", "reap"],
+                        "fds": {"2": "/src/n3/reaper.log"}},
+                "840": {"cwd": "/src/n8", "ppid": 1, "age_s": 30, "cmdline": RC, "fds": {"2": "/src/n8/ci.log"}}},
+      "files": {"/var/tmp/samplecluster-n1/ci.log": LOG_RCQ, "/var/tmp/n2.log": LOG_RCR, "/src/n3/ci.log": LOG_RCE,
+                "/src/n3/reaper.log": "", "/src/n8/ci.log": LOG_RCQ.splitlines(True)[1]},
+      "train": {"consumed": 1, "dir": "/var/tmp/samplecluster-train",
+                "queue": [{"ts": ts(600), "lane": "n2", "pr": 9, "sha": "a"},       # before the cursor: consumed
+                          {"ts": ts(300), "lane": "n2", "pr": 10, "sha": "b"},      # built by train-old
+                          {"ts": ts(200), "lane": "n3", "pr": 11, "sha": "c"},      # waiting on GitHub checks
+                          {"ts": ts(120), "lane": "n3", "pr": 12, "sha": "d"},      # unbuilt, before the last run began
+                          {"ts": ts(40), "lane": "n3", "pr": 13, "sha": "e0"},      # superseded by the next line
+                          {"ts": ts(35), "lane": "n3", "pr": 13, "sha": "e"}],      # unbuilt since the last run began
+                "results": [{"train_id": "train-" + (T - datetime.timedelta(minutes=60)).astimezone(datetime.timezone.utc)
+                             .strftime("%Y%m%dT%H%M%SZ"), "verdict": "green", "age_min": 50,
+                             "members": [{"pr": 10, "sha": "b", "lane": "n2"}]}],
+                "waiting": [{"pr": 11, "sha": "c", "lane": "n3", "check": "approval"}]},
+      "git": {}}
+fx9 = D / "fx9.json"
+fx9.write_text(json.dumps(f9))
+(R9 / f"orchestrator-{T.strftime('%Y-%m-%d')}.jsonl").write_text(
+    json.dumps({"ts": ts(30), "pane_id": "x6", "topic": "WP-M0-01 probe", "category": "idle_prompt"}) + "\n"
+    + json.dumps({"ts": ts(5), "pane_id": "x6", "topic": "#539 B4/A7; #524 rebase", "category": "idle_prompt"}) + "\n"
+    + json.dumps({"ts": ts(3), "pane_id": "x6", "topic": "", "category": "idle_prompt"}) + "\n")
+ENV9 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R9), NOSTROMO_CLAUDE_PROJECTS=str(TX9))
+
+
+def snap9(fx=fx9):
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx), "--min-sample-s", "0"],
+                       capture_output=True, text=True, env=ENV9)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        print(r.stderr[-1500:])
+        return {"panes": [], "train": {}, "lock": {}}
+
+
+j11 = snap9()
+n = {x["label"]: x for x in j11["panes"]}
+nrr = {k: (x.get("remote_run") or {}) for k, x in n.items()}
+ncat = {k: x["suggested"]["category"] for k, x in n.items()}
+tr9 = j11.get("train") or {}
+check("samplecluster train: newest registration per PR after the cursor; built, waiting and superseded heads are not pending",
+      tr9.get("lanes") == {"n3": {"pending": 2, "running": 0, "oldest_min": 120, "waiting": 1}})
+check("samplecluster train liveness: no runner, 1 line registered after the last run began, no runner for 35 min -> STALLED",
+      (tr9.get("liveness") or {}).get("new_unbuilt") == 1 and tr9["liveness"].get("no_runner_min") == 35
+      and tr9["liveness"].get("stalled") is True and tr9.get("runner") is None
+      and (tr9.get("last_train") or {}).get("verdict") == "green")
+f9r = dict(f9, procs=dict(f9["procs"], **{"900": {"cwd": "/var/tmp/samplecluster-train", "ppid": 1, "age_s": 300,
+                                                 "cmdline": ["bash", "/var/tmp/samplecluster-train/bin/x/tools/build-train/train.sh", "run"],
+                                                 "fds": {"1": "/var/tmp/samplecluster-train/results/train-20261103T062035Z.log"}}}),
+           files=dict(f9["files"], **{"/var/tmp/samplecluster-train/results/train-20261103T062035Z.log": ""}),
+           train=dict(f9["train"], members=["13 e n3"]))
+fx9r = D / "fx9r.json"
+fx9r.write_text(json.dumps(f9r))
+tr9r = snap9(fx9r).get("train") or {}
+check("samplecluster train with a live `train.sh run`: its members.txt PRs are running, and the train is not stalled",
+      (tr9r.get("lanes") or {}).get("n3", {}).get("running") == 1 and (tr9r.get("runner") or {}).get("pid") == 900
+      and tr9r["runner"].get("train_id") == "train-20261103T062035Z" and not tr9r["liveness"]["stalled"])
+check("T1: a remote-cargo job whose log ends 'all slots busy; waiting' is queued for a builder slot, found by its "
+      "/var/tmp/samplecluster-<lane>/ cwd with no ancestor in the pane",
+      nrr.get("n1", {}).get("state") == "queued" and "builder slot" in str(nrr["n1"].get("wait"))
+      and nrr["n1"].get("age_min") == 8.0)
+check("T1: ... and its lane grades queued_on_lock (waiting), not busy_progressing",
+      ncat.get("n1") == "queued_on_lock" and "waiting for a builder slot" in n["n1"]["suggested"]["why"])
+check("T1: 'lane L slot 3 of 4' is building on builder slot 3/4 (one run for timeout + python); busy_progressing",
+      nrr.get("n2", {}).get("state") == "running" and nrr["n2"].get("host") == "builder slot 3/4"
+      and nrr["n2"].get("count") == 1 and ncat.get("n2") == "busy_progressing")
+check("T1: 'remote-cargo: exit 0 = ...' is ended rc=0; `remote_cargo.py reap` is not a job",
+      nrr.get("n3", {}).get("state") == "ended" and nrr["n3"].get("rc") == 0 and nrr["n3"].get("count") == 1)
+check("T1: a job whose log so far is only offcard_build's `[builder] ... SHARED` line (claimed, syncing) is queued",
+      nrr.get("n8", {}).get("state") == "queued" and "builder" in str(nrr["n8"].get("wait")))
+check("M5: a lock waiter in /var/tmp/samplecluster-n4/wt-s1 (ppid 1) is n4's, and n4 grades queued_on_lock",
+      (j11.get("lock") or {}).get("waiters", [{}])[0].get("owner_cwd") == "/src/n4" and ncat.get("n4") == "queued_on_lock")
+check("orphan holder: the exited lock pid's file holder is named (sleep 600, n5's) and n5 is NOT graded as holding it",
+      (j11.get("lock") or {}).get("holder", {}).get("orphan_fd_holders") == [{"pid": 1655525, "cmd": "sleep 600",
+                                                                             "owner_cwd": "/src/n5"}]
+      and n["n5"].get("lock") is None)
+check("T3: topic is the newest non-empty decision-row topic; the broker's spawn brief is kept as topic_brief",
+      n["n6"].get("topic") == "#539 B4/A7; #524 rebase" and n["n6"].get("topic_brief") == "31 Oct brief"
+      and "decision row" in n["n6"].get("topic_source", ""))
+check("T3: headless_state=starting with a transcript whose last turn ended -> idle_prompt, not busy_progressing",
+      ncat.get("n6") == "idle_prompt" and "last turn ended" in n["n6"]["suggested"]["why"])
+check("T3: headless_state=starting mid-turn (last record a tool result) stays busy_progressing/low",
+      ncat.get("n7") == "busy_progressing" and n["n7"]["suggested"]["confidence"] == "low")
+txt9 = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx9), "--no-state-write"],
+                      capture_output=True, text=True, env=ENV9).stdout
+check("text view: the orphan holder by pid and command, the waiter by lane, train liveness, remote-cargo states",
+      "held by orphan `sleep 600` pid 1655525 of n5" in txt9 and "waiters n4" in txt9
+      and "STALLED: queued lines with no runner for 35m" in txt9
+      and "n1 queued waiting for a builder slot" in txt9 and "n2 running builder slot 3/4" in txt9)
 
 print()
 if FAILS:

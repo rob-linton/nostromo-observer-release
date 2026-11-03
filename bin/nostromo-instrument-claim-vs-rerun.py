@@ -45,7 +45,10 @@ MECHANICAL DEFINITION (the choice this instrument makes)
               (`#296`, `PR 296`) appearing in the claim text.
     CORROBORATED — some receipt row R exists with
                   R.exit_code == 0                       (the re-run passed)
-              AND R.ts >= claim.ts                       (re-ran AFTER the claim)
+              AND R.ts >= claim.ts                       (re-ran AFTER the claim; waived for a
+                                                          merged PR's claim, dated by its merge,
+                                                          when git shows R's head holds the PR's
+                                                          code: the XO's pre-merge re-runs)
               AND one of R's REFS matches one of the claim's REFS, where R's
                   refs come from `claim_ref` AND from the identifiers embedded
                   in `claim_source`/`claim`/`target`/`artifact` prose — the way
@@ -116,6 +119,8 @@ ENV KNOBS
     NOSTROMO_REPORTS_DIR      runtime dir holding the logs     (lib)
     NOSTROMO_INSTRUMENTS_DIR  where the verdict JSON is written (lib)
     NOSTROMO_REPO_ROOT        repo root                        (lib)
+    BUILD_TRAIN_DIR           build-train spool (default floor-config `build_train_dir`, else
+                              /var/tmp/build-train)
 
 Exit: 0 pass, 1 fail (uncorroborated claims), 2 VACUOUS (no claims measurable).
 Read-only. Mutates no git state.
@@ -400,7 +405,30 @@ def _claim_kind(phrase) -> str:
 # The train measured the exact code the PR merged, so the order of claim and train does not matter.
 # Pass counts are not compared (C3): a train runs the union with other members, so its counts differ
 # legitimately. Reported on its own verdict line ("N claim(s) train-corroborated"), never silently.
+#
+# A UNION train (the samplecluster train, tools/build-train: results/<train_id>.json carries `union_sha`, a
+# top-level `verdict` and `rc`, and members[] {pr, sha, lane}; <train_id>.merge.json carries
+# decisions[] {pr, sha, merge_sha, decision}) records no steps: it runs ONE command over the union and
+# writes one measured receipt per member through bin/nostromo-rerun-receipt.sh (head_sha = the union
+# commit). For that shape, see _union_train_corroboration.
 _TRAIN_RESULTS = None
+
+
+def _train_dir() -> pathlib.Path:
+    """The build train's spool: env BUILD_TRAIN_DIR, else floor-config `build_train_dir` (the key the
+    tick snapshot reads too), else sampleproject's /var/tmp/build-train. The floor runs this gate with no
+    env, so without the config key it read a stale sampleproject train while this plan's train is
+    /var/tmp/samplecluster-train (panelwf8cf64f:M5)."""
+    env = os.environ.get("BUILD_TRAIN_DIR")
+    if env:
+        return pathlib.Path(env)
+    try:
+        v = json.loads((lib.reports_dir() / "floor-config.json").read_text()).get("build_train_dir")
+        if isinstance(v, str) and v.strip():
+            return pathlib.Path(v.strip())
+    except Exception:
+        pass
+    return pathlib.Path("/var/tmp/build-train")
 
 
 def _train_results() -> list:
@@ -409,7 +437,7 @@ def _train_results() -> list:
     if _TRAIN_RESULTS is not None:
         return _TRAIN_RESULTS
     out = []
-    d = pathlib.Path(os.environ.get("BUILD_TRAIN_DIR", "/var/tmp/build-train")) / "results"
+    d = _train_dir() / "results"
     try:
         paths = sorted(d.glob("*.json"))
     except OSError:
@@ -476,8 +504,62 @@ def _shared_step_covers(step: dict, roots: set, c: dict) -> set:
     return set()
 
 
-def _train_corroboration(c: dict):
-    """The build-train result that independently re-ran this PR claim at its head sha, or None."""
+def _union_train_corroboration(c: dict, fname: str, r: dict, owed: set, receipts) -> dict | None:
+    """A UNION train result (see above) that re-ran claim `c`'s PR, or None. All must hold:
+      * the union went green: `verdict` starts "green" and `rc` == 0;
+      * a member is this PR: its `sha` is the PR's head (>= 7-hex prefix), or the train's merge
+        decision for it records `merge_sha` == the PR's merge commit (the train merged it);
+      * a measured green receipt of THIS run (wrapper-written, exit 0, head_sha == the result's
+        union_sha) whose head git shows contains the PR's code (_head_check), run by someone other
+        than the claimant, and from a tree covering the PR's code roots;
+      * the kinds those receipts' commands perform cover every kind the claim owes (a 'generic' claim
+        needs one such receipt).
+    The receipt is how the train's command is known: the result file records none."""
+    if not (str(r.get("verdict") or "").strip().lower().startswith("green") and r.get("rc") == 0):
+        return None
+    union, head, merge = str(r.get("union_sha") or ""), str(c.get("head_sha") or ""), str(c.get("merge_sha") or "")
+    tid = str(r.get("train_id") or fname)
+    merged = {}
+    for mf, mr in _train_results():
+        if mf.endswith(".merge.json") and str(mr.get("train_id") or "") == tid:
+            for dcs in mr.get("decisions") or []:
+                if isinstance(dcs, dict) and dcs.get("merge_sha"):
+                    merged[str(dcs.get("pr"))] = str(dcs["merge_sha"])
+    for m in r.get("members") or []:
+        if not isinstance(m, dict):
+            continue
+        by_merge = (c.get("number") is not None and str(m.get("pr")) == str(c.get("number"))
+                    and _sha_prefix_match(merged.get(str(m.get("pr")), ""), merge))
+        if not (_sha_prefix_match(str(m.get("sha") or ""), head) or by_merge):
+            continue
+        roots = _pr_code_roots(c)
+        ran, by = set(), []
+        for g in receipts or []:
+            raw = g.get("raw") or {}
+            if g.get("exit_code") != 0 or not _sha_prefix_match(str(raw.get("head_sha") or ""), union):
+                continue
+            if not _head_check(c, raw)[1]:
+                continue
+            if c.get("claimant") is None:
+                if re.sub(r"[^a-z]", "", str(g.get("by") or "").lower()) not in _INDEPENDENT_WHEN_CLAIMANT_UNKNOWN:
+                    continue
+            elif _same_actor(g.get("by"), c.get("claimant")):
+                continue
+            if roots and not (_roots_covered(_receipt_prefix(raw), roots) >= roots):
+                continue
+            ran |= _receipt_kinds(raw)
+            by.append(str(raw.get("ts") or ""))
+        if not by or owed - ran:
+            continue
+        return {"train": tid, "branch": f"#{m.get('pr')}", "sha": str(m.get("sha") or "")[:12],
+                "verdict": str(r.get("verdict") or "").strip().lower(), "kinds": sorted(ran & (owed or ran)),
+                "receipts": by[:3]}
+    return None
+
+
+def _train_corroboration(c: dict, receipts=None):
+    """The build-train result that independently re-ran this PR claim at its head sha, or None.
+    `receipts` (the measured green receipts) is read only for a UNION train result."""
     head = str(c.get("head_sha") or "")
     if len(head) < 7:
         return None
@@ -487,6 +569,11 @@ def _train_corroboration(c: dict):
     owed = {k for k in need if k != "generic"}
     roots_memo = []
     for fname, r in _train_results():
+        if "steps" not in r and r.get("union_sha") and isinstance(r.get("members"), list):
+            _u = _union_train_corroboration(c, fname, r, owed, receipts)
+            if _u is not None:
+                return _u
+            continue
         verdicts = r.get("verdicts") if isinstance(r.get("verdicts"), dict) else {}
         for m in r.get("members") or []:
             if not isinstance(m, dict) or not _sha_prefix_match(str(m.get("sha") or ""), head):
@@ -993,9 +1080,20 @@ _RECEIPT_KIND_RX["gates"] = re.compile(
     r"|local-gates\.tsv\s+kernel\b", re.I)
 
 
+# `cargo xtask ci` is the samplecluster repo's own CI aggregate (tools/xtask/src/ci.rs, SEAM-01 §3.21): it runs
+# `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace --locked`
+# and the feature-package clippy and tests, then the repo's check-* steps, and exits non-zero when any
+# step fails. Its name carries none of the kind words, so the train's receipts for it cleared no kind.
+_XTASK_CI_RX = re.compile(r"(?:^|[\s/])cargo\s+xtask\s+ci\b")
+_XTASK_CI_KINDS = frozenset({"test", "clippy", "fmt"})
+
+
 def _receipt_kinds(r: dict) -> set:
     cmd = str(r.get("claimed_cmd") or "")
-    return {k for k, rx in _RECEIPT_KIND_RX.items() if rx.search(cmd)}
+    kinds = {k for k, rx in _RECEIPT_KIND_RX.items() if rx.search(cmd)}
+    if _XTASK_CI_RX.search(cmd):
+        kinds |= _XTASK_CI_KINDS
+    return kinds
 
 
 def _claim_kinds(c: dict) -> set:
@@ -1285,46 +1383,64 @@ def _head_problem(c: dict, raw: dict) -> str:
     Fails CLOSED once the repo has a local clone configured (floor-config): a receipt with no
     head_sha, or heads that clone cannot resolve, does not discharge a PR claim. With no clone
     configured (the hermetic self-test fixtures) there is nothing to compare against."""
+    return _head_check(c, raw)[0]
+
+
+def _head_check(c: dict, raw: dict) -> tuple:
+    """-> (problem, verified): `problem` is _head_problem's answer; `verified` is True only when git
+    POSITIVELY showed the receipt's head is the PR head / merge commit, descends from one, or has its
+    tree. The head is resolved in the configured clone and, when it is a git dir, in the receipt's own
+    `clone`: a build-train receipt's head_sha is the train's union commit, which exists only in the
+    train's clone (panelwfa722de:M4: d0acd582 for #428/#429 lives only in /var/tmp/samplecluster-train/repo).
+    A full PR sha that is an ancestor of the union there is the PR's code whichever clone shows it."""
     if c.get("number") is None:
-        return ""
+        return "", False
     bases = [str(x).strip().lower() for x in (c.get("merge_sha"), c.get("head_sha")) if x]
     if not bases:
-        return ""   # the claim carries no commit to compare against (old fetch shape)
+        return "", False   # the claim carries no commit to compare against (old fetch shape)
     d = _repo_dirs().get(str(c.get("repo") or EXEC_REPO).lower())
     if not d:
-        return ""   # no local clone of this repo is configured (hermetic fixtures): cannot compare
+        return "", False   # no local clone of this repo is configured (hermetic fixtures): cannot compare
     rh = str(raw.get("head_sha") or "").strip().lower()
     if not rh:
-        return "no-head: the receipt records no head_sha"
+        return "no-head: the receipt records no head_sha", False
+    dirs = [d]
+    rc_dir = str(raw.get("clone") or "")
+    if rc_dir and os.path.realpath(rc_dir) != os.path.realpath(d) and os.path.isdir(rc_dir):
+        dirs.append(rc_dir)
     unknown = 0
     for b in bases:
         if rh.startswith(b[:9]) or b.startswith(rh):
-            return ""
-        try:
-            p = subprocess.run(["git", "-C", d, "merge-base", "--is-ancestor", b, rh],
-                               capture_output=True, text=True, timeout=30)
-        except Exception:
-            unknown += 1
-            continue
-        if p.returncode == 0:
-            return ""
-        # A retro review re-applies the PR commit onto its parent (worktree at M^, cherry-pick M), which
-        # makes a new commit with the SAME tree as M. Same tree is the same code, so it counts.
-        try:
-            t1 = subprocess.run(["git", "-C", d, "rev-parse", "--verify", "-q", rh + "^{tree}"],
-                                capture_output=True, text=True, timeout=30)
-            t2 = subprocess.run(["git", "-C", d, "rev-parse", "--verify", "-q", b + "^{tree}"],
-                                capture_output=True, text=True, timeout=30)
-            if t1.returncode == 0 and t2.returncode == 0 and t1.stdout.strip() \
-                    and t1.stdout.strip() == t2.stdout.strip():
-                return ""
-        except Exception:
-            pass
-        if p.returncode != 1:
+            return "", True
+        rcs = []
+        for gd in dirs:
+            try:
+                p = subprocess.run(["git", "-C", gd, "merge-base", "--is-ancestor", b, rh],
+                                   capture_output=True, text=True, timeout=30)
+            except Exception:
+                rcs.append(None)
+                continue
+            if p.returncode == 0:
+                return "", True
+            rcs.append(p.returncode)
+            # A retro review re-applies the PR commit onto its parent (worktree at M^, cherry-pick M), which
+            # makes a new commit with the SAME tree as M. Same tree is the same code, so it counts.
+            try:
+                t1 = subprocess.run(["git", "-C", gd, "rev-parse", "--verify", "-q", rh + "^{tree}"],
+                                    capture_output=True, text=True, timeout=30)
+                t2 = subprocess.run(["git", "-C", gd, "rev-parse", "--verify", "-q", b + "^{tree}"],
+                                    capture_output=True, text=True, timeout=30)
+                if t1.returncode == 0 and t2.returncode == 0 and t1.stdout.strip() \
+                        and t1.stdout.strip() == t2.stdout.strip():
+                    return "", True
+            except Exception:
+                pass
+        if 1 not in rcs:
             unknown += 1
     if unknown == len(bases):
-        return f"unverifiable: {d} cannot resolve head {rh[:9]} or the PR commits"
-    return f"wrong-head: the re-run ran at {rh[:9]}, which contains neither the PR head nor its merge commit"
+        return f"unverifiable: {' or '.join(dirs)} cannot resolve head {rh[:9]} or the PR commits", False
+    return (f"wrong-head: the re-run ran at {rh[:9]}, which contains neither the PR head nor its merge commit",
+            False)
 
 
 def _norm_cmd(cmd) -> str:
@@ -1366,7 +1482,12 @@ def _discharge(c: dict, green: list, linked_refs: set, self_receipts: list, coun
             continue
         linked_refs.add(hit)
         if c["ts_dt"] is not None:
-            if r["ts"] is None or r["ts"] < c["ts_dt"]:
+            # A merged PR's claim is dated by its MERGE, so the XO's pre-merge re-run of the PR's own
+            # code (a merged-tree receipt, a build-train run before the merge) predates it by design
+            # (panelwf8fa802:M3, panelwf77a890:K0: #76's receipt 1 min before its merge never counted).
+            # The order is waived only when git shows the receipt ran on a tree holding the PR's code;
+            # the head check below still applies to every receipt.
+            if (r["ts"] is None or r["ts"] < c["ts_dt"]) and not _head_check(c, r.get("raw") or {})[1]:
                 continue  # re-run predates the claim: proves nothing
         # panelfbc0:C9: once a measured re-run of this claim FAILED, only the SAME command passing
         # later clears it (the tree changed). A different, weaker command (`shellcheck -S warning`
@@ -2347,7 +2468,7 @@ def main() -> None:
             # reruns.jsonl receipt below.
             ci_corroborated.append(c["label"])
             continue
-        _tr = _train_corroboration(c)
+        _tr = _train_corroboration(c, green)
         if _tr is not None:
             # v3: a green build-train result at the PR's exact head sha is the independent re-run.
             train_corroborated.append({"claim": c["label"], **_tr})

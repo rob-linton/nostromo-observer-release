@@ -550,6 +550,23 @@ rc, v, out, open_ = claim_then("ret-h2", [close("ret-h2", "Superseded by a newer
                                                 ts=R_RETRACT)])
 check("RET-h2: a superseded close naming no existing escalation does NOT retract", open_ and rc == 1,
       f"rc={rc} kinds={finding_kinds(v)}")
+# (i) close-without-fix-stood-down-panel-counted: the 2026-10-07 stood_down of panelwf46be9e:C1
+# reported a change ("moved") but said outright it was not a fix. It must retract the earlier claim
+# and not be read as an unbacked fix claim itself. (i2) the same words on a RESOLVED close disclaim
+# nothing; (i3) a stand-down that reports a change with no disclaimer still does not retract.
+_DISCLAIM = ("decision: the lock monopoly stopped once Lane D moved its mutants to build1 remote-run; "
+             "No code artifact; this is an operating decision, not a fix")
+rc, v, out, open_ = claim_then("ret-i", [close("ret-i", _DISCLAIM, state="stood_down", ts=R_RETRACT)])
+check("RET-i: a stood_down that says 'not a fix' RETRACTS the claim and is no finding itself (rc 0)",
+      not open_ and rc == 0 and "ret-i" not in finding_names(v), f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out = run([esc("ret-i2", ts=R_FILED), close("ret-i2", _DISCLAIM, state="resolved", ts=R_CLAIM)])
+check("RET-i2: the same words on a RESOLVED close still claim a fix ('moved') and need backing",
+      "ret-i2" in finding_names(v) and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
+rc, v, out, open_ = claim_then("ret-i3", [close("ret-i3", "decision: the lock monopoly stopped once Lane D "
+                                                "moved its mutants to build1 remote-run", state="stood_down",
+                                                ts=R_RETRACT)])
+check("RET-i3: a stand-down that reports a change ('moved') with no disclaimer does NOT retract",
+      open_ and rc == 1, f"rc={rc} kinds={finding_kinds(v)}")
 
 # --- RESOLVED NAMES: a close is keyed by the escalation it names, not by the string it wrote ----
 # Before #767 the close CLI wrote the escalation's REASON PROSE in `closes`; since #767 it writes

@@ -334,6 +334,34 @@ with tempfile.TemporaryDirectory() as d:
         check("CACHE6: a cache recorded for another gates dir is never reused",
               not j["gates"]["claim-vs-rerun"]["cached"] and j["gates"]["claim-vs-rerun"]["rc"] == 1)
 
+# CACHE7 (panelwf8cf64f:M5): with no BUILD_TRAIN_DIR the train dir comes from floor-config
+# `build_train_dir`, as the gate reads it, so a new result there invalidates the cached verdict.
+with tempfile.TemporaryDirectory() as d:
+    rep = pathlib.Path(d) / "rep"; (rep / "instruments").mkdir(parents=True)
+    ctrain = pathlib.Path(d) / "cfgtrain"; (ctrain / "results").mkdir(parents=True)
+    (rep / "floor-config.json").write_text(json.dumps({"build_train_dir": str(ctrain)}))
+    _gates_dir(d)
+
+    def _floor_cfg_train(*extra):
+        env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "instruments"),
+                   NOSTROMO_REPORTS_DIR=str(rep))
+        env.pop("NOSTROMO_FLOOR_BLOCKING", None)
+        env.pop("BUILD_TRAIN_DIR", None)
+        r = subprocess.run([sys.executable, str(FLOOR), "--json", "--gates-dir", d, *extra],
+                           capture_output=True, text=True, env=env)
+        return json.loads(r.stdout)
+    _floor_cfg_train()
+    _gates_dir(d, codes={"claim-vs-rerun": 1})
+    j = _floor_cfg_train("--fast")
+    check("CACHE7a: unchanged config train dir: the cached claim-vs-rerun verdict is reused",
+          j["gates"]["claim-vs-rerun"]["cached"])
+    time.sleep(1.1)
+    (ctrain / "results" / "train-x.json").write_text("{}\n")
+    (ctrain / "results").touch()
+    j = _floor_cfg_train("--fast")
+    check("CACHE7b: a new result in floor-config's build_train_dir invalidates it (re-run -> rc 1)",
+          not j["gates"]["claim-vs-rerun"]["cached"] and j["gates"]["claim-vs-rerun"]["rc"] == 1)
+
 # HUNG: a gate that hangs AND started a child is cut off at its timeout, reads GATE-ERROR (never a
 # pass), and the whole process group dies with it (a subprocess.run timeout orphans the child).
 with tempfile.TemporaryDirectory() as d:

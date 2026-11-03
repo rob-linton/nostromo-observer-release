@@ -132,7 +132,8 @@ fi
 # check's. That command form is refused (exit 2) unless the script sets `pipefail`.
 #
 # Exit: the RE-RUN's own exit code (so the caller sees what the check did), except
-#       2 = usage error (or a refused train, before anything ran),
+#       2 = usage error (or a refused train, before anything ran; or NO DATA: a remote-run that exited
+#           before REMOTE-RUN START, recorded with no exit_code),
 #       3 = refused (self-receipt / self-waiver / a self pair in a train: by == claimed-by);
 #       a waiver exits 0 once written.
 set -uo pipefail
@@ -578,6 +579,17 @@ OUT_FILE="$(mktemp)"
 EXIT_CODE=$?
 
 END_MS=$(now_ms)
+# NO DATA (rerun-receipt-records-could-not-look, W-TOOLS 2026-09-28T22:21Z): `build-train.sh remote-run` prints
+# `REMOTE-RUN START` only once the claimed command starts on the VM. A non-zero exit with no START line (2 = could
+# not look: a commit missing locally, the SSH key or agent; 3 = the checkout guard refused; 255 = ssh transport)
+# means the command never ran, yet the receipt read as a measured exit 2 that refuted the claim. Such a run is
+# recorded as NO DATA: the row has no exit_code (I7 reads it as unusable, never as green or negative), keeps the
+# runner's code in runner_exit_code, and this script exits 2 (nothing ran).
+NO_DATA=""
+if [ "$EXIT_CODE" -ne 0 ] && printf '%s' "$CMD_STR" | grep -Eq '(^|[[:space:]])remote-run([[:space:]]|$)' \
+   && ! grep -q 'REMOTE-RUN START' "$OUT_FILE"; then
+  NO_DATA="remote-run exited $EXIT_CODE before REMOTE-RUN START: the command never ran"
+fi
 OUT_SHA="$(sha256sum <"$OUT_FILE" | cut -c1-16)"
 OUT_TAIL="$(tail -c 400 "$OUT_FILE")"
 rm -f "$OUT_FILE"
@@ -602,12 +614,12 @@ else
 fi
 python3 - "$LOG" "$CMD_STR" "$EXIT_CODE" "$BY" \
              "$INDEPENDENCE" "$ORACLE" "$PROVES" "$NOTE" "$CLONE" "$HEAD_SHA" \
-             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$EXPECT" "$TREE_PREFIX" "$GROUPED" \
+             "$START_MS" "$END_MS" "$OUT_SHA" "$OUT_TAIL" "$EXPECT" "$TREE_PREFIX" "$GROUPED" "$NO_DATA" \
              "${PAIR_ARGS[@]}" <<'PY'
 import json, sys, datetime, uuid
 (log, cmd, code, by, indep, oracle, proves, note,
- clone, head, t0, t1, out_sha, out_tail, expect, tree_prefix, grouped) = sys.argv[1:18]
-rest = sys.argv[18:]
+ clone, head, t0, t1, out_sha, out_tail, expect, tree_prefix, grouped, no_data) = sys.argv[1:19]
+rest = sys.argv[19:]
 pairs = [rest[i:i + 5] for i in range(0, len(rest), 5)]
 grouped = grouped == "1"
 # One id for the whole run: every row it writes carries it, so the rows are visibly ONE measurement
@@ -645,6 +657,9 @@ for idx, (ref, claimed_cmd, claimed_by, claim_ts, member_head) in enumerate(pair
       "red_reproduced": (int(code) != 0) if expect == "red" else None,
       "written_by": "bin/nostromo-rerun-receipt.sh",
   }
+  if no_data:
+      # The command never ran: no exit code is a verdict on the claim, red or green.
+      row.update(exit_code=None, red_reproduced=None, no_data=no_data, runner_exit_code=int(code))
   if claim_ts.strip():
       row["claim_ts"] = claim_ts.strip()
   if member_head:
@@ -660,8 +675,11 @@ for idx, (ref, claimed_cmd, claimed_by, claim_ts, member_head) in enumerate(pair
       fh.write(json.dumps(row) + "\n")
   mark = {"self": "REFUSED", "reproduced": "reproduced", "corroborated": "corroborated"}[indep]
   gtag = f" train={run_id} [{idx}/{len(pairs)}]" if grouped else ""
-  print(f"[receipt] {mark} claim={ref} by={by} exit={code} expect={expect}{gtag} -> {log}")
-  if expect == "red":
+  print(f"[receipt] {mark} claim={ref} by={by} exit={'NO-DATA' if no_data else code} expect={expect}{gtag} -> {log}")
+  if no_data:
+      print(f"[receipt] NO DATA: {no_data}. Recorded with no exit code; I7 will not count it either way. "
+            "Fix the named fault and re-run.", file=sys.stderr)
+  elif expect == "red":
       print("[receipt] RED reproduced: the pre-fix tree fails, as claimed." if int(code) != 0 else
             "[receipt] RED NOT reproduced: the pre-fix tree PASSES, so this test did not detect "
             "the defect it was written for.")
@@ -677,6 +695,7 @@ for idx, (ref, claimed_cmd, claimed_by, claim_ts, member_head) in enumerate(pair
 PY
 
 [ "$INDEPENDENCE" = "self" ] && exit 3
+[ -n "$NO_DATA" ] && exit 2
 if [ "$EXPECT" = "red" ]; then
   [ "$EXIT_CODE" -ne 0 ] && exit 0
   exit 1

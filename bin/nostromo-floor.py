@@ -117,8 +117,17 @@ def slow_gate_inputs(slug: str) -> list:
     except Exception:  # noqa: BLE001 — no inputs known means "never reuse", handled by the caller
         return []
     if slug == "claim-vs-rerun":
-        train = pathlib.Path(os.environ.get("BUILD_TRAIN_DIR", "/var/tmp/build-train")) / "results"
-        return [inst / "reruns.jsonl", train]
+        # The gate's own train-dir rule (claim-vs-rerun _train_dir): env BUILD_TRAIN_DIR, else
+        # floor-config `build_train_dir`, else /var/tmp/build-train. Watching only the default left
+        # a cached verdict blind to this plan's train results (panelwf8cf64f:M5).
+        train = os.environ.get("BUILD_TRAIN_DIR")
+        if not train:
+            try:
+                train = json.loads((rep / "floor-config.json").read_text(encoding="utf-8")).get("build_train_dir")
+            except Exception:  # noqa: BLE001 — no config: the default, as the gate does
+                train = None
+        train = pathlib.Path(train.strip() if isinstance(train, str) and train.strip() else "/var/tmp/build-train")
+        return [inst / "reruns.jsonl", train / "results"]
     if slug == "close-without-fix":
         return [rep / "escalations.jsonl"]
     return []

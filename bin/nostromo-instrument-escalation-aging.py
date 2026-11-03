@@ -606,13 +606,18 @@ def closure_reason_ok_row(row, ts) -> bool:
     return bool(reason) if historical else len(reason) >= MIN_CLOSE_REASON_CHARS
 
 
+def _is_correction(row) -> bool:
+    """A `row_type: correction` row: an amendment of an earlier row, never an escalation."""
+    return _s_get(row, "row_type").strip().lower() == "correction"
+
+
 def escalation_names(rows) -> set:
     """The names a superseded close may point at: every escalation's `id`, or the `reason` of an
     id-less (legacy) escalation row. Closure rows never count — a close cannot be superseded by
     another close."""
     names = set()
     for r in rows or ():
-        if not isinstance(r, dict) or _close_shaped(r):
+        if not isinstance(r, dict) or _close_shaped(r) or _is_correction(r):
             continue
         name = (_s_get(r, "id") or _s_get(r, "reason")).strip().lower()
         if len(name) >= 3:
@@ -999,9 +1004,13 @@ def analyze(path: pathlib.Path):
     # Per-row facts, computed once.
     facts = []
     for idx, row in enumerate(rows):
-        if not isinstance(row, dict):
+        # A `row_type: correction` row amends an earlier row's text (append-only log); it is not an
+        # escalation and never ages (escalation-aging-reads-correction-rows: two such rows read as
+        # 'AGED severity=(none)' on 1 Nov).
+        if not isinstance(row, dict) or _is_correction(row):
             facts.append({"idx": idx, "ok": False, "ts_raw": "", "ts": None,
-                          "key": ("", ""), "text": "", "age_h": None})
+                          "key": ("", ""), "text": "", "age_h": None,
+                          "correction": isinstance(row, dict)})
             continue
         ts_raw = _s_get(row, "ts")
         facts.append({
@@ -1516,7 +1525,7 @@ def analyze(path: pathlib.Path):
     findings.extend(malformed_findings)
     # Undateable findings first (unknown age is treated as the worst case), then oldest first.
     findings.sort(key=lambda d: (d.get("age_h") is None, d.get("age_h") or 0.0), reverse=True)
-    undated = len(facts) - len(dated)
+    undated = sum(1 for f in facts if f["age_h"] is None and not f.get("correction"))
     # Un-honoured closes of escalations that are still OPEN (aged or not yet). A close that failed
     # a rule for a row some OTHER close went on to close does not keep anything open, so it is not
     # counted.

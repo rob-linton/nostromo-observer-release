@@ -1884,6 +1884,148 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if os.path.isdir("/var/tmp") els
             r["oracle_mismatch"], r["output_tail"]) for r in _srow],
           [("#7601", "bash scripts/test-a.sh", 0, "w1", "reproduced", _CA, False, "suite a: 3 passed")])
 
+# ================================================================================================
+# NO DATA (rerun-receipt-records-could-not-look, W-TOOLS 2026-09-28T22:21Z): `build-train.sh remote-run` exited 2
+# ("could not look: commit ... is not in ...") before REMOTE-RUN START, so the claimed command never ran, and the
+# wrapper wrote a measured exit-2 row that I7 read as a NEGATIVE re-run. A fixture remote-run shows both sides.
+# ================================================================================================
+with tempfile.TemporaryDirectory(dir="/var/tmp" if os.path.isdir("/var/tmp") else None) as _nd:
+    _nd = pathlib.Path(_nd)
+    (_nd / "build-train.sh").write_text(
+        'if [ "$NDX" = ran ]; then echo "REMOTE-RUN START host=b sha=abc cmd=x" >&2; echo "1 failed"; exit 101; fi\n'
+        'echo "remote-run: could not look: commit abc is not in /src/x (even after fetching origin)" >&2; exit 2\n')
+    _ndl = _nd / "nd.jsonl"
+    _ndrun = lambda mode: _sp.run(
+        ["bash", str(_WRAPPER), "--claim-ref", "#7701", "--by", "xo", "--claimed-by", "w1", "--claimed-cmd",
+         "bash scripts/test-a.sh", "--tree", str(_nd), "--log", str(_ndl), "--",
+         "bash", "build-train.sh", "remote-run", "--sha", "abc", "--", "bash", "scripts/test-a.sh"],
+        capture_output=True, text=True, env=dict(os.environ, NDX=mode))
+    _p1 = _ndrun("look")
+    _p2 = _ndrun("ran")
+    _ndrows = [_json.loads(x) for x in _ndl.read_text().splitlines()] if _ndl.exists() else []
+    check("NODATA a remote-run that exits before START is recorded as NO DATA: no exit_code, the runner's code kept, exit 2",
+          (_p1.returncode, [(r.get("exit_code"), r.get("runner_exit_code"), bool(r.get("no_data"))) for r in _ndrows[:1]]),
+          (2, [(None, 2, True)]))
+    check("NODATA I7 reads the NO DATA row as unusable, never negative",
+          m._receipt_quality(_ndrows[0], _ndrows[0].get("exit_code")) if _ndrows else None, "unusable")
+    check("NODATA-RAN a remote-run that printed START and failed stays a measured negative (exit 101)",
+          (_p2.returncode, [(r.get("exit_code"), "no_data" in r) for r in _ndrows[1:2]]), (101, [(101, False)]))
+
+# ================================================================================================
+# UNION TRAIN (the samplecluster train; panelwf8fa802:M3/M12, panelwf77a890:K0, panelwfdc88d0:M4, panelwfa722de:M4,
+# panelwf8cf64f:M5, panelwfc6a618:K1): its receipts record head_sha = the union commit, which exists only in
+# the train's clone; they are written before the merge; the result files carry members {pr, sha} and
+# union_sha but no steps; the command is `cargo xtask ci`. Each arm below read FAIL on the old gate.
+# ================================================================================================
+from datetime import datetime as _udt, timedelta as _utd, timezone as _utz
+with tempfile.TemporaryDirectory() as _ud:
+    _ud = pathlib.Path(_ud)
+    _ug, _ue = str(_ud / "train-clone"), str(_ud / "exec-clone")
+    def _ugit(repo, *a): return _sp.run(["git", "-C", repo, *a], capture_output=True, text=True, check=True).stdout.strip()
+    def _ucommit(repo, name, msg):
+        with open(os.path.join(repo, name), "a") as fh:
+            fh.write(msg + "\n")
+        _ugit(repo, "add", name); _ugit(repo, "commit", "-q", "-m", msg)
+        return _ugit(repo, "rev-parse", "HEAD")
+    _sp.run(["git", "init", "-q", "-b", "main", _ug], check=True)
+    _ugit(_ug, "config", "user.email", "t@t"); _ugit(_ug, "config", "user.name", "t")
+    _ub = _ucommit(_ug, "base", "base")
+    _ugit(_ug, "checkout", "-q", "-b", "pr"); _uh = _ucommit(_ug, "pr.txt", "pr head")
+    _ugit(_ug, "checkout", "-q", "main")
+    _sp.run(["git", "clone", "-q", _ug, _ue], check=True)   # the exec clone has the PR head, not the union
+    _ugit(_ue, "config", "user.email", "t@t"); _ugit(_ue, "config", "user.name", "t")
+    _ugit(_ue, "merge", "-q", "--squash", "origin/pr"); _ugit(_ue, "commit", "-q", "-m", "squash (#7801)")
+    _ums = _ugit(_ue, "rev-parse", "HEAD")
+    _ugit(_ug, "merge", "-q", "--no-ff", "-m", "union", "pr"); _uu = _ugit(_ug, "rev-parse", "HEAD")
+    _ugit(_ug, "checkout", "-q", "-b", "other", _ub); _uo = _ucommit(_ug, "o.txt", "union without the PR")
+    _ugit(_ug, "checkout", "-q", "main")
+    _saved = (m._REPO_DIRS, m._pr_code_roots, m._TRAIN_RESULTS, os.environ.get("BUILD_TRAIN_DIR"))
+    m._REPO_DIRS = {"fx/u": _ue}
+    m._pr_code_roots = lambda c: None
+    _merged_at = _udt.now(_utz.utc) - _utd(hours=1)
+    def _uc(**kw):
+        c = {"number": 7801, "repo": "fx/u", "head_sha": _uh, "merge_sha": _ums, "label": "PR #7801",
+             "claimant": None, "refs": ["7801", _ums], "ts_dt": _merged_at, "kinds": ["test"], "phrase": "x",
+             "text": "cargo xtask ci: 22 step(s), 0 failed; 12/12 pass", "count_text": None}
+        c.update(kw)
+        return c
+    def _ur(head=_uu[:8], clone=_ug, before=True, by="xo", cmd="cargo xtask ci"):
+        return {"refs": ["7801"], "exit_code": 0, "by": by,
+                "ts": _merged_at - _utd(minutes=5) if before else _merged_at + _utd(minutes=5),
+                "raw": {"head_sha": head, "clone": clone, "claimed_cmd": cmd, "cmd": "remote_cargo -- " + cmd,
+                        "tree_prefix": "", "written_by": "bin/nostromo-rerun-receipt.sh", "exit_code": 0}}
+    try:
+        check("UNION-HEAD the union commit resolves in the receipt's own clone: verified",
+              m._head_check(_uc(), {"head_sha": _uu[:8], "clone": _ug}), ("", True))
+        check("UNION-HEAD-RED without that clone the exec clone cannot resolve the union (not verified)",
+              (m._head_check(_uc(), {"head_sha": _uu[:8]})[0][:12], m._head_check(_uc(), {"head_sha": _uu[:8]})[1]),
+              ("unverifiable", False))
+        check("UNION-HEAD-RED a union in that clone WITHOUT the PR head is wrong-head",
+              m._head_problem(_uc(), {"head_sha": _uo[:8], "clone": _ug}).startswith("wrong-head"), True)
+        _ok = lambda c, g: m._discharge(c, g, set(), [], [], [], [], [])[0]
+        check("PRE-MERGE a receipt 5 min BEFORE the merge, on a union git shows holds the PR, corroborates",
+              _ok(_uc(), [_ur()]), True)
+        check("PRE-MERGE-RED the same receipt with its union unresolvable still predates the claim: no",
+              _ok(_uc(), [_ur(clone="")]), False)
+        check("PRE-MERGE-RED a receipt before the merge on a union without the PR: no",
+              _ok(_uc(), [_ur(head=_uo[:8])]), False)
+        check("XTASK-KINDS `cargo xtask ci` performs test, clippy and fmt",
+              m._receipt_kinds({"claimed_cmd": "cargo xtask ci"}), {"test", "clippy", "fmt"})
+        check("XTASK-KINDS-CONTROL another xtask subcommand performs none of them",
+              m._receipt_kinds({"claimed_cmd": "cargo xtask codegen --check"}) & {"test", "clippy", "fmt"}, set())
+        (_ud / "train" / "results").mkdir(parents=True)
+        os.environ["BUILD_TRAIN_DIR"] = str(_ud / "train")
+        def _uw(verdict="green", rc=0, sha=_uh, union=_uu):
+            (_ud / "train" / "results" / "train-u.json").write_text(_json.dumps(
+                {"train_id": "train-u", "base_sha": _ub, "union_sha": union, "rc": rc, "verdict": verdict,
+                 "members": [{"pr": 7801, "sha": sha, "lane": "samplecluster8", "alone_rc": None}]}))
+            (_ud / "train" / "results" / "train-u.merge.json").write_text(_json.dumps(
+                {"train_id": "train-u", "verdict": verdict, "decisions": [
+                    {"pr": 7801, "sha": sha, "lane": "samplecluster8", "decision": "merged", "merge_sha": _ums}]}))
+            m._TRAIN_RESULTS = None
+        _uw()
+        check("UNION-TRAIN a green union with this PR as a member + its measured receipt corroborates the test claim",
+              bool(m._train_corroboration(_uc(), [_ur()])), True)
+        check("UNION-TRAIN-RED with no receipt of that union, nothing is corroborated",
+              m._train_corroboration(_uc(), []), None)
+        check("UNION-TRAIN-RED a receipt of ANOTHER union does not count",
+              m._train_corroboration(_uc(), [_ur(head=_uo[:8])]), None)
+        check("UNION-TRAIN-RED a lane receipt is not independent when the branch names no claimant",
+              m._train_corroboration(_uc(), [_ur(by="samplecluster8")]), None)
+        check("UNION-TRAIN-RED a kind `cargo xtask ci` does not run (shellcheck) stays owed",
+              m._train_corroboration(_uc(kinds=["shellcheck"]), [_ur()]), None)
+        check("UNION-TRAIN-RED a review verdict is never train-corroborated",
+              m._train_corroboration(_uc(kinds=["review", "test"]), [_ur()]), None)
+        _uw(verdict="red: 1 failed", rc=1)
+        check("UNION-TRAIN-RED a red union clears nothing", m._train_corroboration(_uc(), [_ur()]), None)
+        _uw(sha=_uo)
+        check("UNION-TRAIN-RED a union whose member is another head (and no merge of this one) clears nothing",
+              m._train_corroboration(_uc(merge_sha="f" * 40), [_ur()]), None)
+        check("UNION-TRAIN-MERGE ...but the train's merge decision for this PR at its merge commit does",
+              bool(m._train_corroboration(_uc(), [_ur()])), True)
+        os.environ.pop("BUILD_TRAIN_DIR", None)
+        _rd = _ud / "rep"; _rd.mkdir()
+        (_rd / "floor-config.json").write_text(_json.dumps({"build_train_dir": str(_ud / "train")}))
+        _saved_rd = m.lib.reports_dir
+        m.lib.reports_dir = lambda: _rd
+        try:
+            check("TRAIN-DIR floor-config build_train_dir is read when BUILD_TRAIN_DIR is unset",
+                  m._train_dir(), _ud / "train")
+            os.environ["BUILD_TRAIN_DIR"] = str(_ud / "env-train")
+            check("TRAIN-DIR BUILD_TRAIN_DIR still overrides floor-config", m._train_dir(), _ud / "env-train")
+            os.environ.pop("BUILD_TRAIN_DIR", None)
+            (_rd / "floor-config.json").write_text("{}")
+            check("TRAIN-DIR neither set: sampleproject's /var/tmp/build-train", m._train_dir(),
+                  pathlib.Path("/var/tmp/build-train"))
+        finally:
+            m.lib.reports_dir = _saved_rd
+    finally:
+        m._REPO_DIRS, m._pr_code_roots, m._TRAIN_RESULTS = _saved[:3]
+        if _saved[3] is None:
+            os.environ.pop("BUILD_TRAIN_DIR", None)
+        else:
+            os.environ["BUILD_TRAIN_DIR"] = _saved[3]
+
 if failures:
     print("\nSELFTEST FAILED:")
     print("\n".join(failures))

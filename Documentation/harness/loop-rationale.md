@@ -67,10 +67,13 @@ got better at obeying them.
 - *Commissions are tracked.* Recipes a lane delivered sat on disk while the XO's re-run batch omitted them.
 
 **Dispatching**
-- *No new work into a projected cap* (20 min to the 5 h cap or the 90 % swap). On 2026-09-24 three dispatches
-  died at the cap; a gate timed only to the 100 % cap let a fan-out run at 88 %, and the broker swapped onto a
-  refresh-less borrowed login minutes later (wf_b86c2777-953, panel715a).
-- *≤2 reactivations per tick.* Simultaneous turn-starts trip the shared server-side rate limit.
+- *(Lifted by the operator 2026-11-03, /harness-review.)* The cap hold (no new work 20 min before the 5 h
+  cap or the 90 % swap) and the ≤2-reactivations-per-tick limit idled lanes against the standing order to
+  keep all 8 lanes running. Their history: on 2026-09-24 three dispatches died at the cap, and a gate timed
+  only to the 100 % cap let a fan-out run at 88 % before a swap onto a refresh-less borrowed login
+  (wf_b86c2777-953, panel715a). Simultaneous turn-starts once tripped the shared server-side rate limit;
+  since #982 the broker waits out each account's Retry-After itself. Watch for a 429 burst after a mass
+  reactivation.
 - *Name exact PIDs.* A lane's own descendant walk put every parent PID on the box into its kill list and
   killed another lane's Claude session (tick0845).
 - *Restate every live hold in a merge instruction.* A queue instruction that omitted a hold read as lifting

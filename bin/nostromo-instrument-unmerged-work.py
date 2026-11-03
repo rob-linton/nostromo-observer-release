@@ -81,6 +81,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -285,6 +286,22 @@ def _derive_worker_clones(repo_dir, timeout):
     return out
 
 
+def _tip_is_merged_pr_head(clone, branch: str, timeout: int) -> bool:
+    """True when local `branch`'s tip commit is the head of a MERGED PR of the clone's GitHub repo
+    (`gh api repos/{owner}/{repo}/commits/<sha>/pulls`, REST). Any failure answers False."""
+    rc, tip, _ = lib.run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}"],
+                         cwd=clone, timeout=timeout)
+    tip = (tip or "").strip().lower()
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", tip):
+        return False
+    ok, pulls, _note = _gh_json(["gh", "api", f"repos/{{owner}}/{{repo}}/commits/{tip}/pulls"],
+                                cwd=clone, timeout=timeout)
+    if not ok or not isinstance(pulls, list):
+        return False
+    return any(isinstance(p, dict) and p.get("merged_at")
+               and str((p.get("head") or {}).get("sha") or "").lower() == tip for p in pulls)
+
+
 def _unpushed_findings(clone_paths, include, stale_min, timeout):
     """Local branches carrying commits on no origin ref (panelwf_a9db463b:K4).
     Returns (findings, branches_examined, notes). Never raises."""
@@ -326,6 +343,12 @@ def _unpushed_findings(clone_paths, include, stale_min, timeout):
             except ValueError:
                 age = None
             if n > 0 and age is not None and age <= stale_min:
+                continue
+            # panelwf8cf64f:M9: a branch whose tip IS the head of a merged PR is landed work whose
+            # remote branch was deleted at merge (upstream [gone]), not unpushed work: all 10 such
+            # flags on 3 Nov were tips of merged PRs (#130, #136, #149, ...). One REST call per
+            # candidate; an unreadable answer leaves the finding in place.
+            if n > 0 and _tip_is_merged_pr_head(clone, name, timeout):
                 continue
             findings.append({
                 "kind": "unpushed_commits" if upstream else "unpushed_branch",

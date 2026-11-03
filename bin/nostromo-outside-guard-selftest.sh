@@ -314,5 +314,29 @@ n=$((n+1)); a6="$(aged "$F/x6b/escalations.jsonl")"
 case "$a6" in *xo-silent*) echo "FAIL X6c (escalation-aging: X6b row still open [$a6])"; fail=1 ;; *) echo "PASS X6c (escalation-aging: X6b row resolved)" ;; esac
 n=$((n+1)); if grep -q '"closes": "outside-guard:auth-stopped' "$F/x1/escalations.jsonl"; then echo "FAIL X8 (critical auth-stopped row closed)"; fail=1; else echo "PASS X8 (critical auth-stopped row left open)"; fi
 
+# U1-U3 (outside-guard-broker-in-unit-cgroup): the bounce starts the broker from inside the oneshot service, and
+# setsid does not leave the service's cgroup ("Unit process ... (nostromo-broker) remains running after unit
+# stopped", 4 and 31 Oct). The guard's restart_broker is run alone (extracted from the guard, so nothing else
+# runs) against stub systemd-run / systemctl and a stub helper: never the real broker.
+mkdir -p "$F/u/bin" || exit 1
+printf '#!/bin/sh\necho "systemd-run $*" >> "%s/u/calls"\nwhile [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n' "$F" > "$F/u/bin/systemd-run"
+printf '#!/bin/sh\nexit 0\n' > "$F/u/bin/systemctl"
+printf 'echo "helper ran"; exit 7\n' > "$F/u/helper.sh"
+chmod +x "$F/u/bin/systemd-run" "$F/u/bin/systemctl"
+RB="$(sed -n '/^restart_broker() {/,/^}/p' "$G")"
+out="$(PATH="$F/u/bin:$PATH" NOSTROMO_GUARD_RESTART_HELPER="$F/u/helper.sh" bash -c "$RB"'
+restart_broker; echo "rc=$?"' 2>&1)"
+n=$((n+1)); if grep -q -- '--user --scope' "$F/u/calls" 2>/dev/null && printf '%s' "$out" | grep -q 'helper ran' \
+   && printf '%s' "$out" | grep -q 'rc=7'; then echo "PASS U1 (the bounce runs the helper in its own systemd-run --user --scope, rc kept)"
+else echo "FAIL U1 (no user scope for the bounce: calls=[$(cat "$F/u/calls" 2>/dev/null)] out=[$out])"; fail=1; fi
+n=$((n+1)); if grep -q 'unit=nostromo-broker-bounce-' "$F/u/calls" 2>/dev/null && grep -q 'OOMPolicy=continue' "$F/u/calls"; then
+  echo "PASS U2 (the scope is named nostromo-broker-bounce-* with OOMPolicy=continue, as the stack's own scope)"
+else echo "FAIL U2 (scope name or OOMPolicy missing: [$(cat "$F/u/calls" 2>/dev/null)])"; fail=1; fi
+printf '#!/bin/sh\nexit 1\n' > "$F/u/bin/systemctl"; : > "$F/u/calls"   # no user manager: run as before
+out="$(PATH="$F/u/bin:$PATH" NOSTROMO_GUARD_RESTART_HELPER="$F/u/helper.sh" bash -c "$RB"'
+restart_broker; echo "rc=$?"' 2>&1)"
+n=$((n+1)); if [ ! -s "$F/u/calls" ] && printf '%s' "$out" | grep -q 'rc=7'; then echo "PASS U3 (no user manager: the helper runs directly)"
+else echo "FAIL U3 (calls=[$(cat "$F/u/calls")] out=[$out])"; fail=1; fi
+
 echo "selftest: $([ $fail = 0 ] && echo PASS || echo FAIL) ($n checks)"
 exit $fail

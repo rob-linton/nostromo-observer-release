@@ -123,7 +123,7 @@ _LOCK_FILE="${NOSTROMO_CARGO_LOCK:-/tmp/nostromo-cargo.lock}"
 # graph"). So read every script file named in the process's command line and resolve simple
 # NAME=/abs assignments (with $NAME / ${NAME} expansion) to the CARGO_TARGET_DIR value it sets.
 _script_targets() {  # $1 = pid; prints absolute CARGO_TARGET_DIR values its scripts assign
-  tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | while IFS= read -r _a; do
+  tr '\0' '\n' 2>/dev/null < "/proc/$1/cmdline" | while IFS= read -r _a; do
     case "$_a" in /*|./*|*.sh) ;; *) continue;; esac
     case "$_a" in /*) _f="$_a";; *) _f="$(readlink "/proc/$1/cwd" 2>/dev/null)/$_a";; esac
     [ -f "$_f" ] && [ -r "$_f" ] || continue
@@ -148,13 +148,16 @@ _script_targets() {  # $1 = pid; prints absolute CARGO_TARGET_DIR values its scr
         } }' "$_f" 2>/dev/null
   done
 }
+# Every /proc/<pid> read puts 2>/dev/null BEFORE its `<`: redirections apply left to right, so with `< file 2>/dev/null`
+# the shell itself printed "/proc/<pid>/cmdline: No such file or directory" for a process that exited mid-scan
+# (reclaim-disk-proc-race-noise, tick-prelude disk output 2026-11-02 17:00).
 compute_busy() {  # (re)computes _LOCK_WAITERS, _BUILD_BUSY and _LOCK_QUEUED from the live process table
 _LOCK_INO="$(stat -c %i "$_LOCK_FILE" 2>/dev/null)"
 _LOCK_WAITERS=" $( [ -n "$_LOCK_INO" ] && awk -v ino="$_LOCK_INO" '$2=="->" { for (i=3;i<=NF;i++) { n=split($i,a,":"); if (n==3 && a[3]==ino) { print $(i-1); break } } }' /proc/locks 2>/dev/null | tr '\n' ' ') "
 _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driver; pgrep -x rustdoc); do
     # CARGO_TARGET_DIR wins over cwd: a cargo started in a clone with CARGO_TARGET_DIR set to a
     # proof target elsewhere (~/.cache, /var/tmp) never writes the clone's own target.
-    _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
+    _ctd="$(tr '\0' '\n' 2>/dev/null < "/proc/$_p/environ" | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
     if [ -n "$_ctd" ]; then printf '%s\n' "$_ctd"; else readlink "/proc/$_p/cwd" 2>/dev/null; fi
   done
   # A lane script that HOLDS or WAITS ON the fleet cargo lock is mid-build even while no
@@ -166,16 +169,16 @@ _BUILD_BUSY="$( for _p in $(pgrep -x cargo; pgrep -x rustc; pgrep -x clippy-driv
   for _fd in $(find /proc/[0-9]*/fd -maxdepth 1 -lname "$_LOCK_FILE" 2>/dev/null); do
     _p="${_fd#/proc/}"; _p="${_p%%/*}"
     case "$_LOCK_WAITERS" in *" $_p "*) continue;; esac   # waiting, not building: see _LOCK_QUEUED
-    _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
+    _ctd="$(tr '\0' '\n' 2>/dev/null < "/proc/$_p/environ" | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
     readlink "/proc/$_p/cwd" 2>/dev/null
     [ -n "$_ctd" ] && printf '%s\n' "$_ctd"
     _script_targets "$_p"
-    tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | tr ' ' '\n' | tr -d "\"';" | while IFS= read -r _a; do
+    tr '\0' '\n' 2>/dev/null < "/proc/$_p/cmdline" | tr ' ' '\n' | tr -d "\"';" | while IFS= read -r _a; do
       case "$_a" in /?*) [ -d "$_a" ] && printf '%s\n' "${_a%/}";; esac
     done
   done | sort -u )"
 _LOCK_QUEUED="$( for _p in $_LOCK_WAITERS; do
-    _ctd="$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
+    _ctd="$(tr '\0' '\n' 2>/dev/null < "/proc/$_p/environ" | sed -n 's/^CARGO_TARGET_DIR=//p' | head -1)"
     readlink "/proc/$_p/cwd" 2>/dev/null
     [ -n "$_ctd" ] && printf '%s\n' "$_ctd"
     # A waiter's script may set CARGO_TARGET_DIR only after it gets the lock, so neither its cwd nor
@@ -183,7 +186,7 @@ _LOCK_QUEUED="$( for _p in $_LOCK_WAITERS; do
     # `flock <lock> /var/tmp/opsb/gated-build.sh libs /home/reviewer/src/sampleproject4/backend test`
     # waited with cwd /var/tmp/opsb, and the sweep deleted sampleproject4's target under it). Every
     # existing directory named in its command line counts too.
-    tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | tr ' ' '\n' | tr -d "\"';" | while IFS= read -r _a; do
+    tr '\0' '\n' 2>/dev/null < "/proc/$_p/cmdline" | tr ' ' '\n' | tr -d "\"';" | while IFS= read -r _a; do
       case "$_a" in /?*) [ -d "$_a" ] && printf '%s\n' "${_a%/}";; esac
     done
     _script_targets "$_p"
@@ -261,6 +264,37 @@ _CHECKOUTS="$( for d in "${CLONES[@]}"; do
     echo "$c"
     git -C "$c" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'
   done | awk 'NF && !seen[$0]++' )"
+
+# OTHER CHECKOUTS' incremental/: REPORT ONLY (disk-guard-blind-to-active-incremental). The phases above know only
+# the CLONES list. On 2026-11-01 (04:30, 05:00, 05:30) the guard said "no target/ dirs to clean" at 91% while the
+# samplecluster lanes' clones and worktrees under ~/src held 5-10 GB of target/*/incremental, and the XO cleared it by
+# hand under the cargo lock three times (df 91% -> 86%). Each such incremental/ is listed with whether removing it
+# is safe now: no live compiler and no cargo-lock holder uses its target (target_build_busy, the gentle phase's own
+# test; a lane only WAITING on the lock is not building). These lanes belong to other plans, so nothing here is
+# deleted. RECLAIM_SRC_ROOT (default ~/src), RECLAIM_OTHER_MIN_MB (512).
+report_other_incremental() {
+  local min_kb=$(( ${RECLAIM_OTHER_MIN_MB:-512} * 1024 )) c t inc kb verdict rows=()
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    printf '%s\n' "$_CHECKOUTS" | grep -qxF -- "$c" && continue
+    for t in "$c/target" "$c/backend/target"; do
+      for inc in "$t/debug/incremental" "$t/release/incremental"; do
+        [ -d "$inc" ] || continue
+        kb=$(du -sk "$inc" 2>/dev/null | awk '{print $1}')
+        [ -n "$kb" ] && [ "$kb" -ge "$min_kb" ] || continue
+        if target_build_busy "$t" "$c"; then verdict="LIVE BUILD (a compiler or the cargo-lock holder uses it): leave it"
+        else verdict="no live compiler or cargo-lock holder: safe to remove (the next build recompiles only the workspace crates)"; fi
+        rows+=("$kb|$inc|$verdict")
+      done
+    done
+  done < <(for _d in "${RECLAIM_SRC_ROOT:-$HOME/src}"/*/; do _d="${_d%/}"; [ -e "$_d/.git" ] && echo "$_d"; done)
+  [ "${#rows[@]}" -gt 0 ] || return 0
+  echo "reclaim-disk: incremental/ in checkouts outside this guard's clones (${CLONES[*]}), largest first (REPORT ONLY: never deleted by this guard):"
+  printf '%s\n' "${rows[@]}" | sort -t'|' -k1,1 -rn | while IFS='|' read -r kb inc verdict; do
+    echo "reclaim-disk:   $inc $(awk -v k="$kb" 'BEGIN{ if (k >= 1048576) printf "%.1fG", k/1048576; else printf "%.0fM", k/1024 }'), $verdict"
+  done
+  echo "reclaim-disk:   re-check right before each rm -rf: no cargo / rustc / clippy-driver / rustdoc with that cwd or CARGO_TARGET_DIR, and no holder of the cargo lock building it (a build can start in between)"
+}
 
 GENTLE=()
 busy_build=""
@@ -351,6 +385,7 @@ done <<< "$_CHECKOUTS"
 if [ "${#ROWS[@]}" -eq 0 ] && [ -n "$skipped" ]; then
   # Every target/ is in use or skip-listed: never delete a live build's target/.
   echo "reclaim-disk: every target/ is in use or skip-listed; NOT removing any. The gentle phase above freed what it could. $(used_pct)% used, avail $(avail). Free space elsewhere or spin down an idle clone."
+  report_other_incremental
   report_vartmp_targets
   exit 0
 fi
@@ -360,7 +395,7 @@ if [ "${#ROWS[@]}" -eq 0 ]; then
   # gets concrete numbers, not a vague "elsewhere" (2026-08-14: the real hog was 24 TM
   # local snapshots holding ~287 GB — invisible to a `du ~` scan). The Time Machine advice is macOS
   # only (reclaim-disk-misses-var-tmp-targets: it was offered on Linux); Linux lists /var/tmp targets.
-  echo "reclaim-disk: no target/ dirs to clean — pressure is ELSEWHERE (${U}% used, avail $(avail))."
+  echo "reclaim-disk: no target/ dirs to clean in this guard's clones (${CLONES[*]}) — pressure is ELSEWHERE (${U}% used, avail $(avail))."
   if [ "$_OS" = "Darwin" ]; then
     SNAPS=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c com.apple)
     echo "reclaim-disk:   TOP SUSPECT — ${SNAPS:-0} Time Machine LOCAL snapshots. On macOS these RETAIN deleted blocks, so clearing target/ frees NOTHING in df until they are thinned."
@@ -368,6 +403,7 @@ if [ "${#ROWS[@]}" -eq 0 ]; then
     echo "reclaim-disk:   ⚠ APFS reclaims snapshot space ASYNCHRONOUSLY — the df IMMEDIATELY after the delete lags; re-measure after ~30-60s before concluding it did not help (2026-08-14: a same-second df showed only ~1 GB freed while ~287 GB was reclaiming)."
     echo "reclaim-disk:   other candidates per global CLAUDE.md: iOS sims (/Library/Developer/CoreSimulator), Docker.raw, ~/Library/Caches. ~/.Trash=${TRASH:-0}."
   fi
+  report_other_incremental
   report_vartmp_targets
   exit 0
 fi
@@ -392,6 +428,6 @@ done < <(printf '%s\n' "${ROWS[@]}" | sort -t'|' -k1,1 -rn)
 
 echo "reclaim-disk: cleaned:${cleaned:- none}; now $(used_pct)% used (avail $(avail))"
 cur=$(used_pct)
-[ "$DRY" != "1" ] && [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ] && report_vartmp_targets
+[ "$DRY" != "1" ] && [ -n "$cur" ] && [ "$cur" -ge "$WARN_PCT" ] && { report_other_incremental; report_vartmp_targets; }
 [ -n "$TRASH" ] && echo "reclaim-disk: NOTE ~/.Trash=${TRASH} — Finder → Empty Bin to reclaim more (NOT auto-emptied; user data)"
 exit 0
