@@ -382,6 +382,9 @@ class _BusSidebarState extends State<BusSidebar>
   int _typedSeq = -1;
   bool _bootStarted = false;
   bool _staleWhileHidden = false;
+  // The ACCOUNTS list scrolls inside a capped box; the scrollbar needs the
+  // same controller as the scroll view to show its thumb.
+  final ScrollController _accountsScroll = ScrollController();
 
   @override
   void initState() {
@@ -457,6 +460,7 @@ class _BusSidebarState extends State<BusSidebar>
   void dispose() {
     widget.model.removeListener(_onModel);
     _slowRefresh?.cancel();
+    _accountsScroll.dispose();
     _type.dispose();
     _boot.dispose();
     super.dispose();
@@ -473,7 +477,11 @@ class _BusSidebarState extends State<BusSidebar>
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 8, 8, 6),
-              child: _booting ? _bootView() : _dashboardView(),
+              // The rail height caps the ACCOUNTS list (_accountsMaxShare).
+              child: _booting
+                  ? _bootView()
+                  : LayoutBuilder(
+                      builder: (_, box) => _dashboardView(box.maxHeight)),
             ),
             // CRT overlay (scanlines + bloom) — STATIC (painted once, cached).
             // No per-frame flicker: that would force a 60fps repaint loop.
@@ -523,8 +531,13 @@ class _BusSidebarState extends State<BusSidebar>
   }
 
   // ---- dashboard view ------------------------------------------------------
-  Widget _dashboardView() {
+  Widget _dashboardView(double railHeight) {
     final m = widget.model;
+    // The ACCOUNTS list may take at most this share of the rail; past that it
+    // scrolls, so the TRAFFIC LOG and ROSTER keep their room.
+    final accountsMax = railHeight.isFinite
+        ? (railHeight * _accountsMaxShare).clamp(80.0, double.infinity)
+        : 240.0;
     final connected = m.link == BrokerConnectionState.connected ||
         m.link == BrokerConnectionState.reconnected;
     final roleStr = roleDisplay(widget.role);
@@ -540,7 +553,7 @@ class _BusSidebarState extends State<BusSidebar>
         _ruleW(),
         _line('NODE ${widget.label} · $roleStr', color: _base),
         _uplink(connected),
-        ..._accountsSection(),
+        ..._accountsSection(accountsMax),
         ..._dockingSection(),
         _ruleW(),
         _line('> TRAFFIC LOG', color: _bright, size: 10),
@@ -583,7 +596,10 @@ class _BusSidebarState extends State<BusSidebar>
   /// broker owns the authoritative trigger (usage_config.swap_threshold_pct).
   static const double _swapThreshold = 90.0;
 
-  List<Widget> _accountsSection() {
+  /// Most of the rail's height the ACCOUNTS list may use before it scrolls.
+  static const double _accountsMaxShare = 0.35;
+
+  List<Widget> _accountsSection(double maxListHeight) {
     final m = widget.model;
     // Controller-only, and only once we have data. Workers never see it.
     if (widget.role != Role.controller || m.usage.isEmpty) return const [];
@@ -617,14 +633,49 @@ class _BusSidebarState extends State<BusSidebar>
           color: _red,
           size: 10));
     }
+    final list = <Widget>[];
     for (var i = 0; i < m.usage.length; i++) {
       // A dotted rule BETWEEN accounts — not above the first (the ACCOUNTS
       // header sits there) and not after the last (a rule already precedes the
       // TRAFFIC LOG section below).
-      if (i > 0) rows.add(_ruleW());
-      rows.add(_accountRow(m.usage[i]));
+      if (i > 0) list.add(_ruleW());
+      list.add(_accountRow(m.usage[i]));
     }
+    rows.add(_accountsList(list, maxListHeight));
     return rows;
+  }
+
+  /// The account rows scroll inside a box capped at [maxHeight]. Uncapped, nine
+  /// accounts filled the XO rail and squeezed the TRAFFIC LOG to a few lines
+  /// (operator, 2026-11-04). The header, the AUTO/MANUAL toggle and the swap
+  /// warning stay outside the scroll so they are always visible. The thumb is
+  /// always shown while the list overflows, and absent when it fits.
+  Widget _accountsList(List<Widget> rows, double maxHeight) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: RawScrollbar(
+        controller: _accountsScroll,
+        thumbVisibility: true,
+        thickness: 4,
+        radius: Radius.zero,
+        thumbColor: _base.withValues(alpha: 0.7),
+        // The platform's own desktop scrollbar would draw a second thumb.
+        child: ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: SingleChildScrollView(
+            key: const ValueKey('accounts-scroll'),
+            controller: _accountsScroll,
+            primary: false,
+            // Room for the thumb, so it never covers the ACTIVATE buttons.
+            padding: const EdgeInsets.only(right: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: rows,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   /// DOCKING panel (H11 / §9.7) — XO (controller) window only. Crew panes never
