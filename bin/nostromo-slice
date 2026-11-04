@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""nostromo-slice — run a long command in slices, so the agent waiting on it never sits idle past its prompt cache.
+
+A subagent's prompt cache lives 5 minutes. A tool call that blocks longer (a build, a test suite, a remote run)
+makes the next call re-write the agent's whole context, at 12x the cost of reading it. Measured 2026-11-04: 221
+such rebuilds in 24 h, about 6% of the fleet's spend (Documentation/harness/loop-rationale.md, "Token cost").
+Waking every few minutes costs one cheap cache read instead. Generic: it wraps any command.
+
+  nostromo-slice run [--slice S] [--tail N] -- <cmd> [args...]   start it detached, wait up to S seconds
+  nostromo-slice wait <id> [--slice S] [--tail N]                 wait up to S more seconds
+  nostromo-slice tail <id> [-n N]                                 the last N lines of its output
+  nostromo-slice kill <id>                                        stop it (its whole process group)
+  nostromo-slice list                                             recent runs and their state
+
+The run is tied to the session that started it: when that `claude` process exits (a lane restarted or killed),
+the command's process group is killed too, so a detached build never outlives its lane holding a shared lock.
+Finished and lost runs older than 3 days are pruned on each `run`.
+
+One argument after `--` runs through `bash -c`. Output goes to <dir>/<id>/out.log, never to the agent's context
+except the tail. Exit: the command's own exit code when it finished (128+N if signal N killed it); 75 while it is still running (then call
+`wait <id>`); 2 for a usage error or an unknown id. Default slice 240 s: give the Bash tool timeout 300000 (its
+default is 120 s; a cut-off call loses nothing, the run carries on, re-attach with `wait`).
+Env: NOSTROMO_SLICE_DIR (default ~/.observer-term-review/slices); NOSTROMO_SLICE_OWNER_PID overrides the owning process
+(0 = none; the selftest)."""
+import os as _nostromo_os
+if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
+    raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
+
+import json
+import os
+import shutil
+import pathlib
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+DIR = pathlib.Path(os.environ.get("NOSTROMO_SLICE_DIR") or os.path.expanduser("~/.observer-term-review/slices"))
+RUNNING = 75
+DEFAULT_SLICE = 240
+DEFAULT_TAIL = 60
+PRUNE_DAYS = 3
+OWNER_POLL_S = 5
+
+
+def proc_info(pid):
+    """(ppid, argv0 basename) of a process, or None. /proc on Linux, ps elsewhere (args, not comm: macOS comm can
+    name the resolved executable rather than argv0)."""
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+        ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        argv0 = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode(errors="replace")
+        return ppid, os.path.basename(argv0)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+        ppid, args = out.strip().split(None, 1)
+        return int(ppid), os.path.basename(args.split()[0])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def find_owner():
+    """The nearest ancestor `claude` process: the session whose run this is. None for a run started by hand."""
+    env = os.environ.get("NOSTROMO_SLICE_OWNER_PID")
+    if env is not None:
+        return int(env) or None
+    pid = os.getppid()
+    for _ in range(40):
+        info = proc_info(pid)
+        if not info:
+            return None
+        ppid, name = info
+        if name == "claude":
+            return pid
+        if ppid <= 1:
+            return None
+        pid = ppid
+    return None
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def prune():
+    """Drop finished runs older than PRUNE_DAYS, and lost ones (supervisor gone without an rc, e.g. a reboot)."""
+    cutoff = time.time() - PRUNE_DAYS * 86400
+    for d in DIR.glob("*"):
+        try:
+            if (d / "rc").exists():
+                old = (d / "rc").stat().st_mtime < cutoff
+            else:
+                st = state(d)
+                old = (st is None or st["rc"] == -1) and d.stat().st_mtime < cutoff
+            if old:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def usage(msg):
+    print(f"nostromo-slice: {msg}\n\n" + __doc__.split("\n\n")[2], file=sys.stderr)
+    return 2
+
+
+def tail(path, n):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 256 * 1024))
+            return f.read().decode("utf-8", "replace").splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def state(d):
+    try:
+        meta = json.loads((d / "meta.json").read_text())
+    except (OSError, ValueError):
+        return None
+    try:
+        meta["rc"] = int((d / "rc").read_text().strip())
+    except (OSError, ValueError):
+        meta["rc"] = None
+        try:
+            os.kill(meta["pid"], 0)
+        except (OSError, KeyError, TypeError):
+            meta["rc"] = -1 if not (d / "rc").exists() else meta["rc"]   # supervisor gone without an rc
+    return meta
+
+
+def write_meta(d, meta):
+    """Atomic: the supervisor and other `wait`/`list` calls may read meta.json while `run` rewrites it."""
+    tmp = d / f"meta.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(meta))
+    tmp.replace(d / "meta.json")
+
+
+def supervise(run_id):
+    """The detached supervisor: run the command, record its exit code atomically."""
+    d = DIR / run_id
+    meta = json.loads((d / "meta.json").read_text())
+    with open(d / "out.log", "ab") as out:
+        try:
+            p = subprocess.Popen(meta["argv"], cwd=meta["cwd"], stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+            (d / "child.pid").write_text(str(p.pid))
+            owner = meta.get("owner")
+            while True:
+                try:
+                    rc = p.wait(timeout=OWNER_POLL_S)
+                    break
+                except subprocess.TimeoutExpired:
+                    if owner and not alive(owner):
+                        out.write(f"\nnostromo-slice: owner process {owner} exited; stopping the run\n".encode())
+                        out.flush()
+                        try:
+                            os.killpg(p.pid, signal.SIGTERM)
+                            p.wait(timeout=20)
+                        except (OSError, subprocess.TimeoutExpired):
+                            try:
+                                os.killpg(p.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                        rc = 143
+                        break
+        except OSError as e:
+            out.write(f"nostromo-slice: could not start: {e}\n".encode())
+            rc = 127
+    if rc < 0:
+        rc = 128 - rc   # killed by signal N: the shell's 128+N, never the -1 that `state` reserves for LOST
+    tmp = d / "rc.tmp"
+    tmp.write_text(str(rc))
+    tmp.replace(d / "rc")
+    return 0
+
+
+def wait(run_id, slice_s, n):
+    d = DIR / run_id
+    st = state(d)
+    if st is None:
+        return usage(f"unknown id {run_id!r} (see `nostromo-slice list`)")
+    deadline = time.monotonic() + slice_s
+    while st["rc"] is None and time.monotonic() < deadline:
+        time.sleep(1)
+        st = state(d)
+    elapsed = int(time.time() - st["started"])
+    if st["rc"] is None:
+        print("\n".join(tail(d / "out.log", 5)))
+        print(f"RUNNING id={run_id} elapsed={elapsed}s log={d / 'out.log'} — re-attach: nostromo-slice wait {run_id}")
+        return RUNNING
+    print("\n".join(tail(d / "out.log", n)))
+    if st["rc"] == -1:
+        print(f"LOST id={run_id}: the supervisor exited without an exit code (killed?) after {elapsed}s; log {d / 'out.log'}")
+        return 1
+    print(f"EXIT {st['rc']} id={run_id} after {elapsed}s (full log {d / 'out.log'})")
+    return st["rc"] if 0 <= st["rc"] < 256 else 1
+
+
+def opt(args, name, default):
+    if name in args:
+        i = args.index(name)
+        try:
+            v = int(args[i + 1])
+        except (IndexError, ValueError):
+            raise SystemExit(usage(f"{name} needs a number"))
+        del args[i:i + 2]
+        return v
+    return default
+
+
+def main(argv):
+    if not argv:
+        return usage("no subcommand")
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "_supervise":
+        return supervise(rest[0])
+    if cmd == "run":
+        if "--" not in rest:
+            return usage("run needs `-- <cmd>`")
+        k = rest.index("--")
+        opts, child = rest[:k], rest[k + 1:]
+        slice_s, n = opt(opts, "--slice", DEFAULT_SLICE), opt(opts, "--tail", DEFAULT_TAIL)
+        if opts or not child:
+            return usage(f"unexpected {opts or 'empty command'}")
+        argv_c = ["bash", "-c", child[0]] if len(child) == 1 else child
+        prune()
+        run_id = time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        d = DIR / run_id
+        d.mkdir(parents=True)
+        meta = {"argv": argv_c, "cwd": os.getcwd(), "started": time.time(), "owner": find_owner()}
+        write_meta(d, meta)
+        sup = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_supervise", run_id],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+        meta["pid"] = sup.pid
+        write_meta(d, meta)
+        print(f"SLICE id={run_id} started: {' '.join(argv_c)[:160]}", flush=True)
+        return wait(run_id, slice_s, n)
+    if cmd == "wait" and rest:
+        run_id = rest[0]
+        more = rest[1:]
+        slice_s, n = opt(more, "--slice", DEFAULT_SLICE), opt(more, "--tail", DEFAULT_TAIL)
+        return wait(run_id, slice_s, n)
+    if cmd == "tail" and rest:
+        more = rest[1:]
+        n = opt(more, "-n", DEFAULT_TAIL)
+        if state(DIR / rest[0]) is None:
+            return usage(f"unknown id {rest[0]!r}")
+        print("\n".join(tail(DIR / rest[0] / "out.log", n)))
+        return 0
+    if cmd == "kill" and rest:
+        d = DIR / rest[0]
+        if state(d) is None:
+            return usage(f"unknown id {rest[0]!r}")
+        try:
+            pid = int((d / "child.pid").read_text())
+            os.killpg(pid, signal.SIGTERM)
+            print(f"killed process group {pid} of {rest[0]}")
+        except (OSError, ValueError) as e:
+            print(f"nothing to kill for {rest[0]}: {e}")
+        return 0
+    if cmd == "list":
+        for d in sorted(DIR.glob("*"))[-20:]:
+            st = state(d)
+            if st:
+                s = "running" if st["rc"] is None else f"exit {st['rc']}"
+                print(f"{d.name}  {s:10}  {' '.join(st['argv'])[:100]}")
+        return 0
+    return usage(f"unknown subcommand {cmd!r}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

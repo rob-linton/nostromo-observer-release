@@ -262,7 +262,12 @@ class HeadlessWorker {
     this.partial = false,
     required this.effort,
     this.model = '',
+    this.harnessRoot,
   });
+
+  /// The harness checkout, for the crew cost levers (cost_levers.dart); null
+  /// launches without them.
+  final String? harnessRoot;
 
   /// Spawn the worker. `env` is the child environment (the marker is added).
   /// Returns false if the process couldn't start.
@@ -272,7 +277,15 @@ class HeadlessWorker {
     // IN-PLACE here (the runner isn't a group leader), so _proc.pid IS claude.
     // macOS has no setsid binary → perl's POSIX::setsid does the same.
     final (exe, args) = sessionLeaderCommand(
-      headlessClaudeArgs(effort: effort, model: model, partial: partial),
+      headlessClaudeArgs(
+        effort: effort,
+        model: model,
+        partial: partial,
+        harnessRoot: harnessRoot,
+        // The term's own environment, as the pty path passes: `env` is the
+        // child allowlist, which drops OBSERVER_TERM_CHORE_MODEL.
+        env: Platform.environment,
+      ),
       hasSetsid: !Platform.isMacOS,
     );
     try {

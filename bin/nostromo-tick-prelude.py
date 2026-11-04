@@ -128,6 +128,7 @@ def steps(diagnose: bool) -> dict:
         "plan": [[PY, str(b / "nostromo-plan-state.py"), "--json"],
                  [PY, str(b / "nostromo-harness-backlog.py"), "list", "--open", "--json"]],
         "xo": [[PY, str(b / "nostromo-tick-write.py"), "--check-xo"]],
+        "tokens": [[PY, str(b / "nostromo-token-kpi.py"), "tripwire"]],
         "slack": "slack",
     }
     s["snapshot"][0] += ["--write-json", str(reports_dir() / "tick-prelude" / "snapshot.json")]
@@ -139,7 +140,7 @@ def steps(diagnose: bool) -> dict:
 
 
 TIMEOUTS = {"disk": 300, "reap": 120, "guard": 60, "usage": 240, "floor": 480, "lanes": 120, "mainci": 240,
-            "snapshot": 120, "plan": 30, "xo": 20, "slack": 40}
+            "snapshot": 120, "plan": 30, "xo": 20, "slack": 40, "tokens": 90}
 LANE_INLINE_MAX = 8000   # bytes: a lane-report file this small is printed whole in the prelude, never in part
 SLACK_TEXT_MAX = 2000    # chars of one operator message printed; the whole payload is in tick-prelude/slack.out
 FROZEN_MIN = 30   # a usage reading older than this means the broker's poller has stopped (tick.md Step 0)
@@ -241,7 +242,8 @@ def quiet_verdict(groups, lines):
     or skipped, no lane-report item, no new operator message, and nothing for the operator (a new critical, a changed
     served version, usage pressure/frozen/failover, a disk ACTION, an unfiled red main run). poll_answers() is an MCP
     call the prelude cannot make, so it still decides."""
-    why, text = [], "\n".join(lines)
+    # The token tripwire's "cost:" lines quote subagent descriptions; they never feed the verdict (advisory).
+    why, text = [], "\n".join(ln for ln in lines if not ln.startswith("cost:"))
     if "snapshot" in groups:
         try:
             doc = json.loads((reports_dir() / "tick-prelude" / "snapshot.json").read_text())
@@ -295,6 +297,10 @@ def summarize(g) -> list:
         return [f"{n}: skipped (--diagnose)"]
     last = rs[-1] if rs else {"rc": "none", "out": ""}
     rc_bad = any(r["rc"] not in (0,) for r in rs)
+    if n == "tokens":
+        # Advisory (nostromo-token-kpi.py tripwire): at most two lines, never part of the QUIET verdict.
+        got = [ln for ln in last["out"].splitlines() if ln.startswith("cost:")][:2]
+        return got if (got and not rc_bad) else [f"cost: tripwire did not report (rc {last['rc']}) — tokens.out"]
     if n == "disk":
         out = last["out"].splitlines()
         # "/var/tmp cargo target": reclaim-disk-misses-var-tmp-targets (report-only rows and the /proc check).
@@ -487,7 +493,7 @@ def summarize(g) -> list:
     return [f"{n}: rc={last['rc']}" + (" (FAILED)" if rc_bad else "")]
 
 
-ORDER = ("xo", "plan", "snapshot", "floor", "usage", "mainci", "lanes", "slack", "disk", "reap", "guard")
+ORDER = ("xo", "plan", "snapshot", "floor", "usage", "tokens", "mainci", "lanes", "slack", "disk", "reap", "guard")
 START = time.time()
 
 

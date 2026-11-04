@@ -66,6 +66,7 @@ stub("nostromo-harness-backlog.py", "print(json.dumps([{'id': 'd1', 'severity': 
 stub("nostromo-lane-reports.py", "n = int((FIX / 'lanes.n').read_text()) if (FIX / 'lanes.n').exists() else 0\n"
      "f = FIX / 'lane-reports-x.txt'\nf.write_text('===== w1\\nI need a GO on #7\\n')\n"
      "print(f'lane-reports: {n} report(s) across 1 lane(s) written to {f}' if n else 'lane-reports: 0 unread report(s)')\n")
+stub("nostromo-token-kpi.py", "print('COST 24h: 1458M weighted, 9.42B context tokens, 32179 calls')\nprint('  acme/widget: 1371M (94%) · 61 merged → 22M/PR')\n")
 stub("nostromo-adversarial-cost.py", "print('adversarial-cost: 3 samples · mean duration 21 min over 3 measured row(s)')\n")
 (B / "check-coordination-hints.sh").write_text(
     "#!/usr/bin/env bash\npython3 - \"$NOSTROMO_REPORTS_DIR/coordination-hints.json\" <<'PY'\nimport json,sys,datetime\n"
@@ -127,6 +128,7 @@ rc, out = run()
 check("first run exits 0 and is ACTIVE (no previous state)", rc == 0 and "VERDICT: ACTIVE" in out and "first pass" in out)
 check("the digest lines come from the tools: OPERATOR_MSGS, LOOP, BACKLOG, FLOOR",
       all(k in out for k in ("OPERATOR_MSGS=1", "LOOP: 90 ticks", "BACKLOG: 2 harness items", "g1")))
+check("the token KPI is printed per project", "TOKENS per project" in out and "acme/widget: 1371M" in out)
 check("the gates print the weekly figures", "weekly: active 30" in out and "failover target b@x" in out)
 rc, out = run()
 check("an unchanged hour is QUIET", "VERDICT: QUIET" in out and state()["verdict"] == "QUIET")

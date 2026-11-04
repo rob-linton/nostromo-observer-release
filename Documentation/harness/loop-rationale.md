@@ -119,3 +119,45 @@ got better at obeying them.
   (paneld31b:C3).
 - *No degraded mode.* The model cannot measure its own context fill, so a "≥85 % → degrade" gate tripped on
   almost every run and skipped the audits.
+
+## Token cost (2026-11-04)
+
+**Measured** (24 h to 2026-11-04 07:47Z, every transcript, each API call once; weighted by API price ratios:
+input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5; how Max limits weigh cache reads is not
+documented): 31.7K calls, all Opus 5.5 at `--effort xhigh`; 9.3 B context tokens, 97% cache reads; 1,435 M
+weighted (cache reads 63%, cache writes 27%, output 10%); 62 samplecluster PRs merged, so about 23 M weighted (150 M raw)
+per merged PR. Crew subagents 53%, crew main sessions 37%, the XO 5%. Lanes compacted only near 967K, so the
+average call carried 530K. Subagents get a 5-minute cache (main sessions 1 h), so a build wait over 5 minutes
+re-wrote the whole context: 221 such rebuilds. About 6 gate runs per merged PR (about 20% of spend). Fixed
+per-request overhead is small (a subagent starts at 26K), so trimming prompts or tools is not a lever.
+
+**Levers, and why each is shaped as it is:**
+- **Compaction window 300K** (`term/lib/src/cost_levers.dart`). Replayed on the real context growth: 300K saves
+  26% with about 10 compactions per lane per day; 200K saves about the same with 2.6× the compactions; 400K saves
+  22%. The lane-state hook (`bin/nostromo-lane-state.py`) is what keeps a compaction from losing the lane's place.
+- **Sliced waits** (`bin/nostromo-slice`), not a 1-hour subagent cache. The runner detaches the command (so a
+  Bash timeout loses nothing) but ties it to the `claude` process that started it: if that session exits, the
+  command is killed, so a restarted lane never leaves a build holding the shared cargo lock. `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h`
+  exists, but every subagent cache write would cost 2× instead of 1.25×: about +136 M a day to save about 83 M.
+- **Review packs and focused re-runs**, not one merged gate. The four gates stay separate: plans, skills and
+  `/new-master-plan` name them in every repo (operator, 2026-11-04). The pack (`bin/nostromo-review-pack.py`)
+  removes the shared re-discovery instead.
+- **Skill bodies (found while checking the plan): 12% of spend.** A loaded skill's body stays in context for
+  every later call, exactly like a tool result: 165 M weighted in the day, all samplecluster, whose skills are single
+  large files (its router alone is 13.5K tokens, loaded 353 times; 421 of 602 subagents loaded a median 38K of
+  skills). The harness cannot restructure a project's skills, so the daily advice detects this in any project
+  (bodies over 4K tokens carrying over 0.5% of its spend) and recommends the router-plus-context-files split,
+  and cost rule 4 says to load only the skills a task needs. Compaction interacts: projects whose skill gate
+  resets on `compact` (samplecluster, sampleproject) re-load their skills after each one, about 0.3 M per compaction at
+  today's sizes, 10 a day per lane, against the 26% the lower window saves; splitting the skills shrinks it.
+- **`chore` subagent on Sonnet, medium effort** for mechanical work only; implementation, planning and gates stay
+  on the lane's model. Output is 10% of spend, so effort alone is worth 1-2%.
+- **Measurement in the loop** (`bin/nostromo-token-kpi.py`): the tick's two-line tripwire (advisory, outside
+  QUIET, because every tick line is re-read by the XO), the super-tick's cost per merged PR per project, and the
+  daily advice the watchdog relays to each project's lanes. Thresholds: a lane averaging over 250K for an hour
+  (the window is 300K, so it has not restarted onto it), a subagent past 8 M weighted (the day's top two were 27 M
+  and 26 M), a tool result averaging over 3K tokens, more than 4 gate runs per merged PR.
+
+**Re-measure** with `bin/nostromo-token-kpi.py kpi` and compare cost per merged PR with gate findings, train
+failures and fix-up PRs, so a saving never hides a quality loss. Bound a gate run at its own verdict line:
+lanes restate verdicts at the end of a turn, and a window that runs on to the next verdict inflated figures 5×.
