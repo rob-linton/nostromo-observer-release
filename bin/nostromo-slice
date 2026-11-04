@@ -17,7 +17,8 @@ the command's process group is killed too, so a detached build never outlives it
 Finished and lost runs older than 3 days are pruned on each `run`.
 
 One argument after `--` runs through `bash -c`. Output goes to <dir>/<id>/out.log, never to the agent's context
-except the tail. Exit: the command's own exit code when it finished (128+N if signal N killed it); 75 while it is still running (then call
+except the tail; a `CUT showing the last N of M lines` line heads a tail that is not the whole log, and the EXIT
+line gives the full line count (count tests or errors from the log, never from the tail). Exit: the command's own exit code when it finished (128+N if signal N killed it); 75 while it is still running (then call
 `wait <id>`); 2 for a usage error or an unknown id. Default slice 240 s: give the Bash tool timeout 300000 (its
 default is 120 s; a cut-off call loses nothing, the run carries on, re-attach with `wait`).
 Env: NOSTROMO_SLICE_DIR (default ~/.observer-term-review/slices); NOSTROMO_SLICE_OWNER_PID overrides the owning process
@@ -123,6 +124,30 @@ def tail(path, n):
         return []
 
 
+def count_lines(path):
+    """Lines in the log (a final line without a newline counts), read in chunks so a huge log costs no memory."""
+    try:
+        n, last = 0, b"\n"
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                n += chunk.count(b"\n")
+                last = chunk[-1:]
+        return n + (last != b"\n")
+    except OSError:
+        return 0
+
+
+def print_tail(path, n):
+    """The last n lines, headed by a CUT line when the log is longer, so nobody reads a tail as the whole run
+    (2026-11-05: a subagent counted 61 tests from a 60-line tail of a log holding 211)."""
+    lines, total = tail(path, n), count_lines(path)
+    if total > len(lines):
+        print(f"CUT showing the last {len(lines)} of {total} lines; count or grep the full log, never this tail: {path}")
+    if lines:
+        print("\n".join(lines))
+    return total
+
+
 def state(d):
     try:
         meta = json.loads((d / "meta.json").read_text())
@@ -199,11 +224,11 @@ def wait(run_id, slice_s, n):
         print("\n".join(tail(d / "out.log", 5)))
         print(f"RUNNING id={run_id} elapsed={elapsed}s log={d / 'out.log'} — re-attach: nostromo-slice wait {run_id}")
         return RUNNING
-    print("\n".join(tail(d / "out.log", n)))
+    total = print_tail(d / "out.log", n)
     if st["rc"] == -1:
         print(f"LOST id={run_id}: the supervisor exited without an exit code (killed?) after {elapsed}s; log {d / 'out.log'}")
         return 1
-    print(f"EXIT {st['rc']} id={run_id} after {elapsed}s (full log {d / 'out.log'})")
+    print(f"EXIT {st['rc']} id={run_id} after {elapsed}s (full log {total} lines: {d / 'out.log'})")
     return st["rc"] if 0 <= st["rc"] < 256 else 1
 
 

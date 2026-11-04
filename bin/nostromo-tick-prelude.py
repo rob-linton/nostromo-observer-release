@@ -146,6 +146,23 @@ SLACK_TEXT_MAX = 2000    # chars of one operator message printed; the whole payl
 FROZEN_MIN = 30   # a usage reading older than this means the broker's poller has stopped (tick.md Step 0)
 
 
+def stale_reading_min() -> float:
+    """Minutes after which one account's usage reading is STALE: two broker poll intervals. The interval is the
+    broker's own (broker/src/usage.rs UsageConfig: NOSTROMO_USAGE_POLL_SECS over usage-config.json's
+    usage_poll_interval_secs, default 180 s, floor 10 s), so a reading that missed two polls is not current."""
+    secs = None
+    try:
+        cfg = pathlib.Path(os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") or os.path.expanduser("~/.observer-term-review")) / "usage-config.json"
+        secs = int(json.loads(cfg.read_text()).get("usage_poll_interval_secs"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        secs = int(os.environ["NOSTROMO_USAGE_POLL_SECS"])
+    except (KeyError, ValueError):
+        pass
+    return 2 * max(10, secs or 180) / 60.0
+
+
 def timeout_for(name) -> int:
     """TIMEOUTS, overridable per step by NOSTROMO_PRELUDE_TIMEOUTS='{"floor": 5}' (the selftest)."""
     try:
@@ -344,14 +361,37 @@ def summarize(g) -> list:
         left = lambda a: (f"{int(a['rate_limited_remaining_s']) // 60}m {int(a['rate_limited_remaining_s']) % 60}s left"  # noqa: E731
                           if isinstance(a.get("rate_limited_remaining_s"), (int, float)) and a["rate_limited_remaining_s"] > 0
                           else "stamp passed; the broker's next poll re-asks")
-        fmt = lambda a: (f"{a.get('email')} 5h {a.get('five_hour_pct')}%"  # noqa: E731
-                         + (f" ({a['delta_5h_pct']:+g})" if isinstance(a.get("delta_5h_pct"), (int, float)) else "")
-                         + f" wk {a.get('seven_day_pct')}%"
-                         + (f" cap in {a['projected_5h_cap_in_min']}m" if a.get("projected_5h_cap_in_min") is not None else "")
-                         + (f" swap in {a['projected_swap_in_min']}m" if a.get("projected_swap_in_min") is not None else "")
-                         + (f" measured {age(a):g}m ago" if age(a) is not None else "" if bo(a) else " never measured")
-                         + (f" unmeasured: 429 back-off until {a.get('rate_limited_until_local')} ({left(a)})" if bo(a) else "")
-                         + (" STALE" if a.get("stale") else "") + (" UNUSABLE" if a.get("unusable") else ""))
+        # panelwf31bd0d:C0: "operator5 5h 58.0% (+9) ... measured 6.8m ago unmeasured: 429 back-off" (07:47, 5 Nov)
+        # was reported as a current 58 % while the account burned on to its cap. A reading the broker could not
+        # refresh (a 429 back-off, a broker state other than fresh) or older than two poll intervals is STALE: its
+        # real state is unknown, and the line leads with that, never with the old percentage.
+        stale_min = stale_reading_min()
+
+        def stale_why(a):
+            w = ["429 back-off"] if bo(a) else []
+            if a.get("state") not in (None, "fresh") and not bo(a):
+                w.append(f"broker state {a.get('state')}")
+            if age(a) is None:
+                w += [] if bo(a) else ["never measured"]
+            elif age(a) > stale_min:
+                w.append(f"older than two poll intervals ({stale_min:g}m)")
+            return w or (["flagged stale by nostromo-usage"] if a.get("stale") else [])
+
+        def fmt(a):
+            why = stale_why(a)
+            when = f"measured {age(a):g}m ago" if age(a) is not None else ""
+            if why:
+                h5 = ("5h STALE, real state unknown ("
+                      + (f"last reading {a.get('five_hour_pct')}% {when}; " if when else "") + f"{', '.join(why)})")
+            else:
+                h5 = (f"5h {a.get('five_hour_pct')}%"
+                      + (f" ({a['delta_5h_pct']:+g})" if isinstance(a.get("delta_5h_pct"), (int, float)) else "")
+                      + f" {when}")
+            return (f"{a.get('email')} {h5} wk {a.get('seven_day_pct')}%"
+                    + (f" cap in {a['projected_5h_cap_in_min']}m" if a.get("projected_5h_cap_in_min") is not None else "")
+                    + (f" swap in {a['projected_swap_in_min']}m" if a.get("projected_swap_in_min") is not None else "")
+                    + (f" unmeasured: 429 back-off until {a.get('rate_limited_until_local')} ({left(a)})" if bo(a) else "")
+                    + (" UNUSABLE" if a.get("unusable") else ""))
         wr = u.get("weekly_runway") or {}
         head = (f"usage: pressure={u.get('budget_pressure')} active {fmt(act) if act else 'NONE'}"
                 + (f" · weekly runway {wr.get('runway_h')}h vs reset in {wr.get('hours_to_next_weekly_reset')}h" if wr else ""))

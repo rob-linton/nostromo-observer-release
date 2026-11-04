@@ -27,6 +27,10 @@ fi
 #   S3 newest decision row fresh                     -> no SILENT line
 #   S4 no decision log at all                        -> no SILENT line
 #   S5 old decision rows, a fresh floor run          -> no SILENT line (a tick with no crew)
+#   S6 newest loop event a standdown, rows 90 min old -> no SILENT line, no row, the stand-down logged once
+#   S7 stood up 70 min ago, no tick since             -> SILENT, timed from the standup (70 min)
+#   S8 stood up 2 min ago after a long stand-down     -> no SILENT line (the stand-down is not an outage)
+#   S9 an old stand-down closed by a standup          -> SILENT as before (non-vacuity)
 #   A1 401 stop >= grace, a refresh-capable reserve  -> "DRY would swap the broker to local@x"
 #   A2 a borrowed reserve with MORE headroom          -> never chosen (it cannot refresh)
 #   A3 one critical escalation per 401 episode        -> filed once across two runs
@@ -203,6 +207,28 @@ check S4 s4 absent "SILENT"
 mkdir -p "$F/s5/instruments"; printf '{"ts":"%s","close_or_block":"CLEAR"}\n' "$(date -d '-5 min' --iso-8601=seconds)" > "$F/s5/instruments/floor-history.jsonl"
 sil s5 90
 check S5 s5 absent "SILENT"
+# S6-S9 (outside-guard-ignores-standdown: outside-guard:xo-silent-2026-11-03T15:07:48 was filed at 16:08, inside
+# the 15:08:20 stand-down). The newest loop-events.jsonl row decides: a standdown with no later standup files nothing.
+lev() {  # $1 case dir, then pairs: action minutes-ago
+  local d="$1"; shift; : > "$F/$d/loop-events.jsonl"
+  while [ $# -ge 2 ]; do
+    printf '{"ts":"%s","action":"%s","by":"operator"}\n' "$(date -d "-$2 min" --iso-8601=seconds)" "$1" >> "$F/$d/loop-events.jsonl"
+    shift 2
+  done
+}
+mkdir -p "$F/s6"; lev s6 standup 300 standdown 89; sil s6 90
+check S6 s6 absent "SILENT"
+check S6b s6 present "loops stood down since"
+n=$((n+1)); if [ ! -s "$F/s6/escalations.jsonl" ]; then echo "PASS S6c (no xo-silent row while stood down)"; else echo "FAIL S6c (filed: $(cat "$F/s6/escalations.jsonl"))"; fail=1; fi
+sil s6 90
+n=$((n+1)); c=$(grep -c 'loops stood down since' "$F/s6/outside-guard.log"); if [ "$c" = 1 ]; then echo "PASS S6d (the stand-down is logged once, not every 2 min)"; else echo "FAIL S6d (logged $c times)"; fail=1; fi
+mkdir -p "$F/s7"; lev s7 standdown 89 standup 70; sil s7 90
+check S7 s7 present "controller: SILENT, no decision row or floor run for 70 min"
+mkdir -p "$F/s8"; lev s8 standdown 89 standup 2; sil s8 90
+check S8 s8 absent "SILENT"
+n=$((n+1)); if [ ! -s "$F/s8/escalations.jsonl" ]; then echo "PASS S8b (just stood up: the stand-down is not filed as an outage)"; else echo "FAIL S8b (filed: $(cat "$F/s8/escalations.jsonl"))"; fail=1; fi
+mkdir -p "$F/s9"; lev s9 standdown 300 standup 200; sil s9 90
+check S9 s9 present "controller: SILENT, no decision row or floor run for 90 min"
 
 # A1-A6 (panel222b:C0/K0): a revoked login (401 authentication_failed) swaps the broker to an
 # account that can refresh its own token, never to a borrowed one.

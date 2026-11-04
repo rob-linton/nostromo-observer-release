@@ -421,11 +421,40 @@ esac
 # session is down: with Linger=no this timer dies with it (the linger + alarm-destination half of
 # K1 is the operator's decision). It covers the controller dying or stopping while the user
 # manager lives (a crash, an OOM kill, a usage stop that never auto-continues).
+# outside-guard-ignores-standdown (outside-guard:xo-silent-2026-11-03T15:07:48, filed 16:08 inside the 15:08:20
+# stand-down): an operator or XO /nostromo-standdown stops the loops on purpose, so a silence while the newest
+# loop-events.jsonl row (which /nostromo-standdown and /nostromo-standup append) is a standdown is not an outage
+# and files nothing. After a standup the silence is timed from the standup, not from the last pre-stand-down row,
+# so the first guard run after /nostromo-standup cannot file the stand-down itself as an outage. bin/nostromo-loop-
+# stats.py reads the same file the same way (stood_down_spans).
 SILENT_MIN="${NOSTROMO_GUARD_SILENT_MIN:-60}"
 SILENT_STAMP="$STATE_DIR/.outside-guard-last-silent"
+STANDDOWN_STAMP="$STATE_DIR/.outside-guard-last-standdown"
 DEC_DIR="${NOSTROMO_GUARD_DECISION_DIR:-$STATE_DIR}"
-silent="$(DEC_DIR="$DEC_DIR" SILENT_MIN="$SILENT_MIN" python3 -c '
+LOOP_EVENTS="${NOSTROMO_GUARD_LOOP_EVENTS:-$STATE_DIR/loop-events.jsonl}"
+silent="$(DEC_DIR="$DEC_DIR" SILENT_MIN="$SILENT_MIN" LOOP_EVENTS="$LOOP_EVENTS" python3 -c '
 import datetime, glob, json, os
+def when(s):
+    try:
+        t = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return t if t.tzinfo else t.astimezone()
+ev = []
+try:
+    for l in open(os.environ["LOOP_EVENTS"], errors="ignore"):
+        try:
+            r = json.loads(l)
+        except Exception:
+            continue
+        t = when(r.get("ts")) if isinstance(r, dict) else None
+        if t is not None and r.get("action") in ("standdown", "standup"):
+            ev.append((t, r["action"]))
+except OSError:
+    pass
+last = max(ev, key=lambda e: e[0]) if ev else None
+if last and last[1] == "standdown":
+    print("stood-down %s" % last[0].isoformat()); raise SystemExit
 newest = None
 # Decision rows are per pane, so a tick with no crew running writes none; the floor appends a
 # row to instruments/floor-history.jsonl on every tick, crew or no crew (tick-0118:guard-silent-zero-crew).
@@ -447,10 +476,18 @@ for f in sorted(glob.glob(os.path.join(d, "orchestrator-*.jsonl")))[-2:] + [os.p
 if newest is None:
     print("unmeasured")
 else:
+    if last and last[0] > newest:
+        newest = last[0]   # the silence clock starts no earlier than the latest standup
     age = (datetime.datetime.now(datetime.timezone.utc) - newest).total_seconds() / 60
     print(("silent %.0f %s" if age >= float(os.environ["SILENT_MIN"]) else "live %.0f %s") % (age, newest.isoformat()))
 ' 2>/dev/null)"
 case "$silent" in
+  stood-down*)
+    sd="${silent#stood-down }"
+    if [ "$(cat "$STANDDOWN_STAMP" 2>/dev/null)" != "$sd" ]; then
+      echo "$sd" > "$STANDDOWN_STAMP"
+      log "controller: loops stood down since $sd (loop-events.jsonl, no later standup); silence is not an outage, nothing filed"
+    fi ;;
   silent*)
     set -- $silent; age="$2"; newest="$3"
     if [ "$(cat "$SILENT_STAMP" 2>/dev/null)" != "$newest" ]; then

@@ -20,7 +20,9 @@
 //!
 //! Where a worker's effort is read from: a headless worker's newest `/effort`
 //! result in its NDJSON (its opening `/effort current` turn reports the launch
-//! level); a pty worker's screen, parsed like the XO's.
+//! level; once that reply has scrolled out of the bounded ring, the level is
+//! unknown and the worker is sent the XO's, see [`OPENING_TURN_GRACE_MS`]); a
+//! pty worker's screen, parsed like the XO's.
 //!
 //! Only the five `--effort` levels are relayed. `ultracode` on the XO is NOT
 //! propagated (the fleet runs without ultracode, operator 2026-09-23 — every
@@ -255,28 +257,46 @@ pub async fn controller_effort_for_spawn(state: &AppState) -> String {
 }
 
 /// A worker's effort as observed by the broker (see module doc).
+#[derive(Debug, PartialEq)]
 enum Observed {
     /// The worker reports this level.
     Level(String),
     /// No level visible, and the worker is settled — safe to send one.
     Unknown,
-    /// A headless worker whose opening `/effort current` hasn't replied yet (or
-    /// that is mid-turn with no level on record): wait for it rather than send
-    /// a redundant `/effort` that would only queue behind the running turn.
+    /// A headless worker that has just launched and whose opening
+    /// `/effort current` hasn't replied yet: wait for it rather than send a
+    /// redundant `/effort` that would only queue behind that turn.
     NotYet,
 }
+
+/// How long after a headless worker registers it may still be on its opening
+/// `/effort current` turn (a local command that replies within seconds).
+///
+/// Past this, "no level on record" means the reply has scrolled out of the
+/// bounded NDJSON ring (`RING_RAW_MAX_BYTES`, 1 MB), not that it is pending:
+/// on 2026-11-04 every crew lane had 2.9-4.8 MB of transcript after its 00:25Z
+/// opening reply and was mid-turn, so treating that as NotYet held the XO's
+/// `/effort high` back for as long as each lane kept working
+/// (effort-relay-silent-20261104). Such a lane is sent the change; the
+/// `/effort` queues behind its running turn, as a hand-sent one does.
+const OPENING_TURN_GRACE_MS: i64 = 120_000;
 
 async fn worker_effort(pane: &Arc<PaneState>) -> Observed {
     if pane.headless.load(Ordering::Relaxed) {
         if let Some(l) = crate::headless::headless_effort_from_pane(pane).await {
             return Observed::Level(l);
         }
-        match crate::headless::headless_state_from_pane(pane)
-            .await
-            .as_str()
-        {
-            "starting" | "working" => Observed::NotYet,
-            _ => Observed::Unknown,
+        let age_ms = crate::time_util::now_millis() - pane.started_at_ms;
+        let busy = matches!(
+            crate::headless::headless_state_from_pane(pane)
+                .await
+                .as_str(),
+            "starting" | "working"
+        );
+        if busy && age_ms < OPENING_TURN_GRACE_MS {
+            Observed::NotYet
+        } else {
+            Observed::Unknown
         }
     } else {
         let screen = pane.screen_text.lock().await.clone();
@@ -531,6 +551,147 @@ mod tests {
         let mut t = EffortTracker::default();
         assert_eq!(t.observe(MODE_NO_BADGE), None);
         assert_eq!(t.observe(""), None);
+    }
+
+    /// The XO side of effort-relay-silent-20261104 reads fine on claude
+    /// 2.1.318: the `/effort` picker (no args; transcript 2026-11-04T01:44:09Z:
+    /// "Set effort level to high (saved as your default for new sessions): …")
+    /// and the XO's status line as captured live from the broker on 2026-11-05.
+    #[test]
+    fn reads_the_2_1_318_picker_reply_and_status_line() {
+        let picker = "❯ /effort\n  ⎿  Set effort level to high (saved as your default for new sessions): Comprehensive…";
+        assert_eq!(effort_signals(picker).confirm.as_deref(), Some("high"));
+        let status = "  ~/src/nostromo-observer · nostromo-observer · ⎇ main · Opus 5.5 · high · 37% …";
+        assert_eq!(effort_signals(status).status.as_deref(), Some("high"));
+        let mut t = EffortTracker::default();
+        assert_eq!(
+            t.observe(&status.replace("· high ·", "· xhigh ·"))
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(t.observe(status).as_deref(), Some("high"));
+    }
+
+    // ----- headless workers: what the relay reads off the NDJSON ring -------
+
+    fn ndjson(v: serde_json::Value) -> bytes::Bytes {
+        bytes::Bytes::from(format!("{v}\n"))
+    }
+
+    fn effort_result(text: &str) -> bytes::Bytes {
+        ndjson(serde_json::json!({
+            "type": "result", "is_error": false, "total_cost_usd": 0.0, "result": text
+        }))
+    }
+
+    /// One completed model turn whose tool output is `pad` bytes (a big `Bash`
+    /// or `Read` result, as a working lane produces all day).
+    fn tool_turn(pad: usize) -> Vec<bytes::Bytes> {
+        vec![
+            ndjson(
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}),
+            ),
+            ndjson(serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "x".repeat(pad)}]}})),
+            ndjson(
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "next step"}]}}),
+            ),
+            effort_result("done"),
+        ]
+    }
+
+    /// A headless worker registered `age_ms` ago whose ring got `chunks`.
+    async fn headless_worker(age_ms: i64, chunks: Vec<bytes::Bytes>) -> Arc<PaneState> {
+        let mut pane = PaneState::new(
+            Role::Worker,
+            "w".into(),
+            "/tmp".into(),
+            80,
+            24,
+            "tok".into(),
+        );
+        Arc::get_mut(&mut pane).expect("fresh pane").started_at_ms =
+            crate::time_util::now_millis() - age_ms;
+        pane.headless.store(true, Ordering::Relaxed);
+        {
+            let mut ring = pane.ring_raw.lock().await;
+            for c in chunks {
+                ring.push(c);
+            }
+        }
+        pane
+    }
+
+    /// The opening `/effort current` reply, then a turn still running.
+    fn opening_then_working(work_bytes: usize) -> Vec<bytes::Bytes> {
+        let mut v = vec![effort_result(
+            "Current effort level: xhigh (Deeper reasoning than high)",
+        )];
+        let turns = work_bytes / 64_000 + 1;
+        for _ in 0..turns {
+            v.extend(tool_turn(64_000));
+        }
+        // A new turn in progress (assistant event after the last result).
+        v.push(ndjson(
+            serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t2", "name": "Bash", "input": {}}]}}),
+        ));
+        v
+    }
+
+    /// effort-relay-silent-20261104: on 2026-11-04 the XO's `/effort high`
+    /// (01:44:09Z) reached none of the 8 headless crew. Each lane's opening
+    /// `/effort current` reply was at 00:25Z with 2.9-4.8 MB of transcript after
+    /// it, past the broker's 1 MB NDJSON ring, and every lane was mid-turn, so
+    /// the relay read "no level on record + working" as NotYet and waited, every
+    /// 5 s, until the operator set each lane by hand. A lane long past its
+    /// opening turn whose level has scrolled out must be sent the change.
+    #[tokio::test]
+    async fn a_busy_worker_whose_effort_reply_scrolled_out_is_still_sent_the_change() {
+        let eighty_minutes = 80 * 60 * 1000;
+        let pane = headless_worker(eighty_minutes, opening_then_working(3_000_000)).await;
+        assert_eq!(
+            crate::headless::headless_effort_from_pane(&pane).await,
+            None,
+            "precondition: the opening reply has rolled out of the 1 MB ring"
+        );
+        assert_eq!(
+            crate::headless::headless_state_from_pane(&pane).await,
+            "working"
+        );
+        assert_eq!(
+            worker_effort(&pane).await,
+            Observed::Unknown,
+            "a lane 80 min into its session is past its opening turn: an unknown level \
+             must be sent the XO's level, not waited on while it keeps working"
+        );
+    }
+
+    /// The case NotYet exists for is kept: a worker that has just launched and
+    /// whose opening `/effort current` has not replied yet is waited on, not
+    /// sent a redundant `/effort` that would queue behind that turn.
+    #[tokio::test]
+    async fn a_just_launched_worker_is_still_waited_on() {
+        let starting = headless_worker(2_000, vec![]).await;
+        assert_eq!(worker_effort(&starting).await, Observed::NotYet);
+        let init = ndjson(serde_json::json!({
+            "type": "system", "subtype": "init", "session_id": "s", "model": "opus"
+        }));
+        let opening_turn = headless_worker(5_000, vec![init]).await;
+        assert_eq!(
+            crate::headless::headless_state_from_pane(&opening_turn).await,
+            "working"
+        );
+        assert_eq!(worker_effort(&opening_turn).await, Observed::NotYet);
+    }
+
+    /// A level still in the ring is read as before, at any age.
+    #[tokio::test]
+    async fn a_worker_level_still_in_the_ring_is_read() {
+        let pane = headless_worker(80 * 60 * 1000, opening_then_working(100_000)).await;
+        assert_eq!(worker_effort(&pane).await, Observed::Level("xhigh".into()));
     }
 
     #[test]

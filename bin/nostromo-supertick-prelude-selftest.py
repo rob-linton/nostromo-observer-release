@@ -161,9 +161,13 @@ check(f"after {2} quiet passes in a row a full pass is forced", "VERDICT: ACTIVE
 
 # M5/M6: an operator message since the last pass makes it ACTIVE and is listed verbatim.
 run()
+# Stamp the message 1 s after the pass just recorded (the next pass's `since`), never at a wall-clock offset from
+# selftest start: NOW + 5 s fell before that pass whenever the passes above took longer than 5 s
+# (supertick-selftest-intent-timing-flaky; measured 2026-11-05: the pass was at NOW + 4 s).
+PREV_PASS = datetime.datetime.fromisoformat(state()["ts"])
 fix("operator.json", {"count": 2, "shapes": {"user": 2}, "messages": [
     {"ts": iso(hours=30), "text": "old order"},
-    {"ts": (NOW + datetime.timedelta(seconds=5)).isoformat(), "text": "any performance comparisons to minio yet?"}]})
+    {"ts": (PREV_PASS + datetime.timedelta(seconds=1)).isoformat(), "text": "any performance comparisons to minio yet?"}]})
 rc, out = run()
 check("an operator message since the last pass is ACTIVE and listed under INTENT (panelwf850c81:M5/M6)",
       "VERDICT: ACTIVE" in out and "any performance comparisons to minio yet?" in out and "1 since" in out)

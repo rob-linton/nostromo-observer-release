@@ -127,6 +127,10 @@ check("measured exit 0 is green", m._receipt_quality(dict(ORC, exit_code=0), 0),
 check("measured exit 1 is negative", m._receipt_quality(dict(ORC, exit_code=1), 1), "negative")
 check("measured self-receipt is unusable",
       m._receipt_quality(dict(ORC, exit_code=0, independence="self"), 0), "unusable")
+check("measured `reproduced` receipt (samplecluster #548 train shape, --oracle same) is green",
+      m._receipt_quality(dict(ORC, exit_code=0, independence="reproduced", oracle="same"), 0), "green")
+check("measured `corroborated` receipt (--oracle different) is green",
+      m._receipt_quality(dict(ORC, exit_code=0, independence="corroborated", oracle="different"), 0), "green")
 check("measured oracle-mismatch is unusable",
       m._receipt_quality(dict(ORC, exit_code=0, oracle_mismatch=True), 0), "unusable")
 check("measured row with no exit_code is unusable", m._receipt_quality(dict(ORC), None), "unusable")
@@ -636,6 +640,17 @@ check("C2-RED-1b ...reported as EXPIRED-UNCORROBORATED",
       any("EXPIRED-UNCORROBORATED" in f.get("claim", "") for f in fnd), True)
 rc, out, fnd = _gate(_P30, [_receipt("7501", "test result: ok. 74 passed; 0 failed")])
 check("C2-GREEN-1 a measured re-run discharges the expired claim (rest: VACUOUS rc 2, not blocking)", rc, 2)
+# R548 (floor-claim-vs-rerun-reproduced-receipts): samplecluster #548 made the train pass `--oracle same`, so its
+# receipts say `reproduced` where they said `corroborated`. Both words discharge a claim end to end; only
+# `self` does not (the control that shows these arms can fail).
+_r548 = lambda indep, oracle: dict(_receipt("7501", "test result: ok. 74 passed; 0 failed"),
+                                   claimed_by="samplecluster", independence=indep, oracle=oracle)
+rc, out, fnd = _gate(_P30, [_r548("reproduced", "same")])
+check("R548 a train receipt marked `reproduced` (--oracle same) discharges the claim (rc 2)", rc, 2)
+rc, out, fnd = _gate(_P30, [_r548("corroborated", "different")])
+check("R548b the pre-#548 word `corroborated` (--oracle different) still discharges it (rc 2)", rc, 2)
+rc, out, fnd = _gate(_P30, [_r548("self", "same")])
+check("R548-RED the same receipt marked `self` does not (rc 1)", rc, 1)
 rc, out, fnd = _gate(_P30, [], waive=[("7501", "xo", _WHY)])
 check("C2-WAIVE-1 a waiver written by the wrapper stops the expired claim blocking (rc 2)", rc, 2)
 check("C2-WAIVE-1b ...and the waiver is printed on its own WAIVED line", "WAIVED PR #7501" in out, True)

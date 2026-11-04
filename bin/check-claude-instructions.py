@@ -117,6 +117,16 @@ def comment_truncation(raw, key):
     return False
 
 
+POSITIONAL = re.compile(r"\$[0-9]")
+
+
+def positional_args(text):
+    """(1-based line, line) for every line with `$` directly before a digit. Claude Code substitutes $0, $1, ... into
+    a command or SKILL.md body invoked with arguments (samplecluster #665, 5 Nov 2026: /check-security <args> rendered awk
+    `substr($0,7)` as `substr(<arg0>,7)` and its detectors passed vacuously). ${1}, $(1) and $ARGUMENTS are safe."""
+    return [(i, ln) for i, ln in enumerate(text.splitlines(), 1) if POSITIONAL.search(ln)]
+
+
 def skill_files(base):
     """Yield (name, path, kind) for skills (dir/SKILL.md) and commands (*.md) under a .nostromo-review-agent dir."""
     sk = os.path.join(base, "skills")
@@ -178,6 +188,10 @@ def check(root, quiet=False, user=False):
         entries = 0          # Claude Code adds one separator between entries: + (entries - 1)
         for name, p, kind in skill_files(base):
             rel = os.path.relpath(p, root) if label == "repo" else p
+            for i, ln in positional_args(open(p, encoding="utf-8", errors="replace").read()):
+                fail.append(f"{rel}:{i}: `$` before a digit, which Claude Code replaces with an argument when "
+                            f"the {kind} is invoked with one; write awk fields as $(1), shell positionals as "
+                            f"${{1}}, prices without the $: {ln.strip()[:80]}")
             fm, err, raw = frontmatter(p)
             if err:
                 fail.append(f"{rel}: frontmatter does not parse ({err}); strict YAML "
@@ -251,9 +265,9 @@ def check(root, quiet=False, user=False):
 
 
 def self_test():
-    """Four arms: a healthy baseline must pass (and its listing total must match Claude Code's
+    """Five arms: a healthy baseline must pass (and its listing total must match Claude Code's
     formula); the listing caps and when_to_use must count as Claude Code counts them; a broken
-    fixture must fail for each stated reason; an oversized fixture must warn but not fail."""
+    fixture must fail for each stated reason; an oversized fixture must warn but not fail; a `$` before a digit in a body must fail."""
     def mk(tree):
         d = tempfile.mkdtemp(prefix="cci-selftest-")
         for rel, content in tree.items():
@@ -313,6 +327,17 @@ def self_test():
     assert "rules/broken.md: frontmatter does not parse" in msgs, msgs
     assert "maps 'missing'" in msgs, msgs
     assert any("nokeep/SKILL.md: no 'Keeping this skill current'" in w for w in r["warn"]), r["warn"]
+    pos = mk({
+        "CLAUDE.md": "x\n",
+        ".nostromo-review-agent/commands/awk.md": "---\ndescription: \"A.\"\n---\nawk '{print $0}'\nd=$(dirname \"$1\")\n"
+                                   "ok ${1} $(0) $ARGUMENTS\n",
+        ".nostromo-review-agent/skills/price/SKILL.md": "---\nname: p\ndescription: \"P.\"\n---\ncosts $500\n",
+    })
+    r = check(pos, quiet=True)
+    msgs = "\n".join(r["fail"])
+    assert ".nostromo-review-agent/commands/awk.md:4:" in msgs and ".nostromo-review-agent/commands/awk.md:5:" in msgs, msgs
+    assert ".nostromo-review-agent/skills/price/SKILL.md:5:" in msgs, msgs
+    assert ".nostromo-review-agent/commands/awk.md:6:" not in msgs, f"${{1}}, $(0) and $ARGUMENTS are safe: {msgs}"
 
     big = mk({
         "CLAUDE.md": ("line " + "x" * 100 + "\n") * 250,
@@ -327,7 +352,7 @@ def self_test():
                    "description is 1100 chars", "lines (guidance: under 500",
                    "loads in every session"):
         assert needle in w, f"missing warning {needle!r} in:\n{w}"
-    print("check-claude-instructions self-test: 4/4 arms PASS")
+    print("check-claude-instructions self-test: 5/5 arms PASS")
     return 0
 
 

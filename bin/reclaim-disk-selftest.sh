@@ -91,33 +91,58 @@ else echo "FAIL A6 (exit $RC)"; fail=1; fi
 
 # B1/B2: a fixture cargo lock with one holder and one waiter (tick-disk-guard-blind-under-lock-queue).
 LOCK="$F/cargo.lock"; : > "$LOCK"
-PIDS=()
-cleanup_locks() {  # kill each flock AND its sleep child: the child inherits the lock fd
-  for p in "${PIDS[@]}"; do pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; done
+PIDS=(); LOCKS=()
+# The lock fixtures wait on what the KERNEL says, never on a sleep (reclaim-disk-selftest-b3-flaky,
+# 2026-11-05: B3 failed 4 runs in 8). Each flock runs in its own session (setsid execs in place, so
+# $! is the flock, its pgid and its sid), and cleanup kills the whole group at once. The old cleanup ran
+# `pkill -P <waiter>` and then `kill <waiter>`: killing B1's holder let B1's waiter take the lock and fork
+# its `sleep 60` between the two, so that sleep was orphaned holding the lock with its cwd in the clone,
+# and B3's guard run saw a live build there ("live compiler", not "queued on the cargo lock").
+lock_state() {  # $1 = lock file, $2 = pid; prints holds|waits per /proc/locks, nothing if neither
+  awk -v ino=":$(stat -c %i "$1")" -v pid="$2" '{ w = ($2 == "->")
+    for (i = 1; i < NF; i++) if ($i == pid && substr($(i+1), length($(i+1)) - length(ino) + 1) == ino) {
+      print (w ? "waits" : "holds"); exit } }' /proc/locks
 }
-trap 'cleanup_locks; rm -rf "$F"' EXIT
-(cd "$F" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # holder, cwd outside any clone
-sleep 0.5
-(cd "$C" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # waiter, cwd in the clone
-sleep 0.5
+await_lock() {  # $1 = lock file, $2 = pid, $3 = holds|waits; exit 2 if it never gets there
+  local i
+  for i in $(seq 400); do [ "$(lock_state "$1" "$2")" = "$3" ] && return 0; sleep 0.05; done
+  echo "selftest: pid $2 never $3 $1"; exit 2
+}
+lock_flock() {  # $1 = lock file, $2 = cwd, rest = command: starts `flock <lock> <command>` there
+  local l="$1" d="$2"; shift 2
+  (cd "$d" && exec setsid flock "$l" "$@") >/dev/null 2>&1 & PIDS+=($!)
+  case " ${LOCKS[*]} " in *" $l "*) ;; *) LOCKS+=("$l");; esac
+}
+cleanup_locks() {  # kill each flock's whole group (the flock AND its child, which inherits the lock fd)
+  local p l i ino
+  for p in "${PIDS[@]}"; do kill -TERM -- "-$p" 2>/dev/null; done
+  for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null; done
+  PIDS=()
+  for l in "${LOCKS[@]}"; do  # the next arm starts only once the kernel lists no holder or waiter
+    ino="$(stat -c %i "$l" 2>/dev/null)" || continue
+    for i in $(seq 400); do grep -qE ":$ino " /proc/locks || break; sleep 0.05; done
+    grep -qE ":$ino " /proc/locks && { echo "selftest: $l still locked after cleanup"; exit 2; }
+  done
+  return 0
+}
+trap 'cleanup_locks >/dev/null 2>&1; rm -rf "$F"' EXIT
+lock_flock "$LOCK" "$F" sleep 60; await_lock "$LOCK" "$!" holds   # holder, cwd outside any clone
+lock_flock "$LOCK" "$C" sleep 60; await_lock "$LOCK" "$!" waits   # waiter, cwd in the clone
 OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 check B1 present "DRY would rm $C/backend/target/debug/incremental"
-cleanup_locks; PIDS=(); sleep 0.3
-(cd "$C" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # holder, cwd in the clone
-sleep 0.5
+cleanup_locks
+lock_flock "$LOCK" "$C" sleep 60; await_lock "$LOCK" "$!" holds   # holder, cwd in the clone
 OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 check B2 absent "DRY would rm $C/backend/target/debug/incremental"
-cleanup_locks; PIDS=(); sleep 0.3
+cleanup_locks
 # B3: a waiter whose cwd is outside the clone but whose command line names the clone keeps its
 # target out of the whole-target sweep (panelwf7eb:C8).
-(cd "$F" && exec flock "$LOCK" sleep 60) >/dev/null 2>&1 & PIDS+=($!)          # holder, outside any clone
-sleep 0.5
-(cd "$F" && exec flock "$LOCK" bash -c 'sleep 60' _ "$C/backend") >/dev/null 2>&1 & PIDS+=($!)  # waiter
-sleep 0.5
+lock_flock "$LOCK" "$F" sleep 60; await_lock "$LOCK" "$!" holds   # holder, outside any clone
+lock_flock "$LOCK" "$F" bash -c 'sleep 60' _ "$C/backend"; await_lock "$LOCK" "$!" waits   # waiter
 OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 check B3 present "sampleproject/backend/target(queued on the cargo lock)"
 check B3b absent "DRY would rm $C/backend/target ("
-cleanup_locks; PIDS=(); sleep 0.3
+cleanup_locks
 # B4: a HOLDER whose script sets CARGO_TARGET_DIR through a variable AFTER it starts (the build
 # train's run-train.sh, the XO's re-run batches) and whose cwd is outside any clone. /proc/environ
 # never shows that export, so only reading the script finds the target. 2026-09-24 18:45 the gentle
@@ -126,8 +151,7 @@ cleanup_locks; PIDS=(); sleep 0.3
 mkfifo "$F/holder.fifo"
 printf 'T=%s/backend/target\nexport CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=$T\nread -r -t 60 _ <> %s/holder.fifo\n' "$C" "$F" > "$F/holder.sh"
 LOCK4="$F/cargo4.lock"; : > "$LOCK4"   # its own lock: nothing left over from B1-B3 can hold it
-(cd "$F" && exec flock "$LOCK4" bash "$F/holder.sh") >/dev/null 2>&1 & PIDS+=($!)   # holder, cwd outside any clone
-sleep 0.5
+lock_flock "$LOCK4" "$F" bash "$F/holder.sh"; await_lock "$LOCK4" "$!" holds   # holder, cwd outside any clone
 OUT="$(HOME="$F" NOSTROMO_CARGO_LOCK="$LOCK4" DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 check B4 absent "DRY would rm $C/backend/target/debug/incremental"
 check B4b absent "sampleproject/backend/target(queued on the cargo lock)"   # holding, not waiting: the arm tests a HOLDER
@@ -178,8 +202,7 @@ mkdir -p "$OI" "$BI" "$F/vt-empty" || exit 2
 "${G[@]}" -C "$H3/src/samplecluster" init -q && "${G[@]}" -C "$H3/src/samplecluster2-wt" init -q || exit 2
 head -c 2097152 /dev/zero > "$OI/cache.bin"; head -c 2097152 /dev/zero > "$BI/cache.bin"
 LOCK5="$F/cargo5.lock"; : > "$LOCK5"
-(cd "$H3/src/samplecluster2-wt" && exec flock "$LOCK5" sleep 60) >/dev/null 2>&1 & PIDS=($!)   # holder: a live build there
-sleep 0.5
+lock_flock "$LOCK5" "$H3/src/samplecluster2-wt" sleep 60; await_lock "$LOCK5" "$!" holds   # holder: a live build there
 OUT="$(HOME="$H3" NOSTROMO_CARGO_LOCK="$LOCK5" RECLAIM_VARTMP_ROOTS="$F/vt-empty" RECLAIM_OTHER_MIN_MB=1 \
        RECLAIM_OS=Linux DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=0 bash "$F/bin/reclaim-disk.sh" 2>&1)"
 cleanup_locks

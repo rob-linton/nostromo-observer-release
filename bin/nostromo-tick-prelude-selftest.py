@@ -85,7 +85,8 @@ stub("nostromo-token-kpi.py", "print('cost: 2 session(s) averaged > 250K context
 stub("nostromo-harness-backlog.py", "print(json.dumps([{'id': 'a'}, {'id': 'b'}]))\n")
 (P / "systemctl").write_text("#!/usr/bin/env bash\necho inactive\nexit 3\n")
 (P / "systemctl").chmod(0o755)
-ENV = dict(os.environ, NOSTROMO_PRELUDE_BIN=str(B), NOSTROMO_REPORTS_DIR=str(R), PATH=f"{P}:{os.environ['PATH']}")
+ENV = dict(os.environ, NOSTROMO_PRELUDE_BIN=str(B), NOSTROMO_REPORTS_DIR=str(R), PATH=f"{P}:{os.environ['PATH']}",
+           NOSTROMO_USAGE_POLL_SECS="180")   # the broker's default poll: a reading is STALE past 6 min
 
 
 def prelude(*args, env=None):
@@ -266,6 +267,35 @@ _bo3 = dict(USAGE, budget_pressure=False, reasons=[],
 r12 = prelude("--only", "usage", env=env)[0]
 check("429: the back-off prints its time remaining (12m 34s left) and no restart",
       "429 back-off until 01:29 (12m 34s left" in r12.stdout and "PRIORITY ONE" not in r12.stdout)
+
+# panelwf31bd0d:C0: at 07:47 on 5 Nov the line read "operator5 5h 58.0% (+9) ... measured 6.8m ago unmeasured: 429
+# back-off until 08:43" with no STALE (nostromo-usage.py flags stale only past 15 min), and the XO reported 58 % as
+# current while the account burned on to its cap. The usage-trend.jsonl row, as nostromo-usage.py analyses it:
+_c0 = {"budget_pressure": True, "reasons": [], "accounts": [
+    {"email": "d5@x", "active": True, "state": "stale", "five_hour_pct": 58.0, "delta_5h_pct": 9.0, "seven_day_pct": 45.0,
+     "measured_age_min": 6.8, "stale": False, "backoff_429": True, "rate_limited_until_local": "08:43",
+     "retry_after_secs": 3600, "rate_limited_remaining_s": 3372},
+    {"email": "d4@x", "active": False, "state": "fresh", "five_hour_pct": 12.0, "delta_5h_pct": 1.0, "seven_day_pct": 30.0,
+     "measured_age_min": 7.5},
+    {"email": "d3@x", "active": False, "state": "error", "five_hour_pct": 5.0, "seven_day_pct": 20.0,
+     "measured_age_min": 1.0},
+    {"email": "d2@x", "active": False, "state": "fresh", "five_hour_pct": 20.0, "delta_5h_pct": 2.0,
+     "seven_day_pct": 50.0, "measured_age_min": 2.0}]}
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_c0!r}))\n")
+r13 = prelude("--only", "usage", env=env)[0].stdout
+_act = next((ln for ln in r13.splitlines() if ln.startswith("usage:")), "")
+check("C0: an active reading in a 429 back-off leads with STALE, real state unknown, and its age, never a current 58%",
+      "d5@x 5h STALE, real state unknown (last reading 58.0% measured 6.8m ago; 429 back-off" in _act
+      and "d5@x 5h 58" not in _act and "(+9)" not in _act)
+check("C0: a fresh-state reading older than two poll intervals (7.5m > 6m) is STALE with its age",
+      "d4@x 5h STALE, real state unknown (last reading 12.0% measured 7.5m ago; older than two poll intervals (6m))" in r13)
+check("C0: a recent reading whose broker state is not fresh is STALE",
+      "d3@x 5h STALE, real state unknown (last reading 5.0% measured 1m ago; broker state error)" in r13)
+check("C0: a fresh reading 2 min old is shown as current with its age, not STALE",
+      "d2@x 5h 20.0% (+2) measured 2m ago wk" in r13)
+r14 = prelude("--only", "usage", env=dict(env, NOSTROMO_USAGE_POLL_SECS="300"))[0].stdout
+check("C0: the threshold follows the broker's poll interval (300 s -> 10 min: a 7.5m fresh reading is current)",
+      "d4@x 5h 12.0% (+1) measured 7.5m ago" in r14)
 
 # Extra prelude items (tick.md efficiency): the --check-xo lines, the Slack ask/plan fetch since the cursors (the
 # operator's messages in full, bots and 🛰️ posts dropped, the ask payload merged into the corpus except on --diagnose),

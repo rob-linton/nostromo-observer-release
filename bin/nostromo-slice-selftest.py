@@ -62,6 +62,15 @@ check("a killed run ends with a non-zero exit", r.returncode != 0 and r.returnco
 r = s("tail", rid2, "-n", "3")
 check("tail -n prints the last lines", r.stdout.strip().splitlines()[-1] == "50")
 
+r = s("run", "--tail", "5", "--", "seq 1 211")
+check("a cut tail says so first, with the full line count", r.returncode == 0
+      and "CUT showing the last 5 of 211 lines" in r.stdout and r.stdout.find("CUT ") < r.stdout.find("\n207\n")
+      and "full log 211 lines" in r.stdout)
+r = s("run", "--tail", "60", "--", "seq 1 3")
+check("a short log prints no CUT line", r.returncode == 0 and "CUT " not in r.stdout and "full log 3 lines" in r.stdout)
+r = s("run", "--", "printf 'a\\nb'")
+check("a last line without a newline is counted", "full log 2 lines" in r.stdout)
+
 r = s("wait", "nope")
 check("an unknown id is a usage error (2)", r.returncode == 2)
 r = s("run", "cmd-without-separator")

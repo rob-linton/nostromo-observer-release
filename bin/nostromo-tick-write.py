@@ -7,7 +7,9 @@ turn re-reads the XO's whole context (median ~600K tokens). This does them all f
 stdin, in this order, and writes NOTHING unless every row is valid:
 
   1. confirms this session is the XO (OBSERVER_TERM_PANE_ID set, OBSERVER_TERM_SPAWN_ROLE unset, and the
-     pane id == the broker's /healthz active_controller_pane_id); otherwise exit 3, nothing written;
+     pane id == the broker's /healthz active_controller_pane_id, or, when that env id went stale in a
+     broker restart, stale_pane_proof() shows the caller sits under the term owning the only controller
+     pane); otherwise exit 3, nothing written;
   2. builds one decision row per snapshot lane (tick-snapshot.json): the XO's entry for that label, or,
      for a lane the XO did not list, a quiet default taken from the snapshot, allowed only when the lane is
      skipped or its suggestion is busy_progressing / queued_on_lock at confidence high (anything else
@@ -32,7 +34,8 @@ Input (stdin, JSON):
    "status": {"headline": "<one line>", "block": "<markdown; may hold {{FLOOR}} and {{LANES}}>"},
    "session_name": "<ListAgents 'This session is <name>' — needed only when the address changed>",
    "slack_raw": <a slack_poll result, piped to bin/slack-corpus-merge.py>,
-   "cursors": {"slack-ask-cursor.json": "<ts>", "slack-plan-cursor.json": "<ts>"},
+   "cursors": {"ask": "<ts>", "plan": "<ts>"},   (or "slack-ask-cursor.json" keys; any other key is
+                                                  refused, exit 2; a null ts leaves that cursor alone)
    "refloor": false, "xo_note": "<one line>", "push": true}
 
 Usage:
@@ -45,7 +48,8 @@ import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
-import datetime, importlib.util, json, os, pathlib, re, subprocess, sys, tempfile, urllib.request
+import datetime, importlib.util, json, os, pathlib, re, subprocess, sys, tempfile
+import urllib.error, urllib.parse, urllib.request
 
 _p = pathlib.Path(__file__).resolve().with_name("nostromo-instrument-lib.py")
 _s = importlib.util.spec_from_file_location("nostromo_instrument_lib", _p)
@@ -68,8 +72,114 @@ def aw(path, text):
     os.replace(tmp, path)
 
 
+def _proc_env(pid):
+    raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
+    return dict(x.split("=", 1) for x in raw.split("\0") if "=" in x)
+
+
+def _proc_ppid_comm(pid):
+    s = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    return int(s[s.rindex(")") + 2:].split()[1]), s[s.index("(") + 1:s.rindex(")")]
+
+
+def _holds_tcp_to(pid, port):
+    """True when process `pid` holds an ESTABLISHED TCP socket whose remote port is `port`."""
+    inodes = set()
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            link = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if link.startswith("socket:["):
+            inodes.add(link[8:-1])
+    for fam in ("tcp", "tcp6"):
+        try:
+            lines = pathlib.Path(f"/proc/{pid}/net/{fam}").read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            c = line.split()
+            if len(c) > 9 and c[9] in inodes and c[3] == "01" and int(c[2].rsplit(":", 1)[1], 16) == port:
+                return True
+    return False
+
+
+def _broker_get(base, path, tok):
+    req = urllib.request.Request(base.rstrip("/") + path, headers={"Authorization": f"Bearer {tok}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def stale_pane_proof(base, env_pane, active):
+    """-> (proved, detail). After a broker restart the controller term re-registers under a NEW pane id
+    while its claude child keeps the old OBSERVER_TERM_PANE_ID. The broker records no term pid, so this
+    proves "the caller sits under the term that owns the broker's active controller pane" from facts
+    that a crew session cannot meet, every one of which must hold (anything unreadable fails closed):
+      1. the caller holds OBSERVER_TERM_TOKEN (the term hands the broker bearer to controller ptys only);
+      2. walking up /proc from this process, the last ancestor still carrying the same env pane id (the
+         pty child, i.e. claude) has the token too and no OBSERVER_TERM_SPAWN_ROLE, and its parent is a
+         `nostromo-term` process whose own environ has no pane id and no worker spawn role;
+      3. the broker says the env pane id is not registered (404): it really is stale, not a second pane;
+      4. the broker has exactly ONE role=controller pane, it is the active one, and its cwd is the pty
+         child's cwd;
+      5. that term process holds an ESTABLISHED TCP connection to the broker's port (it is connected, so
+         it has a registered pane, and the only controller pane is that one)."""
+    tok = os.environ.get("OBSERVER_TERM_TOKEN", "")
+    if not tok:
+        return False, "no OBSERVER_TERM_TOKEN (a term gives the broker bearer to controller panes only)"
+    pid, child = os.getpid(), None
+    for _ in range(64):
+        if _proc_env(pid).get("OBSERVER_TERM_PANE_ID") != env_pane:
+            break
+        child = pid
+        pid, _ = _proc_ppid_comm(pid)
+        if pid <= 1:
+            return False, "no term process above this one"
+    else:
+        return False, "process ancestry deeper than 64"
+    if child is None:
+        return False, "this process's /proc environ does not carry its OBSERVER_TERM_PANE_ID"
+    term, (_, comm) = pid, _proc_ppid_comm(pid)
+    if comm != "nostromo-term":
+        return False, f"the pty child {child}'s parent {term} is {comm!r}, not nostromo-term"
+    cenv, tenv = _proc_env(child), _proc_env(term)
+    if not cenv.get("OBSERVER_TERM_TOKEN"):
+        return False, f"pty child {child} holds no OBSERVER_TERM_TOKEN: not a controller pty"
+    if cenv.get("OBSERVER_TERM_SPAWN_ROLE"):
+        return False, f"pty child {child} carries OBSERVER_TERM_SPAWN_ROLE: a crew pty"
+    if tenv.get("OBSERVER_TERM_PANE_ID"):
+        return False, f"term {term}'s own environ carries a pane id: it is a pane's process, not a term"
+    if tenv.get("OBSERVER_TERM_SPAWN_ROLE", "controller") != "controller":
+        return False, f"term {term} is not a controller term (spawn role {tenv.get('OBSERVER_TERM_SPAWN_ROLE')})"
+    code, _ = _broker_get(base, f"/panes/{env_pane}", tok)
+    if code != 404:  # exactly 404: a 401, 5xx or 200 proves nothing about staleness
+        return False, f"broker GET /panes/{env_pane} -> {code}, not 404 (the env pane id is not proven stale)"
+    code, ctl = _broker_get(base, "/panes?role=controller", tok)
+    if code != 200 or not isinstance(ctl, list):
+        return False, f"broker GET /panes?role=controller -> {code}"
+    if len(ctl) != 1:
+        return False, f"broker has {len(ctl)} controller pane(s), not exactly one"
+    if ctl[0].get("role") != "controller":
+        return False, f"the listed pane's role is {ctl[0].get('role')!r}, not controller"
+    if ctl[0].get("pane_id") != active:
+        return False, f"the one controller pane {ctl[0].get('pane_id')} is not the active one {active}"
+    pcwd, ccwd = str(ctl[0].get("cwd") or ""), os.readlink(f"/proc/{child}/cwd")
+    if not os.path.isabs(pcwd) or not os.path.isabs(ccwd):  # realpath("") would be OUR cwd: vacuous
+        return False, f"cwd not comparable: pane cwd {pcwd!r}, pty child {child} cwd {ccwd!r} (both must be absolute)"
+    if os.path.realpath(pcwd) != os.path.realpath(ccwd):
+        return False, f"active controller cwd {pcwd} is not pty child {child}'s cwd {ccwd}"
+    port = urllib.parse.urlsplit(base).port
+    if not port or not _holds_tcp_to(term, port):
+        return False, f"term {term} holds no established connection to broker port {port}"
+    return True, f"term {term} (pty child {child}) owns the only controller pane"
+
+
 def check_xo():
-    """-> (is_xo, reason, pane_id)."""
+    """-> (is_xo, reason, pane_id). pane_id is the broker's live id (it differs from the env id only when
+    stale_pane_proof() proved the env id stale)."""
     pane = os.environ.get("OBSERVER_TERM_PANE_ID", "")
     if not pane:
         return False, "no OBSERVER_TERM_PANE_ID: not a term session", ""
@@ -84,7 +194,17 @@ def check_xo():
         return False, f"broker /healthz unreadable ({e})", pane
     active = hz.get("active_controller_pane_id")
     if active != pane:
-        return False, f"broker's active controller is {active}, this pane is {pane}", pane
+        why = f"broker's active controller is {active}, this pane is {pane}"
+        if not active:
+            return False, why, pane
+        try:
+            proved, detail = stale_pane_proof(base, pane, active)
+        except Exception as e:  # noqa: BLE001
+            proved, detail = False, f"unprovable ({type(e).__name__}: {e})"
+        if not proved:
+            return False, f"{why}; env id not proven stale: {detail}", pane
+        return True, (f"active controller; env OBSERVER_TERM_PANE_ID {pane} is stale (broker restart), "
+                      f"proved: {detail}"), active
     return True, "active controller", pane
 
 
@@ -139,6 +259,33 @@ def mcp_call(tool, arguments):
     r, _ = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                  "params": {"name": tool, "arguments": arguments}}, sid)
     return json.loads(r["result"]["content"][0]["text"])
+
+
+CURSOR_CHANNELS = ("ask", "plan")  # the cursors the prelude reads (slack-<ch>-cursor.json)
+
+
+def norm_cursors(raw):
+    """-> ({file name: ts}, errors). A key is a channel name ("ask", as the prelude and --check-xo print
+    it) or its file name ("slack-ask-cursor.json"); anything else is an error, never silently dropped.
+    A null or empty ts leaves that cursor where it is."""
+    if raw in (None, {}):
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"cursors must be an object, got {type(raw).__name__}"]
+    out, errs = {}, []
+    for key, ts in raw.items():
+        m = re.fullmatch(r"slack-([a-z]+)-cursor\.json", str(key))
+        ch = m.group(1) if m else str(key)
+        if ch not in CURSOR_CHANNELS:
+            errs.append(f"cursors key {key!r} is not one of {list(CURSOR_CHANNELS)} or "
+                        f"slack-<{'|'.join(CURSOR_CHANNELS)}>-cursor.json")
+            continue
+        name = f"slack-{ch}-cursor.json"
+        if name in out:
+            errs.append(f"cursors names the {ch} cursor twice")
+        elif ts not in (None, ""):
+            out[name] = str(ts)
+    return out, errs
 
 
 def idle_str(secs):
@@ -259,6 +406,10 @@ def main():
     for c in corr:
         if not (c.get("corrects") or {}).get("pane_id") or len(str(c.get("reason") or "")) < 20:
             errs.append("a correction needs corrects.pane_id and a reason of >= 20 chars")
+    cursors, cerrs = norm_cursors(doc.get("cursors"))
+    for e in cerrs:
+        print(f"tick-write: {e}", file=sys.stderr)
+    errs += cerrs
     if errs:
         print("tick-write: INVALID, nothing written:\n  " + "\n  ".join(errs)); return 2
 
@@ -286,9 +437,8 @@ def main():
         subprocess.run([sys.executable, str(REPO / "bin" / "slack-corpus-merge.py")], cwd=str(REPO),
                        input=doc["slack_raw"] if isinstance(doc["slack_raw"], str) else json.dumps(doc["slack_raw"]),
                        capture_output=True, text=True, timeout=60)
-    for name, ts in (doc.get("cursors") or {}).items():
-        if re.fullmatch(r"slack-[a-z]+-cursor\.json", name) and ts:
-            aw(R / name, json.dumps({"since_ts": str(ts)}) + "\n")
+    for name, ts in cursors.items():
+        aw(R / name, json.dumps({"since_ts": ts}) + "\n")
 
     if doc.get("refloor"):
         subprocess.run([sys.executable, str(REPO / "bin" / "nostromo-floor.py"), "--fast"],

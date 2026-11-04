@@ -17,6 +17,11 @@ reports dir or broker.
   T7  pane-state merges and drops a pane gone from the fleet; narrow row appended; cursors written
   T8  xo-session.json: address and pane from the env; the session name carried while the address is unchanged
   T9  the summary payload reaches set_harness_summary over MCP with the bearer token
+  T10 a stale env pane id (broker restart) passes only under the nostromo-term that owns the broker's only
+      controller pane (real process tree); a worker, a non-term parent, a disconnected term, a still-
+      registered id, two controllers or another cwd stay NO; broker down stays NO and writes nothing
+  T11 cursors: "ask" and "slack-plan-cursor.json" keys both move a cursor; an unknown key is refused
+      (stderr, exit 2, nothing written); a null ts leaves the cursor alone
 
 Usage: bin/nostromo-tick-write-selftest.py   (exit 0 = pass). NOSTROMO_TICK_WRITE overrides the script
 under test (used to prove a case goes red on a mutated copy).
@@ -26,7 +31,7 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
     raise SystemExit('This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.')
 
 import json, os, pathlib, shutil, subprocess, sys, tempfile, threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -34,6 +39,7 @@ SCRIPT = os.environ.get("NOSTROMO_TICK_WRITE") or str(HERE / "nostromo-tick-writ
 PASS = FAIL = 0
 CALLS = []
 ACTIVE = {"id": "pane-xo"}
+BROKER = {"controllers": [], "registered": set(), "status": {}}  # GET /panes?role=controller and /panes/<id>
 
 
 def ok(c, msg):
@@ -55,6 +61,16 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             return self._send({"ok": True, "active_controller_pane_id": ACTIVE["id"]})
+        if self.path.startswith("/panes"):
+            forced = BROKER["status"].get(self.path[len("/panes/"):])
+            if forced:  # a forced status for GET /panes/<id> (500, 401 ...)
+                self.send_response(forced); self.end_headers(); return
+            if self.headers.get("Authorization") != "Bearer mock-id":
+                self.send_response(401); self.end_headers(); return
+            if self.path == "/panes?role=controller":
+                return self._send(BROKER["controllers"])
+            if self.path[len("/panes/"):] in BROKER["registered"]:
+                return self._send({"pane_id": self.path[len("/panes/"):]})
         self.send_response(404); self.end_headers()
 
     def do_POST(self):
@@ -72,7 +88,8 @@ class H(BaseHTTPRequestHandler):
         pass
 
 
-srv = HTTPServer(("127.0.0.1", 0), H)
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)  # threading: a fake term holds a connection open
+srv.daemon_threads = True
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{srv.server_port}"
 
@@ -230,6 +247,160 @@ ok(rc == 0 and tc and tc[-1]["body"]["params"]["name"] == "set_harness_summary"
    and tc[-1]["auth"] == "Bearer mock-id" and tc[-1]["sid"] == "sid-1" and "summary push ok" in out,
    "T9 the summary payload reaches set_harness_summary over MCP with the bearer token")
 ok("mock-id" not in out, "T9 the token is never printed")
+
+# T10 -----------------------------------------------------------------------------------------------
+# A real process tree, as on the box: a process named nostromo-term (python exec'd through a symlink of that
+# name, so /proc/<pid>/stat comm is nostromo-term) with no pane id in its environ, optionally holding a TCP
+# connection to the broker port (the term's WS), runs the pty child ("claude": a python shim in PANECWD)
+# whose env carries the pane id, which runs the script under test.
+FAKE_TERM = T / "fake_term.py"
+FAKE_TERM.write_text(
+    "import json, socket, subprocess, sys\n"
+    "spec = json.load(open(sys.argv[1]))\n"
+    "s = socket.create_connection(('127.0.0.1', spec['port'])) if spec['port'] else None\n"
+    "if s and spec.get('half_close'):  # the broker answers and closes; we never close: CLOSE_WAIT\n"
+    "    import time; s.sendall(b'GET /healthz HTTP/1.0\\r\\n\\r\\n'); time.sleep(0.5)\n"
+    "p = subprocess.run(spec['cmd'], env=spec['env'], cwd=spec['cwd'], input=sys.stdin.read(),\n"
+    "                   capture_output=True, text=True, timeout=60)\n"
+    "sys.stdout.write(p.stdout + p.stderr); sys.exit(p.returncode)\n")
+(T / "bin").mkdir()
+TERM_EXE = T / "bin" / "nostromo-term"
+TERM_EXE.symlink_to(sys.executable)
+PANECWD = T / "ctl-clone"
+PANECWD.mkdir()
+# The pty child ("claude"). SELFTEST_GC lets the script under it run with an env that differs from the pty
+# child's own (/proc environ), so a check on the pty child is tested apart from the caller's env checks.
+SHIM = ("import json, os, subprocess, sys; e = dict(os.environ); g = json.loads(e.pop('SELFTEST_GC', '{}'))\n"
+        "for k in g.get('drop', []): e.pop(k, None)\n"
+        "e.update(g.get('set', {})); sys.exit(subprocess.call(sys.argv[1:], env=e))")
+
+
+def tree(args=(), doc=None, child=None, term_role=None, connect=True, named=True, broker=BASE,
+         term_env=None, gc=None, half_close=False):
+    """Run the script under a fake term; child is the pty child env (default: the XO's, pane-old);
+    term_env is added to the term's environ; gc = {"set": {...}, "drop": [...]} edits the env of the
+    script under the pty child (not the pty child's own); half_close leaves the term's broker socket
+    in CLOSE_WAIT."""
+    ce = child if child is not None else env(pane_id="pane-old")
+    ce["OBSERVER_TERM_BROKER_URL"] = broker
+    if gc:
+        ce["SELFTEST_GC"] = json.dumps(gc)
+    te = {k: v for k, v in os.environ.items() if not k.startswith(("OBSERVER_TERM", "NOSTROMO_", "CLAUDE_"))}
+    if term_role:
+        te["OBSERVER_TERM_SPAWN_ROLE"] = term_role
+    te.update(term_env or {})
+    spec = T / "spec.json"
+    spec.write_text(json.dumps({"port": srv.server_port if connect else 0, "env": ce, "cwd": str(PANECWD),
+                                "half_close": half_close,
+                                "cmd": [sys.executable, "-c", SHIM, sys.executable, SCRIPT, *args]}))
+    exe = str(TERM_EXE) if named else sys.executable
+    p = subprocess.run([exe, str(FAKE_TERM), str(spec)], input=json.dumps(doc) if doc is not None else "",
+                       capture_output=True, text=True, env=te, timeout=90)
+    return p.returncode, p.stdout + p.stderr
+
+
+def broker_after_restart(ncontrollers=1, cwd=None, old_registered=False, role="controller", listed_id="pane-new",
+                         old_status=None):
+    ACTIVE["id"] = "pane-new"
+    BROKER["controllers"] = [{"pane_id": listed_id, "role": role, "cwd": str(PANECWD if cwd is None else cwd)}] + \
+        [{"pane_id": f"pane-ctl{i}", "role": "controller", "cwd": "/elsewhere"} for i in range(1, ncontrollers)]
+    BROKER["registered"] = {"pane-new"} | ({"pane-old"} if old_registered else set())
+    BROKER["status"] = {"pane-old": old_status} if old_status else {}
+
+
+broker_after_restart()
+rc, out = run(args=["--check-xo"], pane_id="pane-old")
+ok(rc == 3 and "xo: NO" in out and "not proven stale" in out,
+   "T10 a stale env id with no term above the caller stays NO (the proof needs the process tree)")
+rc, out = tree(args=["--check-xo"])
+ok(rc == 0 and "xo: YES" in out and "pane=pane-new" in out and "pane-old is stale" in out,
+   f"T10 stale env id under the term owning the only controller pane is the XO ({out.strip()[:300]})")
+reset(QUIET); broker_after_restart()
+rc, out = tree(doc=base_doc())
+xs = json.loads((RD / "xo-session.json").read_text()) if (RD / "xo-session.json").exists() else {}
+ok(rc == 0 and len(rows()) == 2 and xs.get("pane_id") == "pane-new",
+   f"T10 the tick write goes through and pins the broker's live pane id (rc={rc}: {out.strip()[-200:]})")
+rc, out = tree(args=["--check-xo"], child=env(pane_id="pane-old", role="worker"))
+ok(rc == 3 and "crew session" in out, "T10 a worker pty child (OBSERVER_TERM_SPAWN_ROLE=worker) is NO")
+wk = env(pane_id="pane-old"); wk.pop("OBSERVER_TERM_TOKEN"); wk.pop("NOSTROMO_BROKER_MCP_URL")
+rc, out = tree(args=["--check-xo"], child=wk, term_role="worker")
+ok(rc == 3 and "OBSERVER_TERM_TOKEN" in out, "T10 a worker pane (no broker token) is NO")
+rc, out = tree(args=["--check-xo"], term_role="worker")
+ok(rc == 3 and "not a controller term" in out, "T10 even holding a token, a child of a worker term is NO")
+rc, out = tree(args=["--check-xo"], named=False)
+ok(rc == 3 and "not nostromo-term" in out, "T10 a parent that is not a nostromo-term process is NO")
+rc, out = tree(args=["--check-xo"], connect=False)
+ok(rc == 3 and "no established connection" in out, "T10 a term not connected to the broker is NO")
+broker_after_restart(old_registered=True)
+rc, out = tree(args=["--check-xo"])
+ok(rc == 3 and "not 404" in out, "T10 an env pane id the broker still has registered is not stale: NO")
+broker_after_restart(ncontrollers=2)
+rc, out = tree(args=["--check-xo"])
+ok(rc == 3 and "2 controller pane(s)" in out, "T10 two controller panes: ownership unprovable, NO")
+broker_after_restart(cwd="/elsewhere")
+rc, out = tree(args=["--check-xo"])
+ok(rc == 3 and "cwd" in out, "T10 the active controller in another cwd is not this term's pane: NO")
+# Each case below passes every other condition and fails for its own reason.
+broker_after_restart()
+rc, out = tree(args=["--check-xo"], gc={"drop": ["OBSERVER_TERM_TOKEN"]})
+ok(rc == 3 and "no OBSERVER_TERM_TOKEN (a term gives" in out, "T10 the caller holds no token (its pty child does): NO")
+nt = env(pane_id="pane-old"); nt.pop("OBSERVER_TERM_TOKEN")
+rc, out = tree(args=["--check-xo"], child=nt, gc={"set": {"OBSERVER_TERM_TOKEN": "mock-id"}})
+ok(rc == 3 and "holds no OBSERVER_TERM_TOKEN: not a controller pty" in out,
+   "T10 the caller has the token but the pty child does not: NO")
+rc, out = tree(args=["--check-xo"], child=env(pane_id="pane-old", role="controller"),
+               gc={"drop": ["OBSERVER_TERM_SPAWN_ROLE"]})
+ok(rc == 3 and "carries OBSERVER_TERM_SPAWN_ROLE" in out, "T10 the pty child carries a spawn role: NO")
+rc, out = tree(args=["--check-xo"], term_env={"OBSERVER_TERM_PANE_ID": "pane-termown"})
+ok(rc == 3 and "own environ carries a pane id" in out, "T10 the term's own environ carries a pane id: NO")
+for code in (500, 401):
+    broker_after_restart(old_status=code)
+    rc, out = tree(args=["--check-xo"])
+    ok(rc == 3 and f"-> {code}, not 404" in out, f"T10 GET /panes/<env id> -> {code} (only an exact 404 is stale): NO")
+broker_after_restart()
+rc, out = tree(args=["--check-xo"], half_close=True)
+ok(rc == 3 and "no established connection" in out,
+   "T10 the term's only broker socket is not ESTABLISHED (CLOSE_WAIT): NO")
+broker_after_restart(role="worker")
+rc, out = tree(args=["--check-xo"])
+ok(rc == 3 and "role is 'worker', not controller" in out, "T10 the listing's single pane is not role=controller: NO")
+broker_after_restart(listed_id="pane-zzz")
+rc, out = tree(args=["--check-xo"])
+ok(rc == 3 and "is not the active one" in out, "T10 the listing's one controller is not the active pane: NO")
+for bad in ("", "."):
+    broker_after_restart(cwd=bad)
+    rc, out = tree(args=["--check-xo"])
+    ok(rc == 3 and "cwd not comparable" in out,
+       f"T10 a controller pane cwd {bad!r} is not an absolute path (realpath would be the caller's cwd): NO")
+broker_after_restart()
+_s = __import__("socket").socket(); _s.bind(("127.0.0.1", 0)); DEAD = f"http://127.0.0.1:{_s.getsockname()[1]}"; _s.close()
+rc, out = tree(args=["--check-xo"], broker=DEAD)
+ok(rc == 3 and "xo: NO" in out and "/healthz unreadable" in out, "T10 broker down: NO, unchanged")
+reset(QUIET); broker_after_restart()
+rc, out = tree(doc=base_doc(), broker=DEAD)
+ok(rc == 3 and not rows() and not (RD / "xo-session.json").exists(), "T10 broker down: the tick write writes nothing")
+ACTIVE["id"] = "pane-xo"; BROKER.update(controllers=[], registered=set(), status={})
+
+# T11 -----------------------------------------------------------------------------------------------
+def cursor(ch):
+    f = RD / f"slack-{ch}-cursor.json"
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+reset(QUIET)
+rc, out = run(base_doc(cursors={"ask": "1793796927.000100", "slack-plan-cursor.json": "1793796900.5"}))
+ok(rc == 0 and cursor("ask") == {"since_ts": "1793796927.000100"} and cursor("plan") == {"since_ts": "1793796900.5"},
+   "T11 the short channel name and the file name both move their cursor")
+reset(QUIET)
+p = subprocess.run([sys.executable, SCRIPT], input=json.dumps(base_doc(cursors={"asks": "1793796927.1"})),
+                   capture_output=True, text=True, env=env(), timeout=60)
+ok(p.returncode == 2 and "'asks'" in p.stderr and not rows() and not (RD / "slack-ask-cursor.json").exists(),
+   "T11 an unknown cursors key is refused on stderr (exit 2, nothing written), never silently dropped")
+reset(QUIET)
+(RD / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "100.0"}))
+rc, out = run(base_doc(cursors={"ask": None}))
+ok(rc == 0 and cursor("ask") == {"since_ts": "100.0"},
+   "T11 a null ts leaves that cursor where it is")
 
 shutil.rmtree(T, ignore_errors=True)
 print(f"---- pass={PASS} fail={FAIL}")

@@ -22,17 +22,20 @@ It reports, over a window (default 24 h):
   narrow       /tick's narrow self-check: rows against ticks, claims that did not hold, claims unverified
   progress     MASTER_PLAN's ticked [x] step rows over the steps in scope (a RETIRED or NOT_SELECTED row is
                out of scope), and the steps delivered since the window start, apart from any recount
-  effort       commits to the observer (harness) repo, split panel-driven / promotion / other,
-               against commits to the execution repo(s); harness_share = harness / (harness + product)
+  effort       commits to the observer (harness) repo's main, split panel-driven / promotion / other, against
+               the product repos' merged PRs (floor-config execution_repo + also_audit_repos, or --exec-clone; one
+               `gh pr list` per repo, cached 10 min), scoped by each repo's floor-config branch allowlist or a
+               plan cite; harness_share = harness / (harness + product)
 
 The model still writes the verdict; these are the facts it reasons from. Nothing here is a gate.
 
 Usage: nostromo-loop-stats.py [--hours 24] [--json] [--exec-clone PATH ...] [--no-git]
 Env:   NOSTROMO_REPORTS_DIR, NOSTROMO_INSTRUMENTS_DIR, NOSTROMO_OBSERVER_REPO (the harness repo; default
-       this clone), OBSERVER_TERM_BROKER_URL, NOSTROMO_REVIEW_OBSERVER_TERM_DIR
+       this clone), OBSERVER_TERM_BROKER_URL, NOSTROMO_REVIEW_OBSERVER_TERM_DIR, NOSTROMO_LOOPSTATS_PR_CACHE_S (merged-PR cache
+       seconds, default 600; 0 = none), NOSTROMO_FLOOR_REST_CACHE (the cache file)
 Exit:  0 measured · 2 VACUOUS with the plan IN_FLIGHT (the loop was not running: an outage) ·
        3 VACUOUS at rest (no plan, or the plan COMPLETE: an empty log is expected)
-Writes reports/orchestrator/loop-stats.json.
+Writes reports/orchestrator/loop-stats.json (and, unless --no-git, its merged-PR answers to floor-rest-cache.json).
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -181,24 +184,56 @@ def at_rest_spans(now):
     return spans
 
 
+FLEET_OUTAGE_AFTER_MIN = 15   # a fleet-wide outage row filed this long after a dead window ends still records it
+ID_MOMENT_RX = re.compile(r"(?<!\d)(20\d{6})-(\d{4})(?!\d)")   # tick-cap-kill-20261105-0446 -> 2026-11-05 04:46
+
+
 def loop_outages():
-    """[(id, [times])]: escalation rows that record a LOOP outage, filed rows first, each with the time it can be
-    matched on. That is the outside guard's xo-silent rows and their closes, and a row the XO
-    filed for a dead window (reason `outage` on the XO's own label). A lane's `outage` (a red build train on a crew
-    label) is not a loop outage."""
+    """[(id, filed, named, slack_min)]: escalation rows that record a LOOP outage, filed rows first. That is the
+    outside guard's xo-silent rows and their closes, a row the XO filed for a dead window (reason `outage` on the
+    XO's own label), and a fleet-wide outage (reason `outage` on label `fleet`/`all` or pane `all`: a cap-kill
+    takes the XO down with the crew). A lane's `outage` (a red build train on a crew label) is not a loop outage.
+    `named` is the moment a fleet row's id names (`-YYYYMMDD-HHMM`, in the row's own zone), else None."""
     out = []
     for r in jsonl(reports_dir() / "escalations.jsonl"):
         rid = str(r.get("id") or r.get("closes") or "")
         label = str(r.get("label") or "").lower()
-        if not ("xo-silent" in rid or "dead-window" in rid
-                or (str(r.get("reason") or "").lower().startswith("outage") and label in ("xo", "ctrl", "controller"))):
+        outage = str(r.get("reason") or "").lower().startswith("outage")
+        xo = "xo-silent" in rid or "dead-window" in rid or (outage and label in ("xo", "ctrl", "controller"))
+        # panelwf31bd0d:M7: tick-cap-kill-20261105-0446 (label fleet, pane all) records the 04:38-05:28 dead window
+        # of 5 Nov, but the label test above dropped it, so that window read outage:null.
+        fleet = not xo and outage and (label in ("fleet", "all") or str(r.get("pane_id") or "").lower() == "all")
+        if not (xo or fleet):
             continue
         # A filed row matches on when it was filed; a close only on the gap it records (gap_from), never on when it
         # was written: a decision close of the 15 Oct outage was written inside the 31 Oct window.
         t = parse_ts(r.get("ts") if r.get("id") else r.get("gap_from"))
-        if t:
-            out.append((not r.get("id"), rid or "?", [t]))
-    return [(rid, ts) for _, rid, ts in sorted(out, key=lambda o: o[0])]
+        if not t:
+            continue
+        named = None
+        m = ID_MOMENT_RX.search(rid) if fleet and r.get("id") else None
+        if m:
+            try:
+                named = datetime.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M").replace(tzinfo=t.tzinfo)
+            except ValueError:
+                named = None
+        out.append((not r.get("id"), rid or "?", t, named, FLEET_OUTAGE_AFTER_MIN if fleet else OUTAGE_FILE_SLACK_MIN))
+    return [o[1:] for o in sorted(out, key=lambda o: o[0])]
+
+
+def outage_for(outages, x, y):
+    """The id of the first loop-outage row that records the dead window [x, y], or None. A row is filed inside the
+    window or up to its slack after it ends (OUTAGE_FILE_SLACK_MIN for the XO's rows; FLEET_OUTAGE_AFTER_MIN for a
+    fleet-wide row, normal after a cap-kill recovery, filed once the fleet is re-kicked). A fleet row whose id names
+    a moment must name one inside the window (a cadence early, for an approximate `about 19:28`), so a cap-kill row
+    for another outage that happens to be filed nearby does not count."""
+    for rid, t, named, slack in outages:
+        if not (x <= t <= y + datetime.timedelta(minutes=slack)):
+            continue
+        if named is not None and not (x - datetime.timedelta(minutes=TICK_CADENCE_MIN) <= named <= y):
+            continue
+        return rid
+    return None
 
 
 def _outside(a, b, spans):
@@ -247,8 +282,7 @@ def cadence(ticks, since, now, spans=(), rest=(), outages=()):
             if m > DEAD_WINDOW_MIN:
                 # loop-dead-window-no-outage-row-1013: a dead window says which loop-outage row records it, so one
                 # with none is visible the same hour, not a day later.
-                hit = next((rid for rid, ts in outages
-                            if any(x <= t <= y + datetime.timedelta(minutes=OUTAGE_FILE_SLACK_MIN) for t in ts)), None)
+                hit = outage_for(outages, x, y)
                 dead.append({"from": x.isoformat(timespec="minutes"), "to": y.isoformat(timespec="minutes"),
                              "minutes": round(m), "outage": hit})
             elif m > MISSED_TICK_MIN and i > 0:
@@ -471,41 +505,72 @@ def plan_branch_prefix():
     return found.most_common(1)[0][0] if found else None
 
 
-def pr_heads(cwd, since):
-    """{PR number: head branch} for PRs merged into main since `since` (NOSTROMO_PR_HEADS: a JSON fixture file)."""
-    if os.environ.get("NOSTROMO_PR_HEADS"):
-        return {int(k): v for k, v in json.loads(pathlib.Path(os.environ["NOSTROMO_PR_HEADS"]).read_text()).items()}
-    day = since.astimezone(datetime.timezone.utc).date().isoformat()
-    p = subprocess.run(["gh", "pr", "list", "--state", "merged", "--base", "main", "--search", f"merged:>={day}",
-                        "--json", "number,headRefName", "--limit", "1000"],
-                       cwd=str(cwd), capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        raise RuntimeError((p.stderr or "").strip()[:160] or f"gh pr list rc={p.returncode}")
-    return {int(d["number"]): d["headRefName"] for d in json.loads(p.stdout)}
+PR_CACHE_S = lib.env_int("NOSTROMO_LOOPSTATS_PR_CACHE_S", 600)   # 0 = no cache (the selftest)
+PR_LIST_LIMIT = 1000
+SLUG_RX = re.compile(r"^[\w.-]+/[\w.-]+$")
+MAIN_BASES = ("main", "master")
 
 
-def head_of(c, heads):
-    """A first-parent commit's PR head branch: from a merge commit's subject, else its squash suffix `(#N)`."""
-    m = re.match(r"Merge pull request #(\d+) from [^/\s]+/(\S+)", c["subject"])
-    if m:
-        return m.group(2)
-    m = re.search(r"\(#(\d+)\)\s*$", c["subject"])
-    return heads.get(int(m.group(1))) if m else None
-
-
-def pr_number(c):
-    """A first-parent commit's PR number: a merge commit's `#N`, else its squash suffix `(#N)`."""
-    m = re.match(r"Merge pull request #(\d+) ", c["subject"]) or re.search(r"\(#(\d+)\)\s*$", c["subject"])
-    return int(m.group(1)) if m else None
-
-
-def execution_slug():
-    """floor-config's `execution_repo` (lowercased), the repo a bare `#N` plan cite names, or ''."""
+def floor_config():
     try:
         cfg = json.loads((reports_dir() / "floor-config.json").read_text())
     except (OSError, ValueError):
-        return ""
-    return str(cfg.get("execution_repo") or "").lower() if isinstance(cfg, dict) else ""
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def product_repos(exec_clones, notes):
+    """[(slug, include, bare)]: the product repos, from the list the floor's gates audit (floor-config
+    `execution_repo` with its `execution_branch_include`, and each `also_audit_repos` clone's origin with its
+    `branch_include`, as claim-vs-rerun and unmerged-work read them), plus each --exec-clone's origin. With none of
+    those, the broker's slot clones. The harness repo is never a product repo. `bare` marks the repo a bare `#N`
+    plan cite names: the execution repo, else the only product repo."""
+    cfg = floor_config()
+    repos = {}
+    ex = str(cfg.get("execution_repo") or "").lower()
+    ex = ex if SLUG_RX.match(ex) else ""
+    if ex:
+        repos[ex] = cfg.get("execution_branch_include") or None
+    for a in cfg.get("also_audit_repos") or []:
+        d = a.get("dir") if isinstance(a, dict) else a
+        slug = lib.origin_slug(d) if d else ""
+        if slug:
+            repos.setdefault(slug, (a.get("branch_include") if isinstance(a, dict) else None) or None)
+    clones = list(exec_clones or [])
+    if not repos and not clones:
+        try:
+            clones = slot_clones()
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"execution clones UNREAD (broker /slots: {type(exc).__name__})")
+    for c in clones:
+        slug = lib.origin_slug(c)
+        if slug:
+            repos.setdefault(slug, None)
+    repos.pop(lib.origin_slug(HARNESS_REPO) or "\0", None)
+    bare = ex or (next(iter(repos)) if len(repos) == 1 else "")
+    return [(s, inc, s == bare) for s, inc in sorted(repos.items())]
+
+
+def merged_prs(slug, since, guard):
+    """[{number, headRefName, baseRefName, mergedAt}] for PRs merged in `slug` since the UTC day `since` falls in:
+    ONE `gh pr list --search merged:>=<day>` (GraphQL search) per repo per run, filtered to the window by the
+    caller. The answer is cached PR_CACHE_S (600 s) in the floor's REST cache file (lib.RestGuard), keyed on the
+    repo and that day, so back-to-back runs (the super-tick prelude, a hand run) spend one call between them."""
+    day = since.astimezone(datetime.timezone.utc).date().isoformat()
+    key = f"loopstats-merged:{slug}:{day}"
+    if guard is not None:
+        got = guard.get(key)
+        if isinstance(got, list):
+            return got
+    p = subprocess.run(["gh", "pr", "list", "-R", slug, "--state", "merged", "--search", f"merged:>={day}",
+                        "--json", "number,headRefName,baseRefName,mergedAt", "--limit", str(PR_LIST_LIMIT)],
+                       capture_output=True, text=True, timeout=90)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or "").strip()[:160] or f"gh pr list rc={p.returncode}")
+    rows = [d for d in json.loads(p.stdout or "[]") if isinstance(d, dict)]
+    if guard is not None:
+        guard.put(key, rows, ttl_s=PR_CACHE_S)
+    return rows
 
 
 def ref_for(cwd):
@@ -533,7 +598,7 @@ def slot_clones():
     return [s["cwd"] for s in slots or [] if isinstance(s, dict) and s.get("cwd")]
 
 
-def effort(since, exec_clones, audit=None):
+def effort(since, now, exec_clones, audit=None):
     out = {"harness": None, "product": None, "harness_share": None, "notes": []}
     try:
         hc = git_log(HARNESS_REPO, since, ref_for(HARNESS_REPO))
@@ -543,52 +608,58 @@ def effort(since, exec_clones, audit=None):
             out["harness"]["audit_fires"], out["harness"]["audit_tokens"] = audit["fires"], audit["tokens"]
     except Exception as exc:  # noqa: BLE001
         out["notes"].append(f"observer repo UNREAD: {exc}")
-    if not exec_clones:
-        try:
-            exec_clones = slot_clones()
-        except Exception as exc:  # noqa: BLE001
-            out["notes"].append(f"execution clones UNREAD (broker /slots: {type(exc).__name__})")
-            exec_clones = []
-    by_remote = {}
-    for c in exec_clones:
-        p = subprocess.run(["git", "-C", c, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
-        if p.returncode == 0 and p.stdout.strip():
-            by_remote.setdefault(p.stdout.strip(), c)
-    obs = subprocess.run(["git", "-C", str(HARNESS_REPO), "remote", "get-url", "origin"], capture_output=True, text=True,
-                         timeout=10).stdout.strip()
-    by_remote.pop(obs, None)
-    if by_remote:
-        # The product repo's main also carries other programmes' merges; only this plan's branches are the
-        # fleet's product work (panelwf270701:M2 — counting all of main overstated it ~27x). A merge whose PR
-        # MASTER_PLAN cites is the plan's too, whatever its branch (panelwf8f17e2:M2: 3 counted of 6 plan PRs).
+    repos = product_repos(exec_clones, out["notes"])
+    if repos:
+        # loopstats-product-share-undercounts-merges, loopstats-harness-share-branch-prefix (5 Nov 2026): product
+        # work used to be guessed from first-parent commits whose branch matched the plan's commonest `PR/<tag>-`
+        # in MASTER_PLAN (PR/wp-), so 5 of 71 samplecluster main commits counted while 69 samplecluster PRs merged in 24 h, and
+        # harness_share read 0.44 for an actual ~0.05. Product work is now each product repo's merged PRs in the
+        # window, scoped by the branch allowlist the floor's gates already use for that repo (floor-config
+        # `execution_branch_include` / `also_audit_repos[].branch_include`): a shared repo's other programmes stay
+        # out (panelwf270701:M2), and a PR MASTER_PLAN cites counts whatever its branch (panelwf8f17e2:M2). The
+        # plan's commonest prefix is only the fallback for a repo with no allowlist configured.
         prefix = plan_branch_prefix()
-        prefix_rx = re.compile("^" + re.escape(prefix)) if prefix else None
-        exec_slug = execution_slug()
-        total, fleet, per, attributed = 0, 0, {}, bool(prefix) or any(lib.plan_pr_cites())
-        for remote, c in sorted(by_remote.items()):
+        cache = None
+        if PR_CACHE_S > 0:
+            cache = lib.RestGuard(cache_path=os.environ.get("NOSTROMO_FLOOR_REST_CACHE")
+                                  or (reports_dir() / lib.RestGuard.CACHE_NAME))
+        fleet, total, per, unread = 0, 0, {}, False
+        for slug, inc, bare in repos:
             try:
-                commits = git_log(c, since, ref_for(c))
-                total += len(commits)
-                if attributed:
-                    heads = pr_heads(c, since)
-                    slug = lib.origin_slug(c)
-                    # A bare `#N` cite names the execution repo: floor-config's, else the only product repo.
-                    bare = slug == exec_slug if exec_slug else len(by_remote) == 1
-                    n = sum(1 for cm in commits
-                            if lib.plan_owns_pr(pr_number(cm), head_of(cm, heads), prefix_rx, slug, bare))
-                    per[remote] = n
-                    fleet += n
+                prs = merged_prs(slug, since, cache)
             except Exception as exc:  # noqa: BLE001
-                out["notes"].append(f"{remote} UNREAD: {exc}")
-                attributed = False
-        if not attributed:
-            out["notes"].append("plan branch prefix unknown or PRs unread: product commits not attributed")
-        out["product"] = {"commits": fleet if attributed else None, "repo_commits": total, "by_repo": per,
-                          "branch_prefix": prefix}
-    elif not out["notes"] or "execution clones UNREAD" not in " ".join(out["notes"]):
-        out["notes"].append("no execution clone found (pass --exec-clone)")
-    if out["harness"] is not None and out["product"] is not None and out["product"]["commits"] is not None:
-        h, p = out["harness"]["commits"], out["product"]["commits"]
+                out["notes"].append(f"{slug} merged PRs UNREAD: {exc}")
+                unread = True
+                continue
+            if len(prs) >= PR_LIST_LIMIT:
+                out["notes"].append(f"{slug}: gh pr list hit its {PR_LIST_LIMIT} limit; the count is a floor")
+            win = [d for d in prs if since <= (parse_ts(d.get("mergedAt")) or since - datetime.timedelta(1)) <= now
+                   and str(d.get("baseRefName") or "main") in MAIN_BASES]
+            pattern = inc or (("^" + re.escape(prefix)) if prefix and bare else None)
+            try:
+                rx = re.compile(pattern) if pattern else None
+            except re.error as exc:
+                out["notes"].append(f"{slug}: branch allowlist {pattern!r} does not compile ({exc}); cites only")
+                rx = None
+            if rx is None and bare and not pattern:
+                # The execution repo with no allowlist and no plan prefix: every merged PR is the plan's.
+                n, scope = len(win), "(all merged)"
+            else:
+                n = sum(1 for d in win if lib.plan_owns_pr(d.get("number"), d.get("headRefName"), rx, slug, bare))
+                scope = pattern or "(plan-cited only)"
+            per[slug] = {"plan_prs": n, "merged_prs": len(win), "branch_include": scope}
+            fleet += n
+            total += len(win)
+        if cache is not None:
+            cache.save()
+        if unread:
+            out["notes"].append("merged PRs unread for a product repo: product PRs not attributed")
+        out["product"] = {"prs": None if unread else fleet, "merged_prs": total, "by_repo": per,
+                          "branch_prefix_fallback": prefix}
+    elif "execution clones UNREAD" not in " ".join(out["notes"]):
+        out["notes"].append("no product repo found (floor-config execution_repo / also_audit_repos, or --exec-clone)")
+    if out["harness"] is not None and out["product"] is not None and out["product"]["prs"] is not None:
+        h, p = out["harness"]["commits"], out["product"]["prs"]
         out["harness_share"] = round(h / (h + p), 2) if (h + p) else None
         if h == 0 and plan_state() == "IN_FLIGHT":
             # panelwf78c547:C0: under the freeze no harness commit can land, so a commit share reads 0.0 while the
@@ -657,8 +728,9 @@ def render(doc):
         L.append("effort: harness " + (f"{h['commits']} commits (panel-driven {h['panel_driven']}, promotion "
                                        f"{h['promotion']}, other {h['other']}), audit {h.get('audit_tokens', 0):,} tokens"
                                        if h else "UNREAD")
-                 + " · product " + (f"{na(pr['commits'])} commits on {pr['branch_prefix'] or '?'}* or plan-cited, of "
-                                    f"{pr['repo_commits']} on main {pr['by_repo']}" if pr else "UNREAD")
+                 + " · product " + (f"{na(pr['prs'])} plan PRs merged, of {pr['merged_prs']} merged ("
+                                    + ", ".join(f"{s} {v['plan_prs']}/{v['merged_prs']} on {v['branch_include']}"
+                                                for s, v in pr["by_repo"].items()) + ")" if pr else "UNREAD")
                  + (f" · harness_share {ef['harness_share']}" if ef["harness_share"] is not None else ""))
         L += [f"  note: {n}" for n in ef["notes"]]
     return "\n".join(L)
@@ -687,7 +759,7 @@ def main() -> int:
            "escalations": escalations(since), "backlog": backlog(since), "panel": pan,
            "floor": floor(since), "narrow": narrow(since, ticks),
            "progress": progress(since, now, prev if isinstance(prev, dict) else None),
-           "effort": None if a.no_git else effort(since, a.exec_clone, pan)}
+           "effort": None if a.no_git else effort(since, now, a.exec_clone, pan)}
     doc["plan_state"] = plan_state()
     doc["vacuous"] = not rows
     try:

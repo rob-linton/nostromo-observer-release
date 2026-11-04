@@ -11,6 +11,9 @@ F5-F9: time before the plan went IN_FLIGHT is at_rest, not dead; a 30-min gap is
 names its loop-outage row or says it has none (a lane outage or an old close does not count); progress leaves
 RETIRED / NOT_SELECTED rows out of the ratio and a recount out of the delta; zero harness commits under the freeze
 gives no commit share.
+N1-N4: product work is each floor-config product repo's merged PRs on that repo's own branch allowlist (a stub `gh`
+answers one `gh pr list -R` per repo, cached); F7b: a fleet-wide cap-kill row filed up to 15 min after a dead
+window closes, naming a moment inside it, records that window.
 An empty decision log exits 2 (VACUOUS), never a clean report.
 Run: python3 bin/nostromo-loop-stats-selftest.py   (exit 0 = all pass)
 """
@@ -120,12 +123,46 @@ harness = mkrepo("obs", [("fix(floor): close panel3da2:C0 finding", "bin/a.py"),
 # another programme (PR/cbr-), plus one merge commit from an acp1 branch.
 product = mkrepo("sd", [(f"feat: S{i} (#{100 + i})", f"src/f{i}.rs") for i in range(15)]
                  + [("Merge pull request #200 from ExampleOrg/PR/acp1-gate-x", "src/m.rs")])
-HEADS = D / "heads.json"
-HEADS.write_text(json.dumps({str(100 + i): ("PR/acp1-feed-s%d" % i if i < 5 else "PR/cbr-c-%d" % i) for i in range(15)}))
+# Product work is read as each product repo's merged PRs, from ONE `gh pr list -R <slug>` per repo: a stub `gh` on
+# PATH answers from GH/<owner>__<name>.json, logs every call to GH/calls, and fails when FAKE_GH_FAIL is set.
+GH = D / "gh"
+(GH / "bin").mkdir(parents=True)
+(GH / "bin" / "gh").write_text(f"""#!{sys.executable}
+import json, os, sys
+a = sys.argv[1:]
+open(os.environ["FAKE_GH_DIR"] + "/calls", "a").write(" ".join(a) + "\\n")
+if os.environ.get("FAKE_GH_FAIL"):
+    sys.stderr.write("HTTP 502 from api.github.com\\n"); sys.exit(1)
+if a[:2] != ["pr", "list"] or "-R" not in a:
+    sys.exit(2)
+f = os.path.join(os.environ["FAKE_GH_DIR"], a[a.index("-R") + 1].replace("/", "__") + ".json")
+print(open(f).read() if os.path.exists(f) else "[]")
+""")
+(GH / "bin" / "gh").chmod(0o755)
+
+
+def merged(slug, prs):
+    """prs: [(number, head, minutes ago merged[, base])]."""
+    (GH / (slug.replace("/", "__") + ".json")).write_text(json.dumps(
+        [{"number": n, "headRefName": h, "mergedAt": ago(m), "baseRefName": (rest[0] if rest else "main")}
+         for n, h, m, *rest in prs]))
+
+
+def gh_calls():
+    try:
+        return [ln for ln in (GH / "calls").read_text().splitlines() if ln.strip()]
+    except OSError:
+        return []
+
+
+# The 15 squash merges + 1 merge commit on the product repo's main, as merged PRs.
+merged("example.invalid/sd", [(100 + i, "PR/acp1-feed-s%d" % i if i < 5 else "PR/cbr-c-%d" % i, 200 - i) for i in range(15)]
+       + [(200, "PR/acp1-gate-x", 185)])
 PLAN = D / "plan.md"
 PLAN.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\nLanes push PR/acp1- branches; a peer ships PR/cbr- ones; PR/acp1-feed\n")
 ENV = dict(os.environ, NOSTROMO_REPORTS_DIR=str(R), NOSTROMO_INSTRUMENTS_DIR=str(R / "instruments"),
-           NOSTROMO_OBSERVER_REPO=str(harness), NOSTROMO_MASTER_PLAN=str(PLAN), NOSTROMO_PR_HEADS=str(HEADS))
+           NOSTROMO_OBSERVER_REPO=str(harness), NOSTROMO_MASTER_PLAN=str(PLAN), FAKE_GH_DIR=str(GH),
+           PATH=str(GH / "bin") + os.pathsep + os.environ.get("PATH", ""), NOSTROMO_LOOPSTATS_PR_CACHE_S="0")
 
 
 def stats(*args, env=ENV):
@@ -169,16 +206,20 @@ check("effort: harness commits split panel-driven 2 / promotion 2 / other 1",
       == {"commits": 5, "panel_driven": 2, "promotion": 2, "other": 1})
 check("F9: the harness side carries the audit spend (panel tokens in the window), not only commits",
       ef["harness"].get("audit_tokens") == 1200000 and ef["harness"].get("audit_fires") == 1)
-check("effort: only the plan's PR/acp1- merges count as product (6 of 16 on main), harness_share 5/11",
-      ef["product"]["commits"] == 6 and ef["product"]["repo_commits"] == 16
-      and ef["product"]["branch_prefix"] == "PR/acp1-" and ef["harness_share"] == round(5 / 11, 2))
-rc, j5 = stats("--exec-clone", str(product), env=dict(ENV, NOSTROMO_PR_HEADS=str(D / "missing.json")))
-check("PRs unreadable: product commits are not attributed (None), never every commit on main",
-      j5["effort"]["product"]["commits"] is None and j5["effort"]["harness_share"] is None
+check("effort: with no floor-config allowlist, the plan's PR/acp1- prefix scopes the shared repo (6 of 16 merged PRs), "
+      "harness_share 5/11",
+      ef["product"]["prs"] == 6 and ef["product"]["merged_prs"] == 16
+      and ef["product"]["by_repo"]["example.invalid/sd"]["branch_include"] == "^PR/acp1\\-"
+      and ef["harness_share"] == round(5 / 11, 2))
+check("effort: one gh pr list per product repo per run, by -R slug", [c.split()[:4] for c in gh_calls()]
+      == [["pr", "list", "-R", "example.invalid/sd"]])
+rc, j5 = stats("--exec-clone", str(product), env=dict(ENV, FAKE_GH_FAIL="1"))
+check("PRs unreadable: product PRs are not attributed (None), never every commit on main",
+      j5["effort"]["product"]["prs"] is None and j5["effort"]["harness_share"] is None
       and any("not attributed" in n for n in j5["effort"]["notes"]))
 rc, j2 = stats("--exec-clone", str(harness))
 check("an execution clone that IS the harness repo is not counted as product",
-      j2["effort"]["product"] is None and any("no execution clone" in n for n in j2["effort"]["notes"]))
+      j2["effort"]["product"] is None and any("no product repo" in n for n in j2["effort"]["notes"]))
 txt = subprocess.run([sys.executable, "-B", str(TOOL), "--hours", "6", "--exec-clone", str(product)],
                      capture_output=True, text=True, env=ENV).stdout
 check("the text view carries the share and the missed hang",
@@ -195,7 +236,7 @@ PLAN2.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\nLanes push PR/acp1- branches.\nL
 rc, j6 = stats("--exec-clone", str(product), env=dict(ENV, NOSTROMO_MASTER_PLAN=str(PLAN2)))
 check("F2: a merge whose PR the plan cites counts as product even off the PR/acp1- prefix (6 + #105-#107 + #109; "
       "#108 is cited for another repo only; peer #110 is only mentioned on a step line)",
-      j6["effort"]["product"]["commits"] == 10)
+      j6["effort"]["product"]["prs"] == 10)
 # F4 (panelwf4abd4d:M3, panelwfdb891c:M6, panelwf9e4967:M6): an operator stand-down is not an outage. Spans:
 # 370..355 min ago (overlaps the leading 60-min edge, leaving 55 min still dead), 250..170 (covers the 90-min hole)
 # and 85..now (still stood down: covers the trailing 90 min).
@@ -272,8 +313,70 @@ harness0 = mkrepo("obs0", [("fix: an old harness change", "bin/z.py")], base=60 
 rc, j12 = stats("--exec-clone", str(product), env=dict(ENV, NOSTROMO_OBSERVER_REPO=str(harness0)))
 ef12 = j12["effort"]
 check("F9: 0 harness commits with the plan IN_FLIGHT gives no commit share (the freeze), and says so with the audit spend",
-      ef12["harness"]["commits"] == 0 and ef12["product"]["commits"] == 6 and ef12["harness_share"] is None
+      ef12["harness"]["commits"] == 0 and ef12["product"]["prs"] == 6 and ef12["harness_share"] is None
       and any("harness frozen" in n and "1,200,000 tokens" in n for n in ef12["notes"]))
+# N1-N4 (loopstats-product-share-undercounts-merges, loopstats-harness-share-branch-prefix, 5 Nov 2026: 5 of 71
+# samplecluster main commits counted, harness_share 0.44 while 69 samplecluster PRs merged). The product repos come from
+# floor-config, as the floor's gates read them: execution_repo with execution_branch_include ^PR/, and an
+# also_audit_repos clone with its own branch_include. MASTER_PLAN's commonest prefix is PR/wp-, which matches only 5.
+R4 = D / "rep4"
+(R4 / "instruments").mkdir(parents=True)
+jl(R4 / f"orchestrator-{NOW.strftime('%Y-%m-%d')}.jsonl",
+   [{"ts": ago(a), "pane_id": "p1", "label": "w1", "category": "busy_progressing", "action": "none"} for a in range(0, 360, 15)])
+(R4 / "floor-config.json").write_text(json.dumps({
+    "execution_repo": "reviewer/NVX", "execution_branch_include": "^PR/",
+    "also_audit_repos": [{"dir": str(product), "branch_include": "^PR/acp1-"}]}))
+PLAN4 = D / "plan4.md"
+PLAN4.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\nCrew branches: PR/wp-<stage>-<nn>-<slug>, e.g. PR/wp-m0-02, PR/wp-d4-22.\n")
+merged("reviewer/nvx", [(600 + i, "PR/wp-m0-%02d-x" % i, 300 - i) for i in range(5)]               # 5 match PR/wp-
+       + [(700 + i, "PR/%s-%d" % (("d36", "seam", "kms", "ops")[i % 4], i), 280 - 4 * i) for i in range(64)]
+       + [(800, "codex/try-a", 100), (801, "codex/try-b", 90)]                                 # merged, not ^PR/
+       + [(500 + i, "PR/wp-old-%d" % i, 60 * 30) for i in range(3)]                            # before the window
+       + [(900, "PR/wp-stacked", 50, "PR/wp-base")])                                           # not into main
+ENV4 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R4), NOSTROMO_INSTRUMENTS_DIR=str(R4 / "instruments"),
+            NOSTROMO_MASTER_PLAN=str(PLAN4))
+(GH / "calls").unlink()
+rc, j13 = stats(env=ENV4)
+p13 = j13["effort"]["product"]
+check("N1: product = merged PRs on each floor-config repo's own allowlist: reviewer/nvx 69 of 71 on ^PR/ (not 5 on PR/wp-), "
+      "the also-audit clone 6 of 16 on ^PR/acp1-; outside the window and off-main merges left out",
+      p13["prs"] == 75 and p13["merged_prs"] == 87
+      and p13["by_repo"]["reviewer/nvx"] == {"plan_prs": 69, "merged_prs": 71, "branch_include": "^PR/"}
+      and p13["by_repo"]["example.invalid/sd"]["plan_prs"] == 6)
+check("N2: harness_share = 5 harness commits / (5 + 75 product PRs) = 0.06, one gh pr list per product repo",
+      j13["effort"]["harness_share"] == round(5 / 80, 2)
+      and sorted(c.split()[3] for c in gh_calls()) == ["example.invalid/sd", "reviewer/nvx"])
+CACHE = D / "rest-cache.json"
+ENV4c = dict(ENV4, NOSTROMO_LOOPSTATS_PR_CACHE_S="600", NOSTROMO_FLOOR_REST_CACHE=str(CACHE))
+(GH / "calls").unlink()
+stats(env=ENV4c)
+first = len(gh_calls())
+rc, j14 = stats(env=ENV4c)
+check("N3: the merged-PR answer is cached: 2 calls on the first run, none on the second, the same count",
+      first == 2 and len(gh_calls()) == 2 and j14["effort"]["product"]["prs"] == 75 and CACHE.is_file())
+(GH / "calls").unlink()
+rc, j15 = stats("--no-git", env=ENV4)
+check("N4: --no-git skips the effort step and makes no gh call", j15["effort"] is None and gh_calls() == [])
+# F7b (panelwf31bd0d:M7): a fleet-wide cap-kill row (label fleet, pane all) names a moment inside the dead window and
+# is filed after it closes, as tick-cap-kill-20261105-0446 was (05:32:27 for 04:38-05:28). Hole A (240 -> 180 min
+# ago) has such a row filed 10 min after it closed, behind a decoy cap-kill row that names a moment long before.
+# Hole B (150 -> 90) has one filed 20 min after it closed: past the 15-min allowance, so it stays without a row.
+R5 = D / "rep5"
+(R5 / "instruments").mkdir(parents=True)
+jl(R5 / f"orchestrator-{NOW.strftime('%Y-%m-%d')}.jsonl",
+   [{"ts": ago(a), "pane_id": "p1", "label": "w1", "category": "busy_progressing", "action": "none"}
+    for a in list(range(345, 239, -15)) + [180, 165, 150] + list(range(90, -1, -15))])
+idm = lambda m: (NOW - datetime.timedelta(minutes=m)).strftime("%Y%m%d-%H%M")  # noqa: E731
+jl(R5 / "escalations.jsonl", [
+    {"ts": ago(175), "pane_id": "all", "label": "fleet", "id": f"tick-cap-kill-{idm(400)}", "reason": "outage"},
+    {"ts": ago(170), "pane_id": "all", "label": "fleet", "id": f"tick-cap-kill-{idm(230)}", "reason": "outage"},
+    {"ts": ago(70), "pane_id": "all", "label": "fleet", "id": f"tick-cap-kill-{idm(140)}", "reason": "outage"}])
+rc, j16 = stats("--no-git", env=dict(ENV, NOSTROMO_REPORTS_DIR=str(R5), NOSTROMO_INSTRUMENTS_DIR=str(R5 / "instruments")))
+c16 = {d["from"][11:16]: d.get("outage") for d in j16["cadence"]["dead_windows"]}
+hole_a, hole_b = ago(240)[11:16], ago(150)[11:16]
+check("F7b: a fleet cap-kill row filed 10 min after the window closed, naming a moment inside it, records it; a decoy "
+      "naming another moment does not; one filed 20 min after the close does not",
+      c16 == {hole_a: f"tick-cap-kill-{idm(230)}", hole_b: None} and j16["cadence"]["dead_without_outage_row"] == 1)
 E = D / "empty"
 E.mkdir()
 rc, j3 = stats("--no-git", env=dict(ENV, NOSTROMO_REPORTS_DIR=str(E), NOSTROMO_INSTRUMENTS_DIR=str(E)))
