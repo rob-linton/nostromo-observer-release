@@ -99,6 +99,12 @@ pub enum TermToServer {
         account_key: String,
         enabled: bool,
     },
+    /// Controller-only: forget an inactive account (the per-account REMOVE in
+    /// the ACCOUNTS panel). The broker refuses the active account. Ignored from
+    /// a worker pane.
+    RemoveAccount {
+        account_key: String,
+    },
 }
 
 pub async fn ws_handler(
@@ -377,6 +383,23 @@ async fn handle_term_message(
                 tracing::warn!(pane_id=%pane.pane_id, "SetAccountAutoEnabled ignored: pane is not a controller");
             }
         }
+        TermToServer::RemoveAccount { account_key } => {
+            if pane.role == Role::Controller {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    match crate::usage::remove_account(&st, &account_key).await {
+                        Ok(()) => tracing::info!(account_key, "ACCOUNTS panel: account removed"),
+                        Err(why) => tracing::warn!(
+                            account_key,
+                            ?why,
+                            "ACCOUNTS panel: REMOVE refused; nothing was changed"
+                        ),
+                    }
+                });
+            } else {
+                tracing::warn!(pane_id=%pane.pane_id, "RemoveAccount ignored: pane is not a controller");
+            }
+        }
     }
     Ok(())
 }
@@ -549,5 +572,21 @@ mod tests {
         assert!(wants_framing(&q(&[("framing", "yes")])));
         checked += 3;
         assert_eq!(checked, 7, "non-vacuity: every framing-flag case exercised");
+    }
+}
+
+#[cfg(test)]
+mod remove_account_wire_tests {
+    use super::TermToServer;
+
+    /// Pins the frame `BrokerClient.removeAccount` (term/lib/src/broker_client.dart) sends.
+    #[test]
+    fn remove_account_frame_decodes() {
+        let m: TermToServer =
+            serde_json::from_str(r#"{"type":"remove_account","account_key":"k1"}"#).unwrap();
+        match m {
+            TermToServer::RemoveAccount { account_key } => assert_eq!(account_key, "k1"),
+            _ => panic!("remove_account decoded to the wrong variant"),
+        }
     }
 }

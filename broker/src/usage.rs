@@ -912,6 +912,12 @@ async fn run_cycle(
     // Deterministic order: active first, then by label (shared with the instant
     // post-swap update so the ordering never jumps between the two).
     sort_accounts(&mut results);
+    // An account the operator removed while this cycle was polling must not come
+    // back in the panel until the next cycle: keep only keys still in the vault.
+    {
+        let vault = state.usage_vault.lock().await;
+        results.retain(|u| vault.accounts.contains_key(&u.account_key));
+    }
 
     state.usage.store(std::sync::Arc::new(results.clone()));
     broadcast_usage_feed(state);
@@ -1858,6 +1864,56 @@ pub async fn set_account_auto(state: &AppState, account_key: &str, enabled: bool
     }
     state.usage.store(std::sync::Arc::new(v));
     broadcast_usage_feed(state);
+}
+
+/// Why [`remove_account`] refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoveRefused {
+    /// The account is the live login: removing it would only be undone by the
+    /// next poll's capture, and the panel must never offer that.
+    Active,
+    /// No such account in the vault.
+    Unknown,
+}
+
+/// Forget an inactive account (the ACCOUNTS panel's REMOVE): delete its vault
+/// entry, tokens included, persist, drop its row from the snapshot and
+/// rebroadcast. Refuses the active account, judged twice: by the snapshot's
+/// `is_active` and, fresh, by the credentials file holding this entry's access
+/// or refresh token (the operator may have just `/login`ed to it). A removed
+/// account returns only if it becomes the live login again or is re-lent
+/// (`/sync-claude-accounts`).
+pub async fn remove_account(state: &AppState, account_key: &str) -> Result<(), RemoveRefused> {
+    if state
+        .usage
+        .load_full()
+        .iter()
+        .any(|a| a.account_key == account_key && a.is_active)
+    {
+        return Err(RemoveRefused::Active);
+    }
+    let live = read_creds(&state.usage_config.credential_path());
+    {
+        let mut vault = state.usage_vault.lock().await;
+        let Some(entry) = vault.accounts.get(account_key) else {
+            return Err(RemoveRefused::Unknown);
+        };
+        if let Some(live) = &live {
+            let live_rt = live.raw.get("refreshToken").and_then(|v| v.as_str());
+            let same_access = entry.access_token().as_deref() == Some(live.access_token.as_str());
+            let same_refresh = live_rt.is_some() && entry.refresh_token().as_deref() == live_rt;
+            if same_access || same_refresh {
+                return Err(RemoveRefused::Active);
+            }
+        }
+        vault.accounts.remove(account_key);
+        vault.save_or_warn("ACCOUNTS panel: REMOVE");
+    }
+    let mut v = (*state.usage.load_full()).clone();
+    v.retain(|a| a.account_key != account_key);
+    state.usage.store(std::sync::Arc::new(v));
+    broadcast_usage_feed(state);
+    Ok(())
 }
 
 /// The canonical account ordering: active first, then alphabetical by label.
@@ -2976,6 +3032,99 @@ mod tests {
         assert!(!state.usage.load_full()[0].auto_enabled, "disabled");
         set_account_auto(&state, "a", true).await;
         assert!(state.usage.load_full()[0].auto_enabled, "re-enabled");
+    }
+
+    #[tokio::test]
+    async fn remove_account_forgets_an_inactive_account_and_refuses_the_active_one() {
+        let mut state = crate::state::AppState::for_test();
+        // Never read the operator's real ~/.nostromo-review-agent/.credentials.json from a test.
+        std::sync::Arc::get_mut(&mut state.inner)
+            .expect("fresh test state")
+            .usage_config
+            .credential_path = Some("/nonexistent/nostromo-test/.credentials.json".into());
+        {
+            let mut v = state.usage_vault.lock().await;
+            for k in ["a", "b"] {
+                v.accounts.insert(
+                    k.into(),
+                    VaultEntry {
+                        account_key: k.into(),
+                        raw_oauth: serde_json::json!({"accessToken": format!("at-{k}")}),
+                        ..VaultEntry::default()
+                    },
+                );
+            }
+        }
+        state.usage.store(std::sync::Arc::new(vec![
+            mk_usage("a", true),
+            mk_usage("b", false),
+        ]));
+
+        assert_eq!(
+            remove_account(&state, "a").await,
+            Err(RemoveRefused::Active)
+        );
+        assert_eq!(
+            remove_account(&state, "zz").await,
+            Err(RemoveRefused::Unknown)
+        );
+        assert!(state.usage_vault.lock().await.accounts.contains_key("a"));
+
+        assert_eq!(remove_account(&state, "b").await, Ok(()));
+        let v = state.usage_vault.lock().await;
+        assert!(
+            !v.accounts.contains_key("b"),
+            "vault entry (and its tokens) gone"
+        );
+        assert!(
+            v.accounts.contains_key("a"),
+            "the active account is untouched"
+        );
+        let saved = std::fs::read_to_string(v.save_path.as_ref().unwrap()).unwrap();
+        assert!(!saved.contains("at-b"), "the removal is persisted");
+        drop(v);
+        let snap = state.usage.load_full();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].account_key, "a");
+    }
+
+    #[tokio::test]
+    async fn remove_account_refuses_the_account_in_the_credentials_file() {
+        // The snapshot says inactive, but the live credentials file holds this
+        // account's token (the operator just /logged in to it): refuse.
+        let dir = std::env::temp_dir().join(format!("nostromo-remove-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = dir.join(".credentials.json");
+        std::fs::write(
+            &creds,
+            r#"{"claudeAiOauth":{"accessToken":"at-x","refreshToken":"rt-x","expiresAt":0}}"#,
+        )
+        .unwrap();
+        let mut state = crate::state::AppState::for_test();
+        std::sync::Arc::get_mut(&mut state.inner)
+            .expect("fresh test state")
+            .usage_config
+            .credential_path = Some(creds.to_string_lossy().into());
+        {
+            let mut v = state.usage_vault.lock().await;
+            v.accounts.insert(
+                "x".into(),
+                VaultEntry {
+                    account_key: "x".into(),
+                    raw_oauth: serde_json::json!({"accessToken": "old", "refreshToken": "rt-x"}),
+                    ..VaultEntry::default()
+                },
+            );
+        }
+        state
+            .usage
+            .store(std::sync::Arc::new(vec![mk_usage("x", false)]));
+        assert_eq!(
+            remove_account(&state, "x").await,
+            Err(RemoveRefused::Active)
+        );
+        assert!(state.usage_vault.lock().await.accounts.contains_key("x"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ---- 429 backoff: a local fake of api/oauth/usage that counts requests ----------------

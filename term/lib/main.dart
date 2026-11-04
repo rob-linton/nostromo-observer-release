@@ -2307,6 +2307,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
           onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
           onSwapAccount: (k) => _broker?.swapAccount(k),
           onSetAccountEnabled: (k, e) => _broker?.setAccountAutoEnabled(k, e),
+          onRemoveAccount: (k) => _broker?.removeAccount(k),
           onSetWorkerVisible: (id, v) => _broker?.setPaneVisible(id, v),
           onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
           onConfigureSlots: _openFleetSlots,
@@ -2644,6 +2645,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                     onSwapAccount: (k) => _broker?.swapAccount(k),
                                     onSetAccountEnabled: (k, e) =>
                                         _broker?.setAccountAutoEnabled(k, e),
+                                    onRemoveAccount: (k) => _broker?.removeAccount(k),
                                     onSetWorkerVisible: (id, v) =>
                                         _broker?.setPaneVisible(id, v),
                                     onSpawnSlot: (cwd) =>
@@ -2668,6 +2670,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                 onSwapAccount: (k) => _broker?.swapAccount(k),
                                 onSetAccountEnabled: (k, e) =>
                                     _broker?.setAccountAutoEnabled(k, e),
+                                onRemoveAccount: (k) => _broker?.removeAccount(k),
                                 onSetWorkerVisible: (id, v) =>
                                     _broker?.setPaneVisible(id, v),
                                 onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),

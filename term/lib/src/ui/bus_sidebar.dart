@@ -342,6 +342,10 @@ class BusSidebar extends StatefulWidget {
   /// Toggle an account's auto-swap eligibility: `(accountKey, enabled)`.
   final void Function(String accountKey, bool enabled)? onSetAccountEnabled;
 
+  /// Controller-only: forget an inactive account (the ✕ on its row, confirmed
+  /// by a second tap). The broker refuses the active account.
+  final void Function(String accountKey)? onRemoveAccount;
+
   /// B5: hide/show a worker's window: `(paneId, visible)`. Controller-only.
   final void Function(String paneId, bool visible)? onSetWorkerVisible;
 
@@ -365,6 +369,7 @@ class BusSidebar extends StatefulWidget {
       this.onSetAutoSwap,
       this.onSwapAccount,
       this.onSetAccountEnabled,
+      this.onRemoveAccount,
       this.onSetWorkerVisible,
       this.onSpawnSlot,
       this.onConfigureSlots,
@@ -385,6 +390,10 @@ class _BusSidebarState extends State<BusSidebar>
   // The ACCOUNTS list scrolls inside a capped box; the scrollbar needs the
   // same controller as the scroll view to show its thumb.
   final ScrollController _accountsScroll = ScrollController();
+  // REMOVE is two taps: the first arms one account's ✕ (it turns into a red
+  // REMOVE?), the second sends it. The arm lapses after a few seconds.
+  String? _removeArmed;
+  Timer? _removeArmTimer;
 
   @override
   void initState() {
@@ -461,6 +470,7 @@ class _BusSidebarState extends State<BusSidebar>
     widget.model.removeListener(_onModel);
     _slowRefresh?.cancel();
     _accountsScroll.dispose();
+    _removeArmTimer?.cancel();
     _type.dispose();
     _boot.dispose();
     super.dispose();
@@ -719,6 +729,9 @@ class _BusSidebarState extends State<BusSidebar>
                 child: _line(a.label,
                     color: a.isActive ? _bright : _base, size: 11)),
               _stateChip(a),
+              // Never on the active account: that is the live login.
+              if (!a.isActive && widget.onRemoveAccount != null)
+                _removeButton(a),
             ],
           ),
           // Buttons on their own line, right-justified, between the email and
@@ -738,6 +751,42 @@ class _BusSidebarState extends State<BusSidebar>
           _usageBar('5h', a.fiveHour),
           _usageBar('7d', a.sevenDay),
         ],
+      ),
+    );
+  }
+
+  /// The ✕ that forgets an account. First tap arms it (a red REMOVE? for
+  /// [_removeArmWindow]); a second tap while armed sends the removal.
+  static const Duration _removeArmWindow = Duration(seconds: 4);
+
+  Widget _removeButton(AccountUsage a) {
+    final armed = _removeArmed == a.accountKey;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        key: ValueKey('remove-${a.accountKey}'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          _removeArmTimer?.cancel();
+          if (armed) {
+            setState(() => _removeArmed = null);
+            widget.onRemoveAccount?.call(a.accountKey);
+            return;
+          }
+          setState(() => _removeArmed = a.accountKey);
+          _removeArmTimer = Timer(_removeArmWindow, () {
+            if (mounted) setState(() => _removeArmed = null);
+          });
+        },
+        child: Container(
+          margin: const EdgeInsets.only(left: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          decoration: armed
+              ? BoxDecoration(border: Border.all(color: _red, width: 1))
+              : null,
+          child: Text(armed ? 'REMOVE?' : '✕',
+              style: _style(color: armed ? _red : _dim, size: armed ? 9 : 11)),
+        ),
       ),
     );
   }
