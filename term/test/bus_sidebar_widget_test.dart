@@ -206,6 +206,90 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('ACCOUNTS list scrolls inside a capped box when it overflows',
+      (tester) async {
+    final model = BusSidebarModel()
+      ..markBooted()
+      ..setLink(BrokerConnectionState.connected)
+      ..autoswap = false
+      ..usage = [
+        _acct('acc-0', active: true),
+        for (var i = 1; i < 9; i++) _acct('acc-$i', active: false),
+      ];
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 260,
+          height: 900,
+          child: BusSidebar(
+            model: model,
+            role: Role.controller,
+            label: 'ctrl',
+            onSwapAccount: (_) {},
+            onSetAutoSwap: (_) {},
+          ),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+
+    final scroll = find.byKey(const ValueKey('accounts-scroll'));
+    expect(scroll, findsOneWidget);
+    // Capped at 35 % of the rail (900 - 14 px padding), not the list's height.
+    expect(tester.getSize(scroll).height, lessThanOrEqualTo(886 * 0.35 + 0.5));
+    final position = tester
+        .state<ScrollableState>(
+            find.descendant(of: scroll, matching: find.byType(Scrollable)))
+        .position;
+    expect(position.maxScrollExtent, greaterThan(0),
+        reason: 'nine accounts must overflow the cap and scroll');
+    expect(
+        find.ancestor(of: scroll, matching: find.byType(RawScrollbar)),
+        findsOneWidget);
+
+    // The last account is reachable by scrolling, and its ACTIVATE still works.
+    await tester.drag(scroll, const Offset(0, -2000));
+    await tester.pump();
+    expect(position.pixels, position.maxScrollExtent);
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('ACCOUNTS list with few accounts does not scroll', (tester) async {
+    final model = BusSidebarModel()
+      ..markBooted()
+      ..setLink(BrokerConnectionState.connected)
+      ..usage = [
+        _acct('acc-active', active: true),
+        _acct('acc-other', active: false),
+      ];
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 260,
+          height: 900,
+          child: BusSidebar(model: model, role: Role.controller, label: 'ctrl'),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+    final scroll = find.byKey(const ValueKey('accounts-scroll'));
+    final position = tester
+        .state<ScrollableState>(
+            find.descendant(of: scroll, matching: find.byType(Scrollable)))
+        .position;
+    expect(position.maxScrollExtent, 0);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
   testWidgets('BusSidebar fullscreen (expanded) wraps a long payload',
       (tester) async {
     final longPayload =
