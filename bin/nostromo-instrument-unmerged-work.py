@@ -286,20 +286,55 @@ def _derive_worker_clones(repo_dir, timeout):
     return out
 
 
+_REST = None              # lib.RestGuard for this run (cache + budget); created on first use
+_REST_UNREAD: set = set()  # (clone tag, branch) whose merged-PR check the guard refused
+_MERGED_HEAD_NEG_TTL_S = 3600   # "not a merged PR head" can change when the PR merges: re-ask hourly
+
+
+def _rest():
+    global _REST
+    if _REST is None:
+        _REST = lib.RestGuard()
+    return _REST
+
+
+def _rest_flush() -> None:
+    """Persist this run's cache entries and print the guard's tally (called before each emit)."""
+    if _REST is not None:
+        _REST.save()
+        print(f"    {_REST.note()}" + (f" — {len(_REST_UNREAD)} unpushed finding(s) kept UNCHECKED"
+                                       " against merged PR heads" if _REST_UNREAD else ""))
+
+
 def _tip_is_merged_pr_head(clone, branch: str, timeout: int) -> bool:
     """True when local `branch`'s tip commit is the head of a MERGED PR of the clone's GitHub repo
-    (`gh api repos/{owner}/{repo}/commits/<sha>/pulls`, REST). Any failure answers False."""
+    (`gh api repos/{owner}/{repo}/commits/<sha>/pulls`, REST). Any failure answers False.
+
+    Backlog floor-instruments-burn-github-rest-quota (2026-11-04): the answer is cached by tip sha
+    (a merged head stays merged; a "no" is re-asked after an hour), and the call goes through the
+    run's RestGuard. A refused call answers False, keeping the finding, and is recorded in
+    _REST_UNREAD so the finding says it was not checked."""
     rc, tip, _ = lib.run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}"],
                          cwd=clone, timeout=timeout)
     tip = (tip or "").strip().lower()
     if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", tip):
         return False
+    g = _rest()
+    key = f"mergedhead:{tip}"
+    hit = g.get(key)
+    if isinstance(hit, bool):
+        return hit
+    if not g.allow():
+        _REST_UNREAD.add((os.path.basename(str(clone).rstrip("/")), branch))
+        return False
     ok, pulls, _note = _gh_json(["gh", "api", f"repos/{{owner}}/{{repo}}/commits/{tip}/pulls"],
                                 cwd=clone, timeout=timeout)
     if not ok or not isinstance(pulls, list):
         return False
-    return any(isinstance(p, dict) and p.get("merged_at")
-               and str((p.get("head") or {}).get("sha") or "").lower() == tip for p in pulls)
+    merged = any(isinstance(p, dict) and p.get("merged_at")
+                 and str((p.get("head") or {}).get("sha") or "").lower() == tip for p in pulls)
+    g.put(key, merged, ttl_s=None if merged else _MERGED_HEAD_NEG_TTL_S)
+    return merged
 
 
 def _unpushed_findings(clone_paths, include, stale_min, timeout):
@@ -356,7 +391,9 @@ def _unpushed_findings(clone_paths, include, stale_min, timeout):
                 "age_min": int(age) if age is not None else None,
                 "detail": (f"{tag}: {n if n >= 0 else '?'} commit(s) on no origin ref"
                            + ("" if upstream else ", branch has no upstream")
-                           + (f", last commit {int(age)} min ago" if age is not None else ""))})
+                           + (f", last commit {int(age)} min ago" if age is not None else "")
+                           + (", merged-PR check skipped by the REST guard (UNCHECKED)"
+                              if (tag, name) in _REST_UNREAD else ""))})
     return findings, examined, notes
 
 
@@ -608,6 +645,7 @@ def main() -> None:
                     ),
                 }
             )
+        _rest_flush()
         lib.emit(
             ident=IDENT,
             slug=SLUG,
@@ -795,6 +833,7 @@ def main() -> None:
     if landed:
         inputs.append("landed_on_main=" + ",".join(sorted(landed))[:600])
 
+    _rest_flush()
     lib.emit(
         ident=IDENT,
         slug=SLUG,

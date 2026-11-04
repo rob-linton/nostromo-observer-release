@@ -50,7 +50,12 @@ def commit_file(repo, path, text, msg):
 GH = r'''#!/usr/bin/env python3
 import os, sys
 a = sys.argv[1:]
-if a[:1] == ["api"] and "/commits/" in a[1]:
+if os.environ.get("I2_GH_LOG"):
+    with open(os.environ["I2_GH_LOG"], "a") as fh:
+        fh.write(" ".join(a) + "\n")
+if a[:2] == ["api", "rate_limit"]:
+    print('{"resources": {"core": {"remaining": %d}}}' % int(os.environ.get("I2_FAKE_CORE", "5000")))
+elif a[:1] == ["api"] and "/commits/" in a[1]:
     sha = a[1].split("/commits/")[1].split("/")[0]
     merged = os.environ.get("I2_FAKE_MERGED_HEADS", "").split()
     print('[{"number": 130, "merged_at": "2026-11-01T02:32:15Z", "head": {"sha": "%s"}}]' % sha
@@ -76,7 +81,11 @@ OPEN_PRS = [
 ]
 
 
+_RUNS = [0]
+
+
 def run(tmp, include, prefix=None, open_prs=None, extra_env=None):
+    _RUNS[0] += 1
     ctl = tmp / "ctl"
     (ctl / "reports" / "orchestrator").mkdir(parents=True, exist_ok=True)
     cfg = {"execution_repo_dir": str(tmp / "exec")}
@@ -87,7 +96,9 @@ def run(tmp, include, prefix=None, open_prs=None, extra_env=None):
     (ctl / "reports" / "orchestrator" / "floor-config.json").write_text(json.dumps(cfg))
     env = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ.get('PATH', '')}",
                NOSTROMO_REPO_ROOT=str(ctl), NOSTROMO_REPORTS_DIR=str(ctl / "reports" / "orchestrator"),
-               NOSTROMO_INSTRUMENTS_DIR=str(tmp / "inst"), I2_FAKE_OPEN=json.dumps(open_prs or []))
+               NOSTROMO_INSTRUMENTS_DIR=str(tmp / "inst"), I2_FAKE_OPEN=json.dumps(open_prs or []),
+               # each run gets its own REST cache unless a case shares one on purpose
+               NOSTROMO_FLOOR_REST_CACHE=str(tmp / f"restcache-{_RUNS[0]}.json"))
     env.pop("NOSTROMO_I2_NO_FETCH", None)
     env.update(extra_env or {})
     r = subprocess.run([sys.executable, str(I2)], capture_output=True, text=True, env=env)
@@ -247,6 +258,35 @@ with tempfile.TemporaryDirectory() as d:
     rc9b, out9b, rep9b = run(tmp, r"^(?:prd-|PR/g[01]\d\d[a-z]?-)", open_prs=[])
     check("M9 RED2: with no merged PR at that tip the same branch IS reported",
           "PR/prd-squash-merged" in rep9b)
+
+    # --- REST cache + guard (backlog floor-instruments-burn-github-rest-quota, 2026-11-04) --------
+    _inc = r"^(?:prd-|PR/g[01]\d\d[a-z]?-)"
+    _shared = str(tmp / "restcache-shared.json")
+    _log1, _log2 = tmp / "gh1.log", tmp / "gh2.log"
+    run(tmp, _inc, open_prs=[], extra_env={"I2_FAKE_MERGED_HEADS": _mtip, "NOSTROMO_FLOOR_REST_CACHE": _shared,
+                                          "I2_GH_LOG": str(_log1)})
+    _rcC, _outC, repC = run(tmp, _inc, open_prs=[], extra_env={"NOSTROMO_FLOOR_REST_CACHE": _shared,
+                                                               "I2_GH_LOG": str(_log2)})
+    _q1 = [l for l in _log1.read_text().splitlines() if f"/commits/{_mtip}/pulls" in l]
+    _q2 = [l for l in _log2.read_text().splitlines() if f"/commits/{_mtip}/pulls" in l]
+    check("REST-CACHE the first run asks GitHub about the merged tip", len(_q1) >= 1)
+    check("REST-CACHE the next run answers from the cache: no call for that tip", len(_q2) == 0)
+    check("REST-CACHE ...and still treats the merged tip as landed", "PR/prd-squash-merged" not in repC)
+    check("REST-CACHE the run prints its REST tally", "REST guard:" in _outC)
+
+    def _unp_detail(branch):
+        doc = json.loads((tmp / "inst" / "unmerged-work.json").read_text())
+        return " ".join(str(f.get("detail")) for f in doc.get("findings", []) if f.get("branch") == branch)
+
+    _rcB, _outB, repB = run(tmp, _inc, open_prs=[], extra_env={"I2_FAKE_MERGED_HEADS": _mtip,
+                                                               "NOSTROMO_FLOOR_REST_BUDGET": "0"})
+    check("REST-GUARD a spent budget keeps the finding (never a silent pass)", "PR/prd-squash-merged" in repB)
+    check("REST-GUARD ...and the finding says it was UNCHECKED", "UNCHECKED" in _unp_detail("PR/prd-squash-merged"))
+    _rcQ, _outQ, repQ = run(tmp, _inc, open_prs=[], extra_env={"I2_FAKE_MERGED_HEADS": _mtip,
+                                                               "I2_FAKE_CORE": "100"})
+    check("REST-GUARD core quota under the reserve keeps the finding UNCHECKED",
+          "PR/prd-squash-merged" in repQ and "UNCHECKED" in _unp_detail("PR/prd-squash-merged"))
+    check("REST-GUARD the tally names the reserve", "reserve 1500" in _outQ)
 
 print()
 if FAILS:
