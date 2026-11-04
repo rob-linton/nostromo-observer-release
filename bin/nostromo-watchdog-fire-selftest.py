@@ -118,7 +118,8 @@ with tempfile.TemporaryDirectory() as td:
     (rep / "watchdog-logscan-state.json").write_text(json.dumps({"last_scan_date": "2000-01-01"}))
     log = rep / "memwatch.jsonl"
     env = dict(os.environ, OBSERVER_TERM_BROKER_URL=f"http://127.0.0.1:{port}",
-               NOSTROMO_REPORTS_DIR=str(rep), MEMWATCH_LOG=str(log))
+               NOSTROMO_REPORTS_DIR=str(rep), MEMWATCH_LOG=str(log),
+               NOSTROMO_TRANSCRIPTS_DIR=str(rep / "no-transcripts"), NOSTROMO_KPI_NO_GH="1")
     p = subprocess.run([sys.executable, str(SUT)], env=env, capture_output=True, text=True, timeout=120)
     out = p.stdout
     check("L DOWN broker -> exit 3", p.returncode == 3, f"rc={p.returncode} out={out!r} err={p.stderr!r}")
@@ -130,6 +131,8 @@ with tempfile.TemporaryDirectory() as td:
     check("L daily gate read from NOSTROMO_REPORTS_DIR: due for logscan only",
           "daily: due for logscan " in out, out)
     check("L plan line present on a due fire", "plan: " in out and "--check rc=" in out, out)
+    check("L a due fire writes the token advice and prints one line",
+          "tokens: token advice: 0 item(s)" in out and list(rep.glob("token-advice-*.md")), out)
     p2 = subprocess.run([sys.executable, str(SUT), "--broker-only"], env=env, capture_output=True,
                         text=True, timeout=120)
     n2 = len(log.read_text().splitlines()) if log.exists() else 0

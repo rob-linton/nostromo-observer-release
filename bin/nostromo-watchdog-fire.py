@@ -203,6 +203,9 @@ def main(argv):
     if due:
         rc, out, err = run([sys.executable, str(REPO / "bin" / "nostromo-plan-state.py"), "--check"])
         print(f"plan: {first_line(out or err)} (--check rc={rc}; 3 = FROZEN)")
+        # Token advice for every project the fleet runs (watchdog-daily.md PART 5 relays it).
+        rc, out, err = run([sys.executable, str(REPO / "bin" / "nostromo-token-kpi.py"), "advise", "--write"], timeout=300)
+        print(f"tokens: {first_line(out or err)} (rc={rc})")
     print(text)  # last: a non-OK table can be long
     return 3 if act else 0
 

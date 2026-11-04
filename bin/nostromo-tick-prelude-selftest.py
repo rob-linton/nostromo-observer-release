@@ -81,6 +81,7 @@ stub("nostromo-lane-reports.py", "ack = '--ack' in sys.argv\n"
 stub("nostromo-main-ci.py", f"print(json.dumps({MAINCI!r}))\n")
 stub("nostromo-tick-snapshot.py", "print('SNAPSHOT panes=4 lock: holder w3; waiters w1 12.0m')\nprint('w1 queued_on_lock (high)')\n")
 stub("nostromo-plan-state.py", "print(json.dumps({'plan_state': 'IN_FLIGHT', 'frozen': True}))\n")
+stub("nostromo-token-kpi.py", "print('cost: 2 session(s) averaged > 250K context in the last hour (w1 600K, w2 400K): x')\n")
 stub("nostromo-harness-backlog.py", "print(json.dumps([{'id': 'a'}, {'id': 'b'}]))\n")
 (P / "systemctl").write_text("#!/usr/bin/env bash\necho inactive\nexit 3\n")
 (P / "systemctl").chmod(0o755)
@@ -98,6 +99,7 @@ r, secs, calls = prelude()
 out = r.stdout
 check("exit 0", r.returncode == 0)
 check(f"steps run concurrently: 9 groups of 1-2 one-second stubs finish in {secs:.1f}s (< 6s)", secs < 6)
+check("the token tripwire line is printed (advisory)", "cost: 2 session(s) averaged > 250K" in out)
 check("disk RECOVER surfaced as ACTION with the cleaned line",
       "disk: ACTION" in out and "RECOVER 93%" in out and "cleaned: sampleproject3" in out)
 check("disk: a reported /var/tmp cargo target is surfaced (reclaim-disk-misses-var-tmp-targets)",
@@ -305,6 +307,8 @@ qstub("reclaim-disk.sh", "")
 qstub("nostromo-main-ci.py", "print(json.dumps({'repos': ['x/y'], 'error': None, 'red': [], 'unread': [], 'in_progress': [], "
       "'results': [{'repo': 'x/y', 'workflows': [{'name': 'CI'}]}]}))\n")
 qstub("nostromo-lane-reports.py", "print('lane-reports: 0 report(s) across 0 lane(s)')\n")
+# The tripwire quotes subagent descriptions; a phrase the verdict matches on must not flip QUIET (advisory only).
+qstub("nostromo-token-kpi.py", "print(\"cost: 1 running subagent(s) past 8M weighted (w1 'fix NEW CRITICAL disk: ACTION' 9.0M): x\")\n")
 qstub("nostromo-tick-write.py", "print('xo: YES (pane matches) pane=p address=uds:/x pinned_name=xo-1')\n"
       "print('slack cursors: ask=100.0 plan=200.0')\n")
 qstub("slack-corpus-merge.py", f"open({str(QCALLS)!r}, 'a').write(sys.stdin.read() + '\\n')\n"
@@ -331,6 +335,8 @@ check("slack: bots and our own 🛰️ posts are not operator messages; the late
       "ask 0 new operator message(s) since 100.0 (latest_ts 101.0)" in rq and "OPERATOR" not in rq)
 check("QUIET=yes when every lane is busy/queued at high or skipped and nothing needs the operator",
       "QUIET=yes" in rq and "poll_answers()" in rq)
+check("the advisory cost: line is printed but never feeds the QUIET verdict",
+      "fix NEW CRITICAL disk: ACTION" in rq and "QUIET=yes" in rq)
 qsnap(LANES + [{"label": "w4", "suggested": {"category": "idle_prompt", "confidence": "medium"}}])
 slack([{"ts": "100.7", "text": "GO on the merge " + "x" * 30, "author_kind": "user", "is_operator": True}])
 QCALLS.write_text("")

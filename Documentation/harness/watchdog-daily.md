@@ -1,11 +1,11 @@
-# NOSTROMO watchdog: the daily run (PART 3 and PART 4)
+# NOSTROMO watchdog: the daily run (PART 3, PART 4 and PART 5)
 
 `/nostromo-watchdog` (`.claude/commands/nostromo-watchdog.md`) reads this file only on a fire whose
 `bin/nostromo-watchdog-fire.py` line says `daily: due ...`, and reads just the VERIFY steps on a fire whose
 `relay:` line says `pending`. Everything below moved here verbatim from that command on 2026-11-03, so the
 hourly fire no longer carries it; the command's own rules (you run inside the controller, one bounce per
 fire, the authorized actions) still apply. A fire that reads this file runs PART 3, then PART 4, then
-reports one line for each.
+PART 5, and reports one line for each.
 
 `REPO="$(git rev-parse --show-toplevel)"` · `TOK=$(cat "${OBSERVER_TERM_DIR:-$HOME/.observer-term}/token")` · `BROKER="${OBSERVER_TERM_BROKER_URL:-http://127.0.0.1:8910}"`
 
@@ -509,6 +509,20 @@ worker-repo commit); `actioned_signatures` dedup means the same advice is never
 relayed twice; a threshold of 25+ keeps one-off noise out.
 
 ---
+
+## PART 5 — Relay the token advice
+
+`bin/nostromo-watchdog-fire.py` already wrote it on this fire: its `tokens:` line names
+`reports/orchestrator/token-advice-<date>.md` (from `bin/nostromo-token-kpi.py advise`, every project the fleet
+ran in the last 24 h). Read that file.
+
+- **A project other than this harness:** put its top three items, one line each, into the next nudge of one
+  lane working on it, as advice for the project's own skills, scripts and briefs. The lane decides and lands
+  any change through its own gates. Skip an item you relayed for the same project in the last three days.
+- **This harness:** file each item that is not already open with
+  `python3 bin/nostromo-harness-backlog.py add --id tokens-<slug> --severity minor --source token-advice
+  --title '<item>' --evidence <advice file>`. Never edit the harness here; `/harness-review` lands it.
+- Report one line: `tokens: <n> item(s); relayed to <lanes>; <k> filed`. Never `AskUserQuestion`.
 
 ## Authorized state-changing actions (daily)
 

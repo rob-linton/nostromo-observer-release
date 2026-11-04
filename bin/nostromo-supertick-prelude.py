@@ -69,7 +69,7 @@ QUIET_STATE_MAX_MIN = 30
 LANE_REPORT_CAP = 12000
 FLOOR_PREFIX = re.compile(r"reports=\S+ <- [^:]*:: ")   # the gate lines' repeated reports-dir preamble
 TIMEOUTS = {"floor": 480, "snapshot": 120, "loop": 120, "usage": 120, "backlog": 30, "lanes": 120,
-            "operator": 120, "plan": 30, "cost": 30, "prs": 60}
+            "operator": 120, "plan": 30, "cost": 30, "prs": 60, "tokens": 240}
 
 
 def now():
@@ -295,6 +295,7 @@ def steps(since_iso, repo, diagnose):
         "operator": [[PY, str(b / "nostromo-operator-prompts.py"), "--hours", "72", "--json"]],
         "plan": [[PY, str(b / "nostromo-plan-state.py"), "--json"]],
         "cost": [[PY, str(b / "nostromo-adversarial-cost.py"), "report"]],
+        "tokens": [[PY, str(b / "nostromo-token-kpi.py"), "kpi"]],
     }
     if repo:
         utc = when(since_iso).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -465,6 +466,11 @@ def render(cur, groups, J, snap, usage, floor, loop, ld, mp_text, cfg):
         L += [f"  {ln[:200]}" for ln in bad[-5:]]
     except OSError:
         L.append(f"broker.log: UNREAD ({bl})")
+    tk = (groups.get("tokens") or {}).get("results") or []
+    if tk:
+        L.append("TOKENS per project, 24 h (nostromo-token-kpi.py kpi; the KPI is weighted cost per merged PR)")
+        L += (["  " + x[:300] for x in (tk[-1].get("out") or "").strip().splitlines()[:8]] if tk[-1].get("rc") == 0
+              else [f"  UNREAD (rc {tk[-1].get('rc')})"])
     L.append("DIGEST LINES (from the tools; never from memory)")
     sh = cur.get("operator_shapes") or {}
     L.append(f"  INTENT input: OPERATOR_MSGS={cur['operator_count']} in 72 h ("

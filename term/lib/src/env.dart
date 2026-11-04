@@ -29,6 +29,8 @@ library;
 
 import 'dart:io';
 
+import 'cost_levers.dart';
+
 Map<String, String> buildEnvAllowlist({
   required String paneId,
   required bool isController,
@@ -74,6 +76,8 @@ Map<String, String> buildEnvAllowlist({
       out[entry.key] = entry.value;
     }
   }
+  // Token cost: every session compacts at a lower ceiling (cost_levers.dart).
+  out.addAll(compactEnv(source));
   if (isController && brokerToken != null && brokerToken.isNotEmpty) {
     out['OBSERVER_TERM_TOKEN'] = brokerToken;
   }

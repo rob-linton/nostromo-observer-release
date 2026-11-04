@@ -64,6 +64,16 @@ final String _brokerBaseUrl =
 String _controllerCwd() =>
     Platform.environment['OBSERVER_REPO_ROOT'] ?? Directory.current.path;
 
+/// The harness checkout a crew session's cost levers point at (its bin/ scripts),
+/// or null when it cannot be found: the session then launches without them
+/// rather than with broken paths. Only OBSERVER_REPO_ROOT counts here; a worker
+/// window's own cwd is its lane's clone.
+String? _harnessRootForCrew() {
+  final root = Platform.environment['OBSERVER_REPO_ROOT'];
+  if (root == null || root.isEmpty) return null;
+  return File('$root/bin/nostromo-slice').existsSync() ? root : null;
+}
+
 /// A4 (NOSTROMO v3): when `OBSERVER_TERM_AUTOSTART` is truthy, the first window
 /// boots straight into a controller pane instead of the launch screen — no
 /// Spawn-controller / pick-dir / Spawn-worker dance. Any truthy value means
@@ -1187,6 +1197,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       partial: _windowVisible, // D2: token-streaming only for the visible worker
       effort: effortLevel ?? '', // '' → no --effort flag
       model: inheritedModel,
+      harnessRoot: _harnessRootForCrew(),
     );
     _headless = hw;
     final ok = await hw.start(
@@ -1256,7 +1267,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // OBSERVER_TERM_EFFORT level, default xhigh) from the first token, with
         // no session-mode effort injected afterwards. No level configured → no
         // flag (session/account default).
-        arguments: ptyClaudeArgs(effort: effortLevel, model: inheritedModel),
+        arguments: ptyClaudeArgs(
+          effort: effortLevel,
+          model: inheritedModel,
+          harnessRoot:
+              widget.role == Role.controller ? null : _harnessRootForCrew(),
+          env: Platform.environment,
+        ),
         workingDirectory: widget.cwd,
         environment: buildEnvAllowlist(
           paneId: paneId,
