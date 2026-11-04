@@ -780,6 +780,15 @@ class BrokerClient {
     );
   }
 
+  /// Controller-only: forget an inactive account (the ACCOUNTS panel's REMOVE).
+  /// The broker refuses the active account and rebroadcasts the usage feed.
+  void removeAccount(String accountKey) {
+    _trySendJson(
+      jsonEncode({'type': 'remove_account', 'account_key': accountKey}),
+      'remove_account',
+    );
+  }
+
   /// Reply to a `QueryGeometry` with this window's native geometry. `nativeGeom`
   /// is the map returned by the `getGeometry` window-channel method (camelCase);
   /// this translates it to the broker's snake_case wire shape.

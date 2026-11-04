@@ -290,6 +290,61 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('REMOVE needs a second tap, lapses, and is never on the active account',
+      (tester) async {
+    final removed = <String>[];
+    final model = BusSidebarModel()
+      ..markBooted()
+      ..setLink(BrokerConnectionState.connected)
+      ..usage = [
+        _acct('acc-active', active: true),
+        _acct('acc-other', active: false),
+        _acct('acc-dead', active: false, state: 'needs_login'),
+      ];
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 260,
+          height: 900,
+          child: BusSidebar(
+            model: model,
+            role: Role.controller,
+            label: 'ctrl',
+            onRemoveAccount: removed.add,
+          ),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+
+    // The live login has no ✕; a dead (needs_login) account does.
+    expect(find.byKey(const ValueKey('remove-acc-active')), findsNothing);
+    expect(find.byKey(const ValueKey('remove-acc-dead')), findsOneWidget);
+
+    final other = find.byKey(const ValueKey('remove-acc-other'));
+    await tester.tap(other);
+    await tester.pump();
+    expect(removed, isEmpty, reason: 'one tap only arms it');
+    expect(find.text('REMOVE?'), findsOneWidget);
+
+    // The arm lapses: a tap after the window arms again rather than removing.
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.text('REMOVE?'), findsNothing);
+    await tester.tap(other);
+    await tester.pump();
+    expect(removed, isEmpty);
+
+    await tester.tap(other);
+    await tester.pump();
+    expect(removed, ['acc-other']);
+    expect(find.text('REMOVE?'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
   testWidgets('BusSidebar fullscreen (expanded) wraps a long payload',
       (tester) async {
     final longPayload =
