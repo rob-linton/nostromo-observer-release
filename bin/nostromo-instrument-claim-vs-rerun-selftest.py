@@ -889,11 +889,90 @@ if hasattr(m, "_fetch_prs_rest"):
         _c = {"rollup_unknown": True, "repo": "o/r", "number": 2, "head_sha": "2abc",
               "phrases": ["74 passed"], "phrase": "74 passed"}
         _saved_fx = _os.environ.pop("NOSTROMO_I7_PR_JSON", None)
+        import tempfile as _tf
+        _rc_dir = pathlib.Path(_tf.mkdtemp(prefix="cvr-restcache-"))
+        _saved_rest = m._REST
+        def _fresh_guard(**kw):
+            # A hermetic guard per case: its own cache file, no `gh api rate_limit` read.
+            kw.setdefault("cache_path", _rc_dir / f"c{len(list(_rc_dir.iterdir()))}.json")
+            kw.setdefault("quota_reader", lambda: None)
+            m._REST = m.lib.RestGuard(**kw)
+            return m._REST
+        _fresh_guard()
         check("C2-REST-CI a rustfmt-only CI does NOT corroborate a test claim", m._late_ci_ok(_c), False)
         _ci["check-runs"]["check_runs"].append({"name": "cargo test (backend)", "conclusion": "success"})
+        _fresh_guard()
         check("C2-REST-CI a green test check run DOES corroborate it", m._late_ci_ok(_c), True)
+        _fresh_guard()
         m._gh_api_json = lambda path, timeout=60: (None, "gh api exited 1: rate limited")
         check("C2-REST-CI unreadable CI is not corroboration (None, fail closed)", m._late_ci_ok(_c), None)
+
+        # REST-CACHE / REST-GUARD (backlog floor-instruments-burn-github-rest-quota, 2026-11-04): the
+        # floor re-read every look-back PR's CI on every run (~770 REST calls a run). Pin the cache
+        # (a settled rollup is read once, then never again) and the guard (refused calls are UNREAD).
+        _ci_calls = []
+        def _ci_fake(path, timeout=60):
+            _ci_calls.append(path)
+            return _ci["check-runs" if "check-runs" in path else "status"], None
+        m._gh_api_json = _ci_fake
+        _g1 = _fresh_guard()
+        _c3 = dict(_c, head_sha="3abc")
+        check("REST-CACHE first read of a settled rollup corroborates", m._late_ci_ok(_c3), True)
+        check("REST-CACHE first read costs the two CI calls", len(_ci_calls), 2)
+        check("REST-CACHE a repeat read in the same run costs NO call", (m._late_ci_ok(_c3), len(_ci_calls)), (True, 2))
+        _g1.save()
+        _g2 = _fresh_guard(cache_path=_g1.cache_path)
+        check("REST-CACHE the next run reads the cache file, not the network",
+              (m._late_ci_ok(_c3), len(_ci_calls), _g2.hits), (True, 2, 1))
+        # The cached rollup is re-judged per claim kind: a claim kind the CI did not run stays uncorroborated.
+        check("REST-CACHE a cached rollup is still judged per claim kind",
+              m._late_ci_ok(dict(_c3, phrases=["clippy clean"], phrase="clippy clean")),
+              m._ci_corroborated(_g2.get("ci:o/r:3abc"), m._claim_kind("clippy clean")))
+        # An unread rollup is never cached: a later run reads it again.
+        _fresh_guard()
+        m._gh_api_json = lambda path, timeout=60: (None, "gh api exited 1: rate limited")
+        m._late_ci_ok(dict(_c, head_sha="4abc"))
+        check("REST-CACHE an unread rollup is not cached", m._REST.get("ci:o/r:4abc"), None)
+        # A rollup with a check still running is not cached (its verdict can still change).
+        m._gh_api_json = lambda path, timeout=60: (
+            {"check_runs": [{"name": "cargo test", "status": "in_progress", "conclusion": None}]}
+            if "check-runs" in path else {"statuses": []}, None)
+        _fresh_guard()
+        m._late_ci_ok(dict(_c, head_sha="5abc"))
+        check("REST-CACHE a rollup with a check still running is not cached", m._REST.get("ci:o/r:5abc"), None)
+        m._gh_api_json = _real   # the real wrapper, so the guard sits in front of the (stubbed) subprocess
+        _saved_sp = m.subprocess.run
+        _sp_calls = []
+        def _sp_fake(argv, **kw):
+            _sp_calls.append(argv)
+            raise AssertionError("the REST guard let a call through")
+        m.subprocess.run = _sp_fake
+        try:
+            _gb = _fresh_guard(budget=0)
+            _c6 = dict(_c, head_sha="6abc")
+            check("REST-GUARD a spent per-run budget makes no call and is UNREAD (None)",
+                  (m._late_ci_ok(_c6), len(_sp_calls)), (None, 0))
+            check("REST-GUARD the refused claim is marked CI-unread", _c6.get("_ci_unread"), m.REST_SKIPPED)
+            check("REST-GUARD the refusal is counted with its reason",
+                  (_gb.skipped >= 1, any("budget" in k for k in _gb.skip_reasons)), (True, True))
+            _gq = _fresh_guard(reserve=1500, quota_reader=lambda: 1200)
+            check("REST-GUARD core quota under the reserve makes no call",
+                  (m._late_ci_ok(dict(_c, head_sha="7abc")), len(_sp_calls)), (None, 0))
+            check("REST-GUARD the note names the quota reason",
+                  "reserve 1500" in _gq.note(), True)
+        finally:
+            m.subprocess.run = _saved_sp
+        _ga = m.lib.RestGuard(budget=2, reserve=100, cache_path=_rc_dir / "a.json", quota_reader=lambda: 103)
+        check("REST-GUARD allow() counts calls against the quota left above the reserve",
+              [_ga.allow(), _ga.allow(), _ga.allow()], [True, True, False])
+        _ge = m.lib.RestGuard(cache_path=_rc_dir / "e.json", quota_reader=lambda: None)
+        _ge.put("k-exp", 1, ttl_s=-1)
+        _ge.put("k-keep", 2)
+        _ge.save()
+        _ge2 = m.lib.RestGuard(cache_path=_rc_dir / "e.json", quota_reader=lambda: None)
+        check("REST-CACHE an expired entry is not returned and a kept one survives save()",
+              (_ge2.get("k-exp"), _ge2.get("k-keep")), (None, 2))
+        m._REST = _saved_rest
         if _saved_fx is not None:
             _os.environ["NOSTROMO_I7_PR_JSON"] = _saved_fx
     finally:

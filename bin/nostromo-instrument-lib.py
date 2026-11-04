@@ -484,6 +484,126 @@ def read_jsonl_counted(path: pathlib.Path, objects_only: bool = False) -> tuple:
         return None, []
 
 
+class RestGuard:
+    """Per-run guard for an instrument's GitHub REST calls: a persistent cache plus a call budget.
+
+    Backlog floor-instruments-burn-github-rest-quota (2026-11-04): the /tick floor re-read the CI of
+    every merged look-back PR on every 15-minute run (~770 REST calls a run, ~3,000 an hour). That
+    emptied the shared 5,000/h core bucket the build train needs, and then the gate still timed
+    out at 420 s with no verdict. A merged commit's CI and "is this sha a merged PR's head" do not
+    change, so their answers are cached across runs in <reports>/floor-rest-cache.json. New calls
+    are capped per run (NOSTROMO_FLOOR_REST_BUDGET, default 150), and none are made while the
+    core bucket is below NOSTROMO_FLOOR_REST_RESERVE (default 1500; read from `gh api rate_limit`,
+    which GitHub does not count). A call the guard refuses is counted in `skipped`. The caller
+    treats it as UNREAD (never as a pass) and prints `note()`, so a throttled run says so.
+    """
+
+    CACHE_NAME = "floor-rest-cache.json"
+    MAX_ENTRIES = 20000
+
+    def __init__(self, budget=None, reserve=None, cache_path=None, quota_reader=None):
+        self.budget = env_int("NOSTROMO_FLOOR_REST_BUDGET", 150) if budget is None else int(budget)
+        self.reserve = env_int("NOSTROMO_FLOOR_REST_RESERVE", 1500) if reserve is None else int(reserve)
+        env_path = os.environ.get("NOSTROMO_FLOOR_REST_CACHE")
+        self.cache_path = pathlib.Path(cache_path or env_path or (reports_dir() / self.CACHE_NAME))
+        self._quota_reader = quota_reader or self._read_core_remaining
+        self.used = 0
+        self.skipped = 0
+        self.hits = 0
+        self.skip_reasons: dict = {}
+        self._remaining: int | None = None
+        self._quota_read = False
+        self._cache: dict | None = None
+        self._new: dict = {}
+
+    @staticmethod
+    def _read_core_remaining():
+        """Core REST calls left, from `gh api rate_limit` (free); None when it cannot be read."""
+        rc, out, _ = run(["gh", "api", "rate_limit"], timeout=20)
+        if rc != 0:
+            return None
+        try:
+            return int(json.loads(out)["resources"]["core"]["remaining"])
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _load(self) -> dict:
+        if self._cache is None:
+            got = read_json(self.cache_path)
+            self._cache = got.get("entries", {}) if isinstance(got, dict) else {}
+            if not isinstance(self._cache, dict):
+                self._cache = {}
+        return self._cache
+
+    def get(self, key: str):
+        """A cached value, or None when absent or expired."""
+        e = self._load().get(key)
+        if not isinstance(e, dict):
+            return None
+        exp = e.get("exp")
+        if isinstance(exp, (int, float)) and exp < datetime.now(timezone.utc).timestamp():
+            return None
+        self.hits += 1
+        return e.get("v")
+
+    def put(self, key: str, value, ttl_s: float | None = None) -> None:
+        now = datetime.now(timezone.utc).timestamp()
+        e = {"v": value, "t": now}
+        if ttl_s is not None:
+            e["exp"] = now + float(ttl_s)
+        self._load()[key] = e
+        self._new[key] = e
+
+    def allow(self) -> bool:
+        """True when one more REST call may be made now; counts the call. False is counted in
+        `skipped`, with its reason."""
+        if self.used >= self.budget:
+            return self._skip(f"per-run budget {self.budget} spent")
+        if not self._quota_read:
+            self._quota_read = True
+            self._remaining = self._quota_reader()
+        if self._remaining is not None and self._remaining - self.used <= self.reserve:
+            return self._skip(f"core quota at {self._remaining - self.used}, reserve {self.reserve}")
+        self.used += 1
+        return True
+
+    def _skip(self, why: str) -> bool:
+        self.skipped += 1
+        self.skip_reasons[why] = self.skip_reasons.get(why, 0) + 1
+        return False
+
+    def note(self) -> str:
+        s = f"REST guard: {self.used} call(s), {self.hits} cache hit(s), {self.skipped} skipped"
+        if self.skip_reasons:
+            s += " (" + "; ".join(f"{k}: {v}" for k, v in self.skip_reasons.items()) + ")"
+        return s
+
+    def save(self) -> None:
+        """Merge this run's new entries into the cache file (re-read first, so a concurrent writer
+        loses at most its own newest entries), prune expired and oldest, write atomically. Never raises."""
+        if not self._new:
+            return
+        try:
+            got = read_json(self.cache_path)
+            disk = got.get("entries", {}) if isinstance(got, dict) else {}
+            if not isinstance(disk, dict):
+                disk = {}
+            disk.update(self._new)
+            now = datetime.now(timezone.utc).timestamp()
+            live = {k: v for k, v in disk.items() if isinstance(v, dict)
+                    and not (isinstance(v.get("exp"), (int, float)) and v["exp"] < now)}
+            if len(live) > self.MAX_ENTRIES:
+                keep = sorted(live.items(), key=lambda kv: kv[1].get("t") or 0)[-self.MAX_ENTRIES:]
+                live = dict(keep)
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_path.with_name(self.cache_path.name + f".tmp{os.getpid()}")
+            tmp.write_text(json.dumps({"entries": live}), encoding="utf-8")
+            os.replace(tmp, self.cache_path)
+            self._new = {}
+        except Exception:  # noqa: BLE001 — a cache write never fails a gate
+            pass
+
+
 def run(cmd: list[str], cwd: pathlib.Path | None = None, timeout: int = 30):
     """Run a command; return (exit_code, stdout, stderr). Never raises."""
     try:

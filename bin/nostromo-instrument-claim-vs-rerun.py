@@ -1922,8 +1922,24 @@ def _fetch_prs(repo, now, window_h: float):
 _REST_MAX_PAGES = 30
 
 
+_REST = None   # lib.RestGuard for this run (cache + budget); created on first use
+
+
+def _rest():
+    global _REST
+    if _REST is None:
+        _REST = lib.RestGuard()
+    return _REST
+
+
+REST_SKIPPED = "REST guard skipped the call"
+
+
 def _gh_api_json(path: str, timeout: int = 60):
-    """-> (json, None) or (None, error) for one REST GET through `gh api`."""
+    """-> (json, None) or (None, error) for one REST GET through `gh api`. Every call passes the
+    run's RestGuard first; a refused call is the error REST_SKIPPED (UNREAD, never a pass)."""
+    if not _rest().allow():
+        return None, REST_SKIPPED
     try:
         out = subprocess.run(["gh", "api", "-X", "GET", path], capture_output=True, text=True,
                              timeout=timeout)
@@ -1977,20 +1993,41 @@ def _late_ci_ok(c: dict):
         return None
     if os.environ.get("NOSTROMO_I7_PR_JSON"):
         return None   # hermetic fixture run: never reach the network
+    g = _rest()
     sha = c.get("head_sha")
     if not sha:
-        pr, err = _gh_api_json(f"repos/{c['repo']}/pulls/{c['number']}")
-        sha = ((pr or {}).get("head") or {}).get("sha") if not err else None
+        hkey = f"head:{c['repo']}:{c['number']}"
+        sha = g.get(hkey)
+        if not sha:
+            pr, err = _gh_api_json(f"repos/{c['repo']}/pulls/{c['number']}")
+            if err == REST_SKIPPED:
+                c["_ci_unread"] = REST_SKIPPED
+            sha = ((pr or {}).get("head") or {}).get("sha") if not err else None
+            if sha and (pr or {}).get("merged_at"):
+                g.put(hkey, sha)   # a merged PR's head never moves
     if not sha:
         return None
-    runs, err1 = _gh_api_json(f"repos/{c['repo']}/commits/{sha}/check-runs?per_page=100")
-    stat, err2 = _gh_api_json(f"repos/{c['repo']}/commits/{sha}/status")
-    if err1 or err2:
-        return None   # unknown CI is not CI-corroborated (fail closed)
-    rollup = [{"name": r.get("name"), "conclusion": str(r.get("conclusion") or r.get("status") or "").upper()}
-              for r in (runs or {}).get("check_runs") or [] if isinstance(r, dict)]
-    rollup += [{"context": s.get("context"), "state": str(s.get("state") or "").upper()}
-               for s in (stat or {}).get("statuses") or [] if isinstance(s, dict)]
+    # A merged commit's CI is fixed once every check has finished, so its rollup is cached by sha
+    # (backlog floor-instruments-burn-github-rest-quota: re-reading it every run burned ~770 REST
+    # calls a run). A rollup with a check still running is not cached, and an unread one never is.
+    ckey = f"ci:{c['repo']}:{sha}"
+    rollup = g.get(ckey)
+    if not isinstance(rollup, list):
+        runs, err1 = _gh_api_json(f"repos/{c['repo']}/commits/{sha}/check-runs?per_page=100")
+        stat, err2 = (None, err1) if err1 else _gh_api_json(f"repos/{c['repo']}/commits/{sha}/status")
+        if err1 or err2:
+            if REST_SKIPPED in (err1, err2):
+                c["_ci_unread"] = REST_SKIPPED
+            return None   # unknown CI is not CI-corroborated (fail closed)
+        rollup = [{"name": r.get("name"), "conclusion": str(r.get("conclusion") or r.get("status") or "").upper()}
+                  for r in (runs or {}).get("check_runs") or [] if isinstance(r, dict)]
+        rollup += [{"context": s.get("context"), "state": str(s.get("state") or "").upper()}
+                   for s in (stat or {}).get("statuses") or [] if isinstance(s, dict)]
+        settled = all(str(r.get("status") or "completed").lower() == "completed"
+                      for r in (runs or {}).get("check_runs") or [] if isinstance(r, dict)) \
+            and not any(x.get("state") == "PENDING" for x in rollup if "state" in x)
+        if settled:
+            g.put(ckey, rollup)
     return all(_ci_corroborated(rollup, _claim_kind(ph)) for ph in c.get("phrases") or [c["phrase"]])
 
 
@@ -2581,6 +2618,8 @@ def main() -> None:
                           if c["expired"] else "")
                          + f'"{c["phrase"]}" [refs: {refs}]'
                          + (f' [kinds still uncovered: {", ".join(missing)}]' if missing else "")
+                         + (" [CI UNREAD: REST guard skipped the look-back CI read]"
+                            if c.get("_ci_unread") == REST_SKIPPED else "")
                          + mm_note
                          + f' :: {snippet}',
                 "corroborated": False,
@@ -2851,6 +2890,10 @@ def main() -> None:
     for sr in self_receipts[:6]:
         print(f"    SELF-RECEIPT REJECTED {sr['claim']} claimant={sr['claimant']} "
               f"by={sr['by']} — {sr['why']}")
+    if _REST is not None:
+        _REST.save()
+        print(f"    {_REST.note()}" + (" — the CI-UNREAD findings were not checked, not failed"
+                                       if _REST.skipped else ""))
     lib.emit(
         ident=IDENT,
         slug=SLUG,
