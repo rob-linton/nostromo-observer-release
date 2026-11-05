@@ -218,6 +218,9 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
     send_task.abort();
     pane.mark_disconnected();
     tracing::info!(pane_id=%pane.pane_id, "ws disconnected");
+    if state.registry.retire_if_stopped(&pane) {
+        tracing::info!(pane_id=%pane.pane_id, "stopped pane removed on disconnect");
+    }
 }
 
 async fn handle_term_message(

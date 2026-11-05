@@ -8,9 +8,14 @@ term/, …), not even to fix a loop-breaking defect. Defects go to the harness b
 (bin/nostromo-harness-backlog.py) and to the operator. The operator lifts the freeze for a bounded
 window only through /harness-review, which records a GRANT here.
 
+PROCESS (operator ruling 2026-11-06, samplecluster pilot): a plan line `PROCESS: pilot` (next to PLAN_STATE)
+turns on the pilot rules (one review pass, only HIGH blocks, a passing test suffices; fleet-coordination
+skill). A missing line or any other value reads `standard`: today's process, unchanged.
+
 Usage:
-  nostromo-plan-state.py                 one line: PLAN_STATE=<state> freeze=ON|OFF (<why>)
+  nostromo-plan-state.py                 one line: PLAN_STATE=<state> process=pilot|standard freeze=ON|OFF (<why>)
   nostromo-plan-state.py --json          the same as a JSON object
+  nostromo-plan-state.py --process       print only `pilot` or `standard` (read-only, no audit)
   nostromo-plan-state.py --check         exit 3 when the freeze is ON, 0 when OFF (for scripts)
   nostromo-plan-state.py --grant --minutes N --by operator --reason '<why, >= 20 chars>'
                                          (the OPERATOR, from their own terminal: refused in a shell
@@ -37,6 +42,8 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 STATE_RX = re.compile(r"^`?PLAN_STATE:\s*`?([A-Za-z_]+)", re.M)
+# `PROCESS: pilot`, optionally in backticks, at the start of a line; the value is matched case-insensitively.
+PROCESS_RX = re.compile(r"^[ \t]*`?PROCESS:[ \t]*`?[ \t]*([^`\n]*?)[ \t]*`?[ \t]*$", re.M)
 FROZEN_STATES = {"IN_FLIGHT"}
 MAX_GRANT_MIN = 480
 
@@ -60,6 +67,20 @@ def read_state():
         return None, f"MASTER_PLAN unreadable at {p}: {exc}"
     m = STATE_RX.search(text)
     return (m.group(1).upper() if m else None), None
+
+
+def process_of(text) -> str:
+    """'pilot' when the plan's first PROCESS line says pilot (any case, any spacing), else 'standard'."""
+    m = PROCESS_RX.search(text or "")
+    return "pilot" if m and m.group(1).strip().lower() == "pilot" else "standard"
+
+
+def read_process() -> str:
+    """This ship's PROCESS: 'pilot' or 'standard'. A missing or unreadable plan is 'standard'."""
+    try:
+        return process_of(plan_path().read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return "standard"
 
 
 def _now():
@@ -118,8 +139,8 @@ def status() -> dict:
         why = f"plan IN_FLIGHT but the operator granted a harness window until {grant.get('until')} ({grant.get('reason')})"
     else:
         why = "plan IN_FLIGHT — HARD FREEZE: no harness edits, commits or PRs; file defects to the backlog"
-    return {"plan_state": state, "frozen": frozen, "why": why, "grant": grant, "error": err,
-            "plan_path": str(plan_path())}
+    return {"plan_state": state, "process": read_process(), "frozen": frozen, "why": why, "grant": grant,
+            "error": err, "plan_path": str(plan_path())}
 
 
 def _audit(row: dict) -> None:
@@ -133,6 +154,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--check", action="store_true", help="exit 3 when frozen")
+    ap.add_argument("--process", action="store_true", help="print only pilot|standard")
     ap.add_argument("--grant", action="store_true")
     ap.add_argument("--revoke", action="store_true")
     ap.add_argument("--minutes", type=int, default=120)
@@ -175,11 +197,15 @@ def main() -> int:
             print("REVOKED: the harness change window is closed")
         return 0
 
+    if a.process:
+        print(read_process())
+        return 0
     s = status()
     if a.json:
         print(json.dumps(s, separators=(",", ":")))
     else:
-        print(f"PLAN_STATE={s['plan_state'] or 'NONE'} freeze={'ON' if s['frozen'] else 'OFF'} ({s['why']})"
+        print(f"PLAN_STATE={s['plan_state'] or 'NONE'} process={s['process']} "
+              f"freeze={'ON' if s['frozen'] else 'OFF'} ({s['why']})"
               + (f" [WARN {s['error']}]" if s["error"] else ""))
     if a.check and s["frozen"]:
         return 3

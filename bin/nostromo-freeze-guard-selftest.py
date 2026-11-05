@@ -386,6 +386,30 @@ audit = [json.loads(line) for line in (REP / "harness-freeze.jsonl").read_text()
 check("an unchanged PLAN_STATE is not re-audited on every read",
       len([a for a in audit if a["action"] == "plan_state_change"]) == n_before)
 
+# ---- PROCESS (operator ruling 2026-11-06): `PROCESS: pilot` turns pilot mode on; anything else is standard.
+def process_for(line):
+    PLAN.write_text("# Plan\n\n## §2 · LIVE STATUS\n`PLAN_STATE: IN_FLIGHT`\n" + (line + "\n" if line is not None else ""))
+    p = subprocess.run([sys.executable, str(STATE), "--process"], capture_output=True, text=True, env=env())
+    return p.returncode, p.stdout.strip()
+
+
+check("PROCESS: no line -> standard", process_for(None) == (0, "standard"))
+check("PROCESS: `PROCESS: pilot` -> pilot", process_for("PROCESS: pilot") == (0, "pilot"))
+check("PROCESS: backticked, any case, extra spaces -> pilot",
+      process_for("  `PROCESS:   PiLoT  `  ") == (0, "pilot") and process_for("PROCESS:\tPILOT") == (0, "pilot"))
+check("PROCESS: a junk value -> standard",
+      all(process_for(v) == (0, "standard") for v in ("PROCESS: pilot-ish", "PROCESS: pilot mode",
+                                                      "PROCESS: production", "PROCESS:", "see PROCESS: pilot")))
+process_for("PROCESS: pilot")
+p = subprocess.run([sys.executable, str(STATE)], capture_output=True, text=True, env=env())
+j = json.loads(subprocess.run([sys.executable, str(STATE), "--json"], capture_output=True, text=True, env=env()).stdout)
+check("PROCESS: the one-line and JSON outputs carry it, and the freeze is unchanged by it",
+      p.stdout.startswith("PLAN_STATE=IN_FLIGHT process=pilot freeze=ON") and j["process"] == "pilot" and j["frozen"])
+PLAN.unlink()
+check("PROCESS: a missing plan -> standard", subprocess.run(
+    [sys.executable, str(STATE), "--process"], capture_output=True, text=True, env=env()).stdout.strip() == "standard")
+set_plan("IN_FLIGHT")
+
 # ---- non-vacuity: a guard crash ALLOWS the call, so an allow arm could pass only because the guard died.
 # Exactly one crash is expected (the deliberate malformed tool_input above).
 log = (TMP / ".observer-term-review" / "freeze-guard.log").read_text()

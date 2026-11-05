@@ -2012,13 +2012,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // An injected prompt (orchestrator send_input) IS a new directive.
         _updateDirective(msg.text);
       } else if (msg is ControlCmd) {
-        // C2b: headless — C-c interrupts the current turn (keeps the session);
-        // enter/esc/C-d are no-ops (turns auto-submit; there's no input buffer).
-        if (_headless != null) {
-          if (msg.key.toUpperCase() == 'C-C') _headless!.interrupt();
-          return;
-        }
+        // Headless: every key is a no-op. The broker turns C-c into a
+        // HeadlessInterruptCmd (a stdin control request); a signal here would
+        // kill `claude -p` (2026-11-05). enter/esc/C-d have no input buffer.
+        if (_headless != null) return;
         _writeControl(msg.key);
+      } else if (msg is HeadlessInterruptCmd) {
+        _headless?.sendControlLine(msg.line);
       } else if (msg is PausedCmd) {
         if (!mounted) return;
         setState(() => _paused = msg.paused);

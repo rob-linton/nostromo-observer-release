@@ -89,6 +89,17 @@ pub enum ServerToTerm {
     Control {
         key: String,
     },
+    /// Interrupt the CURRENT turn of a HEADLESS (stream-json) worker. The term
+    /// writes `line` (an Agent SDK `control_request` with subtype `interrupt`)
+    /// verbatim, newline-terminated, to claude's stdin and never signals the
+    /// process: SIGINT makes `claude -p` exit (2026-11-05, six workers killed).
+    /// Built by [`crate::headless::control_message`]; a term that predates this
+    /// variant ignores the unknown type, so the interrupt is then a no-op, not a
+    /// kill. `request_id` echoes in claude's `control_response`.
+    HeadlessInterrupt {
+        request_id: String,
+        line: String,
+    },
     Paused {
         paused: bool,
     },
@@ -291,6 +302,11 @@ pub struct PaneState {
     pub last_term_to_server_at_ms: AtomicI64,
     /// 0 = connected, otherwise epoch ms when WS dropped.
     pub disconnected_at_ms: AtomicI64,
+    /// Set by `stop_worker` once its `Kill` is queued. A stopped pane's term is
+    /// gone for good, so when its WS drops the pane is removed at once
+    /// ([`Registry::retire_if_stopped`]) instead of lingering as a
+    /// `connected:false` ghost beside its respawn for the 5 min reconnect window.
+    pub stop_requested: AtomicBool,
     pub dropped_output_frames: AtomicU64,
     /// Reserved for ordering output frames; not used yet by any consumer.
     #[allow(dead_code)]
@@ -374,6 +390,7 @@ impl PaneState {
             last_activity_at_ms: AtomicI64::new(now),
             last_term_to_server_at_ms: AtomicI64::new(now),
             disconnected_at_ms: AtomicI64::new(0),
+            stop_requested: AtomicBool::new(false),
             dropped_output_frames: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             last_bus_ack_id: AtomicU64::new(0),
@@ -545,7 +562,9 @@ impl PaneState {
             now_millis().saturating_sub(self.last_term_to_server_at_ms.load(Ordering::Relaxed));
         if matches!(
             msg,
-            ServerToTerm::Input { .. } | ServerToTerm::Control { .. }
+            ServerToTerm::Input { .. }
+                | ServerToTerm::Control { .. }
+                | ServerToTerm::HeadlessInterrupt { .. }
         ) && pre_send_silence_ms > SILENT_PANE_WARN_MS
         {
             tracing::warn!(
@@ -554,6 +573,7 @@ impl PaneState {
                 kind = match &msg {
                     ServerToTerm::Input { .. } => "input",
                     ServerToTerm::Control { .. } => "control",
+                    ServerToTerm::HeadlessInterrupt { .. } => "headless_interrupt",
                     _ => unreachable!(),
                 },
                 "broker→term send to a pane that hasn't sent any WS message in {}s; term-side may be wedged (restart this pane if input never appears)",
@@ -623,10 +643,22 @@ impl Registry {
             .map(|kv| kv.value().clone())
     }
 
-    /// Reserved for explicit removal API; current callers use `purge_stale`.
-    #[allow(dead_code)]
+    /// Remove one pane. Used by [`Self::retire_if_stopped`]; idle disconnects
+    /// still age out through `purge_stale`.
     pub fn remove(&self, id: &PaneId) -> Option<Arc<PaneState>> {
         self.panes.remove(id).map(|(_, v)| v)
+    }
+
+    /// Called when a pane's WS drops. A pane `stop_worker` killed will never
+    /// reconnect, so drop it now rather than keep it as a `connected:false`
+    /// ghost (2026-11-05: six stopped workers sat beside their respawns for the
+    /// whole 5 min reconnect window). Any other disconnect keeps the window, so
+    /// a term that reconnects with its token resumes. Returns whether removed.
+    pub fn retire_if_stopped(&self, pane: &PaneState) -> bool {
+        if pane.stop_requested.load(Ordering::Relaxed) && !pane.is_connected() {
+            return self.remove(&pane.pane_id).is_some();
+        }
+        false
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Arc<PaneState>> + '_ {
@@ -768,6 +800,36 @@ mod tests {
 
     fn mk_pane(role: Role, label: &str) -> Arc<PaneState> {
         PaneState::new(role, label.into(), "/tmp".into(), 80, 24, "token".into())
+    }
+
+    // 2026-11-05: six panes stop_worker killed stayed listed as connected:false
+    // ghosts beside their respawns. A stopped pane goes on disconnect; any other
+    // disconnect keeps the reconnect window.
+    #[test]
+    fn a_stopped_pane_is_removed_on_disconnect_and_others_wait_for_reconnect() {
+        let r = Registry::new();
+        let stopped = mk_pane(Role::Worker, "stopped");
+        let dropped = mk_pane(Role::Worker, "dropped");
+        r.insert(stopped.clone());
+        r.insert(dropped.clone());
+        let (_rx1, _n1) = stopped.open_ws_channel();
+        let (_rx2, _n2) = dropped.open_ws_channel();
+
+        stopped.stop_requested.store(true, Ordering::Relaxed);
+        // Still connected (the term has not closed yet): not removed.
+        assert!(!r.retire_if_stopped(&stopped));
+        assert!(r.get(&stopped.pane_id).is_some());
+
+        stopped.mark_disconnected();
+        dropped.mark_disconnected();
+        assert!(r.retire_if_stopped(&stopped));
+        assert!(!r.retire_if_stopped(&dropped));
+        assert!(r.get(&stopped.pane_id).is_none(), "stopped pane gone");
+        assert!(
+            r.get(&dropped.pane_id).is_some(),
+            "plain disconnect keeps its window"
+        );
+        assert!(!r.retire_if_stopped(&stopped), "idempotent");
     }
 
     #[test]

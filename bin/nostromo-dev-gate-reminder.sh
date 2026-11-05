@@ -25,6 +25,11 @@ fi
 # project command/skill in the clone, or a user-level one in $HOME/.nostromo-review-agent
 # (workers run under the same login as the XO that spawned them).
 #
+# PILOT (operator ruling 2026-11-06): when the XO's MASTER_PLAN says `PROCESS: pilot`
+# (bin/nostromo-plan-state.py --process; NOSTROMO_MASTER_PLAN overrides the path), the
+# reminder is the pilot rule instead: one combined review, one pass, only HIGH blocks,
+# merge on green, a passing test suffices. `--list` is unchanged.
+#
 # Exit: 0 = composed (possibly empty); 2 = usage error / clone path missing.
 # This is a payload composer, not a gate: it never reports pass/fail.
 
@@ -57,6 +62,13 @@ done
 
 if [ "$list" -eq 1 ]; then
   for g in ${avail[@]+"${avail[@]}"}; do echo "$g"; done
+  exit 0
+fi
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+process="$(python3 "$here/nostromo-plan-state.py" --process 2>/dev/null || echo standard)"
+if [ "$process" = "pilot" ]; then
+  printf '%s\n' "PILOT RULES (MASTER_PLAN PROCESS: pilot): ship the smallest change that delivers the step and extends something a user can call; run ONE combined review (one reviewer subagent covering correctness, security and fit to this brief), ONE pass, no re-review; fix only HIGH findings in this PR and list MED/LOW as one line in the PR body; a passing test suffices (no red repro, no full-surface run; deny+allow tests only for authn, authz, tenancy and keys); merge when build and tests are green. End your turn naming the review you ran and any HIGH it found."
   exit 0
 fi
 

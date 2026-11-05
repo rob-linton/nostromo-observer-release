@@ -385,7 +385,7 @@ def gather(a):
         failed.append("loop")
     cur = {
         "ts": t_now.isoformat(), "since": since.isoformat(), "duration_s": round(time.monotonic() - t0, 1),
-        "plan_state": plan.get("plan_state"), "frozen": plan.get("frozen"),
+        "plan_state": plan.get("plan_state"), "frozen": plan.get("frozen"), "process": plan.get("process"),
         "plan_sha": plan_sha_ex_status(mp_text) if mp_text else None,
         "lanes": lane_fp(snap), "lane_reports": int(m.group(1)) if m else 0,
         "operator_count": op.get("count"), "operator_shapes": op.get("shapes"),
@@ -441,7 +441,8 @@ def render(cur, groups, J, snap, usage, floor, loop, ld, mp_text, cfg):
         L += ([f"  ext: {len(opn)} operator message(s) (listed under INTENT input)"] if opn else [])
         L += [f"  ext: {c}" for c in cur["changes_external"] if c not in opn][:12]
         L += [f"  other: {c}" for c in cur["changes_other"][:12]]
-    L.append(f"plan: {cur['plan_state'] or 'NONE'} · harness freeze {'ON' if cur['frozen'] else 'OFF'}")
+    L.append(f"plan: {cur['plan_state'] or 'NONE'} · harness freeze {'ON' if cur['frozen'] else 'OFF'}"
+             + (" · PROCESS: pilot (pilot rules, super-tick.md)" if cur.get("process") == "pilot" else ""))
     L.append("GATES (computed from nostromo-usage.py --json: 5-hour AND weekly figures)")
     L += ["  " + x for x in TP.summarize({"name": "usage", "results": groups["usage"]["results"]})[:6]]
     w = cur["weekly"]

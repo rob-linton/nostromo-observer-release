@@ -445,7 +445,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Send a control key to a worker pane: 'C-c' | 'C-d' | 'esc' | 'enter'. Same guards as send_input. For a HEADLESS worker only 'C-c' is meaningful — it sends SIGINT to interrupt the CURRENT turn while KEEPING the session alive (busy_stuck recovery, NOT a kill; use stop_worker to kill). 'enter'/'esc'/'C-d' are no-ops on a headless worker (turns auto-submit; there is no input buffer to flush)."
+        description = "Send a control key to a worker pane: 'C-c' | 'C-d' | 'esc' | 'enter'. Same guards as send_input. For a HEADLESS worker only 'C-c' (or 'interrupt') is meaningful — it writes a stream-json interrupt control_request to claude's stdin (never a signal), ending the CURRENT turn while KEEPING the session alive (busy_stuck recovery, NOT a kill; use stop_worker to kill); the reply carries its request_id and the pane returns to headless_state idle. 'enter'/'esc'/'C-d' are no-ops on a headless worker (turns auto-submit; there is no input buffer to flush)."
     )]
     async fn send_control(
         &self,
@@ -472,7 +472,9 @@ impl TermBroker {
             return Ok(guard_to_result(g));
         }
         let key = args.key.clone();
-        pane.try_send(ServerToTerm::Control { key: args.key })
+        // Headless interrupt keys become the stdin control request (never the
+        // term's SIGINT, which kills `claude -p`); see headless::control_message.
+        let request_id = crate::headless::send_control_key(&pane, args.key)
             .map_err(|e| McpError::internal_error(format!("send: {e}"), None))?;
         pane.bump_activity();
         if cc {
@@ -492,8 +494,12 @@ impl TermBroker {
                 guard_rejection: None, submitted: None,
             })
             .await;
+        let body = match request_id {
+            Some(rid) => json!({"ok": true, "interrupt": "control_request", "request_id": rid}),
+            None => json!({"ok": true}),
+        };
         Ok(CallToolResult::success(vec![Content::text(
-            json!({"ok": true}).to_string(),
+            body.to_string(),
         )]))
     }
 
@@ -996,8 +1002,16 @@ impl TermBroker {
                     .to_string(),
             )]));
         }
-        pane.try_send(ServerToTerm::Kill {})
-            .map_err(|e| McpError::internal_error(format!("stop: {e}"), None))?;
+        // Its WS drop then removes it outright (Registry::retire_if_stopped)
+        // instead of leaving a connected:false ghost beside its respawn. Set
+        // before the send so a fast close cannot beat it; cleared if not sent.
+        pane.stop_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = pane.try_send(ServerToTerm::Kill {}) {
+            pane.stop_requested
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            return Err(McpError::internal_error(format!("stop: {e}"), None));
+        }
         self.state
             .audit
             .write(AuditRow {
@@ -1119,7 +1133,8 @@ impl ServerHandler for TermBroker {
                  (starting/working/idle/error) from list_panes/get_pane_status, not \
                  by scraping read_screen (which returns its rendered event transcript); \
                  send_input is a stdin TURN that auto-submits (no send_control(enter)); \
-                 send_control C-c is SIGINT (interrupt turn, keep session). A headless \
+                 send_control C-c is a stdin interrupt control_request (ends the \
+                 turn, keeps the session; never a signal). A headless \
                  worker inherits the controller's model and effort at spawn and \
                  follows a live change to either (effort: the standard levels; \
                  ultracode is not relayed).",

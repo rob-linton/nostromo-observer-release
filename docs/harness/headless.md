@@ -36,7 +36,8 @@ Bus.md). Effort, model and the opening turn: `nostromo-stack` skill, Effort.md.
   - Put a ceiling of about 8 agents on any fan-out in a worker's brief: a worker cannot see fleet-wide cap
     burn. Keep large fan-outs for the XO.
   - Confirm from git and the worker's worklog what, if anything, the dead turn lost.
-- **`C-c` on a working headless pane** can leave it in an `error` state that no longer accepts stdin turns,
-  which then needs `stop_worker` and `spawn_worker`. To redirect a working pane, queue the new direction
-  with `send_input` (it becomes the next turn) or wait for the turn to end.
+- **`C-c` on a working headless pane** goes as a stdin interrupt `control_request` (never SIGINT, which
+  kills `claude -p`): the turn ends, the pane reads `idle` and takes the next turn. A term built before
+  2026-11-06 ignores it (no kill, no interrupt) until it is rebuilt and relaunched. To redirect, you can
+  also queue the next turn with `send_input`.
 ~~~~

@@ -12,6 +12,11 @@ Harness v3 (the default, operator ruling 2026-09-28 "advisory only"): the same f
 reported as ATTENTION, `blocking` is always empty and the runner exits 0 (cases V*). The gates run
 concurrently (case PAR measures wall time) and `--fast` reuses a fresh cached verdict for the two
 slow gates, invalidated by TTL, by a newer input, and by a different gates dir (cases CACHE*).
+
+PILOT (operator ruling 2026-11-06): a plan with `PROCESS: pilot` skips claim-vs-rerun, close-without-fix and
+escalation-aging (verdict SKIP, never ATTENTION, the scripts not even started); a standard plan, a plan with no
+PROCESS line and a junk value still run them (cases PILOT*). Every other case runs against a throwaway
+standard plan (NOSTROMO_MASTER_PLAN), never the live MASTER_PLAN, so a pilot live plan cannot skew them.
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -30,6 +35,10 @@ FLOOR = HERE / "nostromo-floor.py"
 ALL = ("controller-clone-fresh", "unmerged-work", "claim-vs-rerun", "deploy-current",
        "category-vocabulary", "escalation-aging", "close-without-fix")
 FAILS = []
+_PLAN_DIR = tempfile.mkdtemp(prefix="floor-selftest-plan-")
+STD_PLAN = pathlib.Path(_PLAN_DIR) / "MASTER_PLAN.md"
+STD_PLAN.write_text("# Plan\n`PLAN_STATE: IN_FLIGHT`\n")
+os.environ["NOSTROMO_MASTER_PLAN"] = str(STD_PLAN)   # every subprocess env below is built from os.environ
 
 
 def run(codes: dict, omit=(), lines: dict = None, history: list = None, runs: int = 1, bodies: dict = None,
@@ -451,6 +460,58 @@ with tempfile.TemporaryDirectory() as d:
     _g.write_text(_g.read_text())
     j = _floor("--fast")
     check("R-CACHE a changed gate script is never answered from the cache", not j["gates"]["claim-vs-rerun"].get("cached"))
+
+# PILOT: the three review-chasing gates are skipped only when the plan says `PROCESS: pilot`. Each stub gate
+# FAILS (rc 1) and leaves a marker when it runs, so a skip that still ran the gate, or a standard plan that
+# skipped one, both fail here.
+PILOT_SKIP = ("claim-vs-rerun", "close-without-fix", "escalation-aging")
+
+
+def _pilot_run(process_line, legacy=False, text=False):
+    with tempfile.TemporaryDirectory() as d:
+        for slug in ALL:
+            rc = 1 if slug in PILOT_SKIP else 0
+            mark = pathlib.Path(d) / f"ran-{slug}"
+            (pathlib.Path(d) / f"nostromo-instrument-{slug}.py").write_text(
+                f"import pathlib, sys\npathlib.Path({str(mark)!r}).write_text('x')\n"
+                f"print('[I0 {slug}] rc={rc}')\nsys.exit({rc})\n")
+        plan = pathlib.Path(d) / "MASTER_PLAN.md"
+        plan.write_text("# Plan\n`PLAN_STATE: IN_FLIGHT`\n" + (process_line + "\n" if process_line is not None else ""))
+        env = dict(os.environ, NOSTROMO_MASTER_PLAN=str(plan), NOSTROMO_INSTRUMENTS_DIR=str(pathlib.Path(d) / "inst"),
+                   NOSTROMO_REPORTS_DIR=str(pathlib.Path(d) / "rep"), BUILD_TRAIN_DIR=str(pathlib.Path(d) / "train"))
+        env.pop("NOSTROMO_FLOOR_BLOCKING", None)
+        if legacy:
+            env["NOSTROMO_FLOOR_BLOCKING"] = "1"
+        r = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d] + ([] if text else ["--json"]),
+                           capture_output=True, text=True, env=env)
+        ran = {s for s in ALL if (pathlib.Path(d) / f"ran-{s}").exists()}
+        hist = [json.loads(x) for x in (pathlib.Path(d) / "inst" / "floor-history.jsonl").read_text().splitlines()]
+        return r.returncode, (r.stdout if text else json.loads(r.stdout)), ran, hist
+
+
+rc, j, ran, hist = _pilot_run("PROCESS: pilot")
+check("PILOT1: a pilot plan reports SKIP (reason PROCESS: pilot) for the three gates and never runs them",
+      all(j["gates"][s]["verdict"] == "SKIP" and j["gates"][s]["line"].startswith("PROCESS: pilot")
+          for s in PILOT_SKIP) and not (ran & set(PILOT_SKIP)) and j["process"] == "pilot")
+check("PILOT2: a pilot plan still runs the four info gates, and the skips raise no ATTENTION",
+      ran == set(ALL) - set(PILOT_SKIP) and rc == 0 and j["close_or_block"] == "CLEAR" and j["attention"] == []
+      and len(j["gates"]) == 7)
+check("PILOT3: the history row records the process and the skipped gates",
+      hist[-1]["process"] == "pilot" and sorted(hist[-1]["skipped"]) == sorted(PILOT_SKIP)
+      and hist[-1]["gates"]["claim-vs-rerun"]["verdict"] == "SKIP")
+rc, j, ran, _ = _pilot_run("PROCESS: pilot", legacy=True)
+check("PILOT4: under the v2 blocking lever a pilot plan's skips do not block", rc == 0 and j["close_or_block"] == "CLEAR")
+rc, t, ran, _ = _pilot_run("`PROCESS: Pilot`", text=True)
+check("PILOT5: text mode names the skips (gate rows and head line)",
+      "SKIP" in t and "PROCESS: pilot, skipped claim-vs-rerun, close-without-fix, escalation-aging" in t
+      and "FLOOR (advisory, nothing blocks): CLEAR" in t)
+for label, line in (("no PROCESS line", None), ("PROCESS: standard", "PROCESS: standard"),
+                    ("a junk value", "PROCESS: pilot-ish")):
+    rc, j, ran, _ = _pilot_run(line)
+    check(f"PILOT-STD: {label} still runs all seven gates and the three FAIL into ATTENTION",
+          ran == set(ALL) and j["process"] == "standard" and j["close_or_block"] == "ATTENTION"
+          and all(f"{s}:FAIL" in j["attention"] for s in PILOT_SKIP)
+          and not any(g["verdict"] == "SKIP" for g in j["gates"].values()))
 
 print()
 if FAILS:

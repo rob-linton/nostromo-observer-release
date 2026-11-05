@@ -1434,8 +1434,10 @@ async fn pane_control(
     }
 
     let key = body.key.clone();
-    pane.try_send(ServerToTerm::Control { key: body.key })
-        .map_err(|_| AppError::PaneGone)?;
+    // Headless interrupt keys become the stdin control request, never the
+    // term's SIGINT (which kills `claude -p`); see headless::control_message.
+    let request_id =
+        crate::headless::send_control_key(&pane, body.key).map_err(|_| AppError::PaneGone)?;
     pane.bump_activity();
     if cc {
         pane.mark_ctrl_c();
@@ -1462,10 +1464,13 @@ async fn pane_control(
         })
         .await;
 
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(match request_id {
+        Some(rid) => json!({ "ok": true, "interrupt": "control_request", "request_id": rid }),
+        None => json!({ "ok": true }),
+    }))
 }
 
-// ----- /panes/:id/console-lease (H7/S4.3) ---------------------------------
+// ----- /panes/:id/console-lease (H7/S4.3)---------------------------------
 
 #[derive(Debug, Deserialize)]
 struct ConsoleLeaseBody {

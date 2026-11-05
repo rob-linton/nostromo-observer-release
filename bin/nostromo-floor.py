@@ -55,6 +55,11 @@ NOSTROMO_REPORTS_DIR redirect it). Without it the only record of what the forcin
 at time T was the XO's prose. A history write failure is reported but never changes the verdict.
 Otherwise read-only: runs gates, mutates nothing else.
 
+PILOT (operator ruling 2026-11-06): when MASTER_PLAN carries `PROCESS: pilot` (bin/nostromo-plan-state.py),
+the three review-chasing gates (claim-vs-rerun, close-without-fix, escalation-aging) are not run: each reports
+verdict SKIP, rc null, line `PROCESS: pilot …`, and never raises ATTENTION. Any other plan runs them unchanged;
+an unreadable plan or a failed plan-state import reads standard (the gates run).
+
 NEW ESCALATIONS (operator ruling OD-35, 2026-09-28 /blockers): every run also lists the escalation
 rows filed since the PREVIOUS floor run (the last floor-history row's ts), and names each new
 CRITICAL on its own line so the XO raises it with the operator directly. This is a listing, not a
@@ -94,6 +99,21 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 # v3: the slow gates whose verdict `--fast` may reuse, and the inputs whose change invalidates it.
 SLOW = ("claim-vs-rerun", "close-without-fix")
 CACHE_FILE = "floor-gate-cache.json"
+# PROCESS: pilot turns these off (one review pass, only HIGH blocks: nothing left for them to chase).
+PILOT_SKIP = ("claim-vs-rerun", "close-without-fix", "escalation-aging")
+PILOT_LINE = "PROCESS: pilot (the plan's pilot rules turn this gate off)"
+
+
+def plan_process() -> str:
+    """'pilot' or 'standard', from bin/nostromo-plan-state.py. Any failure reads 'standard' (the gates run)."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "nostromo_plan_state", pathlib.Path(__file__).resolve().with_name("nostromo-plan-state.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return "pilot" if mod.read_process() == "pilot" else "standard"
+    except Exception:  # noqa: BLE001 — never let a reader fault switch gates off
+        return "standard"
 
 
 def blocking_mode() -> bool:
@@ -398,8 +418,13 @@ def main() -> int:
     # v3: every gate runs CONCURRENTLY, so the wall time is the slowest gate, not the sum. With
     # --fast a slow gate's fresh cached verdict is reused instead of re-run.
     cache = load_cache()
+    process = plan_process()
+    skipped = PILOT_SKIP if process == "pilot" else ()
     results, to_run = {}, []
     for slug in ORDER:
+        if slug in skipped:
+            results[slug] = {"rc": None, "line": PILOT_LINE, "skipped": True, "duration_s": 0.0}
+            continue
         hit = cached_result(cache, slug, gates_dir) if (args.fast and slug in SLOW) else None
         if hit is not None:
             results[slug] = hit
@@ -430,7 +455,7 @@ def main() -> int:
     ruled = ruled_refuted = 0
     for slug in ORDER:
         r = results[slug]
-        v = verdict_for(slug, r["rc"], r["line"])
+        v = "SKIP" if r.get("skipped") else verdict_for(slug, r["rc"], r["line"])
         gates[slug] = {"rc": r["rc"], "verdict": v, "blocking_gate": slug in BLOCKING,
                        "line": r["line"], "_full": r.get("full") or r["line"],
                        "duration_s": r.get("duration_s"), "cached": bool(r.get("cached"))}
@@ -470,7 +495,7 @@ def main() -> int:
     hist_err = append_history({
         "ts": now, "close_or_block": state, "blocking": blocking, "mode": mode,
         "attention": attention, "run": "fast" if args.fast else "full", "duration_s": duration_s,
-        "cached": cached,
+        "cached": cached, "process": process, "skipped": list(skipped),
         "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
         "observer_head": observer_head(), "claims_waived": waived, "claims_refuted": refuted,
         "claims_ruled": ruled, "claims_ruled_refuted": ruled_refuted,
@@ -482,7 +507,7 @@ def main() -> int:
     if args.json:
         doc = {"ts": now, "close_or_block": state, "blocking": blocking, "mode": mode,
                "attention": attention, "run": "fast" if args.fast else "full",
-               "duration_s": duration_s, "gates": gates,
+               "duration_s": duration_s, "process": process, "skipped": list(skipped), "gates": gates,
                "claims_waived": waived, "claims_refuted": refuted, "claims_ruled": ruled,
                "claims_ruled_refuted": ruled_refuted, "new_escalations": fresh,
                "served_version": sv}
@@ -493,13 +518,14 @@ def main() -> int:
         for slug in ORDER:
             g = gates[slug]
             tag = ("BLOCKING" if legacy else "attention") if g["blocking_gate"] else "info"
-            when = (f"cached {g['age_min']}m" if g.get("cached")
+            when = ("skipped" if g["verdict"] == "SKIP" else f"cached {g['age_min']}m" if g.get("cached")
                     else f"{g.get('duration_s')}s")
             print(f"{slug:24s} rc={g['rc']!s:4s} {g['verdict']:10s} [{tag}] ({when}) {g['line'][:150]}")
         head = (f"CLOSE-OR-BLOCK: {state}" + (f" ({', '.join(blocking)})" if blocking else "")) if legacy \
             else (f"FLOOR (advisory, nothing blocks): {state}"
                   + (f" ({', '.join(attention)})" if attention else ""))
-        print(head + f" [{duration_s}s, {'fast' if args.fast else 'full'}]"
+        print(head + f" [{duration_s}s, {'fast' if args.fast else 'full'}"
+              + (f"; PROCESS: pilot, skipped {', '.join(skipped)}" if skipped else "") + "]"
               + (f"; claim-vs-rerun: {waived} claim(s) WAIVED by the XO, not re-run" if waived else "")
               + (f"; {refuted} merged green claim(s) measured FALSE (REFUTED)" if refuted else "")
               + (f"; claim-vs-rerun: {ruled} claim(s) cleared by an operator RULING, not re-run"

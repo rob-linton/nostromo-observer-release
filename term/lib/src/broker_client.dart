@@ -72,6 +72,14 @@ class ControlCmd extends BrokerInbound {
   ControlCmd(this.key);
 }
 
+/// Broker → headless term: write [line] (a stream-json `control_request`
+/// interrupt) to the worker's stdin. Never a signal (see HeadlessWorker).
+class HeadlessInterruptCmd extends BrokerInbound {
+  final String requestId;
+  final String line;
+  HeadlessInterruptCmd(this.requestId, this.line);
+}
+
 class PausedCmd extends BrokerInbound {
   final bool paused;
   PausedCmd(this.paused);
@@ -517,6 +525,12 @@ class BrokerClient {
           break;
         case 'control':
           _inbound.add(ControlCmd((msg['key'] as String?) ?? ''));
+          break;
+        case 'headless_interrupt':
+          _inbound.add(HeadlessInterruptCmd(
+            (msg['request_id'] as String?) ?? '',
+            (msg['line'] as String?) ?? '',
+          ));
           break;
         case 'paused':
           _inbound.add(PausedCmd((msg['paused'] as bool?) ?? false));

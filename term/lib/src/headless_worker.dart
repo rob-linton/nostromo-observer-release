@@ -393,11 +393,21 @@ class HeadlessWorker {
     return sendTurn('/model $arg');
   }
 
-  /// Interrupt the current turn (SIGINT) but KEEP the session alive. NOT a kill.
-  void interrupt() {
-    final g = _groupLeaderPid;
-    if (g == null) return;
-    Process.killPid(g, ProcessSignal.sigint); // claude only, positive pid
+  /// Write one raw stream-json line to claude's stdin, e.g. the broker's
+  /// `{"type":"control_request",...,"request":{"subtype":"interrupt"}}`, which
+  /// stops the current turn and KEEPS the session. Never signal the process
+  /// instead: SIGINT makes `claude -p` exit (2026-11-05, six workers killed).
+  /// Returns false if not delivered (see [sendTurn]).
+  bool sendControlLine(String line) {
+    final p = _proc;
+    if (p == null || _stopped || line.isEmpty) return false;
+    try {
+      p.stdin.add(utf8.encode('$line\n'));
+      unawaited(p.stdin.flush().catchError((_) {}));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Kill the whole worker: group SIGTERM → grace → group SIGKILL → await

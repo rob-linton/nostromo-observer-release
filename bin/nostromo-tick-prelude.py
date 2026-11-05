@@ -432,7 +432,7 @@ def summarize(g) -> list:
             res.append(f"  new escalations since the last floor run: {len(ne['rows'])}: "
                        + ", ".join(str(r.get("id")) for r in ne["rows"][:12]))
         for s, g in (f.get("gates") or {}).items():
-            if g.get("verdict") not in ("PASS", "VACUOUS"):
+            if g.get("verdict") not in ("PASS", "VACUOUS", "SKIP"):   # SKIP: PROCESS: pilot turned it off
                 res.append(f"  {s}: {g.get('verdict')} — {str(g.get('line'))[:170]}")
         res += [f"  NEW CRITICAL, tell the operator: {r.get('id')}: {str(r.get('reason'))[:150]}" for r in crit]
         sv = f.get("served_version") or {}
@@ -528,6 +528,7 @@ def summarize(g) -> list:
                 except (ValueError, TypeError, AttributeError):
                     pass
         return [f"plan: {(p or {}).get('plan_state') or 'NONE'} · harness freeze {'ON' if (p or {}).get('frozen') else 'OFF'}"
+                + (" · PROCESS: pilot (pilot rules, tick.md)" if (p or {}).get("process") == "pilot" else "")
                 + (f" · harness backlog {len(bl)} open in total ({recent} of them first filed in the last 24 h)"
                    if isinstance(bl, list) else "")]
     return [f"{n}: rc={last['rc']}" + (" (FAILED)" if rc_bad else "")]
