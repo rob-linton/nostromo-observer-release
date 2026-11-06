@@ -126,7 +126,8 @@ def steps(diagnose: bool) -> dict:
         "mainci": [[PY, str(b / "nostromo-main-ci.py"), "--json", "--max-age-min", "30"]],
         "snapshot": [[PY, str(b / "nostromo-tick-snapshot.py")] + (["--no-state-write"] if diagnose else [])],
         "plan": [[PY, str(b / "nostromo-plan-state.py"), "--json"],
-                 [PY, str(b / "nostromo-harness-backlog.py"), "list", "--open", "--json"]],
+                 [PY, str(b / "nostromo-harness-backlog.py"), "list", "--open", "--json"],
+                 [PY, str(b / "nostromo-harness-news.py"), "pending", "--json"]],
         "xo": [[PY, str(b / "nostromo-tick-write.py"), "--check-xo"]],
         "tokens": [[PY, str(b / "nostromo-token-kpi.py"), "tripwire"]],
         "slack": "slack",
@@ -530,8 +531,17 @@ def summarize(g) -> list:
         return [f"plan: {(p or {}).get('plan_state') or 'NONE'} · harness freeze {'ON' if (p or {}).get('frozen') else 'OFF'}"
                 + (" · PROCESS: pilot (pilot rules, tick.md)" if (p or {}).get("process") == "pilot" else "")
                 + (f" · harness backlog {len(bl)} open in total ({recent} of them first filed in the last 24 h)"
-                   if isinstance(bl, list) else "")]
+                   if isinstance(bl, list) else "")] + _news_line(rs)
     return [f"{n}: rc={last['rc']}" + (" (FAILED)" if rc_bad else "")]
+
+
+def _news_line(rs):
+    """The operator's pending policy orders (bin/nostromo-harness-news.py): one reminder line, or nothing."""
+    news = _json(rs[2]["out"]) if len(rs) > 2 else None
+    if not isinstance(news, list) or not news:
+        return []
+    return [f"HARNESS NEWS: {len(news)} operator policy order(s) not applied on this instance "
+            f"({', '.join(str(n.get('id')) for n in news)}) — run /harness-news"]
 
 
 ORDER = ("xo", "plan", "snapshot", "floor", "usage", "tokens", "mainci", "lanes", "slack", "disk", "reap", "guard")

@@ -83,6 +83,7 @@ stub("nostromo-tick-snapshot.py", "print('SNAPSHOT panes=4 lock: holder w3; wait
 stub("nostromo-plan-state.py", "print(json.dumps({'plan_state': 'IN_FLIGHT', 'frozen': True}))\n")
 stub("nostromo-token-kpi.py", "print('cost: 2 session(s) averaged > 250K context in the last hour (w1 600K, w2 400K): x')\n")
 stub("nostromo-harness-backlog.py", "print(json.dumps([{'id': 'a'}, {'id': 'b'}]))\n")
+stub("nostromo-harness-news.py", "print(json.dumps([]))\n")
 (P / "systemctl").write_text("#!/usr/bin/env bash\necho inactive\nexit 3\n")
 (P / "systemctl").chmod(0o755)
 ENV = dict(os.environ, NOSTROMO_PRELUDE_BIN=str(B), NOSTROMO_REPORTS_DIR=str(R), PATH=f"{P}:{os.environ['PATH']}",
@@ -258,6 +259,16 @@ _bl = [{"id": "a", "first_ts": (_now - datetime.timedelta(hours=1)).isoformat()}
 r11 = prelude("--only", "plan", env=env)[0]
 check("backlog: the open total, with the 24 h count labelled as a subset",
       "harness backlog 3 open in total (1 of them first filed in the last 24 h)" in r11.stdout)
+check("harness news: nothing pending prints no reminder", "HARNESS NEWS" not in r11.stdout)
+(B / "nostromo-harness-news.py").write_text("#!/usr/bin/env python3\nimport json\n"
+                                            "print(json.dumps([{'id': '2026-11-06-pilot-and-speed', 'title': 't'}]))\n")
+r11n = prelude("--only", "plan", env=env)[0]
+check("harness news: a pending order prints one reminder naming it and /harness-news",
+      "HARNESS NEWS: 1 operator policy order(s) not applied on this instance (2026-11-06-pilot-and-speed)"
+      " — run /harness-news" in r11n.stdout)
+(B / "nostromo-harness-news.py").write_text("#!/usr/bin/env python3\nprint('garbage')\n")
+check("harness news: unreadable output prints nothing (never a crash)",
+      "HARNESS NEWS" not in prelude("--only", "plan", env=env)[0].stdout)
 
 # usage-429-prelude-display: the back-off's time remaining is printed, and never a restart.
 _bo3 = dict(USAGE, budget_pressure=False, reasons=[],

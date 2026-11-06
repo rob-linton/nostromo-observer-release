@@ -9,6 +9,10 @@ itself. Part 2 is a MASTER_PLAN edit for the XO, and Part 3 is work for the proj
 The reasoning and the measurements are in the observer's plan of record (the samplecluster MASTER_PLAN §1 pilot block,
 and the operator's decisions 7, 7b, 7c and 7d).
 
+How an instance learns of it: the order is the news entry `Documentation/harness/news/2026-11-06-pilot-and-speed.md`.
+After the pull and restart below, the term types `/harness-news` into the XO, which applies Parts 2 and 3 and
+records the entry as applied on that instance. The tick prelude repeats a one-line reminder until it is done.
+
 ## Part 1: in the harness (git pull, then restart)
 
 On the instance's host, in its clone of this repo:

@@ -12,6 +12,7 @@ import 'package:http/http.dart' as http;
 import 'package:xterm/xterm.dart';
 
 import 'src/fatal_context.dart';
+import 'src/harness_news.dart';
 import 'src/ansi_sanitize.dart';
 import 'src/auth.dart';
 import 'src/broker_client.dart';
@@ -1530,11 +1531,53 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _onReady() {
     _broker?.markReady();
-    // The only ready-time inject is the controller-only `/tui default` (see
-    // _maybeInjectTuiDefault). Effort is NOT injected here: it is set by the
+    // The ready-time injects are the controller-only `/tui default` (see
+    // _maybeInjectTuiDefault) and, when operator policy orders are pending,
+    // `/harness-news` (_maybeInjectHarnessNews). Effort is NOT injected here: it is set by the
     // `--effort <level>` launch flag in _startPty, so there is no session-mode
     // effort to (re)apply and nothing to order after the renderer switch.
     _maybeInjectTuiDefault();
+    _maybeInjectHarnessNews();
+  }
+
+  // ---- `/harness-news` inject (CONTROLLER only) ---------------------------
+  bool _newsChecked = false;
+
+  /// Once per launch, on the CONTROLLER only: when this instance has operator
+  /// policy orders it has not applied (`bin/nostromo-harness-news.py pending
+  /// --count` > 0), type `/harness-news` so the XO applies them. Nothing is
+  /// typed when none are pending, the script is missing or fails, or
+  /// `OBSERVER_TERM_HARNESS_NEWS=0`. Typed after the `/tui default` inject has
+  /// settled, text then a separate Enter (slash-command autocomplete can
+  /// swallow a glued CR). The authority is the merged news entry, not this
+  /// keystroke: /harness-news re-checks it is the XO and reads the entries.
+  Future<void> _maybeInjectHarnessNews() async {
+    if (_newsChecked ||
+        widget.role != Role.controller ||
+        !harnessNewsEnabled(Platform.environment)) {
+      return;
+    }
+    _newsChecked = true;
+    final root = _controllerCwd();
+    final script = '$root/bin/nostromo-harness-news.py';
+    if (!File(script).existsSync()) return;
+    int pending;
+    try {
+      final r = await Process.run('python3', [script, 'pending', '--count'],
+              workingDirectory: root)
+          .timeout(const Duration(seconds: 20));
+      pending = r.exitCode == 0 ? parsePendingCount('${r.stdout}') : 0;
+    } catch (_) {
+      return;
+    }
+    if (pending <= 0) return;
+    await Future.delayed(const Duration(seconds: 6));
+    if (!mounted || _pty == null) return;
+    _pty!.write(Uint8List.fromList(utf8.encode(kHarnessNewsCommand)));
+    Future.delayed(const Duration(milliseconds: 150), () {
+      if (!mounted || _pty == null) return;
+      _pty!.write(Uint8List.fromList(utf8.encode('\r')));
+    });
   }
 
   // ---- `/tui default` renderer inject (CONTROLLER only) -------------------
