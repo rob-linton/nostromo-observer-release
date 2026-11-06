@@ -213,7 +213,7 @@ bool _headlessEnabled() {
 /// The `--effort` level every `claude` this term spawns launches with — the XO
 /// (controller pty), pty workers and headless workers alike — or null to pass
 /// NO `--effort` flag (session/account default). Set by the repo-root `.env`
-/// lever `OBSERVER_TERM_EFFORT` (default `xhigh`; see [resolveSpawnEffort] in
+/// lever `OBSERVER_TERM_EFFORT` (default `high`; see [resolveSpawnEffort] in
 /// src/effort.dart for the accepted values and the legacy
 /// `OBSERVER_TERM_ULTRACODE=0` back-compat), or — for a broker-spawned worker —
 /// the XO's level seeded at spawn. A worker then follows later XO changes via
@@ -1165,7 +1165,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     final model = TranscriptModel();
     if (mounted) setState(() => _transcript = model);
     // EFFORT — launched with `--effort <level>` (the XO's level seeded at spawn,
-    // else OBSERVER_TERM_EFFORT, default xhigh — see _spawnEffort), then kept in
+    // else OBSERVER_TERM_EFFORT, default high — see _spawnEffort), then kept in
     // step with the XO by SetEffortCmd. null = pass no flag (session/account
     // default), shown as "default" in the transcript header until the opening
     // `/effort current` reply reports the real level.
@@ -1264,7 +1264,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // Both workers and the controller spawn in bypass-permissions mode
         // so the orchestrator's /tick loop never stalls on a permission prompt.
         // Effort is set ONLY here, by the launch flag: `--effort <level>` (the
-        // OBSERVER_TERM_EFFORT level, default xhigh) from the first token, with
+        // OBSERVER_TERM_EFFORT level, default high) from the first token, with
         // no session-mode effort injected afterwards. No level configured → no
         // flag (session/account default).
         arguments: ptyClaudeArgs(

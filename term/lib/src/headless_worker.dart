@@ -223,7 +223,7 @@ class HeadlessWorker {
 
   /// Reasoning effort, passed as `--effort` (parity with pty panes, which spawn
   /// with the same flag). The term passes the OBSERVER_TERM_EFFORT level
-  /// (default `xhigh`; see `resolveSpawnEffort` in effort.dart). Empty = no
+  /// (default `high`; see `resolveSpawnEffort` in effort.dart). Empty = no
   /// `--effort` flag = the session/account default.
   ///
   /// This is the LAUNCH level; the worker then follows the XO's effort live via

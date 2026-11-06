@@ -29,13 +29,14 @@ library;
 import 'dart:io' show stderr;
 
 /// The effort level used when nothing overrides it (and the fallback for an
-/// unrecognised value).
-const String kDefaultSpawnEffort = 'xhigh';
+/// unrecognised value). `high` since 2026-11-06 (operator: faster, cheaper
+/// turns; was `xhigh`). `.env` `OBSERVER_TERM_EFFORT` still overrides it.
+const String kDefaultSpawnEffort = 'high';
 
 /// The levels the harness passes as `--effort` — the ones `claude --help` lists.
 /// `ultracode` is deliberately NOT here. `claude` does accept it as an unlisted
 /// `--effort` alias (since 2.1.203), which would switch ultracode on, but the
-/// operator directive (2026-09-23) is xhigh with no ultracode — so asking for it
+/// operator directive (2026-09-23) is no ultracode — so asking for it
 /// is refused like any other invalid value: warn and fall back to the default.
 const Set<String> kValidSpawnEfforts = {
   'low',

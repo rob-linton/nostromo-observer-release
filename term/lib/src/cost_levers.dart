@@ -15,10 +15,12 @@ library;
 
 import 'dart:convert';
 
-/// Default compaction window, in tokens (simulated on the fleet's real context
-/// growth: 300K saved 26% of spend with ~10 compactions per lane per day; 200K
-/// saved about the same with 2.6× the compactions).
-const int kDefaultCompactWindow = 300000;
+/// Default compaction window, in tokens. 500K since 2026-11-06: the operator's
+/// measured setting (lane context −45 %, spend per merged PR −20 % vs the
+/// 1M default, with half the compactions of 300K, and each compaction re-loads
+/// the lane's skills). Simulated earlier: 300K saved 26 % with ~10 compactions
+/// per lane per day.
+const int kDefaultCompactWindow = 500000;
 
 /// Bounds Claude Code accepts for CLAUDE_CODE_AUTO_COMPACT_WINDOW.
 const int kMinCompactWindow = 100000;

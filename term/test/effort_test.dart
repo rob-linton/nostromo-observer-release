@@ -15,9 +15,9 @@ void main() {
   }
 
   group('resolveSpawnEffort — OBSERVER_TERM_EFFORT unset', () {
-    test('defaults to xhigh with no warning', () {
+    test('defaults to high with no warning', () {
       final r = resolve(const {});
-      expect(r.level, 'xhigh');
+      expect(r.level, 'high');
       expect(r.level, kDefaultSpawnEffort);
       expect(r.warnings, isEmpty);
     });
@@ -27,7 +27,7 @@ void main() {
         'PATH': '/usr/bin',
         'OBSERVER_TERM_HEADLESS': '0',
       });
-      expect(r.level, 'xhigh');
+      expect(r.level, 'high');
       expect(r.warnings, isEmpty);
     });
   });
@@ -80,16 +80,16 @@ void main() {
     });
   });
 
-  group('resolveSpawnEffort — invalid values warn + fall back to xhigh', () {
+  group('resolveSpawnEffort — invalid values warn + fall back to high', () {
     test(
-      '"ultracode" is refused (operator: no ultracode) → xhigh + warning',
+      '"ultracode" is refused (operator: no ultracode) → high + warning',
       () {
         final r = resolve(const {'OBSERVER_TERM_EFFORT': 'ultracode'});
-        expect(r.level, 'xhigh');
+        expect(r.level, 'high');
         expect(r.warnings, hasLength(1));
         expect(r.warnings.single, contains('OBSERVER_TERM_EFFORT'));
         expect(r.warnings.single, contains('ultracode'));
-        expect(r.warnings.single, contains('xhigh'));
+        expect(r.warnings.single, contains('high'));
         // One line — never a multi-line dump into stderr.
         expect(r.warnings.single, isNot(contains('\n')));
       },
@@ -97,23 +97,23 @@ void main() {
 
     test('"ULTRACODE" (any case) is rejected the same way', () {
       final r = resolve(const {'OBSERVER_TERM_EFFORT': ' ULTRACODE '});
-      expect(r.level, 'xhigh');
+      expect(r.level, 'high');
       expect(r.warnings, hasLength(1));
     });
 
-    test('garbage → xhigh + a warning quoting the raw value', () {
+    test('garbage → high + a warning quoting the raw value', () {
       final r = resolve(const {'OBSERVER_TERM_EFFORT': 'turbo-9000'});
-      expect(r.level, 'xhigh');
+      expect(r.level, 'high');
       expect(r.warnings, hasLength(1));
       expect(r.warnings.single, contains('"turbo-9000"'));
     });
 
     test(
-      'a truthy-looking value ("1", "yes") is NOT a level → xhigh + warning',
+      'a truthy-looking value ("1", "yes") is NOT a level → high + warning',
       () {
         for (final v in ['1', 'yes', 'true', 'on']) {
           final r = resolve({'OBSERVER_TERM_EFFORT': v});
-          expect(r.level, 'xhigh', reason: 'value "$v"');
+          expect(r.level, 'high', reason: 'value "$v"');
           expect(r.warnings, hasLength(1), reason: 'value "$v"');
         }
       },
@@ -122,7 +122,7 @@ void main() {
     test('the default warn sink (stderr) does not throw', () {
       expect(
         resolveSpawnEffort(const {'OBSERVER_TERM_EFFORT': 'bogus'}),
-        'xhigh',
+        'high',
       );
     });
   });
@@ -136,16 +136,16 @@ void main() {
       });
     }
 
-    test('OBSERVER_TERM_ULTRACODE=1 (EFFORT unset) → xhigh', () {
+    test('OBSERVER_TERM_ULTRACODE=1 (EFFORT unset) → high', () {
       final r = resolve(const {'OBSERVER_TERM_ULTRACODE': '1'});
-      expect(r.level, 'xhigh');
+      expect(r.level, 'high');
       expect(r.warnings, isEmpty);
     });
 
-    test('any non-falsy legacy value ("true", "yes") → xhigh', () {
+    test('any non-falsy legacy value ("true", "yes") → high', () {
       for (final v in ['true', 'yes', 'on']) {
         final r = resolve({'OBSERVER_TERM_ULTRACODE': v});
-        expect(r.level, 'xhigh', reason: 'value "$v"');
+        expect(r.level, 'high', reason: 'value "$v"');
         expect(r.warnings, isEmpty, reason: 'value "$v"');
       }
     });
@@ -169,13 +169,13 @@ void main() {
       expect(r.level, isNull);
     });
 
-    test('an invalid EFFORT still falls back to xhigh (not to the legacy '
+    test('an invalid EFFORT still falls back to high (not to the legacy '
         'ULTRACODE=0 null) and warns', () {
       final r = resolve(const {
         'OBSERVER_TERM_EFFORT': 'bogus',
         'OBSERVER_TERM_ULTRACODE': '0',
       });
-      expect(r.level, 'xhigh');
+      expect(r.level, 'high');
       expect(r.warnings, hasLength(1));
     });
 

@@ -132,9 +132,11 @@ re-wrote the whole context: 221 such rebuilds. About 6 gate runs per merged PR (
 per-request overhead is small (a subagent starts at 26K), so trimming prompts or tools is not a lever.
 
 **Levers, and why each is shaped as it is:**
-- **Compaction window 300K** (`term/lib/src/cost_levers.dart`). Replayed on the real context growth: 300K saves
-  26% with about 10 compactions per lane per day; 200K saves about the same with 2.6× the compactions; 400K saves
-  22%. The lane-state hook (`bin/nostromo-lane-state.py`) is what keeps a compaction from losing the lane's place.
+- **Compaction window 500K** (`term/lib/src/cost_levers.dart`; 300K until 2026-11-06). Replayed on the real
+  context growth: 300K saves 26% with about 10 compactions per lane per day; 200K saves about the same with 2.6×
+  the compactions; 400K saves 22%. Measured live at 500K over 24 h (4-5 Nov): lane context per call −45%, spend per
+  merged PR −20% at first, with lane compactions doubled. Each compaction reloads the lane's skills, so the
+  operator kept 500K over 300K. The lane-state hook (`bin/nostromo-lane-state.py`) is what keeps a compaction from losing the lane's place.
 - **Sliced waits** (`bin/nostromo-slice`), not a 1-hour subagent cache. The runner detaches the command (so a
   Bash timeout loses nothing) but ties it to the `claude` process that started it: if that session exits, the
   command is killed, so a restarted lane never leaves a build holding the shared cargo lock. `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h`

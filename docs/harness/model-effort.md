@@ -4,7 +4,7 @@ Archived engineering notes. These excerpts describe behavior and test methods fr
 
 ~~~~text
 ## The launch flag
-- Every pane, XO or crew, pty or headless, starts `claude` with `--effort <level>` (default `xhigh`) and
+- Every pane, XO or crew, pty or headless, starts `claude` with `--effort <level>` (default `high` since 2026-11-06, was `xhigh`) and
   `--settings '{"ultracode":false}'` (`kNoUltracodeArgs` in `term/lib/src/claude_args.dart`). The second
   flag matters: any settings source holding `"ultracode": true` would otherwise switch ultracode on and
   beat `--effort`. Flag settings outrank user, project and local settings (only managed/policy settings
@@ -12,9 +12,9 @@ Archived engineering notes. These excerpts describe behavior and test methods fr
 - The level comes from `.env` `OBSERVER_TERM_EFFORT`, resolved by `resolveSpawnEffort(env)` in
   `term/lib/src/effort.dart`: `low` / `medium` / `high` / `xhigh` / `max` give that level; `0` / `false`
   / `off` / `no` / `none` / `default` / empty give no flag (the account default); anything else warns on
-  stderr and falls back to `xhigh`. `ultracode` is refused on purpose (operator 2026-09-23: xhigh, no
+  stderr and falls back to the default. `ultracode` is refused on purpose (operator 2026-09-23: no
   ultracode). When `OBSERVER_TERM_EFFORT` is unset, the legacy `OBSERVER_TERM_ULTRACODE` still works: a
-  falsy value drops the flag, anything else means `xhigh`.
+  falsy value drops the flag, anything else means the default.
 - At launch the term never types `/effort <level>`: an interactive one would also save the level as the
   login's default in `~/.claude/settings.json`, and `/clear` keeps the launch level anyway. It sends the
   read-only `/effort current` to headless workers (below); the one typed `/effort <level>` is a relayed

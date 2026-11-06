@@ -108,9 +108,9 @@ void main() {
       model: '',
     );
 
-    test('unset → --effort xhigh on both paths', () {
-      expect(valueOf(pty({}), '--effort'), 'xhigh');
-      expect(valueOf(headless({}), '--effort'), 'xhigh');
+    test('unset → --effort high on both paths', () {
+      expect(valueOf(pty({}), '--effort'), 'high');
+      expect(valueOf(headless({}), '--effort'), 'high');
     });
     test('OBSERVER_TERM_EFFORT=off → no --effort on either path, but '
         'ultracode is still forced off', () {
@@ -127,8 +127,8 @@ void main() {
     });
     test('ultracode never reaches the command line', () {
       const env = {'OBSERVER_TERM_EFFORT': 'ultracode'};
-      expect(valueOf(pty(env), '--effort'), 'xhigh');
-      expect(valueOf(headless(env), '--effort'), 'xhigh');
+      expect(valueOf(pty(env), '--effort'), 'high');
+      expect(valueOf(headless(env), '--effort'), 'high');
       // The only ultracode on the command line is the override turning it OFF.
       for (final a in [pty(env), headless(env)]) {
         expect(a.where((x) => x.contains('ultracode')), [kNoUltracodeSettings]);

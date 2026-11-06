@@ -16,9 +16,9 @@ String? valueOf(List<String> args, String flag) {
 
 void main() {
   group('resolveCompactWindow', () {
-    test('unset or empty → the 300K default', () {
+    test('unset or empty → the 500K default', () {
       expect(resolveCompactWindow({}), kDefaultCompactWindow);
-      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': ' '}), 300000);
+      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': ' '}), 500000);
     });
     test('off / 0 / default → Claude Code default (null)', () {
       for (final v in ['off', 'OFF', '0', 'default']) {
@@ -27,9 +27,9 @@ void main() {
     });
     test('a number in range is used; out of range or junk → default', () {
       expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': '200000'}), 200000);
-      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': '50000'}), 300000);
-      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': '2000000'}), 300000);
-      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': '3OOk'}), 300000);
+      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': '50000'}), 500000);
+      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': '2000000'}), 500000);
+      expect(resolveCompactWindow({'OBSERVER_TERM_COMPACT_WINDOW': '3OOk'}), 500000);
     });
   });
 
@@ -37,13 +37,13 @@ void main() {
     test('every pane gets CLAUDE_CODE_AUTO_COMPACT_WINDOW, XO and crew', () {
       for (final ctl in [true, false]) {
         final env = buildEnvAllowlist(paneId: 'p', isController: ctl, env: const {});
-        expect(env['CLAUDE_CODE_AUTO_COMPACT_WINDOW'], '300000');
+        expect(env['CLAUDE_CODE_AUTO_COMPACT_WINDOW'], '500000');
       }
     });
     test('an explicit CLAUDE_CODE_AUTO_COMPACT_WINDOW in the term env wins', () {
       final env = buildEnvAllowlist(
-          paneId: 'p', isController: false, env: const {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '500000'});
-      expect(env['CLAUDE_CODE_AUTO_COMPACT_WINDOW'], '500000');
+          paneId: 'p', isController: false, env: const {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '700000'});
+      expect(env['CLAUDE_CODE_AUTO_COMPACT_WINDOW'], '700000');
     });
     test('off leaves it unset', () {
       final env = buildEnvAllowlist(
