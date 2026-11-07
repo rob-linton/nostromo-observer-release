@@ -69,6 +69,12 @@ const LOCK_MAX_TRIES: u32 = 6;
 /// made the 1172 s grow to 1782 s (2026-10-01), so a guess errs long rather than short. Ten
 /// minutes is still short enough that a lost header costs only a few skipped readings.
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 600;
+/// Ceiling on the doubling backoff for a 429 that gives no usable wait (`Retry-After: 0`, missing
+/// or unreadable): 600 s, then 1200 s, then this, until a good answer resets it. The endpoint
+/// answers almost every 429 with `Retry-After: 0` and "Please try again later", and re-asking on
+/// the next 180 s cycle kept the busiest accounts refused for hours (2026-11-07: 686 of 695
+/// refusals said 0; operator3 went 163 min and operator6 91 min without a reading).
+pub const ESCALATED_RETRY_AFTER_MAX_SECS: u64 = 1800;
 /// Ceiling on any usage backoff, parsed from a header or restored from the vault, so one bad
 /// header (or a vault copied from a host whose clock is ahead) cannot stop the poller from
 /// measuring an account for a day.
@@ -732,13 +738,19 @@ fn parse_retry_after_secs(value: &str, now_ms: i64) -> Option<u64> {
     Some(((delta_ms + 999) / 1000) as u64)
 }
 
-/// The backoff, in seconds, to apply after a 429 whose `Retry-After` header is `header`:
-/// the parsed value capped at [`MAX_RETRY_AFTER_SECS`], or [`DEFAULT_RETRY_AFTER_SECS`] when
-/// the header is missing or unreadable.
-fn retry_after_backoff_secs(header: Option<&str>, now_ms: i64) -> u64 {
+/// The backoff, in seconds, to apply after a 429 whose `Retry-After` header is `header`, when
+/// the account's previous backoff (since its last good answer) was `prev_secs` (0 for none):
+/// a positive parsed value capped at [`MAX_RETRY_AFTER_SECS`]. A 429 that gives no usable wait
+/// (missing, unreadable, or 0 / a date already past, which is what this endpoint sends with
+/// "Please try again later") is still a refusal, so it backs off [`DEFAULT_RETRY_AFTER_SECS`],
+/// doubling on each further refusal up to [`ESCALATED_RETRY_AFTER_MAX_SECS`].
+fn retry_after_backoff_secs(header: Option<&str>, now_ms: i64, prev_secs: u64) -> u64 {
     match header.and_then(|h| parse_retry_after_secs(h, now_ms)) {
-        Some(secs) => secs.min(MAX_RETRY_AFTER_SECS),
-        None => DEFAULT_RETRY_AFTER_SECS,
+        Some(secs) if secs > 0 => secs.min(MAX_RETRY_AFTER_SECS),
+        _ if prev_secs >= DEFAULT_RETRY_AFTER_SECS => prev_secs
+            .saturating_mul(2)
+            .min(ESCALATED_RETRY_AFTER_MAX_SECS),
+        _ => DEFAULT_RETRY_AFTER_SECS,
     }
 }
 
@@ -1182,7 +1194,10 @@ async fn poll_one(
         Err(UsageFetchError::RateLimited { retry_after }) => {
             use rand::Rng;
             let now = now_millis();
-            let secs = retry_after_backoff_secs(retry_after.as_deref(), now);
+            // `entry` is the snapshot taken before the gate above cleared an expired backoff
+            // in the vault, so it still holds the last backoff (0 after a good answer).
+            let prev_secs = u64::try_from(entry.retry_after_secs).unwrap_or(0);
+            let secs = retry_after_backoff_secs(retry_after.as_deref(), now, prev_secs);
             let jitter_ms =
                 rand::thread_rng().gen_range(RETRY_AFTER_JITTER_MIN_MS..=RETRY_AFTER_JITTER_MAX_MS);
             let until = backoff_until_ms(now, secs, jitter_ms);
@@ -3328,6 +3343,52 @@ mod tests {
         assert_eq!(fake.hits(), 1);
     }
 
+    /// What the endpoint actually sends (2026-11-07, 686 of 695 refusals): 429 "Please try
+    /// again later" with `Retry-After: 0`. That is a refusal, not "ask now": the old poller
+    /// re-asked every 180 s and the busiest accounts stayed refused for hours. Each further
+    /// refusal doubles the wait to the 30 min ceiling; a good answer resets it.
+    #[tokio::test]
+    async fn a_429_with_retry_after_zero_backs_off_and_escalates_until_a_good_answer() {
+        let fake = fake_usage_endpoint(FakeReply::RateLimited(Some("0"))).await;
+        let state = state_with_inactive_account("acct").await;
+        let mut cache = std::collections::HashMap::new();
+        async fn expire(state: &crate::state::AppState) {
+            state
+                .usage_vault
+                .lock()
+                .await
+                .accounts
+                .get_mut("acct")
+                .unwrap()
+                .rate_limited_until_ms = now_millis() - 1;
+        }
+
+        // 1. "0" backs off the default, and the next cycle sends nothing.
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(u.retry_after_secs, 600, "Retry-After 0 is not a zero wait");
+        assert!(u.rate_limited_until_ms > now_millis() + 590_000);
+        poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 1, "no request inside the back-off");
+
+        // 2. Each further refusal doubles the wait, up to the 30 min ceiling.
+        for want in [1200, 1800, 1800] {
+            expire(&state).await;
+            let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+            assert_eq!(u.retry_after_secs, want);
+        }
+        assert_eq!(fake.hits(), 4);
+
+        // 3. A good answer resets it: the next "0" starts again at the default.
+        expire(&state).await;
+        fake.set(FakeReply::Ok);
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(u.state, UsageState::Fresh);
+        fake.set(FakeReply::RateLimited(Some("0")));
+        let u = poll_one(&state, "acct", false, &mut cache, &fake.url).await;
+        assert_eq!(u.retry_after_secs, 600);
+        assert_eq!(fake.hits(), 6);
+    }
+
     /// The backoff survives a broker restart: a new broker that loads the vault the old one
     /// wrote sends no request either.
     #[tokio::test]
@@ -3448,7 +3509,30 @@ mod tests {
         assert_eq!(parse_retry_after_secs("415", NOW), Some(415));
         assert_eq!(parse_retry_after_secs(" 1172 ", NOW), Some(1172));
         assert_eq!(parse_retry_after_secs("0", NOW), Some(0));
-        assert_eq!(retry_after_backoff_secs(Some("1782"), NOW), 1782);
+        assert_eq!(retry_after_backoff_secs(Some("1782"), NOW, 0), 1782);
+    }
+
+    #[test]
+    fn retry_after_zero_or_unusable_escalates_and_a_real_value_is_honoured() {
+        let past = http_date(NOW - 60_000);
+        for h in [Some("0"), Some(past.as_str()), None, Some("soon")] {
+            assert_eq!(
+                retry_after_backoff_secs(h, NOW, 0),
+                600,
+                "{h:?} first refusal"
+            );
+            assert_eq!(retry_after_backoff_secs(h, NOW, 600), 1200, "{h:?} second");
+            assert_eq!(retry_after_backoff_secs(h, NOW, 1200), 1800, "{h:?} third");
+            assert_eq!(retry_after_backoff_secs(h, NOW, 1800), 1800, "{h:?} capped");
+            assert_eq!(
+                retry_after_backoff_secs(h, NOW, 21_600),
+                1800,
+                "{h:?} after a long one"
+            );
+        }
+        // A positive server value is the server's answer, whatever came before.
+        assert_eq!(retry_after_backoff_secs(Some("415"), NOW, 1800), 415);
+        assert_eq!(retry_after_backoff_secs(Some("3600"), NOW, 0), 3600);
     }
 
     #[test]
@@ -3476,13 +3560,13 @@ mod tests {
             parse_retry_after_secs(&http_date(NOW - 60_000), NOW),
             Some(0)
         );
-        assert_eq!(retry_after_backoff_secs(Some(&in_10_min), NOW), 600);
+        assert_eq!(retry_after_backoff_secs(Some(&in_10_min), NOW, 0), 600);
     }
 
     #[test]
     fn retry_after_missing_or_garbage_uses_the_default() {
         assert_eq!(DEFAULT_RETRY_AFTER_SECS, 600);
-        assert_eq!(retry_after_backoff_secs(None, NOW), 600);
+        assert_eq!(retry_after_backoff_secs(None, NOW, 0), 600);
         for bad in [
             "",
             "   ",
@@ -3497,23 +3581,23 @@ mod tests {
                 None,
                 "{bad:?} must not parse"
             );
-            assert_eq!(retry_after_backoff_secs(Some(bad), NOW), 600, "{bad:?}");
+            assert_eq!(retry_after_backoff_secs(Some(bad), NOW, 0), 600, "{bad:?}");
         }
     }
 
     #[test]
     fn retry_after_absurd_values_are_capped_at_six_hours() {
         assert_eq!(MAX_RETRY_AFTER_SECS, 21_600);
-        assert_eq!(retry_after_backoff_secs(Some("21600"), NOW), 21_600);
-        assert_eq!(retry_after_backoff_secs(Some("21601"), NOW), 21_600);
-        assert_eq!(retry_after_backoff_secs(Some("999999999"), NOW), 21_600);
+        assert_eq!(retry_after_backoff_secs(Some("21600"), NOW, 0), 21_600);
+        assert_eq!(retry_after_backoff_secs(Some("21601"), NOW, 0), 21_600);
+        assert_eq!(retry_after_backoff_secs(Some("999999999"), NOW, 0), 21_600);
         // Too many digits for a u64: absurd, not garbage, so capped rather than defaulted.
         assert_eq!(
-            retry_after_backoff_secs(Some("99999999999999999999999"), NOW),
+            retry_after_backoff_secs(Some("99999999999999999999999"), NOW, 0),
             21_600
         );
         let in_3_days = http_date(NOW + 3 * 24 * 3600 * 1000);
-        assert_eq!(retry_after_backoff_secs(Some(&in_3_days), NOW), 21_600);
+        assert_eq!(retry_after_backoff_secs(Some(&in_3_days), NOW, 0), 21_600);
         // And the instant built from it never passes the cap, jitter included.
         assert_eq!(
             backoff_until_ms(NOW, 21_600, 5_000),
