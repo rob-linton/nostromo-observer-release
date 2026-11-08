@@ -155,6 +155,8 @@ def _snapshot(usage: dict, now: datetime) -> dict:
             "active": bool(a.get("is_active")),
             "h5": _num(fh.get("utilization")),
             "h5_reset_ms": fh.get("resets_at_ms"),
+            # False when the endpoint answered null: no 5h window is open (broker #2026-11-08).
+            "h5_open": fh.get("open", True) is not False,
             "d7": _num(sd.get("utilization")),
             "d7_reset_ms": sd.get("resets_at_ms"),
             "state": a.get("state"),
@@ -344,6 +346,7 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         rec = {
             "email": a["email"], "active": a["active"], "state": a["state"],
             "five_hour_pct": h5, "five_hour_resets_local": _local(a["h5_reset_ms"]),
+            "five_hour_open": a.get("h5_open", True),
             "seven_day_pct": d7, "seven_day_resets_local": _local(a["d7_reset_ms"]),
             "unusable": bool((h5 is not None and h5 >= 100) or (d7 is not None and d7 >= 100)
                              or a.get("state") == "needs_login"),
@@ -512,7 +515,9 @@ def _human(res: dict, recorded) -> str:
         if r["stale"]:
             flags.append("STALE broker reading " + ("never taken" if r["measured_age_min"] is None
                                                     else f"{r['measured_age_min']:g}m old"))
-        line = (f"{mark} {r['email']}: 5h {_fmt(r['five_hour_pct'])} (resets {r['five_hour_resets_local']}) "
+        h5_txt = (f"{_fmt(r['five_hour_pct'])} (resets {r['five_hour_resets_local']})"
+                  if r.get("five_hour_open", True) else "none (no 5h window open)")
+        line = (f"{mark} {r['email']}: 5h {h5_txt} "
                 f"| 7d {_fmt(r['seven_day_pct'])}")
         if r["delta_min"] is not None:
             d5 = r["delta_5h_pct"]

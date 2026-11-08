@@ -92,8 +92,17 @@ pub struct UsageConfig {
     /// Master enable for the whole feature (poller + panel).
     pub enabled: bool,
     /// How often to poll the usage endpoint. The endpoint itself rate-limits, so
-    /// keep this modest (default 180s).
+    /// keep this modest (default 180s). Only the ACTIVE account is asked every cycle;
+    /// spares follow `spare_poll_interval_secs`.
     pub usage_poll_interval_secs: u64,
+    /// How old a spare (inactive) account's good reading may get before the poller asks
+    /// again (default 720 s, under the 15 min the usage tools call stale). A spare's numbers
+    /// move only when someone uses it, and every host that shares an account polls it too:
+    /// on 2026-11-08 asking all 13 accounts every 180 s drew ~26 refusals an hour, all with
+    /// `Retry-After: 0`, and left most spares unmeasured for 10-30 min at a time. At most
+    /// `ceil(spares x interval / this)` due spares are asked per cycle, oldest reading first,
+    /// so the requests spread over the cycles instead of arriving as one burst.
+    pub spare_poll_interval_secs: u64,
     /// Refresh an inactive account's access token when it's within this many
     /// seconds of expiry (default 40 min).
     pub refresh_margin_secs: i64,
@@ -145,6 +154,7 @@ impl Default for UsageConfig {
         Self {
             enabled: true,
             usage_poll_interval_secs: 180,
+            spare_poll_interval_secs: 720,
             refresh_margin_secs: 40 * 60,
             credential_path: None,
             extra_credential_paths: Vec::new(),
@@ -186,6 +196,15 @@ impl UsageConfig {
                 cfg.usage_poll_interval_secs = n.max(10);
             }
         }
+        if let Ok(v) = std::env::var("NOSTROMO_USAGE_SPARE_POLL_SECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                cfg.spare_poll_interval_secs = n;
+            }
+        }
+        // A spare is never asked more often than the active account.
+        cfg.spare_poll_interval_secs = cfg
+            .spare_poll_interval_secs
+            .max(cfg.usage_poll_interval_secs);
         // Env sets the DEFAULT, never the explicit value: a `.env` line is how the
         // operator says "start this way", while `POST /usage/autoswap` is how they
         // say "be this way now". If env clobbered `autoswap`, enabling failover at
@@ -299,6 +318,15 @@ pub struct UsageWindow {
     pub utilization: f64,
     /// When this window resets, epoch ms (parsed from the endpoint's ISO string).
     pub resets_at_ms: Option<i64>,
+    /// False when the endpoint answered `null` for this window: no window is open (nothing
+    /// used in it yet), so `utilization` 0.0 means "no window", not a measured 0 %. Readers
+    /// show it as such. Failover math is unchanged (no window = nothing used).
+    #[serde(default = "window_open_default")]
+    pub open: bool,
+}
+
+fn window_open_default() -> bool {
+    true
 }
 
 impl UsageWindow {
@@ -306,6 +334,16 @@ impl UsageWindow {
         Self {
             utilization: 0.0,
             resets_at_ms: None,
+            open: true,
+        }
+    }
+
+    /// The endpoint answered `null` for this window.
+    fn absent() -> Self {
+        Self {
+            utilization: 0.0,
+            resets_at_ms: None,
+            open: false,
         }
     }
 }
@@ -606,6 +644,7 @@ impl WindowRaw {
         UsageWindow {
             utilization: self.utilization.unwrap_or(0.0),
             resets_at_ms: self.resets_at.as_deref().and_then(parse_rfc3339_ms),
+            open: true,
         }
     }
 }
@@ -662,6 +701,12 @@ enum UsageFetchError {
     /// is valid header text; `None` otherwise.
     RateLimited {
         retry_after: Option<String>,
+        /// The response's `request-id`, for matching the refusal with the server's records.
+        request_id: Option<String>,
+        /// Every rate-limit or retry header the server sent, then the body, clipped. The
+        /// broker used to keep only Retry-After (always 0 on this endpoint), so the log could
+        /// not say what the server actually answered.
+        detail: String,
     },
     Other(anyhow::Error),
 }
@@ -669,7 +714,7 @@ enum UsageFetchError {
 impl std::fmt::Display for UsageFetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::RateLimited { retry_after } => write!(
+            Self::RateLimited { retry_after, .. } => write!(
                 f,
                 "usage endpoint 429 Too Many Requests (Retry-After {})",
                 retry_after.as_deref().unwrap_or("missing")
@@ -685,11 +730,44 @@ impl From<reqwest::Error> for UsageFetchError {
     }
 }
 
+/// Longest slice of a 429 body kept for the log line.
+const RATE_LIMIT_BODY_MAX_CHARS: usize = 400;
+
+fn header_text(resp: &reqwest::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+/// The headers worth logging from a refusal: anything naming a rate limit or a retry. Server
+/// text, never a credential (the request's own Authorization header is not in a response).
+fn rate_limit_headers(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .iter()
+        .filter(|(k, _)| {
+            let k = k.as_str();
+            k.contains("ratelimit") || k.contains("rate-limit") || k.contains("retry")
+        })
+        .map(|(k, v)| format!("{}={}", k.as_str(), v.to_str().unwrap_or("<binary>")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clip_body(body: &str) -> String {
+    body.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(RATE_LIMIT_BODY_MAX_CHARS)
+        .collect()
+}
+
 async fn fetch_usage(
     client: &reqwest::Client,
     usage_url: &str,
     access_token: &str,
-) -> Result<UsageResponse, UsageFetchError> {
+) -> Result<(UsageResponse, Option<String>), UsageFetchError> {
     let resp = client
         .get(usage_url)
         .bearer_auth(access_token)
@@ -697,20 +775,27 @@ async fn fetch_usage(
         .send()
         .await?;
     let status = resp.status();
+    let request_id = header_text(&resp, "request-id");
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        return Err(UsageFetchError::RateLimited { retry_after });
+        let retry_after = header_text(&resp, reqwest::header::RETRY_AFTER.as_str());
+        let headers = rate_limit_headers(&resp);
+        let body = resp.text().await.unwrap_or_default();
+        let detail = format!("headers[{headers}] body[{}]", clip_body(&body));
+        return Err(UsageFetchError::RateLimited {
+            retry_after,
+            request_id,
+            detail,
+        });
     }
     if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
         return Err(UsageFetchError::Other(anyhow::anyhow!(
-            "usage endpoint {status}"
+            "usage endpoint {status} request_id={} body[{}]",
+            request_id.as_deref().unwrap_or("none"),
+            clip_body(&body)
         )));
     }
-    Ok(resp.json::<UsageResponse>().await?)
+    Ok((resp.json::<UsageResponse>().await?, request_id))
 }
 
 /// Seconds from `now_ms` until the server says to retry, from a `Retry-After` value
@@ -902,6 +987,53 @@ pub async fn run_poller(state: AppState) {
     }
 }
 
+/// One account as `plan_polls` sees it.
+#[derive(Clone, Debug)]
+struct PollCandidate {
+    key: String,
+    is_active: bool,
+    /// When this account last got a good answer, epoch ms (0 = never).
+    last_ok_ms: i64,
+    /// A 429 back-off is in force. `poll_one` sends no request for it, so it costs nothing.
+    rate_limited: bool,
+    /// Last cycle's row for it is a real measurement (`Fresh`).
+    has_fresh_row: bool,
+}
+
+/// The accounts `run_cycle` hands to `poll_one` this cycle; every other account keeps last
+/// cycle's good row. Always polled: the active account, an account in a 429 back-off (the
+/// gate in `poll_one` answers it with no request), and any account without a good row (never
+/// measured, or its last request failed). A spare with a good row is due once its reading is
+/// `spare_secs` old, and at most `ceil(spares x interval_secs / spare_secs)` due spares are
+/// polled per cycle, oldest reading first, so they spread across cycles.
+fn plan_polls(
+    candidates: &[PollCandidate],
+    now_ms: i64,
+    interval_secs: u64,
+    spare_secs: u64,
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut due: Vec<&PollCandidate> = Vec::new();
+    let mut spares = 0u64;
+    for c in candidates {
+        if c.is_active || c.rate_limited || !c.has_fresh_row {
+            out.insert(c.key.clone());
+            continue;
+        }
+        spares += 1;
+        if now_ms.saturating_sub(c.last_ok_ms) >= (spare_secs as i64).saturating_mul(1000) {
+            due.push(c);
+        }
+    }
+    let spare_secs = spare_secs.max(1);
+    let budget = (spares * interval_secs).div_ceil(spare_secs).max(1) as usize;
+    due.sort_by_key(|c| c.last_ok_ms);
+    for c in due.into_iter().take(budget) {
+        out.insert(c.key.clone());
+    }
+    out
+}
+
 async fn run_cycle(
     state: &AppState,
     ident_cache: &mut std::collections::HashMap<String, Identity>,
@@ -915,10 +1047,60 @@ async fn run_cycle(
         vault.accounts.keys().cloned().collect()
     };
 
+    // 2a. Which accounts to ask this cycle (see `plan_polls`): the active one always, spares
+    //     only when their good reading is older than `spare_poll_interval_secs`, a few per
+    //     cycle. The rest keep their last good row, unchanged except for label and toggles.
+    let now = now_millis();
+    let prev = state.usage.load_full();
+    let (candidates, entries) = {
+        let vault = state.usage_vault.lock().await;
+        let candidates: Vec<PollCandidate> = keys
+            .iter()
+            .map(|k| {
+                let e = vault.accounts.get(k);
+                PollCandidate {
+                    key: k.clone(),
+                    is_active: active_key.as_deref() == Some(k.as_str()),
+                    last_ok_ms: e.map(|e| e.last_ok_ms).unwrap_or(0),
+                    rate_limited: e.is_some_and(|e| e.rate_limited_until_ms > now),
+                    has_fresh_row: prev
+                        .iter()
+                        .any(|u| &u.account_key == k && u.state == UsageState::Fresh),
+                }
+            })
+            .collect();
+        let entries: std::collections::HashMap<String, VaultEntry> = keys
+            .iter()
+            .filter_map(|k| vault.accounts.get(k).map(|e| (k.clone(), e.clone())))
+            .collect();
+        (candidates, entries)
+    };
+    let to_poll = plan_polls(
+        &candidates,
+        now,
+        state.usage_config.usage_poll_interval_secs,
+        state.usage_config.spare_poll_interval_secs,
+    );
+
     let mut results: Vec<AccountUsage> = Vec::new();
     for key in keys {
         let is_active = active_key.as_deref() == Some(key.as_str());
-        let usage = poll_one(state, &key, is_active, ident_cache, USAGE_URL).await;
+        let held = if to_poll.contains(&key) {
+            None
+        } else {
+            prev.iter().find(|u| u.account_key == key).cloned()
+        };
+        let usage = match held {
+            Some(mut u) => {
+                if let Some(e) = entries.get(&key) {
+                    u.label = label_for(&state.usage_config, e);
+                    u.auto_enabled = !e.excluded_from_auto;
+                }
+                u.is_active = is_active;
+                u
+            }
+            None => poll_one(state, &key, is_active, ident_cache, USAGE_URL).await,
+        };
         results.push(usage);
     }
     // Deterministic order: active first, then by label (shared with the instant
@@ -1156,15 +1338,23 @@ async fn poll_one(
     };
 
     match fetch_usage(client, usage_url, &token).await {
-        Ok(u) => {
+        Ok((u, request_id)) => {
             let five = u
                 .five_hour
                 .map(|w| w.to_window())
-                .unwrap_or_else(UsageWindow::empty);
+                .unwrap_or_else(UsageWindow::absent);
             let seven = u
                 .seven_day
                 .map(|w| w.to_window())
-                .unwrap_or_else(UsageWindow::empty);
+                .unwrap_or_else(UsageWindow::absent);
+            tracing::info!(
+                account = %label,
+                active = is_active,
+                request_id = request_id.as_deref().unwrap_or("none"),
+                five_hour = %fmt_window(&five),
+                seven_day = %fmt_window(&seven),
+                "usage endpoint answered 200"
+            );
             let now = now_millis();
             {
                 let mut vault = state.usage_vault.lock().await;
@@ -1191,7 +1381,11 @@ async fn poll_one(
                 retry_after_secs: 0,
             }
         }
-        Err(UsageFetchError::RateLimited { retry_after }) => {
+        Err(UsageFetchError::RateLimited {
+            retry_after,
+            request_id,
+            detail,
+        }) => {
             use rand::Rng;
             let now = now_millis();
             // `entry` is the snapshot taken before the gate above cleared an expired backoff
@@ -1219,7 +1413,10 @@ async fn poll_one(
                 .collect();
             tracing::warn!(
                 account = %label,
+                active = is_active,
                 retry_after = %header,
+                request_id = request_id.as_deref().unwrap_or("none"),
+                response = %detail,
                 backoff_secs = secs,
                 until = %fmt_local_ms(until),
                 until_ms = until,
@@ -1240,7 +1437,9 @@ async fn poll_one(
             u
         }
         Err(e) => {
-            tracing::debug!("usage fetch failed for {account_key}: {e}");
+            // WARN: a non-429 failure also leaves the row unmeasured, and the operator must be
+            // able to see what the server said (2026-11-08).
+            tracing::warn!(account = %label, "usage fetch failed: {e}");
             degraded(
                 account_key,
                 label,
@@ -1282,6 +1481,15 @@ async fn persist_refresh(state: &AppState, account_key: &str, r: &RefreshRespons
         }
     }
     vault.save_or_warn("manual swap");
+}
+
+/// `54%` for a measured window, `none` for a window the endpoint answered `null` for.
+fn fmt_window(w: &UsageWindow) -> String {
+    if w.open {
+        format!("{:.0}%", w.utilization)
+    } else {
+        "none".to_string()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2051,6 +2259,7 @@ mod tests {
             five_hour: UsageWindow {
                 utilization: 10.0,
                 resets_at_ms: Some(1_787_000_000_000),
+                open: true,
             },
             seven_day: UsageWindow::empty(),
             subscription_type: "max".into(),
@@ -2177,10 +2386,12 @@ mod tests {
             five_hour: UsageWindow {
                 utilization: five,
                 resets_at_ms: None,
+                open: true,
             },
             seven_day: UsageWindow {
                 utilization: seven,
                 resets_at_ms: None,
+                open: true,
             },
             subscription_type: "max".into(),
             is_active: active,
@@ -3678,5 +3889,85 @@ mod tests {
         assert!(state.usage_vault.lock().await.save_or_warn("test"));
         assert!(path.exists());
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ---- 2026-11-08: spare cadence, refusal detail, null windows ----
+
+    fn cand(k: &str, active: bool, last_ok: i64, limited: bool, fresh: bool) -> PollCandidate {
+        PollCandidate {
+            key: k.to_string(),
+            is_active: active,
+            last_ok_ms: last_ok,
+            rate_limited: limited,
+            has_fresh_row: fresh,
+        }
+    }
+
+    #[test]
+    fn plan_polls_asks_the_active_account_always_and_a_spare_only_when_due() {
+        let now = 10_000_000;
+        let c = vec![
+            cand("active", true, now - 10_000, false, true),
+            cand("recent", false, now - 60_000, false, true),
+            cand("never", false, 0, false, false),
+            cand("limited", false, now - 3_600_000, true, true),
+            cand("due", false, now - 721_000, false, true),
+        ];
+        let p = plan_polls(&c, now, 180, 720);
+        for k in ["active", "never", "limited", "due"] {
+            assert!(p.contains(k), "{k} must be polled");
+        }
+        assert!(!p.contains("recent"), "a spare read 1 min ago is held");
+    }
+
+    #[test]
+    fn plan_polls_spreads_due_spares_across_cycles_oldest_first() {
+        let now = 100_000_000;
+        // Eight spares, all due: ceil(8 x 180 / 720) = 2 are asked this cycle, the two oldest.
+        let c: Vec<_> = (0..8)
+            .map(|i| cand(&format!("s{i}"), false, now - 800_000 - i * 1000, false, true))
+            .collect();
+        let p = plan_polls(&c, now, 180, 720);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p.contains("s7") && p.contains("s6"), "{p:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_its_headers_and_body_for_the_log() {
+        let fake = fake_usage_endpoint(FakeReply::RateLimited(Some("0"))).await;
+        let client = reqwest::Client::new();
+        match fetch_usage(&client, &fake.url, "fake-access-not-a-token").await {
+            Err(UsageFetchError::RateLimited {
+                retry_after,
+                detail,
+                ..
+            }) => {
+                assert_eq!(retry_after.as_deref(), Some("0"));
+                assert!(detail.contains("retry-after=0"), "{detail}");
+                assert!(detail.contains("rate_limited"), "{detail}");
+            }
+            other => panic!("expected a 429, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn a_null_window_reads_as_no_window_not_zero() {
+        let u: UsageResponse = serde_json::from_str(
+            r#"{"five_hour":null,"seven_day":{"utilization":54.0,"resets_at":null}}"#,
+        )
+        .unwrap();
+        let five = u
+            .five_hour
+            .map(|w| w.to_window())
+            .unwrap_or_else(UsageWindow::absent);
+        assert!(!five.open);
+        assert_eq!(fmt_window(&five), "none");
+        let seven = u.seven_day.unwrap().to_window();
+        assert!(seven.open);
+        assert_eq!(fmt_window(&seven), "54%");
+        // A feed written before the field existed still reads as an open window.
+        let w: UsageWindow =
+            serde_json::from_str(r#"{"utilization":3.0,"resets_at_ms":null}"#).unwrap();
+        assert!(w.open);
     }
 }
