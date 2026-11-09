@@ -56,6 +56,10 @@ tick. Each tick `test -e` every open row's path; when it exists, act on it that 
 - `queued_on_lock` applies only while the lane's turn is open. A lane whose turn ended and that owns only a
   detached flock waiter is `idle_prompt`: its waiter will run with nobody watching the result, so give it
   work it can do off the lock.
+- A lane whose only running work is a job in the lock queue is `queued_on_lock`, never `busy_progressing`:
+  name the queue and its age in the status, since a starved critical-path lane graded "working" hides the
+  bottleneck. A wait on anything else (an XO merge hold, a PR or CI poller, a remote build) is not
+  `queued_on_lock`; an open turn that only polls is idle capacity, so give it work it can do meanwhile.
 
 ## 7. A permission prompt on a lane
 
@@ -66,11 +70,13 @@ escalate (`denylist`, critical), no keystroke.
 
 ## 8. Reaching the operator when Slack is not configured
 
-When nothing can reach the operator (no Slack, and `ask_operator` refuses) and an open question or operator
-gate is more than 3 h old with no operator message since, send ONE `PushNotification` (status `proactive`,
-under 200 characters, leading with what the operator must do), at most once per 6 h, recorded as
-`{ts, message}` in `reports/orchestrator/push-notify.jsonl`. "Mobile push not sent" means only the terminal
-was reached: say so, never report it as delivered.
+An ask that cannot be delivered parks whatever waits on it, so first decide every item that is yours
+(`fleet-coordination` skill, Decisions.md, "Deciding versus asking the operator"). When nothing can reach the
+operator (no Slack, or `ask_operator` refuses or its spool shows `callsign-required`) and an open question or
+operator gate is more than 3 h old with no operator message since, send ONE `PushNotification` (status
+`proactive`, under 200 characters, leading with what the operator must do), at most once per 6 h, recorded as
+`{ts, message, result}` in `reports/orchestrator/push-notify.jsonl` with the tool's result text verbatim.
+[private quotation omitted] means only the terminal was reached: say so, never report it as delivered.
 
 ## 9. Slack: the legacy direct `-ask` path
 
@@ -224,6 +230,12 @@ with a new rule, gate or check script. `bin/nostromo-loop-stats.py` reports the 
   never its sentences: re-read the nightly journal, the train JSONs and logs, PR state and queue holds. Text
   carried from the previous tick reports a finished run as still running (four lanes logged "at rest pending
   night 3" for two hours after night 3 had finished).
+- **Rebuild "Needs the operator" from current state every tick**; never let a helper paste a frozen list
+  forward. When a ruling withdraws or rewrites an item, update the helper in the same turn and grep it and the
+  status's top block for the old wording. Word each item from the plan step's own stated reasons and
+  deadline, and put linked decisions (a deploy and the fix it must carry) as one item. An answered question
+  leaves the list and `reports/orchestrator/slack-open-questions.json` the same tick; a GO the XO could not
+  carry out goes back on the list as the operator's own item, never silently dropped.
 - **A risk the tick logs is a risk the tick acts on.** When a tick sees a known failure precondition (a long
   remote run started under its disk floor, a nightly due with its token missing), stop or move it that
   tick, or ask the operator; writing it down and doing nothing costs the run, the slot and often the VM.

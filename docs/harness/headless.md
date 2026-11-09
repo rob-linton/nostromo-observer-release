@@ -17,6 +17,9 @@ Bus.md). Effort, model and the opening turn: `nostromo-stack` skill, Effort.md.
   A Bash poll is cut at the tool's default limit (about 2 min foreground, about 30 min in the background)
   whatever its own loop says: pass an explicit `timeout` on a long poll, and use one poll that exits when
   any watched result lands.
+- **The operator cannot type into a headless pane.** Never route an operator question as "answer in the
+  lane's pane": ask it through the XO's own channels and relay the answer, so the operator-words reader
+  (which reads only the XO's transcript) sees it too.
 - **A running `Monitor` holds back `CronCreate` wakes in a headless session until it ends.** A crew
   session that relies on a scheduled wake must not leave a long `Monitor` open; bound it, or stop it before
   ending the turn.
