@@ -24,6 +24,7 @@ import 'src/env.dart';
 import 'src/headless_worker.dart';
 import 'src/ready_detector.dart';
 import 'src/recent_paths.dart';
+import 'src/repaint_policy.dart';
 import 'src/screen_serializer.dart';
 import 'src/shortcuts.dart';
 import 'src/ui/activity_banner.dart';
@@ -877,20 +878,23 @@ class _TerminalScreenState extends State<TerminalScreen> {
   Timer? _writeFlushTimer;
   // Adaptive flush: output after a quiet gap (keystroke echo, a single status
   // redraw) flushes on the next ~60 fps frame so typing stays snappy; SUSTAINED
-  // output (claude streaming) flushes at ~30 fps. Every flush repaints the
-  // whole visible terminal (xterm.dart redraws every cell), so halving the
-  // streaming flush rate roughly halves the terminal's streaming CPU.
-  static const _writeFlushInterval = Duration(milliseconds: 16);
-  static const _writeFlushIntervalStreaming = Duration(milliseconds: 33);
-  static const _streamingGapMs = 100;
+  // output (claude streaming) flushes at most ~30 fps while the operator is
+  // typing and 5 fps otherwise. Every flush repaints the whole window
+  // (xterm.dart redraws every cell), so the flush rate sets the term's CPU.
+  //
+  // Why unattended output is capped at 5×/s: Claude's spinner and agent rows
+  // redraw 10-18×/s, and on the GPU-less Linux box every repaint is a
+  // software (llvmpipe) raster of the whole window, which kept the XO term at
+  // 60-200% CPU. Policy and numbers: TermFlushPolicy (src/repaint_policy.dart).
+  static const _writeFlushInterval = TermFlushPolicy.quietDelay;
   int _lastFlushMs = 0;
+  int _lastUserInputMs = 0;
 
-  Duration _nextFlushDelay() {
-    final gap = DateTime.now().millisecondsSinceEpoch - _lastFlushMs;
-    return gap > _streamingGapMs
-        ? _writeFlushInterval
-        : _writeFlushIntervalStreaming;
-  }
+  Duration _nextFlushDelay() => TermFlushPolicy.nextDelay(
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+        lastFlushMs: _lastFlushMs,
+        lastUserInputMs: _lastUserInputMs,
+      );
 
   // Raw pty bytes for the broker, coalesced so a burst ships as ONE WebSocket
   // frame per ~16 ms instead of one base64+JSON frame per 1 KB pty read.
@@ -1765,6 +1769,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
+    // The operator is typing: repaint at the interactive rate for a moment so
+    // echo and the redraws it triggers stay snappy (TermFlushPolicy).
+    _lastUserInputMs = DateTime.now().millisecondsSinceEpoch;
     final kb = HardwareKeyboard.instance;
     final isAlt = kb.isAltPressed;
     final isShift = kb.isShiftPressed;
