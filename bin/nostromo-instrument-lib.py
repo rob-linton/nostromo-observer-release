@@ -402,11 +402,23 @@ def plan_cites_pr(number, repo_slug: str = "", bare: bool = True) -> bool:
     return (bare and n in b) or (bool(repo_slug) and (str(repo_slug).lower(), n) in f)
 
 
+def plan_branch_matches(include_rx, name) -> bool:
+    """The ONE branch-allowlist test: `name` matches `include_rx` (a compiled regex, or None = matches nothing)
+    as is, or with the `PR/` ship prefix lanes put on a plan branch removed. ExampleOrg-deployment's `^lg-` never
+    saw PR/lg-dod11-step0b-repin, pushed with no PR and 2 commits main lacks (9 Nov), while the execution repo's
+    `^(PR/)?lg-` and the unpushed scan already accepted that prefix (panelwf7eb:K3)."""
+    if include_rx is None:
+        return False
+    name = str(name or "")
+    return bool(include_rx.search(name) or (name.startswith("PR/") and include_rx.search(name[3:])))
+
+
 def plan_owns_pr(number, head, include_rx, repo_slug: str = "", bare: bool = True) -> bool:
     """The ONE plan-membership test for a PR: its branch matches the plan's allowlist (`include_rx`, a
-    compiled regex or None) OR MASTER_PLAN cites it ([plan_cites_pr]). A None allowlist matches nothing
-    here; what an unset allowlist means (no scoping, or no attribution) stays the caller's rule."""
-    if include_rx is not None and include_rx.search(str(head or "")):
+    compiled regex or None, by [plan_branch_matches]) OR MASTER_PLAN cites it ([plan_cites_pr]). A None
+    allowlist matches nothing here; what an unset allowlist means (no scoping, or no attribution) stays the
+    caller's rule."""
+    if plan_branch_matches(include_rx, head):
         return True
     return plan_cites_pr(number, repo_slug, bare)
 

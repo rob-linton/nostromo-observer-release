@@ -569,7 +569,14 @@ def train_facts(src, panes):
         live = [c for c in claims if isinstance(c, dict) and (c.get("done") or src.proc(c.get("pid")))]
         taken = {i for c in live for i in c.get("idx", [])}
         running = {i for c in live if not c.get("done") for i in c.get("idx", [])}
-        runner = next(({"pid": c.get("pid"), "train_id": c.get("train_id")} for c in live if not c.get("done")), None)
+        runner = next(({"pid": c.get("pid"), "train_id": c.get("train_id"),
+                        "age_min": round(((src.proc(c.get("pid")) or {}).get("age_s") or 0) / 60)}
+                       for c in live if not c.get("done")), None)
+        # The `build_train.py run --watch` slots: between trains claims.json is [] while they wait for the queue to
+        # grow, which read "no runner" with both slots alive for 9 days (train-liveness-false-no-runner).
+        watchers = [{"pid": p, "age_min": round(((src.proc(p) or {}).get("age_s") or 0) / 60),
+                     "watch": "--watch" in src.cmdline(p)}
+                    for p in sorted(src.pids()) if is_sampleproject_train(src.cmdline(p))]
         last = None
         for i in range(cur, len(queue)):
             e = queue[i] if isinstance(queue[i], dict) else {}
@@ -616,6 +623,8 @@ def train_facts(src, panes):
            "queued": len(queue), "lanes": lanes, "runner": runner}
     if claims is None:
         out["last_train"] = last
+    else:
+        out["watchers"] = watchers
     # Liveness (tick-prelude-train-liveness: 6 lines sat 3 h with no runner while every lane looked busy): lines no run
     # has built and no runner is building, and for how long. For samplecluster only lines registered after the last run STARTED
     # count (an older unbuilt line was that run's to skip: merged, stale, or left out by TRAIN_ONLY), dated from the
@@ -637,6 +646,15 @@ def train_facts(src, panes):
                        "new_unbuilt": len(ages), "no_runner_min": idle,
                        "stalled": idle is not None and idle >= TRAIN_STALL_MIN}
     return out
+
+
+def is_sampleproject_train(argv):
+    """argv runs sampleproject's `build_train.py run` (a train slot, `--watch` or one-shot), directly or under a
+    python/timeout/env wrapper. A shell whose -c text merely names the script is one argument, so it does not count."""
+    for i, a in enumerate(argv):
+        if os.path.basename(a) == "build_train.py":
+            return argv[i + 1:i + 2] == ["run"]
+    return False
 
 
 def is_train_run(argv):
@@ -1226,15 +1244,25 @@ def render(doc) -> str:
                                            + (f" (oldest {v['oldest_min']}m)" if v.get("oldest_min") is not None else "")
                                            for k, v in sorted(tr["lanes"].items())))
     if tr.get("liveness"):
-        lv, rn, lt = tr["liveness"], tr.get("runner"), tr.get("last_train")
+        lv, rn, lt, ws = tr["liveness"], tr.get("runner"), tr.get("last_train"), tr.get("watchers") or []
+        # sampleproject's slots (`build_train.py run --watch`) live between trains with claims.json empty: name them, so
+        # an idle train is not read as a dead one (train-liveness-false-no-runner).
+        idle_ws = [w for w in ws if not rn or w["pid"] != rn["pid"]]
         lines.append(f"train liveness ({tr.get('dir')}): "
-                     + (f"runner pid {rn['pid']} {rn.get('train_id') or ''} {rn.get('age_min', '?')}m" if rn else "no runner")
+                     + (f"runner pid {rn['pid']} {rn.get('train_id') or ''} {rn.get('age_min', '?')}m" if rn
+                        else f"no train running, {len(ws)} slot(s) alive" if ws else "no runner")
+                     + (" · " + ("idle slot(s) " if rn else "") + ", ".join(
+                         f"pid {w['pid']}{' --watch' if w.get('watch') else ''} up {w['age_min']}m" for w in idle_ws)
+                        if idle_ws else "")
                      + (f" · last {lt['train_id']} {lt['verdict']} ended {lt['ended_min']}m ago" if lt else "")
                      + f" · {lv['unbuilt']} unbuilt registration(s)"
                      + (f" (oldest {lv['unbuilt_oldest_min']}m)" if lv.get("unbuilt_oldest_min") is not None else "")
                      + (f", {lv['new_unbuilt']} since the last run started" if tr.get("format") == "results" else "")
-                     + (f" · STALLED: queued lines with no runner for {lv['no_runner_min']}m" if lv.get("stalled")
-                        else f" · no runner for {lv['no_runner_min']}m" if lv.get("no_runner_min") is not None else ""))
+                     + ((f" · STALLED: queued lines no live slot has claimed for {lv['no_runner_min']}m" if ws
+                         else f" · STALLED: queued lines with no runner for {lv['no_runner_min']}m") if lv.get("stalled")
+                        else (f" · unclaimed for {lv['no_runner_min']}m" if ws
+                              else f" · no runner for {lv['no_runner_min']}m") if lv.get("no_runner_min") is not None
+                        else ""))
     rrs = [(p["label"], p["remote_run"]) for p in doc["panes"] if p.get("remote_run")]
     if rrs:
         lines.append("remote-run: " + ", ".join(

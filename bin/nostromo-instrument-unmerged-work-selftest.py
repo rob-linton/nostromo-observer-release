@@ -84,11 +84,11 @@ OPEN_PRS = [
 _RUNS = [0]
 
 
-def run(tmp, include, prefix=None, open_prs=None, extra_env=None):
+def run(tmp, include, prefix=None, open_prs=None, extra_env=None, extra_cfg=None):
     _RUNS[0] += 1
     ctl = tmp / "ctl"
     (ctl / "reports" / "orchestrator").mkdir(parents=True, exist_ok=True)
-    cfg = {"execution_repo_dir": str(tmp / "exec")}
+    cfg = dict({"execution_repo_dir": str(tmp / "exec")}, **(extra_cfg or {}))
     if include is not None:
         cfg["execution_branch_include"] = include
     if prefix is not None:
@@ -148,6 +148,15 @@ with tempfile.TemporaryDirectory() as d:
     # RED: half of the branch landed, the other half did not
     part_tip = branch_from_base("sampleorg/partial", [("pt/a.txt", "landed half\n"), ("pt/b.txt", "missing half\n")])
     git(seed, "cherry-pick", "-x", f"{part_tip}~1")
+    # GREEN (landed, then edited; 9 Nov PR/lg-ingest-lake-s3-label-leg): squash-merged, then later main work
+    # changed one of its files, so main no longer equals the branch on every path it touched
+    branch_from_base("sampleorg/landed-edited", [("le/a.txt", "v1\n"), ("le/b.txt", "b\n")])
+    git(seed, "merge", "-q", "--squash", "sampleorg/landed-edited")
+    git(seed, "commit", "-q", "-m", "squash of sampleorg/landed-edited (#120)")
+    commit_file(seed, "le/a.txt", "v2 by later work\n", "later work edits le/a.txt (#121)")
+    # RED (control): main wrote the same path with content the branch never had there
+    branch_from_base("sampleorg/overwritten", [("ow.txt", "the branch's version\n")])
+    commit_file(seed, "ow.txt", "main's own version\n", "main writes ow.txt")
     # RED: the lanes' real ship convention, outside the old prd-style prefix
     branch_from_base("PR/g005a-rest-withhold", [("g005a.txt", "phase A slice\n")])
     git(seed, "push", "-q", "origin", "HEAD:refs/heads/main")
@@ -159,6 +168,7 @@ with tempfile.TemporaryDirectory() as d:
 
     # --- legacy C3 arms (still hold) -------------------------------------------------
     rc, out, rep = run(tmp, "^sampleorg/")
+    doc1 = json.loads((tmp / "inst" / "unmerged-work.json").read_text())
     check("C3: a pushed plan branch with no PR is reported (rc=1)", rc == 1 and "sampleorg/dangling" in rep)
     check("C3: a plan branch whose PR merged is NOT reported", "sampleorg/merged" not in rep)
     check("C3: a branch outside the plan allowlist is NOT reported", "dod7-peer-programme" not in rep)
@@ -175,6 +185,13 @@ with tempfile.TemporaryDirectory() as d:
           "sampleorg/squashed" not in rep)
     check("C5 GREEN: a copy pushed after the clone is judged landed after an objects-only fetch",
           "sampleorg/late-copy" not in rep)
+    check("LE GREEN: a branch squash-landed and then edited on main is NOT reported (each blob sat on main)",
+          "sampleorg/landed-edited" not in rep)
+    check("LE RED: a branch whose content main overwrote with its own (never the branch's) is still reported",
+          "sampleorg/overwritten" in rep)
+    _ow = [f for f in doc1["findings"] if f.get("branch") == "sampleorg/overwritten"]
+    check("LE RED: ...and its landed_check says how many differing paths never held its content on main",
+          bool(_ow) and "1 of 1 differing path(s) never held the branch's content on main" in _ow[0].get("landed_check", ""))
     refs = git(tmp / "exec", "for-each-ref", "--format=%(refname)")
     check("C5: the objects-only fetch created no ref and no FETCH_HEAD in the execution clone",
           "late-copy" not in refs and not (tmp / "exec" / ".git" / "FETCH_HEAD").exists())
@@ -258,6 +275,49 @@ with tempfile.TemporaryDirectory() as d:
     rc9b, out9b, rep9b = run(tmp, r"^(?:prd-|PR/g[01]\d\d[a-z]?-)", open_prs=[])
     check("M9 RED2: with no merged PR at that tip the same branch IS reported",
           "PR/prd-squash-merged" in rep9b)
+
+    # --- LE-local (9 Nov lg-pulse-desktop-sse-backup-final2): a local backup of work that landed --------
+    # Two local commits of le/a.txt v1 and le/b.txt (main squash-landed them, then edited le/a.txt): on no
+    # origin ref, not a merged PR's head, yet every blob sat on origin/main. No REST call is needed.
+    git(ex, "checkout", "-q", "-b", "PR/prd-backup-landed", base)
+    for _p, _t in (("le/a.txt", "v1\n"), ("le/b.txt", "b\n")):
+        (ex / _p).parent.mkdir(parents=True, exist_ok=True)
+        (ex / _p).write_text(_t)
+        git(ex, "add", _p)
+        subprocess.run(["git", *GIT_ID, "commit", "-q", "-m", f"backup {_p}"], cwd=ex, env=old_env, check=True)
+    git(ex, "checkout", "-q", "main")
+    _logL = tmp / "ghL.log"
+    rcL, outL, repL = run(tmp, r"^(?:prd-|PR/g[01]\d\d[a-z]?-)", open_prs=[], extra_env={"I2_GH_LOG": str(_logL)})
+    _bl = git(ex, "rev-parse", "PR/prd-backup-landed")
+    check("LE-local GREEN: a local backup branch whose every blob sat on origin/main is NOT reported unpushed",
+          "PR/prd-backup-landed" not in repL)
+    check("LE-local GREEN: ...judged locally, with no REST call for its tip",
+          f"/commits/{_bl}/pulls" not in (_logL.read_text() if _logL.exists() else ""))
+    check("LE-local RED: genuinely unpushed work beside it is still reported", "PR/prd-local-unpushed" in repL)
+
+    # --- PRX (9 Nov PR/lg-dod11-step0b-repin): an also-audit repo's allowlist sees the PR/ ship prefix ---
+    dorigin = tmp / "deploy.git"
+    sh("git", "init", "-q", "--bare", str(dorigin))
+    dseed = tmp / "dseed"
+    sh("git", "init", "-q", "-b", "main", str(dseed))
+    git(dseed, "commit", "-q", "--allow-empty", "-m", "deploy base")
+    git(dseed, "remote", "add", "origin", str(dorigin))
+    git(dseed, "push", "-q", "origin", "HEAD:refs/heads/main")
+    for _b in ("lg-rel-dangling", "PR/lg-dod11-step0b-repin", "PR/Lg-mixed-case", "PR/sampleorg-other-programme"):
+        git(dseed, "checkout", "-q", "-b", _b, "main")
+        commit_file(dseed, f"{_b.replace('/', '_')}.txt", "unmerged\n", _b)
+        git(dseed, "push", "-q", "origin", f"HEAD:refs/heads/{_b}")
+        git(dseed, "checkout", "-q", "main")
+    sh("git", "clone", "-q", str(dorigin), str(tmp / "deploy"))
+    rcP, outP, repP = run(tmp, "^sampleorg/", open_prs=[],
+                          extra_cfg={"also_audit_repos": [{"dir": str(tmp / "deploy"), "branch_include": "^lg-"}]})
+    _dep = {f.get("branch") for f in json.loads((tmp / "inst" / "unmerged-work.json").read_text())["findings"]
+            if f.get("repo") == "deploy"}
+    check("PRX: an also-audit repo's plain lg- branch with no PR is reported (control)", "lg-rel-dangling" in _dep)
+    check("PRX RED: a PR/lg-… branch with no PR is examined and reported under branch_include '^lg-'",
+          "PR/lg-dod11-step0b-repin" in _dep)
+    check("PRX: the also-audit allowlist is case-insensitive like the execution repo's", "PR/Lg-mixed-case" in _dep)
+    check("PRX GREEN: a PR/ branch of another programme stays out of scope", "PR/sampleorg-other-programme" not in _dep)
 
     # --- REST cache + guard (backlog floor-instruments-burn-github-rest-quota, 2026-11-04) --------
     _inc = r"^(?:prd-|PR/g[01]\d\d[a-z]?-)"
