@@ -14,15 +14,82 @@ fi
 # risks both the OOM killer and a failed build that leaves the broker down. This restart does
 # neither. It prefers <cwd>/target/release/nostromo-broker, so a binary built since launch is
 # picked up. Panes reconnect on their own, and a bounce rotates every pane id.
-# Exit 0 = /healthz answered within ~10 s.
+#
+# USAGE
+#   bash bin/nostromo-broker-restart-nobuild.sh                     # same environment as now
+#   bash bin/nostromo-broker-restart-nobuild.sh --set KEY=VALUE ... # add or override vars (repeatable)
+#   e.g. --set NOSTROMO_CALLSIGN=noded-operator1: the broker reads its callsign from the env
+#   (broker/src/identity.rs), so a plain copy of /proc/<pid>/environ can never pick up a new one.
+# KEY must match ^[A-Z_][A-Z0-9_]*$; every --set is checked BEFORE the old broker is stopped. A --set
+# replaces every existing entry of that KEY. VALUE is printed, except for a KEY containing TOKEN,
+# PASS, KEY or SECRET (printed as <redacted>). Do not pass a real secret with --set: argv is visible
+# in ps; put it in the broker's own env source instead.
+# Exit 0 = /healthz answered within ~10 s; 1 = failed; 2 = usage error (nothing was stopped).
 set -uo pipefail
+
+# KEY is a valid environment name.
+valid_key() { [[ "$1" =~ ^[A-Z_][A-Z0-9_]*$ ]]; }
+
+# KEY looks like it holds a secret, so its value is never printed.
+secret_key() { [[ "$1" == *TOKEN* || "$1" == *PASS* || "$1" == *KEY* || "$1" == *SECRET* ]]; }
+
+# merge_env <in> <out> [KEY=VALUE ...]: copy the NUL-separated environ <in> to <out>, dropping every
+# entry whose key a KEY=VALUE overrides, then append the overrides in order (the last --set of a KEY
+# wins). Prints one "set KEY=..." line per override. Returns 1 if <in> cannot be read.
+merge_env() {
+  local in="$1" out="$2" kv k
+  shift 2
+  local -A over=()
+  local order=()
+  for kv in "$@"; do
+    k="${kv%%=*}"
+    [ -n "${over[$k]+x}" ] || order+=("$k")
+    over[$k]="${kv#*=}"
+  done
+  : > "$out" || return 1
+  [ -r "$in" ] || return 1
+  while IFS= read -r -d '' kv || [ -n "$kv" ]; do
+    k="${kv%%=*}"
+    [ -n "${over[$k]+x}" ] || printf '%s\0' "$kv" >> "$out"
+  done < "$in"
+  for k in "${order[@]+"${order[@]}"}"; do
+    printf '%s=%s\0' "$k" "${over[$k]}" >> "$out"
+    if secret_key "$k"; then echo "set $k=<redacted>"; else echo "set $k=${over[$k]}"; fi
+  done
+}
+
+# The selftest sources this file for the functions above; it must never reach the restart below.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+SETS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --set)
+      [ $# -ge 2 ] || { echo "--set needs KEY=VALUE" >&2; exit 2; }
+      SETS+=("$2"); shift 2 ;;
+    --set=*) SETS+=("${1#--set=}"); shift ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1 (try --help)" >&2; exit 2 ;;
+  esac
+done
+for kv in "${SETS[@]+"${SETS[@]}"}"; do
+  [[ "$kv" == *=* ]] || { echo "--set: an argument has no '=' (needs KEY=VALUE; not echoed)" >&2; exit 2; }
+  valid_key "${kv%%=*}" || { echo "--set: invalid KEY '${kv%%=*}' (must match ^[A-Z_][A-Z0-9_]*\$)" >&2; exit 2; }
+done
+
 OLD=$(pgrep -u "$(id -u)" -x nostromo-broker | head -1) || { echo "no broker running"; exit 1; }
 CWD=$(readlink "/proc/$OLD/cwd"); LOG=$(readlink "/proc/$OLD/fd/1")
 BIN="$CWD/target/release/nostromo-broker"
 [ -x "$BIN" ] || BIN=$(readlink "/proc/$OLD/exe" | sed 's/ (deleted)$//')
 [ -x "$BIN" ] || { echo "no binary at $BIN"; exit 1; }
 ENVF=$(mktemp "${TMPDIR:-/var/tmp}/broker-env.XXXXXX"); chmod 600 "$ENVF"
-cat "/proc/$OLD/environ" > "$ENVF" || { rm -f "$ENVF"; echo "cannot read environ"; exit 1; }
+if [ "${#SETS[@]}" -eq 0 ]; then
+  cat "/proc/$OLD/environ" > "$ENVF" || { rm -f "$ENVF"; echo "cannot read environ"; exit 1; }
+else
+  merge_env "/proc/$OLD/environ" "$ENVF" "${SETS[@]}" || { rm -f "$ENVF"; echo "cannot read environ"; exit 1; }
+fi
 BIND=$(tr '\0' '\n' < "$ENVF" | sed -n 's/^BROKER_BIND=//p'); BIND=${BIND:-127.0.0.1:8910}
 echo "old pid $OLD bin $BIN cwd $CWD log $LOG bind $BIND"
 kill "$OLD"; for i in $(seq 1 30); do kill -0 "$OLD" 2>/dev/null || break; sleep 0.2; done

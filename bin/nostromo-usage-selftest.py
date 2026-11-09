@@ -13,6 +13,8 @@ Drives `_analyse()` directly with synthetic snapshots (no broker, no trend file)
      the account is still measured on both sides of it (panelwf0139:C8)
   H  the real 2026-09-24 10:03-11:36 trend rows: the active account is measured across the
      11:19 reset and the runway raises budget_pressure (panelwf0139:C8)
+  X  an inactive account excluded from auto-failover is not in the runway pool or the 5h
+     headroom test; the active account counts even when excluded
 
     python3 bin/nostromo-usage-selftest.py [path/to/nostromo-usage.py]
 Exit 0 = all pass, 1 = a check failed, 2 = the module could not be loaded.
@@ -292,6 +294,38 @@ check("N RED: the back-off's time remaining is in --json (32 min = 1920 s) and t
 check("N GREEN: a passed stamp has 0 s left and says the next poll re-asks",
       resN2["accounts"][0].get("rate_limited_remaining_s") == 0 and "next poll re-asks" in m._human(resN2, None),
       f"remaining={resN2['accounts'][0].get('rate_limited_remaining_s')}")
+
+# X (usage-runway-counts-excluded-accounts, 31 Oct tick 11:14): the active account has ~1 h of
+# weekly use left, and the only reserve with points is EXCLUDED from auto-failover. Its points
+# made the runway read 14.6 h with pressure=False. Active x: 90 -> 98% in 2 h (4 pts/h), 2 pts
+# left = 0.5 h runway, before its reset in 48 h. Excluded e: 30%, 70 pts, never a failover target.
+def acctX(email, d7, measured, active=False, auto=True):
+    a = acct(email, d7, measured, 48, active=active)
+    a["auto_enabled"] = auto
+    return a
+rowsX = [snap(NOW - 2 * H, [acctX("x", 90.0, NOW - 2 * H, active=True), acctX("e", 30.0, NOW - 2 * H, auto=False)])]
+resX = run(rowsX, snap(NOW, [acctX("x", 98.0, NOW, active=True), acctX("e", 30.0, NOW, auto=False)]))
+wr = resX.get("weekly_runway") or {}
+check("X RED: an inactive account excluded from auto-failover adds nothing to the weekly pool",
+      wr.get("pool_left_pts") == 2.0 and wr.get("runway_h") == 0.5
+      and wr.get("accounts_excluded_from_failover") == ["e"],
+      f"pool={wr.get('pool_left_pts')} runway_h={wr.get('runway_h')} excluded={wr.get('accounts_excluded_from_failover')}")
+check("X RED: with no failover target the runway and the headroom test raise budget_pressure",
+      resX["budget_pressure"] and runway_reason(resX) and any("5h headroom" in r for r in resX["reasons"]),
+      f"reasons={resX['reasons']}")
+check("X RED: _snapshot carries auto_enabled from GET /usage (false stays false, missing reads true)",
+      [r.get("auto_enabled") for r in m._snapshot({"accounts": [{"email": "a", "auto_enabled": False}, {"email": "b"}]},
+                                              NOW)["accounts"]] == [False, True], "auto_enabled")
+resX2 = run(rowsX, snap(NOW, [acctX("x", 98.0, NOW, active=True), acctX("e", 30.0, NOW, auto=True)]))
+wr2 = resX2.get("weekly_runway") or {}
+check("X GREEN: the same reserve with auto-failover ON is in the pool (72 pts, 18 h) and is 5h headroom",
+      wr2.get("pool_left_pts") == 72.0 and wr2.get("runway_h") == 18.0
+      and not any("5h headroom" in r for r in resX2["reasons"]),
+      f"pool={wr2.get('pool_left_pts')} runway_h={wr2.get('runway_h')} reasons={resX2['reasons']}")
+resX3 = run(rowsX, snap(NOW, [acctX("x", 98.0, NOW, active=True, auto=False), acctX("e", 30.0, NOW, auto=True)]))
+check("X GREEN: an excluded account that is ACTIVE still counts (manual ACTIVATE)",
+      (resX3.get("weekly_runway") or {}).get("pool_left_pts") == 72.0,
+      f"pool={(resX3.get('weekly_runway') or {}).get('pool_left_pts')}")
 
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)
