@@ -4,7 +4,6 @@ use crate::audit::{blake3_hex, AuditKind, AuditRow};
 use crate::auth::bearer_and_host;
 use crate::error::{AppError, AppResult};
 use crate::layout::{plan_apply, GeometryReply};
-use crate::mcp::TermBroker;
 use crate::registry::{check_send_guards, PaneId, PaneState, Role, ServerToTerm};
 use crate::state::AppState;
 use crate::time_util::now_millis;
@@ -20,9 +19,6 @@ use axum::{
 };
 use sha2::{Digest, Sha256};
 use rand::RngCore;
-use rmcp::transport::streamable_http_server::{
-    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -33,25 +29,11 @@ pub fn build_router(state: AppState) -> Router {
     // via the authed router below.
     let mcp_state = state.clone();
 
-    // rmcp default SessionConfig.keep_alive is 300 s (5 minutes). That's
-    // shorter than `/super-tick`'s 10-minute worst-case runtime, so the
-    // session gets killed mid-/super-tick and the next `/tick` lands a
-    // "Session not found" error. Bump to 1 hour: covers /super-tick with
-    // generous margin and aligns with the hourly /super-tick loop interval.
-    // Side effect: dead clients linger up to 1 h in broker memory before
-    // GC. For single-user local setup this is negligible (a few KB per
-    // dead session).
-    let session_manager = {
-        let mut mgr = LocalSessionManager::default();
-        mgr.session_config.keep_alive = Some(std::time::Duration::from_secs(3600));
-        mgr
-    };
-
-    let mcp_service = StreamableHttpService::new(
-        move || Ok(TermBroker::new(mcp_state.clone())),
-        session_manager.into(),
-        StreamableHttpServerConfig::default(),
-    );
+    // Idle sessions are reaped from memory after an hour, and a reaped session
+    // is restored on its next request instead of answering 404 (which made
+    // Claude Code drop term-broker after a quiet hour): see `mcp_session`.
+    let mcp_service =
+        crate::mcp_session::build_mcp_service(mcp_state, crate::mcp_session::MCP_SESSION_IDLE);
 
     // Routes that DO require auth.
     let authed = Router::new()

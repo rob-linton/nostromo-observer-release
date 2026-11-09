@@ -36,6 +36,9 @@ rand = "0.8"
 hex = "0.4"
 rmcp = { version = "1", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
 tokio-util = "0.7"
+# `rmcp`'s `SessionStore` trait is an `async_trait` (mcp_session.rs). Already in
+# the tree through rmcp, so this adds no new crate.
+async-trait = "0.1"
 schemars = "0.8"
 # HTTP client for the OAuth usage/profile/refresh endpoints (account-usage panel
 # + failover). Kept on the default (native-tls) backend it already used as a
