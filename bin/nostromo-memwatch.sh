@@ -45,6 +45,9 @@ fi
 # The last stdout line is always `VERDICT: OK|WATCH|LEAK` for cheap grepping.
 
 set -euo pipefail
+# Never exit in silence: a `set -e` stop names its line on stderr, which the watchdog fire
+# shows (memwatch-empty-rc1: the fire read only "rc=1: no output").
+trap 'echo "nostromo-memwatch: ERROR line $LINENO: a command failed (rc=$?)" >&2' ERR
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="${MEMWATCH_LOG:-$REPO_ROOT/reports/orchestrator/nostromo-memwatch.jsonl}"
@@ -136,7 +139,11 @@ if [ "$DO_SAMPLE" = 1 ]; then
   # rather than the first whitespace-token of the command line: real paths
   # contain spaces (/Library/Application Support/... reported itself as
   # "Application", hiding a 7.6 GB VM behind a meaningless name).
-  proc_name() { ps -o comm= -p "$1" 2>/dev/null | sed 's#.*/##' | tr -d '\n'; }
+  # A process can exit between the `ps -axo` listing and this lookup (a short-lived command
+  # whose line matches TRACKED_RE, or a rustc hog finishing). `ps -p <gone pid>` then exits 1,
+  # pipefail made the assignment fail and `set -e` ended the script with no output and rc 1
+  # (memwatch-empty-rc1, memwatch-intermittent-rc1-no-output). A gone pid yields "".
+  proc_name() { { ps -o comm= -p "$1" 2>/dev/null || true; } | sed 's#.*/##' | tr -d '\n'; }
 
   # 1. TRACKED — the NOSTROMO stack.
   while IFS='|' read -r pid etime cmd; do
@@ -144,7 +151,7 @@ if [ "$DO_SAMPLE" = 1 ]; then
     mb="$(fp_mb "$pid")"
     up="$(etime_s "$etime")"
     proc="$(proc_name "$pid")"
-    [ -n "$proc" ] || proc="pid-$pid"
+    [ -n "$proc" ] || continue   # exited since the listing: no reading to record
     emit "$(printf '{"ts":"%s","ts_unix":%s,"metric":"%s","class":"tracked","proc":"%s","pid":%s,"uptime_s":%s,"mb":%s}' \
       "$TS" "$TS_UNIX" "$METRIC" "$proc" "$pid" "$up" "$mb")"
   done < <(ps -axo pid=,etime=,command= \
@@ -183,7 +190,7 @@ if [ "$DO_SAMPLE" = 1 ]; then
     mb="$(fp_mb "$pid")"
     up="$(etime_s "$etime")"
     proc="$(proc_name "$pid")"
-    [ -n "$proc" ] || proc="pid-$pid"
+    [ -n "$proc" ] || continue   # exited since the listing: no reading to record
     emit "$(printf '{"ts":"%s","ts_unix":%s,"metric":"%s","class":"hog","proc":"%s","pid":%s,"uptime_s":%s,"mb":%s}' \
       "$TS" "$TS_UNIX" "$METRIC" "$proc" "$pid" "$up" "$mb")"
   done
@@ -217,8 +224,9 @@ if [ "$DO_REPORT" = 0 ]; then
   exit 0
 fi
 
+# `|| exit $?` keeps the LEAK exit 3 (and a Python error's own traceback) out of the ERR trap.
 MEMWATCH_LOG="$LOG" MEMWATCH_PRUNE_DAYS="$PRUNE_DAYS" MEMWATCH_AS_JSON="$AS_JSON" \
-python3 - <<'PY'
+python3 - <<'PY' || exit $?
 import json, os, sys, time
 from collections import defaultdict
 

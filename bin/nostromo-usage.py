@@ -75,6 +75,13 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              side of it, never across it (panel wf_0139ed28-138 C8 — at the
                              2026-09-24 11:19 reset the stamp moved < 1 s, the active account was
                              dropped from the burn, and the runway read 72.9 h instead of ~40 h).
+    EXCLUDED ACCOUNTS (usage-runway-counts-excluded-accounts, 31 Oct): an INACTIVE account the
+                             operator excluded from auto-failover (GET /usage `auto_enabled` false,
+                             the ACCOUNTS panel's `excluded_from_auto`) is not a failover target, so
+                             its weekly points, its weekly reset and its 5h headroom are left out of
+                             the runway pool and the budget_pressure headroom test (listed under
+                             `weekly_runway.accounts_excluded_from_failover`). Its measured burn
+                             still counts (a conservative floor). The ACTIVE account always counts.
 
 EXIT  0 measured; 1 could not measure (one clear line, never a traceback). Never raises.
 """
@@ -163,6 +170,8 @@ def _snapshot(usage: dict, now: datetime) -> dict:
             "updated_at_ms": a.get("updated_at_ms"),
             "rate_limited_until_ms": a.get("rate_limited_until_ms") or 0,
             "retry_after_secs": a.get("retry_after_secs") or 0,
+            # False when the operator excluded it from auto-failover (excluded_from_auto).
+            "auto_enabled": a.get("auto_enabled", True) is not False,
         })
     return {"ts": now.isoformat(timespec="seconds"), "source": "broker /usage",
             "autoswap": usage.get("autoswap"), "accounts": accts}
@@ -248,6 +257,13 @@ def _week_boundary(newer, older) -> bool:
     return (o - n) >= WEEKLY_RESET_DROP_PTS or (o >= WEEKLY_RESET_FROM_PCT and n <= WEEKLY_RESET_TO_PCT)
 
 
+def _failover_target(a: dict) -> bool:
+    """Can the fleet's quota come from this account? The active one, or a reserve auto-failover
+    may swap to. An inactive account excluded from auto-failover is neither (31 Oct: an excluded
+    reserve's weekly points read as 14.6 h runway while the active account had ~1 h left)."""
+    return bool(a.get("active")) or a.get("auto_enabled", True) is not False
+
+
 def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
     """Weekly points left across logged-in accounts, the fleet's measured weekly burn, and how
     long the pool lasts at that burn. Accounts that need a login are not part of the pool.
@@ -259,20 +275,24 @@ def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
     panelwf0139:C8 defect) or discarding the account's measured burn on either side of it."""
     now_ms = now.timestamp() * 1000.0
     pool, burn, spans, resets, measured = 0.0, 0.0, [], [], []
-    reset_in_window, unmeasured = [], []
+    reset_in_window, unmeasured, excluded = [], [], []
     for a in snap["accounts"]:
         if a.get("state") == "needs_login" or a.get("d7") is None:
             continue
+        target = _failover_target(a)
+        if not target:
+            excluded.append(a["email"])
         if not _num(a.get("updated_at_ms")):
             # Never measured by this broker (a borrowed login reports updated_at_ms 0 and d7 0.0):
             # its "0%" is not a reading, so it adds nothing to the pool (panel89b9:C2).
             unmeasured.append(a["email"])
             continue
         d7 = float(a["d7"])
-        pool += max(0.0, 100.0 - d7)
         reset = _num(a.get("d7_reset_ms"))
-        if reset is not None and reset > now_ms:
-            resets.append((reset, a["email"]))
+        if target:
+            pool += max(0.0, 100.0 - d7)
+            if reset is not None and reset > now_ms:
+                resets.append((reset, a["email"]))
         # Time is the broker's MEASUREMENT time (updated_at_ms), not the snapshot time: a
         # snapshot taken while the poller was frozen repeats an old reading, and dating it by
         # the snapshot would fake a steep burn (2026-09-24: /usage froze 04:29-07:07).
@@ -310,6 +330,7 @@ def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
            "next_weekly_reset_account": None, "hours_to_next_weekly_reset": None,
            "accounts_measured": measured, "accounts_unmeasured": unmeasured,
            "accounts_weekly_reset_in_window": reset_in_window,
+           "accounts_excluded_from_failover": excluded,
            "window_min": round(min(spans)) if spans else None}
     if resets:
         r_ms, r_acct = min(resets)
@@ -334,6 +355,8 @@ def _weekly_runway(snap: dict, rows: list, now: datetime) -> dict:
                          "readings across it excluded")
     if unmeasured:
         out["basis"] += f"; {len(unmeasured)} account(s) unmeasured (burn is a floor)"
+    if excluded:
+        out["basis"] += f"; {len(excluded)} account(s) excluded from auto-failover left out of the pool"
     return out
 
 
@@ -348,6 +371,7 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
             "five_hour_pct": h5, "five_hour_resets_local": _local(a["h5_reset_ms"]),
             "five_hour_open": a.get("h5_open", True),
             "seven_day_pct": d7, "seven_day_resets_local": _local(a["d7_reset_ms"]),
+            "auto_enabled": a.get("auto_enabled", True) is not False,
             "unusable": bool((h5 is not None and h5 >= 100) or (d7 is not None and d7 >= 100)
                              or a.get("state") == "needs_login"),
             "measured_age_min": None, "stale": False,
@@ -453,10 +477,11 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                        f"~{active['projected_5h_cap_in_min']} min (at {active['projected_5h_cap_local']}), "
                        f"under the {CAP_SOON_MIN}-min threshold")
     headroom = [r for r in out_accts
-                if not r.get("never_measured") and not r["unusable"] and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
+                if _failover_target(r) and not r.get("never_measured") and not r["unusable"] and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
                 and not (r["seven_day_pct"] is not None and r["seven_day_pct"] >= 100)]
     if not headroom:
-        reasons.append(f"no account has 5h headroom (every account 5h >= {HEADROOM_5H_MAX:g}% or weekly 100%)")
+        reasons.append(f"no account has 5h headroom (every failover-eligible account 5h >= {HEADROOM_5H_MAX:g}% "
+                       "or weekly 100%; accounts excluded from auto-failover do not count)")
     elif all(r["seven_day_pct"] is not None and r["seven_day_pct"] >= WEEKLY_HIGH_PCT for r in headroom):
         reasons.append("every account with 5h headroom has weekly >= %g%% (%s)" % (
             WEEKLY_HIGH_PCT, ", ".join(f"{r['email']} {r['seven_day_pct']:g}%" for r in headroom)))
@@ -507,6 +532,8 @@ def _human(res: dict, recorded) -> str:
         flags = []
         if r["unusable"]:
             flags.append("UNUSABLE")
+        if not _failover_target(r):
+            flags.append("EXCLUDED from auto-failover (not in runway or headroom)")
         if r.get("reserve_drain"):
             flags.append(f"RESERVE DRAIN +{r['reserve_drain']['rise_pts']:g}/{r['reserve_drain']['over_min']}m while inactive")
         if r.get("backoff_429"):

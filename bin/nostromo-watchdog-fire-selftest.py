@@ -10,6 +10,8 @@
   K    a LEAK verdict returns the WHOLE table with the LEAK row (never a tail window, 2026-08-02)
   L    end to end against a closed broker port: DOWN, usage skipped, a real memory sample appended,
        daily gate read from the env's reports dir, exit 3; --broker-only takes no memory sample
+  M    nostromo-memwatch.sh survives a tracked pid that exits before its lookup (no silent rc 1),
+       and a set -e stop names its line on stderr
 
     python3 bin/nostromo-watchdog-fire-selftest.py [path/to/nostromo-watchdog-fire.py]
 Exit 0 = all pass, 1 = a check failed, 2 = the module could not be loaded.
@@ -140,6 +142,38 @@ with tempfile.TemporaryDirectory() as td:
           p2.returncode == 3 and "broker: DOWN" in p2.stdout and n2 == n
           and "memwatch" not in p2.stdout and "daily:" not in p2.stdout,
           f"rc={p2.returncode} rows {n}->{n2} out={p2.stdout!r}")
+
+# ---- M (memwatch-empty-rc1, memwatch-intermittent-rc1-no-output): a tracked process that exits
+# between memwatch's `ps -axo` listing and its `ps -o comm= -p <pid>` lookup. A PATH shim `ps`
+# lists a gone pid whose command line matches TRACKED_RE and answers rc 1 for its lookup, as procps
+# does. Before the fix pipefail + set -e ended memwatch with rc 1 and NO output.
+# MEMWATCH_SUT overrides the script under test (to show the red against an old copy).
+MW = pathlib.Path(os.environ.get("MEMWATCH_SUT") or pathlib.Path(__file__).with_name("nostromo-memwatch.sh"))
+real_ps = __import__("shutil").which("ps")
+gone = next(p for p in range(4_190_000, 4_194_000) if not pathlib.Path(f"/proc/{p}").exists())
+with tempfile.TemporaryDirectory() as td:
+    shim = pathlib.Path(td, "ps")
+    shim.write_text(f"""#!/usr/bin/env bash
+case " $* " in
+  *" -p {gone} "*) exit 1 ;;
+  *" -axo pid=,etime=,command= "*) {real_ps} "$@"; echo "{gone}       00:01 /fake/nostromo-broker --gone" ;;
+  *) exec {real_ps} "$@" ;;
+esac
+""")
+    shim.chmod(0o755)
+    log = pathlib.Path(td, "mw.jsonl")
+    env = dict(os.environ, PATH=f"{td}:{os.environ.get('PATH', '')}", MEMWATCH_LOG=str(log))
+    p = subprocess.run(["bash", str(MW)], env=env, capture_output=True, text=True, timeout=120)
+    rows = log.read_text().splitlines() if log.exists() else []
+    check("M a tracked pid gone before its lookup: memwatch still exits 0 with a VERDICT line",
+          p.returncode == 0 and p.stdout.rstrip().splitlines()[-1:] == ["VERDICT: OK"],
+          f"rc={p.returncode} out={p.stdout[-200:]!r} err={p.stderr[-200:]!r}")
+    check("M the gone pid records no row, the live sample does",
+          rows and not any(f'"pid":{gone},' in r for r in rows), f"rows={len(rows)}")
+    bad = dict(env, MEMWATCH_LOG="/proc/nostromo-memwatch-selftest/x.jsonl")
+    p = subprocess.run(["bash", str(MW)], env=bad, capture_output=True, text=True, timeout=60)
+    check("M a set -e stop is never silent: rc 1 names the failing line on stderr",
+          p.returncode == 1 and "nostromo-memwatch: ERROR line" in p.stderr, f"rc={p.returncode} err={p.stderr!r}")
 
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)

@@ -64,7 +64,7 @@ What that brings:
    time.
 5. **The safety rules stay unchanged:**
    - secrets: never printed, and the secrets scan stays;
-   - no sudo, and the shared-tree git rules;
+   - no sudo outside an announced lab VM, and the shared-tree git rules;
    - builds off the fleet box;
    - operator approval for paid, irreversible or shared-infra actions;
    - only the XO acts as XO.
