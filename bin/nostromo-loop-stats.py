@@ -423,7 +423,9 @@ def plan_state():
         return None
 
 
-STEP_RX = re.compile(r"^\s*- \[([ xX])\] \[(S\d+(?:\.\d+)*)\]\s*(.*)$", re.M)
+# A step id is S<n> followed by any dotted or dashed parts: S1.2, S0.DEPS-0433-BUMP, S6-ICE-DS
+# (loopstats-steprx-numeric-only: a numeric-only id dropped 213 of 263 ledger rows).
+STEP_RX = re.compile(r"^\s*- \[([ xX])\] \[(S\d+(?:[.-][A-Za-z0-9]+)*)\]\s*(.*)$", re.M)
 OUT_OF_SCOPE_RX = re.compile(r"^\*\*[^*]+\*\*\s+(RETIRED|NOT_SELECTED)\b")
 PROGRESS_HISTORY = 50
 

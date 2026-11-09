@@ -116,6 +116,11 @@ def check_kill(args: list, anc: set) -> str:
             continue
         if a == "-0":
             return ""
+        # A redirection (`2>/dev/null`, `2>&1`, `>> log`) is not a target; a bare operator also takes its file.
+        rd = re.match(r"^(\d*|&)(>>?|<)(&?\d+|&-)?(.*)$", a)
+        if rd:
+            i += 1 if (rd.group(3) or rd.group(4)) else 2
+            continue
         if a == "--":
             targets.extend(args[i + 1:])
             break
