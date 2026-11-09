@@ -228,6 +228,49 @@ txt3 = subprocess.run([sys.executable, str(TOOL), "--from-json", str(fx3), "--no
                       capture_output=True, text=True, env=ENV3).stdout
 check("the text view names the slot queue, the train and the overlap",
       "lock slot1: holder l4" in txt3 and "waiters l1" in txt3 and "l3 1 pending" in txt3 and "scripts/lane.sh [l1, l2]" in txt3)
+check("a claiming train's runner carries its age (was '?m')", (j5["train"].get("runner") or {}).get("age_min") == 15)
+
+# train-liveness-false-no-runner (7 Nov 12:38 and 9 Nov 10:34): between trains claims.json is [] while both
+# `build_train.py run --watch` slots live (cwd /var/tmp/build-train/runner-wt), and the snapshot printed "no runner".
+# The slots are found by argv; a shell whose -c text only names the script is not one.
+WATCH = ["python3", "scripts/build_train.py", "run", "--watch", "--interval", "60"]
+f3w = dict(f3, train={"consumed": 4, "claims": [], "queue": f3["train"]["queue"]},
+           procs=dict(f3["procs"], **{
+               "2357002": {"cwd": "/var/tmp/build-train/runner-wt", "ppid": 1, "age_s": 55560, "cmdline": WATCH},
+               "2417293": {"cwd": "/var/tmp/build-train/runner-wt", "ppid": 1, "age_s": 54360, "cmdline": WATCH},
+               "2500000": {"cwd": "/src/l1", "ppid": 1, "age_s": 60,
+                           "cmdline": ["/bin/zsh", "-c", "python3 scripts/build_train.py run --watch"]}}))
+
+
+def snap_fx(name, fx):
+    p = D / name
+    p.write_text(json.dumps(fx))
+    j = json.loads(subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(p), "--min-sample-s", "0"],
+                                  capture_output=True, text=True, env=ENV3).stdout)
+    t = subprocess.run([sys.executable, str(TOOL), "--from-json", str(p), "--no-state-write"],
+                       capture_output=True, text=True, env=ENV3).stdout
+    return j.get("train") or {}, next((ln for ln in t.splitlines() if ln.startswith("train liveness")), "")
+
+
+trw, lnw = snap_fx("fx3w.json", f3w)
+check("idle sampleproject train: both --watch slots are named (the -c shell is not), runner None, not stalled",
+      [w["pid"] for w in trw.get("watchers") or []] == [2357002, 2417293] and trw.get("runner") is None
+      and trw["watchers"][0] == {"pid": 2357002, "age_min": 926, "watch": True} and not trw["liveness"]["stalled"])
+check("idle sampleproject train text: 'no train running, 2 slot(s) alive', never 'no runner'",
+      "no train running, 2 slot(s) alive · pid 2357002 --watch up 926m, pid 2417293 --watch up 906m" in lnw
+      and "no runner" not in lnw)
+trq, lnq = snap_fx("fx3q.json", dict(f3w, train={"consumed": 2, "claims": [], "queue": f3["train"]["queue"]}))
+check("slots alive but a line unclaimed 40 min -> STALLED, worded as unclaimed by a live slot, not 'no runner'",
+      trq["liveness"]["stalled"] is True and trq["liveness"]["no_runner_min"] == 40
+      and "STALLED: queued lines no live slot has claimed for 40m" in lnq and "no runner" not in lnq)
+trn, lnn = snap_fx("fx3n.json", dict(f3, train={"consumed": 2, "claims": [], "queue": f3["train"]["queue"]}))
+check("no slot process at all: still 'no runner' and STALLED",
+      trn.get("watchers") == [] and "STALLED: queued lines with no runner for 40m" in lnn)
+trb, lnb = snap_fx("fx3b.json", dict(f3w, train=f3["train"], procs=dict(f3w["procs"], **{
+    "777": {"cwd": "/var/tmp/build-train/runner-wt", "ppid": 1, "age_s": 900, "cmdline": WATCH}})))
+check("a claiming slot is the runner; the other live slot is listed idle",
+      (trb.get("runner") or {}).get("pid") == 777
+      and "runner pid 777 t1 15m · idle slot(s) pid 2357002 --watch up 926m, pid 2417293 --watch up 906m" in lnb)
 
 # tick-snapshot-master-plan-sha-null: the XO's row writer read `snap.get("master_plan_sha")` at the top level while
 # the snapshot nested it under `plan`, so rows carried null for a day (7 Oct). i14-plan-sha-unknown-after-plan-edit:

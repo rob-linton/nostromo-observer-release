@@ -968,7 +968,7 @@ def _pr_view_backs(n, slug, role, rx, v, win, link=None):
     if role != "observer" and rx is None and not cited:
         return False, ("pr-peer-programme", f"#{n} is in the {role} repo {slug}, which has no valid "
                                             f"branch allowlist, so it cannot be tied to this plan")
-    if role != "observer" and not cited and not rx.search(head):
+    if role != "observer" and not cited and not lib.plan_branch_matches(rx, head):
         return False, ("pr-peer-programme", f"#{n} in {slug} is on branch {head!r}, outside this "
                                             f"plan's allowlist {rx.pattern!r} (another programme's PR)")
     m = _parse(v.get("mergedAt"))

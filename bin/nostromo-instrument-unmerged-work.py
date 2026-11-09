@@ -176,7 +176,12 @@ def _landed_on_main(repo, main_ref: str, main_sha: str, branch: str, sha: str, t
       2. for every path the branch changed since its merge-base, main holds the SAME content
          (`git diff --quiet <main> <branch> -- <paths>`). This is the squash-merge case, where
          no single main commit has the branch commits' patch-ids; an empty whole-tree diff
-         against main is the special case of it.
+         against main is the special case of it; or
+      3. every such path whose content main no longer matches held the branch's exact content
+         (blob, or deletion) at some commit of main's first-parent history since the merge-base:
+         squash-landed, then edited on main by later work ([_landed_then_edited]). On 9 Nov
+         PR/lg-ingest-lake-s3-label-leg and lg-pulse-desktop-sse-backup-final2 read as unmerged
+         although every blob they carry had sat on main.
     Anything else — a `+` commit whose content main lacks — stays a finding. Every failure to
     decide (objects missing, a git error) answers NOT landed, so the gate fails closed."""
     if not main_sha:
@@ -205,7 +210,54 @@ def _landed_on_main(repo, main_ref: str, main_sha: str, branch: str, sha: str, t
     if rc == 0:
         return True, (f"all {len(paths)} path(s) it changed already hold the same content on main "
                       "(squash-landed)")
-    return False, f"{len(plus)} commit(s) whose content is not on main"
+    landed, why = _landed_then_edited(repo, main_sha, mb, sha, paths, timeout)
+    if landed:
+        return True, why
+    return False, f"{len(plus)} commit(s) whose content is not on main" + (f" ({why})" if why else "")
+
+
+_ZERO_OID = "0" * 40
+_RAW_RX = re.compile(r"^:\d{6} \d{6} [0-9a-f]{40} ([0-9a-f]{40}) [A-Z]\d*\t(.+)$")
+
+
+def _landed_then_edited(repo, main_sha: str, mb: str, sha: str, paths: list, timeout: int):
+    """-> (landed, why). Case 3 of [_landed_on_main]: each path where main's content differs from the
+    branch's held the branch's blob (or, for a path the branch deleted, was deleted) at some commit
+    of main's first-parent history since the merge-base. Read from one `git log --raw` of those
+    paths (merges diffed against their first parent) and one `git ls-tree` of the branch. More than
+    200 differing paths, a git error, or a path name git quotes (tab, newline) answers not landed."""
+    rc, dn, _ = lib.run(["git", "--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z",
+                         main_sha, sha, "--", *paths], cwd=repo, timeout=timeout)
+    differ = [p for p in (dn or "").split("\0") if p]
+    if rc != 0 or not differ:
+        return False, ""
+    if len(differ) > 200:
+        return False, f"{len(differ)} path(s) differ from main"
+    rc, tree, _ = lib.run(["git", "--literal-pathspecs", "ls-tree", "-r", "-z", sha, "--", *differ],
+                          cwd=repo, timeout=timeout)
+    if rc != 0:
+        return False, ""
+    want = {p: _ZERO_OID for p in differ}
+    for ent in (tree or "").split("\0"):
+        meta, _, p = ent.partition("\t")
+        f = meta.split()
+        if p in want and len(f) == 3 and f[1] == "blob":
+            want[p] = f[2]
+    rc, raw, _ = lib.run(["git", "-c", "core.quotePath=false", "--literal-pathspecs", "log", "--first-parent",
+                          "--diff-merges=first-parent", "--raw", "--no-renames", "--no-abbrev", "--format=",
+                          f"{mb}..{main_sha}", "--", *differ], cwd=repo, timeout=timeout)
+    if rc != 0:
+        return False, ""
+    seen = set()
+    for ln in (raw or "").splitlines():
+        m = _RAW_RX.match(ln)
+        if m:
+            seen.add((m.group(2), m.group(1)))
+    missing = [p for p, oid in want.items() if (p, oid) not in seen]
+    if missing:
+        return False, f"{len(missing)} of {len(differ)} differing path(s) never held the branch's content on main"
+    return True, (f"squash-landed, then edited on main: each of the {len(differ)} path(s) that differ "
+                  "from main held the branch's content on main after the merge-base")
 
 
 def _is_green(pr: dict) -> bool:
@@ -337,6 +389,22 @@ def _tip_is_merged_pr_head(clone, branch: str, timeout: int) -> bool:
     return merged
 
 
+def _local_branch_landed(clone, branch: str, timeout: int) -> bool:
+    """True when local `branch`'s work is on the clone's origin/main (or origin/master) by
+    [_landed_on_main]. Local refs only: nothing is fetched (NOSTROMO_I2_NO_FETCH semantics), and any
+    failure answers False, keeping the finding."""
+    tips = []
+    for ref in (f"refs/heads/{branch}", "refs/remotes/origin/main", "refs/remotes/origin/master"):
+        rc, out, _ = lib.run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=clone, timeout=timeout)
+        tips.append((out or "").strip().lower() if rc == 0 else "")
+    tip, main_sha = tips[0], tips[1] or tips[2]
+    if not re.fullmatch(r"[0-9a-f]{40}", tip) or not re.fullmatch(r"[0-9a-f]{40}", main_sha):
+        return False
+    if not (_have_commit(clone, tip, timeout) and _have_commit(clone, main_sha, timeout)):
+        return False
+    return _landed_on_main(clone, "main", main_sha, branch, tip, timeout)[0]
+
+
 def _unpushed_findings(clone_paths, include, stale_min, timeout):
     """Local branches carrying commits on no origin ref (panelwf_a9db463b:K4).
     Returns (findings, branches_examined, notes). Never raises."""
@@ -361,8 +429,7 @@ def _unpushed_findings(clone_paths, include, stale_min, timeout):
             name, upstream, cdate = parts
             # A lane's ship branch is often `PR/<plan branch>`; match the allowlist on the
             # name without that prefix too (panelwf7eb:K3: `PR/prd-chat-1-…` was skipped).
-            if include is not None and not (include.search(name)
-                                            or (name.startswith("PR/") and include.search(name[3:]))):
+            if include is not None and not lib.plan_branch_matches(include, name):
                 continue
             examined += 1
             rc2, cnt, _ = lib.run(["git", "rev-list", "--count", name, "--not", "--remotes=origin"],
@@ -378,6 +445,12 @@ def _unpushed_findings(clone_paths, include, stale_min, timeout):
             except ValueError:
                 age = None
             if n > 0 and age is not None and age <= stale_min:
+                continue
+            # A local branch whose work is already on the clone's origin/main (a backup kept from
+            # before a rebase, or a squash-landed copy) is not unpushed work: the same local test
+            # the pushed branches get, before any REST call (lg-pulse-desktop-sse-backup-final2,
+            # 9 Nov). A stale origin/main can only make fewer branches landed.
+            if n > 0 and _local_branch_landed(clone, name, timeout):
                 continue
             # panelwf8cf64f:M9: a branch whose tip IS the head of a merged PR is landed work whose
             # remote branch was deleted at merge (upstream [gone]), not unpushed work: all 10 such
@@ -438,10 +511,13 @@ def _scan_extra_repo(repo_dir, pr_author, stale_min, merged_max, timeout, branch
     # panel wz0tylq5d-F4 (2026-09-19): scope a SHARED also_audit repo (e.g. ExampleOrg/sampleproject)
     # to THIS plan's branches via an optional headRefName allowlist, so prior-program orphans
     # do not flood the floor. A LOW-NOISE dedicated repo passes branch_include=None (unfiltered).
+    # Case-insensitive and PR/-prefix-aware, as the execution repo's allowlist and the unpushed
+    # scan read theirs: `^lg-` here never examined PR/lg-dod11-step0b-repin (no PR, 2 commits
+    # main lacks, 9 Nov).
     import re as _re
-    _binc = _re.compile(branch_include) if branch_include else None
+    _binc = _re.compile(branch_include, _re.I) if branch_include else None
     if _binc:
-        branches = [(b, s) for (b, s) in branches if _binc.search(b)]
+        branches = [(b, s) for (b, s) in branches if lib.plan_branch_matches(_binc, b)]
     # --limit: gh defaults to 30 open PRs, and a busy repo has far more, so PRs past the first
     # page read as branch_no_pr and their held/conflicting state is never seen (panel01de:C4).
     pr_args = ["gh", "pr", "list", "--state", "open", "--limit", "1000", "--json",
@@ -576,7 +652,7 @@ def main() -> None:
     branches = _parse_ls_remote(out, _ignored_branches())
     main_ref, main_sha = _remote_head(out)
     if exec_include is not None and audit_dir != root:
-        branches = [(b, s) for (b, s) in branches if exec_include.search(b)]
+        branches = [(b, s) for (b, s) in branches if lib.plan_branch_matches(exec_include, b)]
     elif branch_prefix:
         # Only OUR lane's branches count as this plan's dangling work in a shared repo.
         # When the plan's `execution_branch_include` allowlist is set it SUPERSEDES the
@@ -678,7 +754,7 @@ def main() -> None:
         # the same `execution_branch_include` claim-vs-rerun uses. With no allowlist the
         # old behaviour stands (and the subject note says the check is off).
         if exec_include is not None:
-            no_open = [(b, sha) for (b, sha) in no_open if exec_include.search(b)]
+            no_open = [(b, sha) for (b, sha) in no_open if lib.plan_branch_matches(exec_include, b)]
         else:
             no_open = []
     resolved = len(branches) - len(no_open)  # branches settled by the open list
