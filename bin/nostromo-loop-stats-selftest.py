@@ -286,13 +286,14 @@ check("F7: the text view says NO outage escalation row, and shows the missed tic
 PLAN3 = D / "plan3.md"
 PLAN3.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n- [x] [S0.1] **WP-1** done (PR: #1)\n"
                  "- [ ] [S0.2] **WP-2** NOT_SELECTED (D18): optional\n- [x] [S0.3] **WP-3** RETIRED: moved to WP-9\n"
-                 "- [ ] [S0.4] **WP-4** open\n- [ ] **DoD-1** not a step row\n")
+                 "- [ ] [S0.4] **WP-4** open\n- [ ] **DoD-1** not a step row\n"
+                 "- [x] [S1.L2-MFA-MSG-FILENAME] named step, ticked\n- [ ] [S6-ICE-DS] dashed step, open\n")
 ENV3 = dict(ENV2, NOSTROMO_MASTER_PLAN=str(PLAN3))
 (R2 / "loop-stats.json").unlink()
 rc, j9 = stats("--no-git", env=ENV3)
 pg = j9.get("progress") or {}
-check("F8: 1 of 2 in-scope steps ticked (50%); the ticked RETIRED row and the NOT_SELECTED row are out of scope",
-      (pg.get("ticked"), pg.get("scope"), pg.get("pct"), pg.get("out_of_scope")) == (1, 2, 50.0, {"NOT_SELECTED": 1, "RETIRED": 1}))
+check("F8: 2 of 4 in-scope steps ticked (50%), named and dashed step ids included; the ticked RETIRED row and the NOT_SELECTED row are out of scope",
+      (pg.get("ticked"), pg.get("scope"), pg.get("pct"), pg.get("out_of_scope")) == (2, 4, 50.0, {"NOT_SELECTED": 1, "RETIRED": 1}))
 # The baseline (10 h ago, before the window) had S0.3 in scope and unticked. Now S0.3 is retired (still [x]), S0.4 is
 # ticked, and a new S0.5 arrives already ticked: one step delivered (S0.4); S0.3 leaving and S0.5 entering are a recount.
 (R2 / "loop-stats.json").write_text(json.dumps({"progress": {"history": [
