@@ -15,6 +15,7 @@ mod identity;
 mod inbox;
 mod layout;
 mod mcp;
+mod mcp_session;
 mod effort_relay;
 mod model_relay;
 mod pairing;
