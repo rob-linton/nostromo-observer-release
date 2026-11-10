@@ -285,3 +285,11 @@ once actually resolved or decided (a `resolved` close names the artifact; the cl
 A pane showing the banner and an empty `❯` with no conversation gets `/config promptSuggestionEnabled=false`
 plus Enter before any brief, so its first turn cannot leave a suggestion in the box (`nostromo-stack` skill,
 Renderer.md).
+
+## 18. New operator orders after the plan is COMPLETE
+
+When the operator orders more work on a COMPLETE plan (a `/blockers` answer such as "land the leftovers"),
+re-open it rather than writing a new plan: add one DoD line naming the orders, add `S99.N` steps with an
+owner each (ordered when they share files), flip `PLAN_STATE: COMPLETE` to `IN_FLIGHT` (the harness freeze
+comes back with it), stand the loops up and dispatch. When every step has merged, tick the DoD, set
+`PLAN_STATE: COMPLETE` again and stand down (`nostromo-stack` skill, "At rest, stand the loops down soon").
