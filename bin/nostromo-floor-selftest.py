@@ -125,6 +125,11 @@ rc, j = run({"deploy-current": 1, "unmerged-work": 1, "controller-clone-fresh": 
              "category-vocabulary": 1})
 check("H: info-gate failures are reported but never block", rc == 0 and j["close_or_block"] == "CLEAR"
       and j["gates"]["deploy-current"]["verdict"] == "FAIL")
+check("H2: the verdict names every failing info gate (a CLEAR never hides one)",
+      {"deploy-current:FAIL", "unmerged-work:FAIL", "controller-clone-fresh:FAIL",
+       "category-vocabulary:FAIL"} <= set(j.get("info_failing") or []))
+rc, j = run({})
+check("H3: no failing info gate -> info_failing is empty", j.get("info_failing") == [])
 
 rc, j = run({"escalation-aging": 2},
              lines={"escalation-aging": "[I10 escalation-aging] VACUOUS(WIRING) checked=0 findings=0"})

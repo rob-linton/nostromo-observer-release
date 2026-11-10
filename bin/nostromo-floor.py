@@ -474,6 +474,10 @@ def main() -> int:
         state = "ATTENTION" if attention else "CLEAR"
         blocking = []
     mode = "blocking" if legacy else "advisory"
+    # An info gate's failure never changes the verdict, but the one-line verdict names it, so a CLEAR
+    # never hides a failing gate (backlog floor-headline-hides-fail).
+    info_failing = [f"{s}:{g['verdict']}" for s, g in gates.items()
+                    if not g["blocking_gate"] and g["verdict"] in ("FAIL", "GATE-ERROR")]
     duration_s = round(time.monotonic() - t_start, 1)
     # panelfbc0:U0: a claim-vs-rerun PASS can rest on XO waivers (never a re-run). Say how many,
     # in the verdict itself, so a PASS is never read as "every claim was re-run".
@@ -494,7 +498,8 @@ def main() -> int:
     cached = [s for s, g in gates.items() if g.get("cached")]
     hist_err = append_history({
         "ts": now, "close_or_block": state, "blocking": blocking, "mode": mode,
-        "attention": attention, "run": "fast" if args.fast else "full", "duration_s": duration_s,
+        "attention": attention, "info_failing": info_failing,
+        "run": "fast" if args.fast else "full", "duration_s": duration_s,
         "cached": cached, "process": process, "skipped": list(skipped),
         "gates": {s: {"rc": g["rc"], "verdict": g["verdict"]} for s, g in gates.items()},
         "observer_head": observer_head(), "claims_waived": waived, "claims_refuted": refuted,
@@ -506,8 +511,8 @@ def main() -> int:
         sys.stderr.write(f"WARN: floor-history.jsonl NOT appended ({hist_err})\n")
     if args.json:
         doc = {"ts": now, "close_or_block": state, "blocking": blocking, "mode": mode,
-               "attention": attention, "run": "fast" if args.fast else "full",
-               "duration_s": duration_s, "process": process, "skipped": list(skipped), "gates": gates,
+               "attention": attention, "info_failing": info_failing,
+               "run": "fast" if args.fast else "full", "duration_s": duration_s, "process": process, "skipped": list(skipped), "gates": gates,
                "claims_waived": waived, "claims_refuted": refuted, "claims_ruled": ruled,
                "claims_ruled_refuted": ruled_refuted, "new_escalations": fresh,
                "served_version": sv}
@@ -523,7 +528,8 @@ def main() -> int:
             print(f"{slug:24s} rc={g['rc']!s:4s} {g['verdict']:10s} [{tag}] ({when}) {g['line'][:150]}")
         head = (f"CLOSE-OR-BLOCK: {state}" + (f" ({', '.join(blocking)})" if blocking else "")) if legacy \
             else (f"FLOOR (advisory, nothing blocks): {state}"
-                  + (f" ({', '.join(attention)})" if attention else ""))
+                  + (f" ({', '.join(attention)})" if attention else "")
+                  + (f" (info gates failing: {', '.join(info_failing)})" if info_failing else ""))
         print(head + f" [{duration_s}s, {'fast' if args.fast else 'full'}"
               + (f"; PROCESS: pilot, skipped {', '.join(skipped)}" if skipped else "") + "]"
               + (f"; claim-vs-rerun: {waived} claim(s) WAIVED by the XO, not re-run" if waived else "")

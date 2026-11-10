@@ -423,7 +423,9 @@ def summarize(g) -> list:
         ne = f.get("new_escalations") if isinstance(f.get("new_escalations"), dict) else {}
         crit = [r for r in ne.get("rows") or [] if str(r.get("severity")).lower() == "critical"]
         res = [f"floor ({f.get('mode')}): {f.get('close_or_block')}"
-               + (f" {', '.join(f.get('attention'))}" if f.get("attention") else "") + f" [{f.get('duration_s')}s"
+               + (f" {', '.join(f.get('attention'))}" if f.get("attention") else "")
+               + (f" (info gates failing: {', '.join(f.get('info_failing'))})" if f.get("info_failing") else "")
+               + f" [{f.get('duration_s')}s"
                + (f"; cached {', '.join(cached)}" if cached else "") + "]"
                + (f" · {f.get('claims_waived')} claim(s) WAIVED, not re-run" if f.get("claims_waived") else "")
                + (f" · {f.get('claims_refuted')} merged green claim(s) REFUTED" if f.get("claims_refuted") else "")]

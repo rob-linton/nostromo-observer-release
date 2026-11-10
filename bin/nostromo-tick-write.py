@@ -232,6 +232,8 @@ def floor_line():
     s = f"{f.get('close_or_block')} " + ", ".join(f.get("attention") or [])
     if f.get("blocking"):
         s += " · blocking: " + ", ".join(map(str, f["blocking"]))
+    if f.get("info_failing"):
+        s += " · info gates failing: " + ", ".join(map(str, f["info_failing"]))
     return s + f" ({f.get('mode')}, {f.get('ts')})"
 
 

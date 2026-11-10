@@ -168,6 +168,10 @@ pane's **own** OSC title / topic — no cross-pane exposure there.
 The per-account Max-usage panel + failover (see `broker/src/usage.rs`) touches
 OAuth credentials, so it carries its own invariants:
 
+- **Sessions in this repo cannot read the token files.** `bin/nostromo-vault-guard.py` (a PreToolUse hook in
+  `.claude/settings.json`, which also covers subagents and Workflow agents) refuses Read, Grep and Glob on
+  the vault, the credguard backup and `~/.claude/.credentials.json`, and Bash on the two `~/.observer-term`
+  files or the whole directory. It stops the plain paths, not a deliberately obfuscated one.
 - **The usage vault holds secrets.** `~/.observer-term/usage-accounts.json`
   stores each seen account's full `claudeAiOauth` object (access + rotating
   refresh tokens). It is written `0600` (atomic tmp+rename) and is **never**
