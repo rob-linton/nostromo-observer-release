@@ -60,7 +60,7 @@ ALLOW_PREFIXES = ("reports/", "logs/", "ORCHESTRATOR_STATUS.md", "MASTER_PLAN.md
 ALLOW_FILES = {".nostromo-review-agent/settings.local.json"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 PROTECTED_RUNTIME = {".harness-unfreeze", ".harness-unfreeze.tmp", "harness-freeze.jsonl",
-                     ".plan-state-last", ".plan-state-last.tmp"}
+                     ".plan-state-last", ".plan-state-last.tmp", ".loops-state-last", ".loops-state-last.tmp"}
 SETTINGS_NAMES = {"settings.json", "settings.local.json"}
 SETTINGS_RX = re.compile(r'"hooks"|disableAllHooks|NOSTROMO_FREEZE_GUARD|PreToolUse|freeze-guard|"matcher"')
 GIT_MUTATE = {"commit", "push", "cherry-pick", "revert", "am", "rebase", "tag", "apply", "switch", "rm",

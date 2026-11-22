@@ -8,6 +8,11 @@ term/, …), not even to fix a loop-breaking defect. Defects go to the harness b
 (bin/nostromo-harness-backlog.py) and to the operator. The operator lifts the freeze for a bounded
 window only through /harness-review, which records a GRANT here.
 
+STOOD DOWN (operator, 2026-11-22 /harness-review): while the loops are stood down the freeze is OFF. "Stood down"
+means the newest standdown/standup row in reports/orchestrator/loop-events.jsonl (written by /nostromo-standdown
+and /nostromo-standup) is a standdown; /nostromo-standup puts the freeze straight back on. Each switch is audited
+to harness-freeze.jsonl (`loops_change`) the first time any reader sees it. A grant still works as before.
+
 PROCESS (operator ruling 2026-11-06, samplecluster pilot): a plan line `PROCESS: pilot` (next to PLAN_STATE)
 turns on the pilot rules (one review pass, only HIGH blocks, a passing test suffices; fleet-coordination
 skill). A missing line or any other value reads `standard`: today's process, unchanged.
@@ -28,6 +33,8 @@ State files (gitignored runtime, under reports/orchestrator/):
                          any reader observes (so a plan flipped out of IN_FLIGHT to lift the freeze
                          leaves a record, whichever tool made the edit)
   .plan-state-last       the last PLAN_STATE observed (for that audit)
+  .loops-state-last      the last stood-down state observed (`down <ts>` or `up`), for the loops_change audit
+  loop-events.jsonl      read only: /nostromo-standdown and /nostromo-standup append to it
 
 Env: NOSTROMO_MASTER_PLAN (plan path), NOSTROMO_REPORTS_DIR (runtime dir). A missing plan, or a plan
 with no PLAN_STATE line (the template), is NOT frozen: there is no product plan in flight.
@@ -100,6 +107,52 @@ def active_grant():
     return g if until > _now() else None
 
 
+def stood_down():
+    """The newest loop-events row if it is a standdown (the loops are stood down), else None. Unreadable = None
+    (frozen: the freeze fails closed)."""
+    rows = []
+    try:
+        lines = (reports_dir() / "loop-events.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            r = json.loads(line)
+            t = datetime.datetime.fromisoformat(str(r["ts"]).replace("Z", "+00:00"))
+        except Exception:  # noqa: BLE001 — a malformed row is skipped
+            continue
+        if isinstance(r, dict) and r.get("action") in ("standdown", "standup"):
+            rows.append((t if t.tzinfo else t.astimezone(), r))
+    if not rows:
+        return None
+    last = max(rows, key=lambda x: x[0])[1]
+    return last if last.get("action") == "standdown" else None
+
+
+def _note_loops(sd) -> None:
+    """Audit a stood-down switch the first time any reader sees it. Best effort: never raises."""
+    cur = f"down {sd.get('ts')}" if sd else "up"
+    f = reports_dir() / ".loops-state-last"
+    try:
+        prev = f.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        prev = None
+    except OSError:
+        return
+    if prev == cur:
+        return
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(".loops-state-last.tmp")
+        tmp.write_text(cur, encoding="utf-8")
+        tmp.replace(f)
+        if prev is not None or sd:
+            _audit({"ts": _now().replace(microsecond=0).isoformat(), "action": "loops_change", "from": prev,
+                    "to": cur, "by": (sd or {}).get("by"), "lifts_freeze_while_in_flight": bool(sd)})
+    except OSError:
+        pass
+
+
 def _note_transition(state) -> None:
     """Audit a PLAN_STATE change the first time any reader sees it. Best effort: never raises."""
     cur = state or "NONE"
@@ -130,16 +183,22 @@ def status() -> dict:
     if not err:
         _note_transition(state)
     grant = active_grant()
+    sd = stood_down()
+    _note_loops(sd)
     frozen_by_plan = state in FROZEN_STATES
-    frozen = frozen_by_plan and grant is None
+    frozen = frozen_by_plan and grant is None and sd is None
     if not frozen_by_plan:
         why = (f"PLAN_STATE {state}" if state else "no PLAN_STATE line (no product plan in flight)") \
             + " — harness changes allowed"
     elif grant:
         why = f"plan IN_FLIGHT but the operator granted a harness window until {grant.get('until')} ({grant.get('reason')})"
+    elif sd:
+        why = (f"plan IN_FLIGHT but the loops are stood down since {sd.get('ts')} (/nostromo-standdown) — harness "
+               "changes allowed until /nostromo-standup")
     else:
         why = "plan IN_FLIGHT — HARD FREEZE: no harness edits, commits or PRs; file defects to the backlog"
     return {"plan_state": state, "process": read_process(), "frozen": frozen, "why": why, "grant": grant,
+            "stood_down": sd,
             "error": err, "plan_path": str(plan_path())}
 
 

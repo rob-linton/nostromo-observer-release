@@ -378,6 +378,33 @@ check("revoke removes the grant and is audited",
       p.returncode == 0 and not (REP / ".harness-unfreeze").exists()
       and [a["action"] for a in audit if a["action"] in ("grant", "revoke")] == ["grant", "revoke"])
 
+# ---- STOOD DOWN (operator 2026-11-22): the newest loop-events row being a standdown lifts the freeze; a standup
+# restores it; each switch is audited once (loops_change).
+LE = REP / "loop-events.jsonl"
+LE.write_text(json.dumps({"ts": "2026-11-22T14:00:00+11:00", "action": "standup", "by": "operator"}) + "\n")
+check("STOOD DOWN: loops up (newest row a standup) -> still frozen", bash("git commit -m x") == 2)
+LE.write_text(LE.read_text() + json.dumps({"ts": "2026-11-22T14:26:18+11:00", "action": "standdown", "by": "operator"}) + "\n")
+st = json.loads(subprocess.run([sys.executable, str(STATE), "--json"], capture_output=True, text=True, env=env()).stdout)
+check("STOOD DOWN: a standdown as the newest row lifts the freeze, and says why",
+      bash("git commit -m x") == 0 and st["frozen"] is False and "stood down since 2026-11-22T14:26:18" in st["why"]
+      and st["plan_state"] == "IN_FLIGHT")
+check("STOOD DOWN: plan-state --check exits 0 while stood down",
+      subprocess.run([sys.executable, str(STATE), "--check"], capture_output=True, env=env()).returncode == 0)
+LE.write_text(LE.read_text() + json.dumps({"ts": "2026-11-22T13:00:00+11:00", "action": "standup", "by": "operator"})
+              + "\n" + "not json\n")
+check("STOOD DOWN: rows are ordered by ts, not file order; a malformed row is skipped", bash("git commit -m x") == 0)
+LE.write_text(LE.read_text() + json.dumps({"ts": "2026-11-22T18:00:00+11:00", "action": "standup", "by": "operator"}) + "\n")
+check("STOOD DOWN: /nostromo-standup puts the freeze back on", bash("git commit -m x") == 2)
+check("STOOD DOWN: a shell write of the loops-state marker is refused",
+      bash("echo up > reports/orchestrator/.loops-state-last") == 2)
+la = [json.loads(line) for line in (REP / "harness-freeze.jsonl").read_text().splitlines()]
+lc = [a for a in la if a["action"] == "loops_change"]
+check("STOOD DOWN: each switch audited once (down, then up), not on every read",
+      [a["lifts_freeze_while_in_flight"] for a in lc] == [True, False] and lc[0]["to"].startswith("down "))
+LE.unlink()
+for f in (".loops-state-last",):
+    (REP / f).unlink(missing_ok=True)
+
 # ---- PLAN_STATE changes are audited whoever makes them (a plan flipped out of IN_FLIGHT lifts the freeze)
 changes = [a for a in audit if a["action"] == "plan_state_change"]
 check("PLAN_STATE changes seen by the guard were audited, the lift out of IN_FLIGHT marked",
