@@ -356,13 +356,16 @@ qstub("slack-corpus-merge.py", f"open({str(QCALLS)!r}, 'a').write(sys.stdin.read
       "print('slack-corpus-merge: +1 new operator msg(s); corpus now 9 total -> x')\n")
 (QR / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "100.0"}))
 (QR / "slack-plan-cursor.json").write_text(json.dumps({"since_ts": "200.0"}))
+(QR / "slack-inform-cursor.json").write_text(json.dumps({"since_ts": "300.0"}))
 SLACK = Q / "slack.json"
 user = __import__("getpass").getuser()
 
 
-def slack(ask_msgs):
+def slack(ask_msgs, inform_msgs=()):
     SLACK.write_text(json.dumps({f"nostromo-{user}-ask": {"ok": True, "latest_ts": "101.0", "messages": ask_msgs},
-                                 f"nostromo-{user}-plan": {"ok": True, "latest_ts": "200.0", "messages": []}}))
+                                 f"nostromo-{user}-plan": {"ok": True, "latest_ts": "200.0", "messages": []},
+                                 f"nostromo-{user}-inform": {"ok": True, "latest_ts": "301.0",
+                                                             "messages": list(inform_msgs)}}))
 
 
 slack([{"ts": "100.5", "text": "🛰️ our own post", "author_kind": "user", "is_operator": True},
@@ -391,6 +394,18 @@ QCALLS.write_text("")
 rq3 = prelude("--diagnose", env=QENV)[0].stdout
 check("--diagnose still reads Slack but never merges the corpus",
       "OPERATOR ask 100.7" in rq3 and QCALLS.read_text() == "")
+# prelude-no-inform-poll: the operator replies to -inform posts (standing order 7 Nov); the prelude reads them,
+# skips our own 🛰️ mirror posts, never merges -inform into the ask corpus, and they flip QUIET.
+slack([], [{"ts": "300.5", "text": "🛰️ tick 12:00 mirror", "author_kind": "user", "is_operator": True},
+           {"ts": "300.6", "text": "read my reply: rerun the arm leg " + "y" * 20, "author_kind": "user",
+            "is_operator": True}])
+qsnap(LANES)
+QCALLS.write_text("")
+rq4 = prelude(env=QENV)[0].stdout
+check("slack: an operator reply in -inform is printed and flips QUIET; the 🛰️ mirror is skipped; no corpus merge",
+      "OPERATOR inform 300.6: read my reply" in rq4 and "🛰️ tick 12:00" not in rq4
+      and "1 operator message(s) in inform" in rq4 and "QUIET=no" in rq4 and "read my reply" not in QCALLS.read_text()
+      and "inform 1 new operator message(s) since 300.0 (latest_ts 301.0)" in rq4)
 SMALL = QR / "lane-reports" / "lane-reports-small.txt"
 SMALL.parent.mkdir()
 SMALL.write_text("===== w1 (/src/w1): 1 unread report(s)\n--- 2026-11-03T06:21:56Z\n#527 merged as abc123\n")

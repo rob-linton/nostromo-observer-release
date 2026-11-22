@@ -34,7 +34,7 @@ Input (stdin, JSON):
    "status": {"headline": "<one line>", "block": "<markdown; may hold {{FLOOR}} and {{LANES}}>"},
    "session_name": "<ListAgents 'This session is <name>' — needed only when the address changed>",
    "slack_raw": <a slack_poll result, piped to bin/slack-corpus-merge.py>,
-   "cursors": {"ask": "<ts>", "plan": "<ts>"},   (or "slack-ask-cursor.json" keys; any other key is
+   "cursors": {"ask": "<ts>", "plan": "<ts>", "inform": "<ts>"},   (or "slack-ask-cursor.json" keys; any other key is
                                                   refused, exit 2; a null ts leaves that cursor alone)
    "refloor": false, "xo_note": "<one line>", "push": true}
 
@@ -263,7 +263,7 @@ def mcp_call(tool, arguments):
     return json.loads(r["result"]["content"][0]["text"])
 
 
-CURSOR_CHANNELS = ("ask", "plan")  # the cursors the prelude reads (slack-<ch>-cursor.json)
+CURSOR_CHANNELS = ("ask", "plan", "inform")  # the cursors the prelude reads (slack-<ch>-cursor.json)
 
 
 def norm_cursors(raw):
@@ -369,12 +369,13 @@ def main():
               f"{cur.get('session_name') if cur.get('address') == addr else 'NONE (run ListAgents)'}"
               + ("" if ok else " -> read-only run: no pane actions, Slack posts or report writes"))
         cur_ts = {}
-        for n in ("ask", "plan"):
+        for n in CURSOR_CHANNELS:
             try:
                 cur_ts[n] = json.load(open(R / f"slack-{n}-cursor.json")).get("since_ts")
             except Exception:
                 cur_ts[n] = None
-        print(f"slack cursors: ask={cur_ts['ask'] or 'unset (seed to now)'} plan={cur_ts['plan'] or 'unset'}")
+        print(f"slack cursors: ask={cur_ts['ask'] or 'unset (seed to now)'} plan={cur_ts['plan'] or 'unset'} "
+              f"inform={cur_ts['inform'] or 'unset (seed to now)'}")
         return 0 if ok else 3
     try:
         doc = json.load(sys.stdin)

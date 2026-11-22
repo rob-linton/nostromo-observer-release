@@ -7,7 +7,7 @@ fi
 #
 # reclaim-disk.sh — tick Step-0 disk guard for the NOSTROMO worker fleet.
 #
-# The 5 sampleproject clones' Rust `target/` dirs balloon during parallel builds
+# The fleet clones' Rust `target/` dirs balloon during parallel builds
 # (observed 2026-08-05: ~205 GB accumulated → the data volume hit 100% and the
 # whole fleet — including the controller's own Bash tool — ENOSPC-wedged, unable
 # even to write a task-output file). This guard runs every /tick: it checks the
@@ -42,7 +42,21 @@ DRY="${DRY_RUN:-0}"
 # 2026-08-14: it is not a live fleet pane, so its `backend/target` grew to 24 GB
 # and the guard never touched it, then reported "pressure is ELSEWHERE" while a
 # reclaimable 24 GB sat right there. Keep this list == every ~/src/sampleproject* clone.
-CLONES=(sampleproject sampleproject2 sampleproject3 sampleproject4 sampleproject5 sampleproject6)
+#
+# THE CLONE LIST FOLLOWS THE PLAN (reclaim-disk-hardcoded-sampleproject-clones, 8 filings 12-22 Nov): on the samplecluster
+# fleet the hardcoded sampleproject list made the guard report "pressure is ELSEWHERE" at 90% and clean nothing.
+# Order: RECLAIM_CLONES (space- or colon-separated ~/src names), else `reclaim_clones` (a list of names) in
+# reports/orchestrator/floor-config.json (NOSTROMO_REPORTS_DIR overrides the dir), else the sampleproject list.
+# The guard prints which source it used. Set the key when a new plan's lanes start.
+_CFG="${NOSTROMO_REPORTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)/reports/orchestrator}/floor-config.json"
+_RC="${RECLAIM_CLONES:-}"
+if [ -n "$_RC" ]; then
+  read -r -a CLONES <<< "${_RC//:/ }"; CLONES_FROM="RECLAIM_CLONES"
+elif _CFG_CLONES="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("reclaim_clones"); assert isinstance(v,list) and v and all(isinstance(x,str) and x and "/" not in x for x in v); print(" ".join(v))' "$_CFG" 2>/dev/null)" && [ -n "$_CFG_CLONES" ]; then
+  read -r -a CLONES <<< "$_CFG_CLONES"; CLONES_FROM="floor-config reclaim_clones"
+else
+  CLONES=(sampleproject sampleproject2 sampleproject3 sampleproject4 sampleproject5 sampleproject6); CLONES_FROM="default (sampleproject; set floor-config reclaim_clones)"
+fi
 
 # SKIP LIST. RECLAIM_SKIP_DIRS (space- or colon-separated clone names or paths) protects a
 # checkout from the whole-target sweep below, e.g. a clone mid-rehearsal whose build must not
@@ -395,7 +409,7 @@ if [ "${#ROWS[@]}" -eq 0 ]; then
   # gets concrete numbers, not a vague "elsewhere" (2026-08-14: the real hog was 24 TM
   # local snapshots holding ~287 GB — invisible to a `du ~` scan). The Time Machine advice is macOS
   # only (reclaim-disk-misses-var-tmp-targets: it was offered on Linux); Linux lists /var/tmp targets.
-  echo "reclaim-disk: no target/ dirs to clean in this guard's clones (${CLONES[*]}) — pressure is ELSEWHERE (${U}% used, avail $(avail))."
+  echo "reclaim-disk: no target/ dirs to clean in this guard's clones (${CLONES[*]}; from ${CLONES_FROM}) — pressure is ELSEWHERE (${U}% used, avail $(avail))."
   if [ "$_OS" = "Darwin" ]; then
     SNAPS=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c com.apple)
     echo "reclaim-disk:   TOP SUSPECT — ${SNAPS:-0} Time Machine LOCAL snapshots. On macOS these RETAIN deleted blocks, so clearing target/ frees NOTHING in df until they are thinned."

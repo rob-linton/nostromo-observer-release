@@ -207,20 +207,23 @@ with tempfile.TemporaryDirectory() as d:
             {"ts": "2026-09-28T11:00:00+10:00", "id": "new:crit", "severity": "critical", "reason": "outage",
              "screen_excerpt": "the fleet stopped"},
             {"ts": "2026-09-28T11:05:00+10:00", "id": "new:high", "severity": "high", "reason": "xo_fault"},
+            {"ts": "2026-09-28T11:07:00+10:00", "id": "backstop:red", "severity": "critical", "state": "open",
+             "reason": "main red"},  # machine-filed rows carry state=open (panelwf2decf8:K0)
+            {"ts": "2026-09-28T11:08:00+10:00", "id": "other:x", "severity": "high", "state": "stood_down"},
             {"ts": "2026-09-28T11:10:00+10:00", "closes": "new:high", "state": "stood_down", "reason": "r" * 45}]
     (rep / "escalations.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     env = dict(os.environ, NOSTROMO_INSTRUMENTS_DIR=str(inst), NOSTROMO_REPORTS_DIR=str(rep))
     r = subprocess.run([sys.executable, str(FLOOR), "--json", "--gates-dir", d], capture_output=True, text=True, env=env)
     j = json.loads(r.stdout); ne = j.get("new_escalations") or {}
     ids = [x["id"] for x in ne.get("rows", [])]
-    check("P: new escalations since the previous run listed, older and close rows excluded",
-          ids == ["new:crit", "new:high"] and ne.get("since", "").startswith("2026-09-28T10:00"))
+    check("P: new escalations since the previous run listed (state=open rows too), older and close rows excluded",
+          ids == ["new:crit", "new:high", "backstop:red"] and ne.get("since", "").startswith("2026-09-28T10:00"))
     check("P: the listing does not change the verdict", r.returncode == 0 and j["close_or_block"] == "CLEAR")
     (inst / "floor-history.jsonl").write_text(json.dumps({"ts": "2026-09-28T10:00:00+10:00"}) + "\n")  # rewind the mark
     t = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env).stdout
     check("P: text mode names the new critical for the operator, and nothing on the next run",
           "NEW CRITICAL, raise with the operator: new:crit" in t
-          and "NEW ESCALATIONS since 2026-09-28T10:00:00+10:00: 2 (critical 1)" in t)
+          and "NEW ESCALATIONS since 2026-09-28T10:00:00+10:00: 3 (critical 2)" in t and "backstop:red" in t)
     t2 = subprocess.run([sys.executable, str(FLOOR), "--gates-dir", d], capture_output=True, text=True, env=env).stdout
     check("P: a second run sees nothing new", ": 0 (critical 0)" in t2 and "NEW CRITICAL" not in t2)
 

@@ -428,6 +428,33 @@ def plan_state():
 STEP_RX = re.compile(r"^\s*- \[([ xX])\] \[(S\d+(?:[.-][A-Za-z0-9]+)*)\]\s*(.*)$", re.M)
 OUT_OF_SCOPE_RX = re.compile(r"^\*\*[^*]+\*\*\s+(RETIRED|NOT_SELECTED)\b")
 PROGRESS_HISTORY = 50
+# `PROGRESS_GROUPS: S0-S5, S6` (a MASTER_PLAN line, optional): the operator's reporting groups. When present the
+# progress line gives one figure per group and no blended % (q109: "two figures, S0-S5 and Stage 6, never one
+# mixed %"; panelwf2e4e1cda-K1: copying the blended pct caused three recurrences of the drift).
+GROUPS_RX = re.compile(r"^[ \t]*`?PROGRESS_GROUPS:[ \t]*([^`\n]+?)[ \t]*`?[ \t]*$", re.M)
+GROUP_RX = re.compile(r"^S(\d+)(?:-S?(\d+))?$")
+
+
+def stage_of(step_id):
+    m = re.match(r"S(\d+)", step_id)
+    return int(m.group(1)) if m else None
+
+
+def progress_groups(text, scope, ticked):
+    """[{name, ticked, scope, pct}] for the plan's PROGRESS_GROUPS line, else None. A malformed group is skipped."""
+    m = GROUPS_RX.search(text)
+    if not m:
+        return None
+    out, tk = [], set(ticked)
+    for g in (x.strip() for x in m.group(1).split(",")):
+        gm = GROUP_RX.match(g)
+        if not gm:
+            continue
+        lo = int(gm.group(1)); hi = int(gm.group(2)) if gm.group(2) else lo
+        ids = [k for k in scope if stage_of(k) is not None and lo <= stage_of(k) <= hi]
+        n = sum(1 for k in ids if k in tk)
+        out.append({"name": g, "ticked": n, "scope": len(ids), "pct": round(100 * n / len(ids), 1) if ids else None})
+    return out or None
 
 
 def progress(since, now, prev):
@@ -463,6 +490,10 @@ def progress(since, now, prev):
             "newly_ticked": sorted(now_t - was), "unticked": sorted(was - now_t),
             "recount": {"entered_scope": sorted(set(scope) - set(base.get("scope") or [])),
                         "left_scope": sorted(set(base.get("scope") or []) - set(scope))},
+            "groups": progress_groups(text, scope, ticked),
+            "by_stage": {f"S{st}": {"ticked": sum(1 for k in ticked if stage_of(k) == st),
+                                    "scope": sum(1 for k in scope if stage_of(k) == st)}
+                         for st in sorted({stage_of(k) for k in scope if stage_of(k) is not None})},
             "history": hist}
 
 
@@ -716,7 +747,11 @@ def render(doc):
     pg = doc.get("progress")
     if pg:
         rc = pg["recount"]
-        L.append(f"progress: {pg['ticked']}/{pg['scope']} in-scope steps ticked ({na(pg['pct'], '%')}); out of scope "
+        head = (f"progress (plan groups, never one blended %): "
+                + " · ".join(f"{g['name']} {g['ticked']}/{g['scope']} ({na(g['pct'], '%')})" for g in pg["groups"])
+                if pg.get("groups") else
+                f"progress: {pg['ticked']}/{pg['scope']} in-scope steps ticked ({na(pg['pct'], '%')})")
+        L.append(f"{head}; out of scope "
                  f"{pg['out_of_scope'] or 0}; delivered since {pg['baseline_ts'][:16]}: {pg['delta_ticked']:+d}"
                  + (f" {pg['newly_ticked']}" if pg["newly_ticked"] else "")
                  + (f", un-ticked {pg['unticked']}" if pg["unticked"] else "")
