@@ -274,7 +274,9 @@ def new_escalations() -> dict:
                 r = json.loads(line)
             except Exception:  # noqa: BLE001
                 continue
-            if not isinstance(r, dict) or r.get("closes") or r.get("state"):
+            # A close row carries `closes`; machine-filed rows (backstop, arm leg, outside-guard) carry
+            # "state":"open" and are new escalations (panelwf2decf8:K0). Any other state is not a filing.
+            if not isinstance(r, dict) or r.get("closes") or r.get("state") not in (None, "open"):
                 continue
             if not (r.get("id") or r.get("severity")):
                 continue

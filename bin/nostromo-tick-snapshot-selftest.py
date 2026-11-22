@@ -81,6 +81,7 @@ rows = [{"ts": (T - datetime.timedelta(minutes=m)).isoformat(), "pane_id": "p2",
                         (10, "idle_prompt", "send_control"), (5, "busy_progressing", "none"))]
 (D / "rep" / f"orchestrator-{T.strftime('%Y-%m-%d')}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 ENV = dict(os.environ, NOSTROMO_REPORTS_DIR=str(D / "rep"), NOSTROMO_MASTER_PLAN=str(D / "plan.md"))
+ENV.pop("NOSTROMO_MERGE_QUEUE_DIR", None)   # only the merge-queue cases below set it
 
 
 def snap(*extra):
@@ -674,6 +675,101 @@ check("text view: the orphan holder by pid and command, the waiter by lane, trai
       "held by orphan `sleep 600` pid 1655525 of n5" in txt9 and "waiters n4" in txt9
       and "STALLED: queued lines with no runner for 35m" in txt9
       and "n1 queued waiting for a builder slot" in txt9 and "n2 running builder slot 3/4" in txt9)
+
+# tick-snapshot-train-retired (harness-review 2026-11-22): samplecluster replaced its two-slot train with a merge queue on 16-18
+# Nov; floor-config's build_train_dir still named the dead train, so every lane read STALLED (no runner 8000+ min) and
+# arm64 reds on main (only an arm_leg_end red in events.jsonl) never reached the XO. floor-config `merge_queue_dir` (env
+# NOSTROMO_MERGE_QUEUE_DIR) wins when it holds a state.json.
+MQ = D / "mq"
+MQ.mkdir()
+MAIN = "c0ffee" + "0" * 34
+
+
+def zts(m):
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+(MQ / "state.json").write_text(json.dumps({
+    "mode": "live", "saved_at": zts(2), "main": MAIN, "blocked": {}, "land_wait_since": {},
+    "pipeline": {"backlog": [], "entries": {"21@" + "a" * 40: {"pr": 21, "sha": "a" * 40, "parent": None, "rank": 1},
+                                            "22@" + "b" * 40: {"pr": 22, "sha": "b" * 40, "parent": None, "rank": 2}},
+                 "units": [{"id": "u9", "members": ["21@" + "a" * 40], "state": "gating"}]},
+    "meta": {"21@" + "a" * 40: {"lane": "n2", "registered_at": zts(70)},
+             "22@" + "b" * 40: {"lane": "n3", "registered_at": zts(50)},
+             "23@" + "c" * 40: {"lane": "n5", "registered_at": zts(90)},
+             "24@" + "d" * 40: {"lane": "n6", "registered_at": zts(900)}},
+    "arm": {"blocked_on": None, "done": {}, "green": "f" * 40}}))
+(MQ / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in (
+    {"at": zts(600), "event": "pipe_evicted", "key": "24@" + "d" * 40, "detail": "xtask-ci: old.log"},   # outside the window
+    {"at": zts(40), "event": "arm_leg_start", "tag": "top", "revision": MAIN, "lane": "mq-8"},
+    {"at": zts(30), "event": "landed", "key": "20@" + "e" * 40, "pr": 20, "commit": MAIN},
+    {"at": zts(20), "event": "pipe_evicted", "key": "23@" + "c" * 40, "detail": "xtask-ci: /mq/logs/u8-xtask-ci.log"},
+    {"at": zts(15), "event": "step_start", "unit": "u9", "step": "xtask-ci"},
+    {"at": zts(10), "event": "arm_leg_end", "tag": "top", "revision": MAIN, "verdict": "red", "rc": 1,
+     "log": "/mq/logs/arm-top.log"})) + "not json\n")
+R10 = D / "rep10"
+R10.mkdir()
+(R10 / "floor-config.json").write_text(json.dumps({"build_train_dir": str(TD), "merge_queue_dir": str(MQ)}))
+LIVE10 = dict(LIVE8, NOSTROMO_REPORTS_DIR=str(R10))
+
+
+def live10(env=LIVE10, text=False):
+    r = subprocess.run([sys.executable, str(TOOL), "--no-state-write"] + ([] if text else ["--json"]),
+                       capture_output=True, text=True, env=env)
+    if text:
+        return r.stdout
+    try:
+        return json.loads(r.stdout).get("train") or {}
+    except ValueError:
+        return {"err": r.stderr[-300:]}
+
+
+t10 = live10()
+check("MQ1: floor-config merge_queue_dir wins over build_train_dir (format mq, the queue's dir, mode, main)",
+      t10.get("format") == "mq" and t10.get("dir") == str(MQ) and t10.get("mode") == "live"
+      and t10.get("main") == MAIN[:12] and t10.get("queued") == 2)
+check("MQ2: per lane from meta[key].lane: n2's entry in a gating unit is running, n3's is pending (oldest 50m)",
+      (t10.get("lanes") or {}).get("n2") == {"pending": 0, "running": 1, "oldest_min": 70}
+      and (t10.get("lanes") or {}).get("n3") == {"pending": 1, "running": 0, "oldest_min": 50})
+check("MQ3: a PR evicted 20 min ago shows on its lane with the reason; one evicted 10 h ago does not",
+      ((t10.get("lanes") or {}).get("n5") or {}).get("evicted") == [{"pr": 23, "reason": "xtask-ci: /mq/logs/u8-xtask-ci.log",
+                                                                     "age_min": 20}]
+      and "n6" not in (t10.get("lanes") or {}) and [e["pr"] for e in t10.get("evicted") or []] == [23])
+arm10 = t10.get("arm") or {}
+check("MQ4: an arm_leg_end red on main shows as the arm status (red, revision, top leg); the leg is no longer running",
+      arm10.get("red") is True and (arm10.get("last") or {}).get("verdict") == "red"
+      and arm10["last"].get("revision") == MAIN[:12] and arm10.get("leg_running") is None)
+check("MQ5: last landing and a fresh queue (events.jsonl just written) is not stalled",
+      (t10.get("last_landed") or {}).get("pr") == 20 and (t10.get("last_landed") or {}).get("age_min") == 30
+      and (t10.get("liveness") or {}).get("stalled") is False)
+txt10 = live10(text=True)
+check("MQ6: the text view names the queue, the arm red, the eviction on its lane and the lanes' queue entries",
+      f"merge queue ({MQ}): mode live" in txt10 and "ARM RED" in txt10 and f"last RED on {MAIN[:12]} (top)" in txt10
+      and "#23 n5 20m ago (xtask-ci:" in txt10 and "n5 0 pending/0 running/1 evicted" in txt10
+      and "n2 0 pending/1 running" in txt10 and "active 0m ago" in txt10 and "train liveness" not in txt10)
+old = (datetime.datetime.now() - datetime.timedelta(minutes=90)).timestamp()
+os.utime(MQ / "events.jsonl", (old, old))
+t10s = live10()
+check("MQ7: events.jsonl unwritten for 90 min reads stalled (quiet 90m), and the text view says so",
+      (t10s.get("liveness") or {}).get("stalled") is True and t10s["liveness"].get("quiet_min") == 90
+      and "STALLED: no queue activity for 90m" in live10(text=True))
+check("MQ8: NOSTROMO_MERGE_QUEUE_DIR overrides floor-config; a queue dir with no state.json falls back to the old "
+      "train (build_train_dir, results format) unchanged",
+      live10(dict(LIVE10, NOSTROMO_MERGE_QUEUE_DIR=str(D / "no-mq"))).get("format") == "results"
+      and live10(dict(LIVE10, NOSTROMO_MERGE_QUEUE_DIR=str(D / "no-mq"))).get("dir") == str(TD))
+# The pane rows: a lane's queue entry reaches train_suggest like a train line did (n2 is busy_progressing on a running
+# remote build in fx9), and an evicted PR is on its lane's row.
+j10 = subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx9), "--min-sample-s", "0",
+                      "--no-state-write"], capture_output=True, text=True,
+                     env=dict(ENV9, NOSTROMO_MERGE_QUEUE_DIR=str(MQ)))
+try:
+    n10 = {x["label"]: x for x in json.loads(j10.stdout)["panes"]}
+except (ValueError, KeyError):
+    n10 = {}
+    print(j10.stderr[-1500:])
+check("MQ9: pane rows carry the queue: n2's suggestion names its running entry, n5's row has its eviction",
+      "build train: 0 pending, 1 running" in ((n10.get("n2") or {}).get("suggested") or {}).get("why", "")
+      and ((n10.get("n5") or {}).get("train") or {}).get("evicted", [{}])[0].get("pr") == 23)
 
 print()
 if FAILS:

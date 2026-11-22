@@ -212,6 +212,21 @@ check O3 present "outside this guard's clones"
 n=$((n+1)); if [ -f "$OI/cache.bin" ] && [ -f "$BI/cache.bin" ]; then echo "PASS O4 (report only: neither incremental/ deleted on a non-dry run)"
 else echo "FAIL O4 (an incremental/ outside the guard's clones was deleted)"; fail=1; fi
 
+# K1-K4 (reclaim-disk-hardcoded-sampleproject-clones): the clone list follows the plan. floor-config `reclaim_clones`
+# brings the samplecluster lane into the sweep; RECLAIM_CLONES overrides it; a malformed key falls back to sampleproject and
+# the ELSEWHERE line names the source. RED on the guard with the hardcoded sampleproject list (K1, K2, K4).
+KR="$F/rep-k"; mkdir -p "$KR" || exit 2
+KENV=(HOME="$H3" NOSTROMO_REPORTS_DIR="$KR" RECLAIM_VARTMP_ROOTS="$F/vt-empty" RECLAIM_OS=Linux DISK_WARN_PCT=1 DISK_RECOVER_PCT=2 DRY_RUN=1)
+echo '{"reclaim_clones": ["samplecluster"]}' > "$KR/floor-config.json"
+OUT="$(env "${KENV[@]}" bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check K1 present "DRY would rm $OI"
+OUT="$(env "${KENV[@]}" RECLAIM_CLONES="samplecluster2-wt" bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check K2 present "DRY would rm $BI"
+check K3 absent "DRY would rm $OI"
+echo '{"reclaim_clones": "samplecluster"}' > "$KR/floor-config.json"
+OUT="$(env "${KENV[@]}" bash "$F/bin/reclaim-disk.sh" 2>&1)"
+check K4 present "from default (sampleproject; set floor-config reclaim_clones)"
+
 if [ "$fail" -ne 0 ]; then
   echo "--- guard output ---"; printf '%s\n' "$OUT" | sed "s#$F#<fixture>#g"
   echo "selftest: FAIL"; exit 1

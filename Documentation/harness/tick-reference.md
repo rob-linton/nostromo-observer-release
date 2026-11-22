@@ -184,9 +184,9 @@ with a new rule, gate or check script. `bin/nostromo-loop-stats.py` reports the 
   gate is I8, selftest `bin/nostromo-instrument-close-without-fix-selftest.py`, added under a one-time
   operator carve-out on 2026-09-17: do not delete it as stray re-instrumentation.)
 - **claim-vs-rerun.** A lane's green claim on this plan needs independent corroboration:
-  - a green build train containing the PR at its exact head sha (read from
-    `${BUILD_TRAIN_DIR}/results/*.json`; a `--no-run`, compile-only, zero-test or killed step does not
-    count), or
+  - a green train run or merge-queue verdict whose tested landing commit contains the PR's exact head sha
+    (the gate reads train results from `${BUILD_TRAIN_DIR}/results/*.json`; queue records are where the
+    program's queue skill says; a `--no-run`, compile-only, zero-test or killed step does not count), or
   - an XO re-run through
     `bin/nostromo-rerun-receipt.sh --claim-ref <a printed ref> --by xo --claimed-by <lane> --claimed-cmd '<the literal claimed command>' -- <a command containing it>`,
     which measures the exit code (a hand-typed receipt is `unmeasured`). `--claimed-cmd` must be the literal
@@ -197,8 +197,8 @@ with a new rule, gate or check script. `bin/nostromo-loop-stats.py` reports the 
 
   An uncorroborated claim does not clear by ageing: once it leaves the 24-hour live window
   (`NOSTROMO_CLAIM_WINDOW_H`) it stays a finding, marked `EXPIRED-UNCORROBORATED`, for the rest of the 7-day
-  look-back, and only a receipt, a train or a `--waive --reason '<at least 40 chars>'` row
-  discharges it. Repeating a worker's "12/12 green" in your own `reasoning_summary` makes it your claim:
+  look-back, and only a receipt, a train, a queue verdict (the gate does not read queue records, so cite it
+  in the waive reason) or a `--waive --reason '<at least 40 chars>'` row discharges it. Repeating a worker's "12/12 green" in your own `reasoning_summary` makes it your claim:
   write rows neutrally unless you re-ran it. Claims are attributed to the plan by `floor-config.json`
   `execution_branch_include`; prove any change to it red and green against the live PR corpus.
 - **Before merging a change that widens what a floor gate sees**, run the new gate against the live log from

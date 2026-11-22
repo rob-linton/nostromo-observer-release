@@ -112,6 +112,30 @@ def train_dir() -> pathlib.Path:
     return pathlib.Path("/var/tmp/build-train")
 
 
+def merge_queue_dir():
+    """The merge queue's live dir (state.json, events.jsonl), or None: $NOSTROMO_MERGE_QUEUE_DIR, else floor-config.json
+    `merge_queue_dir`. When it is set and holds a state.json, the train facts come from the queue, not train_dir():
+    samplecluster retired its two-slot train for a merge queue on 16-18 Nov and the snapshot read the dead train for days
+    (every lane STALLED, no runner for 8000+ min) while arm64 reds on main went unseen (tick-snapshot-train-retired)."""
+    env = os.environ.get("NOSTROMO_MERGE_QUEUE_DIR")
+    if env:
+        return pathlib.Path(env)
+    try:
+        cfg = json.loads((reports_dir() / "floor-config.json").read_text())
+        if isinstance(cfg, dict) and isinstance(cfg.get("merge_queue_dir"), str) and cfg["merge_queue_dir"].strip():
+            return pathlib.Path(cfg["merge_queue_dir"].strip())
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+MQ_EVENTS_TAIL = 4 << 20   # bytes of events.jsonl read (the live file is ~10 MB; a tick needs the last few hours)
+MQ_EVENT_KINDS = ("landed", "pipe_evicted", "arm_leg_start", "arm_leg_end", "arm_red", "arm_green")
+MQ_EVICT_WINDOW_MIN = 240  # evictions this recent are shown on their lane
+MQ_ARM_RED_WINDOW_MIN = 1440  # an arm_red event this recent is kept in the facts (culprit, why) even after a later result
+MQ_QUIET_MIN = 30          # no events.jsonl write for this long: the queue (which polls GitHub every few min) is stale
+
+
 # ------------------------------------------------------------------ sources (live or fixture)
 class Live:
     def __init__(self):
@@ -273,6 +297,34 @@ class Live:
             return (pathlib.Path(d) / "members.txt").read_text(errors="replace").splitlines()
         except OSError:
             return []
+
+    def mq_state(self):
+        """The merge queue, read-only, or None when merge_queue_dir() is unset or has no state.json: {dir, state (the
+        parsed state.json), events (the MQ_EVENT_KINDS records in the last MQ_EVENTS_TAIL bytes of events.jsonl, oldest
+        first), events_age_s (since events.jsonl was last written; None if absent)}. Fixtures use the same files."""
+        d = merge_queue_dir()
+        if d is None or not (d / "state.json").is_file():
+            return None
+        state = json.loads((d / "state.json").read_text(errors="replace"))
+        events, age = [], None
+        try:
+            with open(d / "events.jsonl", "rb") as fh:
+                st = os.fstat(fh.fileno())
+                fh.seek(max(0, st.st_size - MQ_EVENTS_TAIL))
+                lines = fh.read().decode(errors="replace").splitlines()[1 if st.st_size > MQ_EVENTS_TAIL else 0:]
+            age = max(0, round(datetime.datetime.now().timestamp() - st.st_mtime))
+        except OSError:
+            lines = []
+        for ln in lines:
+            if not any(f'"{k}"' in ln for k in MQ_EVENT_KINDS):
+                continue
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("event") in MQ_EVENT_KINDS:
+                events.append(e)
+        return {"dir": str(d), "state": state if isinstance(state, dict) else {}, "events": events, "events_age_s": age}
 
     def git(self, cwd, *args):
         try:
@@ -544,7 +596,11 @@ def lock_facts(src, panes):
 
 def train_facts(src, panes):
     """Per lane: its build-train queue entries still pending (not yet claimed by a train) and running (claimed by a
-    live train that has not finished). A lane whose turn only polls the train looks busy (panelwf665b57:C3)."""
+    live train that has not finished). A lane whose turn only polls the train looks busy (panelwf665b57:C3). A
+    configured merge queue (merge_queue_dir()) wins over the train dir: mq_facts()."""
+    mq = src.mq_state()
+    if mq is not None:
+        return mq_facts(mq)
     st = src.train_state()
     if st is None:
         return None
@@ -646,6 +702,102 @@ def train_facts(src, panes):
                        "new_unbuilt": len(ages), "no_runner_min": idle,
                        "stalled": idle is not None and idle >= TRAIN_STALL_MIN}
     return out
+
+
+def mq_facts(mq):
+    """The merge queue's facts in train_facts()'s shape (format "mq"): per lane (state.json meta[key].lane, the pane
+    label) its pipeline entries `running` (in a pipeline unit: gating, or green and waiting to land) or `pending`, with
+    `oldest_min` from registered_at, so train_suggest() reads them as it read train lines; plus `evicted` (pipe_evicted
+    in the last MQ_EVICT_WINDOW_MIN min). Queue-wide: mode, saved_at age, main, the last landing, the arm64 sentinel
+    (arm_leg_end red on main is the only place an arm red shows: check-arm-legs-each-tick) and liveness (`quiet_min`
+    since events.jsonl was written; `stalled` at MQ_QUIET_MIN)."""
+    st, t = mq["state"], now()
+
+    def age(stamp):
+        try:
+            return round((t - datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))).total_seconds() / 60)
+        except (TypeError, ValueError):
+            return None
+
+    pipe = st.get("pipeline") if isinstance(st.get("pipeline"), dict) else {}
+    meta = st.get("meta") if isinstance(st.get("meta"), dict) else {}
+    entries = pipe.get("entries") if isinstance(pipe.get("entries"), dict) else {}
+    backlog = [b if isinstance(b, str) else (b or {}).get("key") for b in pipe.get("backlog") or []]
+    in_unit = {m: u.get("state") for u in pipe.get("units") or [] if isinstance(u, dict) for m in u.get("members") or []}
+
+    def lane_of(key):
+        m = meta.get(key) if isinstance(meta.get(key), dict) else {}
+        return m.get("lane") or (entries.get(key) or {}).get("lane")
+
+    lanes = {}
+
+    def row(lane):
+        return lanes.setdefault(lane, {"pending": 0, "running": 0, "oldest_min": None})
+
+    pending_ages = []
+    for key in list(entries) + [b for b in backlog if b and b not in entries]:
+        lane, a = lane_of(key), age((meta.get(key) or {}).get("registered_at"))
+        kind = "running" if key in in_unit else "pending"
+        if kind == "pending":
+            pending_ages.append(a)
+        if not lane:
+            continue
+        r = row(lane)
+        r[kind] += 1
+        if a is not None:
+            r["oldest_min"] = a if r["oldest_min"] is None else max(r["oldest_min"], a)
+    ev = mq["events"]
+    landed = [e for e in ev if e.get("event") == "landed"]
+    last_landed = ({"pr": landed[-1].get("pr"), "commit": str(landed[-1].get("commit") or "")[:12],
+                    "age_min": age(landed[-1].get("at"))} if landed else None)
+    evicted = []
+    for e in ev:
+        if e.get("event") != "pipe_evicted" or (age(e.get("at")) or 0) > MQ_EVICT_WINDOW_MIN:
+            continue
+        key = str(e.get("key") or "")
+        pr = int(key.split("@")[0]) if key.split("@")[0].isdigit() else None
+        rec = {"pr": pr, "key": key, "lane": lane_of(key), "reason": str(e.get("detail") or "")[:160],
+               "age_min": age(e.get("at"))}
+        evicted.append(rec)
+        if rec["lane"]:
+            row(rec["lane"]).setdefault("evicted", []).append({k: rec[k] for k in ("pr", "reason", "age_min")})
+    # The arm64 sentinel, newest event wins: a top leg's end (green/red/nodata), arm_red, or arm_green (main-arm-green
+    # moved). A leg started after the last end is still running.
+    arm_st = st.get("arm") if isinstance(st.get("arm"), dict) else {}
+    main = str(st.get("main") or "")
+    status, last_start, last_red = None, None, None
+    for e in ev:
+        k = e.get("event")
+        if k == "arm_leg_end" and str(e.get("tag") or "top").startswith("top"):
+            status = {"verdict": e.get("verdict"), "revision": str(e.get("revision") or "")[:12], "tag": e.get("tag"),
+                      "age_min": age(e.get("at")), "log": e.get("log")}
+        elif k == "arm_red":
+            status = last_red = {"verdict": "red", "revision": str(e.get("commit") or "")[:12], "tag": "arm_red",
+                                 "age_min": age(e.get("at")), "why": str(e.get("why") or "")[:160],
+                                 "possible_flake": e.get("possible_flake")}
+        elif k == "arm_green":
+            status = {"verdict": "green", "revision": str(e.get("commit") or "")[:12], "tag": "arm_green",
+                      "age_min": age(e.get("at"))}
+        elif k == "arm_leg_start" and str(e.get("tag") or "top").startswith("top"):
+            last_start = e
+    ends = [e for e in ev if e.get("event") == "arm_leg_end"]
+    running = ({"revision": str(last_start.get("revision") or "")[:12], "age_min": age(last_start.get("at"))}
+               if last_start and (not ends or str(last_start.get("at")) > str(ends[-1].get("at"))) else None)
+    done = arm_st.get("done") if isinstance(arm_st.get("done"), dict) else {}
+    if last_red and (last_red["age_min"] is None or last_red["age_min"] > MQ_ARM_RED_WINDOW_MIN):
+        last_red = None
+    arm = {"main_verdict": done.get(main), "last": status, "leg_running": running, "last_red_event": last_red,
+           "blocked_on": str(arm_st.get("blocked_on") or "")[:12] or None, "green": str(arm_st.get("green") or "")[:12] or None,
+           "red": done.get(main) == "red" or bool(status and status.get("verdict") == "red")}
+    quiet = None if mq.get("events_age_s") is None else round(mq["events_age_s"] / 60)
+    pa = [a for a in pending_ages if a is not None]
+    return {"dir": mq["dir"], "format": "mq", "mode": st.get("mode"), "saved_min": age(st.get("saved_at")),
+            "main": main[:12] or None, "queued": len(entries) + len([b for b in backlog if b and b not in entries]),
+            "lanes": lanes, "runner": None, "last_landed": last_landed, "evicted": evicted, "arm": arm,
+            "land_wait": bool(st.get("land_wait_since")), "blocked": len(st.get("blocked") or {}),
+            "liveness": {"unbuilt": len(pending_ages), "unbuilt_oldest_min": max(pa, default=None), "quiet_min": quiet,
+                         "no_runner_min": None,
+                         "stalled": quiet is None or quiet >= MQ_QUIET_MIN}}
 
 
 def is_sampleproject_train(argv):
@@ -1218,6 +1370,34 @@ def lock_who(doc, r):
     return f"pid {r['pid']} `{r.get('cmd') or '?'}`"
 
 
+def render_mq(tr):
+    """The merge queue's lines (mq_facts): liveness, the arm64 sentinel, recent evictions."""
+    lv, ll, arm = tr.get("liveness") or {}, tr.get("last_landed"), tr.get("arm") or {}
+    q = lv.get("quiet_min")
+    out = [f"merge queue ({tr.get('dir')}): mode {tr.get('mode')} · state saved {tr.get('saved_min')}m ago"
+           f" · main {tr.get('main')} · {tr.get('queued')} in pipeline ({lv.get('unbuilt')} not in a unit"
+           + (f", oldest {lv['unbuilt_oldest_min']}m" if lv.get("unbuilt_oldest_min") is not None else "") + ")"
+           + (f" · last landed #{ll['pr']} {ll['commit']} {ll['age_min']}m ago" if ll else " · no landing in the events read")
+           + (" · land_wait set" if tr.get("land_wait") else "")
+           + (f" · {tr['blocked']} blocked" if tr.get("blocked") else "")
+           + (" · STALLED: events.jsonl unreadable" if q is None
+              else f" · STALLED: no queue activity for {q}m" if lv.get("stalled") else f" · active {q}m ago")]
+    la, rn = arm.get("last"), arm.get("leg_running")
+    out.append("merge queue arm64: "
+               + (f"main {tr.get('main')} RED" if arm.get("main_verdict") == "red"
+                  else f"main {tr.get('main')} {arm['main_verdict']}" if arm.get("main_verdict") else f"main {tr.get('main')} no arm verdict yet")
+               + (f" · last {'RED' if la['verdict'] == 'red' else la['verdict']} on {la['revision']} ({la['tag']}) {la['age_min']}m ago"
+                  + (f": {la['why']}" if la.get("why") else "") if la else " · no arm result in the events read")
+               + (f" · top leg started on {rn['revision']} {rn['age_min']}m ago, no end yet" if rn else "")
+               + (f" · main-arm-green {arm['green']}" if arm.get("green") else "")
+               + (f" · blocked_on {arm['blocked_on']}" if arm.get("blocked_on") else "")
+               + (" · ARM RED: arm64 red on main shows only here; read the leg log" if arm.get("red") else ""))
+    if tr.get("evicted"):
+        out.append(f"merge queue evicted (last {MQ_EVICT_WINDOW_MIN // 60} h): " + "; ".join(
+            f"#{e['pr']} {e.get('lane') or '?'} {e['age_min']}m ago ({e['reason'][:80]})" for e in tr["evicted"][-8:]))
+    return out
+
+
 def render(doc) -> str:
     pl, lk = doc["plan"], doc["lock"]
     lines = [f"SNAPSHOT {doc['ts']} broker={'ok' if doc['broker']['ok'] else 'DOWN (' + str(doc['broker']['error']) + ')'} "
@@ -1241,9 +1421,14 @@ def render(doc) -> str:
     if tr.get("lanes"):
         lines.append("train: " + ", ".join(f"{k} {v['pending']} pending/{v['running']} running"
                                            + (f"/{v['waiting']} waiting on GitHub checks" if v.get("waiting") else "")
+                                           + (f"/{len(v['evicted'])} evicted" if v.get("evicted") else "")
                                            + (f" (oldest {v['oldest_min']}m)" if v.get("oldest_min") is not None else "")
                                            for k, v in sorted(tr["lanes"].items())))
-    if tr.get("liveness"):
+    if tr.get("error"):
+        lines.append(f"train: error {tr['error']}")
+    if tr.get("format") == "mq":
+        lines += render_mq(tr)
+    elif tr.get("liveness"):
         lv, rn, lt, ws = tr["liveness"], tr.get("runner"), tr.get("last_train"), tr.get("watchers") or []
         # sampleproject's slots (`build_train.py run --watch`) live between trains with claims.json empty: name them, so
         # an idle train is not read as a dead one (train-liveness-false-no-runner).

@@ -309,6 +309,19 @@ check("F8: delivered since the baseline = 1 (S0.4); the retired S0.3 and the new
 rc, j11 = stats("--no-git", env=ENV3)
 check("F8: a re-run with no plan change keeps the old baseline (history is change-only)",
       (j11.get("progress") or {}).get("delta_ticked") == 1 and len((j11.get("progress") or {}).get("history", [])) == 2)
+# F10 (panelwf2e4e1cda-K1, q109): a PROGRESS_GROUPS plan line gives one figure per group and no blended %.
+PLAN3.write_text("# P\n`PROCESS: pilot`\n`PROGRESS_GROUPS: S0-S5, S6`\n`PLAN_STATE: IN_FLIGHT`\n"
+                 "- [x] [S0.1] **WP-1** done\n- [ ] [S5.2] **WP-2** open\n- [x] [S6.1] **WP-3** done\n"
+                 "- [x] [S6-ICE-DS] dashed, done\n- [ ] [S6.4] **WP-4** open\n- [x] [S7.1] **WP-5** done\n")
+(R2 / "loop-stats.json").unlink()
+rc, j13 = stats("--no-git", env=ENV3)
+pg = j13.get("progress") or {}
+check("F10: PROGRESS_GROUPS S0-S5, S6 -> S0-S5 1/2 and S6 2/3 (a stage outside every group is not counted in one)",
+      [(g["name"], g["ticked"], g["scope"]) for g in pg.get("groups") or []] == [("S0-S5", 1, 2), ("S6", 2, 3)]
+      and pg.get("by_stage", {}).get("S6") == {"ticked": 2, "scope": 3})
+txt13 = subprocess.run([sys.executable, "-B", str(TOOL), "--hours", "6", "--no-git"], capture_output=True, text=True, env=ENV3).stdout
+check("F10: the text line gives the group figures and no blended in-scope %",
+      "S0-S5 1/2 (50.0%) · S6 2/3 (66.7%)" in txt13 and "in-scope steps ticked" not in txt13)
 # F9 (panelwf78c547:C0): under the freeze no harness commit lands, so 0 harness commits must not read as share 0.0.
 harness0 = mkrepo("obs0", [("fix: an old harness change", "bin/z.py")], base=60 * 30)
 rc, j12 = stats("--exec-clone", str(product), env=dict(ENV, NOSTROMO_OBSERVER_REPO=str(harness0)))

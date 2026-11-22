@@ -179,8 +179,14 @@ def _top_of(rp: pathlib.Path) -> pathlib.Path:
     return REPO if (rp == REPO or REPO in rp.parents) else (_toplevel(rp) or REPO)
 
 
+# Cargo build output (`target/` at the top or one component down: broker/target, backend/target, …) is
+# gitignored and never a harness file; refusing its rm blocked disk reclaim even under an operator GO
+# (freeze-guard-blocks-target-debug-clean, q124 14 Nov). The path is resolved first, so `..` cannot escape.
+BUILD_OUTPUT_RX = re.compile(r"^(?:[^/]+/)?target(?:/|$)")
+
+
 def _allowed_rel(rel: str) -> bool:
-    return rel in ALLOW_FILES or rel.startswith(ALLOW_PREFIXES)
+    return rel in ALLOW_FILES or rel.startswith(ALLOW_PREFIXES) or bool(BUILD_OUTPUT_RX.match(rel))
 
 
 def harness_rel(path: pathlib.Path):

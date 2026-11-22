@@ -20,7 +20,7 @@ Steps (grouped; a group runs in order, groups run concurrently):
   snapshot  nostromo-tick-snapshot.py            (per-pane facts + suggested category; JSON to tick-prelude/snapshot.json)
   plan      nostromo-plan-state.py --json ; nostromo-harness-backlog.py list --open --json
   xo        nostromo-tick-write.py --check-xo    (am I the XO, my pinned address, the Slack cursors)
-  slack     GET /slack/raw for the ask and plan channels since their cursors (read-only; cursors never move
+  slack     GET /slack/raw for the ask, plan and inform channels since their cursors (read-only; cursors never move
             here): the operator's new messages printed in full, the ask poll merged into the corpus
             (slack-corpus-merge.py, not on --diagnose)
 Then one QUIET=yes/no line: tick.md's quiet tick (every lane busy/queued at high confidence or skipped, no
@@ -196,7 +196,8 @@ def run_group(name, spec, diagnose):
 
 
 def slack_fetch(diagnose):
-    """{kind: {channel, since, ok, error, latest_ts, operator: [{ts, text}]}} for the ask and plan channels: GET
+    """{kind: {channel, since, ok, error, latest_ts, operator: [{ts, text}]}} for the ask, plan and inform channels (operator
+    replies to -inform posts, standing order 7 Nov; prelude-no-inform-poll): GET
     /slack/raw (the broker's slack_poll history) since each cursor in reports/orchestrator/slack-<kind>-cursor.json.
     Read-only: the cursors move only in the Step 8 write. No cursor, no fetch (tick.md: seed it to now). The ask
     payload is merged into the operator corpus through slack-corpus-merge.py's stdin, except on --diagnose."""
@@ -209,7 +210,7 @@ def slack_fetch(diagnose):
     except OSError:
         tok = ""
     out = {}
-    for kind in ("ask", "plan"):
+    for kind in ("ask", "plan", "inform"):
         ch = f"nostromo-fleet-{kind}" if fleet else f"nostromo-{getpass.getuser()}-{kind}"
         rec = {"channel": ch, "since": None, "ok": False, "error": None, "latest_ts": None, "operator": []}
         out[kind] = rec
