@@ -284,7 +284,10 @@ never gate on a CLAUDE.md comment again.
    observer ledger. Report `memory: observer route waiting for the new skills (N slugs
    held)`.
    **Per-fire batch cap — keep the fire cheap.** Classify at most **15** NEW slugs
-   this fire (most-recently-modified first); record all 15 as examined regardless
+   this fire, **oldest-modified first** (`ls -tr`), so a slug waits at most
+   backlog/15 fires: newest-first starved the same old slugs for six fires while
+   the backlog grew from 39 to 60, an operator order of 18 Nov among them
+   (watchdog-memory-cap-starves-old-slugs). Record all 15 as examined regardless
    of disposition; the remainder drain over subsequent fires. This bounds a large
    first-run backlog (e.g. the ~116 observer-only slugs outstanding as of
    2026-08-05) to a steady incremental drain instead of a heavy full-scan every

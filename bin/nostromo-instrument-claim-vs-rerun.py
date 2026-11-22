@@ -424,6 +424,8 @@ def _train_dir() -> pathlib.Path:
         return pathlib.Path(env)
     try:
         v = json.loads((lib.reports_dir() / "floor-config.json").read_text()).get("build_train_dir")
+        if isinstance(v, str) and v.strip().lower() == "none":
+            return pathlib.Path("/nonexistent/build-train-none")   # this ship has no local train (tick snapshot: off)
         if isinstance(v, str) and v.strip():
             return pathlib.Path(v.strip())
     except Exception:
@@ -1143,7 +1145,7 @@ def _repo_dirs() -> dict:
     if cfg.get("execution_repo_dir"):
         out[str(EXEC_REPO).lower()] = str(cfg["execution_repo_dir"])
     for a in cfg.get("also_audit_repos") or []:
-        d = a.get("dir") if isinstance(a, dict) else a
+        d = (a.get("dir") or a.get("path")) if isinstance(a, dict) else a   # either key, as unmerged-work reads them
         if d:
             dirs.append(str(d))
     for d in dirs:
@@ -1870,7 +1872,7 @@ def _also_audit_repos() -> list:
         return []
     out = []
     for a in cfg.get("also_audit_repos") or []:
-        d = a.get("dir") if isinstance(a, dict) else a
+        d = (a.get("dir") or a.get("path")) if isinstance(a, dict) else a   # either key, as unmerged-work reads them
         pat = a.get("branch_include") if isinstance(a, dict) else None
         if not d or not pat:
             print(f"    NOTE: also_audit_repos entry {d!r} has no branch_include - not audited for claims")

@@ -296,6 +296,21 @@ def idle_str(secs):
     return f"idle {int(secs) // 60}m" if secs >= 60 else f"idle {int(secs)}s"
 
 
+TOPIC_META = {}          # pane_id -> {last_topic_ts, last_brief}, filled by build_rows for the pane-state write
+TOPIC_STALE_MIN = 30     # two ticks: a topic carried this long is marked with its age on the lane line
+
+
+def topic_age(topic_ts, now):
+    """' (topic unchanged 2h05m)' when the topic was last set TOPIC_STALE_MIN or more ago, else ''."""
+    try:
+        mins = int((datetime.datetime.fromisoformat(now) - datetime.datetime.fromisoformat(topic_ts)).total_seconds() // 60)
+    except (TypeError, ValueError):
+        return ""
+    if mins < TOPIC_STALE_MIN:
+        return ""
+    return f" (topic unchanged {mins // 60}h{mins % 60:02d}m)" if mins >= 60 else f" (topic unchanged {mins}m)"
+
+
 def build_rows(doc, snap, ps, now):
     """-> (rows, lane_lines, defaulted, errors)."""
     known, verr = lib.tick_categories()
@@ -325,7 +340,21 @@ def build_rows(doc, snap, ps, now):
                             f"confidence {'/'.join(sorted(QUIET_OK))} lane may default)")
                 continue
             defaulted += 1
-        topic = e.get("topic") or (ps.get(pid) or {}).get("last_topic") or p.get("topic") or ""
+        # tick-write-last-topic-overrides-broker (panel wf_b5823d: 8 lane lines frozen for 24 ticks): a topic the XO
+        # did not restate was re-stamped every tick as if fresh, and a broker topic changed with set_pane_topic
+        # never surfaced (the snapshot prefers the newest decision-row topic, which is this carried copy). Now the
+        # XO's topic wins, then a broker topic that changed since the last tick, else the carried one with the time
+        # it was first set, so the lane line can show how old it is.
+        pst = ps.get(pid) or {}
+        brief = str(p.get("topic_brief") or "").strip()
+        if e.get("topic"):
+            topic, topic_ts = e["topic"], now
+        elif brief and pst.get("last_brief") and brief != pst["last_brief"]:
+            topic, topic_ts = brief, now
+        else:
+            topic = pst.get("last_topic") or p.get("topic") or ""
+            topic_ts = pst.get("last_topic_ts") or now
+        TOPIC_META[pid] = {"last_topic_ts": topic_ts, **({"last_brief": brief} if brief else {})}
         sc = p.get("screen") or {}
         row = {"ts": now, "pane_id": pid, "label": lab, "category": e.get("category")}
         if sc.get("read"):
@@ -352,7 +381,7 @@ def build_rows(doc, snap, ps, now):
         rows.append(row)
         skip = f" · SKIP {p['skip_reason']}" if p.get("skip_reason") else ""
         step = f" · {e['step']}" if e.get("step") else ""
-        lines.append(f"- [{lab}] {row['category']} · {topic[:80]}{step} · {idle_str(p.get('idle_for_secs'))}"
+        lines.append(f"- [{lab}] {row['category']} · {topic[:80]}{topic_age(topic_ts, now)}{step} · {idle_str(p.get('idle_for_secs'))}"
                      f" · ask: {e.get('ask') or 'none'} · {row['action']}{skip}")
     return rows, lines, defaulted, errs
 
@@ -428,7 +457,7 @@ def main():
     for r in rows:
         e = ps.get(r["pane_id"]) or {}
         e.update(label=r["label"], last_categories=(e.get("last_categories") or [])[-4:] + [r["category"]],
-                 last_topic=r["topic"])
+                 last_topic=r["topic"], **TOPIC_META.get(r["pane_id"], {}))
         e.update((doc.get("lanes") or {}).get(r["label"], {}).get("pane_state") or {})
         ps[r["pane_id"]] = e
     aw(ps_path, json.dumps(ps, indent=1) + "\n")

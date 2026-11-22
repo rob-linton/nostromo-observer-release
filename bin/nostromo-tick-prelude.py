@@ -413,7 +413,12 @@ def summarize(g) -> list:
                           f"{'never taken' if act is None or age(act) is None else str(age(act)) + 'm old'}"
                           f"{', every account older than ' + str(FROZEN_MIN) + 'm' if accts and all(old(a) for a in accts) else ''}"
                           " — tell the operator PRIORITY ONE: bin/nostromo-broker-restart-nobuild.sh, on their GO")
-        res += [f"  reserve {fmt(a)}" for a in accts if not a.get("active")][:4]
+        # Every reserve, with a count (tick-prelude-reserve-slice-4: a [:4] cut with no count hid 3 of 7 reserves
+        # and the XO reported "all four reserves" as the whole failover picture).
+        spare = [a for a in accts if not a.get("active")]
+        if spare:
+            res.append(f"  reserves: {len(spare)} ({sum(1 for a in spare if not a.get('unusable'))} usable)")
+        res += [f"  reserve {fmt(a)}" for a in spare]
         res += [f"  reason: {r}" for r in (u.get("reasons") or [])[:3]]
         return res
     if n == "floor":

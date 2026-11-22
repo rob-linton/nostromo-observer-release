@@ -186,6 +186,24 @@ check("a loop-stats dead window is in the LOOP line, never 'No dead windows' (pa
       "1 dead window(s) > 45 min" in out and "(215m)" in out and "NONE FILED" in out
       and not any(l.startswith("  LOOP:") and "no dead window" in l for l in out.splitlines()))
 
+# panel-gate-swap-starvation (operator, harness-review 2026-11-22): an account swap due soon is not a cap. With
+# hourly swaps "projected_swap_in_min < 90" was true most of the time and kept Step 5 and the panel off (4 of 8
+# passes on 22 Nov). A swap 14 min away with the 5-hour cap far off no longer defers either.
+base()
+fix("usage.json", dict(USAGE_OK, accounts=[ACCT("a@x", True, 20, 30, projected_5h_cap_in_min=300, projected_swap_in_min=14),
+                                            ACCT("b@x", False, 0, 10)]))
+fix("merged.json", [{"number": 7, "title": "lane PR"}])
+rc, out = run()
+check("a swap due in 14 min, with the 5-hour cap 300 min away, defers neither Step 5 nor the panel",
+      "projected_swap_in_min" not in out and "panel: OPEN" in out and "\n  Mode: full" in out)
+base()
+fix("usage.json", dict(USAGE_OK, accounts=[ACCT("a@x", True, 20, 30, projected_5h_cap_in_min=40, projected_swap_in_min=14),
+                                            ACCT("b@x", False, 0, 10)]))
+fix("merged.json", [{"number": 8, "title": "lane PR"}])
+rc, out = run()
+check("the 5-hour cap clause still defers Step 5 (cap projected in 40 min)",
+      "Mode: step5-deferred: projected_5h_cap_in_min 40 < 90" in out)
+
 # L2: the 3 Oct case and the 0.5 h runway case.
 base()
 fix("usage.json", {"budget_pressure": True, "reasons": ["every account with 5h headroom has weekly >= 85%"],

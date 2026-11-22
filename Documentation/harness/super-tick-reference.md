@@ -40,7 +40,8 @@ The prelude's `panel:` line is `OPEN` only when all hold:
   plan, an operator directive, an imminent paid or irreversible action, or the fleet's first settle onto
   "buildable work complete". The XO's own edits and PRs answering earlier findings do not count.
 - **Cap (5-hour):** the active account's `projected_5h_cap_in_min` above the panel's measured duration
-  (`bin/nostromo-adversarial-cost.py report`, else 45), `projected_swap_in_min` at least 90, 5 h use under 80 %.
+  (`bin/nostromo-adversarial-cost.py report`, else 45), 5 h use under 80 %. An account swap due soon is not a
+  cap and does not gate (operator, 2026-11-22).
 - **Cap (weekly):** not (no failover target and either the active account's weekly % at or above the broker's
   90 % swap threshold, or `weekly_runway.runway_h` under 1 h). A failover target is a measured, usable reserve
   under 90 % on both windows and not in a 429 back-off. When `runway_h` is less than
@@ -60,7 +61,7 @@ or closed (`close --delivery`); they are not harness backlog.
 ## Step 5
 
 **Mode**, as the prelude computes it:
-- `step5-deferred: <numbers>` when the active account's `projected_5h_cap_in_min` or `projected_swap_in_min` is
+- `step5-deferred: <numbers>` when the active account's `projected_5h_cap_in_min` is
   under 90, 5 h use is at least 80 %, or, with no failover target, its weekly % is at the 90 % swap threshold or
   the weekly runway is under 1 h;
 - `step5-deferred: at rest, no external change since <time>` with no lane PR, lane claim, operator message or plan

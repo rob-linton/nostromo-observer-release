@@ -197,8 +197,11 @@ def loop_outages():
     out = []
     for r in jsonl(reports_dir() / "escalations.jsonl"):
         rid = str(r.get("id") or r.get("closes") or "")
-        label = str(r.get("label") or "").lower()
-        outage = str(r.get("reason") or "").lower().startswith("outage")
+        # The XO files a loop outage in two shapes: label `xo` with reason `outage...`, or `class: outage` with
+        # `owner: xo` and no label (blockers-stall-1230, 17 Nov: read "NO outage escalation row"). Both count.
+        label = str(r.get("label") or r.get("owner") or "").lower()
+        outage = (str(r.get("reason") or "").lower().startswith("outage")
+                  or str(r.get("class") or "").lower() == "outage")
         xo = "xo-silent" in rid or "dead-window" in rid or (outage and label in ("xo", "ctrl", "controller"))
         # panelwf31bd0d:M7: tick-cap-kill-20261105-0446 (label fleet, pane all) records the 04:38-05:28 dead window
         # of 5 Nov, but the label test above dropped it, so that window read outage:null.
@@ -426,7 +429,11 @@ def plan_state():
 # A step id is S<n> followed by any dotted or dashed parts: S1.2, S0.DEPS-0433-BUMP, S6-ICE-DS
 # (loopstats-steprx-numeric-only: a numeric-only id dropped 213 of 263 ledger rows).
 STEP_RX = re.compile(r"^\s*- \[([ xX])\] \[(S\d+(?:[.-][A-Za-z0-9]+)*)\]\s*(.*)$", re.M)
-OUT_OF_SCOPE_RX = re.compile(r"^\*\*[^*]+\*\*\s+(RETIRED|NOT_SELECTED)\b")
+# A step row is out of scope when its text opens (after an optional bold title) with RETIRED or NOT_SELECTED, or
+# with the operator's "✂ DROPPED FROM THIS PLAN" / "PARKED" marker (panelwfc90e1d:M1: the dropped S7.9 stayed in
+# the denominator, 49/67 where the plan said 49/66).
+OUT_OF_SCOPE_RX = re.compile(r"^(?:\*\*[^*]+\*\*\s+(?=RETIRED|NOT_SELECTED)|✂\s*(?=DROPPED)|(?=DROPPED|PARKED))"
+                             r"(RETIRED|NOT_SELECTED|DROPPED|PARKED)\b")
 PROGRESS_HISTORY = 50
 # `PROGRESS_GROUPS: S0-S5, S6` (a MASTER_PLAN line, optional): the operator's reporting groups. When present the
 # progress line gives one figure per group and no blended % (q109: "two figures, S0-S5 and Stage 6, never one
@@ -565,7 +572,9 @@ def product_repos(exec_clones, notes):
     if ex:
         repos[ex] = cfg.get("execution_branch_include") or None
     for a in cfg.get("also_audit_repos") or []:
-        d = a.get("dir") if isinstance(a, dict) else a
+        # Either key: floor-config entries on a ship written as {"repo", "path", "branch_include"} were dropped
+        # here, so the effort split counted only the execution repo (loop-stats-product-effort-one-repo).
+        d = (a.get("dir") or a.get("path")) if isinstance(a, dict) else a
         slug = lib.origin_slug(d) if d else ""
         if slug:
             repos.setdefault(slug, (a.get("branch_include") if isinstance(a, dict) else None) or None)

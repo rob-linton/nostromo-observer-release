@@ -230,7 +230,7 @@ with _tf.TemporaryDirectory() as _d:
     _nofilter = _os.path.join(_d, "nf"); _os.makedirs(_nofilter)
     _sp.run(["git", "init", "-q", _nofilter]); _sp.run(["git", "-C", _nofilter, "remote", "add", "origin", "member8dc7eb7@example.invalid:ExampleOrg/other.git"])
     open(_os.path.join(_d, "floor-config.json"), "w").write(_json.dumps({"execution_repo": "ExampleOrg/ExampleOrg-deployment",
-        "also_audit_repos": [{"dir": _repo, "branch_include": "^PR/sampleorg-"}, {"dir": _nofilter}]}))
+        "also_audit_repos": [{"path": _repo, "branch_include": "^PR/sampleorg-"}, {"dir": _nofilter}]}))   # either key
     _old = _os.environ.get("NOSTROMO_REPORTS_DIR"); _os.environ["NOSTROMO_REPORTS_DIR"] = _d
     m.lib._REPORTS_CACHE = None          # the reports dir is cached per process
     _exec = m.EXEC_REPO

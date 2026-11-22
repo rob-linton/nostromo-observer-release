@@ -56,7 +56,8 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 LOG = pathlib.Path(os.path.expanduser("~/.observer-term-review/freeze-guard.log"))
-ALLOW_PREFIXES = ("reports/", "logs/", "ORCHESTRATOR_STATUS.md", "MASTER_PLAN.md")
+# NOTTRACKED/ is the gitignored operator drop (secrets, customer files), never harness (freeze-guard-blocks-nottracked).
+ALLOW_PREFIXES = ("reports/", "logs/", "ORCHESTRATOR_STATUS.md", "MASTER_PLAN.md", "NOTTRACKED/")
 ALLOW_FILES = {".nostromo-review-agent/settings.local.json"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 PROTECTED_RUNTIME = {".harness-unfreeze", ".harness-unfreeze.tmp", "harness-freeze.jsonl",
@@ -74,6 +75,7 @@ MODE_FIRST = {"chmod", "chown", "chgrp"}
 WRAPPERS = {"sudo", "doas", "env", "nice", "ionice", "timeout", "command", "exec", "nohup", "setsid",
             "time", "stdbuf", "builtin"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+SHELL_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time"}
 SEPARATORS = {"&&", "||", ";", ";;", ";&", ";;&", "|", "|&", "&", "(", ")", "{", "}"}
 IN_REDIR = {"<", "<<", "<<<", "<&", "<<-"}
 OUT_REDIR = {">", ">>", ">|", "&>", "&>>", "<>", ">>|"}
@@ -235,7 +237,9 @@ def _abs(tok: str, cwd: pathlib.Path) -> pathlib.Path:
 # earlier in the same command; a path that still holds an unknown variable is judged by what follows it.
 TOP_VAR, SUBST_VAR = "__NOSTROMO_TOP__", "__NOSTROMO_SUBST__"
 TOP_INNER_RX = re.compile(r"^\s*git\s+(?:-C\s+(\S+)\s+)?rev-parse\s+--show-toplevel\s*$")
-VAR_RX = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=?+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+# `${NAME}`, `${NAME:-word}` and friends, the trims `${NAME%word}` `${NAME%%word}` `${NAME#word}` `${NAME##word}`,
+# and `$NAME`. Any other `${…}` form is left in the text and marks the token unresolved (see _expand).
+VAR_RX = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-=?+]|%%?|##?)([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
 UNKNOWN = object()
 
 
@@ -327,6 +331,16 @@ def _expand(tok: str, vars_: dict, cur):
             unresolved = True
             return m.group(0)
         v = _lookup(name, vars_)
+        if op and op[0] in "%#":
+            # A trim of a known value by a literal word is evaluated; a glob word, or an unknown value, leaves the
+            # token unresolved, so it is judged by what follows the variable, never as a literal file name
+            # (`cp $F ${F%.sh}-v1.sh` in a job tmp dir was refused as "the harness file ${F%.sh}-v1.sh").
+            if v is None or v is UNKNOWN or re.search(r"[*?\[$]", word or ""):
+                unresolved = True
+                return m.group(0)
+            if op[0] == "%":
+                return v[:len(v) - len(word)] if word and v.endswith(word) else v
+            return v[len(word):] if word and v.startswith(word) else v
         if op:
             unset = v is None or v is UNKNOWN or (op.startswith(":") and v == "")
             if op.endswith(("-", "=")):
@@ -347,7 +361,9 @@ def _expand(tok: str, vars_: dict, cur):
             unresolved = True
             return m.group(0)
         return v
-    return VAR_RX.sub(sub, tok), unresolved
+    text = VAR_RX.sub(sub, tok)
+    # A `${…}` form the regex does not model (`${F/a/b}`, `${F:0:3}`, `${F^^}`, `${#F}`) is not a literal path.
+    return text, unresolved or "${" in text
 
 
 def _suffix_after_vars(tok: str) -> str:
@@ -723,11 +739,21 @@ def check_bash(cmd: str, cwd, _depth: int = 0, _vars=None):
             if why:
                 return f"a redirection {why}"
             continue
+        # `for NAME in a b …`: one resolved item is the variable's value, anything else leaves it unknown.
+        if len(words) >= 3 and words[0] == "for" and words[2] == "in" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]):
+            items = [_expand(w, vars_, cur) for w in words[3:]]
+            vars_[words[1]] = items[0][0] if len(items) == 1 and not items[0][1] and not re.search(r"[*?\[]", items[0][0]) else UNKNOWN
+            continue
         # Leading `NAME=value` (a per-command environment), then wrappers (sudo, env, timeout, flock …).
         genv = {}
         changed = True
         while words and changed:
             changed = False
+            # A shell keyword in front of the command (`do cd $d`, `then git commit`, `! git …`) hid it from every
+            # check below: `if true; then git commit -m x; fi` passed, and a `cd` after `do` was never followed.
+            while words and words[0] in SHELL_KEYWORDS:
+                words = words[1:]
+                changed = True
             while words and ASSIGN_RX.match(words[0]):
                 n_, v_ = ASSIGN_RX.match(words[0]).groups()
                 genv[n_] = v_

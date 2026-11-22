@@ -97,19 +97,22 @@ def reports_dir() -> pathlib.Path:
     return pathlib.Path(os.environ.get("NOSTROMO_REPORTS_DIR") or (REPO / "reports" / "orchestrator"))
 
 
-def train_dir() -> pathlib.Path:
+def train_dir():
     """The build train's spool: $NOSTROMO_BUILD_TRAIN_DIR, else floor-config.json `build_train_dir`, else sampleproject's
-    /var/tmp/build-train. The default alone read a train idle since 14 Oct while samplecluster's ran (panelwfc02e74:K2)."""
-    env = os.environ.get("NOSTROMO_BUILD_TRAIN_DIR")
-    if env:
-        return pathlib.Path(env)
-    try:
-        cfg = json.loads((reports_dir() / "floor-config.json").read_text())
-        if isinstance(cfg, dict) and isinstance(cfg.get("build_train_dir"), str) and cfg["build_train_dir"].strip():
-            return pathlib.Path(cfg["build_train_dir"].strip())
-    except (OSError, ValueError):
-        pass
-    return pathlib.Path("/var/tmp/build-train")
+    /var/tmp/build-train. The default alone read a train idle since 14 Oct while samplecluster's ran (panelwfc02e74:K2).
+    The value `none` (either source, any case) is None: this ship has no local train to read, so the train block is
+    off (tick-snapshot-train-legacy-queue: a retired spool read "STALLED 751m, 218 unbuilt claims" every tick)."""
+    val = os.environ.get("NOSTROMO_BUILD_TRAIN_DIR")
+    if not val:
+        try:
+            cfg = json.loads((reports_dir() / "floor-config.json").read_text())
+            if isinstance(cfg, dict) and isinstance(cfg.get("build_train_dir"), str):
+                val = cfg["build_train_dir"].strip()
+        except (OSError, ValueError):
+            pass
+    if val and val.strip().lower() == "none":
+        return None
+    return pathlib.Path(val) if val else pathlib.Path("/var/tmp/build-train")
 
 
 def merge_queue_dir():
@@ -252,6 +255,8 @@ class Live:
         results/train-<utc>.json (`results`: train_id, verdict, members[{pr, sha, lane}], age_min) and the members
         held off GitHub checks in waiting.jsonl (`waiting`)."""
         d = train_dir()
+        if d is None:
+            return None
         try:
             lines = (d / "queue.jsonl").read_text(errors="replace").splitlines()
         except OSError:
@@ -977,11 +982,12 @@ def lane_tree(src, clone):
     worktree add` names both). The build train's shared trees are not a lane's."""
     if not clone:
         return clone, "clone_root", "pane has no cwd"
-    train = str(train_dir()).rstrip("/")
+    td = train_dir()
+    train = str(td).rstrip("/") if td is not None else None
     root = clone.rstrip("/")
     trees = [ln[len("worktree "):].strip() for ln in (src.git(clone, "worktree", "list", "--porcelain") or "").splitlines()
              if ln.startswith("worktree ")]
-    trees = [t for t in trees if t != train and not t.startswith(train + "/")]
+    trees = [t for t in trees if train is None or (t != train and not t.startswith(train + "/"))]
     if not any(t != root for t in trees):
         return clone, "clone_root", "the clone has no linked worktrees"
     calls = src.tool_calls(clone)
@@ -1263,6 +1269,8 @@ def build(src, write=True, min_sample_s=600):
     doc["lock"] = lock_facts(src, panes)
     try:
         doc["train"] = train_facts(src, panes)
+        if doc["train"] is None and isinstance(src, Live) and train_dir() is None:
+            doc["train"] = {"off": True}
     except Exception as exc:  # noqa: BLE001
         doc["train"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
     try:
@@ -1418,6 +1426,8 @@ def render(doc) -> str:
                          + (" · waiters " + ", ".join(f"{lock_who(doc, w)} {w['age_min']}m"
                                                        for w in sl["waiters"]) if sl["waiters"] else ""))
     tr = doc.get("train") or {}
+    if tr.get("off"):
+        lines.append('train: not read (build_train_dir is "none": this ship has no local build train)')
     if tr.get("lanes"):
         lines.append("train: " + ", ".join(f"{k} {v['pending']} pending/{v['running']} running"
                                            + (f"/{v['waiting']} waiting on GitHub checks" if v.get("waiting") else "")

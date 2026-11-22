@@ -402,6 +402,39 @@ rc, out = run(base_doc(cursors={"ask": None}))
 ok(rc == 0 and cursor("ask") == {"since_ts": "100.0"},
    "T11 a null ts leaves that cursor where it is")
 
+# T12 (tick-write-last-topic-overrides-broker; panel wf_b5823d: all 8 lane lines frozen for 24 ticks) ----------
+# A topic the XO did not restate is carried, but the line says for how long; a topic the XO gives, or a broker
+# topic changed with set_pane_topic since the last tick, replaces it and restarts the clock.
+import datetime as _dt
+_old = (_dt.datetime.now().astimezone() - _dt.timedelta(minutes=125)).replace(microsecond=0).isoformat()
+
+
+def topic_case(brief, doc_topic=None, state_brief="w1 brief"):
+    reset([dict(pane("w1", "p1", "busy_progressing"), topic="old task", topic_brief=brief)])
+    (RD / "pane-state.json").write_text(json.dumps({"p1": {"label": "w1", "last_topic": "old task",
+                                                           "last_topic_ts": _old, "last_brief": state_brief}}))
+    lane = {"category": "busy_progressing", "reasoning_summary": "working"}
+    if doc_topic:
+        lane["topic"] = doc_topic
+    rc_, _ = run(base_doc(lanes={"w1": lane}))
+    line = next((l for l in ST.read_text().splitlines() if l.startswith("- [w1]")), "")
+    return rc_, line, json.loads((RD / "pane-state.json").read_text())["p1"], [r for r in rows() if r.get("label") == "w1"][-1]
+
+
+rc, line, st1, row = topic_case("w1 brief")
+ok(rc == 0 and "· old task (topic unchanged 2h05m) ·" in line and row["topic"] == "old task"
+   and st1["last_topic_ts"] == _old, "T12 a carried topic keeps its first-set time and the lane line shows its age")
+rc, line, st1, row = topic_case("w1 brief", doc_topic="new task")
+ok(rc == 0 and "· new task ·" in line and "unchanged" not in line and row["topic"] == "new task"
+   and st1["last_topic"] == "new task" and st1["last_topic_ts"] != _old, "T12 a topic the XO gives replaces it and restarts the clock")
+rc, line, st1, row = topic_case("retasked: S8.9 daemon switch")
+ok(rc == 0 and "· retasked: S8.9 daemon switch ·" in line and "unchanged" not in line
+   and st1["last_brief"] == "retasked: S8.9 daemon switch" and st1["last_topic_ts"] != _old,
+   "T12 a broker topic changed since the last tick (set_pane_topic) beats the cached one")
+rc, line, st1, row = topic_case("w1 brief", state_brief=None)
+ok(rc == 0 and "· old task (topic unchanged 2h05m) ·" in line and st1["last_brief"] == "w1 brief",
+   "T12 the first tick after the upgrade records the broker topic without treating it as a retask")
+
 shutil.rmtree(T, ignore_errors=True)
 print(f"---- pass={PASS} fail={FAIL}")
 sys.exit(1 if FAIL else 0)

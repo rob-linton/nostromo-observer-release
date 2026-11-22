@@ -536,6 +536,17 @@ t8 = live8(LIVE8)
 check("K2: the train dir comes from floor-config.json build_train_dir (samplecluster's results format, its queue read)",
       t8.get("dir") == str(TD) and t8.get("queued") == 3 and t8.get("format") == "results")
 check("K2: NOSTROMO_BUILD_TRAIN_DIR still overrides floor-config", live8(dict(LIVE8, NOSTROMO_BUILD_TRAIN_DIR=str(D / "none"))) == {})
+# tick-snapshot-train-legacy-queue (17 sightings): a ship whose local train is retired (train2 runs on AWS) kept
+# reading the dead /var/tmp/build-train spool and printed "STALLED 751m, 218 unbuilt claims" every tick.
+# `build_train_dir: "none"` (or the env) switches the block off and says so, instead of naming a path that must not exist.
+(R8 / "floor-config.json").write_text(json.dumps({"build_train_dir": "none"}))
+check('OFF: floor-config build_train_dir "none" reads no train spool and reports the block as off', live8(LIVE8) == {"off": True})
+_r8 = subprocess.run([sys.executable, str(TOOL), "--no-state-write"], capture_output=True, text=True, env=LIVE8)
+check("OFF: the text view says the train block is off, never STALLED or a claim count",
+      "train: not read" in _r8.stdout and "STALLED" not in _r8.stdout and "train liveness" not in _r8.stdout)
+check('OFF: NOSTROMO_BUILD_TRAIN_DIR=none does the same from the env',
+      live8(dict(LIVE8, NOSTROMO_BUILD_TRAIN_DIR="None")) == {"off": True})
+(R8 / "floor-config.json").write_text(json.dumps({"build_train_dir": str(TD)}))
 
 # samplecluster's train: newest registration per PR after the cursor; built when a results/<id>.json lists that PR head as a
 # member, waiting when waiting.jsonl holds it, running when a live `train.sh run` has it in members.txt. Liveness:

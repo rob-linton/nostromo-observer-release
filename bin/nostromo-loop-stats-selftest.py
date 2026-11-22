@@ -282,6 +282,28 @@ txt8 = subprocess.run([sys.executable, "-B", str(TOOL), "--hours", "6", "--no-gi
                       env=ENV2).stdout
 check("F7: the text view says NO outage escalation row, and shows the missed tick and the at_rest window",
       "NO outage escalation row" in txt8 and "missed ticks" in txt8 and "at_rest " in txt8)
+# F7b (loopstats-outage-row-class-field; blockers-stall-1230 of 17 Nov read "NO outage escalation row"): the XO also
+# files a loop outage as `class: outage` with `owner: xo` and no label or `outage` reason. That row counts; a lane's
+# `class: outage` still does not. F8b (panelwfc90e1d:M1): a step the operator dropped or parked ("✂ DROPPED FROM THIS
+# PLAN", "PARKED") is out of the ratio, like RETIRED.
+R2b = D / "rep2b"
+(R2b / "instruments").mkdir(parents=True)
+for _n in (f"orchestrator-{NOW.strftime('%Y-%m-%d')}.jsonl", "harness-freeze.jsonl"):
+    (R2b / _n).write_text((R2 / _n).read_text())
+jl(R2b / "escalations.jsonl", [
+    {"ts": ago(45), "id": "blockers-stall-hole", "class": "outage", "severity": "high", "owner": "xo", "kind": "blockers_modal_stall"},
+    {"ts": ago(250), "label": "samplecluster4", "id": "kit-main-red", "class": "outage"}])
+PLAN3b = D / "plan3b.md"
+PLAN3b.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n- [x] [S7.7] **A** done\n- [ ] [S7.8] PARKED by the operator: later\n"
+                  "- [ ] [S7.9] ✂ DROPPED FROM THIS PLAN (operator /blockers 04:29Z 15 Nov) DoD-9 key rotation\n"
+                  "- [ ] [S7.10] **B** open, mentions a DROPPED packet later in its text\n")
+ENV2b = dict(ENV, NOSTROMO_REPORTS_DIR=str(R2b), NOSTROMO_INSTRUMENTS_DIR=str(R2b / "instruments"), NOSTROMO_MASTER_PLAN=str(PLAN3b))
+rc, j8b = stats("--no-git", env=ENV2b)
+check("F7b: a `class: outage` row owned by the XO records the hole; a lane's `class: outage` row does not count",
+      {d["minutes"]: d.get("outage") for d in j8b["cadence"]["dead_windows"]} == {90: "blockers-stall-hole", 60: None})
+pgb = j8b.get("progress") or {}
+check("F8b: a DROPPED and a PARKED step are out of scope (1 of 2 ticked); DROPPED later in a row's text is not",
+      (pgb.get("ticked"), pgb.get("scope"), pgb.get("out_of_scope")) == (1, 2, {"DROPPED": 1, "PARKED": 1}))
 # F8 (panelwfdc88d0:M1): progress. A RETIRED row ticked [x] and a NOT_SELECTED row are out of the ratio.
 PLAN3 = D / "plan3.md"
 PLAN3.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\n- [x] [S0.1] **WP-1** done (PR: #1)\n"
@@ -339,7 +361,8 @@ jl(R4 / f"orchestrator-{NOW.strftime('%Y-%m-%d')}.jsonl",
    [{"ts": ago(a), "pane_id": "p1", "label": "w1", "category": "busy_progressing", "action": "none"} for a in range(0, 360, 15)])
 (R4 / "floor-config.json").write_text(json.dumps({
     "execution_repo": "reviewer/NVX", "execution_branch_include": "^PR/",
-    "also_audit_repos": [{"dir": str(product), "branch_include": "^PR/acp1-"}]}))
+    # `path`, as this ship's floor-config writes it: reading only `dir` dropped the repo (loop-stats-product-effort-one-repo)
+    "also_audit_repos": [{"path": str(product), "branch_include": "^PR/acp1-"}]}))
 PLAN4 = D / "plan4.md"
 PLAN4.write_text("# P\n`PLAN_STATE: IN_FLIGHT`\nCrew branches: PR/wp-<stage>-<nn>-<slug>, e.g. PR/wp-m0-02, PR/wp-d4-22.\n")
 merged("reviewer/nvx", [(600 + i, "PR/wp-m0-%02d-x" % i, 300 - i) for i in range(5)]               # 5 match PR/wp-

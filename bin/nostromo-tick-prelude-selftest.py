@@ -200,6 +200,16 @@ check("a never-measured active account in back-off reads '429 back-off', not 'ne
       "429 back-off until 01:29" in r6.stdout and "never measured" not in r6.stdout.split("reserve")[0]
       and "PRIORITY ONE" not in r6.stdout)
 
+# tick-prelude-reserve-slice-4 (operator 13 Nov: "There are MANY more accounts than four backup accounts"): the
+# reserve list was cut at four with no count, so failover headroom was misreported. Every reserve is printed.
+_many = dict(USAGE, accounts=[USAGE["accounts"][0]] + [
+    {"email": f"r{i}@x", "active": False, "five_hour_pct": i, "seven_day_pct": 10 + i, "measured_age_min": 2.0,
+     **({"unusable": True} if i == 3 else {})} for i in range(1, 8)])
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_many!r}))\n")
+r7 = prelude("--only", "usage", env=env)[0]
+check("usage: all 7 reserves are listed, with a count line that says how many are usable",
+      all(f"reserve r{i}@x" in r7.stdout for i in range(1, 8)) and "reserves: 7 (6 usable)" in r7.stdout)
+
 # A descendant that LEFT the process group (setsid) and still holds the pipes must not hang the prelude.
 GRAND = D / "grandchild.pid"
 (B / "nostromo-floor.py").write_text(

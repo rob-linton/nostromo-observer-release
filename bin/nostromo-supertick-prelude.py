@@ -176,11 +176,11 @@ def cap_numbers(u):
     if not u or u.get("budget_pressure") is None or a is None:
         return ["usage UNMEASURED: the cap gate cannot be shown open"], False
     out = []
-    cap, swap, h5 = a.get("projected_5h_cap_in_min"), a.get("projected_swap_in_min"), a.get("five_hour_pct")
+    # No swap clause (operator, harness-review 2026-11-22; panel-gate-swap-starvation): an account swap due within
+    # 90 min is not a cap, and with hourly swaps it kept Step 5 and the panel off most passes.
+    cap, h5 = a.get("projected_5h_cap_in_min"), a.get("five_hour_pct")
     if a.get("backoff_429"):
         out.append(f"active {a.get('email')} in a 429 back-off: unmeasured")
-    if swap is not None and swap < 90:
-        out.append(f"projected_swap_in_min {swap} < 90")
     if h5 is not None and h5 >= 80:
         out.append(f"5h {h5:g}% >= 80%")
     return out + ([f"__cap:{cap}"] if cap is not None else []), True

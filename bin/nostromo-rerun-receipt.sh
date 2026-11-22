@@ -431,8 +431,12 @@ for _a in "$@"; do
 done
 if [ "$_shell_in_argv" = 1 ]; then
   _all="$*"
-  if printf '%s' "$_all" | grep -Eq '(^|[^|])[|]([^|&]|$)' \
-     && ! printf '%s' "$_all" | grep -Eq '(^|[;&[:space:](])set[[:space:]]+(-[A-Za-z]+[[:space:]]+)*-[A-Za-z]*o[[:space:]]+pipefail|(^|[[:space:]])-o[[:space:]]+pipefail'; then
+  # Here-strings, not `printf | grep -q`: under this script's pipefail a grep that exits at its first match can
+  # kill printf with SIGPIPE, and the pipeline then reads as "no match". That is the HYPOTHESIS for the ~9% false
+  # refusals of scripts that did set pipefail (rerun-receipt-pipefail-false-refusal, 12 Oct); it did not reproduce
+  # on 22 Nov with this box's grep (ugrep), so the idiom is removed and the backlog item stays open.
+  if grep -Eq '(^|[^|])[|]([^|&]|$)' <<<"$_all" \
+     && ! grep -Eq '(^|[;&[:space:](])set[[:space:]]+(-[A-Za-z]+[[:space:]]+)*-[A-Za-z]*o[[:space:]]+pipefail|(^|[[:space:]])-o[[:space:]]+pipefail' <<<"$_all"; then
     echo "REFUSED: the command pipes inside a shell without 'set -o pipefail' switched on, so the exit" \
          "code recorded would be the last command's, not the check's. Start the script with 'set -o pipefail;'." >&2
     exit 2
@@ -548,7 +552,7 @@ fi
 # never discharge anything by itself.
 MEMBER_HEADS_FULL=()
 for _h in "${MEMBER_HEADS[@]}"; do
-  if ! printf '%s' "$_h" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+  if ! grep -Eq '^[0-9a-fA-F]{7,40}$' <<<"$_h"; then
     echo "REFUSED: --member-head must be a commit sha (7-40 hex characters), not a ref name (got '$_h')." >&2
     exit 2
   fi
@@ -586,7 +590,7 @@ END_MS=$(now_ms)
 # recorded as NO DATA: the row has no exit_code (I7 reads it as unusable, never as green or negative), keeps the
 # runner's code in runner_exit_code, and this script exits 2 (nothing ran).
 NO_DATA=""
-if [ "$EXIT_CODE" -ne 0 ] && printf '%s' "$CMD_STR" | grep -Eq '(^|[[:space:]])remote-run([[:space:]]|$)' \
+if [ "$EXIT_CODE" -ne 0 ] && grep -Eq '(^|[[:space:]])remote-run([[:space:]]|$)' <<<"$CMD_STR" \
    && ! grep -q 'REMOTE-RUN START' "$OUT_FILE"; then
   NO_DATA="remote-run exited $EXIT_CODE before REMOTE-RUN START: the command never ran"
 fi

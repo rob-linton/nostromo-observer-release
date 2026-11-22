@@ -128,7 +128,8 @@ pub struct AskOperatorArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct QuestionIdArgs {
-    /// The fully-qualified question id, e.g. `DALLAS-q17`.
+    /// The fully-qualified question id, e.g. `DALLAS-q17`; for `withdraw_question` also a spooled
+    /// ask's id (`spool-<n>`). The parameter is always named `id`.
     pub id: String,
 }
 
@@ -622,7 +623,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Set this ship's Mission summary — the nostromo.harness-summary/1 document (passed as a JSON string) that the Flag Bridge renders per ship. Written by /tick Step 8 each cycle. Validated (schema id, <=64 KB total, <=2 KB per string) before storing, then served at GET /summary. Returns {ok} or {ok:false, error}."
+        description = "Set this ship's Mission summary — the nostromo.harness-summary/1 document (passed as a JSON string in the one parameter, `summary_json`) that the Flag Bridge renders per ship. Written by /tick Step 8 each cycle. Validated (schema id, <=64 KB total, <=2 KB per string) before storing, then served at GET /summary. Returns {ok} or {ok:false, error}."
     )]
     async fn set_harness_summary(
         &self,
@@ -711,7 +712,7 @@ impl TermBroker {
                     "spooled": true,
                     "pending": pending,
                     "spool_id": id,
-                    "note": "the question is HELD on disk and will be re-attempted every 20s until it mints — it is delayed, not lost. poll_answers reports it as pending_asks. withdraw_question(spool_id) drops it unsent; it also expires unsent after NOSTROMO_PENDING_ASK_MAX_AGE_SECS (default 24h)."
+                    "note": "the question is HELD on disk and will be re-attempted every 20s until it mints — it is delayed, not lost. poll_answers reports it as pending_asks. withdraw_question(id=<this spool_id>) drops it unsent; it also expires unsent after NOSTROMO_PENDING_ASK_MAX_AGE_SECS (default 24h)."
                 })))
             }
             crate::questions::AskOutcome::Rejected { reason } => Ok(tool_err(reason)),
@@ -719,7 +720,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Withdraw an open Fleet-Inbox question the XO resolved itself. An already-answered question refuses withdraw (ack it instead). Also takes a spooled ask's spool_id (spool-<n>, from ask_operator or poll_answers pending_asks[].id): it leaves the spool and is never posted. Returns {ok} or {ok:false,error}."
+        description = "Withdraw an open Fleet-Inbox question the XO resolved itself. The one parameter is `id`: the question id, or a spooled ask's spool_id (spool-<n>, from ask_operator or poll_answers pending_asks[].id), which then leaves the spool and is never posted. An already-answered question refuses withdraw (ack it instead). Returns {ok} or {ok:false,error}."
     )]
     async fn withdraw_question(
         &self,
@@ -771,7 +772,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Ack a Fleet-Inbox answer once the XO acted on it: clears the console card. Only an answered question can be acked. Returns {ok} or {ok:false,error}."
+        description = "Ack a Fleet-Inbox answer once the XO acted on it: clears the console card. The one parameter is `id` (the question id from poll_answers). Only an answered question can be acked. Returns {ok} or {ok:false,error}."
     )]
     async fn ack_question(
         &self,

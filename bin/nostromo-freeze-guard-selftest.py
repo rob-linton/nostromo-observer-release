@@ -230,6 +230,25 @@ ALLOW = [
     ("a $(date) substitution in a reports/ path", lambda: bash('echo x > "reports/orchestrator/a-$(date +%s).json"')),
     ("gh api GET on this repo", lambda: bash("gh api repos/review-maintainer/nostromo-observer/pulls", cwd=TMP)),
     ("git push from the product repo", lambda: bash(f"git -C {OTHER} push origin HEAD")),
+    # -- harness-review 2026-11-22: false refusals (freeze-guard-blocks-nottracked, -var-path-false-positive,
+    #    -cd-misattribution). Each has its refusal twin in BLOCK below.
+    ("cp into NOTTRACKED/ (the gitignored operator drop, not harness)", lambda: bash(f"cp {TMP}/checklist.md {R}/NOTTRACKED/checklist.md")),
+    ("Write into NOTTRACKED/", lambda: guard("Write", {"file_path": f"{R}/NOTTRACKED/checklist.md", "content": "x"})),
+    ("cp to ${F%.sh}-v1.sh with F outside the repo", lambda: bash(f"F={TMP}/job/x.sh; cp $F ${{F%.sh}}-v1.sh")),
+    ("cp to ${F%.sh}-v1.sh with F unknown", lambda: bash("cp $F ${F%.sh}-v1.sh")),
+    ("cp to ${F##*/} style expansion the guard cannot evaluate, outside the repo",
+     lambda: bash(f"D={TMP}; F=a/b.sh; cp /dev/null $D/${{F##*/}}")),
+    ("for d in <other repo>; do cd $d; git update-ref", lambda: bash(f"for d in {OTHER}; do cd $d || continue; git update-ref -d refs/xo/c1; done")),
+    ("if …; then git commit in ANOTHER repo", lambda: bash(f"cd {OTHER}; if true; then git commit -m x; fi")),
+]
+BLOCK += [
+    ("cp to ${F%.py}-v1.py with F a harness file", lambda: bash(f"F={R}/bin/nostromo-floor.py; cp /dev/null ${{F%.py}}-v1.py")),
+    ("cp to $X/bin/… with ${X%/} unresolved (the suffix names a harness dir)", lambda: bash("cp /dev/null ${X%/}/bin/nostromo-floor.py")),
+    ("for d in <this repo>; do cd $d; git update-ref", lambda: bash(f"for d in {R}; do cd $d || continue; git update-ref -d refs/xo/c1; done")),
+    ("for d in <two dirs>: the loop variable is unknown, so git update-ref is refused",
+     lambda: bash(f"for d in {OTHER} {R}; do cd $d || continue; git update-ref -d refs/xo/c1; done")),
+    ("if …; then git commit here", lambda: bash("if true; then git commit -m x; fi")),
+    ("cp over a harness file next to NOTTRACKED", lambda: bash(f"cp {R}/NOTTRACKED/x {R}/bin/nostromo-floor.py")),
 ]
 
 # ---- frozen: plan IN_FLIGHT, no grant
