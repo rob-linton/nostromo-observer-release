@@ -22,7 +22,7 @@ values from another login — mint each one in place:
 | Secret | Lives in | How the new login gets it |
 |---|---|---|
 | Claude OAuth token | `~/.claude/.credentials.json` (`0600`) | run `claude` → `/login` |
-| GitHub token | `~/.config/gh/hosts.yml` (`0600`) | `gh auth login` |
+| GitHub token | `~/.config/gh/hosts.yml` (`0600`) | `gh auth login --insecure-storage` |
 | Broker bearer token | `~/.observer-term/token` (`0600`) | minted automatically on first `./startup.sh` |
 | Account-usage vault | `~/.observer-term/usage-accounts.json` (`0600`) | populated per-login via the term's ACCOUNTS panel |
 
@@ -204,6 +204,8 @@ The load-bearing customization is routing `git` HTTPS auth through `gh` so plain
 `git push`/`pull`/`clone` work with no PAT prompt.
 
 [Operational commands omitted from the review edition.]
+
+**Why `--insecure-storage`:** without it, newer `gh` keeps the token in the GNOME keyring on any box with a desktop. When that keyring is locked (nobody logged in at the desktop), every `gh` or `git` call over HTTPS makes the keyring try to show an unlock prompt, which fails on a headless box and leaks 2 file handles inside `gnome-keyring-daemon`. After about 1,024 the daemon wedges and every desktop or RDP login hangs (nodeb-operator1, 26 Nov 2026). With `--insecure-storage` the token lives only in `~/.config/gh/hosts.yml` (`0600`) and the keyring is never used. Check: `gh auth status` must say `(…/.config/gh/hosts.yml)`, not `(keyring)`. To move an existing keyring token: `gh auth token | gh auth login --hostname github.com --insecure-storage --with-token`.
 
 > ⚠️ `operator1`'s `.gitconfig` carries a stale `safe.directory =
 > /home/reviewer/flutter` (a *different*, non-existent user). **Do not copy it.**

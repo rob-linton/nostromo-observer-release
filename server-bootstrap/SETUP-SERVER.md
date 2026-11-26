@@ -21,7 +21,7 @@ login or another box — mint each one in place:
 | Secret | Lives in | How this login gets it |
 |---|---|---|
 | Claude OAuth token | `~/.claude/.credentials.json` (`0600`) | `claude` → `/login` |
-| GitHub token | `~/.config/gh/hosts.yml` (`0600`) | `gh auth login` |
+| GitHub token | `~/.config/gh/hosts.yml` (`0600`) | `gh auth login --insecure-storage` |
 | Broker bearer token | `~/.observer-term/token` (`0600`) | minted automatically on first `./startup.sh` |
 | Account-usage vault | `~/.observer-term/usage-accounts.json` (`0600`) | populated per-login via the term's ACCOUNTS panel |
 
@@ -111,8 +111,9 @@ copy-on-select clipboard, 10M scrollback, …). Install Ghostty first if absent.
 
 ### Phase 5 — git identity + GitHub CLI  (README §5)  · INTERACTIVE → ask first
 - `git config --global user.name/user.email` — **ask the human for these**.
-- `gh auth login` (GitHub.com → HTTPS → browser; scopes repo, read:org, gist) —
+- `gh auth login --insecure-storage` (GitHub.com → HTTPS → browser; scopes repo, read:org, gist) —
   **human runs the browser step**.
+  **Why `--insecure-storage`:** without it, newer `gh` keeps the token in the GNOME keyring on any box with a desktop. When that keyring is locked (nobody logged in at the desktop), every `gh` or `git` call over HTTPS makes the keyring try to show an unlock prompt, which fails on a headless box and leaks 2 file handles inside `gnome-keyring-daemon`. After about 1,024 the daemon wedges and every desktop or RDP login hangs (nodeb-operator1, 26 Nov 2026). With `--insecure-storage` the token lives only in `~/.config/gh/hosts.yml` (`0600`) and the keyring is never used. Check: `gh auth status` must say `(…/.config/gh/hosts.yml)`, not `(keyring)`. To move an existing keyring token: `gh auth token | gh auth login --hostname github.com --insecure-storage --with-token`.
 - `gh auth setup-git` — wire git's HTTPS credential helper through gh.
 Verify: `gh auth status`; `git ls-remote https://service.invalid/reference<you>/<private-repo>.git`
 succeeds with no prompt.
