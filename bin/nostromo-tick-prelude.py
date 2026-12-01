@@ -484,22 +484,29 @@ def summarize(g) -> list:
         rres = m.get("results") or []
         none = [str(r.get("repo")) for r in rres if not r.get("error") and not r.get("workflows")
                 and not r.get("unread_workflows")]
+        # A branch the plan's CI_BRANCHES line names is judged like main (nostromo-main-ci.py); one no run was read
+        # on has nothing to be green.
+        norun = m.get("no_runs") or []
+        named = [b for b in (m.get("branches") or []) if b != "main" and b not in norun]
+        btag = lambda r: "" if (r.get("branch") or "main") == "main" else f" [{r.get('branch')}]"  # noqa: E731
         verdict = (f"{len(m.get('red') or [])} red" if m.get("red")
                    else "no red among the runs read" if m.get("unread") or ip
                    else None if rres and len(none) == len(rres)
-                   else "newest main runs green" + (" on the repos that have CI" if none else ""))
+                   else ("newest runs green on main, " + ", ".join(named) if named else "newest main runs green")
+                   + (" on the repos that have CI" if none else ""))
         res = [f"main CI ({'cached ' + str(m.get('cached_age_min')) + 'm' if 'cached_age_min' in m else 'fresh'}): "
                + (verdict or "no CI")
                + (f", {len(ip)} in progress (not green yet)" if ip else "")
                + (f", {len(m.get('unread') or [])} UNREAD/stale (not green)" if m.get("unread") else "")
+               + (f"; no run read on {', '.join(norun)} (not green)" if norun else "")
                + (f"; {', '.join(none)} has no CI workflow runs on main: not green, the build train is the gate"
                   if none else "")]
         for r in m.get("red") or []:
             verdict = (f"failing (in progress; failed: {', '.join(map(str, (r.get('failed_jobs') or [])[:4]))})"
                        if r.get("in_progress") else r.get("conclusion"))
-            res.append(f"  RED {r.get('repo')} {r.get('name')} run {r.get('run_id')} {verdict}"
+            res.append(f"  RED {r.get('repo')} {r.get('name')}{btag(r)} run {r.get('run_id')} {verdict}"
                        + ("" if r.get("filed") else f" UNFILED -> file tick-main-ci-{r.get('run_id')} (outage)"))
-        res += [f"  IN PROGRESS {r.get('repo')} {r.get('name')} run {r.get('run_id')} {r.get('status')}"
+        res += [f"  IN PROGRESS {r.get('repo')} {r.get('name')}{btag(r)} run {r.get('run_id')} {r.get('status')}"
                 + (f" ({r.get('jobs_error')})" if r.get("jobs_error") else "") for r in ip[:4]]
         res += [f"  UNREAD {u}" for u in (m.get("unread") or [])[:4]]
         return res

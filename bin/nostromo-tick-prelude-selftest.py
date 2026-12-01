@@ -259,6 +259,25 @@ r10 = prelude("--only", "mainci", env=env)[0]
 check("F4: with one CI repo and one without, green is claimed only for the repos that have CI",
       "newest main runs green on the repos that have CI" in r10.stdout and "review-maintainer/samplecluster has no CI" in r10.stdout)
 
+# A branch the plan names (CI_BRANCHES) is read like main: its red run prints with its branch and the id to file, and
+# a named branch no run was read on is said not to be green.
+_mc = {"ts": "t", "repos": ["ExampleOrg/sampleproject"], "branches": ["main", "integration/x", "quiet/z"], "error": None,
+       "unread": [], "in_progress": [], "no_runs": ["quiet/z"],
+       "red": [{"repo": "ExampleOrg/sampleproject", "name": "CI", "branch": "integration/x", "run_id": 700000002,
+                "conclusion": "failure", "filed": False}],
+       "results": [{"repo": "ExampleOrg/sampleproject", "error": None,
+                    "workflows": [{"name": "CI", "branch": "main", "conclusion": "success"}]}]}
+(B / "nostromo-main-ci.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_mc!r}))\n")
+r11 = prelude("--only", "mainci", env=env)[0]
+check("a red run on a plan-named branch prints with its branch and the escalation id to file",
+      "RED ExampleOrg/sampleproject CI [integration/x] run 700000002 failure UNFILED -> file tick-main-ci-700000002" in r11.stdout
+      and "no run read on quiet/z (not green)" in r11.stdout and "runs green" not in r11.stdout)
+_mc = dict(_mc, red=[], no_runs=[], branches=["main", "integration/x"])
+(B / "nostromo-main-ci.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_mc!r}))\n")
+r12 = prelude("--only", "mainci", env=env)[0]
+check("with every named branch read and green, the green line names the branches",
+      "newest runs green on main, integration/x" in r12.stdout)
+
 # panelwfc8678e:M4: the status said "Backlog: 1 open" (a --since count) while 89 were open. The prelude's count is the
 # open total, and a since-count is labelled as one.
 import datetime  # noqa: E402

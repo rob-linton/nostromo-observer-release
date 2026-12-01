@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""nostromo-main-ci.py — the newest `main` run of every active workflow in every repo the lanes work in.
+"""nostromo-main-ci.py — the newest `main` run of every active workflow in every repo the lanes work in,
+and the newest run on each other long-lived branch the plan names.
 
 Harness v3: the /tick Step 3 recipe (a shell loop of `gh api` calls every 15 minutes) as a cached
 script. The rules it encodes, each from a real miss:
@@ -10,6 +11,10 @@ script. The rules it encodes, each from a real miss:
     head_branch == main client-side — the API's branch filter is intermittent on ExampleOrg/sampleproject,
     and a hand-dispatched main run is a main run (panel0df6:C1);
   * a workflow is judged by its NEWEST main run; an older red run a later green one replaced is history;
+  * the plan's `CI_BRANCHES:` line names the other branches a program lands on (an integration branch). Each
+    is judged like main, by its own newest run per workflow: a scheduler on main dispatches their full test
+    runs, GitHub notifies nobody when one fails, and a main-only read never saw them. A named branch no run
+    was read on is listed as such, never green;
   * a repo whose newest scheduled run is more than 48 h old reads STALE, never green;
   * a red newest run (failure / timed_out / startup_failure) that no escalation names by run id is
     listed as UNFILED so the tick files it (id `tick-main-ci-<runid>`);
@@ -21,7 +26,8 @@ script. The rules it encodes, each from a real miss:
 Results are cached in reports/orchestrator/main-ci.json; --max-age-min reuses a fresh cache (the
 tick passes 30), so the GitHub REST budget the lanes share is not spent every 15 minutes.
 
-Usage: nostromo-main-ci.py [--json] [--max-age-min N] [--repos owner/a,owner/b]
+Usage: nostromo-main-ci.py [--json] [--max-age-min N] [--repos owner/a,owner/b] [--branches a,b]
+Env: NOSTROMO_MASTER_PLAN (plan path), NOSTROMO_REPORTS_DIR (runtime dir).
 Exit 0 always; an unreadable repo is reported UNREAD, never green.
 """
 import os as _nostromo_os
@@ -40,10 +46,34 @@ import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 RED = {"failure", "timed_out", "startup_failure"}
+# `CI_BRANCHES: a b`, optionally in backticks, at the start of a line (the dialect of PLAN_STATE and PROCESS).
+BRANCHES_RX = re.compile(r"^[ \t]*`?CI_BRANCHES:[ \t]*`?[ \t]*([^`\n]*?)[ \t]*`?[ \t]*$", re.M)
+BRANCH_OK = re.compile(r"[A-Za-z0-9._/-]+")
 
 
 def reports_dir() -> pathlib.Path:
     return pathlib.Path(os.environ.get("NOSTROMO_REPORTS_DIR") or (REPO / "reports" / "orchestrator"))
+
+
+def branches_of(names):
+    """`main` first, then each other well-formed branch name once, in the order given."""
+    return ["main"] + [b for b in dict.fromkeys(names) if b != "main" and BRANCH_OK.fullmatch(b)]
+
+
+def plan_branches():
+    """main, plus the branches the plan's first `CI_BRANCHES:` line names (spaces or commas). No plan, or no
+    such line: main only, as before."""
+    try:
+        text = pathlib.Path(os.environ.get("NOSTROMO_MASTER_PLAN") or (REPO / "MASTER_PLAN.md")).read_text(errors="replace")
+    except OSError:
+        return ["main"]
+    m = BRANCHES_RX.search(text)
+    return branches_of(re.split(r"[,\s]+", m.group(1)) if m else [])
+
+
+def branch_tag(w):
+    b = w.get("branch") or "main"
+    return "" if b == "main" else f" [{b}]"
 
 
 def now():
@@ -97,7 +127,7 @@ def failed_jobs(repo, run_id):
     return [j.get("name") for j in jobs if (j.get("conclusion") or "") in RED], None
 
 
-def read_repo(repo):
+def read_repo(repo, branches=("main",)):
     out = {"repo": repo, "workflows": [], "error": None, "stale": False}
     try:
         wfs = [w for w in gh_json(f"repos/{repo}/actions/workflows?per_page=100")["workflows"] if w.get("state") == "active"]
@@ -106,7 +136,7 @@ def read_repo(repo):
         return out
     newest_sched, unread_wf = None, []
     for wf in wfs:
-        best, had_sched, errs = None, False, []
+        best, had_sched, errs = {}, False, []
         for ev in ("schedule", "push", "workflow_dispatch"):
             try:
                 runs = gh_json(f"repos/{repo}/actions/workflows/{wf['id']}/runs?event={ev}&per_page=20")["workflow_runs"]
@@ -115,24 +145,28 @@ def read_repo(repo):
                 # exactly the one this event would have returned (review round 2).
                 errs.append(f"{ev}: {exc}"[:160])
                 continue
-            runs = [r for r in runs if r.get("head_branch") == "main"]
-            if ev == "schedule" and runs:
-                had_sched = True
-                t = runs[0]["created_at"]
-                newest_sched = t if newest_sched is None or t > newest_sched else newest_sched
-            if runs and (best is None or runs[0]["created_at"] > best["created_at"]):
-                best = runs[0]
+            for b in branches:
+                on_b = [r for r in runs if r.get("head_branch") == b]
+                # GitHub fires a schedule on the default branch only, so staleness is main's to show.
+                if b == "main" and ev == "schedule" and on_b:
+                    had_sched = True
+                    t = on_b[0]["created_at"]
+                    newest_sched = t if newest_sched is None or t > newest_sched else newest_sched
+                if on_b and (b not in best or on_b[0]["created_at"] > best[b]["created_at"]):
+                    best[b] = on_b[0]
         if errs:
             unread_wf.append({"name": wf.get("name"), "errors": errs})
-        if best is None:
-            continue
-        w = {"name": wf.get("name"), "event": best.get("event"), "created_at": best.get("created_at"),
-             "status": best.get("status"), "conclusion": best.get("conclusion"),
-             "head_sha": (best.get("head_sha") or "")[:9], "run_id": best.get("id"),
-             "scheduled": had_sched, "partial": bool(errs)}
-        if running(w):
-            w["failed_jobs"], w["jobs_error"] = failed_jobs(repo, best.get("id"))
-        out["workflows"].append(w)
+        for b in branches:
+            if b not in best:
+                continue
+            top = best[b]
+            w = {"name": wf.get("name"), "branch": b, "event": top.get("event"), "created_at": top.get("created_at"),
+                 "status": top.get("status"), "conclusion": top.get("conclusion"),
+                 "head_sha": (top.get("head_sha") or "")[:9], "run_id": top.get("id"),
+                 "scheduled": had_sched and b == "main", "partial": bool(errs)}
+            if running(w):
+                w["failed_jobs"], w["jobs_error"] = failed_jobs(repo, top.get("id"))
+            out["workflows"].append(w)
     if unread_wf:
         out["unread_workflows"] = unread_wf
         if wfs and not out["workflows"] and len(unread_wf) == len(wfs):
@@ -159,7 +193,9 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--max-age-min", type=float, default=0)
     ap.add_argument("--repos", default="")
+    ap.add_argument("--branches", default=None, help="other branches to read (default: the plan's CI_BRANCHES line)")
     a = ap.parse_args()
+    branches = plan_branches() if a.branches is None else branches_of(re.split(r"[,\s]+", a.branches))
     cache = reports_dir() / "main-ci.json"
     doc = None
     if a.max_age_min > 0:
@@ -171,7 +207,8 @@ def main() -> int:
             # as green for 30 min, prelude-main-ci-cache-green-over-failed-nightly).
             if age <= a.max_age_min and c.get("repos") and not c.get("error") \
                     and not any(running(w) for res in c.get("results") or [] for w in res.get("workflows") or []) \
-                    and (not a.repos or sorted(a.repos.split(",")) == c.get("repos")):
+                    and (not a.repos or sorted(a.repos.split(",")) == c.get("repos")) \
+                    and (c.get("branches") or ["main"]) == branches:
                 doc = c
                 doc["cached_age_min"] = round(age, 1)
         except Exception:  # noqa: BLE001
@@ -184,7 +221,8 @@ def main() -> int:
             repos, err = [], f"slot repos unreadable: {type(exc).__name__}: {exc}"[:200]
         if not repos and not err:
             err = "no repository found behind the slots (no slot clones, or none has a GitHub remote)"
-        doc = {"ts": now().isoformat(), "repos": repos, "results": [read_repo(r) for r in repos], "error": err}
+        doc = {"ts": now().isoformat(), "repos": repos, "branches": branches,
+               "results": [read_repo(r, branches) for r in repos], "error": err}
         try:
             # Nothing with a hole in it is cached: an unread repo or workflow is re-read next time, not
             # reused for 30 minutes as if it were an answer.
@@ -214,7 +252,10 @@ def main() -> int:
                 in_progress.append({**w, "repo": res["repo"]})
     if doc.get("error"):
         unread.insert(0, f"ALL: {doc['error']}")
-    doc["red"], doc["unread"], doc["in_progress"] = red, unread, in_progress
+    # A branch the plan names that no run was read on, in any repo, has nothing to be green.
+    seen = {w.get("branch") or "main" for res in doc["results"] for w in res.get("workflows") or []}
+    no_runs = [b for b in (doc.get("branches") or ["main"])[1:] if b not in seen]
+    doc["red"], doc["unread"], doc["in_progress"], doc["no_runs"] = red, unread, in_progress, no_runs
     if a.json:
         print(json.dumps(doc))
         return 0
@@ -223,16 +264,18 @@ def main() -> int:
         print(hdr + f"UNREAD — {doc['error']}")
         return 0
     print(hdr + (f"{len(red)} red" if red else "no red among the runs read" if unread or in_progress
-                 else "all newest main runs green")
+                 else "all newest main runs green" if len(doc.get("branches") or ["main"]) == 1
+                 else "all newest runs green on " + ", ".join(b for b in doc["branches"] if b not in no_runs))
           + (f", {len(in_progress)} in progress (not green yet)" if in_progress else "")
-          + (f", {len(unread)} UNREAD/stale (not green)" if unread else ""))
+          + (f", {len(unread)} UNREAD/stale (not green)" if unread else "")
+          + (f"; no run read on {', '.join(no_runs)} (not green)" if no_runs else ""))
     for r in red:
         verdict = (f"failing (in progress; failed: {', '.join(map(str, r['failed_jobs'][:4]))})" if r.get("in_progress")
                    else r["conclusion"])
-        print(f"  RED {r['repo']} {r['name']} {r['event']} {r['created_at'][:16]} {verdict} run {r['run_id']}"
+        print(f"  RED {r['repo']} {r['name']}{branch_tag(r)} {r['event']} {r['created_at'][:16]} {verdict} run {r['run_id']}"
               + ("" if r["filed"] else "  <- UNFILED: file it this tick as tick-main-ci-" + str(r["run_id"])))
     for r in in_progress:
-        print(f"  IN PROGRESS {r['repo']} {r['name']} {r['event']} {r['created_at'][:16]} {r['status']} run {r['run_id']}"
+        print(f"  IN PROGRESS {r['repo']} {r['name']}{branch_tag(r)} {r['event']} {r['created_at'][:16]} {r['status']} run {r['run_id']}"
               + (f" ({r['jobs_error']})" if r.get("jobs_error") else ", no failed job yet"))
     for u in unread:
         print(f"  UNREAD {u}")

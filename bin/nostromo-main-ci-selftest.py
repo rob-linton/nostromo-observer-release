@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Self-test for bin/nostromo-main-ci.py with a fake `gh` on PATH (no network).
 
-Pins the rules the /tick recipe learned the hard way: only head_branch == main counts (a newer PR run
-is ignored), every event is read (a scheduled failure newer than a dispatched success is RED),
+Pins the rules the /tick recipe learned the hard way: only head_branch == main counts unless the plan's
+`CI_BRANCHES:` line names another branch (a newer PR run is ignored), every event is read (a scheduled failure newer than a dispatched success is RED),
 disabled workflows are skipped, a red run is UNFILED until an escalation names its run id, a scheduled
 workflow whose newest main run is > 48 h old is STALE (never green), an unreadable repo is UNREAD, and
 --max-age-min reuses the cache.
@@ -77,6 +77,18 @@ fake = {
                                          {"name": "Test", "status": "in_progress", "conclusion": None}],
                            "391031419": [{"name": "Build", "status": "in_progress", "conclusion": None},
                                          {"name": "Fmt", "status": "completed", "conclusion": "success"}]}},
+    # A scheduler on main: its own short scheduled run is green, and it dispatched a full run on main (green) and on
+    # the integration branch (red). A lane's hand-dispatched PR run is newer and red, and is nobody's branch.
+    "o/integ": {"workflows": [{"id": 31, "name": "CI", "state": "active"}],
+                "runs": {("31", "schedule"): [{"head_branch": "main", "created_at": iso(2), "event": "schedule",
+                                               "status": "completed", "conclusion": "success", "head_sha": "hhh", "id": 700000001}],
+                         ("31", "workflow_dispatch"): [
+                             {"head_branch": "PR/y", "created_at": iso(0.1), "event": "workflow_dispatch", "status": "completed",
+                              "conclusion": "failure", "head_sha": "kkk", "id": 700000004},
+                             {"head_branch": "integration/x", "created_at": iso(1.9), "event": "workflow_dispatch",
+                              "status": "completed", "conclusion": "failure", "head_sha": "iii", "id": 700000002},
+                             {"head_branch": "main", "created_at": iso(1.95), "event": "workflow_dispatch", "status": "completed",
+                              "conclusion": "success", "head_sha": "hhh", "id": 700000003}]}},
     "o/runok": {"workflows": [{"id": 21, "name": "CI", "state": "active"}],
                 "runs": {("21", "push"): [{"head_branch": "main", "created_at": iso(0.5), "event": "push", "status": "in_progress",
                                            "conclusion": None, "head_sha": "ggg", "id": 391031430}]},
@@ -109,7 +121,11 @@ else:
     print(json.dumps({{"workflow_runs": F[repo]["runs"].get(m.group(2) + "|" + m.group(3), [])}}))
 """)
 (D / "bin" / "gh").chmod(0o755)
-ENV = dict(os.environ, PATH=f"{D / 'bin'}:{os.environ['PATH']}", NOSTROMO_REPORTS_DIR=str(D / "rep"))
+# The plan is a fixture too: the live MASTER_PLAN's CI_BRANCHES line must not decide these results.
+PLAN = D / "plan.md"
+PLAN.write_text("# plan\n`PLAN_STATE: IN_FLIGHT`\n")
+ENV = dict(os.environ, PATH=f"{D / 'bin'}:{os.environ['PATH']}", NOSTROMO_REPORTS_DIR=str(D / "rep"),
+           NOSTROMO_MASTER_PLAN=str(PLAN))
 
 
 def run(*args):
@@ -199,7 +215,39 @@ check("text view: an in-progress run with no failed job reads IN PROGRESS, never
       "1 in progress" in txt and "IN PROGRESS o/runok CI" in txt and "all newest" not in txt)
 
 print()
+# Branches the plan names (CI_BRANCHES): a program's integration branch gets its full test runs by dispatch from a
+# scheduler on main, and a main-only read never saw one go red.
+(D / "rep" / "main-ci.json").unlink(missing_ok=True)
+jm = run("--repos", "o/integ", "--max-age-min", "30")
+check("with no CI_BRANCHES line only main is read: a red run on another branch is not listed",
+      jm["red"] == [] and jm["branches"] == ["main"] and jm["no_runs"] == [])
+check("... and main is judged by its newest run, the dispatched full run, not the scheduler's own short run",
+      [(w["run_id"], w["branch"]) for w in jm["results"][0]["workflows"]] == [(700000003, "main")])
+PLAN.write_text("# plan\n`PLAN_STATE: IN_FLIGHT`\n`CI_BRANCHES: integration/x, quiet/z main bad;name`\n")
+jb = run("--repos", "o/integ", "--max-age-min", "30")
+check("a plan line naming a branch is not answered from a main-only cache", "cached_age_min" not in jb)
+check("the plan's CI_BRANCHES line is read: main first, each named branch once, a malformed name dropped",
+      jb["branches"] == ["main", "integration/x", "quiet/z"])
+bred = {r["run_id"]: r for r in jb["red"]}
+check("the newest run on a named branch is judged: its red dispatched run is RED and UNFILED, with its branch",
+      set(bred) == {700000002} and bred[700000002]["branch"] == "integration/x" and bred[700000002]["filed"] is False)
+check("... a newer red run on a branch nobody named (a PR) is still ignored", 700000004 not in bred)
+check("a named branch no run was read on is listed, never green", jb["no_runs"] == ["quiet/z"])
+jc = run("--repos", "o/integ", "--max-age-min", "30")
+check("the same branch list reuses the cache", "cached_age_min" in jc and {r["run_id"] for r in jc["red"]} == {700000002})
+tb = subprocess.run([sys.executable, str(TOOL), "--repos", "o/integ"], capture_output=True, text=True, env=ENV).stdout
+check("text view: the RED line names the branch, and the unread branch is said not to be green",
+      "RED o/integ CI [integration/x] workflow_dispatch" in tb and "tick-main-ci-700000002" in tb
+      and "no run read on quiet/z (not green)" in tb and "green on" not in tb)
+jf = run("--repos", "o/integ", "--branches", "")
+check("--branches overrides the plan line (empty: main only)", jf["branches"] == ["main"] and jf["red"] == [])
+PLAN.write_text("# plan\nCI_BRANCHES: quiet/z\n")
+tg = subprocess.run([sys.executable, str(TOOL), "--repos", "o/integ"], capture_output=True, text=True, env=ENV).stdout
+check("text view: green is claimed only for the branches a run was read on",
+      "all newest runs green on main; no run read on quiet/z (not green)" in tg)
+PLAN.write_text("# plan\n")
+
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")
     sys.exit(1)
-print("SELFTEST PASSED: main-CI newest-run rules, staleness, UNREAD and cache")
+print("SELFTEST PASSED: main-CI newest-run rules, staleness, UNREAD, cache and plan-named branches")
