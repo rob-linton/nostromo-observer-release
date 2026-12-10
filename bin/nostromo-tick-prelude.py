@@ -360,6 +360,10 @@ def summarize(g) -> list:
         act = next((a for a in accts if a.get("active")), None)
         age = lambda a: a.get("measured_age_min") if isinstance(a.get("measured_age_min"), (int, float)) else None  # noqa: E731
         bo = lambda a: a.get("backoff_429") is True  # noqa: E731  (nostromo-usage.py: a live 429 back-off, #982)
+        # The operator's no-poll list (10 Dec 2026): an operator-chosen pause, never FROZEN, never a restart.
+        np = lambda a: a.get("nopoll") is True  # noqa: E731
+        np_words = lambda a: (f"until {a.get('nopoll_until') or 'removed'}"  # noqa: E731
+                              + (f", {a['nopoll_reason']}" if a.get("nopoll_reason") else ""))
         left = lambda a: (f"{int(a['rate_limited_remaining_s']) // 60}m {int(a['rate_limited_remaining_s']) % 60}s left"  # noqa: E731
                           if isinstance(a.get("rate_limited_remaining_s"), (int, float)) and a["rate_limited_remaining_s"] > 0
                           else "stamp passed; the broker's next poll re-asks")
@@ -382,6 +386,11 @@ def summarize(g) -> list:
         def fmt(a):
             why = stale_why(a)
             when = f"measured {age(a):g}m ago" if age(a) is not None else ""
+            if np(a):
+                return (f"{a.get('email')} paused (no-poll) {np_words(a)}; last reading 5h "
+                        f"{a.get('five_hour_pct')}% wk {a.get('seven_day_pct')}%"
+                        + (f" {when}" if when else " never taken")
+                        + (" UNUSABLE" if a.get("unusable") else ""))
             if why:
                 h5 = ("5h STALE, real state unknown ("
                       + (f"last reading {a.get('five_hour_pct')}% {when}; " if when else "") + f"{', '.join(why)})")
@@ -404,14 +413,20 @@ def summarize(g) -> list:
         # (usage-429-prelude-display; the outside guard's bounces of 3, 12 and 13 Oct): it is unmeasured,
         # never FROZEN, and a fresh 429 on any account proves the poller ran, so "every account" is not frozen.
         old = lambda a: (age(a) is None or age(a) > FROZEN_MIN) and not bo(a)  # noqa: E731
-        if act is not None and bo(act) and (age(act) is None or age(act) > FROZEN_MIN):
+        # A no-poll account is neither the frozen active reading nor part of "every account".
+        polled = [a for a in accts if not np(a)]
+        if act is not None and np(act):
+            res.insert(1, f"  usage PAUSED: active {act.get('email')} is on the operator's no-poll list "
+                          f"{np_words(act)} (not FROZEN, no restart; bin/nostromo-usage-nopoll.py remove "
+                          f"{act.get('email')} to resume); cap gates skip its numbers")
+        elif act is not None and bo(act) and (age(act) is None or age(act) > FROZEN_MIN):
             res.insert(1, f"  usage UNMEASURED: active {act.get('email')} in a 429 back-off until "
                           f"{act.get('rate_limited_until_local')} ({left(act)}; Retry-After {act.get('retry_after_secs')}s); "
                           "the broker re-polls it itself, no restart (a restart cannot fix a 429); cap gates skip its numbers")
-        elif (act is not None and old(act)) or (accts and all(old(a) for a in accts)):
+        elif (act is not None and old(act)) or (polled and all(old(a) for a in polled)):
             res.insert(1, f"  usage poller FROZEN: active reading "
                           f"{'never taken' if act is None or age(act) is None else str(age(act)) + 'm old'}"
-                          f"{', every account older than ' + str(FROZEN_MIN) + 'm' if accts and all(old(a) for a in accts) else ''}"
+                          f"{', every account older than ' + str(FROZEN_MIN) + 'm' if polled and all(old(a) for a in polled) else ''}"
                           " — tell the operator PRIORITY ONE: bin/nostromo-broker-restart-nobuild.sh, on their GO")
         # Every reserve, with a count (tick-prelude-reserve-slice-4: a [:4] cut with no count hid 3 of 7 reserves
         # and the XO reported "all four reserves" as the whole failover picture).

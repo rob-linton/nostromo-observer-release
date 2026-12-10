@@ -31,6 +31,11 @@
 //!   credentials read. The instant is persisted in the vault so a restart does
 //!   not re-ask. See [`retry_after_backoff_secs`] and the gate at the top of
 //!   `poll_one`.
+//! - **An account on the operator's no-poll list ([`NoPollList`],
+//!   `~/.nostromo-review-term/usage-nopoll.json`) is not polled at all** (operator, 10 Dec 2026):
+//!   re-read every cycle, matched by email or account_key, `until_ms` null = until removed.
+//!   Same silence as a 429 (no request, refresh or credentials read), the active account
+//!   included; its row keeps its last numbers as `Stale`, marked `nopoll`.
 
 use crate::state::{observer_term_dir, AppState};
 use crate::time_util::now_millis;
@@ -394,9 +399,237 @@ pub struct AccountUsage {
     /// [`MAX_RETRY_AFTER_SECS`]. 0 when not rate-limited.
     #[serde(default)]
     pub retry_after_secs: i64,
+    /// True while the account is on the operator's no-poll list (`usage-nopoll.json`): the
+    /// poller sends it no request, refresh or credentials read, and the row keeps its last
+    /// numbers (as `Stale`). A reader shows "paused (no-poll)", never "frozen".
+    #[serde(default)]
+    pub nopoll: bool,
+    /// When the no-poll entry runs out, epoch ms; `None` = until removed (or not listed).
+    #[serde(default)]
+    pub nopoll_until_ms: Option<i64>,
+    /// The operator's reason for the no-poll entry, if one was given.
+    #[serde(default)]
+    pub nopoll_reason: Option<String>,
 }
 
 pub type UsageStore = ArcSwap<Vec<AccountUsage>>;
+
+// ---- the operator's no-poll list (`usage-nopoll.json`) -----------------------
+
+/// One no-poll entry. `until_ms: None` holds until the operator removes it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoPollEntry {
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub added_at_ms: i64,
+    #[serde(default)]
+    pub added_by: String,
+}
+
+impl NoPollEntry {
+    /// In force at `now_ms`: no expiry, or an expiry still ahead. An expired entry is ignored
+    /// exactly as if it were absent.
+    pub fn in_force(&self, now_ms: i64) -> bool {
+        self.until_ms.is_none_or(|u| u > now_ms)
+    }
+}
+
+/// The operator's per-account no-poll list, `~/.nostromo-review-term/usage-nopoll.json`:
+/// `{"accounts": {"<email or account_key>": NoPollEntry}}`. Re-read at the start of every poll
+/// cycle, so an add or a remove takes effect on the next cycle without a restart. It replaces
+/// `NOSTROMO_USAGE_ENABLED=0`, which stopped polling for every account to quiet one (operator,
+/// 10 Dec 2026). Operator state, like `usage-config.json`; it holds no secrets.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoPollList {
+    #[serde(default)]
+    pub accounts: BTreeMap<String, NoPollEntry>,
+}
+
+/// The last load problem logged, so a missing-then-corrupt file warns once per change rather
+/// than every cycle.
+static NOPOLL_LAST_WARN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Serialises the read-modify-write of the file between concurrent HTTP writers.
+static NOPOLL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl NoPollList {
+    pub fn path() -> anyhow::Result<PathBuf> {
+        Ok(observer_term_dir()?.join("usage-nopoll.json"))
+    }
+
+    /// Strict load: a missing (or empty) file is an empty list; an unreadable or unparsable
+    /// one is an error naming the problem.
+    pub fn load_at(path: &std::path::Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) if s.trim().is_empty() => Ok(Self::default()),
+            Ok(s) => serde_json::from_str(&s)
+                .map_err(|e| format!("{} is not a valid no-poll list: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{} unreadable: {e}", path.display())),
+        }
+    }
+
+    /// The poller's load: any problem reads as an EMPTY list (nobody skipped, never everyone
+    /// skipped, never a crash), warned once per distinct problem.
+    pub fn load_or_warn(path: &std::path::Path) -> Self {
+        let (list, problem) = match Self::load_at(path) {
+            Ok(l) => (l, None),
+            Err(e) => (Self::default(), Some(e)),
+        };
+        let mut last = NOPOLL_LAST_WARN.lock().unwrap_or_else(|p| p.into_inner());
+        if *last != problem {
+            if let Some(p) = &problem {
+                tracing::warn!("usage no-poll list ignored, polling every account: {p}");
+            }
+            *last = problem;
+        }
+        list
+    }
+
+    /// The in-force entry naming this account by its key or (case-insensitively) its email.
+    pub fn matching(
+        &self,
+        account_key: &str,
+        email: Option<&str>,
+        now_ms: i64,
+    ) -> Option<(&str, &NoPollEntry)> {
+        self.accounts
+            .iter()
+            .filter(|(_, e)| e.in_force(now_ms))
+            .find(|(name, _)| {
+                name.as_str() == account_key
+                    || email.is_some_and(|m| name.trim().eq_ignore_ascii_case(m.trim()))
+            })
+            .map(|(n, e)| (n.as_str(), e))
+    }
+
+    /// Atomic write: a unique temp file at 0600, then rename.
+    pub fn save_at(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), now_millis()));
+        let body = serde_json::to_string_pretty(self)?;
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Add or replace the entry `name` and drop expired entries, under the write lock.
+    /// Refuses (Err) when the file on disk is unparsable, so a hand edit is never overwritten.
+    pub fn add_at(
+        path: &std::path::Path,
+        name: &str,
+        entry: NoPollEntry,
+        now_ms: i64,
+    ) -> anyhow::Result<Self> {
+        let _g = NOPOLL_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list = Self::load_at(path).map_err(|e| anyhow::anyhow!(e))?;
+        list.accounts.retain(|_, e| e.in_force(now_ms));
+        // One entry per account: a differently-cased name for it is replaced, not duplicated.
+        list.accounts.retain(|n, _| !n.eq_ignore_ascii_case(name));
+        list.accounts.insert(name.to_string(), entry);
+        list.save_at(path)?;
+        Ok(list)
+    }
+
+    /// Remove every entry whose name is one of `names` (case-insensitive) and drop expired
+    /// entries. Returns the names removed (in force or not) and the list as written.
+    pub fn remove_at(
+        path: &std::path::Path,
+        names: &[String],
+        now_ms: i64,
+    ) -> anyhow::Result<(Vec<String>, Self)> {
+        let _g = NOPOLL_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list = Self::load_at(path).map_err(|e| anyhow::anyhow!(e))?;
+        let removed: Vec<String> = list
+            .accounts
+            .keys()
+            .filter(|n| {
+                names
+                    .iter()
+                    .any(|m| n.trim().eq_ignore_ascii_case(m.trim()))
+            })
+            .cloned()
+            .collect();
+        for n in &removed {
+            list.accounts.remove(n);
+        }
+        list.accounts.retain(|_, e| e.in_force(now_ms));
+        list.save_at(path)?;
+        Ok((removed, list))
+    }
+}
+
+/// Resolve an operator-typed account (an email, case-insensitive, or an account_key) against
+/// the vault. Returns `(account_key, email)`.
+pub async fn resolve_known_account(
+    state: &AppState,
+    ident: &str,
+) -> Option<(String, Option<String>)> {
+    let ident = ident.trim();
+    let vault = state.usage_vault.lock().await;
+    vault
+        .accounts
+        .iter()
+        .find(|(k, e)| {
+            k.as_str() == ident
+                || e.email
+                    .as_deref()
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case(ident))
+        })
+        .map(|(k, e)| (k.clone(), e.email.clone()))
+}
+
+/// The row for an account on the no-poll list: its last row kept (a `Fresh` one becomes
+/// `Stale`, so failover never takes it as a current reading), toggles refreshed, and marked.
+fn nopoll_row(
+    account_key: &str,
+    label: String,
+    entry: &VaultEntry,
+    is_active: bool,
+    prev: Option<&AccountUsage>,
+    np: &NoPollEntry,
+) -> AccountUsage {
+    let mut u = match prev {
+        Some(p) => p.clone(),
+        None => degraded(
+            account_key,
+            label.clone(),
+            entry.email.clone(),
+            entry.subscription_type.clone(),
+            is_active,
+            !entry.excluded_from_auto,
+            &None,
+        ),
+    };
+    if u.state == UsageState::Fresh {
+        u.state = UsageState::Stale;
+    }
+    u.label = label;
+    u.auto_enabled = !entry.excluded_from_auto;
+    u.is_active = is_active;
+    u.nopoll = true;
+    u.nopoll_until_ms = np.until_ms;
+    u.nopoll_reason = Some(np.reason.clone()).filter(|r| !r.trim().is_empty());
+    u
+}
 
 // ---- vault (persisted, holds SECRETS — never serialized outward) ---------
 
@@ -1038,10 +1271,46 @@ async fn run_cycle(
     state: &AppState,
     ident_cache: &mut std::collections::HashMap<String, Identity>,
 ) -> anyhow::Result<()> {
+    // 0. The operator's no-poll list, re-read EVERY cycle so an add or remove needs no restart.
+    //    Missing or unparsable = empty (nobody skipped), warned once per change.
+    let nopoll = match NoPollList::path() {
+        Ok(p) => NoPollList::load_or_warn(&p),
+        Err(_) => NoPollList::default(),
+    };
+
     // 1. FRESH read of the active login + auto-capture into the vault.
     let active_key = capture_active(state, ident_cache).await;
 
     // 2. Poll usage for every known account, deduped by account_key.
+    let results = cycle_rows(
+        state,
+        active_key.as_deref(),
+        &nopoll,
+        ident_cache,
+        USAGE_URL,
+    )
+    .await;
+
+    state.usage.store(std::sync::Arc::new(results.clone()));
+    broadcast_usage_feed(state);
+
+    // 3. Phase 2 — failover suggestion / auto-swap.
+    maybe_swap(state, &results, active_key.as_deref()).await;
+
+    Ok(())
+}
+
+/// Step 2 of a cycle: one row per vaulted account. An account on the no-poll list keeps its
+/// last row, marked, and gets NO request, refresh or credentials read (the active one too);
+/// the rest go through `plan_polls` and `poll_one`. `usage_url` is [`USAGE_URL`] in
+/// production; tests point it at a local fake.
+async fn cycle_rows(
+    state: &AppState,
+    active_key: Option<&str>,
+    nopoll: &NoPollList,
+    ident_cache: &mut std::collections::HashMap<String, Identity>,
+    usage_url: &str,
+) -> Vec<AccountUsage> {
     let keys: Vec<String> = {
         let vault = state.usage_vault.lock().await;
         vault.accounts.keys().cloned().collect()
@@ -1052,15 +1321,27 @@ async fn run_cycle(
     //     cycle. The rest keep their last good row, unchanged except for label and toggles.
     let now = now_millis();
     let prev = state.usage.load_full();
-    let (candidates, entries) = {
+    let (candidates, entries, paused) = {
         let vault = state.usage_vault.lock().await;
+        // 2a'. The no-poll list, by key or email: these accounts leave the plan entirely, so
+        //      they take no share of the spare budget and reach no request path.
+        let paused: std::collections::HashMap<String, NoPollEntry> = keys
+            .iter()
+            .filter_map(|k| {
+                let email = vault.accounts.get(k).and_then(|e| e.email.as_deref());
+                nopoll
+                    .matching(k, email, now)
+                    .map(|(_, np)| (k.clone(), np.clone()))
+            })
+            .collect();
         let candidates: Vec<PollCandidate> = keys
             .iter()
+            .filter(|k| !paused.contains_key(*k))
             .map(|k| {
                 let e = vault.accounts.get(k);
                 PollCandidate {
                     key: k.clone(),
-                    is_active: active_key.as_deref() == Some(k.as_str()),
+                    is_active: active_key == Some(k.as_str()),
                     last_ok_ms: e.map(|e| e.last_ok_ms).unwrap_or(0),
                     rate_limited: e.is_some_and(|e| e.rate_limited_until_ms > now),
                     has_fresh_row: prev
@@ -1073,7 +1354,7 @@ async fn run_cycle(
             .iter()
             .filter_map(|k| vault.accounts.get(k).map(|e| (k.clone(), e.clone())))
             .collect();
-        (candidates, entries)
+        (candidates, entries, paused)
     };
     let to_poll = plan_polls(
         &candidates,
@@ -1084,7 +1365,24 @@ async fn run_cycle(
 
     let mut results: Vec<AccountUsage> = Vec::new();
     for key in keys {
-        let is_active = active_key.as_deref() == Some(key.as_str());
+        let is_active = active_key == Some(key.as_str());
+        if let Some(np) = paused.get(&key) {
+            let entry = entries.get(&key).cloned().unwrap_or_default();
+            tracing::debug!(
+                account_key = %key,
+                until_ms = ?np.until_ms,
+                "usage no-poll list: not polling this account"
+            );
+            results.push(nopoll_row(
+                &key,
+                label_for(&state.usage_config, &entry),
+                &entry,
+                is_active,
+                prev.iter().find(|u| u.account_key == key),
+                np,
+            ));
+            continue;
+        }
         let held = if to_poll.contains(&key) {
             None
         } else {
@@ -1097,9 +1395,13 @@ async fn run_cycle(
                     u.auto_enabled = !e.excluded_from_auto;
                 }
                 u.is_active = is_active;
+                // Off the no-poll list now: the held row is no longer paused.
+                u.nopoll = false;
+                u.nopoll_until_ms = None;
+                u.nopoll_reason = None;
                 u
             }
-            None => poll_one(state, &key, is_active, ident_cache, USAGE_URL).await,
+            None => poll_one(state, &key, is_active, ident_cache, usage_url).await,
         };
         results.push(usage);
     }
@@ -1112,14 +1414,7 @@ async fn run_cycle(
         let vault = state.usage_vault.lock().await;
         results.retain(|u| vault.accounts.contains_key(&u.account_key));
     }
-
-    state.usage.store(std::sync::Arc::new(results.clone()));
-    broadcast_usage_feed(state);
-
-    // 3. Phase 2 — failover suggestion / auto-swap.
-    maybe_swap(state, &results, active_key.as_deref()).await;
-
-    Ok(())
+    results
 }
 
 /// Read the live credentials file fresh, resolve its account identity, and
@@ -1322,6 +1617,9 @@ async fn poll_one(
             state: UsageState::NeedsLogin,
             rate_limited_until_ms: 0,
             retry_after_secs: 0,
+            nopoll: false,
+            nopoll_until_ms: None,
+            nopoll_reason: None,
         };
     }
 
@@ -1379,6 +1677,9 @@ async fn poll_one(
                 state: UsageState::Fresh,
                 rate_limited_until_ms: 0,
                 retry_after_secs: 0,
+                nopoll: false,
+                nopoll_until_ms: None,
+                nopoll_reason: None,
             }
         }
         Err(UsageFetchError::RateLimited {
@@ -1522,6 +1823,9 @@ fn degraded(
         // The 429 paths set these on the returned row; every other degraded read has none.
         rate_limited_until_ms: 0,
         retry_after_secs: 0,
+        nopoll: false,
+        nopoll_until_ms: None,
+        nopoll_reason: None,
     }
 }
 
@@ -2269,6 +2573,9 @@ mod tests {
             state: UsageState::Fresh,
             rate_limited_until_ms: 1_787_000_415_000,
             retry_after_secs: 415,
+            nopoll: true,
+            nopoll_until_ms: Some(1_787_000_900_000),
+            nopoll_reason: Some("429 storm".into()),
         };
         let s = serde_json::to_string(&u).unwrap();
         assert!(!s.contains("accessToken") && !s.contains("access_token"));
@@ -2346,6 +2653,9 @@ mod tests {
             state: UsageState::Fresh,
             rate_limited_until_ms: 0,
             retry_after_secs: 0,
+            nopoll: false,
+            nopoll_until_ms: None,
+            nopoll_reason: None,
         }
     }
 
@@ -2400,6 +2710,9 @@ mod tests {
             state: st,
             rate_limited_until_ms: 0,
             retry_after_secs: 0,
+            nopoll: false,
+            nopoll_until_ms: None,
+            nopoll_reason: None,
         }
     }
 
@@ -3969,5 +4282,213 @@ mod tests {
         let w: UsageWindow =
             serde_json::from_str(r#"{"utilization":3.0,"resets_at_ms":null}"#).unwrap();
         assert!(w.open);
+    }
+
+    // ---- the operator's no-poll list (operator, 10 Dec 2026) ----------------------------
+
+    fn nopoll_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn np_list(entries: &[(&str, Option<i64>)]) -> NoPollList {
+        let mut l = NoPollList::default();
+        for (name, until) in entries {
+            l.accounts.insert(
+                name.to_string(),
+                NoPollEntry {
+                    until_ms: *until,
+                    reason: "429 storm".into(),
+                    added_at_ms: 1,
+                    added_by: "test".into(),
+                },
+            );
+        }
+        l
+    }
+
+    /// Two INACTIVE accounts with day-long fake tokens (no refresh, no credentials read).
+    async fn state_with_two_inactive(a: &str, b: &str) -> crate::state::AppState {
+        let state = state_with_inactive_account(a).await;
+        let entry = state.usage_vault.lock().await.accounts[a].clone();
+        state.usage_vault.lock().await.accounts.insert(
+            b.to_string(),
+            VaultEntry {
+                account_key: b.to_string(),
+                email: Some(format!("{b}@example.com")),
+                ..entry
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn nopoll_matches_by_email_or_key_and_ignores_expired_entries() {
+        let now = 1_000_000;
+        let l = np_list(&[
+            ("Dev3@Example.com", None),
+            ("uuid-key-7", Some(now + 60_000)),
+            ("old@example.com", Some(now - 1)),
+        ]);
+        // email, case-insensitively
+        assert!(l
+            .matching("uuid-other", Some("dev3@example.com"), now)
+            .is_some());
+        // account_key, exactly
+        assert!(l.matching("uuid-key-7", None, now).is_some());
+        assert!(l
+            .matching("uuid-key-7", Some("x@example.com"), now)
+            .is_some());
+        // an expired entry is absent
+        assert!(l
+            .matching("uuid-old", Some("old@example.com"), now)
+            .is_none());
+        // the key entry runs out at its instant
+        assert!(l.matching("uuid-key-7", None, now + 60_000).is_none());
+        // nobody else
+        assert!(l.matching("uuid-z", Some("z@example.com"), now).is_none());
+        assert!(l.matching("uuid-z", None, now).is_none());
+    }
+
+    #[test]
+    fn nopoll_missing_or_corrupt_file_is_an_empty_list() {
+        let d = nopoll_dir();
+        let missing = d.path().join("usage-nopoll.json");
+        assert_eq!(NoPollList::load_or_warn(&missing), NoPollList::default());
+        let corrupt = d.path().join("corrupt.json");
+        std::fs::write(&corrupt, b"{\"accounts\": {\"a@example.com\": ").unwrap();
+        assert!(NoPollList::load_at(&corrupt).is_err());
+        assert_eq!(NoPollList::load_or_warn(&corrupt), NoPollList::default());
+        let wrong = d.path().join("wrong.json");
+        std::fs::write(&wrong, b"[1,2,3]").unwrap();
+        assert_eq!(NoPollList::load_or_warn(&wrong), NoPollList::default());
+        let empty = d.path().join("empty.json");
+        std::fs::write(&empty, b"  \n").unwrap();
+        assert_eq!(NoPollList::load_at(&empty), Ok(NoPollList::default()));
+    }
+
+    #[test]
+    fn nopoll_add_and_remove_write_atomically_at_0600_and_refuse_a_corrupt_file() {
+        let d = nopoll_dir();
+        let path = d.path().join("usage-nopoll.json");
+        let now = 5_000_000;
+        let e = NoPollEntry {
+            until_ms: Some(now + 600_000),
+            reason: "429".into(),
+            added_at_ms: now,
+            added_by: "xo".into(),
+        };
+        let l = NoPollList::add_at(&path, "a@example.com", e.clone(), now).unwrap();
+        assert_eq!(l.accounts.len(), 1);
+        assert_eq!(NoPollList::load_at(&path).unwrap(), l);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Re-adding under another case replaces, never duplicates; expired entries are pruned.
+        std::fs::write(
+            &path,
+            serde_json::to_string(&np_list(&[
+                ("a@example.com", None),
+                ("gone@example.com", Some(now - 1)),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let l = NoPollList::add_at(&path, "A@Example.com", e.clone(), now).unwrap();
+        assert_eq!(
+            l.accounts.keys().cloned().collect::<Vec<_>>(),
+            vec!["A@Example.com".to_string()]
+        );
+        let (removed, l) = NoPollList::remove_at(&path, &["a@example.com".into()], now).unwrap();
+        assert_eq!(removed, vec!["A@Example.com".to_string()]);
+        assert!(l.accounts.is_empty());
+        assert!(NoPollList::load_at(&path).unwrap().accounts.is_empty());
+        // No temp file is left behind.
+        let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "only usage-nopoll.json remains");
+        // A hand-broken file is never overwritten.
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(NoPollList::add_at(&path, "b@example.com", e, now).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    }
+
+    /// RED before this change: every vaulted account was asked. A listed account (by email)
+    /// gets no request; the unlisted one still does; the listed row is marked.
+    #[tokio::test]
+    async fn a_nopoll_account_gets_no_request_and_the_others_still_do() {
+        let fake = fake_usage_endpoint(FakeReply::Ok).await;
+        let state = state_with_two_inactive("paused", "polled").await;
+        let list = np_list(&[("paused@example.com", None)]);
+        let mut cache = std::collections::HashMap::new();
+        let rows = cycle_rows(&state, None, &list, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 1, "only the unlisted account is asked");
+        let p = rows.iter().find(|u| u.account_key == "paused").unwrap();
+        let q = rows.iter().find(|u| u.account_key == "polled").unwrap();
+        assert!(p.nopoll && p.nopoll_until_ms.is_none());
+        assert_eq!(p.nopoll_reason.as_deref(), Some("429 storm"));
+        assert_eq!(p.state, UsageState::Stale);
+        assert!(!q.nopoll);
+        assert_eq!(q.state, UsageState::Fresh);
+        // By account_key too.
+        let list = np_list(&[("polled", Some(now_millis() + 600_000))]);
+        let rows = cycle_rows(&state, None, &list, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 2, "now only 'paused' (off the list) is asked");
+        let q = rows.iter().find(|u| u.account_key == "polled").unwrap();
+        assert!(q.nopoll && q.nopoll_until_ms.is_some());
+        let p = rows.iter().find(|u| u.account_key == "paused").unwrap();
+        assert!(!p.nopoll && p.state == UsageState::Fresh);
+    }
+
+    /// The ACTIVE account can be paused: no request and no credentials read (a read of the
+    /// real credentials file would follow on the active path). Its last numbers are kept.
+    #[tokio::test]
+    async fn the_active_account_is_skippable_and_keeps_its_last_numbers() {
+        let fake = fake_usage_endpoint(FakeReply::Ok).await;
+        let state = state_with_inactive_account("act").await;
+        let mut last = mk_acct("act", 42.0, 61.0, true, UsageState::Fresh, true);
+        last.updated_at_ms = 1_787_000_000_000;
+        state.usage.store(std::sync::Arc::new(vec![last]));
+        let list = np_list(&[("act@example.com", None)]);
+        let mut cache = std::collections::HashMap::new();
+        let rows = cycle_rows(&state, Some("act"), &list, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 0, "the paused active account is not asked");
+        let u = &rows[0];
+        assert!(u.is_active && u.nopoll);
+        assert_eq!(u.state, UsageState::Stale, "a kept reading is never Fresh");
+        assert_eq!(
+            (u.five_hour.utilization, u.seven_day.utilization),
+            (42.0, 61.0)
+        );
+        assert_eq!(u.updated_at_ms, 1_787_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn an_expired_nopoll_entry_is_polled_again() {
+        let fake = fake_usage_endpoint(FakeReply::Ok).await;
+        let state = state_with_inactive_account("acct").await;
+        let list = np_list(&[("acct@example.com", Some(now_millis() - 1))]);
+        let mut cache = std::collections::HashMap::new();
+        let rows = cycle_rows(&state, None, &list, &mut cache, &fake.url).await;
+        assert_eq!(fake.hits(), 1, "an expired entry is ignored");
+        assert!(!rows[0].nopoll && rows[0].state == UsageState::Fresh);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_corrupt_nopoll_file_skips_nobody() {
+        let fake = fake_usage_endpoint(FakeReply::Ok).await;
+        let d = nopoll_dir();
+        let corrupt = d.path().join("usage-nopoll.json");
+        std::fs::write(&corrupt, b"{\"accounts\": 7}").unwrap();
+        for path in [d.path().join("absent.json"), corrupt] {
+            let state = state_with_two_inactive("a", "b").await;
+            let before = fake.hits();
+            let list = NoPollList::load_or_warn(&path);
+            let mut cache = std::collections::HashMap::new();
+            let rows = cycle_rows(&state, None, &list, &mut cache, &fake.url).await;
+            assert_eq!(fake.hits() - before, 2, "{}: both asked", path.display());
+            assert!(rows.iter().all(|u| !u.nopoll));
+        }
     }
 }
