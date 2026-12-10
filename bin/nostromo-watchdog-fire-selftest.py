@@ -78,6 +78,25 @@ check("G a never-measured account has no age > 30, so is not frozen", not f, lin
 f, line = uv(acct("a", 2.0, True), acct("b", 50.0), acct("c", 50.0))
 check("G2 stale reserves with a fresh ACTIVE account are not frozen", not f, line)
 
+
+def paused(email, age, active=False, until="14:05"):
+    a = acct(email, age, active, state="stale")
+    a.update(nopoll=True, nopoll_until=until)
+    return a
+
+
+# G3 (no-poll list, operator 10 Dec 2026): an account the operator paused ages on purpose.
+f, line = uv(paused("a", 90.0, True), acct("b", 2.0))
+check("G3 a paused (no-poll) ACTIVE account 90 min old is NOT frozen, and is named as paused",
+      not f and "paused (no-poll): a until 14:05" in line, line)
+f, line = uv(paused("a", 90.0, True), paused("b", 60.0, until="removed"))
+check("G3 EVERY account paused is not 'every account frozen'", not f and line.startswith("usage: OK"), line)
+f, line = uv(acct("a", 47.0, True), acct("c", 2.0), paused("b", 90.0))
+check("G3 RED stays RED: an unpaused ACTIVE account 47 min old is still FROZEN beside a paused one",
+      f and "ACTIVE" in line and "a 47.0m" in line and "paused (no-poll): b" in line, line)
+f, line = uv(acct("a", 40.0, True), acct("b", 35.0), paused("c", 90.0))
+check("G3 every UNPAUSED account stale > 30 min is still FROZEN (EVERY)", f and "EVERY" in line, line)
+
 T = "2026-11-03"
 due, dl, rl = m.daily_gate(T, {"last_batch_date": T}, None, {"last_scan_date": T}, None)
 check("H both stamps today -> not due", not due and dl.startswith("daily: not due"), dl)

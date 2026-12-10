@@ -60,6 +60,12 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              interval (13 Oct 05:59: 91 s past). Older than that, the poller stopped
                              after a 429. A back-off is reported (unmeasured, no restart: a restart
                              cannot fix a 429), never budget_pressure.
+    NO-POLL           (operator, 10 Dec 2026) GET /usage `nopoll` true: the account is on the operator's
+                             no-poll list (bin/nostromo-usage-nopoll.py; usage-nopoll.json). The broker
+                             is not polling it on purpose, so it reads "PAUSED (no-poll until HH:MM,
+                             reason)", is left out of stale_accounts (listed in nopoll_accounts), is
+                             never FROZEN for the watchdog or the tick prelude, and is never
+                             budget_pressure by itself. Its last reading is not 5h headroom.
     WEEKLY RUNWAY     (adversary panel wf_8b4b380d-fc0 C8: the HOLD-AT-6 ruling rested on a one-off
                              "~18-23 fleet-hours" figure that nothing ever re-measured; the real burn
                              was 2.5-3x higher.) Every run computes `weekly_runway`: the weekly points
@@ -172,6 +178,11 @@ def _snapshot(usage: dict, now: datetime) -> dict:
             "retry_after_secs": a.get("retry_after_secs") or 0,
             # False when the operator excluded it from auto-failover (excluded_from_auto).
             "auto_enabled": a.get("auto_enabled", True) is not False,
+            # The operator's no-poll list (usage-nopoll.json, 10 Dec 2026): the broker is not
+            # polling this account on purpose; until_ms None = until removed.
+            "nopoll": a.get("nopoll") is True,
+            "nopoll_until_ms": a.get("nopoll_until_ms"),
+            "nopoll_reason": a.get("nopoll_reason"),
         })
     return {"ts": now.isoformat(timespec="seconds"), "source": "broker /usage",
             "autoswap": usage.get("autoswap"), "accounts": accts}
@@ -459,6 +470,16 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
             # usage-429-prelude-display: a live 429 back-off, not a frozen poller or an unmeasured login.
             rec["trend"] = (f"unmeasured: 429 back-off until {rec['rate_limited_until_local']} "
                             f"(Retry-After {rec['retry_after_secs']}s; the broker re-polls itself, no restart)")
+        # The operator's no-poll list: an operator-chosen pause, never stale/FROZEN and never
+        # budget_pressure by itself. Its numbers are the last reading, so it is not 5h headroom
+        # (the broker's failover never picks its Stale row either).
+        rec["nopoll"] = a.get("nopoll") is True
+        rec["nopoll_until_ms"] = a.get("nopoll_until_ms") if rec["nopoll"] else None
+        rec["nopoll_until"] = (_local(rec["nopoll_until_ms"]) if rec["nopoll_until_ms"] else
+                               ("removed" if rec["nopoll"] else None))
+        rec["nopoll_reason"] = a.get("nopoll_reason") if rec["nopoll"] else None
+        if rec["nopoll"]:
+            rec["trend"] = "paused (no-poll) " + _nopoll_words(rec)
         out_accts.append(rec)
 
     active = next((r for r in out_accts if r["active"]), None)
@@ -477,7 +498,8 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                        f"~{active['projected_5h_cap_in_min']} min (at {active['projected_5h_cap_local']}), "
                        f"under the {CAP_SOON_MIN}-min threshold")
     headroom = [r for r in out_accts
-                if _failover_target(r) and not r.get("never_measured") and not r["unusable"] and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
+                if _failover_target(r) and not r.get("never_measured") and not r.get("nopoll")
+                and not r["unusable"] and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
                 and not (r["seven_day_pct"] is not None and r["seven_day_pct"] >= 100)]
     if not headroom:
         reasons.append(f"no account has 5h headroom (every failover-eligible account 5h >= {HEADROOM_5H_MAX:g}% "
@@ -506,12 +528,19 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         "budget_pressure": bool(reasons),
         "reasons": reasons,
         "autoswap": snap.get("autoswap"),
-        "stale_accounts": [r["email"] for r in out_accts if r["stale"]],
+        "stale_accounts": [r["email"] for r in out_accts if r["stale"] and not r["nopoll"]],
         "backoff_accounts": [r["email"] for r in out_accts if r["backoff_429"]],
+        "nopoll_accounts": [r["email"] for r in out_accts if r["nopoll"]],
         "unusable_accounts": [r["email"] for r in out_accts if r["unusable"]],
         "reserve_drain_accounts": [r["email"] for r in out_accts if r.get("reserve_drain")],
         "source": "bin/nostromo-usage.py (measured this run)",
     }
+
+
+def _nopoll_words(r) -> str:
+    """'until 14:05, <reason>' / 'until removed' for a no-poll account."""
+    s = f"until {r.get('nopoll_until') or 'removed'}"
+    return s + (f", {r['nopoll_reason']}" if r.get("nopoll_reason") else "")
 
 
 def backoff_left(r) -> str:
@@ -536,10 +565,14 @@ def _human(res: dict, recorded) -> str:
             flags.append("EXCLUDED from auto-failover (not in runway or headroom)")
         if r.get("reserve_drain"):
             flags.append(f"RESERVE DRAIN +{r['reserve_drain']['rise_pts']:g}/{r['reserve_drain']['over_min']}m while inactive")
-        if r.get("backoff_429"):
+        if r.get("nopoll"):
+            flags.append(f"PAUSED (no-poll {_nopoll_words(r)}; last reading "
+                         + ("never taken" if r["measured_age_min"] is None else f"{r['measured_age_min']:g}m old")
+                         + ")")
+        elif r.get("backoff_429"):
             flags.append(f"429 back-off until {r['rate_limited_until_local']} ({backoff_left(r)}; "
                          f"Retry-After {r['retry_after_secs']}s), no restart")
-        if r["stale"]:
+        if r["stale"] and not r.get("nopoll"):
             flags.append("STALE broker reading " + ("never taken" if r["measured_age_min"] is None
                                                     else f"{r['measured_age_min']:g}m old"))
         h5_txt = (f"{_fmt(r['five_hour_pct'])} (resets {r['five_hour_resets_local']})"
@@ -559,7 +592,8 @@ def _human(res: dict, recorded) -> str:
             line += f" | {SWAP_THRESHOLD_PCT:g}% SWAP in ~{r['projected_swap_in_min']}m"
         if r["projected_5h_cap_local"]:
             line += f" | 5h CAP projected {r['projected_5h_cap_local']} (~{r['projected_5h_cap_in_min']}m)"
-        elif r["trend"] not in ("measured", "no earlier snapshot") and not r.get("backoff_429"):
+        elif (r["trend"] not in ("measured", "no earlier snapshot") and not r.get("backoff_429")
+              and not r.get("nopoll")):
             line += f" | {r['trend']}"
         if flags:
             line += " | " + ", ".join(flags)

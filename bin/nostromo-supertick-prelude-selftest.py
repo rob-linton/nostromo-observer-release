@@ -262,5 +262,22 @@ rc, out = run()
 check("a lane-report file too big to inline is never cut: the XO is told to Read it", "TAIL-ASK" not in out
       and "x" * 1000 not in out and "Read " in out and "lane-reports-big.txt" in out)
 
+# The operator's no-poll list (10 Dec 2026): a paused reserve is not a failover target (the broker's failover never
+# picks its kept, Stale row), and a paused ACTIVE account's numbers are unmeasured for the cap gates.
+import importlib.util  # noqa: E402
+_spec = importlib.util.spec_from_file_location("st_prelude_sut", TOOL)
+_m = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_m)
+_res = {"email": "r@x", "active": False, "five_hour_pct": 5.0, "seven_day_pct": 10.0}
+check("no-poll: an unpaused reserve with headroom is a failover target",
+      _m.failover_target({"accounts": [_res]}) == "r@x")
+check("no-poll: the same reserve paused (no-poll) is not",
+      _m.failover_target({"accounts": [dict(_res, nopoll=True)]}) is None)
+_act = {"email": "a@x", "active": True, "five_hour_pct": 10.0, "seven_day_pct": 10.0, "nopoll": True,
+        "nopoll_until": "14:05"}
+_five, _measured = _m.cap_numbers({"budget_pressure": False, "accounts": [_act]})
+check("no-poll: a paused ACTIVE account defers the cap gates as unmeasured",
+      any("paused (no-poll) until 14:05: unmeasured" in x for x in _five))
+
 print(f"\n{'SELFTEST PASSED' if not FAILS else 'SELFTEST FAILED: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

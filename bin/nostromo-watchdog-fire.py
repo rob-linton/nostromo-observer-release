@@ -20,7 +20,8 @@ Checks, verbatim from .nostromo-review-agent/commands/nostromo-watchdog.md:
   * usage poller (healthz OK only): python3 bin/nostromo-usage.py --json. FROZEN when EVERY account
     with a login (state not needs_login) is stale with measured_age_min > 30, or the ACTIVE account
     alone is; an account whose backoff_429 is true is a 429 back-off (a bounce cannot fix it), so it
-    never counts as frozen.
+    never counts as frozen. An account whose `nopoll` is true is on the operator's no-poll list:
+    reported as "paused (no-poll) until HH:MM", never frozen, and outside the "every account" pool.
   * memwatch: bash bin/nostromo-memwatch.sh (one sample, EVERY fire), unpiped: the full table is
     printed on any non-OK verdict, because LEAK and WATCH rows sort to the top.
   * daily gate: due when memory-promote-state.json last_batch_date or watchdog-logscan-state.json
@@ -78,7 +79,11 @@ def healthz(broker):
 def usage_verdict(u):
     """(frozen: bool, line) from bin/nostromo-usage.py --json output."""
     accts = u.get("accounts") or []
-    logged = [a for a in accts if a.get("state") != "needs_login"]
+    # An account on the operator's no-poll list (nostromo-usage.py `nopoll`, 10 Dec 2026) is an
+    # operator-chosen pause: its reading ages on purpose, so it is never FROZEN and is not part
+    # of the "every account" pool either.
+    paused = [a for a in accts if a.get("nopoll") is True and a.get("state") != "needs_login"]
+    logged = [a for a in accts if a.get("state") != "needs_login" and a.get("nopoll") is not True]
 
     def old(a):
         age = a.get("measured_age_min")
@@ -87,19 +92,22 @@ def usage_verdict(u):
     def who(a):
         return f"{a.get('email') or '?'} {a.get('measured_age_min')}m"
 
+    def pause_who(a):
+        return f"{a.get('email') or '?'} until {a.get('nopoll_until') or 'removed'}"
+
     frozen = [a for a in logged if old(a) and not a.get("backoff_429")]
     backoff = [a for a in logged if old(a) and a.get("backoff_429")]
     active = [a for a in logged if a.get("active")]
     all_old = bool(logged) and all(old(a) for a in logged)
     active_frozen = [a for a in active if old(a) and not a.get("backoff_429")]
+    extra = (f"; 429 back-off, leave: {', '.join(who(a) for a in backoff)}" if backoff else "") \
+        + (f"; paused (no-poll): {', '.join(pause_who(a) for a in paused)}" if paused else "")
     if (all_old and frozen) or active_frozen:
         scope = "EVERY logged-in account" if all_old else "the ACTIVE account"
         return True, (f"usage: FROZEN ({scope} stale > {STALE_FROZEN_MIN} min: "
                       + ", ".join(who(a) for a in (frozen if all_old else active_frozen))
-                      + (f"; 429 back-off, leave: {', '.join(who(a) for a in backoff)}" if backoff else "")
-                      + ")")
+                      + extra + ")")
     ages = [a.get("measured_age_min") for a in logged if a.get("measured_age_min") is not None]
-    extra = f"; 429 back-off, leave: {', '.join(who(a) for a in backoff)}" if backoff else ""
     return False, (f"usage: OK ({len(logged)} logged-in account(s), oldest reading "
                    f"{max(ages) if ages else 'n/a'} min{extra})")
 

@@ -138,9 +138,10 @@ def digest_time(p):
 # ------------------------------------------------------------------ the pure parts (selftested)
 def failover_target(u):
     """A reserve the broker could swap onto: measured, usable, not in a 429 back-off, under the swap threshold
-    on both windows. None = no failover target."""
+    on both windows, not on the operator's no-poll list (its row is a kept, Stale reading). None = no failover target."""
     for a in (u or {}).get("accounts") or []:
-        if a.get("active") or a.get("unusable") or a.get("never_measured") or a.get("backoff_429"):
+        if (a.get("active") or a.get("unusable") or a.get("never_measured") or a.get("backoff_429")
+                or a.get("nopoll") is True):
             continue
         h5, d7 = a.get("five_hour_pct"), a.get("seven_day_pct")
         if h5 is not None and d7 is not None and h5 < HEADROOM_5H and d7 < SWAP_PCT:
@@ -179,7 +180,9 @@ def cap_numbers(u):
     # No swap clause (operator, harness-review 2026-11-22; panel-gate-swap-starvation): an account swap due within
     # 90 min is not a cap, and with hourly swaps it kept Step 5 and the panel off most passes.
     cap, h5 = a.get("projected_5h_cap_in_min"), a.get("five_hour_pct")
-    if a.get("backoff_429"):
+    if a.get("nopoll") is True:
+        out.append(f"active {a.get('email')} paused (no-poll) until {a.get('nopoll_until') or 'removed'}: unmeasured")
+    elif a.get("backoff_429"):
         out.append(f"active {a.get('email')} in a 429 back-off: unmeasured")
     if h5 is not None and h5 >= 80:
         out.append(f"5h {h5:g}% >= 80%")

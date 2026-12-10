@@ -58,6 +58,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/usage", get(usage_get))
         .route("/usage/swap", post(usage_swap))
         .route("/usage/autoswap", post(usage_autoswap))
+        .route(
+            "/usage/nopoll",
+            get(usage_nopoll_get).post(usage_nopoll_add),
+        )
+        .route("/usage/nopoll/:account", delete(usage_nopoll_remove))
         .route("/slots", get(slots_list).put(slots_set))
         .route("/identity", get(identity_get))
         .route("/summary", get(summary_get))
@@ -1923,6 +1928,161 @@ async fn usage_autoswap(
         "persisted": persisted,
         "persist_error": persist_error,
     }))
+}
+
+// ----- /usage/nopoll ------------------------------------------------------
+//
+// The operator's per-account no-poll list (`~/.nostromo-review-term/usage-nopoll.json`, operator
+// 10 Dec 2026): back one account off the usage poller without stopping it for all. The
+// poller re-reads the file every cycle, so these take effect on the next cycle, no restart.
+
+type NoPollResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+fn nopoll_err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (code, Json(json!({ "ok": false, "error": msg.into() })))
+}
+
+fn nopoll_path() -> Result<std::path::PathBuf, (StatusCode, Json<Value>)> {
+    crate::usage::NoPollList::path()
+        .map_err(|e| nopoll_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// The list as JSON, each entry with its expiry state and the account it names (if known).
+async fn nopoll_view(
+    state: &AppState,
+    list: &crate::usage::NoPollList,
+    path: &std::path::Path,
+    error: Option<String>,
+) -> Value {
+    let now = now_millis();
+    let mut rows = Vec::new();
+    for (name, e) in &list.accounts {
+        let known = crate::usage::resolve_known_account(state, name).await;
+        rows.push(json!({
+            "account": name,
+            "account_key": known.as_ref().map(|k| k.0.clone()),
+            "known": known.is_some(),
+            "until_ms": e.until_ms,
+            "in_force": e.in_force(now),
+            "expired": !e.in_force(now),
+            "remaining_ms": e.until_ms.map(|u| (u - now).max(0)),
+            "reason": e.reason,
+            "added_at_ms": e.added_at_ms,
+            "added_by": e.added_by,
+        }));
+    }
+    json!({
+        "ok": error.is_none(),
+        "path": path.display().to_string(),
+        "now_ms": now,
+        "accounts": rows,
+        // A non-null error means the file is unreadable or unparsable: the poller is then
+        // treating the list as EMPTY (polling everyone) until it is fixed or deleted.
+        "error": error,
+    })
+}
+
+async fn usage_nopoll_get(State(state): State<AppState>) -> NoPollResult {
+    let path = nopoll_path()?;
+    let (list, error) = match crate::usage::NoPollList::load_at(&path) {
+        Ok(l) => (l, None),
+        Err(e) => (crate::usage::NoPollList::default(), Some(e)),
+    };
+    Ok(Json(nopoll_view(&state, &list, &path, error).await))
+}
+
+#[derive(Debug, Deserialize)]
+struct NoPollAddBody {
+    account: String,
+    #[serde(default)]
+    minutes: Option<f64>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    by: Option<String>,
+}
+
+async fn usage_nopoll_add(
+    State(state): State<AppState>,
+    Json(body): Json<NoPollAddBody>,
+) -> NoPollResult {
+    let Some((key, email)) = crate::usage::resolve_known_account(&state, &body.account).await
+    else {
+        return Err(nopoll_err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "unknown account {:?}: not an email or account_key in the usage vault",
+                body.account
+            ),
+        ));
+    };
+    let now = now_millis();
+    let until_ms = match body.minutes {
+        None => None,
+        Some(m) if m.is_finite() && m > 0.0 => {
+            Some(now.saturating_add((m * 60_000.0).min(i64::MAX as f64) as i64))
+        }
+        Some(m) => {
+            return Err(nopoll_err(
+                StatusCode::BAD_REQUEST,
+                format!("minutes must be a positive number (got {m}); omit it for until removed"),
+            ))
+        }
+    };
+    let entry = crate::usage::NoPollEntry {
+        until_ms,
+        reason: body.reason.unwrap_or_default(),
+        added_at_ms: now,
+        added_by: body.by.unwrap_or_else(|| "http".into()),
+    };
+    // Listed under the email when the account has one (readable), else its key. The poller
+    // matches either, so a name given as the key is the same account.
+    let name = email.clone().unwrap_or_else(|| key.clone());
+    let path = nopoll_path()?;
+    // Drop any entry naming the same account by its other identifier first.
+    let mut others = vec![key.clone()];
+    if let Some(m) = &email {
+        others.push(m.clone());
+    }
+    others.retain(|n| !n.eq_ignore_ascii_case(&name));
+    if !others.is_empty() {
+        crate::usage::NoPollList::remove_at(&path, &others, now)
+            .map_err(|e| nopoll_err(StatusCode::CONFLICT, e.to_string()))?;
+    }
+    let list = crate::usage::NoPollList::add_at(&path, &name, entry, now)
+        .map_err(|e| nopoll_err(StatusCode::CONFLICT, e.to_string()))?;
+    tracing::info!(
+        account = %name,
+        account_key = %key,
+        until_ms = ?until_ms,
+        "usage no-poll list: account added (takes effect next poll cycle)"
+    );
+    Ok(Json(nopoll_view(&state, &list, &path, None).await))
+}
+
+async fn usage_nopoll_remove(
+    State(state): State<AppState>,
+    Path(account): Path<String>,
+) -> NoPollResult {
+    // Remove the name as given AND, when it resolves to a known account, every name for it.
+    let mut names = vec![account.clone()];
+    if let Some((key, email)) = crate::usage::resolve_known_account(&state, &account).await {
+        names.push(key);
+        names.extend(email);
+    }
+    let path = nopoll_path()?;
+    let (removed, list) = crate::usage::NoPollList::remove_at(&path, &names, now_millis())
+        .map_err(|e| nopoll_err(StatusCode::CONFLICT, e.to_string()))?;
+    if removed.is_empty() {
+        return Err(nopoll_err(
+            StatusCode::NOT_FOUND,
+            format!("{account:?} is not on the no-poll list"),
+        ));
+    }
+    tracing::info!(removed = ?removed, "usage no-poll list: account removed (polled next cycle)");
+    let mut v = nopoll_view(&state, &list, &path, None).await;
+    v["removed"] = json!(removed);
+    Ok(Json(v))
 }
 
 // ----- helpers ------------------------------------------------------------

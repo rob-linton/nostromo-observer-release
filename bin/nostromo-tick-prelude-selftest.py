@@ -199,6 +199,26 @@ r6 = prelude("--only", "usage", env=env)[0]
 check("a never-measured active account in back-off reads '429 back-off', not 'never measured' + PRIORITY ONE",
       "429 back-off until 01:29" in r6.stdout and "never measured" not in r6.stdout.split("reserve")[0]
       and "PRIORITY ONE" not in r6.stdout)
+# The operator's no-poll list (operator 10 Dec 2026): an account paused on purpose ages on purpose. A paused ACTIVE
+# account 90 min old is "usage PAUSED", never FROZEN or PRIORITY ONE, and a paused reserve is not "STALE".
+_np = dict(USAGE, budget_pressure=False, reasons=[],
+           accounts=[dict(USAGE["accounts"][0], measured_age_min=90.0, stale=True, state="stale", nopoll=True,
+                          nopoll_until="14:05", nopoll_reason="429 storm", projected_5h_cap_in_min=None),
+                     dict(USAGE["accounts"][1], measured_age_min=95.0, nopoll=True, nopoll_until="removed")])
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_np!r}))\n")
+r7 = prelude("--only", "usage", env=env)[0]
+check("a paused (no-poll) ACTIVE account prints 'usage PAUSED ... until 14:05, 429 storm', never FROZEN",
+      "usage PAUSED: active a@x" in r7.stdout and "until 14:05, 429 storm" in r7.stdout
+      and "usage poller FROZEN" not in r7.stdout and "PRIORITY ONE" not in r7.stdout)
+check("a paused reserve reads 'paused (no-poll) until removed', not STALE",
+      "b@x paused (no-poll) until removed" in r7.stdout and "STALE" not in r7.stdout)
+# ...while an UNPAUSED active account 47 min old beside a paused reserve is still FROZEN (RED stays RED).
+_np2 = dict(USAGE, accounts=[dict(USAGE["accounts"][0], measured_age_min=47.0),
+                             dict(USAGE["accounts"][1], measured_age_min=95.0, nopoll=True, nopoll_until="removed")])
+(B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_np2!r}))\n")
+r8 = prelude("--only", "usage", env=env)[0]
+check("an unpaused active reading 47 min old is still FROZEN beside a paused reserve",
+      "usage poller FROZEN: active reading 47.0m old" in r8.stdout)
 
 # tick-prelude-reserve-slice-4 (operator 13 Nov: "There are MANY more accounts than four backup accounts"): the
 # reserve list was cut at four with no count, so failover headroom was misreported. Every reserve is printed.

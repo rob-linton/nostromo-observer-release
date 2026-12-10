@@ -15,6 +15,8 @@ Drives `_analyse()` directly with synthetic snapshots (no broker, no trend file)
      11:19 reset and the runway raises budget_pressure (panelwf0139:C8)
   X  an inactive account excluded from auto-failover is not in the runway pool or the 5h
      headroom test; the active account counts even when excluded
+  P  an account on the operator's no-poll list reads PAUSED (no-poll until HH:MM, reason), not
+     STALE, is never budget_pressure by itself, and its kept reading is not 5h headroom
 
     python3 bin/nostromo-usage-selftest.py [path/to/nostromo-usage.py]
 Exit 0 = all pass, 1 = a check failed, 2 = the module could not be loaded.
@@ -326,6 +328,48 @@ resX3 = run(rowsX, snap(NOW, [acctX("x", 98.0, NOW, active=True, auto=False), ac
 check("X GREEN: an excluded account that is ACTIVE still counts (manual ACTIVATE)",
       (resX3.get("weekly_runway") or {}).get("pool_left_pts") == 72.0,
       f"pool={(resX3.get('weekly_runway') or {}).get('pool_left_pts')}")
+
+# P (no-poll list, operator 10 Dec 2026): GET /usage marks an account the operator paused with nopoll /
+# nopoll_until_ms / nopoll_reason. It reads PAUSED, never STALE, is not budget_pressure by itself, and its
+# kept reading is not 5h headroom.
+snP = m._snapshot({"accounts": [{"email": "p", "is_active": True, "state": "stale", "updated_at_ms": MS(NOW - 2 * H),
+                                 "nopoll": True, "nopoll_until_ms": MS(NOW + H), "nopoll_reason": "429 storm"},
+                                {"email": "q"}]}, NOW)
+check("P RED: _snapshot carries nopoll, nopoll_until_ms and nopoll_reason (absent reads not paused)",
+      snP["accounts"][0]["nopoll"] is True and snP["accounts"][0]["nopoll_until_ms"] == MS(NOW + H)
+      and snP["accounts"][0]["nopoll_reason"] == "429 storm" and snP["accounts"][1]["nopoll"] is False,
+      f"snapshot={snP['accounts']}")
+
+
+def acctP(email, active=False, until=MS(NOW + H), reason="429 storm", measured=NOW - 2 * H, h5=10.0):
+    a = acct(email, 40.0, measured, 48, active=active, state="stale")
+    a.update(nopoll=True, nopoll_until_ms=until, nopoll_reason=reason, h5=h5)
+    return a
+
+
+resP = run([], snap(NOW, [acctP("p", active=True), acct("q", 40.0, NOW, 48)]))
+recP = next(r for r in resP["accounts"] if r["email"] == "p")
+hP = m._human(resP, None)
+check("P RED: --json has nopoll / nopoll_until (HH:MM) / nopoll_reason, and nopoll_accounts",
+      recP["nopoll"] is True and recP["nopoll_until"] == m._local(MS(NOW + H)) and recP["nopoll_reason"] == "429 storm"
+      and resP.get("nopoll_accounts") == ["p"], f"rec={ {k: recP.get(k) for k in ('nopoll', 'nopoll_until', 'nopoll_reason')} }")
+check("P RED: the human line says 'PAUSED (no-poll until HH:MM, 429 storm' and not STALE",
+      f"PAUSED (no-poll until {m._local(MS(NOW + H))}, 429 storm" in hP.splitlines()[0]
+      and "STALE" not in hP.splitlines()[0], hP.splitlines()[0])
+check("P GREEN: a paused account is not in stale_accounts and raises no budget_pressure by itself",
+      "p" not in resP["stale_accounts"] and not resP["budget_pressure"], f"stale={resP['stale_accounts']} reasons={resP['reasons']}")
+resP2 = run([], snap(NOW, [acctP("p", active=True, until=None, reason=None)]))
+check("P GREEN: until_ms null reads 'until removed' with no reason",
+      "PAUSED (no-poll until removed;" in m._human(resP2, None) and resP2["accounts"][0]["nopoll_until"] == "removed",
+      m._human(resP2, None).splitlines()[0])
+hot = acct("x", 40.0, NOW, 48, active=True); hot["h5"] = 95.0
+resP3 = run([], snap(NOW, [hot, acctP("p", h5=5.0)]))
+check("P RED: a paused reserve's kept 5% reading is not 5h headroom (the broker's failover cannot pick it)",
+      any("5h headroom" in r for r in resP3["reasons"]), f"reasons={resP3['reasons']}")
+unp = acct("p", 40.0, NOW, 48); unp["h5"] = 5.0
+resP4 = run([], snap(NOW, [hot, unp]))
+check("P GREEN: the same reserve unpaused and fresh is 5h headroom",
+      not any("5h headroom" in r for r in resP4["reasons"]), f"reasons={resP4['reasons']}")
 
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)
