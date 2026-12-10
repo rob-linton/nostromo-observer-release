@@ -126,6 +126,17 @@ check K4 k4 present "DRY would restart the broker"
 run k5 "{\"accounts\":[{\"email\":\"a@x\",\"state\":\"stale\",\"measured_age_min\":45,\"active\":true},{\"email\":\"r@x\",\"state\":\"stale\",\"measured_age_min\":1.1,\"active\":false,\"rate_limited_until_ms\":$(( nowms + 600000 )),\"retry_after_secs\":600}]}"
 check K5 k5 present "DRY would restart the broker"
 
+# N1-N3 (outside-guard-bounced-on-nopoll, 10 Dec 07:30Z): an account on the no-poll list ages by design.
+# N1: the ACTIVE account paused and 32 min old, a reserve fresh: no bounce.
+run n1 '{"accounts":[{"email":"a@x","state":"stale","measured_age_min":32,"active":true,"nopoll":true},{"email":"r@x","state":"fresh","measured_age_min":1.1,"active":false}]}'
+check N1 n1 absent "restart the broker"
+# N2: after a restart the paused active account has no reading at all: not "could not measure".
+run n2 '{"accounts":[{"email":"a@x","state":"stale","measured_age_min":null,"active":true,"nopoll":true},{"email":"r@x","state":"fresh","measured_age_min":1.0,"active":false}]}'
+check N2 n2 absent "could not measure"
+# N3 non-vacuity: a paused reserve does not excuse a frozen, unpaused ACTIVE account.
+run n3 '{"accounts":[{"email":"a@x","state":"stale","measured_age_min":45,"active":true},{"email":"r@x","state":"stale","measured_age_min":90,"active":false,"nopoll":true}]}'
+check N3 n3 present "DRY would restart the broker"
+
 # Controller resume (step 3). A usable active account, a limit-stopped transcript, a controller pane.
 tx() {  # $1 case dir, $2 minutes ago, $3 kind: limit|normal, $4 add a trailing system record (1/0)
   mkdir -p "$F/$1"; ts="$(date -u -d "-$2 min" +%Y-%m-%dT%H:%M:%S.000Z)"
