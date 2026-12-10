@@ -114,7 +114,10 @@ def bo(accts):
         out.append("%s until %s (Retry-After %ss)" % (a.get("email"),
                    datetime.datetime.fromtimestamp(u / 1000).strftime("%H:%M"), a.get("retry_after_secs", "?")))
     return "backoff " + ", ".join(out)
-live = [a for a in d.get("accounts") or [] if a.get("state") != "needs_login"]
+# outside-guard-bounced-on-nopoll (10 Dec 07:30Z): an account on the operator no-poll list is not
+# polled on purpose, so its reading ages by design; it can never show a freeze (as in the watchdog
+# and both preludes). Leave it out, or the guard bounces the broker 30 min into every pause.
+live = [a for a in d.get("accounts") or [] if a.get("state") != "needs_login" and not a.get("nopoll")]
 # An INACTIVE account with no measurement age was never measured by this broker (a borrowed
 # login): it cannot show a freeze, so it is left out rather than blinding the check
 # (panel89b9:C0 - two borrowed logins read "unmeasured" on every run from 11:11 on 2026-09-26).
