@@ -122,6 +122,13 @@ pub struct UsageConfig {
     /// Failover: swap when the active account crosses this utilization percent
     /// on any `swap_windows` window.
     pub swap_threshold_pct: f64,
+    /// Failover, final pre-cap tier (Captain, 11 Dec 2026): once no usable reserve is
+    /// under `swap_threshold_pct`, swap when the active account reaches THIS percent to
+    /// the reserve with the most headroom still under it, so the fleet moves BEFORE the
+    /// active account caps rather than at 100% (default 98). Every account is run to
+    /// `swap_threshold_pct` first; only then are the last points above it used. This
+    /// tier is not held by `swap_cooldown_secs` (see `SwapTier::bypasses_cooldown`).
+    pub swap_final_threshold_pct: f64,
     /// Which windows arm the failover trigger.
     pub swap_windows: Vec<String>,
     /// Minimum seconds between swaps (anti-thrash).
@@ -165,6 +172,7 @@ impl Default for UsageConfig {
             extra_credential_paths: Vec::new(),
             labels: BTreeMap::new(),
             swap_threshold_pct: 90.0,
+            swap_final_threshold_pct: 98.0,
             swap_windows: vec!["five_hour".into(), "seven_day".into()],
             swap_cooldown_secs: 900,
             autoswap_default: false,
@@ -1930,6 +1938,17 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 ///    (100% on either window) with no eligible account below the threshold
 ///    moves to the eligible account with the most headroom on both windows
 ///    that is not itself capped.
+/// 3. **FINAL PRE-CAP tier** (Captain, 11 Dec 2026: "if you switch to an account
+///    at 90%, you need to swap again at 95% first, as often you will hit your cap
+///    before you can change at 99% and everything blocks. Run all the accounts to
+///    95%, before going past 95% and getting the last remaining token usage").
+///    When no eligible account is below `threshold` and the active account is at
+///    or over `final_threshold` (default 98), swap BEFORE the cap to the eligible
+///    account with the most headroom (both windows) that is still below
+///    `final_threshold` and not itself capped. The account left behind is at or
+///    over `final_threshold`, so this tier can never swap back onto it. The 100%
+///    capped relief above stays as the last resort when no reserve is below
+///    `final_threshold`.
 ///
 /// **5-hour headroom outranks weekly headroom** (escalation
 /// tick2252:failover-picked-89pct-account). "Most empty" is the MAX of the 5h
@@ -1951,13 +1970,82 @@ fn max_util_over_windows(u: &AccountUsage, windows: &[String]) -> f64 {
 /// account always wins when one is eligible, and such an account is picked only
 /// as a last resort (see `UsageConfig::prefer_last_emails`). The 5h-headroom
 /// test is the next key, so it orders accounts within each of those two groups.
+#[cfg(test)]
 fn select_swap_target<'a>(
     results: &'a [AccountUsage],
     active_key: &str,
     threshold: f64,
+    final_threshold: f64,
     windows: &[String],
     prefer_last_emails: &[String],
 ) -> Option<&'a AccountUsage> {
+    select_swap(
+        results,
+        active_key,
+        threshold,
+        final_threshold,
+        windows,
+        prefer_last_emails,
+    )
+    .map(|(t, _)| t)
+}
+
+/// Which rule of [`select_swap`] chose the target. It names the swap in the log and
+/// decides whether the anti-thrash cooldown may hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapTier {
+    /// A 0%-weekly account, primed to start its weekly clock.
+    Prime,
+    /// The active account is at/over the threshold (or dead) and a reserve is below it.
+    Relieve,
+    /// No reserve below the threshold; the active account is at/over the final
+    /// pre-cap threshold, and the target is still below it.
+    FinalPreCap,
+    /// No reserve below the threshold and none chosen by the final tier: a dead or
+    /// capped (100%) active login moves to the most-headroom reserve.
+    LastResort,
+}
+
+impl SwapTier {
+    /// The reason logged with the swap. The pre-existing tiers keep their strings.
+    fn why(self) -> &'static str {
+        match self {
+            SwapTier::Prime => "prime 0% weekly",
+            SwapTier::Relieve => "relieve active",
+            SwapTier::FinalPreCap => {
+                "final pre-cap: active at/over the final threshold; no reserve under threshold"
+            }
+            SwapTier::LastResort => "relieve capped active; no reserve under threshold",
+        }
+    }
+
+    /// Whether this swap goes ahead even while the anti-thrash cooldown is running.
+    ///
+    /// Only the final pre-cap tier does. The fleet burns an active account's 5h window
+    /// by about 0.4-0.65 points a minute (see [`FIVE_HOUR_HEADROOM_MARGIN_PCT`]), so the
+    /// 900 s cooldown is 6-10 points: an account swapped onto at 95% can pass 98% and
+    /// cap inside the window, which is the block the Captain described. The tier cannot
+    /// thrash: it fires only from an account at/over the final threshold onto one below
+    /// it, so each bypass uses up one reserve's last band and never swaps back.
+    fn bypasses_cooldown(self) -> bool {
+        matches!(self, SwapTier::FinalPreCap)
+    }
+}
+
+/// Whether the poller may perform a swap of `tier` now, given the anti-thrash cooldown.
+fn swap_allowed_now(tier: SwapTier, last_swap_ms: i64, now_ms: i64, cooldown_secs: i64) -> bool {
+    tier.bypasses_cooldown() || !cooldown_blocks(last_swap_ms, now_ms, cooldown_secs)
+}
+
+/// [`select_swap_target`]'s rules, returning the tier that chose the target as well.
+fn select_swap<'a>(
+    results: &'a [AccountUsage],
+    active_key: &str,
+    threshold: f64,
+    final_threshold: f64,
+    windows: &[String],
+    prefer_last_emails: &[String],
+) -> Option<(&'a AccountUsage, SwapTier)> {
     let eligible = |u: &&AccountUsage| {
         u.account_key != active_key && u.state == UsageState::Fresh && u.auto_enabled
     };
@@ -1984,7 +2072,7 @@ fn select_swap_target<'a>(
                 })
         })
     {
-        return Some(t);
+        return Some((t, SwapTier::Prime));
     }
 
     // 2. Relieve the active account when it is at/over the threshold, OR when its
@@ -2009,8 +2097,8 @@ fn select_swap_target<'a>(
         threshold,
         threshold,
     );
-    if below.is_some() {
-        return below;
+    if let Some(t) = below {
+        return Some((t, SwapTier::Relieve));
     }
     if active_dead {
         // Dead active login and every eligible reserve is at/over the threshold: any
@@ -2023,7 +2111,32 @@ fn select_swap_target<'a>(
             prefer_last_emails,
             100.0,
             threshold,
-        );
+        )
+        .map(|t| (t, SwapTier::LastResort));
+    }
+    if active_util >= final_threshold {
+        // 3. FINAL PRE-CAP tier (Captain, 11 Dec 2026). Every usable reserve is already
+        //    at/over the threshold, so the fleet has run every account to it; now take
+        //    the last points above it, but move BEFORE the active account caps: the
+        //    reserve with the most headroom across both windows that is still below the
+        //    final threshold and not capped on either window.
+        if let Some(t) = results
+            .iter()
+            .filter(|u| eligible(u))
+            .filter(|u| !is_capped(u))
+            .filter(|u| max_util_over_windows(u, windows) < final_threshold)
+            .min_by(|a, b| {
+                is_prefer_last(a, prefer_last_emails)
+                    .cmp(&is_prefer_last(b, prefer_last_emails))
+                    .then_with(|| {
+                        max_util_all_windows(a)
+                            .partial_cmp(&max_util_all_windows(b))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            })
+        {
+            return Some((t, SwapTier::FinalPreCap));
+        }
     }
     if active_capped {
         // CAPPED active login (100% on either window) and every eligible reserve is
@@ -2045,7 +2158,8 @@ fn select_swap_target<'a>(
                             .partial_cmp(&max_util_all_windows(b))
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
-            });
+            })
+            .map(|t| (t, SwapTier::LastResort));
     }
     None
 }
@@ -2160,10 +2274,11 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
         refresh_capable_keys(&vault.accounts)
     };
     let candidates = auto_swap_candidates(results, active_key, &refresh_capable);
-    let Some(target) = select_swap_target(
+    let Some((target, tier)) = select_swap(
         &candidates,
         active_key,
         cfg.swap_threshold_pct,
+        cfg.swap_final_threshold_pct,
         &cfg.swap_windows,
         &cfg.prefer_last_emails,
     ) else {
@@ -2171,24 +2286,25 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
     };
     let target_key = target.account_key.clone();
     let target_label = target.label.clone();
-    let why = if target.seven_day.utilization <= 0.0 {
-        "prime 0% weekly"
-    } else if max_util_over_windows(target, &cfg.swap_windows) >= cfg.swap_threshold_pct {
-        "relieve capped active; no reserve under threshold"
-    } else {
-        "relieve active"
-    };
+    let why = tier.why();
 
     if !state.usage_autoswap.load(Ordering::Relaxed) {
         tracing::info!("manual mode — swap to {} suggested ({})", target_label, why);
         return;
     }
 
-    // Cooldown gate (anti-thrash). Now persisted, so it survives a restart.
+    // Cooldown gate (anti-thrash). Now persisted, so it survives a restart. The final
+    // pre-cap tier is not held by it (see `SwapTier::bypasses_cooldown`).
     let now = now_millis();
     let last = state.usage_last_swap_ms.load(Ordering::Relaxed);
-    if cooldown_blocks(last, now, cfg.swap_cooldown_secs) {
+    if !swap_allowed_now(tier, last, now, cfg.swap_cooldown_secs) {
         return;
+    }
+    if tier.bypasses_cooldown() && cooldown_blocks(last, now, cfg.swap_cooldown_secs) {
+        tracing::info!(
+            "final pre-cap swap to {} goes ahead inside the anti-thrash cooldown",
+            target_label
+        );
     }
     match perform_swap(state, &target_key).await {
         Ok(()) => tracing::info!("auto-swapped active account → {} ({})", target_key, why),
@@ -2749,16 +2865,16 @@ mod tests {
             mk_acct("own", 40.0, 40.0, false, UsageState::Fresh, true),
         ];
         // Unfiltered, the borrowed 0%-weekly account wins (the 09-25 failure).
-        let raw = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let raw = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(raw.account_key, "lent");
         let c = auto_swap_candidates(&results, "active", &rc);
-        let t = select_swap_target(&c, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&c, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "own");
 
         // With only borrowed reserves there is no automatic target at all.
         let only = vec![results[0].clone(), results[1].clone(), results[2].clone()];
         let c2 = auto_swap_candidates(&only, "active", &rc);
-        assert!(select_swap_target(&c2, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&c2, "active", 90.0, 98.0, &w, &[]).is_none());
     }
 
     #[test]
@@ -2772,14 +2888,14 @@ mod tests {
             mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
             mk_acct("unmeasured", 0.0, 0.0, false, UsageState::Stale, true),
         ];
-        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).is_none());
 
         let hot = vec![
             mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
             mk_acct("unmeasured", 0.0, 0.0, false, UsageState::Stale, true),
             mk_acct("measured", 60.0, 60.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&hot, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&hot, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "measured");
     }
 
@@ -2791,7 +2907,7 @@ mod tests {
             mk_acct("errored", 5.0, 0.0, false, UsageState::Error, true),
             mk_acct("ok", 50.0, 50.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "ok");
     }
 
@@ -2808,7 +2924,7 @@ mod tests {
         ];
         // No 0%-weekly account, active over threshold → relieve to the
         // most-empty eligible = "c" (20%), never the NeedsLogin/DISABLED ones.
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "c");
     }
 
@@ -2823,7 +2939,7 @@ mod tests {
             mk_acct("account_beta", 0.0, 60.0, false, UsageState::Fresh, true),
             mk_acct("account_delta", 1.0, 66.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "account_beta");
     }
 
@@ -2835,7 +2951,7 @@ mod tests {
             mk_acct("capped", 100.0, 100.0, false, UsageState::Fresh, true),
             mk_acct("high", 20.0, 93.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "high");
     }
 
@@ -2848,7 +2964,7 @@ mod tests {
             mk_acct("capped", 100.0, 100.0, false, UsageState::Fresh, true),
             mk_acct("off", 1.0, 1.0, false, UsageState::Fresh, false),
         ];
-        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).is_none());
     }
 
     #[test]
@@ -2860,7 +2976,7 @@ mod tests {
             mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
             mk_acct("high", 20.0, 93.0, false, UsageState::Fresh, true),
         ];
-        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).is_none());
     }
 
     #[test]
@@ -2882,7 +2998,7 @@ mod tests {
             limited,
             mk_acct("off", 0.0, 1.0, false, UsageState::Fresh, false),
         ];
-        let t = select_swap_target(&results, "operator2", 90.0, &w, &[])
+        let t = select_swap_target(&results, "operator2", 90.0, 98.0, &w, &[])
             .expect("a capped active account must fail over to the reserve with most headroom");
         assert_eq!(t.account_key, "r91");
     }
@@ -2897,7 +3013,7 @@ mod tests {
             mk_acct("r91", 10.0, 91.0, false, UsageState::Fresh, true),
             mk_acct("r85", 50.0, 85.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "r85");
     }
 
@@ -2912,7 +3028,7 @@ mod tests {
             // Weekly 91 (most headroom on the armed window) but 5h at its cap.
             mk_acct("capped5h", 100.0, 91.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(
             t.account_key, "r92",
             "never onto a reserve capped on a window"
@@ -2929,7 +3045,191 @@ mod tests {
             mk_acct("stale", 0.0, 5.0, false, UsageState::Stale, true),
             mk_acct("off", 0.0, 5.0, false, UsageState::Fresh, false),
         ];
-        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).is_none());
+    }
+
+    // ---- Final pre-cap tier (Captain, 11 Dec 2026) --------------------------------------
+    // "if you switch to an account at 90%, you need to swap again at 95% first, as often
+    // you will hit your cap before you can change at 99% and everything blocks. Run all
+    // the accounts to 95%, before going past 95% and getting the last remaining token
+    // usage". Runtime config: swap_threshold_pct 95, swap_final_threshold_pct 98.
+
+    /// Normal tier, unchanged: at 95 the fleet moves to the most-empty reserve under 95;
+    /// below 95 it stays put, and the final tier never pre-empts a reserve under 95.
+    #[test]
+    fn pre_cap_normal_tier_swaps_at_95_to_the_most_empty_reserve_under_95() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let reserves = |active5h: f64| {
+            vec![
+                mk_acct("active", active5h, 60.0, true, UsageState::Fresh, true),
+                mk_acct("r94", 10.0, 94.0, false, UsageState::Fresh, true),
+                mk_acct("r50", 20.0, 50.0, false, UsageState::Fresh, true),
+                mk_acct("r96", 5.0, 96.0, false, UsageState::Fresh, true),
+            ]
+        };
+        let hot = reserves(95.0);
+        let (t, tier) = select_swap(&hot, "active", 95.0, 98.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "r50");
+        assert_eq!(tier, SwapTier::Relieve);
+        assert!(
+            !tier.bypasses_cooldown(),
+            "the normal tier keeps the cooldown"
+        );
+
+        assert!(select_swap(&reserves(94.9), "active", 95.0, 98.0, &w, &[]).is_none());
+
+        // Active at 98 with a reserve still under 95: the normal tier wins, so every
+        // account is run to 95 before any account is taken past it.
+        let at98 = reserves(98.0);
+        let (t, tier) = select_swap(&at98, "active", 95.0, 98.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "r50");
+        assert_eq!(tier, SwapTier::Relieve);
+    }
+
+    /// Final tier: every usable reserve at/over 95 and the active at 98 → swap before the
+    /// cap to the usable reserve with the most headroom still under 98.
+    #[test]
+    fn pre_cap_final_tier_at_98_takes_the_most_headroom_under_98() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let mut limited = mk_acct("rate_limited", 0.0, 10.0, false, UsageState::Stale, true);
+        limited.rate_limited_until_ms = i64::MAX;
+        let fleet = |active7d: f64| {
+            vec![
+                mk_acct("active", 40.0, active7d, true, UsageState::Fresh, true),
+                mk_acct("r97", 10.0, 97.0, false, UsageState::Fresh, true),
+                mk_acct("r95", 30.0, 95.0, false, UsageState::Fresh, true),
+                mk_acct("r96", 5.0, 96.0, false, UsageState::Fresh, true),
+                // At/over the final threshold: never a final-tier target.
+                mk_acct("r98", 0.0, 98.0, false, UsageState::Fresh, true),
+                mk_acct("r99", 0.0, 99.5, false, UsageState::Fresh, true),
+                // Under 95 weekly but capped on the 5h window: never a target.
+                mk_acct("capped5h", 100.0, 50.0, false, UsageState::Fresh, true),
+                // More headroom than any of the above, but none of them is usable.
+                mk_acct("dead", 0.0, 5.0, false, UsageState::NeedsLogin, true),
+                mk_acct("unmeasured", 0.0, 0.0, false, UsageState::Stale, true),
+                limited.clone(),
+                mk_acct("off", 0.0, 1.0, false, UsageState::Fresh, false),
+            ]
+        };
+        let at98 = fleet(98.0);
+        let (t, tier) = select_swap(&at98, "active", 95.0, 98.0, &w, &[])
+            .expect("the active at 98 must move before it caps");
+        assert_eq!(
+            t.account_key, "r95",
+            "most headroom across both windows under 98"
+        );
+        assert_eq!(tier, SwapTier::FinalPreCap);
+        assert_eq!(
+            select_swap_target(&at98, "active", 95.0, 98.0, &w, &[])
+                .unwrap()
+                .account_key,
+            "r95"
+        );
+
+        // Between 95 and 98 with no reserve under 95: stay put and use the account's
+        // last points (the Captain: run every account to 95, then past it).
+        assert!(select_swap(&fleet(97.9), "active", 95.0, 98.0, &w, &[]).is_none());
+
+        // Never back onto the account it left: once r95 is active and reaches 98, the old
+        // active (at 98) is not a target; the next reserve under 98 is.
+        let mut next = at98.clone();
+        for u in next.iter_mut() {
+            u.is_active = u.account_key == "r95";
+        }
+        next[2].seven_day.utilization = 98.0;
+        let (t, tier) = select_swap(&next, "r95", 95.0, 98.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "r96");
+        assert_eq!(tier, SwapTier::FinalPreCap);
+    }
+
+    /// No reserve under 98: the final tier does nothing, the active runs on, and only the
+    /// 100% capped relief moves it (to the most headroom, never a capped reserve).
+    #[test]
+    fn pre_cap_no_reserve_under_98_waits_for_the_100_pct_capped_rule() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let fleet = |active7d: f64| {
+            vec![
+                mk_acct("active", 40.0, active7d, true, UsageState::Fresh, true),
+                mk_acct("r99", 10.0, 99.0, false, UsageState::Fresh, true),
+                mk_acct("r98", 20.0, 98.5, false, UsageState::Fresh, true),
+                mk_acct("capped", 0.0, 100.0, false, UsageState::Fresh, true),
+            ]
+        };
+        assert!(select_swap(&fleet(98.0), "active", 95.0, 98.0, &w, &[]).is_none());
+        assert!(select_swap(&fleet(99.9), "active", 95.0, 98.0, &w, &[]).is_none());
+
+        let capped = fleet(100.0);
+        let (t, tier) = select_swap(&capped, "active", 95.0, 98.0, &w, &[])
+            .expect("a capped active still fails over (the last resort)");
+        assert_eq!(t.account_key, "r98");
+        assert_eq!(tier, SwapTier::LastResort);
+        assert!(!tier.bypasses_cooldown());
+    }
+
+    /// The 900 s cooldown would hold an account swapped onto at 95 past its cap (6-10
+    /// points per 15 min). The final tier is not held by it; every other tier still is.
+    #[test]
+    fn pre_cap_final_tier_bypasses_the_cooldown_and_no_other_tier_does() {
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let last = 1_000_000_000i64;
+        let inside = last + 5 * 60 * 1000; // 5 min into a 15 min cooldown
+        let after = last + 900 * 1000;
+        assert!(
+            cooldown_blocks(last, inside, 900),
+            "precondition: cooldown running"
+        );
+
+        // Swapped onto "b" at 95% five minutes ago; it is now at 98% and every reserve is
+        // at/over 95 (the old active "a" is at 95.5 after its own last turns).
+        let now_fleet = vec![
+            mk_acct("a", 20.0, 95.5, false, UsageState::Fresh, true),
+            mk_acct("b", 98.0, 70.0, true, UsageState::Fresh, true),
+            mk_acct("c", 10.0, 97.0, false, UsageState::Fresh, true),
+        ];
+        let (t, tier) = select_swap(&now_fleet, "b", 95.0, 98.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "a");
+        assert_eq!(tier, SwapTier::FinalPreCap);
+        assert!(
+            swap_allowed_now(tier, last, inside, 900),
+            "the final pre-cap swap must not wait out the cooldown"
+        );
+
+        for held in [SwapTier::Prime, SwapTier::Relieve, SwapTier::LastResort] {
+            assert!(
+                !swap_allowed_now(held, last, inside, 900),
+                "{held:?} is still held by the cooldown"
+            );
+            assert!(swap_allowed_now(held, last, after, 900));
+        }
+        assert!(swap_allowed_now(SwapTier::FinalPreCap, last, after, 900));
+        assert!(
+            swap_allowed_now(SwapTier::Relieve, 0, inside, 900),
+            "never swapped"
+        );
+    }
+
+    /// An existing config file without the new key still parses, and the tier defaults to
+    /// 98; a file that sets it is honoured.
+    #[test]
+    fn config_without_swap_final_threshold_defaults_to_98() {
+        let old: UsageConfig = serde_json::from_str(
+            r#"{
+                "_comment": "written before the final pre-cap tier existed",
+                "swap_threshold_pct": 95,
+                "swap_windows": ["five_hour", "seven_day"],
+                "swap_cooldown_secs": 900
+            }"#,
+        )
+        .expect("an old config file still parses");
+        assert_eq!(old.swap_threshold_pct, 95.0);
+        assert_eq!(old.swap_final_threshold_pct, 98.0);
+        assert_eq!(UsageConfig::default().swap_final_threshold_pct, 98.0);
+        let empty: UsageConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.swap_final_threshold_pct, 98.0);
+
+        let set: UsageConfig =
+            serde_json::from_str(r#"{"swap_final_threshold_pct": 97.5}"#).unwrap();
+        assert_eq!(set.swap_final_threshold_pct, 97.5);
     }
 
     #[test]
@@ -2940,7 +3240,7 @@ mod tests {
             mk_acct("b", 20.0, 25.0, false, UsageState::Fresh, true),
         ];
         // Active well under threshold and no 0%-weekly account → no swap.
-        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).is_none());
     }
 
     #[test]
@@ -2953,7 +3253,7 @@ mod tests {
             mk_acct("fresh", 5.0, 0.0, false, UsageState::Fresh, true),
             mk_acct("other", 10.0, 10.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "fresh", "0%-weekly account is primed first");
     }
 
@@ -2970,7 +3270,7 @@ mod tests {
             mk_acct("fresh_hi5h", 70.0, 0.0, false, UsageState::Fresh, true),
             mk_acct("fresh_lo5h", 15.0, 0.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "fresh_lo5h");
     }
 
@@ -2986,7 +3286,7 @@ mod tests {
             mk_acct("b", 30.0, 30.0, false, UsageState::Fresh, true),
         ];
         results[1].email = Some("ACCOUNT07@EXAMPLE.COM".into());
-        let t = select_swap_target(&results, "active", 90.0, &w, &prefer).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &prefer).unwrap();
         assert_eq!(
             t.account_key, "b",
             "prefer-last account skipped while another is eligible"
@@ -2998,7 +3298,7 @@ mod tests {
             mk_acct("personal", 5.0, 5.0, false, UsageState::Fresh, true),
         ];
         only[1].email = Some("account07@example.com".into());
-        let t2 = select_swap_target(&only, "active", 90.0, &w, &prefer).unwrap();
+        let t2 = select_swap_target(&only, "active", 90.0, 98.0, &w, &prefer).unwrap();
         assert_eq!(
             t2.account_key, "personal",
             "prefer-last chosen only as a last resort"
@@ -3021,7 +3321,7 @@ mod tests {
                 mk_acct("account_gamma", 0.0, 82.0, false, UsageState::Fresh, true),
                 mk_acct("account_delta", 0.0, 91.0, false, UsageState::Fresh, true),
             ];
-            let t = select_swap_target(&results, "account_org.aus", 90.0, &w, &[]).unwrap();
+            let t = select_swap_target(&results, "account_org.aus", 90.0, 98.0, &w, &[]).unwrap();
             assert_eq!(
                 t.account_key, "account_gamma",
                 "account_beta at {account_beta_5h}% 5h must lose to account_gamma at 0% 5h / 82% weekly"
@@ -3037,7 +3337,7 @@ mod tests {
             mk_acct("near", 76.0, 10.0, false, UsageState::Fresh, true),
             mk_acct("roomy", 10.0, 85.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "roomy");
     }
 
@@ -3051,7 +3351,7 @@ mod tests {
         ];
         // Both have real 5h headroom (< 75): the old most-empty rule stands,
         // max(70,30)=70 beats max(0,85)=85.
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "a");
     }
 
@@ -3082,7 +3382,7 @@ mod tests {
             // Over the threshold on the weekly: still never a target.
             mk_acct("c", 0.0, 95.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&results, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "b");
     }
 
@@ -3115,7 +3415,7 @@ mod tests {
         }
         vault.insert("lent".to_string(), lent);
         let c = auto_swap_candidates(&results, "active", &refresh_capable_keys(&vault));
-        let t = select_swap_target(&c, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&c, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "near");
     }
 
@@ -3126,7 +3426,7 @@ mod tests {
             mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
             mk_acct("fresh_near", 80.0, 0.0, false, UsageState::Fresh, true),
         ];
-        assert!(select_swap_target(&results, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&results, "active", 90.0, 98.0, &w, &[]).is_none());
     }
 
     /// Order of keys: the operator's prefer-last list first, then 5h headroom.
@@ -3140,7 +3440,7 @@ mod tests {
             mk_acct("near", 80.0, 40.0, false, UsageState::Fresh, true),
         ];
         results[1].email = Some("personal@example.com".into());
-        let t = select_swap_target(&results, "active", 90.0, &w, &prefer).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &prefer).unwrap();
         assert_eq!(t.account_key, "near");
     }
 
@@ -3156,7 +3456,7 @@ mod tests {
             mk_acct("b", 50.0, 0.0, false, UsageState::Fresh, true),
         ];
         results[1].email = Some("account07@example.com".into());
-        let t = select_swap_target(&results, "active", 90.0, &w, &prefer).unwrap();
+        let t = select_swap_target(&results, "active", 90.0, 98.0, &w, &prefer).unwrap();
         assert_eq!(
             t.account_key, "b",
             "prefer-last not primed while another 0%-weekly account exists"
@@ -3169,7 +3469,7 @@ mod tests {
             mk_acct("other", 10.0, 10.0, false, UsageState::Fresh, true),
         ];
         only[1].email = Some("account07@example.com".into());
-        let t2 = select_swap_target(&only, "active", 90.0, &w, &prefer).unwrap();
+        let t2 = select_swap_target(&only, "active", 90.0, 98.0, &w, &prefer).unwrap();
         assert_eq!(t2.account_key, "personal");
     }
 
@@ -4010,13 +4310,13 @@ mod tests {
             mk_acct("active", 30.0, 40.0, true, UsageState::Fresh, true),
             u.clone(),
         ];
-        assert!(select_swap_target(&healthy, "active", 90.0, &w, &[]).is_none());
+        assert!(select_swap_target(&healthy, "active", 90.0, 98.0, &w, &[]).is_none());
         let hot = vec![
             mk_acct("active", 95.0, 50.0, true, UsageState::Fresh, true),
             u,
             mk_acct("fresh", 60.0, 60.0, false, UsageState::Fresh, true),
         ];
-        let t = select_swap_target(&hot, "active", 90.0, &w, &[]).unwrap();
+        let t = select_swap_target(&hot, "active", 90.0, 98.0, &w, &[]).unwrap();
         assert_eq!(t.account_key, "fresh");
     }
 
