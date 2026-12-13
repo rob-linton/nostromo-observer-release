@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+if [ "${NOSTROMO_LIVE_OPT_IN:-}" != "1" ]; then
+  printf "%s\n" 'This helper can affect a running system. Review it in an isolated test account before setting NOSTROMO_LIVE_OPT_IN=1.' >&2
+  return 78 2>/dev/null || exit 78
+fi
+
+# nostromo-remote "remote hands" wrapper for `claude` (Option A, Captain GO 13 Dec 2026 17:15).
+# NOSTROMO_REMOTE_WRAPPER_MARKER (a copy of this file is never taken for the real claude)
+#
+# Installed as the symlink ~/.local/bin/claude (see ../install.sh). The NOSTROMO term starts crew
+# as `setsid claude -p --input-format stream-json ...`, and setsid finds this file first on PATH.
+#
+#   * $PWD NOT under a prefix in remote-map.conf  -> exec the real claude with identical argv,
+#     environment and stdin (same pid). Nothing is written to stdout or stderr.
+#   * $PWD under a mapped prefix                  -> exec ssh to the mapped VM. There a small bash
+#     supervisor cds, exports the allowlisted env, reads the token file, starts claude as a new
+#     session leader (setsid) fed through a stdin relay, and reaps claude's process group plus
+#     every process carrying this session's nonce when the ssh session goes away.
+#
+# No secret is ever put on a command line here: the OAuth token is read ON THE VM from a 0600
+# file by the bash builtin `read`. Design: observer repo,
+# reports/orchestrator/observer-multi-fleet-comms-2026-12-13.md. Self-tests: ../test/run-tests.sh.
+
+# ---------------------------------------------------------------- config
+nr_self=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null)
+# The wrapper's own folder (bin/..), so the symlink install finds its config files.
+NR_HOME=${NOSTROMO_REMOTE_HOME:-${nr_self%/bin/*}}
+# The real claude: REAL_CLAUDE=<absolute path> in real-claude.conf, written by install.sh. If that
+# is missing, not executable or this wrapper, the newest executable in
+# ~/.local/share/claude/versions is used. Never ~/.local/bin/claude (that is this wrapper).
+NR_REAL_CONF=$NR_HOME/real-claude.conf
+NR_VERSIONS_DIR=${HOME:-/home/reviewer}/.local/share/claude/versions
+NR_MAP_FILE=${NOSTROMO_REMOTE_MAP:-$NR_HOME/remote-map.conf}
+NR_HOSTS_FILE=${NOSTROMO_REMOTE_HOSTS:-$NR_HOME/hosts.conf}
+NR_LOG_FILE=${NOSTROMO_REMOTE_LOG:-$NR_HOME/wrapper.log}
+NR_SSH_KEY=${NOSTROMO_REMOTE_SSH_KEY:-/home/reviewer/.nostromo-review/unavailable-key}
+# Default token file ON THE VM (override per host in hosts.conf).
+NR_TOKEN_FILE_DEFAULT=/home/reviewer/.config/nostromo-remote/oauth-token
+NR_REMOTE_CLAUDE_DEFAULT=claude
+
+# Environment forwarded to the remote claude, by explicit name only (why: README.md).
+# Never HOME, PATH, USER, SSH_*, DISPLAY/XDG_*, broker URLs or tokens.
+NR_FORWARD_VARS=(
+  NOSTROMO_WORKER_MARKER          # term-injected per-worker ownership marker (reaper, lane identity)
+  NOSTROMO_LANE_STATE_DIR         # lane-state SessionStart hook: where lane notes live
+  OBSERVER_TERM_PANE_ID           # pane identity from the term's env allowlist (env.dart)
+  OBSERVER_TERM_SPAWN_LABEL       # spawn metadata the term sets for a broker-spawned worker
+  OBSERVER_TERM_SPAWN_ROLE
+  OBSERVER_TERM_SPAWN_EFFORT
+  OBSERVER_TERM_SPAWN_MODEL
+  OBSERVER_REPO_ROOT              # harness root (crew --settings hook + cost rules use it)
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW # cost lever set by the term (cost_levers.dart compactEnv)
+  CLAUDE_CODE_EFFORT_LEVEL        # effort / model / output knobs if the operator set them
+  CLAUDE_CODE_MAX_OUTPUT_TOKENS
+  CLAUDE_CODE_SUBAGENT_MODEL
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+  MAX_THINKING_TOKENS
+  DISABLE_AUTOUPDATER
+  ANTHROPIC_MODEL
+  ANTHROPIC_SMALL_FAST_MODEL
+  ANTHROPIC_DEFAULT_OPUS_MODEL
+  ANTHROPIC_DEFAULT_SONNET_MODEL
+  ANTHROPIC_DEFAULT_HAIKU_MODEL
+  GIT_AUTHOR_NAME                 # commit identity, if the term's env carries it
+  GIT_AUTHOR_EMAIL
+  GIT_COMMITTER_NAME
+  GIT_COMMITTER_EMAIL
+  LANG
+  LC_ALL
+  LC_CTYPE
+)
+
+# ---------------------------------------------------------------- helpers
+nr_log() { # one line per start; never argv contents
+  { printf '%(%Y-%m-%dT%H:%M:%S%z)T %s host=%s cwd=%s pid=%s argc=%s\n' -1 "$1" "$2" "$PWD" "$$" "$3" \
+      >>"$NR_LOG_FILE"; } 2>/dev/null
+}
+
+nr_is_real() { # $1 is an executable file that is neither this wrapper nor a copy of it
+  [[ -n $1 && -f $1 && -x $1 ]] || return 1
+  local r sz
+  r=$(readlink -f -- "$1" 2>/dev/null) || return 1
+  [[ -n $r && $r != "$nr_self" ]] || return 1
+  sz=$(stat -L -c %s -- "$r" 2>/dev/null) || return 1
+  if (( sz < 1048576 )) && grep -q NOSTROMO_REMOTE_WRAPPER_MARKER -- "$r" 2>/dev/null; then return 1; fi
+  return 0
+}
+
+nr_resolve_real() {
+  local line c=''
+  if [[ -n ${NOSTROMO_REMOTE_REAL_CLAUDE-} ]] && nr_is_real "$NOSTROMO_REMOTE_REAL_CLAUDE"; then
+    printf '%s' "$NOSTROMO_REMOTE_REAL_CLAUDE"; return 0
+  fi
+  if [[ -r $NR_REAL_CONF ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line == REAL_CLAUDE=* ]] && c=${line#REAL_CLAUDE=}
+    done <"$NR_REAL_CONF"
+    if nr_is_real "$c"; then printf '%s' "$c"; return 0; fi
+  fi
+  # Newest executable version binary (version order: 2.1.346 > 2.1.99).
+  local v best=''
+  while IFS= read -r v; do
+    nr_is_real "$NR_VERSIONS_DIR/$v" && best=$NR_VERSIONS_DIR/$v
+  done < <(ls -1 -- "$NR_VERSIONS_DIR" 2>/dev/null | sort -V)
+  [[ -n $best ]] && { printf '%s' "$best"; return 0; }
+  return 1
+}
+
+# POSIX single-quoting for the outer layer (the VM login shell parses it).
+nr_squote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
+
+# ---------------------------------------------------------------- mapping
+nr_map_prefix='' nr_map_host='' nr_map_rprefix='' nr_map_cwd=''
+nr_find_map() {
+  [[ -r $NR_MAP_FILE ]] || return 1
+  local phys line prefix host rprefix best=-1 p
+  phys=$(pwd -P 2>/dev/null)
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r prefix host rprefix _ <<<"$line"
+    [[ -n $prefix && -n $host ]] || continue
+    [[ $prefix == / ]] || prefix=${prefix%/}
+    for p in "$PWD" "$phys"; do
+      [[ -n $p ]] || continue
+      if [[ $p == "$prefix" || $p == "$prefix"/* || $prefix == / ]]; then
+        if (( ${#prefix} > best )); then
+          best=${#prefix}; nr_map_prefix=$prefix; nr_map_host=$host
+          nr_map_rprefix=${rprefix:-$prefix}; nr_map_cwd=$p
+        fi
+        break
+      fi
+    done
+  done <"$NR_MAP_FILE"
+  (( best >= 0 ))
+}
+
+nr_host_cfg() { # sets nr_token_file, nr_remote_claude for $nr_map_host
+  nr_token_file=$NR_TOKEN_FILE_DEFAULT nr_remote_claude=$NR_REMOTE_CLAUDE_DEFAULT
+  [[ -r $NR_HOSTS_FILE ]] || return 0
+  local line h t c
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r h t c _ <<<"$line"
+    if [[ $h == "$nr_map_host" ]]; then
+      [[ -n $t && $t != - ]] && nr_token_file=$t
+      [[ -n $c ]] && nr_remote_claude=$c
+    fi
+  done <"$NR_HOSTS_FILE"
+}
+
+# ---------------------------------------------------------------- local pass-through
+if ! nr_find_map; then
+  real=$(nr_resolve_real)
+  if [[ -z $real ]]; then
+    printf 'nostromo-remote: no real claude found (%s, %s)\n' "$NR_REAL_CONF" "$NR_VERSIONS_DIR" >&2
+    exit 127
+  fi
+  nr_log local - "$#"
+  # bash (5.x) undoes its own SHLVL bump on exec, so the real claude sees the caller's SHLVL.
+  exec "$real" "$@"
+fi
+
+# ---------------------------------------------------------------- remote
+nr_host_cfg
+suffix=${nr_map_cwd#"$nr_map_prefix"}
+[[ $nr_map_prefix == / ]] && suffix=/${nr_map_cwd#/}
+rcwd=${nr_map_rprefix%/}$suffix
+[[ -n $rcwd ]] || rcwd=/
+
+script="cd -- $(printf '%q' "$rcwd") || { printf 'nostromo-remote: cd failed on %s\\n' \"\$(hostname)\" >&2; exit 97; }"
+script+=$'\nexport PATH="$HOME/.local/bin:/usr/local/bin:$PATH"'
+for v in "${NR_FORWARD_VARS[@]}"; do
+  case $v in *TOKEN|*SECRET*|*PASSWORD*|*API_KEY*) continue ;; esac  # defence in depth
+  if [[ -n ${!v+x} ]]; then
+    script+=$'\n'"export $v=$(printf '%q' "${!v}")"
+  fi
+done
+script+=$'\n'"export NOSTROMO_REMOTE=1 NOSTROMO_REMOTE_ORIGIN=$(printf '%q' "${HOSTNAME:-unknown}")"
+# Token: read on the VM from its own 0600 file with the `read` builtin (no argv anywhere).
+script+=$'\n'"nr_tf=$(printf '%q' "$nr_token_file")"
+script+=$'\n''if [ -r "$nr_tf" ]; then
+  case "$(stat -L -c %a "$nr_tf" 2>/dev/null)" in 600|400) ;; *) echo "nostromo-remote: $nr_tf is not 0600" >&2 ;; esac
+  IFS= read -r CLAUDE_CODE_OAUTH_TOKEN <"$nr_tf" || true
+  [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && export CLAUDE_CODE_OAUTH_TOKEN || unset CLAUDE_CODE_OAUTH_TOKEN
+else
+  unset CLAUDE_CODE_OAUTH_TOKEN
+  echo "nostromo-remote: no token file $nr_tf on $(hostname); claude uses its own login" >&2
+fi
+unset nr_tf'
+qargs=''
+for a in "$@"; do qargs+=" $(printf '%q' "$a")"; done
+script+=$'\n'"nr_cmd=($(printf '%q' "$nr_remote_claude")$qargs)"
+# The supervisor (runs on the VM). claude becomes a session leader (setsid, in place: same pid =
+# pgid = sid). Its stdin comes through a `cat` relay over a private fifo, so stdin EOF is seen
+# without touching the bytes; its stdout is ssh's stdout, untouched. A watchdog reaps when the
+# ssh session goes away: sshd (our parent) gone -> reap now; stdin EOF while sshd lives -> 2 s
+# for claude to exit by itself, then reap. Reap = TERM, 5 s, KILL, aimed at claude's process
+# group AND every process whose environment carries this session's nonce: Claude Code runs each
+# Bash-tool command in its own session (measured 13 Dec), so a group kill alone misses them.
+script+=$'\n''nr_sid=$(od -An -N8 -tx1 /dev/urandom | tr -d " \n")
+nr_sshd=$PPID
+nr_vmlog() {
+  { mkdir -p "$HOME/.cache/nostromo-remote" && printf "%(%Y-%m-%dT%H:%M:%S%z)T %s supervisor=%s pgid=%s nonce=%s cwd=%s\n" -1 "$1" "$$" "${nr_c-}" "$nr_sid" "$PWD" >>"$HOME/.cache/nostromo-remote/watchdog.log"; } 2>/dev/null
+}
+nr_members() { # the claude process group (not zombies) + every process carrying the nonce
+  { ps -eo pid=,pgid=,stat= 2>/dev/null | awk -v g="$nr_c" "\$2 == g && \$3 !~ /^Z/ {print \$1}"
+    grep -alsF "NOSTROMO_REMOTE_SESSION=$nr_sid" /proc/[0-9]*/environ 2>/dev/null | awk -F/ "{print \$3}"
+  } | awk -v s="$$" -v b="$BASHPID" "\$1 != s && \$1 != b && !seen[\$1]++"
+}
+nr_reap() {
+  local m i
+  m=$(nr_members)
+  [ -z "$m" ] && return 0
+  : >"$nr_d/reaping" 2>/dev/null
+  nr_vmlog "reap($1): TERM $(echo $m)"
+  kill -TERM $m 2>/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.5
+    m=$(nr_members)
+    [ -z "$m" ] && { nr_vmlog "reap($1): all gone"; return 0; }
+  done
+  nr_vmlog "reap($1): KILL $(echo $m)"
+  kill -KILL $m 2>/dev/null
+  sleep 0.2
+  m=$(nr_members); [ -n "$m" ] && kill -KILL $m 2>/dev/null
+  return 0
+}
+nr_d=$(mktemp -d /tmp/nostromo-remote.XXXXXX) || { echo "nostromo-remote: mktemp failed" >&2; exit 98; }
+mkfifo -m 600 "$nr_d/in" || { echo "nostromo-remote: mkfifo failed" >&2; rm -rf "$nr_d"; exit 98; }
+NOSTROMO_REMOTE_SESSION=$nr_sid setsid "${nr_cmd[@]}" <"$nr_d/in" &
+nr_c=$!
+{ cat >"$nr_d/in"; : >"$nr_d/eof"; } <&0 2>/dev/null &
+nr_r=$!
+# From here the supervisor has nothing to say: drop its copies of the ssh stdio, so a dead
+# reader can never SIGPIPE it mid-reap and sshd sees EOF once the claude copies close.
+exec 0</dev/null 1>/dev/null 2>/dev/null
+nr_vmlog "start"
+(
+  while sleep 1; do
+    kill -0 "$nr_c" 2>/dev/null || exit 0
+    nr_pp=
+    while read -r k v; do [ "$k" = PPid: ] && { nr_pp=$v; break; }; done </proc/$$/status
+    if [ "$nr_pp" != "$nr_sshd" ]; then nr_reap sshd-gone; exit 0; fi
+    if [ -e "$nr_d/eof" ]; then
+      for i in 1 2 3 4; do sleep 0.5; kill -0 "$nr_c" 2>/dev/null || exit 0; done
+      nr_reap stdin-eof; exit 0
+    fi
+  done
+) </dev/null >/dev/null 2>&1 &
+nr_w=$!
+wait "$nr_c"; nr_rc=$?
+if [ -e "$nr_d/reaping" ]; then wait "$nr_w"; else kill "$nr_w" 2>/dev/null; fi
+nr_reap claude-exited
+for p in $(ps -o pid= --ppid "$nr_r" 2>/dev/null) "$nr_r"; do kill "$p" 2>/dev/null; done
+rm -rf "$nr_d"
+nr_vmlog "exit rc=$nr_rc"
+exit "$nr_rc"'
+
+nr_log remote "$nr_map_host" "$#"
+exec ssh -T -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+  -o IdentitiesOnly=yes -i "$NR_SSH_KEY" "$nr_map_host" "exec bash -c $(nr_squote "$script")"
