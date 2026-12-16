@@ -48,8 +48,61 @@ Install: `tools/nostromo-remote/install.sh` (it copies to `~/.local/nostromo-rem
 - They are stored in SSM at `/nottracked/nostromo-observer/claude-oauth-<name>.txt`, and on the VM as a 0600 file.
 - They are separate grants, so they can be shared across hosts and never log out the fleet box.
 - **Never copy a `.credentials.json` to another host.** Its refresh token is single-use, so two copies log each other out.
-- Usage limits are per account, so spread lanes across accounts.
+- Usage limits are per account. Which account a remote server uses is set by the rule in the next section.
 - A token's account cannot be read from the token (the profile endpoint returns 403 for setup-tokens), so the file labels are trusted.
+
+## Accounts for remote lanes: follow the fleet box (Captain, 16 Dec 2026)
+
+The rule: every remote server runs on the fleet box's ACTIVE Claude account. No account is reserved for a
+remote server and none is taken out of the box's rotation.
+
+Why it needs a rule at all:
+
+- A remote lane reads its token once, when its `claude` starts: the wrapper exports it from the VM's token
+  file. It never notices a later change to that file.
+- The broker's usage poller and failover move only the fleet box's own login. Nothing in the broker
+  watches or swaps a remote server's account.
+- A restarted headless lane starts a fresh conversation, because the term passes no `--resume`. The
+  wrapper's one-shot marker (step 4) makes that restart continue the lane's last conversation instead.
+
+What the XO does, every tick:
+
+1. Compare the box's active account (`python3 bin/nostromo-usage.py`, the ACTIVE row) with the account
+   recorded for each remote server in `reports/orchestrator/remote-vm-accounts.json`.
+2. If they differ (the box has swapped), write the active account's setup-token to each remote server's
+   token file: fetched with `/ssm-secrets`, piped over SSH stdin, written to a temporary file at 0600 and
+   renamed into place. Never on a command line, never printed. Read it back by comparing the file's sha256
+   with the SSM copy's.
+3. Update `remote-vm-accounts.json`: server, account, time written, and each lane's state.
+4. Mark each lane on that server "restart at next idle". The next time the lane is idle between tasks,
+   `touch ~/.local/nostromo-remote/continue-next/<the lane folder's name>` (for example `remote-l13`) and
+   restart it. The wrapper adds `--continue` to that one start and removes the marker, so the lane comes
+   back on the new account with its conversation (`wrapper.log` says `remote+continue`). Check it by asking
+   the lane what it was doing; if it does not know, re-brief it from its branch, its notes and its plan
+   row. Never restart a lane mid-turn or mid-build for this.
+5. Report one line per remote server in the tick: server, account, 7-day percent.
+
+Edges:
+
+- Do not leave running lanes on the old account. The box swaps at about 95 %, so a lane left there will
+  usually hit the limit (the Captain: [private quotation omitted]).
+- A lane that does hit its limit before it idles is an ordinary capped lane: restart it the same way,
+  with the marker (`pane-ops`, Caps).
+- `--continue` picks up the most recent conversation in the lane's folder on the VM. With the marker set
+  and no earlier conversation there, the lane simply starts fresh (measured 16 Dec 2026). Proven the same
+  day on nodec-operator1: a headless start with the marker came back on the same session id and recalled
+  a codeword from the start before it; a start without the marker did not. Self-test:
+  `bash tools/nostromo-remote/test/continue-test.sh`.
+- A token cannot name its own account (the profile endpoint answers 403 for setup-tokens). To learn which
+  account a server's file holds, compare its sha256 with the SSM copies' and print names only. On 16 Dec
+  the recorded label for one server was three days stale.
+- A new remote lane needs a slot: `python3 bin/nostromo-slots.py add <dir>`.
+
+Tried and rejected on 16 Dec 2026, so nobody proposes them again without a new reason:
+
+- A broker and sidebar build that shows each remote lane's account and swaps it automatically (the
+  Captain: "Too complex").
+- One dedicated account per remote server, excluded from the box's rotation (the Captain: [private quotation omitted]).
 
 ## Parity: a remote VM must match the fleet box
 

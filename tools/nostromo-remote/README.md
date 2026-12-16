@@ -153,3 +153,10 @@ own `~/.claude/.credentials.json`, with one warning on stderr. Mode not 0600/040
 - `wrapper.log`: one line per start.
 - `test/run-tests.sh`: self-tests for pass-through, install and resolution, ssh argv and round trip,
   no secrets, signals, the supervisor's reaping and the relay.
+
+## Restarting a lane without losing its conversation
+
+`touch <this folder>/continue-next/<the lane folder's name>` before restarting a remote lane. The wrapper
+adds `--continue` to that one headless start and removes the marker; `wrapper.log` records the start as
+`remote+continue`. Used when a remote server is moved to another Claude account (observer repo,
+`Documentation/harness/remote-hands.md`, "Accounts for remote lanes"). Self-test: `test/continue-test.sh`.
