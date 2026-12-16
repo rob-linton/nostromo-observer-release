@@ -187,6 +187,21 @@ else
   echo "nostromo-remote: no token file $nr_tf on $(hostname); claude uses its own login" >&2
 fi
 unset nr_tf'
+# One-shot "continue" (Captain, 16 Dec 2026). If $NR_HOME/continue-next/<the lane folder's name> exists, this
+# start adds --continue, so the lane picks up its last conversation in that folder on the VM, and the marker
+# is removed. The XO touches the marker before it restarts a lane for an account change. Without it a
+# restarted headless lane starts a fresh conversation. Only a headless start (-p) that names no conversation
+# itself is changed.
+nr_kind=remote
+nr_cont=${NOSTROMO_REMOTE_CONTINUE_DIR:-$NR_HOME/continue-next}/${nr_map_cwd##*/}
+if [[ -e $nr_cont ]]; then
+  nr_has=0 nr_p=0
+  for a in "$@"; do
+    case $a in --continue|-c|--resume|-r|--resume=*|--session-id|--session-id=*) nr_has=1 ;; -p|--print) nr_p=1 ;; esac
+  done
+  if (( nr_p && ! nr_has )); then set -- "$@" --continue; nr_kind=remote+continue; fi
+  rm -f -- "$nr_cont" 2>/dev/null
+fi
 qargs=''
 for a in "$@"; do qargs+=" $(printf '%q' "$a")"; done
 script+=$'\n'"nr_cmd=($(printf '%q' "$nr_remote_claude")$qargs)"
@@ -256,6 +271,6 @@ rm -rf "$nr_d"
 nr_vmlog "exit rc=$nr_rc"
 exit "$nr_rc"'
 
-nr_log remote "$nr_map_host" "$#"
+nr_log "$nr_kind" "$nr_map_host" "$#"
 exec ssh -T -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
   -o IdentitiesOnly=yes -i "$NR_SSH_KEY" "$nr_map_host" "exec bash -c $(nr_squote "$script")"
