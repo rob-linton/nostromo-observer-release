@@ -60,6 +60,14 @@ load_env() {
 
 load_env "$ENV_FILE"
 
+# The broker reads NOSTROMO_CALLSIGN from its process environment, fixed at start (broker/src/identity.rs).
+# Without it ask_operator answers callsign-required and the XO's questions spool and expire (22 Nov 2026: a
+# --restart on a clone with no .env dropped the callsign that had been set by hand two days earlier).
+_cs="${NOSTROMO_CALLSIGN:-}"
+if [ -z "${_cs// /}" ]; then
+  echo "WARNING: NOSTROMO_CALLSIGN is not set (no such line in $ENV_FILE): ask_operator will answer callsign-required and questions to the operator will spool. Add NOSTROMO_CALLSIGN=<SHIP> to $ENV_FILE and restart the broker." >&2
+fi
+
 # --------------------------------------------------------------------------
 # Defaults.
 # --------------------------------------------------------------------------

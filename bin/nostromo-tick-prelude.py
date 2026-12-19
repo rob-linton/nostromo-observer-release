@@ -489,8 +489,11 @@ def summarize(g) -> list:
         m = _json(last["out"])
         if not m:
             return [f"main CI: UNREAD this tick (rc={last['rc']})"]
+        # GitHub's GraphQL budget, read by nostromo-main-ci.py from the GraphQL endpoint itself every tick (never
+        # cached): at zero every gh pr call on the box fails, the build train's signer and merge loop included.
+        budget = [f"  {m['gh_budget_line']}"] if isinstance(m.get("gh_budget_line"), str) else []
         if m.get("error") or not m.get("repos"):
-            return [f"main CI: UNREAD this tick — {m.get('error') or 'no repository read'}; never report main as green"]
+            return [f"main CI: UNREAD this tick — {m.get('error') or 'no repository read'}; never report main as green"] + budget
         # A newest run still in progress is never green; one with a failed job is in `red` already
         # (prelude-main-ci-cache-green-over-failed-nightly).
         ip = m.get("in_progress") or []
@@ -524,7 +527,7 @@ def summarize(g) -> list:
         res += [f"  IN PROGRESS {r.get('repo')} {r.get('name')}{btag(r)} run {r.get('run_id')} {r.get('status')}"
                 + (f" ({r.get('jobs_error')})" if r.get("jobs_error") else "") for r in ip[:4]]
         res += [f"  UNREAD {u}" for u in (m.get("unread") or [])[:4]]
-        return res
+        return res + budget
     if n == "xo":
         return [l for l in last["out"].strip().splitlines() if l.startswith(("xo:", "slack cursors:"))][:2] \
             or [f"xo: CHECK FAILED (rc={last['rc']}): {last['out'].strip()[:160]}"]

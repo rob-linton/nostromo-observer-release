@@ -52,6 +52,15 @@ UNIT_SRC="$REPO/ops/systemd"
 UNIT_DST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 log() { mkdir -p "$STATE_DIR" 2>/dev/null; printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG"; }
+# page <text>: one Slack line to the operator's -ask channel through the broker's slack_send
+# (bin/nostromo-guard-page.py), plus notify-send for a desktop that is still up. Never fatal.
+page() {
+  local pout
+  if [ "$DRY" = 1 ]; then log "page: DRY would page: $1"; return 0; fi
+  notify-send "NOSTROMO" "$1" 2>/dev/null || true
+  if pout="$(timeout 60 python3 "$REPO/bin/nostromo-guard-page.py" "$1" 2>&1)"; then log "page: $pout"
+  else log "page: NOT sent (${pout:-helper failed})"; fi
+}
 
 case "${1:-}" in
   --dry-run) DRY=1 ;;
@@ -420,10 +429,11 @@ esac
 # newest controller decision row (reports/orchestrator/orchestrator-*.jsonl) or floor run
 # (instruments/floor-history.jsonl) is SILENT_MIN or more old, file ONE high escalation per
 # outage (keyed on that newest row's ts), so the gap is on the
-# record for the next tick and the operator surface. This cannot alarm anyone while the whole user
-# session is down: with Linger=no this timer dies with it (the linger + alarm-destination half of
-# K1 is the operator's decision). It covers the controller dying or stopping while the user
-# manager lives (a crash, an OOM kill, a usage stop that never auto-continues).
+# record for the next tick and the operator surface, and page the operator's -ask channel (page()).
+# With Linger=no this timer dies with the user session and nothing here can alarm anyone; noded has
+# Linger=yes since 4 Dec 2026, and on 19 Dec the broker and this timer outlived the desktop. It covers
+# the controller dying or stopping while the user manager lives (a desktop crash that takes the term
+# windows with it, an OOM kill, a usage stop that never auto-continues).
 # outside-guard-ignores-standdown (outside-guard:xo-silent-2026-11-03T15:07:48, filed 16:08 inside the 15:08:20
 # stand-down): an operator or XO /nostromo-standdown stops the loops on purpose, so a silence while the newest
 # loop-events.jsonl row (which /nostromo-standdown and /nostromo-standup append) is a standdown is not an outage
@@ -505,6 +515,7 @@ print(json.dumps({"ts": ts, "pane_id": "ctrl", "label": "ctrl", "severity": "hig
   "id": "outside-guard:xo-silent-" + n,
   "reason": "outage: no controller decision row or floor run for %s min (newest row %s). The controller is dead, stopped or wedged; the fleet is unsupervised until a turn runs. On return, record the gap with its cause from the journal, then close this row." % (os.environ["AGE"], n)}))
 ' >> "$ESC" 2>/dev/null
+      page "NOSTROMO on $(hostname -s): the XO has been silent for $age min (last tick $newest) and the loops are not stood down, so the fleet is unsupervised. If the desktop session died: log in, run ./startup.sh --restart in $REPO, then /nostromo-standup in the XO."
     fi ;;
 esac
 

@@ -103,6 +103,12 @@ import json, re, sys
 F = json.load(open({str(D / 'fake.json')!r}))
 path = sys.argv[2] if len(sys.argv) > 2 else ""
 open({str(CALLS)!r}, "a").write(path + "\\n")
+if path == "graphql":   # the budget read: the fixture file's text and exit code, else an unreadable budget
+    try:
+        b = json.load(open({str(D / 'budget.json')!r}))
+    except OSError:
+        sys.stderr.write("HTTP 502: Bad Gateway"); sys.exit(1)
+    sys.stdout.write(b.get("out", "")); sys.stderr.write(b.get("err", "")); sys.exit(b.get("rc", 0))
 j = re.match(r"repos/([^/]+/[^/]+)/actions/runs/(\\d+)/jobs", path)
 if j:
     jobs = F.get(j.group(1), {{}}).get("jobs", {{}}).get(j.group(2))
@@ -246,6 +252,38 @@ tg = subprocess.run([sys.executable, str(TOOL), "--repos", "o/integ"], capture_o
 check("text view: green is claimed only for the branches a run was read on",
       "all newest runs green on main; no run read on quiet/z (not green)" in tg)
 PLAN.write_text("# plan\n")
+
+# GitHub's GraphQL budget (20 Dec 2026: `gh api rate_limit` read 3,868 of 5,000 left while the GraphQL endpoint read 0,
+# and the build train's signer and merge loop failed for the rest of the window with no alert anywhere).
+def budget(out="", err="", rc=0):
+    (D / "budget.json").write_text(json.dumps({"out": out, "err": err, "rc": rc}))
+    return run("--repos", "o/good", "--branches", "")
+
+
+def rl(rem, used):
+    return json.dumps({"data": {"rateLimit": {"limit": 5000, "remaining": rem, "used": used, "resetAt": "2026-12-19T22:30:54Z"}}})
+
+
+check("with no budget answer the budget reads UNREAD, never a number",
+      "error" in j["gh_budget"] and j["gh_budget_line"].startswith("GitHub GraphQL budget: UNREAD"))
+jb1 = budget(rl(4903, 97))
+check("a healthy budget is one plain line with the figure read from the GraphQL endpoint",
+      jb1["gh_budget"]["remaining"] == 4903 and jb1["gh_budget_line"].startswith("GitHub GraphQL budget: 4903 of 5000 left (resets "))
+check("the budget is read through `gh api graphql`, never `gh api rate_limit`",
+      "graphql" in CALLS.read_text().splitlines() and "rate_limit" not in CALLS.read_text())
+jb2 = budget(rl(512, 4488))
+check("under 800 points left the line says LOW with the figure", jb2["gh_budget_line"].startswith("GITHUB BUDGET LOW: 512 of 5000"))
+jb3 = budget(rl(0, 5004))
+check("at zero the line says EXHAUSTED and names what fails",
+      jb3["gh_budget_line"].startswith("GITHUB BUDGET EXHAUSTED until ") and "signer and merge loop" in jb3["gh_budget_line"])
+jb4 = budget(err="GraphQL: API rate limit already exceeded for user ID 1.", rc=1)
+check("gh's own rate-limit error reads EXHAUSTED, not UNREAD", jb4["gh_budget_line"].startswith("GITHUB BUDGET EXHAUSTED (gh says so)"))
+jb5 = run("--repos", "o/good", "--branches", "", "--max-age-min", "30")
+check("a cached CI result still carries a budget read this run (the budget is never cached)",
+      "cached_age_min" in jb5 and jb5["gh_budget_line"].startswith("GITHUB BUDGET EXHAUSTED (gh says so)")
+      and "gh_budget" not in json.loads((D / "rep" / "main-ci.json").read_text()))
+tb = subprocess.run([sys.executable, str(TOOL), "--repos", "o/good", "--branches", ""], capture_output=True, text=True, env=ENV).stdout
+check("text view: the budget line is printed", "GITHUB BUDGET EXHAUSTED (gh says so)" in tb)
 
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")
