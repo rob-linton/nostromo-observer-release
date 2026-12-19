@@ -107,6 +107,31 @@ check("drops the enqueue of a scheduled fire recorded as command markup",
 check("drops system-reminder, [recovery], empty and out-of-window records",
       not any(("system-reminder" in t) or t.startswith("[recovery]") or t == "" or "too old" in t for t in texts))
 check("per-shape counts are reported", j["shapes"]["queued_attachment"] == 1 and j["shapes"]["slack"] == 2)
+# operator-prompts-misses-optimiser-terminal (20 Dec 2026): the operator also types into a session that runs in
+# another repo (the build-train optimiser); its folder is read only when the instance names that repo.
+check("with no other repo named, only this repo's folder is read", j["project_dirs"] == [str(P)])
+BT = D / "projects" / "-fake-src-build-train"
+BT.mkdir()
+(BT / "o1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in [
+    {"type": "user", "timestamp": N, "turnOrigin": "human", "message": {"role": "user", "content": "remove the hold immediately"}},
+    {"type": "user", "timestamp": N, "turnOrigin": "scheduled", "message": {"role": "user", "content": "/train-scorecard"}},
+    {"type": "user", "timestamp": N, "turnOrigin": "peer", "message": {"role": "user", "content": "XO -> optimiser: note"}}]))
+jo = json.loads(subprocess.run([sys.executable, str(TOOL), "--json"], capture_output=True, text=True,
+                               env=dict(env, NOSTROMO_OPERATOR_SESSION_REPOS="/fake/src/build-train")).stdout)
+to = [m["text"] for m in jo["messages"]]
+check("a human turn typed in a named other repo's session is kept, labelled with that repo",
+      "[typed in build-train] remove the hold immediately" in to and len(jo["project_dirs"]) == 2)
+check("... its scheduled and peer turns are still dropped, and this repo's messages keep no label",
+      not any("train-scorecard" in t or "optimiser: note" in t for t in to) and "STOP DRIFTING and fix the deploy" in to)
+(D / "rep" / "floor-config.json").write_text(json.dumps({"operator_session_repos": ["/fake/src/build-train/"]}))
+jc = json.loads(subprocess.run([sys.executable, str(TOOL), "--json"], capture_output=True, text=True, env=env).stdout)
+check("the instance's floor-config.json names the other repos when the env variable is unset",
+      "[typed in build-train] remove the hold immediately" in [m["text"] for m in jc["messages"]])
+jn = json.loads(subprocess.run([sys.executable, str(TOOL), "--json"], capture_output=True, text=True,
+                               env=dict(env, NOSTROMO_OPERATOR_SESSION_REPOS="")).stdout)
+check("an empty env variable overrides the config: the other folder is not read",
+      not any("remove the hold" in m["text"] for m in jn["messages"]))
+(D / "rep" / "floor-config.json").unlink()
 env2 = dict(env, NOSTROMO_CLAUDE_PROJECTS=str(D / "none"), NOSTROMO_REPORTS_DIR=str(D / "none"))
 r = subprocess.run([sys.executable, str(TOOL)], capture_output=True, text=True, env=env2)
 check("zero messages is VACUOUS and exits 2", r.returncode == 2 and "VACUOUS" in r.stdout)

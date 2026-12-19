@@ -38,8 +38,10 @@ if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
 
 import datetime
 import glob
+import hashlib
 import json
 import os
+import re
 import sys
 import urllib.request
 
@@ -48,6 +50,13 @@ CURSOR = os.path.join(ROOT, "reports/orchestrator/lane-report-cursor.json")
 ACK_DIR = os.path.join(ROOT, "reports/orchestrator/lane-reports")
 MAX_CHARS = 6000
 WINDOW_H = 6
+# Remote hands (Documentation/harness/remote-hands.md): the lane's claude, and so its transcript, is on another
+# machine. Its finished turns are read from the broker's copy of the lane's stream instead.
+SEEN = os.path.join(ROOT, "reports/orchestrator/lane-report-remote-seen.json")   # {cwd: [ids already reported]}
+REMOTE_FIRST_RUN = 3     # a remote lane read for the first time: only its newest 3 finished turns are reported
+REMOTE_SEEN_KEEP = 500
+BROKER = {}              # url, tok and ids ({cwd: pane_id} of the headless worker panes), filled by lanes()
+MARKS = ("\u25b8 assistant: ", "[result] ", "  \u2699 ", "  \u21b3 tool_result", "[init] session=")
 
 
 def lanes():
@@ -57,6 +66,8 @@ def lanes():
     req = urllib.request.Request(broker + "/panes", headers={"Authorization": "Bearer " + tok})
     panes = json.load(urllib.request.urlopen(req, timeout=10))
     panes = panes if isinstance(panes, list) else panes.get("panes", [])
+    BROKER.update(url=broker, tok=tok, ids={p["cwd"]: p.get("pane_id") for p in panes
+                                            if p.get("headless") and p.get("cwd") and p.get("role") != "controller"})
     return sorted({(p.get("label") or "", p["cwd"]) for p in panes
                    if p.get("role") != "controller" and p.get("cwd")})
 
@@ -112,6 +123,68 @@ def reports(cwd, since):
     return [r for r in out if (r[0] or "") > floor]
 
 
+def remote_prefixes():
+    """The working folders whose claude runs on another machine: column one of the wrapper's remote-map.conf
+    (tools/nostromo-remote/bin/claude reads the same file, with the same two overrides)."""
+    home = os.environ.get("NOSTROMO_REMOTE_HOME") or os.path.expanduser("~/.local/nostromo-remote")
+    out = []
+    try:
+        for line in open(os.environ.get("NOSTROMO_REMOTE_MAP") or os.path.join(home, "remote-map.conf")):
+            f = line.split("#", 1)[0].split()
+            if len(f) >= 2:
+                out.append(f[0].rstrip("/") or "/")
+    except OSError:
+        pass
+    return out
+
+
+def is_remote(cwd, prefixes):
+    return any(p == "/" or cwd == p or cwd.startswith(p + "/") for p in prefixes)
+
+
+def parse_screen(text):
+    """[(id, report)] for each FINISHED turn in a headless pane's rendered stream (nostromo-headless
+    render_transcript), oldest first. The report is the last assistant text before the turn's `[result]` line; a
+    turn that ended in ERROR with a message (a usage limit, say) is reported with that message. The id is the result
+    line's running session cost plus a hash of the report: the stream carries no timestamps."""
+    events, kind, buf = [], None, []
+    for ln in text.split("\n") + [MARKS[4]]:
+        m = next((k for k in MARKS if ln.startswith(k)), None)
+        if m is None:
+            if kind:
+                buf.append(ln)
+            continue
+        if kind:
+            events.append((kind, "\n".join(buf).strip()))
+        kind, buf = (("assistant", [ln[len(m):]]) if m == MARKS[0] else ("result", [ln[len(m):]]) if m == MARKS[1]
+                     else (None, []))
+    out, last = [], None
+    for kind, body in events:
+        if kind == "assistant":
+            last = body or last
+            continue
+        m = re.match(r"(ok|ERROR) \$([0-9.]+)(?: \u2014 )?(.*)", body, re.S)
+        err, cost, tail = (m.group(1) == "ERROR", m.group(2), m.group(3).strip()) if m else (False, "?", "")
+        rep = last
+        if err and tail:
+            rep = (last + "\n\n" if last else "") + "[this turn ended in ERROR] " + tail
+        if rep:
+            out.append((f"{cost}:{hashlib.sha1(rep.encode()).hexdigest()[:16]}", rep))
+        last = None
+    return out
+
+
+def remote_reports(cwd):
+    """parse_screen() of the broker's copy of a remote lane's stream (GET /panes/<id>/screen: the NDJSON ring the
+    term ships, about the last 1 MB, wherever the lane's claude runs). Raises when it cannot be read."""
+    pid = (BROKER.get("ids") or {}).get(cwd)
+    if not pid:
+        raise RuntimeError("no headless worker pane for this folder")
+    req = urllib.request.Request(f"{BROKER['url']}/panes/{pid}/screen",
+                                 headers={"Authorization": "Bearer " + BROKER["tok"]})
+    return parse_screen(json.load(urllib.request.urlopen(req, timeout=20)).get("text") or "")
+
+
 def main():
     ack = "--ack" in sys.argv
     every = "--all" in sys.argv
@@ -124,9 +197,40 @@ def main():
         cur = json.load(open(CURSOR))
     except (OSError, ValueError):
         cur = {}
+    try:
+        seen = json.load(open(SEEN))
+    except (OSError, ValueError):
+        seen = {}
+    prefixes = remote_prefixes()
     total = 0
     lines, index = [], []
     for label, cwd in ls:
+        if is_remote(cwd, prefixes):
+            try:
+                rr = remote_reports(cwd)
+            except Exception as e:  # noqa: BLE001
+                total += 1   # counted, so the prelude never prints "none new" over a lane nobody read
+                index.append((label, 1, len(lines) + 2))
+                lines.append(f"\n===== {label} ({cwd}): 1 unread report(s) [remote hands]")
+                lines.append(f"--- COULD-NOT-LOOK: this remote lane's reports were not read from the broker ({e}); "
+                             "read_screen the pane this tick")
+                continue
+            had = set(seen.get(cwd) or [])
+            new = [r for r in rr if every or r[0] not in had]
+            skipped = 0
+            if cwd not in seen and not every and len(new) > REMOTE_FIRST_RUN:
+                skipped, new = len(new) - REMOTE_FIRST_RUN, new[-REMOTE_FIRST_RUN:]
+            index.append((label, len(new), len(lines) + 2))
+            lines.append(f"\n===== {label} ({cwd}): {len(new)} unread report(s) [remote hands: finished turns from the"
+                         " broker's copy of the lane's stream, about the last 1 MB, no timestamps"
+                         + (f"; first read, {skipped} older turn(s) not shown" if skipped else "") + "]")
+            for rid, text in new:
+                total += 1
+                lines.append(f"--- remote turn, session cost ${rid.split(':')[0]}\n    [in reply to] (not in the stream)")
+                lines.append(text[:MAX_CHARS] + ("\n    [... truncated]" if len(text) > MAX_CHARS else ""))
+            if ack:
+                seen[cwd] = (list(seen.get(cwd) or []) + [r[0] for r in rr if r[0] not in had])[-REMOTE_SEEN_KEEP:]
+            continue
         rs = reports(cwd, None if every else cur.get(cwd))
         index.append((label, len(rs), len(lines) + 2))
         lines.append(f"\n===== {label} ({cwd}): {len(rs)} unread report(s)")
@@ -157,10 +261,11 @@ def main():
     for (label, count, _), i in zip(index, hdr):
         print(f"  {label}: {count} report(s), from line {starts[i] + 1}")
     print("cursor advanced for exactly these reports. Read the whole file before acting on them.")
-    tmp = CURSOR + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(cur, fh, indent=1)
-    os.replace(tmp, CURSOR)
+    for path, doc in ((CURSOR, cur), (SEEN, seen)):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(doc, fh, indent=1)
+        os.replace(tmp, path)
     return 0
 
 

@@ -290,6 +290,42 @@ def norm_cursors(raw):
     return out, errs
 
 
+def cursor_bounds():
+    """{cursor file: newest ts the prelude read} for each channel the prelude read from the cursor now on disk.
+    tick-ask-cursor-skips-on-own-post (29 Nov and 16 Dec 2026): a cursor set to the XO's own post, later than the
+    newest message the prelude had read, skipped an operator message posted in between. No bound when the
+    prelude's slack.out is missing, the channel was unread or unseeded, or the cursor moved since the prelude ran."""
+    try:
+        d = json.load(open(R / "tick-prelude" / "slack.out"))
+    except Exception:  # noqa: BLE001
+        return {}
+    out = {}
+    for ch, rec in (d.items() if isinstance(d, dict) else ()):
+        if ch in CURSOR_CHANNELS and isinstance(rec, dict) and rec.get("ok") and rec.get("since"):
+            name = f"slack-{ch}-cursor.json"
+            try:
+                disk = json.load(open(R / name)).get("since_ts")
+            except Exception:  # noqa: BLE001
+                disk = None
+            if str(disk) == str(rec["since"]):
+                out[name] = str(rec.get("latest_ts") or rec["since"])
+    return out
+
+
+def prev_queue():
+    """The newest status block's XO queue line, verbatim, for the prelude to print: the queue is carried from the
+    file, not from the XO's context, which a compaction empties (tick-xo-queue-drops-items-without-close)."""
+    try:
+        with open(STATUS, errors="ignore") as f:
+            blocks = re.split(r"(?m)^## Tick ", f.read(65536))
+    except OSError as e:
+        return f"XO queue: UNREAD ({e})"
+    if len(blocks) < 2:
+        return "XO queue: no status block yet"
+    m = re.search(r"(?m)^\*\*XO queue:\*\*(.*)$", blocks[1])
+    return f"XO queue (block {blocks[1].splitlines()[0].strip()}):" + (m.group(1) if m else " NOT FOUND in that block")
+
+
 def idle_str(secs):
     if not isinstance(secs, (int, float)):
         return "idle ?"
@@ -405,6 +441,7 @@ def main():
                 cur_ts[n] = None
         print(f"slack cursors: ask={cur_ts['ask'] or 'unset (seed to now)'} plan={cur_ts['plan'] or 'unset'} "
               f"inform={cur_ts['inform'] or 'unset (seed to now)'}")
+        print("previous " + prev_queue())
         return 0 if ok else 3
     try:
         doc = json.load(sys.stdin)
@@ -442,6 +479,14 @@ def main():
     for e in cerrs:
         print(f"tick-write: {e}", file=sys.stderr)
     errs += cerrs
+    for name, bound in cursor_bounds().items():
+        try:
+            if name in cursors and float(cursors[name]) > float(bound):
+                print(f"tick-write: {name} {cursors[name]} is later than the newest message the prelude read "
+                      f"({bound}); set to {bound} so nothing posted in between is skipped")
+                cursors[name] = bound
+        except ValueError:
+            errs.append(f"cursors {name}: {cursors[name]!r} is not a Slack ts")
     if errs:
         print("tick-write: INVALID, nothing written:\n  " + "\n  ".join(errs)); return 2
 

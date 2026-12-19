@@ -23,6 +23,7 @@ Steps (grouped; a group runs in order, groups run concurrently):
   slack     GET /slack/raw for the ask, plan and inform channels since their cursors (read-only; cursors never move
             here): the operator's new messages printed in full, the ask poll merged into the corpus
             (slack-corpus-merge.py, not on --diagnose)
+After the steps, with `usage`: one line per remote-hands lane (alive? on the box's ACTIVE account?), from box files only.
 Then one QUIET=yes/no line: tick.md's quiet tick (every lane busy/queued at high confidence or skipped, no
 lane-report item, no operator message, nothing for the operator), short of poll_answers(), an MCP call.
 A lane-report file of at most LANE_INLINE_MAX bytes is printed inline, whole, saving the Read turn.
@@ -242,8 +243,12 @@ def slack_fetch(diagnose):
             if (m.get("author_kind") == "user" and m.get("is_operator") is True and text
                     and not text.startswith(("🛰️", ":satellite:"))):
                 rec["operator"].append({"ts": m.get("ts"), "text": text})
-        if kind == "ask" and not diagnose:
-            got = run_stdin([PY, str(bin_dir() / "slack-corpus-merge.py")], json.dumps(payload), 20)
+        # panel-inform-extractor: the operator also rules in replies on -inform, and the intent check reads only this
+        # corpus. From -inform only the operator messages kept above go in (never the tick's own mirror posts); the
+        # ask payload goes in whole, as before.
+        if not diagnose and (kind == "ask" or (kind == "inform" and rec["operator"])):
+            body = payload if kind == "ask" else {"messages": rec["operator"]}
+            got = run_stdin([PY, str(bin_dir() / "slack-corpus-merge.py")], json.dumps(body), 20)
             rec["corpus"] = (got.strip().splitlines() or ["?"])[-1][:160]
     return out
 
@@ -290,7 +295,11 @@ def quiet_verdict(groups, lines):
                    ("usage poller FROZEN", "usage poller frozen"), ("pressure=True", "usage pressure"),
                    ("\n  failover:", "a failover line"), ("new account(s) lent", "an account lent"),
                    ("disk: ACTION", "disk ACTION"), ("UNFILED", "an unfiled red main run"),
-                   ("floor: DID NOT REPORT", "the floor did not report"), ("xo: NO", "not the XO")):
+                   ("\ntip check RED", "the train tip check is red"),
+                   ("floor: DID NOT REPORT", "the floor did not report"), ("xo: NO", "not the XO"),
+                   (": DOES NOT FOLLOW", "a remote lane off the box's account"), (": DEAD", "a dead remote lane"),
+                   (": UNKNOWN —", "a remote lane's account unknown"),
+                   ("remote lanes: NOT CHECKED", "remote lanes not checked")):
         if pat in "\n" + text:
             why.append(w)
     if why:
@@ -529,7 +538,7 @@ def summarize(g) -> list:
         res += [f"  UNREAD {u}" for u in (m.get("unread") or [])[:4]]
         return res + budget
     if n == "xo":
-        return [l for l in last["out"].strip().splitlines() if l.startswith(("xo:", "slack cursors:"))][:2] \
+        return [l for l in last["out"].strip().splitlines() if l.startswith(("xo:", "slack cursors:", "previous XO queue"))][:3] \
             or [f"xo: CHECK FAILED (rc={last['rc']}): {last['out'].strip()[:160]}"]
     if n == "slack":
         d = _json(last["out"]) or {}
@@ -577,6 +586,152 @@ def _news_line(rs):
             f"({', '.join(str(n.get('id')) for n in news)}) — run /harness-news"]
 
 
+def tip_check_lines():
+    """The build train's own verdict on the branch tips: the last line of the log floor-config.json `tip_check_log`
+    names (sampleproject: /var/tmp/l9-s89/tipcheck/stale.log, written every 10 min), with its age. The main-CI line reads
+    GitHub only and cannot see a tip red (tick-prelude-main-ci-misses-tip-check: main red 17:52Z 14 Dec missed). No
+    key, no line."""
+    try:
+        p = json.loads((reports_dir() / "floor-config.json").read_text()).get("tip_check_log")
+    except (OSError, ValueError, AttributeError):
+        return []
+    if not isinstance(p, str) or not p.strip():
+        return []
+    try:
+        f = pathlib.Path(p.strip())
+        size = f.stat().st_size
+        with open(f, "rb") as fh:
+            fh.seek(max(0, size - 4096))
+            last = fh.read().decode(errors="replace").strip().splitlines()[-1]
+        age = round((time.time() - f.stat().st_mtime) / 60)
+    except (OSError, IndexError):
+        return [f"tip check: UNREAD ({p}) — never report the branch tips as green"]
+    red = " RED " in last
+    return [f"tip check{' RED' if red else ''} (train, written {age}m ago{', NOT BEING WRITTEN' if age > 30 else ''}): {last[:400]}"]
+
+
+REMOTE_TREND_TAIL = 8_000_000   # bytes of usage-trend.jsonl read for the box's account history (about 12 days)
+
+
+def remote_lanes(groups) -> list:
+    """One line per remote-hands lane (Documentation/harness/remote-hands.md): is its process alive, and is it on the
+    box's ACTIVE Claude account? Only from files this box already has, never SSH: the wrapper's remote-map.conf and
+    wrapper.log (each start: time, folder, pid), /proc, usage-trend.jsonl (the account the box was on when the lane
+    started: a lane reads its token once, at start) and the XO's remote-vm-accounts.json (whose token the servers'
+    files hold). FOLLOWS needs both to name the active account; anything unread is UNKNOWN, never FOLLOWS. A ship with
+    no mapped lane prints nothing (remote-token-follow-not-in-prelude, remote-lane-dead-ssh-reads-idle)."""
+    home = pathlib.Path(os.environ.get("NOSTROMO_REMOTE_HOME") or os.path.expanduser("~/.local/nostromo-remote"))
+    try:
+        rows = [ln.split("#", 1)[0].split() for ln in pathlib.Path(
+            os.environ.get("NOSTROMO_REMOTE_MAP") or home / "remote-map.conf").read_text().splitlines()]
+    except OSError:
+        return []
+    lanes = [(f[0].rstrip("/"), f[1]) for f in rows if len(f) >= 2]
+    if not lanes:
+        return []
+    ug = groups.get("usage") or {}
+    u = (_json(ug["results"][-1]["out"]) if ug.get("results") else None) or {}
+    active = u.get("active") if isinstance(u.get("active"), str) else next(
+        (a.get("email") for a in u.get("accounts") or [] if a.get("active")), None)
+    starts = {}   # folder -> (time, pid) of its newest remote start
+    try:
+        for ln in pathlib.Path(os.environ.get("NOSTROMO_REMOTE_LOG") or home / "wrapper.log").read_text(
+                errors="replace").splitlines():
+            m = re.match(r"(\S+) remote\S* host=\S+ cwd=(\S+) pid=(\d+)", ln)
+            if m:
+                starts[m.group(2)] = (m.group(1), int(m.group(3)))
+    except OSError:
+        pass
+    hist = []     # (time, the box's active account), oldest first
+    try:
+        with open(reports_dir() / "usage-trend.jsonl", "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - REMOTE_TREND_TAIL))
+            for ln in fh.read().decode(errors="replace").splitlines()[1 if size > REMOTE_TREND_TAIL else 0:]:
+                try:
+                    r = json.loads(ln)
+                    hist.append((datetime.datetime.fromisoformat(r["ts"]), next(
+                        (a.get("email") for a in r.get("accounts") or [] if a.get("active")), None)))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    except OSError:
+        pass
+    since = None
+    for t, e in reversed(hist):
+        if e != active:
+            break
+        since = t
+    try:
+        rec = json.loads((reports_dir() / "remote-vm-accounts.json").read_text())
+    except (OSError, ValueError):
+        rec = None
+    m = re.search(r"[\w.+-]+@[\w.-]+", str((rec or {}).get("box_active") or ""))
+    rec_email = m.group(0) if m else None
+    panes = None
+    if "snapshot" in groups:
+        try:
+            panes = {p.get("cwd"): p for p in json.loads(
+                (reports_dir() / "tick-prelude" / "snapshot.json").read_text()).get("panes") or []}
+        except (OSError, ValueError, AttributeError):
+            panes = None
+    day = lambda t: t.strftime("%d %b %H:%M")  # noqa: E731
+    out, bad = [], 0
+    for cwd, host in lanes:
+        name, st = cwd.rsplit("/", 1)[-1], starts.get(cwd)
+        if panes is not None and cwd not in panes:
+            out.append(f"  {name} ({host}): no pane on the broker (not running; nothing to follow)")
+            continue
+        if not st:
+            bad += 1
+            out.append(f"  {name} ({host}): UNKNOWN — no remote start in wrapper.log (is it running here? "
+                       "readlink ~/.local/bin/claude)")
+            continue
+        try:
+            t0 = datetime.datetime.fromisoformat(st[0])
+        except ValueError:
+            t0 = None
+        alive = None
+        if os.path.isdir("/proc"):
+            try:
+                alive = os.readlink(f"/proc/{st[1]}/cwd") == cwd
+            except OSError:
+                alive = False
+        at = next((e for t, e in reversed(hist) if t0 and t <= t0), None)
+        head = f"  {name} ({host}) started {day(t0) if t0 else st[0]}"
+        if alive is False:
+            bad += 1
+            hs = ((panes or {}).get(cwd) or {}).get("headless_state")
+            out.append(f"{head}: DEAD — its ssh process (pid {st[1]}) is gone"
+                       + (f" while the pane reads {hs}" if hs else "")
+                       + "; send_input is accepted and never runs. Respawn it now (pane-ops), with "
+                       f"`touch {home}/continue-next/{name}` first")
+        elif not active:
+            bad += 1
+            out.append(f"{head}: UNKNOWN — the box's active account was not measured this tick")
+        elif at is None:
+            bad += 1
+            out.append(f"{head}: UNKNOWN — older than the usage history read; treat as DOES NOT FOLLOW")
+        elif at != active:
+            bad += 1
+            out.append(f"{head}: DOES NOT FOLLOW — it read its token when the box was on {at}")
+        elif rec_email != active:
+            bad += 1
+            out.append(f"{head}: DOES NOT FOLLOW — the record says the server's token file is for "
+                       f"{rec_email or 'an account it does not name by email'}")
+        else:
+            out.append(f"{head}: FOLLOWS {active}")
+    res = [f"remote lanes: {len(lanes)} mapped, {bad} need action · box ACTIVE {active or 'UNMEASURED'}"
+           + (f" since {day(since)}" if since else "")
+           + (f" · server record ({str(rec.get('updated'))[:24]}): {rec_email or str(rec.get('box_active'))[:40]}"
+              if isinstance(rec, dict) else " · server record UNREAD (reports/orchestrator/remote-vm-accounts.json)")] + out
+    if any("DOES NOT FOLLOW" in ln for ln in out):
+        res.append("  DOES NOT FOLLOW → Documentation/harness/remote-hands.md, \"What the XO does, every tick\" steps 2-5: "
+                   "write the active account's token to each server, update the record (box_active = the email), "
+                   "restart each lane at its next idle with the continue-next marker")
+    return res
+
+
 ORDER = ("xo", "plan", "snapshot", "floor", "usage", "tokens", "mainci", "lanes", "slack", "disk", "reap", "guard")
 START = time.time()
 
@@ -610,6 +765,12 @@ def main() -> int:
                 lines += summarize(groups[n])
             except Exception as exc:  # noqa: BLE001
                 lines.append(f"{n}: summary failed ({type(exc).__name__}: {exc}) — read {outdir}/{n}.out")
+    lines += tip_check_lines()
+    if "usage" in groups:
+        try:
+            lines += remote_lanes(groups)
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"remote lanes: NOT CHECKED ({type(exc).__name__}: {exc}) — do remote-hands.md step 1 by hand")
     try:
         lines.append(quiet_verdict(groups, lines))
     except Exception as exc:  # noqa: BLE001

@@ -108,6 +108,9 @@ if path == "graphql":   # the budget read: the fixture file's text and exit code
         b = json.load(open({str(D / 'budget.json')!r}))
     except OSError:
         sys.stderr.write("HTTP 502: Bad Gateway"); sys.exit(1)
+    if b.get("seq"):   # two counters answering in turn: the n-th call gets seq[n % len]
+        k = sum(1 for l in open({str(CALLS)!r}) if l.strip() == "graphql") - 1
+        b = b["seq"][k % len(b["seq"])]
     sys.stdout.write(b.get("out", "")); sys.stderr.write(b.get("err", "")); sys.exit(b.get("rc", 0))
 j = re.match(r"repos/([^/]+/[^/]+)/actions/runs/(\\d+)/jobs", path)
 if j:
@@ -282,6 +285,27 @@ jb5 = run("--repos", "o/good", "--branches", "", "--max-age-min", "30")
 check("a cached CI result still carries a budget read this run (the budget is never cached)",
       "cached_age_min" in jb5 and jb5["gh_budget_line"].startswith("GITHUB BUDGET EXHAUSTED (gh says so)")
       and "gh_budget" not in json.loads((D / "rep" / "main-ci.json").read_text()))
+# Two counters for one account (measured 20 Dec 2026): a single read can land on the full one.
+def rl2(rem, used, at):
+    return {"out": json.dumps({"data": {"rateLimit": {"limit": 5000, "remaining": rem, "used": used, "resetAt": at}}})}
+
+
+(D / "budget.json").write_text(json.dumps({"seq": [rl2(4570, 430, "2026-12-19T23:30:56Z"), rl2(4569, 431, "2026-12-19T23:30:56Z"),
+                                                    rl2(120, 4880, "2026-12-19T23:02:00Z")]}))
+jb6 = run("--repos", "o/good", "--branches", "")
+check("with two counters the budget is the LOWEST one, found although the first reads landed on the full one",
+      jb6["gh_budget"]["remaining"] == 120 and jb6["gh_budget_line"].startswith("GITHUB BUDGET LOW: 120 of 5000")
+      and len(jb6["gh_budget"]["counters"]) == 2)
+(D / "budget.json").write_text(json.dumps({"seq": [rl2(4570, 430, "2026-12-19T23:30:56Z"),
+                                                    {"err": "GraphQL: API rate limit already exceeded for user ID 1.", "rc": 1}]}))
+jb7 = run("--repos", "o/good", "--branches", "")
+check("a rate-limit refusal on any read is EXHAUSTED even when another read was healthy",
+      jb7["gh_budget_line"].startswith("GITHUB BUDGET EXHAUSTED (gh says so)"))
+(D / "budget.json").write_text(json.dumps({"seq": [rl2(4570, 430, "2026-12-19T23:30:56Z"), rl2(3670, 1330, "2026-12-19T23:02:00Z")]}))
+jb8 = run("--repos", "o/good", "--branches", "")
+check("two healthy counters: the line gives the lowest and says there is another",
+      jb8["gh_budget_line"].startswith("GitHub GraphQL budget: 3670 of 5000 left") and "lowest of 2 counters, the other has 4570" in jb8["gh_budget_line"])
+budget(err="GraphQL: API rate limit already exceeded for user ID 1.", rc=1)
 tb = subprocess.run([sys.executable, str(TOOL), "--repos", "o/good", "--branches", ""], capture_output=True, text=True, env=ENV).stdout
 check("text view: the budget line is printed", "GITHUB BUDGET EXHAUSTED (gh says so)" in tb)
 

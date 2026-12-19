@@ -5,7 +5,9 @@ Moved out of /super-tick Step 1b.1 (harness v3) so the extractor is a tested scr
 lines of Python the loop re-reads every hour, and so its project dir comes from THIS repo's path
 instead of a hardcoded ~/src/nostromo-observer.
 
-The operator types into the CONTROLLER session and into Slack -ask. A prompt typed while the
+The operator types into the CONTROLLER session, into other sessions in this repo's folder (the observer), into
+sessions in the repos floor-config.json `operator_session_repos` names (the build-train optimiser: those
+messages are prefixed "[typed in <repo>]"), and into Slack. A prompt typed while the
 controller is mid-turn is QUEUED and written as three records (a `queue-operation` enqueue with
 `content`, an `attachment` whose origin.kind=="human" carries `prompt`, and a user record whose text
 is EMPTY), so reading `type=="user"` alone misses exactly the corrective messages typed over a busy
@@ -23,7 +25,8 @@ Usage:  nostromo-operator-prompts.py [--hours 72] [--json]
 Output: OPERATOR_MSGS=<n>  (and per-shape counts), then one "[ts] text" block per message.
 NON-VACUITY: 0 messages is reported as VACUOUS, never as "no drift", and exits 2.
 Env:    NOSTROMO_CLAUDE_PROJECTS (default ~/.nostromo-review-agent/projects), NOSTROMO_OBSERVER_REPO (default this repo),
-        NOSTROMO_REPORTS_DIR (for slack-ask-corpus.jsonl).
+        NOSTROMO_REPORTS_DIR (for slack-ask-corpus.jsonl and floor-config.json),
+        NOSTROMO_OPERATOR_SESSION_REPOS (other repos whose sessions the operator types into; overrides the config).
 """
 import os as _nostromo_os
 if _nostromo_os.environ.get("NOSTROMO_LIVE_OPT_IN") != "1":
@@ -79,10 +82,29 @@ def extract(hours: float = 72.0) -> dict:
     pdir = os.path.join(projects, repo.replace("/", "-"))
     reports = os.environ.get("NOSTROMO_REPORTS_DIR") or os.path.join(repo, "reports", "orchestrator")
     cut = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).isoformat()
-    seen, nonhuman, certain = {}, set(), {}
+    # operator-prompts-misses-optimiser-terminal (20 Dec 2026: an order typed at the build-train optimiser reached
+    # the XO only second-hand): the operator also types into sessions that run in other repos, kept in another
+    # project folder. The instance names those repos in floor-config.json `operator_session_repos` (the env
+    # variable wins, os.pathsep-separated); their messages carry the repo's name. Never every folder: a crew
+    # folder holds the XO's own injections, which carry no turnOrigin and would count as the operator's words.
+    extra = os.environ.get("NOSTROMO_OPERATOR_SESSION_REPOS")
+    if extra is None:
+        try:
+            with open(os.path.join(reports, "floor-config.json")) as fh:
+                extra = json.load(fh).get("operator_session_repos") or []
+        except Exception:  # noqa: BLE001
+            extra = []
+    else:
+        extra = extra.split(os.pathsep)
+    label = {pdir: ""}
+    for x in extra if isinstance(extra, list) else []:
+        x = str(x).strip().rstrip("/")
+        if x:
+            label.setdefault(os.path.join(projects, x.replace("/", "-")), f"[typed in {os.path.basename(x)}] ")
+    seen, nonhuman, certain, src = {}, set(), {}, {}
     shapes = {"user": 0, "queued_attachment": 0, "queue_operation": 0, "slack": 0, "slash": 0, "answer": 0}
     errors = []
-    files = glob.glob(os.path.join(pdir, "*.jsonl"))
+    files = [f for d in label for f in glob.glob(os.path.join(d, "*.jsonl"))]
     for f in files:                      # ALL files: a queued prompt may live in an older session
         try:
             fh = open(f, errors="ignore")
@@ -108,6 +130,7 @@ def extract(hours: float = 72.0) -> dict:
                         t = f"[answer] {str(q).strip()[:300]} -> {ans}" + (f" (notes: {n})" if n else "")
                         shapes["answer"] += 1
                         certain.setdefault(t, []).append(ts)
+                        src.setdefault(t, label[os.path.dirname(f)])
                     continue
                 if typ == "attachment":
                     a = r.get("attachment") or {}
@@ -153,6 +176,7 @@ def extract(hours: float = 72.0) -> dict:
                 if typ == "user" and r.get("turnOrigin") == "human":
                     certain.setdefault(t, []).append(ts)
                 seen.setdefault(t, []).append(ts)
+                src.setdefault(t, label[os.path.dirname(f)])
     corpus = os.path.join(reports, "slack-ask-corpus.jsonl")
     try:
         if os.path.exists(corpus):
@@ -176,9 +200,10 @@ def extract(hours: float = 72.0) -> dict:
     for t in set(seen) | set(certain):
         # an enqueue of the XO's own scheduled prompt is not the operator; an explicit human turn always is
         stamps = ([] if t in nonhuman else seen.get(t, [])) + certain.get(t, [])
-        msgs += [(ts, t) for ts in _fold(stamps)]
+        msgs += [(ts, src.get(t, "") + t) for ts in _fold(stamps)]
     msgs.sort()
-    return {"count": len(msgs), "hours": hours, "project_dir": pdir, "files": len(files), "shapes": shapes,
+    return {"count": len(msgs), "hours": hours, "project_dir": pdir, "project_dirs": list(label), "files": len(files),
+            "shapes": shapes,
             "errors": errors, "messages": [{"ts": ts, "text": t} for ts, t in msgs]}
 
 

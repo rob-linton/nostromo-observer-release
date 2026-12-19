@@ -782,6 +782,54 @@ check("MQ9: pane rows carry the queue: n2's suggestion names its running entry, 
       "build train: 0 pending, 1 running" in ((n10.get("n2") or {}).get("suggested") or {}).get("why", "")
       and ((n10.get("n5") or {}).get("train") or {}).get("evicted", [{}])[0].get("pr") == 23)
 
+# The v3 train (tick-has-no-train-facts, 20 Dec): its rows live in <build_train_dir>/state.db, which the spool reader
+# could not read, so the block was off and 12 of 14 lanes sat idle "waiting on rows" with nothing to check that against.
+import sqlite3
+import time
+N3 = int(time.time())
+V3 = [["l4mr17808-8ce4f838-n", "queued", N3 - 600, None, None], ["l4eq17785-7f27b9f9-3", "running", N3 - 1800, N3 - 1500, None],
+      ["l12t17805-0afeaabb-4", "running", N3 - 2400, N3 - 2400, None], ["l2b58s17801-cfd0eb92-u", "ended", N3 - 6400, N3 - 6360, N3 - 6300],
+      ["cover17488g1281-2c39d625-u", "running", N3 - 60, N3 - 60, None]]
+R11 = D / "rep11"
+R11.mkdir()
+(R11 / "floor-config.json").write_text(json.dumps({"train_lane_labels": {"4": "sampleproject4", "2": "sampleproject2"}}))
+fx11 = D / "fx11.json"
+fx11.write_text(json.dumps({"panes": [pane("q4", "sampleproject4", "/src/q4", headless_state="idle", idle_for_secs=900),
+                                      pane("q2", "sampleproject2", "/src/q2", headless_state="idle", idle_for_secs=1500),
+                                      pane("q12", "remote-l12", "/src/q12")],
+                            "slots": [], "train": {"dir": "/x/train-v3", "v3": V3}}))
+E11 = dict(ENV, NOSTROMO_REPORTS_DIR=str(R11))
+j11v = json.loads(subprocess.run([sys.executable, str(TOOL), "--json", "--from-json", str(fx11), "--no-state-write"],
+                                 capture_output=True, text=True, env=E11).stdout)
+l11 = (j11v.get("train") or {}).get("lanes") or {}
+b11 = {p["label"]: p["suggested"] for p in j11v["panes"]}
+check("V3: rows are counted per lane from the tag (config map, else a label ending l<N>); cover rows carry no lane",
+      j11v["train"].get("format") == "v3" and set(l11) == {"sampleproject4", "sampleproject2", "remote-l12"}
+      and (l11["sampleproject4"]["pending"], l11["sampleproject4"]["running"], l11["sampleproject4"]["newest_start_min"]) == (1, 1, 25)
+      and (l11["sampleproject2"]["pending"], l11["sampleproject2"]["running"], l11["sampleproject2"]["last_end_min"]) == (0, 0, 105))
+check("V3: an ended turn with rows running stays idle_prompt and is told to take its next step, never queued_on_lock",
+      b11["sampleproject4"]["category"] == "idle_prompt" and "1 running, 1 queued" in b11["sampleproject4"]["why"]
+      and "give it its next plan step now" in b11["sampleproject4"]["why"])
+check("V3: an ended turn whose rows all ended is told there is no row left to wait for",
+      b11["sampleproject2"]["category"] == "idle_prompt" and "no row left to wait for" in b11["sampleproject2"]["why"])
+check("V3: a moving turn with rows running keeps busy_progressing/high (no downgrade) and carries the fact",
+      (b11["remote-l12"]["category"], b11["remote-l12"]["confidence"]) == ("busy_progressing", "high")
+      and "own train rows: 1 running" in b11["remote-l12"]["why"])
+TD3 = D / "train-v3"
+TD3.mkdir()
+con3 = sqlite3.connect(TD3 / "state.db")
+con3.execute("PRAGMA journal_mode=WAL")
+con3.execute("CREATE TABLE rows (tag TEXT PRIMARY KEY, state TEXT, queued_at INTEGER, started_at INTEGER, ended_at INTEGER)")
+con3.executemany("INSERT INTO rows VALUES (?,?,?,?,?)", V3 + [["l3old-x-1", "ended", N3 - 90000, N3 - 90000, N3 - 80000]])
+con3.commit()                    # left open: a live writer with its -wal present, as on the box
+(R11 / "floor-config.json").write_text(json.dumps({"build_train_dir": str(TD3)}))
+L11 = dict(E11, OBSERVER_TERM_BROKER_URL="http://127.0.0.1:9", NOSTROMO_REVIEW_OBSERVER_TERM_DIR=str(D))
+L11.pop("NOSTROMO_BUILD_TRAIN_DIR", None)
+t11 = live8(L11)
+check("V3: a build_train_dir holding state.db is read live (format v3; rows that ended over 6 h ago are left out)",
+      t11.get("format") == "v3" and set(t11.get("lanes") or {}) == {"L4", "L2", "L12"})
+con3.close()
+
 print()
 if FAILS:
     print(f"SELFTEST FAILED: {len(FAILS)} case(s)")

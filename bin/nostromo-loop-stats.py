@@ -314,7 +314,11 @@ def pane_name(r):
 def categories(rows):
     cats = collections.Counter(r.get("category") or "?" for _, r in rows)
     noop = sum(1 for _, r in rows if (r.get("action") or "none") == "none")
-    return {"mix": dict(cats.most_common()), "noop_share": round(noop / len(rows), 2) if rows else None}
+    # Ended headless turns left with no action (done apart): idle capacity the mix alone hid (loopstats-relabel-blind).
+    idle = sum(1 for _, r in rows if r.get("headless_state") == "idle" and (r.get("action") or "none") == "none"
+               and r.get("category") != "done")
+    return {"mix": dict(cats.most_common()), "noop_share": round(noop / len(rows), 2) if rows else None,
+            "idle_no_action": idle}
 
 
 def repeated_nudges(rows):
@@ -738,7 +742,8 @@ def render(doc):
                  f"{c['stood_down_minutes']}m left out of the dead total")
         L += [f"  stood_down {d['from']} -> {d['to']} ({d['minutes']}m, {d['stood_down_minutes']}m stood down)"
               for d in c["stood_down_windows"][:4]]
-    L.append(f"categories: {', '.join(f'{k} {v}' for k, v in cat['mix'].items()) or 'none'} · no-op share {na(cat['noop_share'])}")
+    L.append(f"categories: {', '.join(f'{k} {v}' for k, v in cat['mix'].items()) or 'none'} · no-op share {na(cat['noop_share'])}"
+             f" · ended turns left with no action {cat.get('idle_no_action', 0)} lane-ticks")
     L.append(f"repeated nudges (>= {NUDGE_REPEAT}x same pane+payload): {len(doc['repeated_nudges'])}")
     L += [f"  {n['pane']} x{n['count']} {n['first'][11:]}..{n['last'][11:]}: {n['payload'][:90]}" for n in doc["repeated_nudges"][:4]]
     L.append(f"possible missed hangs (same screen >= {HANG_TICKS} ticks, no action): {len(doc['missed_hangs'])}")
