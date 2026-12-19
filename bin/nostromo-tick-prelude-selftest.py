@@ -87,7 +87,10 @@ stub("nostromo-harness-news.py", "print(json.dumps([]))\n")
 (P / "systemctl").write_text("#!/usr/bin/env bash\necho inactive\nexit 3\n")
 (P / "systemctl").chmod(0o755)
 ENV = dict(os.environ, NOSTROMO_PRELUDE_BIN=str(B), NOSTROMO_REPORTS_DIR=str(R), PATH=f"{P}:{os.environ['PATH']}",
-           NOSTROMO_USAGE_POLL_SECS="180")   # the broker's default poll: a reading is STALE past 6 min
+           NOSTROMO_USAGE_POLL_SECS="180",   # the broker's default poll: a reading is STALE past 6 min
+           NOSTROMO_REMOTE_HOME=str(D / "no-remote"))   # this box's own remote lanes never reach the test
+for _k in ("NOSTROMO_REMOTE_MAP", "NOSTROMO_REMOTE_LOG"):
+    ENV.pop(_k, None)
 
 
 def prelude(*args, env=None):
@@ -403,7 +406,8 @@ qstub("nostromo-lane-reports.py", "print('lane-reports: 0 report(s) across 0 lan
 # The tripwire quotes subagent descriptions; a phrase the verdict matches on must not flip QUIET (advisory only).
 qstub("nostromo-token-kpi.py", "print(\"cost: 1 running subagent(s) past 8M weighted (w1 'fix NEW CRITICAL disk: ACTION' 9.0M): x\")\n")
 qstub("nostromo-tick-write.py", "print('xo: YES (pane matches) pane=p address=uds:/x pinned_name=xo-1')\n"
-      "print('slack cursors: ask=100.0 plan=200.0')\n")
+      "print('slack cursors: ask=100.0 plan=200.0')\n"
+      "print('previous XO queue (block 2026-12-20 09:42 AEDT): (09:2x) merge the 24')\n")
 qstub("slack-corpus-merge.py", f"open({str(QCALLS)!r}, 'a').write(sys.stdin.read() + '\\n')\n"
       "print('slack-corpus-merge: +1 new operator msg(s); corpus now 9 total -> x')\n")
 (QR / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "100.0"}))
@@ -440,6 +444,8 @@ rq2 = prelude(env=QENV)[0].stdout
 check("slack: a new operator message is printed in full, and the ask payload is merged into the corpus",
       "OPERATOR ask 100.7: GO on the merge" in rq2 and "ask corpus: slack-corpus-merge: +1" in rq2
       and "GO on the merge" in QCALLS.read_text())
+check("xo: the previous status block's XO queue line is printed for the tick to carry",
+      "previous XO queue (block 2026-12-20 09:42 AEDT): (09:2x) merge the 24" in rq2)
 check("QUIET=no names an idle lane and the operator message",
       "QUIET=no" in rq2 and "w4 idle_prompt/medium" in rq2 and "1 operator message(s) in ask" in rq2)
 QCALLS.write_text("")
@@ -447,16 +453,18 @@ rq3 = prelude("--diagnose", env=QENV)[0].stdout
 check("--diagnose still reads Slack but never merges the corpus",
       "OPERATOR ask 100.7" in rq3 and QCALLS.read_text() == "")
 # prelude-no-inform-poll: the operator replies to -inform posts (standing order 7 Nov); the prelude reads them,
-# skips our own 🛰️ mirror posts, never merges -inform into the ask corpus, and they flip QUIET.
+# skips our own 🛰️ mirror posts, merges only his replies into the operator-words corpus (panel-inform-extractor,
+# 20 Dec 2026: the intent check reads that corpus alone), and they flip QUIET.
 slack([], [{"ts": "300.5", "text": "🛰️ tick 12:00 mirror", "author_kind": "user", "is_operator": True},
            {"ts": "300.6", "text": "read my reply: rerun the arm leg " + "y" * 20, "author_kind": "user",
             "is_operator": True}])
 qsnap(LANES)
 QCALLS.write_text("")
 rq4 = prelude(env=QENV)[0].stdout
-check("slack: an operator reply in -inform is printed and flips QUIET; the 🛰️ mirror is skipped; no corpus merge",
+check("slack: an operator reply in -inform is printed, flips QUIET and joins the corpus; the 🛰️ mirror is skipped and never merged",
       "OPERATOR inform 300.6: read my reply" in rq4 and "🛰️ tick 12:00" not in rq4
-      and "1 operator message(s) in inform" in rq4 and "QUIET=no" in rq4 and "read my reply" not in QCALLS.read_text()
+      and "1 operator message(s) in inform" in rq4 and "QUIET=no" in rq4 and "read my reply" in QCALLS.read_text()
+      and "tick 12:00 mirror" not in QCALLS.read_text()
       and "inform 1 new operator message(s) since 300.0 (latest_ts 301.0)" in rq4)
 SMALL = QR / "lane-reports" / "lane-reports-small.txt"
 SMALL.parent.mkdir()
@@ -474,6 +482,58 @@ for path, name in ((SMALL, "small"), (BIG, "big")):
     else:
         check("lanes: a report file over the inline limit is never cut: the XO is told to Read it",
               f"Read {BIG} in full" in out_l and "x" * 100 not in out_l)
+
+# tick-prelude-main-ci-misses-tip-check: the train's tip check is the real branch verdict and GitHub's line cannot see it.
+TIP = D / "tip-stale.log"
+TIP.write_text("23:20:04Z TC-FRESH main GREEN aaaa1111 / int GREEN bbbb2222\n"
+               "23:30:05Z TC-PENDING main 27 (tip d30e8476 unchecked) | main RED 64eeb30f (last green 82b28de3) / int GREEN bbbb2222\n")
+(QR / "floor-config.json").write_text(json.dumps({"tip_check_log": str(TIP)}))
+out_t = prelude("--only", "lanes", env=QENV)[0].stdout
+check("tip check: the log's last line is printed, a RED is named and the tick is not quiet",
+      "tip check RED (train, written 0m ago): 23:30:05Z" in out_t and "the train tip check is red" in out_t)
+(QR / "floor-config.json").write_text(json.dumps({"tip_check_log": str(D / "absent.log")}))
+check("tip check: an unreadable log is UNREAD, never silence", "tip check: UNREAD" in prelude("--only", "lanes", env=QENV)[0].stdout)
+(QR / "floor-config.json").unlink()
+check("tip check: no config key, no line", "tip check" not in prelude("--only", "lanes", env=QENV)[0].stdout)
+
+# Remote-hands lanes (remote-token-follow-not-in-prelude, remote-lane-dead-ssh-reads-idle): one line per mapped lane,
+# from box files only. A lane FOLLOWS only when it started while the box was on the ACTIVE account and the server
+# record names that account; a lane whose process is gone is DEAD; either breaks the quiet tick.
+RH = D / "remote"
+RH.mkdir()
+HERE = os.getcwd()
+(RH / "remote-map.conf").write_text(f"# map\n{HERE} developer@192.0.2.228\n/nowhere/remote-l99 developer@192.0.2.204\n")
+(RH / "wrapper.log").write_text(
+    f"2026-12-19T16:27:19+1100 remote+continue host=developer@192.0.2.228 cwd={HERE} pid={os.getpid()} argc=18\n"
+    "2026-12-19T16:27:20+1100 remote host=developer@192.0.2.204 cwd=/nowhere/remote-l99 pid=4194999 argc=18\n")
+(R / "remote-vm-accounts.json").write_text(json.dumps({"updated": "19 Dec", "box_active": "a@x (wk 42%)"}))
+RENV = dict(ENV, NOSTROMO_REMOTE_HOME=str(RH))
+
+
+def remote_run(active, trend):
+    (R / "usage-trend.jsonl").write_text("".join(
+        json.dumps({"ts": t, "accounts": [{"email": e, "active": True}]}) + "\n" for t, e in trend))
+    _u = {"budget_pressure": False, "reasons": [], "active": active,
+          "accounts": [{"email": active, "active": True, "five_hour_pct": 1, "seven_day_pct": 2, "measured_age_min": 1.0}]}
+    (B / "nostromo-usage.py").write_text(f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({_u!r}))\n")
+    return prelude("--only", "usage", env=RENV)[0].stdout
+
+
+ro = remote_run("a@x", [("2026-12-19T09:49:00+11:00", "a@x")])
+check("remote: a live lane started on the box's active account, with the record agreeing, FOLLOWS",
+      ": FOLLOWS a@x" in ro and "2 mapped, 1 need action" in ro)
+check("remote: a lane whose process is gone is DEAD, and that is never a quiet tick",
+      "remote-l99 (developer@192.0.2.204) started 19 Dec 16:27: DEAD" in ro and "a dead remote lane" in ro)
+ro = remote_run("b@x", [("2026-12-19T09:49:00+11:00", "a@x"), ("2026-12-20T04:24:00+11:00", "b@x")])
+check("remote: after the box swaps, a lane still running from before the swap DOES NOT FOLLOW, with the steps named",
+      ": DOES NOT FOLLOW \u2014 it read its token when the box was on a@x" in ro and "since 20 Dec 04:24" in ro
+      and "steps 2-5" in ro and "a remote lane off the box's account" in ro)
+(R / "remote-vm-accounts.json").write_text(json.dumps({"updated": "19 Dec", "box_active": "reviewuserb-ExampleCompany"}))
+ro = remote_run("a@x", [("2026-12-19T09:49:00+11:00", "a@x")])
+check("remote: a record that does not name the active account by email is never FOLLOWS",
+      ": FOLLOWS" not in ro and "the record says the server's token file is for an account it does not name" in ro)
+ro = prelude("--only", "usage")[0].stdout
+check("remote: a ship with no mapped lane prints no remote line", "remote lanes" not in ro)
 
 print()
 if FAILS:

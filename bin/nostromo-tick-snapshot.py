@@ -132,6 +132,56 @@ def merge_queue_dir():
     return None
 
 
+V3_RECENT_S = 6 * 3600     # v3 train: ended rows this recent still date a lane's newest start and newest result
+
+
+def v3_rows(db):
+    """The v3 train (~/train-v3) keeps its rows in sqlite (state.db, table `rows`), not in a spool: every queued or
+    running row, and the rows that ended in the last V3_RECENT_S, as [tag, state, queued_at, started_at, ended_at]
+    (epoch seconds). Opened read-only; an unreadable db raises and build() reports `train: error`."""
+    import sqlite3
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+    try:
+        return [list(r) for r in con.execute(
+            "SELECT tag, state, queued_at, started_at, ended_at FROM rows WHERE state IN ('queued', 'running') "
+            "OR COALESCE(ended_at, started_at, queued_at) >= ?",
+            (int(datetime.datetime.now().timestamp()) - V3_RECENT_S,))]
+    finally:
+        con.close()
+
+
+def v3_facts(st, panes):
+    """train_facts() for the v3 train (format "v3"). A row's tag starts with its lane (`l4mr17808-...` is lane 4,
+    `l12t...` lane 12); the lane's pane is floor-config.json `train_lane_labels` {"4": "<pane label>"}, else the pane
+    whose label ends `l<N>` (remote-l12), else the key stays `L<N>`. Per lane: pending (queued rows), running,
+    oldest_min (its oldest live row), newest_start_min (since its newest row started) and last_end_min (since its
+    newest row ended), so a "waiting on its rows" grade can be checked (tick-has-no-train-facts)."""
+    try:
+        names = json.loads((reports_dir() / "floor-config.json").read_text()).get("train_lane_labels")
+    except (OSError, ValueError, AttributeError):
+        names = None
+    names = names if isinstance(names, dict) else {}
+    labels = [str(p.get("label") or "") for p in panes]
+    t, lanes = datetime.datetime.now().timestamp(), {}
+    for tag, state, queued, started, ended in st["v3"]:
+        m = re.match(r"l(\d+)", str(tag or ""))
+        if not m:
+            continue        # cover and gated rows carry no lane
+        n = m.group(1)
+        key = names.get(n) or next((lb for lb in labels if re.search(rf"(?:^|[-_])l{n}$", lb)), f"L{n}")
+        r = lanes.setdefault(key, {"format": "v3", "pending": 0, "running": 0, "oldest_min": None,
+                                   "newest_start_min": None, "last_end_min": None})
+        if state in ("queued", "running"):
+            r["pending" if state == "queued" else "running"] += 1
+            age = round((t - (started or queued or t)) / 60)
+            r["oldest_min"] = age if r["oldest_min"] is None else max(r["oldest_min"], age)
+        for k, v in (("newest_start_min", started), ("last_end_min", ended)):
+            if v:
+                age = round((t - v) / 60)
+                r[k] = age if r[k] is None else min(r[k], age)
+    return {"dir": st["dir"], "format": "v3", "lanes": lanes}
+
+
 MQ_EVENTS_TAIL = 4 << 20   # bytes of events.jsonl read (the live file is ~10 MB; a tick needs the last few hours)
 MQ_EVENT_KINDS = ("landed", "pipe_evicted", "arm_leg_start", "arm_leg_end", "arm_red", "arm_green")
 MQ_EVICT_WINDOW_MIN = 240  # evictions this recent are shown on their lane
@@ -257,6 +307,8 @@ class Live:
         d = train_dir()
         if d is None:
             return None
+        if (d / "state.db").is_file():
+            return {"dir": str(d), "v3": v3_rows(d / "state.db")}
         try:
             lines = (d / "queue.jsonl").read_text(errors="replace").splitlines()
         except OSError:
@@ -421,6 +473,8 @@ class Fixture(Live):
 
     def train_state(self):
         t = self.d.get("train")
+        if t and "v3" in t:
+            return {"dir": t.get("dir", "/fixture/train"), "v3": t["v3"]}
         return {"dir": t.get("dir", "/fixture/train"), "queue": t.get("queue", []), "consumed": t.get("consumed", 0),
                 "claims": t.get("claims"), "results": t.get("results", []), "waiting": t.get("waiting", [])} if t else None
 
@@ -609,6 +663,8 @@ def train_facts(src, panes):
     st = src.train_state()
     if st is None:
         return None
+    if "v3" in st:
+        return v3_facts(st, panes)
     queue, cur, claims = st["queue"], st["consumed"], st["claims"]
     t = now()
 
@@ -1140,6 +1196,17 @@ def train_suggest(p, scr, lock_role, same, tokens_same=0):
     waiting on the build queue (`queued_on_lock`), and a moving one is only `medium` (it may just be polling)."""
     cat, conf, why = _suggest(p, scr, lock_role, same, tokens_same)
     tr = p.get("train") or {}
+    if tr.get("format") == "v3":
+        # Own rows on the v3 train run without the lane: a fact for the grade, never a wait (no-waiting-lanes order).
+        if cat is None:
+            return cat, conf, why
+        rows = (f"own train rows: {tr['running']} running, {tr['pending']} queued"
+                + (f", newest started {tr['newest_start_min']} min ago" if tr.get("newest_start_min") is not None else "")
+                + (f", newest ended {tr['last_end_min']} min ago" if tr.get("last_end_min") is not None else ""))
+        if cat == "idle_prompt":
+            return cat, conf, (f"{why}; {rows} — " + ("rows run without it" if tr["running"] or tr["pending"]
+                                                        else "no row left to wait for") + ": give it its next plan step now")
+        return cat, conf, f"{why}; {rows}"
     if cat != "busy_progressing" or not (tr.get("pending") or tr.get("running")) or \
             (lock_role and lock_role["role"] == "holder"):
         return cat, conf, why
@@ -1433,6 +1500,8 @@ def render(doc) -> str:
                                            + (f"/{v['waiting']} waiting on GitHub checks" if v.get("waiting") else "")
                                            + (f"/{len(v['evicted'])} evicted" if v.get("evicted") else "")
                                            + (f" (oldest {v['oldest_min']}m)" if v.get("oldest_min") is not None else "")
+                                           + (f" [newest start {v['newest_start_min']}m ago]"
+                                              if v.get("newest_start_min") is not None else "")
                                            for k, v in sorted(tr["lanes"].items())))
     if tr.get("error"):
         lines.append(f"train: error {tr['error']}")

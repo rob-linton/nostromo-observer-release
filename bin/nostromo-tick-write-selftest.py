@@ -435,6 +435,53 @@ rc, line, st1, row = topic_case("w1 brief", state_brief=None)
 ok(rc == 0 and "· old task (topic unchanged 2h05m) ·" in line and st1["last_brief"] == "w1 brief",
    "T12 the first tick after the upgrade records the broker topic without treating it as a retask")
 
+# T13 (tick-ask-cursor-skips-on-own-post) -----------------------------------------------------------
+def slack_out(since, latest):
+    (RD / "tick-prelude").mkdir(exist_ok=True)
+    (RD / "tick-prelude" / "slack.out").write_text(json.dumps(
+        {"ask": {"ok": True, "since": since, "latest_ts": latest, "operator": []}}))
+
+
+reset(QUIET)
+(RD / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "100.0"}))
+slack_out("100.0", "150.0")
+rc, out = run(base_doc(cursors={"ask": "200.0"}))
+ok(rc == 0 and cursor("ask") == {"since_ts": "150.0"} and "later than the newest message the prelude read" in out,
+   "T13 an ask cursor later than the newest message the prelude read is set back to it, and the write says so")
+reset(QUIET)
+(RD / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "100.0"}))
+slack_out("100.0", "150.0")
+rc, out = run(base_doc(cursors={"ask": "150.0"}))
+ok(rc == 0 and cursor("ask") == {"since_ts": "150.0"} and "later than" not in out,
+   "T13 a cursor equal to the prelude's newest message is written as given")
+reset(QUIET)
+(RD / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "100.0"}))
+slack_out("100.0", "")
+rc, out = run(base_doc(cursors={"ask": "200.0"}))
+ok(rc == 0 and cursor("ask") == {"since_ts": "100.0"},
+   "T13 when the prelude read nothing newer the cursor stays where the prelude read from")
+reset(QUIET)
+(RD / "slack-ask-cursor.json").write_text(json.dumps({"since_ts": "120.0"}))
+slack_out("100.0", "150.0")
+rc, out = run(base_doc(cursors={"ask": "200.0"}))
+ok(rc == 0 and cursor("ask") == {"since_ts": "200.0"},
+   "T13 no bound when the cursor on disk moved since the prelude ran (the prelude's reading is not of this cursor)")
+(RD / "tick-prelude" / "slack.out").unlink()
+
+# T14 (tick-xo-queue-drops-items-without-close) -----------------------------------------------------
+reset(QUIET)
+ST.write_text("# Orchestrator status — h\n\n## Tick 2026-12-20 09:42 AEDT\n**Needs the operator:** none\n"
+              "**XO queue:** (09:2x) merge the 24; (23:4x) Sun 17:00 audit lines\n- [w1] x\n\n## Tick 2026-12-20 09:30 AEDT\n"
+              "**XO queue:** (older) gone\n")
+p = subprocess.run([sys.executable, SCRIPT, "--check-xo"], capture_output=True, text=True, env=env(), timeout=60)
+ok("previous XO queue (block 2026-12-20 09:42 AEDT): (09:2x) merge the 24; (23:4x) Sun 17:00 audit lines" in p.stdout
+   and "(older) gone" not in p.stdout,
+   "T14 --check-xo prints the newest status block's XO queue line, so the queue is carried from the file")
+reset(QUIET)
+p = subprocess.run([sys.executable, SCRIPT, "--check-xo"], capture_output=True, text=True, env=env(), timeout=60)
+ok("previous XO queue (block 2026-11-03 17:08 AEDT): NOT FOUND in that block" in p.stdout,
+   "T14 a newest block with no XO queue line says so, never an older block's queue")
+
 shutil.rmtree(T, ignore_errors=True)
 print(f"---- pass={PASS} fail={FAIL}")
 sys.exit(1 if FAIL else 0)

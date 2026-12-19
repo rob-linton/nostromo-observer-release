@@ -47,6 +47,7 @@ import urllib.request
 REPO = pathlib.Path(__file__).resolve().parent.parent
 RED = {"failure", "timed_out", "startup_failure"}
 GH_LOW = 800   # GraphQL points; the build train watchdog alerts at the same figure
+GH_READS = 6   # reads of the budget per run: enough to meet both counters when an account has two
 # `CI_BRANCHES: a b`, optionally in backticks, at the start of a line (the dialect of PLAN_STATE and PROCESS).
 BRANCHES_RX = re.compile(r"^[ \t]*`?CI_BRANCHES:[ \t]*`?[ \t]*([^`\n]*?)[ \t]*`?[ \t]*$", re.M)
 BRANCH_OK = re.compile(r"[A-Za-z0-9._/-]+")
@@ -88,14 +89,10 @@ def gh_json(path):
     return json.loads(p.stdout)
 
 
-def gh_budget():
-    """GitHub's GraphQL budget, read from the GraphQL endpoint itself and never cached. `gh api rate_limit`
-    is another counter: on 20 Dec 2026 it read 3,868 of 5,000 left while this one read 0 (used 5,004), and
-    every `gh pr list` on the box failed until the reset, the build train's signer and merge loop included
-    (shell-git skill, GitHub.md). -> {remaining, limit, used, reset_at} or {error}."""
+def gh_budget_once():
     try:
         p = subprocess.run(["gh", "api", "graphql", "-f", "query=query{rateLimit{limit remaining used resetAt}}"],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=15)
         rl = ((json.loads(p.stdout).get("data") or {}).get("rateLimit")) if p.stdout.strip().startswith("{") else None
         if isinstance(rl, dict) and isinstance(rl.get("remaining"), int):
             return {"remaining": rl["remaining"], "limit": rl.get("limit"), "used": rl.get("used"),
@@ -103,6 +100,36 @@ def gh_budget():
         return {"error": " ".join((p.stderr or p.stdout).split())[:200] or f"gh rc={p.returncode}, no answer"}
     except Exception as exc:  # noqa: BLE001  an unread budget is reported as unread, never fatal
         return {"error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def gh_budget():
+    """GitHub's GraphQL budget, read from the GraphQL endpoint itself and never cached. -> the LOWEST reading,
+    {remaining, limit, used, reset_at, counters: [...]}, or {error}.
+    Two traps, both measured on 20 Dec 2026. (1) `gh api rate_limit` is not this figure: it read 3,868 of 5,000
+    left while the endpoint read 0 (used 5,004), and every `gh pr list` on the box failed, the build train's
+    signer and merge loop included. (2) One account can be served by two counters at once with different reset
+    times (the same query read 3,670 left resetting 23:02Z, then 4,570 resetting 23:30:56Z, seconds apart), and
+    a call fails when it lands on the empty one. So the endpoint is read up to GH_READS times, until two
+    counters have been seen, and the lowest is the budget. A rate-limit refusal counts as an empty counter."""
+    seen, err, fails = {}, None, 0
+    for _ in range(GH_READS):
+        r = gh_budget_once()
+        if r.get("error"):
+            if "rate limit" in r["error"].lower():
+                return {**r, "counters": list(seen.values())}
+            err, fails = r, fails + 1
+            if fails >= 2:      # GitHub is not answering: two tries, not six, so the tick is never held on it
+                break
+            continue
+        k = str(r.get("reset_at"))
+        if k not in seen or r["remaining"] < seen[k]["remaining"]:
+            seen[k] = r
+        if len(seen) >= 2:
+            break
+    if not seen:
+        return err or {"error": "no answer"}
+    low = min(seen.values(), key=lambda x: x["remaining"])
+    return {**low, "counters": sorted(seen.values(), key=lambda x: x["remaining"])}
 
 
 def budget_line(b):
@@ -124,7 +151,9 @@ def budget_line(b):
     if rem < GH_LOW:
         return (f"GITHUB BUDGET LOW: {rem} of {lim} GraphQL points left until {at}; at zero every gh pr and graphql "
                 "call on this box fails, the build train's signer and merge loop included")
-    return f"GitHub GraphQL budget: {rem} of {lim} left (resets {at})"
+    others = [c for c in (b.get("counters") or []) if c.get("reset_at") != b.get("reset_at")]
+    return (f"GitHub GraphQL budget: {rem} of {lim} left (resets {at})"
+            + (f"; lowest of {len(others) + 1} counters, the other has {others[0].get('remaining')}" if others else ""))
 
 
 def slot_repos():

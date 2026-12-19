@@ -53,13 +53,14 @@ tick. Each tick `test -e` every open row's path; when it exists, act on it that 
 - Enforce one queued lock job per lane: a lane with more than one waiting flock job is told, the same tick,
   to cancel all but its most critical one (by PID, §2) and to route full-suite gates through the build train.
 - A build train queued behind lane jobs for more than 30 min is an `outage` escalation.
-- `queued_on_lock` applies only while the lane's turn is open. A lane whose turn ended and that owns only a
-  detached flock waiter is `idle_prompt`: its waiter will run with nobody watching the result, so give it
-  work it can do off the lock.
+- `queued_on_lock` applies only while the lane's turn is open. A lane whose turn ended is `idle_prompt` whatever
+  it waits on (a detached flock waiter, its own build-train rows, a later batch, a merge): the waiter or the
+  rows run with nobody watching, so give it its next plan step now; it reads the result when it lands.
 - A lane whose only running work is a job in the lock queue is `queued_on_lock`, never `busy_progressing`:
   name the queue and its age in the status, since a starved critical-path lane graded "working" hides the
-  bottleneck. A wait on anything else (an XO merge hold, a PR or CI poller, a remote build) is not
-  `queued_on_lock`; an open turn that only polls is idle capacity, so give it work it can do meanwhile.
+  bottleneck. A wait on anything else (the lane's own build-train rows, an XO merge hold, a PR or CI poller, a
+  remote build) is not `queued_on_lock`; an open turn that only polls is idle capacity, so give it work it can
+  do meanwhile.
 
 ## 7. A permission prompt on a lane
 

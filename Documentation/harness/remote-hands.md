@@ -24,7 +24,7 @@ Neither NOSTROMO nor Claude Code has SSH support of its own. The only new piece 
      - No secret goes on a command line, and variables named like secrets are never forwarded.
 4. stream-json is plain lines on stdin and stdout, so instructions, replies and interrupts cross SSH unchanged.
    - When the term closes the lane, SSH closes and the remote `claude` sees EOF and exits.
-   - SSH keepalives (ServerAliveInterval 15, CountMax 4) end a dead link in about a minute. The lane then shows as dead and pane-ops respawns it.
+   - SSH keepalives (ServerAliveInterval 15, CountMax 4) end a dead link in about a minute. The pane still reads idle and accepts `send_input` that never runs; the prelude's "remote lanes" line says DEAD: respawn it (pane-ops), touching `continue-next/<lane>` first.
 5. Every start writes one line to `~/.local/nostromo-remote/wrapper.log`: local or remote, the host, the working folder and the pid.
 
 Install: `tools/nostromo-remote/install.sh` (it copies to `~/.local/nostromo-remote/` and re-points the symlink with an atomic rename). Undo: `rollback.sh` (every lane goes back to local). The tool's own README has the details.
@@ -67,13 +67,14 @@ Why it needs a rule at all:
 
 What the XO does, every tick:
 
-1. Compare the box's active account (`python3 bin/nostromo-usage.py`, the ACTIVE row) with the account
-   recorded for each remote server in `reports/orchestrator/remote-vm-accounts.json`.
+1. Read the prelude's "remote lanes" lines: it compares the box's active account with each lane's start time
+   and with `box_active` in `reports/orchestrator/remote-vm-accounts.json`.
 2. If they differ (the box has swapped), write the active account's setup-token to each remote server's
    token file: fetched with `/ssm-secrets`, piped over SSH stdin, written to a temporary file at 0600 and
    renamed into place. Never on a command line, never printed. Read it back by comparing the file's sha256
    with the SSM copy's.
-3. Update `remote-vm-accounts.json`: server, account, time written, and each lane's state.
+3. Update `remote-vm-accounts.json`: server, account, time written, and each lane's state. Write `box_active`
+   as the ACTIVE row's email, first on the line: the prelude reads it.
 4. Mark each lane on that server "restart at next idle". The next time the lane is idle between tasks,
    `touch ~/.local/nostromo-remote/continue-next/<the lane folder's name>` (for example `remote-l13`) and
    restart it. The wrapper adds `--continue` to that one start and removes the marker, so the lane comes
