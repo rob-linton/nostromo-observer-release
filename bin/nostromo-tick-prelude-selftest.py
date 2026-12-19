@@ -64,7 +64,7 @@ USAGE = {"budget_pressure": True, "reasons": ["active projected 5h cap in 18 min
                        "projected_5h_cap_in_min": 18, "measured_age_min": 2.0},
                       {"email": "b@x", "active": False, "five_hour_pct": 3, "seven_day_pct": 88, "stale": True,
                        "measured_age_min": 41.0}]}
-MAINCI = {"ts": "t", "repos": ["ExampleOrg/sampleproject"], "error": None, "red": [{"repo": "ExampleOrg/sampleproject", "name": "CI Nightly", "run_id": 123456789,
+MAINCI = {"ts": "t", "repos": ["ExampleOrg/sampleproject"], "error": None, "gh_budget_line": "GITHUB BUDGET LOW: 512 of 5000 GraphQL points left until 10:30; x", "red": [{"repo": "ExampleOrg/sampleproject", "name": "CI Nightly", "run_id": 123456789,
                               "conclusion": "failure", "filed": False}], "unread": []}
 stub("reclaim-disk.sh", 'echo "reclaim-disk: RECOVER 93% used (avail 20G) >= 90%"\n'
                         'echo "reclaim-disk: cleaned: sampleproject3 sampleproject5; now 78% used (avail 90G)"\n'
@@ -128,6 +128,7 @@ check("lanes: --ack is passed and the file to Read is named",
       "nostromo-lane-reports.py --ack" in calls and "lane reports: 2 new — Read" in out and "lane-reports-20260928-1200.txt" in out)
 check("main CI: an UNFILED red main run carries the escalation id to file",
       "RED ExampleOrg/sampleproject CI Nightly run 123456789" in out and "tick-main-ci-123456789" in out)
+check("main CI: the GitHub budget line is printed under it", "\n  GITHUB BUDGET LOW: 512 of 5000 GraphQL points left until 10:30" in out)
 check("snapshot text is passed through", "holder w3; waiters w1 12.0m" in out)
 check("plan: state, freeze and open backlog count", "plan: IN_FLIGHT · harness freeze ON · harness backlog 2 open" in out)
 check("every full output is kept on disk", all((R / "tick-prelude" / f"{n}.out").is_file()
@@ -165,10 +166,12 @@ check("a main-CI step with no JSON reads UNREAD", "main CI: UNREAD this tick" in
 check("the other steps still report and the exit is 0",
       r.returncode == 0 and "disk: ACTION" in r.stdout and "plan: IN_FLIGHT" in r.stdout)
 (B / "nostromo-main-ci.py").write_text("#!/usr/bin/env python3\nimport json\n"
-    "print(json.dumps({'repos': [], 'error': 'slot repos unreadable: broker down', 'red': [], 'unread': ['ALL: x']}))\n")
+    "print(json.dumps({'repos': [], 'error': 'slot repos unreadable: broker down', 'red': [], 'unread': ['ALL: x'],"
+    " 'gh_budget_line': 'GITHUB BUDGET EXHAUSTED until 10:30: x'}))\n")
 (B / "nostromo-usage.py").write_text("#!/usr/bin/env python3\nimport json\n"
     "print(json.dumps({'budget_pressure': None, 'reasons': ['could not read broker /usage']}))\n")
 r2, _, _ = prelude(env=env)
+check("main CI that read no repository still prints the GitHub budget line", "  GITHUB BUDGET EXHAUSTED until 10:30" in r2.stdout)
 check("main CI that read no repository is UNREAD, never green",
       "main CI: UNREAD this tick — slot repos unreadable" in r2.stdout and "runs green" not in r2.stdout)
 check("usage that measured nothing is UNMEASURED with its reason, not pressure=None",

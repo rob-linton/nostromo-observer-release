@@ -46,6 +46,7 @@ import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 RED = {"failure", "timed_out", "startup_failure"}
+GH_LOW = 800   # GraphQL points; the build train watchdog alerts at the same figure
 # `CI_BRANCHES: a b`, optionally in backticks, at the start of a line (the dialect of PLAN_STATE and PROCESS).
 BRANCHES_RX = re.compile(r"^[ \t]*`?CI_BRANCHES:[ \t]*`?[ \t]*([^`\n]*?)[ \t]*`?[ \t]*$", re.M)
 BRANCH_OK = re.compile(r"[A-Za-z0-9._/-]+")
@@ -85,6 +86,45 @@ def gh_json(path):
     if p.returncode != 0:
         raise RuntimeError((p.stderr or p.stdout).strip()[:200])
     return json.loads(p.stdout)
+
+
+def gh_budget():
+    """GitHub's GraphQL budget, read from the GraphQL endpoint itself and never cached. `gh api rate_limit`
+    is another counter: on 20 Dec 2026 it read 3,868 of 5,000 left while this one read 0 (used 5,004), and
+    every `gh pr list` on the box failed until the reset, the build train's signer and merge loop included
+    (shell-git skill, GitHub.md). -> {remaining, limit, used, reset_at} or {error}."""
+    try:
+        p = subprocess.run(["gh", "api", "graphql", "-f", "query=query{rateLimit{limit remaining used resetAt}}"],
+                           capture_output=True, text=True, timeout=30)
+        rl = ((json.loads(p.stdout).get("data") or {}).get("rateLimit")) if p.stdout.strip().startswith("{") else None
+        if isinstance(rl, dict) and isinstance(rl.get("remaining"), int):
+            return {"remaining": rl["remaining"], "limit": rl.get("limit"), "used": rl.get("used"),
+                    "reset_at": rl.get("resetAt")}
+        return {"error": " ".join((p.stderr or p.stdout).split())[:200] or f"gh rc={p.returncode}, no answer"}
+    except Exception as exc:  # noqa: BLE001  an unread budget is reported as unread, never fatal
+        return {"error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def budget_line(b):
+    """One line for a budget reading (the prelude prints the same words from the JSON)."""
+    if not isinstance(b, dict):
+        return None
+    if b.get("error"):
+        hit = "rate limit" in str(b["error"]).lower()
+        return ("GITHUB BUDGET EXHAUSTED (gh says so): every gh pr and graphql call on this box fails until the reset"
+                if hit else "GitHub GraphQL budget: UNREAD") + f" ({str(b['error'])[:120]})"
+    try:
+        at = datetime.datetime.fromisoformat(str(b.get("reset_at")).replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+    except ValueError:
+        at = "an unknown time"
+    rem, lim = b.get("remaining"), b.get("limit") or 5000
+    if rem <= 0:
+        return (f"GITHUB BUDGET EXHAUSTED until {at}: 0 of {lim} GraphQL points left; every gh pr and graphql call on "
+                "this box fails until then, the build train's signer and merge loop included")
+    if rem < GH_LOW:
+        return (f"GITHUB BUDGET LOW: {rem} of {lim} GraphQL points left until {at}; at zero every gh pr and graphql "
+                "call on this box fails, the build train's signer and merge loop included")
+    return f"GitHub GraphQL budget: {rem} of {lim} left (resets {at})"
 
 
 def slot_repos():
@@ -256,12 +296,15 @@ def main() -> int:
     seen = {w.get("branch") or "main" for res in doc["results"] for w in res.get("workflows") or []}
     no_runs = [b for b in (doc.get("branches") or ["main"])[1:] if b not in seen]
     doc["red"], doc["unread"], doc["in_progress"], doc["no_runs"] = red, unread, in_progress, no_runs
+    doc["gh_budget"] = gh_budget()   # read every time, after the cache was written: a cached budget is no reading
+    doc["gh_budget_line"] = budget_line(doc["gh_budget"])
     if a.json:
         print(json.dumps(doc))
         return 0
     hdr = f"main CI ({'cached ' + str(doc.get('cached_age_min')) + 'm' if 'cached_age_min' in doc else 'fresh'}): "
     if doc.get("error"):
         print(hdr + f"UNREAD — {doc['error']}")
+        print(f"  {doc['gh_budget_line']}")
         return 0
     print(hdr + (f"{len(red)} red" if red else "no red among the runs read" if unread or in_progress
                  else "all newest main runs green" if len(doc.get("branches") or ["main"]) == 1
@@ -279,6 +322,7 @@ def main() -> int:
               + (f" ({r['jobs_error']})" if r.get("jobs_error") else ", no failed job yet"))
     for u in unread:
         print(f"  UNREAD {u}")
+    print(f"  {doc['gh_budget_line']}")
     return 0
 
 
