@@ -25,7 +25,10 @@ fi
 #      at most once per BOUNCE_COOLDOWN_MIN (60) minutes; never for an account in a 429 back-off
 #      (its `rate_limited_until_ms` ahead or under BACKOFF_GRACE_MIN past): that is logged only;
 #   3. resume a controller stopped by a usage limit once the broker's active account is usable
-#      (3b: on a revoked login, swap the broker to a refresh-capable account; panel222b:C0)
+#      (an active account on its long-lived token, whose usage the poller cannot read, is first marked
+#      capped and rotated to the next account through POST /usage/capped; operator, 23 Dec 2026)
+#      (3b: on a revoked login, swap the broker to a refresh-capable account or one with an unexpired
+#      long-lived token, the active account's own first; panel222b:C0)
 #      (a rate_limit stop only; never a deliberate stop), at most once per 30 minutes;
 #   4. one log line per action to reports/orchestrator/outside-guard.log.
 # Each step has a timeout; the script always exits 0 so the timer never backs off.
@@ -127,6 +130,11 @@ def bo(accts):
 # polled on purpose, so its reading ages by design; it can never show a freeze (as in the watchdog
 # and both preludes). Leave it out, or the guard bounces the broker 30 min into every pause.
 live = [a for a in d.get("accounts") or [] if a.get("state") != "needs_login" and not a.get("nopoll")]
+# Long-lived tokens (operator, 23 Dec 2026): an account on its long-lived token cannot be read by the
+# usage poller at all (inference scope only), so its reading ages by design, like a no-poll account.
+# Leave it out; with nothing else to judge, say so instead of "could not measure".
+ll_active = [a for a in live if a.get("active") and a.get("usage_unmeasurable")]
+live = [a for a in live if not a.get("usage_unmeasurable")]
 # An INACTIVE account with no measurement age was never measured by this broker (a borrowed
 # login): it cannot show a freeze, so it is left out rather than blinding the check
 # (panel89b9:C0 - two borrowed logins read "unmeasured" on every run from 11:11 on 2026-09-26).
@@ -138,6 +146,8 @@ if act_none and all(backoff(a) for a in act_none):
     # outside-guard-bounce-unmeasurable-active-2026-10-03: after a restart the active account has no
     # reading at all while its 429 back-off runs; that is not a broker fault either.
     print(bo(act_none))
+elif ll_active and not live:
+    print("longlived %s" % ll_active[0].get("email"))
 elif not live or act_none:
     print("unmeasured")
 elif all(x > lim for x in ages):
@@ -191,6 +201,8 @@ case "$verdict" in
     fi ;;
   unmeasured)
     log "usage: could not measure (broker down or helper failed); no action" ;;
+  longlived*)
+    : "${verdict#longlived }: on its long-lived token; nothing the poller reads can freeze, so no bounce (not logged every run)" ;;
 esac
 
 # 3. Resume a controller that a usage limit stopped (outage 2026-09-24 05:32-09:25 local).
@@ -207,6 +219,8 @@ RESUME_STAMP="$STATE_DIR/.outside-guard-last-resume"
 RESUME_GRACE_MIN="${NOSTROMO_GUARD_RESUME_GRACE_MIN:-10}"
 RESUME_COOLDOWN_MIN="${NOSTROMO_GUARD_RESUME_COOLDOWN_MIN:-30}"
 RESUME_VERIFY_MIN="${NOSTROMO_GUARD_RESUME_VERIFY_MIN:-4}"
+ROTATE_STAMP="$STATE_DIR/.outside-guard-last-rotate"
+ROTATE_COOLDOWN_MIN="${NOSTROMO_GUARD_ROTATE_COOLDOWN_MIN:-10}"
 # 3b (panel222b:C0/K0, 2026-09-26). A revoked login. On 2026-09-25 the broker failed the fleet over
 # onto a BORROWED account (an access token lent by another host, no refresh token). At 15:00 local
 # that token was revoked: every crew turn and every controller fire answered "401 OAuth access token
@@ -298,18 +312,39 @@ try:
     d = json.load(sys.stdin); v = json.load(open(os.environ["VAULT"])).get("accounts") or {}
 except Exception:
     print("unmeasured"); raise SystemExit
-c = []
+import time
+now_ms = time.time() * 1000
+c, ll = [], []
 for a in d.get("accounts") or []:
     k = a.get("account_key")
+    exp = a.get("token_expires_at_ms") or 0
+    capped = (a.get("capped_until_ms") or 0) > now_ms
+    # Long-lived tokens (operator, 23 Dec 2026): an unexpired long-lived token outlives every browser
+    # login, so it is a target by that kind plus expiry (never by an empty refreshToken). The ACTIVE
+    # account is one too when its dead login was a browser login: the broker writes its own
+    # long-lived token. Measured accounts go by weekly use, those with no reading last. The active
+    # account counts even when it reads needs_login: that is its dead BROWSER login, and its own
+    # long-lived token keeps every lane on the same account, so it is taken before any other.
+    if exp > now_ms and not capped and a.get("auto_enabled", True) \
+            and (a.get("is_active") or a.get("state") != "needs_login") \
+            and not (a.get("is_active") and a.get("usage_unmeasurable")):
+        known = a.get("state") == "fresh"
+        ll.append((0 if a.get("is_active") else 1, 0 if known else 1,
+                   (a.get("seven_day") or {}).get("utilization") or 0, k, a.get("email") or k))
     if a.get("is_active") or a.get("state") != "fresh" or not a.get("auto_enabled", True):
         continue
     if not ((v.get(k) or {}).get("raw_oauth") or {}).get("refreshToken"):
         continue  # a borrowed login cannot refresh; it is what died
     c.append(((a.get("five_hour") or {}).get("utilization") or 0, k, a.get("email") or k))
-if not c:
-    print("none")
+own = [x for x in ll if x[0] == 0]
+if own:
+    _, _, u, k, e = own[0]; print("target %s %s %.0f long-lived" % (k, e, u))
+elif c:
+    u, k, e = min(c); print("target %s %s %.0f refresh-capable" % (k, e, u))
+elif ll:
+    _, _, u, k, e = min(ll); print("target %s %s %.0f long-lived" % (k, e, u))
 else:
-    u, k, e = min(c); print("target %s %s %.0f" % (k, e, u))
+    print("none")
 ' 2>/dev/null)"
     if [ "$(cat "$AUTH_EPISODE" 2>/dev/null)" != "$aep" ]; then
       echo "$aep" > "$AUTH_EPISODE"
@@ -329,19 +364,19 @@ print(json.dumps({"ts": ts, "pane_id": "ctrl", "label": "ctrl", "severity": "cri
     case "$alast" in ''|*[!0-9]*) alast=0 ;; esac
     case "${target:-unmeasured}" in
       target*)
-        set -- $target; tkey="$2"; temail="$3"
+        set -- $target; tkey="$2"; temail="$3"; tkind="${5:-refresh-capable}"
         if [ $(( (now - alast) / 60 )) -lt "$AUTH_COOLDOWN_MIN" ]; then
           log "controller: auth-stopped ${aage} min; swap to $temail SKIPPED (last swap $(( (now - alast) / 60 )) min ago, cooldown ${AUTH_COOLDOWN_MIN} min)"
         elif [ "$DRY" = 1 ]; then
-          log "controller: auth-stopped ${aage} min; DRY would swap the broker to $temail (refresh-capable)"
+          log "controller: auth-stopped ${aage} min; DRY would swap the broker to $temail ($tkind)"
         else
           echo "$now" > "$AUTH_STAMP"
           code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(cat "$TOKF" 2>/dev/null)" \
             | timeout 20 curl -s -o /dev/null -w '%{http_code}' --config - -X POST --data "{\"target_key\":\"$tkey\"}" "$BROKER/usage/swap" 2>/dev/null)"
-          log "controller: auth-stopped ${aage} min; swapped the broker to $temail (refresh-capable), http=${code:-none}"
+          log "controller: auth-stopped ${aage} min; swapped the broker to $temail ($tkind), http=${code:-none}"
         fi ;;
       none)
-        log "controller: auth-stopped ${aage} min; NO refresh-capable account to swap to (every other account is borrowed, stale, disabled or active); an operator /login is needed" ;;
+        log "controller: auth-stopped ${aage} min; NO refresh-capable account to swap to (every other account is borrowed, stale, disabled or active) and no unexpired long-lived token; an operator /login is needed" ;;
       *)
         log "controller: auth-stopped ${aage} min; the broker usage or the vault could not be read; no swap" ;;
     esac ;;
@@ -355,6 +390,10 @@ except Exception:
 a = [x for x in d.get("accounts") or [] if x.get("active")]
 if not a:
     print("unmeasured")
+elif a[0].get("usage_unmeasurable") and not a[0].get("capped_until_local"):
+    # Operator, 23 Dec 2026: an account on its long-lived token that the poller cannot read. The
+    # rate_limit stop IS the reading: mark it capped and rotate (POST /usage/capped).
+    print("rotate %s" % a[0].get("email"))
 elif a[0].get("unusable") or (a[0].get("five_hour_pct") or 0) >= 100 or (a[0].get("seven_day_pct") or 0) >= 100:
     print("capped %s" % a[0].get("email"))
 else:
@@ -363,9 +402,38 @@ else:
     now=$(date +%s); last=0
     [ -f "$RESUME_STAMP" ] && last=$(cat "$RESUME_STAMP" 2>/dev/null || echo 0)
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    force_resume=0
     case "${acct:-unmeasured}" in
+      rotate*)
+        # The cap-driven switch (operator, 23 Dec 2026): at most once per ROTATE_COOLDOWN_MIN, so a
+        # reserve that is capped too gets its own turn to prove it before the next rotation.
+        rlast=0; [ -f "$ROTATE_STAMP" ] && rlast=$(cat "$ROTATE_STAMP" 2>/dev/null || echo 0)
+        case "$rlast" in ''|*[!0-9]*) rlast=0 ;; esac
+        if [ $(( (now - rlast) / 60 )) -lt "$ROTATE_COOLDOWN_MIN" ]; then
+          log "controller: limit-stopped ${stopped#limit-stopped } min on ${acct#rotate } (long-lived, usage unmeasurable); rotation SKIPPED (last $(( (now - rlast) / 60 )) min ago, cooldown ${ROTATE_COOLDOWN_MIN} min)"
+        elif [ "$DRY" = 1 ]; then
+          log "controller: limit-stopped ${stopped#limit-stopped } min on ${acct#rotate } (long-lived, usage unmeasurable); DRY would mark it capped and rotate (POST /usage/capped), then resume"
+        else
+          echo "$now" > "$ROTATE_STAMP"
+          if [ -n "${NOSTROMO_BROKER_CAPPED_FILE:-}" ]; then cresp="$(cat "$NOSTROMO_BROKER_CAPPED_FILE" 2>/dev/null)"
+          else cresp="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$(cat "$TOKF" 2>/dev/null)" \
+            | timeout 30 curl -s --config - -X POST --data '{}' "$BROKER/usage/capped" 2>/dev/null)"; fi
+          rot="$(printf '%s' "$cresp" | python3 -c '
+import json, sys
+try:
+    c = (json.load(sys.stdin).get("capped") or {})
+except Exception:
+    print("error unreadable"); raise SystemExit
+print(("swapped %s" % c.get("target")) if c.get("swapped") else ("none %s" % (c.get("error") or "no target")))
+' 2>/dev/null)"
+          log "controller: limit-stopped on ${acct#rotate } (long-lived, usage unmeasurable); marked capped, rotation: ${rot:-error}"
+          case "$rot" in swapped*) acct="usable ${rot#swapped }"; force_resume=1 ;; esac
+        fi ;;
+    esac
+    case "${acct:-unmeasured}" in
+      rotate*) ;;
       usable*)
-        if [ $(( (now - last) / 60 )) -lt "$RESUME_COOLDOWN_MIN" ]; then
+        if [ "$force_resume" = 0 ] && [ $(( (now - last) / 60 )) -lt "$RESUME_COOLDOWN_MIN" ]; then
           log "controller: ${stopped#limit-stopped } min since a limit stop, ${acct}; resume SKIPPED (last resume $(( (now - last) / 60 )) min ago, cooldown ${RESUME_COOLDOWN_MIN} min)"
           # Verify the resume took (adversary panel wf_a9db463b-67b C0, 2026-09-24): a resume only
           # proves bytes reached the pty. If the newest record is STILL the rate_limit error

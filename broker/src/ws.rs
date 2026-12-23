@@ -223,6 +223,22 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
     }
 }
 
+/// Hand every `rate_limit_event` line in a headless pane's output chunk to the usage
+/// subsystem. A cheap byte check first, so ordinary lines cost one scan.
+async fn ingest_usage_lines(state: &AppState, chunk: &[u8]) {
+    if !chunk
+        .windows(b"rate_limit_event".len())
+        .any(|w| w == b"rate_limit_event")
+    {
+        return;
+    }
+    for line in String::from_utf8_lossy(chunk).lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            crate::usage::ingest_rate_limit_event(state, &v).await;
+        }
+    }
+}
+
 async fn handle_term_message(
     state: &AppState,
     pane: &Arc<PaneState>,
@@ -239,6 +255,17 @@ async fn handle_term_message(
                 .decode(bytes_b64.as_bytes())
                 .unwrap_or_default();
             let chunk = Bytes::from(decoded);
+            // A headless pane ships one stream-json line per frame. A `rate_limit_event` line
+            // carries the active account's weekly usage, the only usage a long-lived token can
+            // give (operator, 23 Dec 2026): credit it to the account (usage.rs).
+            // Only a lane on this box's live credentials file: a remote-hands lane runs on its
+            // VM's token, which lags the box's active account, so its readings are not the
+            // active account's.
+            if pane.headless.load(Ordering::Relaxed)
+                && !crate::usage::pane_runs_remote(&state.usage_config, &pane.cwd)
+            {
+                ingest_usage_lines(state, &chunk).await;
+            }
             pane.ring_raw.lock().await.push(chunk.clone());
             // Fan the raw coloured bytes out to any read-only observers
             // (the remote-viewer bridge). Never blocks; no subscribers = no-op.
@@ -356,19 +383,18 @@ async fn handle_term_message(
             }
         }
         TermToServer::SwapAccount { target_key } => {
-            // Controller-only manual failover. perform_swap does network + file
-            // IO under the credential lock, so run it off the WS receive loop.
+            // Controller-only manual failover: the ACCOUNTS panel's SWAP is a PLANNED switch
+            // by hand (operator, 23 Dec 2026): the lanes checkpoint, then the sign-in file is
+            // written, then they are told to resume (account_switch.rs). In the background,
+            // off the WS receive loop.
             if pane.role == Role::Controller {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    match crate::usage::perform_swap(&st, &target_key).await {
-                        Ok(()) => {
-                            tracing::info!("manual credential swap → {target_key} ok");
-                            crate::usage::broadcast_usage_feed(&st);
-                        }
-                        Err(e) => tracing::warn!("manual credential swap failed: {e}"),
-                    }
-                });
+                tracing::info!("manual account switch → {target_key}: starting the sequence");
+                crate::account_switch::spawn_switch(
+                    state,
+                    target_key,
+                    true,
+                    "a switch by hand (ACCOUNTS panel)".into(),
+                );
             } else {
                 tracing::warn!(pane_id=%pane.pane_id, "SwapAccount ignored: pane is not a controller");
             }
@@ -591,5 +617,173 @@ mod remove_account_wire_tests {
             TermToServer::RemoveAccount { account_key } => assert_eq!(account_key, "k1"),
             _ => panic!("remove_account decoded to the wrong variant"),
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_stream_tests {
+    use super::*;
+
+    /// The real path: a headless pane ships a `rate_limit_event` line as an `output` frame, and
+    /// the broker credits its weekly reading to the active account. A pty pane's bytes are not
+    /// read as stream-json.
+    #[tokio::test]
+    async fn a_headless_output_frame_carrying_a_rate_limit_event_reaches_the_usage_vault() {
+        use base64::Engine as _;
+        let state = AppState::for_test();
+        state.usage_vault.lock().await.accounts.insert(
+            "act".into(),
+            crate::usage::VaultEntry {
+                account_key: "act".into(),
+                ..Default::default()
+            },
+        );
+        let mut row: crate::usage::AccountUsage = serde_json::from_value(serde_json::json!({
+            "account_key": "act", "label": "act", "email": null,
+            "five_hour": {"utilization": 0.0, "resets_at_ms": null},
+            "seven_day": {"utilization": 0.0, "resets_at_ms": null},
+            "subscription_type": "max", "is_active": true, "auto_enabled": true,
+            "updated_at_ms": 0, "state": "stale"
+        }))
+        .unwrap();
+        row.is_active = true;
+        state.usage.store(std::sync::Arc::new(vec![row]));
+        let line = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"seven_day\":{\"utilization\":0.42,\"resetsAt\":4102444800,\"status\":\"allowed\"}}}}\n";
+        let frame = serde_json::json!({
+            "type": "output",
+            "bytes_b64": base64::engine::general_purpose::STANDARD.encode(line),
+        })
+        .to_string();
+
+        let pty = PaneState::new(
+            Role::Worker,
+            "w1".into(),
+            "/tmp".into(),
+            80,
+            24,
+            "tok".into(),
+        );
+        handle_term_message(&state, &pty, &frame).await.unwrap();
+        assert!(
+            state.usage_vault.lock().await.accounts["act"]
+                .stream_reading
+                .is_none(),
+            "a pty pane's output is not stream-json"
+        );
+
+        let hw = PaneState::new(
+            Role::Worker,
+            "w2".into(),
+            "/tmp".into(),
+            80,
+            24,
+            "tok".into(),
+        );
+        hw.headless.store(true, Ordering::Relaxed);
+        handle_term_message(&state, &hw, &frame).await.unwrap();
+        let r = state.usage_vault.lock().await.accounts["act"]
+            .stream_reading
+            .clone()
+            .expect("credited");
+        assert_eq!(r.seven_day_pct, 42.0);
+        assert_eq!(r.resets_at_ms, Some(4_102_444_800_000));
+    }
+
+    /// A remote-hands lane runs on its VM's token, which lags the box's active account: its
+    /// readings must never be credited to the box's active account (a lane still on A would
+    /// give B A's 95%, and a rejected A would cap-mark whatever is active). A local headless
+    /// lane's are.
+    #[tokio::test]
+    async fn a_remote_lanes_rate_limit_event_is_never_credited_to_the_boxs_active_account() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let remote_dir = dir.path().join("remote-l13");
+        let local_dir = dir.path().join("sampleproject3");
+        std::fs::create_dir_all(remote_dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let map = dir.path().join("remote-map.conf");
+        std::fs::write(
+            &map,
+            format!(
+                "# comment\n{} developer@192.0.2.115\n",
+                remote_dir.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut state = AppState::for_test();
+        std::sync::Arc::get_mut(&mut state.inner)
+            .unwrap()
+            .usage_config
+            .remote_map_path = Some(map.to_string_lossy().into());
+        state.usage_vault.lock().await.accounts.insert(
+            "act".into(),
+            crate::usage::VaultEntry {
+                account_key: "act".into(),
+                ..Default::default()
+            },
+        );
+        let row: crate::usage::AccountUsage = serde_json::from_value(serde_json::json!({
+            "account_key": "act", "label": "act", "email": null,
+            "five_hour": {"utilization": 0.0, "resets_at_ms": null},
+            "seven_day": {"utilization": 0.0, "resets_at_ms": null},
+            "subscription_type": "max", "is_active": true, "auto_enabled": true,
+            "updated_at_ms": 0, "state": "stale"
+        }))
+        .unwrap();
+        state.usage.store(std::sync::Arc::new(vec![row]));
+        let line = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"seven_day\":{\"utilization\":1.0,\"resetsAt\":4102444800,\"status\":\"rejected\"}}}}\n";
+        let frame = serde_json::json!({
+            "type": "output",
+            "bytes_b64": base64::engine::general_purpose::STANDARD.encode(line),
+        })
+        .to_string();
+        let pane = |cwd: &std::path::Path| {
+            let p = PaneState::new(
+                Role::Worker,
+                "w".into(),
+                cwd.to_string_lossy().into(),
+                80,
+                24,
+                "tok".into(),
+            );
+            p.headless.store(true, Ordering::Relaxed);
+            p
+        };
+        handle_term_message(&state, &pane(&remote_dir.join("sub")), &frame)
+            .await
+            .unwrap();
+        {
+            let v = state.usage_vault.lock().await;
+            assert!(
+                v.accounts["act"].stream_reading.is_none(),
+                "a remote lane's reading is not the box's"
+            );
+            assert_eq!(
+                v.accounts["act"].capped_until_ms, 0,
+                "and never cap-marks it"
+            );
+        }
+        handle_term_message(&state, &pane(&local_dir), &frame)
+            .await
+            .unwrap();
+        assert!(
+            state.usage_vault.lock().await.accounts["act"]
+                .stream_reading
+                .is_some(),
+            "a local headless lane's reading is credited"
+        );
+    }
+
+    #[test]
+    fn the_remote_map_reads_like_the_wrapper() {
+        let r = crate::usage::cwd_runs_remote;
+        let map = "# x\n/home/d/src/remote-l10 developer@h\n/home/d/src/sd8/ developer@h /r\nbad\n";
+        assert!(r(map, "/home/reviewer/src/remote-l10"));
+        assert!(r(map, "/home/reviewer/src/remote-l10/a"));
+        assert!(r(map, "/home/reviewer/src/sd8"));
+        assert!(!r(map, "/home/reviewer/src/remote-l100"));
+        assert!(!r(map, "/home/reviewer/src/sampleproject3"));
+        assert!(!r("# /home developer@h\n", "/home/reviewer"));
+        assert!(r("/ developer@h\n", "/anything"));
     }
 }

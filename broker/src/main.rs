@@ -4,6 +4,7 @@
 //! HTTP + WebSocket APIs so the controller can read screens and inject
 //! input. Phase 1 implements the HTTP/WS surface; Phase 3 layers MCP on top.
 
+mod account_switch;
 mod audit;
 mod auth;
 mod bus;

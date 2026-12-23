@@ -232,22 +232,23 @@ check("L RED: a never-measured account is stale and not counted in the weekly po
       recL["stale"] is True and recL.get("never_measured") is True and wr.get("pool_left_pts") == 40.0,
       f"stale={recL['stale']} pool={wr.get('pool_left_pts')}")
 
-# M (panel715a:C2/C4): the 18:17 case. Active at 74% 40 min ago, 88% now, window resets in 13 min:
-# the 100% cap falls after the reset (no cap projection), but the broker swaps at 90% in ~6 min.
+# M (panel715a:C2/C4): the 18:17 case, re-based on the 95% threshold (operator, 23 Dec 2026). Active at
+# 74% 40 min ago, 92% now, window resets in 13 min: the 100% cap falls after the reset (no cap
+# projection), but the broker swaps at 95% in ~7 min.
 def acctM(email, h5, active=False, reset_min=13):
     return {"email": email, "active": active, "h5": h5, "h5_reset_ms": MS(NOW + reset_min * timedelta(minutes=1)),
             "d7": 36.0, "d7_reset_ms": MS(NOW + 100 * H), "state": "fresh", "updated_at_ms": MS(NOW)}
 rowsM = [snap(NOW - 40 * timedelta(minutes=1), [acctM("act", 74.0, True), acctM("res", 0.0, False, 260)])]
-resM = run(rowsM, snap(NOW, [acctM("act", 88.0, True), acctM("res", 0.0, False, 260)]))
+resM = run(rowsM, snap(NOW, [acctM("act", 92.0, True), acctM("res", 0.0, False, 260)]))
 recM = next(r for r in resM["accounts"] if r["email"] == "act")
-check("M RED: the 90% swap is projected before the reset and raises budget_pressure, though no 100% cap is",
+check("M RED: the 95% swap is projected before the reset and raises budget_pressure, though no 100% cap is",
       recM.get("projected_5h_cap_in_min") is None and recM.get("projected_swap_in_min") is not None
       and recM["projected_swap_in_min"] < 30 and resM["budget_pressure"]
       and any("auto-swap threshold" in r for r in resM["reasons"]),
       f"swap={recM.get('projected_swap_in_min')} cap={recM.get('projected_5h_cap_in_min')} reasons={resM['reasons']}")
 resM2 = run(rowsM, snap(NOW, [acctM("act", 76.0, True), acctM("res", 0.0, False, 260)]))
 recM2 = next(r for r in resM2["accounts"] if r["email"] == "act")
-check("M GREEN: a slow climb that reaches 90% only after the reset projects no swap",
+check("M GREEN: a slow climb that reaches 95% only after the reset projects no swap",
       recM2.get("projected_swap_in_min") is None, f"swap={recM2.get('projected_swap_in_min')}")
 
 # N (usage-429-prelude-display, outside-guard-bounces-broker-on-429*): since #982 GET /usage carries
@@ -370,6 +371,66 @@ unp = acct("p", 40.0, NOW, 48); unp["h5"] = 5.0
 resP4 = run([], snap(NOW, [hot, unp]))
 check("P GREEN: the same reserve unpaused and fresh is 5h headroom",
       not any("5h headroom" in r for r in resP4["reasons"]), f"reasons={resP4['reasons']}")
+
+# L (long-lived tokens, operator 23 Dec 2026): GET /usage `usage_unmeasurable` true. With no reading
+# from its turns the account reads "usage unknown", never STALE or never-measured; with
+# usage_source "stream" its weekly numbers are real and not STALE either; the token's days left
+# are shown; a cap mark is UNUSABLE; and the weekly warning fires at 95% / allowed_warning.
+LL_EXP = MS(NOW + 300 * 24 * H)
+
+
+def broker_row(email, active=False, unmeasurable=True, source=None, status=None, d7=0.0, updated=0,
+               exp=LL_EXP, capped=0, h5open=False):
+    return {"email": email, "is_active": active, "state": "fresh" if source == "stream" else "stale",
+            "five_hour": {"utilization": 0.0, "resets_at_ms": None, "open": h5open},
+            "seven_day": {"utilization": d7, "resets_at_ms": MS(NOW + 48 * H), "open": source == "stream"},
+            "updated_at_ms": updated, "usage_unmeasurable": unmeasurable, "usage_source": source,
+            "usage_status": status, "token_expires_at_ms": exp, "capped_until_ms": capped}
+
+
+snL = m._snapshot({"accounts": [broker_row("u", active=True), broker_row("r")]}, NOW)
+resL = run([], snL)
+recU = next(r for r in resL["accounts"] if r["email"] == "u")
+hL = m._human(resL, None)
+check("L RED: an unmeasurable account with no reading reads 'usage unknown', not STALE",
+      recU["usage_unknown"] and not recU["stale"] and "usage unknown" in hL.splitlines()[0]
+      and "STALE" not in hL.splitlines()[0], hL.splitlines()[0])
+check("L RED: it is not in stale_accounts and is listed in usage_unknown_accounts",
+      "u" not in resL["stale_accounts"] and resL["usage_unknown_accounts"] == ["u", "r"],
+      f"stale={resL['stale_accounts']} unknown={resL.get('usage_unknown_accounts')}")
+check("L RED: the long-lived token's days left are shown",
+      recU["token_days_left"] == 300.0 and "long-lived token 300 days left" in hL.splitlines()[0], hL.splitlines()[0])
+check("L GREEN: an unknown long-lived reserve keeps 'no account has headroom' from firing",
+      not any("headroom" in r for r in resL["reasons"]), f"reasons={resL['reasons']}")
+resL2 = run([], m._snapshot({"accounts": [broker_row("u", active=True), broker_row("r", exp=MS(NOW - H))]}, NOW))
+check("L GREEN: an EXPIRED reserve reads TOKEN EXPIRED and is not that fallback",
+      "TOKEN EXPIRED" in m._human(resL2, None) and any("headroom" in r for r in resL2["reasons"]),
+      f"reasons={resL2['reasons']}")
+snS = m._snapshot({"accounts": [broker_row("s", active=True, source="stream", status="allowed", d7=40.0,
+                                           updated=MS(NOW - 3 * H))]}, NOW)
+resS = run([], snS)
+recS = resS["accounts"][0]
+check("L RED: a 3 h-old stream reading is a real weekly number, not STALE",
+      recS["seven_day_pct"] == 40.0 and not recS["stale"] and not recS["usage_unknown"]
+      and "weekly from its own turns" in m._human(resS, None).splitlines()[0], m._human(resS, None).splitlines()[0])
+check("L GREEN: 40% weekly raises no warning", not resS["budget_pressure"], f"reasons={resS['reasons']}")
+resW = run([], m._snapshot({"accounts": [broker_row("s", active=True, source="stream", status="allowed",
+                                                    d7=95.0, updated=MS(NOW))]}, NOW))
+check("L RED: at 95% weekly the warning says usage is maxing out shortly",
+      any("maxing out shortly" in r for r in resW["reasons"]), f"reasons={resW['reasons']}")
+resW2 = run([], m._snapshot({"accounts": [broker_row("s", active=True, source="stream", status="allowed_warning",
+                                                     d7=80.0, updated=MS(NOW))]}, NOW))
+check("L RED: allowed_warning raises the warning below 95% too",
+      any("maxing out shortly" in r and "allowed_warning" in r for r in resW2["reasons"]), f"reasons={resW2['reasons']}")
+resC = run([], m._snapshot({"accounts": [broker_row("c", active=True, capped=MS(NOW + 2 * H))]}, NOW))
+check("L RED: a cap-marked active account is UNUSABLE and says until when",
+      resC["accounts"][0]["unusable"] and "CAPPED until" in m._human(resC, None)
+      and any("capped until" in r for r in resC["reasons"]), f"reasons={resC['reasons']}")
+resB = run([], m._snapshot({"accounts": [broker_row("b", active=True, unmeasurable=False, exp=None,
+                                                    d7=30.0, updated=MS(NOW))]}, NOW))
+check("L GREEN: a browser-measured row is unchanged (no token line, no unknown flag)",
+      "days left" not in m._human(resB, None) and not resB["accounts"][0]["usage_unknown"],
+      m._human(resB, None).splitlines()[0])
 
 print(f"selftest: {'PASS' if not fails else 'FAIL'} ({checks - fails}/{checks})")
 sys.exit(1 if fails else 0)

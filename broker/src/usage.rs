@@ -159,6 +159,47 @@ pub struct UsageConfig {
     /// a painful manual re-login on your own machine. Case-insensitive; empty by
     /// default (no account is deprioritised).
     pub prefer_last_emails: Vec<String>,
+    /// Long-lived tokens (operator, 23 Dec 2026): when the ACTIVE account runs on its browser
+    /// login and that login's refresh token expires within this many seconds, and the account
+    /// holds a usable long-lived token, the broker moves the live file onto the account's own
+    /// long-lived token (the same account, so nothing else changes). Default 2 h.
+    pub long_lived_handover_secs: i64,
+    /// How long a cap mark lasts when nothing says the WEEKLY window is spent (no `resets_at_ms`
+    /// in the `POST /usage/capped` body, and no weekly reading that is itself capped). A stop
+    /// may be a shorter window's, so the mark is short: the account's next turn reports its
+    /// own weekly reading, and a `rejected` one marks it until the weekly reset. Default 5 h.
+    pub cap_mark_default_secs: i64,
+    /// A `rate_limit_event` that arrives within this many seconds of a swap is not credited to
+    /// the new active account: a turn already in flight at the swap may still report the old
+    /// one. Default 90 s.
+    pub stream_quiet_after_swap_secs: i64,
+    /// Account switches with the lanes (operator, 23 Dec 2026; `account_switch.rs`): how long a
+    /// planned switch waits for every lane to confirm its checkpoint before it writes the sign-in
+    /// file anyway. Short, so no lane holds a switch past the final threshold. Default 180 s.
+    pub checkpoint_timeout_secs: i64,
+    /// "Switch coming": the lanes are asked to update their checkpoints when the active account
+    /// reaches `swap_threshold_pct` minus this (or reads `allowed_warning`). Default 2 points.
+    pub checkpoint_announce_margin_pct: f64,
+    /// Periodic checkpoint request to every lane (for unplanned switches), in seconds; 0 = off.
+    /// Default 3600.
+    pub checkpoint_interval_secs: i64,
+    /// The PRIME rule: move onto any eligible account whose weekly window reads 0%, even while
+    /// the active account is well under the threshold. OFF by default (operator's checkpoint
+    /// order, 23 Dec 2026: "prefer keeping each active workstream on its originating account
+    /// until a natural handover point"; after a mass cap reset it would switch once per
+    /// cooldown through every account). Off, a switch happens only at the swap line, at a cap,
+    /// off a dead login, or by hand.
+    pub prime_zero_weekly: bool,
+    /// Test-only endpoint overrides (never read from the file): the profile endpoint and the
+    /// refresh endpoints. `None` = the real hosts.
+    #[serde(skip)]
+    pub profile_url: Option<String>,
+    #[serde(skip)]
+    pub token_urls: Option<Vec<String>>,
+    /// Test-only: the remote-hands map (`remote-map.conf`). `None` = `$NOSTROMO_REMOTE_MAP`, else
+    /// `~/.nostromo-review-term/remote/remote-map.conf` (under test: no map).
+    #[serde(skip)]
+    pub remote_map_path: Option<String>,
 }
 
 impl Default for UsageConfig {
@@ -171,13 +212,24 @@ impl Default for UsageConfig {
             credential_path: None,
             extra_credential_paths: Vec::new(),
             labels: BTreeMap::new(),
-            swap_threshold_pct: 90.0,
+            // 95 (operator, 23 Dec 2026: "make the swap threshold 95%"); it was 90.
+            swap_threshold_pct: 95.0,
             swap_final_threshold_pct: 98.0,
             swap_windows: vec!["five_hour".into(), "seven_day".into()],
             swap_cooldown_secs: 900,
             autoswap_default: false,
             autoswap: None,
             prefer_last_emails: Vec::new(),
+            long_lived_handover_secs: 2 * 3600,
+            cap_mark_default_secs: 5 * 3600,
+            stream_quiet_after_swap_secs: 90,
+            checkpoint_timeout_secs: 180,
+            checkpoint_announce_margin_pct: 2.0,
+            checkpoint_interval_secs: 3600,
+            prime_zero_weekly: false,
+            profile_url: None,
+            token_urls: None,
+            remote_map_path: None,
         }
     }
 }
@@ -295,6 +347,80 @@ impl UsageConfig {
         }
         claude_config_dir().join(".credentials.json")
     }
+
+    /// The config dir whose `${dir}.lock` guards the credentials file: the file's own
+    /// directory when `credential_path` is set (so a test's temp file never takes the real
+    /// `~/.claude.lock`), else Claude Code's config dir.
+    fn lock_dir(&self) -> PathBuf {
+        if self.credential_path.is_some() {
+            if let Some(d) = self.credential_path().parent() {
+                return d.to_path_buf();
+            }
+        }
+        claude_config_dir()
+    }
+
+    fn profile_url(&self) -> &str {
+        self.profile_url.as_deref().unwrap_or(PROFILE_URL)
+    }
+
+    fn token_urls(&self) -> Vec<String> {
+        self.token_urls
+            .clone()
+            .unwrap_or_else(|| vec![TOKEN_URL_PRIMARY.into(), TOKEN_URL_FALLBACK.into()])
+    }
+
+    fn remote_map_file(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.remote_map_path {
+            return Some(PathBuf::from(p));
+        }
+        if cfg!(test) {
+            return None;
+        }
+        if let Some(p) = std::env::var_os("NOSTROMO_REMOTE_MAP").filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".nostromo-review-term/remote/remote-map.conf"))
+    }
+}
+
+/// Whether a lane whose working folder is `cwd` runs its `claude` on a remote VM: the same
+/// longest-prefix rule as the remote-hands wrapper (`tools/nostromo-remote/bin/claude`) over
+/// `remote-map.conf` (`<local-cwd-prefix> <user@host> [remote-cwd-prefix]`, `#` comments),
+/// checked against the folder and its physical path. No map, or an unreadable one, means local,
+/// as the wrapper reads it.
+pub fn cwd_runs_remote(map: &str, cwd: &str) -> bool {
+    let phys = std::fs::canonicalize(cwd)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    map.lines().any(|line| {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return false;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(prefix), Some(_host)) = (it.next(), it.next()) else {
+            return false;
+        };
+        let prefix = if prefix == "/" {
+            "/"
+        } else {
+            prefix.trim_end_matches('/')
+        };
+        std::iter::once(cwd)
+            .chain(phys.as_deref())
+            .any(|p| prefix == "/" || p == prefix || p.starts_with(&format!("{prefix}/")))
+    })
+}
+
+/// Whether a pane runs on a remote VM's token (remote hands) rather than this box's live
+/// credentials file. Its turns' usage readings belong to the VM's account, which lags the box's
+/// active account by minutes to hours, so they are never credited to the box's.
+pub fn pane_runs_remote(cfg: &UsageConfig, cwd: &str) -> bool {
+    cfg.remote_map_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|m| cwd_runs_remote(&m, cwd))
 }
 
 /// Claude Code's config dir, computed the same way the binary does:
@@ -418,6 +544,27 @@ pub struct AccountUsage {
     /// The operator's reason for the no-poll entry, if one was given.
     #[serde(default)]
     pub nopoll_reason: Option<String>,
+    /// True when the poller cannot read this account's usage from the usage endpoint, because
+    /// the credential it would use is the account's LONG-LIVED token (inference scope only; the
+    /// endpoint answers 403). No usage request or refresh is sent for it. Its numbers, if any,
+    /// come from its own turns (`usage_source: "stream"`); otherwise a reader shows
+    /// "usage unknown", never STALE or frozen.
+    #[serde(default)]
+    pub usage_unmeasurable: bool,
+    /// When the account's long-lived token stops being used, epoch ms (`None` = it has none).
+    #[serde(default)]
+    pub token_expires_at_ms: Option<i64>,
+    /// Where the numbers came from: `None` = the usage endpoint (or none); `"stream"` = a turn's
+    /// `rate_limit_event` taken while this account was active (weekly window only).
+    #[serde(default)]
+    pub usage_source: Option<String>,
+    /// The stream reading's status (`allowed`, `allowed_warning`, `rejected`), when
+    /// `usage_source` is `"stream"`.
+    #[serde(default)]
+    pub usage_status: Option<String>,
+    /// Cap mark (see `VaultEntry::capped_until_ms`); 0 = not marked.
+    #[serde(default)]
+    pub capped_until_ms: i64,
 }
 
 pub type UsageStore = ArcSwap<Vec<AccountUsage>>;
@@ -678,6 +825,121 @@ pub struct VaultEntry {
     /// The seconds that backoff was set for (see `AccountUsage::retry_after_secs`).
     #[serde(default)]
     pub retry_after_secs: i64,
+    /// The account's LONG-LIVED inference-only token (`claude setup-token`, one year), loaded by
+    /// `POST /usage/import-long-lived` (operator, 23 Dec 2026). Its own field, NEVER inside
+    /// `raw_oauth`: capture writes `raw_oauth` from the live file every poll, so a token kept
+    /// there would be overwritten by (or would overwrite) a browser login for the same account.
+    /// SECRET (the token); `None` = the account has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_lived: Option<LongLivedToken>,
+    /// Cap mark for the cap-driven fallback: epoch ms before which this account is "capped
+    /// until reset" and is no failover target (set by `POST /usage/capped` on a rate_limit stop,
+    /// or by a `rejected` stream reading). 0 = not marked. Not a secret.
+    #[serde(default)]
+    pub capped_until_ms: i64,
+    /// When the last refresh of this account's BROWSER login failed, epoch ms (0 = never, or a
+    /// newer login was captured since). Read only for an account that also holds a usable
+    /// long-lived token: such an account stops POSTing a dead refresh token every cycle.
+    #[serde(default)]
+    pub browser_refresh_failed_ms: i64,
+    /// The account's last WEEKLY reading taken from a turn's `rate_limit_event` while it was the
+    /// active account (the only usage signal a long-lived token can give: it has no
+    /// `user:profile` scope for the usage endpoint). Kept as its value until `resets_at_ms`
+    /// passes. Not a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_reading: Option<StreamReading>,
+}
+
+/// A long-lived (one-year, inference-only) token for one account. `Debug` never prints the token.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct LongLivedToken {
+    /// SECRET.
+    pub access_token: String,
+    /// When the operator minted it, epoch ms (from the SSM description or first version).
+    #[serde(default)]
+    pub minted_ms: i64,
+    /// When the broker stops using it, epoch ms: mint + 365 d - 7 d, so the broker reads
+    /// "expired" a week before the server does.
+    #[serde(default)]
+    pub expires_ms: i64,
+}
+
+impl std::fmt::Debug for LongLivedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LongLivedToken")
+            .field("access_token", &"<redacted>")
+            .field("minted_ms", &self.minted_ms)
+            .field("expires_ms", &self.expires_ms)
+            .finish()
+    }
+}
+
+impl LongLivedToken {
+    /// Present and not past `expires_ms`. The ONLY test that admits a long-lived account as a
+    /// failover target or a swap credential (never `refreshToken == ""`).
+    pub fn usable(&self, now_ms: i64) -> bool {
+        !self.access_token.is_empty() && self.expires_ms > now_ms
+    }
+
+    /// The credentials-file object for this token, in the shape Claude Code reads (measured by
+    /// the observer, 23 Dec: such a file runs real turns and is left unchanged by them).
+    fn creds_object(&self, entry: &VaultEntry) -> serde_json::Value {
+        let mut o = serde_json::json!({
+            "accessToken": self.access_token,
+            "refreshToken": "",
+            "expiresAt": self.expires_ms,
+            "scopes": ["user:inference"],
+        });
+        let sub = entry
+            .raw_oauth
+            .get("subscriptionType")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(entry.subscription_type.clone()).filter(|s| !s.is_empty()));
+        if let Some(s) = sub {
+            o["subscriptionType"] = serde_json::Value::String(s);
+        }
+        if let Some(t) = entry
+            .raw_oauth
+            .get("rateLimitTier")
+            .filter(|v| !v.is_null())
+        {
+            o["rateLimitTier"] = t.clone();
+        }
+        o
+    }
+}
+
+/// One weekly reading from a turn's `rate_limit_event` (`rate_limit_info.unifiedWindows.seven_day`).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct StreamReading {
+    /// Weekly utilisation as a PERCENT (0..100), like the usage endpoint's.
+    pub seven_day_pct: f64,
+    /// When the weekly window resets, epoch ms.
+    #[serde(default)]
+    pub resets_at_ms: Option<i64>,
+    /// `allowed`, `allowed_warning` or `rejected` (as the event says it).
+    #[serde(default)]
+    pub status: String,
+    /// When the broker took the reading, epoch ms.
+    #[serde(default)]
+    pub at_ms: i64,
+}
+
+impl StreamReading {
+    /// Still the account's value: its window has not reset yet. A reading with no reset time
+    /// counts for at most seven days.
+    pub fn valid(&self, now_ms: i64) -> bool {
+        match self.resets_at_ms {
+            Some(r) => r > now_ms,
+            None => now_ms.saturating_sub(self.at_ms) < 7 * 24 * 3600 * 1000,
+        }
+    }
+    /// The event said the account is refused (or it reads 100%).
+    pub fn capped(&self) -> bool {
+        self.status == "rejected" || self.seven_day_pct >= 100.0
+    }
 }
 
 impl VaultEntry {
@@ -686,13 +948,56 @@ impl VaultEntry {
             .get("accessToken")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
     }
+    /// The browser login's refresh token. An EMPTY one is None: a long-lived or lent credential
+    /// object carries `refreshToken: ""`, and no refresh POST may ever carry an empty token.
     fn refresh_token(&self) -> Option<String> {
         self.raw_oauth
             .get("refreshToken")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
     }
+    /// The long-lived token, when present and unexpired.
+    fn usable_long_lived(&self, now_ms: i64) -> Option<&LongLivedToken> {
+        self.long_lived.as_ref().filter(|l| l.usable(now_ms))
+    }
+    /// Whether a live access token is this entry's long-lived token.
+    fn is_long_lived_token(&self, token: &str) -> bool {
+        self.long_lived
+            .as_ref()
+            .is_some_and(|l| !l.access_token.is_empty() && l.access_token == token)
+    }
+}
+
+/// Which of an entry's credentials a live access token is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredKind {
+    /// The browser login (`raw_oauth.accessToken`).
+    Browser,
+    /// The long-lived token (`long_lived.access_token`).
+    LongLived,
+}
+
+/// Identity by LOCAL MATCH (operator plan a'', 23 Dec): the vault entry whose browser or
+/// long-lived access token equals `token`. A long-lived token cannot read the profile endpoint
+/// (403, no `user:profile` scope), so this is the only way the broker can name it.
+fn match_local(accounts: &BTreeMap<String, VaultEntry>, token: &str) -> Option<(String, CredKind)> {
+    if token.is_empty() {
+        return None;
+    }
+    for (k, e) in accounts {
+        if e.is_long_lived_token(token) {
+            return Some((k.clone(), CredKind::LongLived));
+        }
+    }
+    for (k, e) in accounts {
+        if e.access_token().as_deref() == Some(token) {
+            return Some((k.clone(), CredKind::Browser));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1115,10 +1420,11 @@ fn fmt_local_ms(ms: i64) -> String {
 
 async fn fetch_profile(
     client: &reqwest::Client,
+    profile_url: &str,
     access_token: &str,
 ) -> anyhow::Result<ProfileAccount> {
     let resp = client
-        .get(PROFILE_URL)
+        .get(profile_url)
         .bearer_auth(access_token)
         .header("anthropic-beta", OAUTH_BETA)
         .send()
@@ -1136,15 +1442,21 @@ async fn fetch_profile(
 /// response; the caller MUST persist any rotated `refresh_token`.
 async fn refresh_access(
     client: &reqwest::Client,
+    token_urls: &[String],
     refresh_token: &str,
 ) -> anyhow::Result<RefreshResponse> {
+    // Never POST an empty refresh token (a long-lived or lent credential object carries
+    // `refreshToken: ""`; `VaultEntry::refresh_token` already filters it, this is the backstop).
+    if refresh_token.is_empty() {
+        anyhow::bail!("no refresh token");
+    }
     let body = serde_json::json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
         "client_id": std::env::var("NOSTROMO_REVIEW_CLIENT_ID").unwrap_or_else(|_| OAUTH_CLIENT_ID.to_owned()),
     });
     let mut last_err = anyhow::anyhow!("no attempt");
-    for url in [TOKEN_URL_PRIMARY, TOKEN_URL_FALLBACK] {
+    for url in token_urls.iter().map(String::as_str) {
         match client.post(url).json(&body).send().await {
             Ok(resp) => {
                 let status = resp.status();
@@ -1170,6 +1482,9 @@ struct Identity {
     account_key: String,
     email: Option<String>,
     display_name: Option<String>,
+    /// `Some` when the token was matched against the vault (which credential it is); `None`
+    /// when the profile endpoint named it.
+    local: Option<CredKind>,
 }
 
 fn account_from_profile(p: ProfileAccount) -> Option<Identity> {
@@ -1178,6 +1493,7 @@ fn account_from_profile(p: ProfileAccount) -> Option<Identity> {
         account_key,
         email: p.email,
         display_name: p.display_name.or(p.full_name),
+        local: None,
     })
 }
 
@@ -1305,6 +1621,9 @@ async fn run_cycle(
     // 3. Phase 2 — failover suggestion / auto-swap.
     maybe_swap(state, &results, active_key.as_deref()).await;
 
+    // 4. The periodic lane checkpoint request (for unplanned switches).
+    crate::account_switch::maybe_periodic(state).await;
+
     Ok(())
 }
 
@@ -1381,14 +1700,16 @@ async fn cycle_rows(
                 until_ms = ?np.until_ms,
                 "usage no-poll list: not polling this account"
             );
-            results.push(nopoll_row(
+            let mut row = nopoll_row(
                 &key,
                 label_for(&state.usage_config, &entry),
                 &entry,
                 is_active,
                 prev.iter().find(|u| u.account_key == key),
                 np,
-            ));
+            );
+            annotate_row(&mut row, &entry, now);
+            results.push(row);
             continue;
         }
         let held = if to_poll.contains(&key) {
@@ -1411,6 +1732,10 @@ async fn cycle_rows(
             }
             None => poll_one(state, &key, is_active, ident_cache, usage_url).await,
         };
+        let mut usage = usage;
+        if let Some(e) = entries.get(&key) {
+            annotate_row(&mut usage, e, now);
+        }
         results.push(usage);
     }
     // Deterministic order: active first, then by label (shared with the instant
@@ -1428,25 +1753,32 @@ async fn cycle_rows(
 /// Read the live credentials file fresh, resolve its account identity, and
 /// upsert it into the vault (the active account always gets the freshest
 /// tokens). Returns the active `account_key`, or None if no readable login.
+///
+/// A live file holding an account's LONG-LIVED token is named by local match and only marks
+/// the account active: it is never copied into `raw_oauth`, and `long_lived` is never touched.
 async fn capture_active(
     state: &AppState,
     ident_cache: &mut std::collections::HashMap<String, Identity>,
 ) -> Option<String> {
     let cfg = &state.usage_config;
     let creds = read_creds(&cfg.credential_path())?;
-    let ident = resolve_identity(&state.usage_http, &creds.access_token, ident_cache).await?;
+    let ident = resolve_identity(state, &creds.access_token, ident_cache).await?;
     let account_key = ident.account_key.clone();
 
     let mut vault = state.usage_vault.lock().await;
+    if ident.local == Some(CredKind::LongLived) {
+        if let Some(e) = vault.accounts.get_mut(&account_key) {
+            e.last_seen_active_ms = now_millis();
+        }
+        vault.save_or_warn("poll cycle: active account on its long-lived token");
+        return Some(account_key);
+    }
     let entry = vault
         .accounts
         .entry(account_key.clone())
         .or_insert_with(VaultEntry::default);
     entry.account_key = account_key.clone();
-    entry.raw_oauth = creds.raw.clone();
-    entry.expires_at_ms = creds.expires_at_ms;
-    entry.refresh_token_expires_at_ms = creds.refresh_token_expires_at_ms;
-    entry.subscription_type = creds.subscription_type.clone();
+    capture_browser_login(entry, &creds);
     entry.last_seen_active_ms = now_millis();
     if entry.email.is_none() {
         entry.email = ident.email.clone();
@@ -1458,20 +1790,53 @@ async fn capture_active(
     Some(account_key)
 }
 
-/// Resolve an access token to a stable account identity, caching the result.
+/// Copy a live BROWSER login into an entry's `raw_oauth` (never its `long_lived`). A new login
+/// (a different access token) clears the entry's refresh-failure mark.
+fn capture_browser_login(entry: &mut VaultEntry, creds: &OAuthView) {
+    if entry.access_token().as_deref() != Some(creds.access_token.as_str()) {
+        entry.browser_refresh_failed_ms = 0;
+    }
+    entry.raw_oauth = creds.raw.clone();
+    entry.expires_at_ms = creds.expires_at_ms;
+    entry.refresh_token_expires_at_ms = creds.refresh_token_expires_at_ms;
+    entry.subscription_type = creds.subscription_type.clone();
+}
+
+/// Resolve an access token to a stable account identity: LOCAL MATCH against the vault first
+/// (a browser or long-lived token the vault holds), then the cache, then the profile endpoint.
+/// A long-lived token has no `user:profile` scope, so the endpoint would answer 403 for it.
 async fn resolve_identity(
-    client: &reqwest::Client,
+    state: &AppState,
     access_token: &str,
     cache: &mut std::collections::HashMap<String, Identity>,
 ) -> Option<Identity> {
+    {
+        let vault = state.usage_vault.lock().await;
+        if let Some((k, kind)) = match_local(&vault.accounts, access_token) {
+            let e = &vault.accounts[&k];
+            return Some(Identity {
+                account_key: k.clone(),
+                email: e.email.clone(),
+                display_name: e.display_name.clone(),
+                local: Some(kind),
+            });
+        }
+    }
     if let Some(id) = cache.get(access_token) {
         return Some(Identity {
             account_key: id.account_key.clone(),
             email: id.email.clone(),
             display_name: id.display_name.clone(),
+            local: None,
         });
     }
-    let acct = fetch_profile(client, access_token).await.ok()?;
+    let acct = fetch_profile(
+        &state.usage_http,
+        state.usage_config.profile_url(),
+        access_token,
+    )
+    .await
+    .ok()?;
     let ident = account_from_profile(acct)?;
     cache.insert(
         access_token.to_string(),
@@ -1479,6 +1844,7 @@ async fn resolve_identity(
             account_key: ident.account_key.clone(),
             email: ident.email.clone(),
             display_name: ident.display_name.clone(),
+            local: None,
         },
     );
     Some(ident)
@@ -1562,10 +1928,18 @@ async fn poll_one(
 
     // Decide which token to use.
     let mut needs_login = false;
+    // The credential this account runs on is its LONG-LIVED token: inference scope only, so the
+    // usage endpoint cannot be asked (403). No usage request and no refresh for it.
+    let mut long_lived_cred = false;
+    let ll_usable = entry.usable_long_lived(now_millis()).is_some();
     if is_active {
         // Active account: use the file's token directly (never refresh here).
         if let Some(creds) = read_creds(&cfg.credential_path()) {
-            token = Some(creds.access_token);
+            if entry.is_long_lived_token(&creds.access_token) {
+                long_lived_cred = true;
+            } else {
+                token = Some(creds.access_token);
+            }
         }
     } else {
         // Inactive: refresh if the cached access token is missing or near expiry.
@@ -1576,28 +1950,61 @@ async fn poll_one(
             // switched mid-cycle), never refresh it; use the file token.
             let live = read_creds(&cfg.credential_path());
             let live_key = match &live {
-                Some(c) => resolve_identity(client, &c.access_token, ident_cache)
+                Some(c) => resolve_identity(state, &c.access_token, ident_cache)
                     .await
                     .map(|i| i.account_key),
                 None => None,
             };
+            let now = now_millis();
+            let browser_dead = entry.refresh_token().is_none()
+                || entry.browser_refresh_failed_ms > 0
+                || (entry.refresh_token_expires_at_ms > 0
+                    && entry.refresh_token_expires_at_ms <= now);
             if live_key.as_deref() == Some(account_key) {
-                token = live.map(|c| c.access_token);
+                match live {
+                    Some(c) if entry.is_long_lived_token(&c.access_token) => long_lived_cred = true,
+                    Some(c) => token = Some(c.access_token),
+                    None => {}
+                }
+            } else if ll_usable && browser_dead {
+                // No live browser login to refresh: the long-lived token carries the account.
+                long_lived_cred = true;
             } else if let Some(rt) = entry.refresh_token() {
-                match refresh_access(client, &rt).await {
+                match refresh_access(client, &cfg.token_urls(), &rt).await {
                     Ok(r) => {
                         persist_refresh(state, account_key, &r).await;
                         token = Some(r.access_token);
                     }
                     Err(e) => {
                         tracing::debug!("refresh failed for {account_key}: {e}");
-                        needs_login = true;
+                        {
+                            let mut vault = state.usage_vault.lock().await;
+                            if let Some(v) = vault.accounts.get_mut(account_key) {
+                                v.browser_refresh_failed_ms = now;
+                            }
+                            vault.save_or_warn("poll cycle: browser refresh failed");
+                        }
+                        if ll_usable {
+                            long_lived_cred = true;
+                        } else {
+                            needs_login = true;
+                        }
                     }
                 }
             } else {
                 needs_login = true;
             }
         }
+    }
+
+    if long_lived_cred {
+        return long_lived_row(
+            account_key,
+            label_for(cfg, &entry),
+            &entry,
+            is_active,
+            now_millis(),
+        );
     }
 
     let label = label_for(cfg, &entry);
@@ -1628,6 +2035,11 @@ async fn poll_one(
             nopoll: false,
             nopoll_until_ms: None,
             nopoll_reason: None,
+            usage_unmeasurable: false,
+            token_expires_at_ms: None,
+            usage_source: None,
+            usage_status: None,
+            capped_until_ms: 0,
         };
     }
 
@@ -1688,6 +2100,11 @@ async fn poll_one(
                 nopoll: false,
                 nopoll_until_ms: None,
                 nopoll_reason: None,
+                usage_unmeasurable: false,
+                token_expires_at_ms: None,
+                usage_source: None,
+                usage_status: None,
+                capped_until_ms: 0,
             }
         }
         Err(UsageFetchError::RateLimited {
@@ -1834,7 +2251,70 @@ fn degraded(
         nopoll: false,
         nopoll_until_ms: None,
         nopoll_reason: None,
+        usage_unmeasurable: false,
+        token_expires_at_ms: None,
+        usage_source: None,
+        usage_status: None,
+        capped_until_ms: 0,
     }
+}
+
+/// The row for an account whose credential is its long-lived token: the poller sends it no
+/// usage request. With a valid stream reading (taken from its own turns while it was active,
+/// kept until its weekly reset passes) the row is a real weekly measurement (`Fresh`,
+/// `usage_source: "stream"`, no 5h window); without one its usage is unknown (`Stale`, empty
+/// windows), and only the cap-driven fallback may pick it.
+fn long_lived_row(
+    account_key: &str,
+    label: String,
+    entry: &VaultEntry,
+    is_active: bool,
+    now_ms: i64,
+) -> AccountUsage {
+    let mut u = degraded(
+        account_key,
+        label,
+        entry.email.clone(),
+        entry.subscription_type.clone(),
+        is_active,
+        !entry.excluded_from_auto,
+        &None,
+    );
+    u.five_hour = UsageWindow::absent();
+    u.seven_day = UsageWindow::absent();
+    u.usage_unmeasurable = true;
+    if let Some(r) = entry.stream_reading.as_ref().filter(|r| r.valid(now_ms)) {
+        let pct = if r.capped() {
+            r.seven_day_pct.max(100.0)
+        } else {
+            r.seven_day_pct
+        };
+        u.seven_day = UsageWindow {
+            utilization: pct,
+            resets_at_ms: r.resets_at_ms,
+            open: true,
+        };
+        u.state = UsageState::Fresh;
+        u.updated_at_ms = r.at_ms;
+        u.usage_source = Some("stream".into());
+        u.usage_status = Some(r.status.clone()).filter(|s| !s.is_empty());
+    }
+    annotate_row(&mut u, entry, now_ms);
+    u
+}
+
+/// The long-lived token's expiry and the cap mark, on every row (neither is a secret).
+fn annotate_row(u: &mut AccountUsage, entry: &VaultEntry, now_ms: i64) {
+    u.token_expires_at_ms = entry
+        .long_lived
+        .as_ref()
+        .filter(|l| !l.access_token.is_empty())
+        .map(|l| l.expires_ms);
+    u.capped_until_ms = if entry.capped_until_ms > now_ms {
+        entry.capped_until_ms
+    } else {
+        0
+    };
 }
 
 async fn last_known_usage(state: &AppState, account_key: &str) -> Option<AccountUsage> {
@@ -2004,6 +2484,10 @@ enum SwapTier {
     /// No reserve below the threshold and none chosen by the final tier: a dead or
     /// capped (100%) active login moves to the most-headroom reserve.
     LastResort,
+    /// No measured reserve qualifies and the active account must move (dead, capped, cap-marked
+    /// or over the threshold): a long-lived reserve with no reading yet (operator, 23 Dec 2026).
+    /// `capped` = the active account can do no work (capped or dead).
+    LongLivedFallback { capped: bool },
 }
 
 impl SwapTier {
@@ -2016,6 +2500,9 @@ impl SwapTier {
                 "final pre-cap: active at/over the final threshold; no reserve under threshold"
             }
             SwapTier::LastResort => "relieve capped active; no reserve under threshold",
+            SwapTier::LongLivedFallback { .. } => {
+                "cap-driven fallback: a long-lived reserve with no reading yet"
+            }
         }
     }
 
@@ -2027,8 +2514,14 @@ impl SwapTier {
     /// cap inside the window, which is the block the Captain described. The tier cannot
     /// thrash: it fires only from an account at/over the final threshold onto one below
     /// it, so each bypass uses up one reserve's last band and never swaps back.
+    /// The long-lived fallback off a CAPPED or dead active account does too: that account does no
+    /// work, so waiting out the cooldown only loses time, and each move marks or measures the
+    /// account it leaves, so it cannot swap back onto it.
     fn bypasses_cooldown(self) -> bool {
-        matches!(self, SwapTier::FinalPreCap)
+        matches!(
+            self,
+            SwapTier::FinalPreCap | SwapTier::LongLivedFallback { capped: true }
+        )
     }
 }
 
@@ -2037,7 +2530,9 @@ fn swap_allowed_now(tier: SwapTier, last_swap_ms: i64, now_ms: i64, cooldown_sec
     tier.bypasses_cooldown() || !cooldown_blocks(last_swap_ms, now_ms, cooldown_secs)
 }
 
-/// [`select_swap_target`]'s rules, returning the tier that chose the target as well.
+/// [`select_swap_target`]'s rules, returning the tier that chose the target as well (priming on,
+/// as the rules' own tests read them; the poller goes through [`select_swap_with`]).
+#[cfg(test)]
 fn select_swap<'a>(
     results: &'a [AccountUsage],
     active_key: &str,
@@ -2045,6 +2540,27 @@ fn select_swap<'a>(
     final_threshold: f64,
     windows: &[String],
     prefer_last_emails: &[String],
+) -> Option<(&'a AccountUsage, SwapTier)> {
+    select_swap_with(
+        results,
+        active_key,
+        threshold,
+        final_threshold,
+        windows,
+        prefer_last_emails,
+        true,
+    )
+}
+
+/// [`select_swap`] with the PRIME rule switchable (`UsageConfig::prime_zero_weekly`).
+fn select_swap_with<'a>(
+    results: &'a [AccountUsage],
+    active_key: &str,
+    threshold: f64,
+    final_threshold: f64,
+    windows: &[String],
+    prefer_last_emails: &[String],
+    prime: bool,
 ) -> Option<(&'a AccountUsage, SwapTier)> {
     let eligible = |u: &&AccountUsage| {
         u.account_key != active_key && u.state == UsageState::Fresh && u.auto_enabled
@@ -2058,6 +2574,7 @@ fn select_swap<'a>(
     //    relieve target below.
     if let Some(t) = results
         .iter()
+        .filter(|_| prime)
         .filter(eligible)
         .filter(|u| u.seven_day.utilization <= 0.0)
         .filter(|u| !near_five_hour_cap(u, threshold))
@@ -2264,29 +2781,193 @@ fn refresh_capable_keys(
         .collect()
 }
 
-/// Evaluate the failover trigger. In manual mode we only surface a suggestion
-/// (via the log); in auto mode we perform the swap (cooldown-gated).
-async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Option<&str>) {
-    let cfg = &state.usage_config;
-    let Some(active_key) = active_key else { return };
-    let refresh_capable = {
-        let vault = state.usage_vault.lock().await;
-        refresh_capable_keys(&vault.accounts)
+/// The vault accounts holding a USABLE long-lived token (present, unexpired). Admitted as
+/// failover targets by that explicit kind plus expiry only, never by `refreshToken == ""`
+/// (a lent short-lived token also has none; panel222b:K0).
+fn long_lived_keys(
+    accounts: &BTreeMap<String, VaultEntry>,
+    now_ms: i64,
+) -> std::collections::HashSet<String> {
+    accounts
+        .iter()
+        .filter(|(_, e)| e.usable_long_lived(now_ms).is_some())
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// The accounts failover may move onto: refresh-capable, or holding a usable long-lived token.
+fn swappable_keys(
+    accounts: &BTreeMap<String, VaultEntry>,
+    now_ms: i64,
+) -> std::collections::HashSet<String> {
+    let mut s = refresh_capable_keys(accounts);
+    s.extend(long_lived_keys(accounts, now_ms));
+    s
+}
+
+/// The failover candidates with the cap marks applied: a cap-marked reserve is dropped, and a
+/// cap-marked active account reads 100% weekly so the capped rules fire for it.
+fn candidates_with_marks(
+    results: &[AccountUsage],
+    active_key: &str,
+    swappable: &std::collections::HashSet<String>,
+    now_ms: i64,
+) -> Vec<AccountUsage> {
+    auto_swap_candidates(results, active_key, swappable)
+        .into_iter()
+        .filter(|u| u.account_key == active_key || u.capped_until_ms <= now_ms)
+        .map(|mut u| {
+            if u.account_key == active_key && u.capped_until_ms > now_ms {
+                u.seven_day.utilization = u.seven_day.utilization.max(100.0);
+            }
+            u
+        })
+        .collect()
+}
+
+/// Whether the active account must move even with no measured reserve to take: it is dead
+/// (NeedsLogin), capped (100%, a `rejected` reading, or a cap mark), or at/over the threshold on
+/// a real reading.
+fn active_needs_relief(c: &[AccountUsage], active_key: &str, cfg: &UsageConfig) -> bool {
+    let Some(a) = c.iter().find(|u| u.account_key == active_key) else {
+        return false;
     };
-    let candidates = auto_swap_candidates(results, active_key, &refresh_capable);
-    let Some((target, tier)) = select_swap(
+    a.state == UsageState::NeedsLogin
+        || is_capped(a)
+        || (a.state == UsageState::Fresh
+            && max_util_over_windows(a, &cfg.swap_windows) >= cfg.swap_threshold_pct)
+}
+
+/// The cap-driven FALLBACK (operator, 23 Dec 2026): a long-lived reserve with NO reading yet
+/// (its usage unknown), not cap-marked, auto-enabled, never the active one. Round robin: the
+/// account least recently active goes first (prefer-last accounts last).
+fn pick_long_lived_fallback(
+    results: &[AccountUsage],
+    active_key: &str,
+    accounts: &BTreeMap<String, VaultEntry>,
+    prefer_last_emails: &[String],
+    now_ms: i64,
+) -> Option<String> {
+    results
+        .iter()
+        .filter(|u| u.account_key != active_key && u.auto_enabled)
+        .filter(|u| u.state != UsageState::Fresh && u.state != UsageState::NeedsLogin)
+        .filter_map(|u| accounts.get(&u.account_key).map(|e| (u, e)))
+        .filter(|(_, e)| e.usable_long_lived(now_ms).is_some() && e.capped_until_ms <= now_ms)
+        .min_by(|(ua, ea), (ub, eb)| {
+            is_prefer_last(ua, prefer_last_emails)
+                .cmp(&is_prefer_last(ub, prefer_last_emails))
+                .then(ea.last_seen_active_ms.cmp(&eb.last_seen_active_ms))
+                .then(ua.account_key.cmp(&ub.account_key))
+        })
+        .map(|(u, _)| u.account_key.clone())
+}
+
+/// The whole target choice: the existing rules over measured accounts (browser logins read
+/// from the usage endpoint and long-lived ones read from their own turns), then the cap-driven
+/// fallback onto a long-lived reserve with no reading when the active account must move.
+/// Returns the target and the tier that chose it.
+fn choose_target(
+    results: &[AccountUsage],
+    active_key: &str,
+    accounts: &BTreeMap<String, VaultEntry>,
+    cfg: &UsageConfig,
+    now_ms: i64,
+) -> Option<(String, SwapTier)> {
+    let swappable = swappable_keys(accounts, now_ms);
+    let candidates = candidates_with_marks(results, active_key, &swappable, now_ms);
+    if let Some((t, tier)) = select_swap_with(
         &candidates,
         active_key,
         cfg.swap_threshold_pct,
         cfg.swap_final_threshold_pct,
         &cfg.swap_windows,
         &cfg.prefer_last_emails,
-    ) else {
+        cfg.prime_zero_weekly,
+    ) {
+        return Some((t.account_key.clone(), tier));
+    }
+    if !active_needs_relief(&candidates, active_key, cfg) {
+        return None;
+    }
+    let capped = candidates
+        .iter()
+        .find(|u| u.account_key == active_key)
+        .is_some_and(|a| is_capped(a) || a.state == UsageState::NeedsLogin);
+    pick_long_lived_fallback(
+        results,
+        active_key,
+        accounts,
+        &cfg.prefer_last_emails,
+        now_ms,
+    )
+    .map(|k| (k, SwapTier::LongLivedFallback { capped }))
+}
+
+/// The ACTIVE account runs on its browser login, that login's refresh token expires within
+/// `long_lived_handover_secs`, and the account holds a usable long-lived token: move the live
+/// file onto the account's own long-lived token before the login lapses.
+fn handover_due(
+    results: &[AccountUsage],
+    active_key: &str,
+    accounts: &BTreeMap<String, VaultEntry>,
+    cfg: &UsageConfig,
+    now_ms: i64,
+) -> bool {
+    let Some(e) = accounts.get(active_key) else {
+        return false;
+    };
+    let on_browser = results
+        .iter()
+        .any(|u| u.account_key == active_key && u.is_active && !u.usage_unmeasurable);
+    on_browser
+        && e.usable_long_lived(now_ms).is_some()
+        && e.refresh_token_expires_at_ms > 0
+        && e.refresh_token_expires_at_ms <= now_ms + cfg.long_lived_handover_secs * 1000
+}
+
+/// Evaluate the failover trigger. In manual mode we only surface a suggestion
+/// (via the log); in auto mode we perform the swap (cooldown-gated).
+async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Option<&str>) {
+    let cfg = &state.usage_config;
+    let Some(active_key) = active_key else { return };
+    // A switch sequence (checkpoint, swap, resume) is already running: let it finish.
+    if crate::account_switch::in_progress(state) {
+        return;
+    }
+    let now = now_millis();
+    let accounts = {
+        let vault = state.usage_vault.lock().await;
+        vault.accounts.clone()
+    };
+    // "Switch coming": at the announce line the lanes update their checkpoints, so the switch at
+    // the threshold finds them written (account_switch.rs).
+    if let Some(active) = results.iter().find(|u| u.account_key == active_key) {
+        crate::account_switch::maybe_announce(state, active).await;
+    }
+
+    // 0. The handover onto the active account's own long-lived token. The same account, so it
+    //    is not a failover: it runs in manual mode too and does not start the cooldown.
+    if handover_due(results, active_key, &accounts, cfg, now) {
+        match perform_swap_with(state, active_key, SwapCred::LongLived, false).await {
+            Ok(()) => tracing::info!(
+                "active account {active_key}: browser login expires soon; moved onto its own \
+                 long-lived token"
+            ),
+            Err(e) => tracing::warn!("long-lived handover failed: {e}"),
+        }
+        return;
+    }
+
+    let Some((target_key, tier)) = choose_target(results, active_key, &accounts, cfg, now) else {
         return;
     };
-    let target_key = target.account_key.clone();
-    let target_label = target.label.clone();
     let why = tier.why();
+    let target_label = results
+        .iter()
+        .find(|u| u.account_key == target_key)
+        .map(|u| u.label.clone())
+        .unwrap_or_else(|| target_key.clone());
 
     if !state.usage_autoswap.load(Ordering::Relaxed) {
         tracing::info!("manual mode — swap to {} suggested ({})", target_label, why);
@@ -2294,22 +2975,350 @@ async fn maybe_swap(state: &AppState, results: &[AccountUsage], active_key: Opti
     }
 
     // Cooldown gate (anti-thrash). Now persisted, so it survives a restart. The final
-    // pre-cap tier is not held by it (see `SwapTier::bypasses_cooldown`).
-    let now = now_millis();
+    // pre-cap tier is not held by it (see `SwapTier::bypasses_cooldown`), nor is a move off a
+    // capped or dead active account onto a long-lived reserve.
     let last = state.usage_last_swap_ms.load(Ordering::Relaxed);
     if !swap_allowed_now(tier, last, now, cfg.swap_cooldown_secs) {
         return;
     }
     if tier.bypasses_cooldown() && cooldown_blocks(last, now, cfg.swap_cooldown_secs) {
         tracing::info!(
-            "final pre-cap swap to {} goes ahead inside the anti-thrash cooldown",
-            target_label
+            "swap to {} goes ahead inside the anti-thrash cooldown ({})",
+            target_label,
+            why
         );
     }
-    match perform_swap(state, &target_key).await {
-        Ok(()) => tracing::info!("auto-swapped active account → {} ({})", target_key, why),
-        Err(e) => tracing::warn!("auto-swap failed: {e}"),
+    // A move before the cap is a PLANNED switch: the lanes checkpoint first (up to
+    // `checkpoint_timeout_secs`), then the file is written, then they are told to resume. At the
+    // final threshold, or off a capped or dead account, nothing waits. In the background, so the
+    // poller is never held by the lanes.
+    let planned = matches!(
+        tier,
+        SwapTier::Prime | SwapTier::Relieve | SwapTier::LongLivedFallback { capped: false }
+    );
+    tracing::info!(
+        planned,
+        "auto-swap active account → {} ({}): starting the switch sequence",
+        target_key,
+        why
+    );
+    crate::account_switch::spawn_switch(state, target_key, planned, why.to_string());
+}
+
+/// What `POST /usage/capped` did.
+#[derive(Debug, Serialize)]
+pub struct CappedOutcome {
+    pub active: String,
+    pub capped_until_ms: i64,
+    pub target: Option<String>,
+    pub swapped: bool,
+    pub why: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The cap-driven switch for an account whose usage cannot be read (operator, 23 Dec 2026):
+/// the outside guard saw the XO stop on a rate_limit error. Mark the ACTIVE account capped until
+/// `resets_at_ms` (else, when its weekly reading is itself capped, that reading's reset; else
+/// `cap_mark_default_secs` from now)
+/// and swap to the best target (the normal rules first, then a long-lived reserve with no
+/// reading, round robin). An explicit caller's action, like `/usage/swap`: it does not wait for
+/// AUTO mode or the cooldown.
+pub async fn mark_active_capped(
+    state: &AppState,
+    resets_at_ms: Option<i64>,
+) -> anyhow::Result<CappedOutcome> {
+    let cfg = &state.usage_config;
+    let now = now_millis();
+    let snapshot = (*state.usage.load_full()).clone();
+    let active = snapshot
+        .iter()
+        .find(|u| u.is_active)
+        .map(|u| u.account_key.clone())
+        .ok_or_else(|| anyhow::anyhow!("no active account in the usage snapshot"))?;
+    let (until, accounts) = {
+        let mut vault = state.usage_vault.lock().await;
+        let e = vault
+            .accounts
+            .get_mut(&active)
+            .ok_or_else(|| anyhow::anyhow!("active account is not in the vault"))?;
+        // The weekly reset only when the weekly reading itself says the week is spent: a stop
+        // can be a shorter window's, and a weekly mark would hold the account for days.
+        let from_reading = e
+            .stream_reading
+            .as_ref()
+            .filter(|r| r.valid(now) && r.capped())
+            .and_then(|r| r.resets_at_ms);
+        let from_row = snapshot
+            .iter()
+            .find(|u| u.account_key == active)
+            .filter(|u| u.seven_day.utilization >= 100.0)
+            .and_then(|u| u.seven_day.resets_at_ms)
+            .filter(|r| *r > now);
+        let until = resets_at_ms
+            .filter(|r| *r > now)
+            .or(from_reading)
+            .or(from_row)
+            .unwrap_or(now + cfg.cap_mark_default_secs * 1000);
+        e.capped_until_ms = until;
+        vault.save_or_warn("usage capped: cap mark on the active account");
+        (until, vault.accounts.clone())
+    };
+    tracing::warn!(
+        account = %active,
+        until = %fmt_local_ms(until),
+        "active account marked capped until reset (rate_limit stop reported)"
+    );
+    let mut rows = snapshot;
+    for u in rows.iter_mut() {
+        if u.account_key == active {
+            u.capped_until_ms = until;
+        }
     }
+    state.usage.store(std::sync::Arc::new(rows.clone()));
+    let mut out = CappedOutcome {
+        active: active.clone(),
+        capped_until_ms: until,
+        target: None,
+        swapped: false,
+        why: None,
+        error: None,
+    };
+    if let Some((t, tier)) = choose_target(&rows, &active, &accounts, cfg, now) {
+        out.target = Some(t.clone());
+        out.why = Some(tier.why().to_string());
+        // Unplanned (the account is already capped): swap now, then tell the lanes to resume
+        // from their periodic checkpoints.
+        match crate::account_switch::switch(state, &t, false, tier.why()).await {
+            Ok(_) => out.swapped = true,
+            Err(e) => out.error = Some(e.to_string()),
+        }
+    } else {
+        broadcast_usage_feed(state);
+    }
+    Ok(out)
+}
+
+// ---- long-lived token import (`POST /usage/import-long-lived`) --------------------------
+
+/// mint + 365 d - 7 d: the broker stops using a token a week before the server would.
+pub const LONG_LIVED_LIFETIME_MS: i64 = (365 - 7) * 24 * 3600 * 1000;
+
+/// What an import did. Carries no token: only a short sha256 prefix so the loader can check
+/// the broker holds exactly the bytes it sent.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ImportOutcome {
+    pub account_key: String,
+    pub email: Option<String>,
+    pub minted_ms: i64,
+    pub expires_ms: i64,
+    /// False when the entry already held this token with these dates.
+    pub changed: bool,
+    pub token_sha256_prefix: String,
+}
+
+/// Why an import was refused. The text never contains the token.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImportRefused {
+    UnknownAccount(String),
+    BadToken,
+    BadDates,
+}
+
+/// The first 12 hex digits of the token's sha256.
+pub fn token_fingerprint(token: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
+        .chars()
+        .take(12)
+        .collect()
+}
+
+/// Store `token` as `account`'s long-lived token (operator, 23 Dec 2026). `account` is an email
+/// (case-insensitive) or account_key that is ALREADY in the vault: an account is never created
+/// here, so a token can only be filed against an account the broker has seen sign in. Idempotent.
+/// Never touches `raw_oauth`, the live credentials file, or any other account.
+pub async fn import_long_lived(
+    state: &AppState,
+    account: &str,
+    token: &str,
+    minted_ms: i64,
+    expires_ms: Option<i64>,
+) -> Result<ImportOutcome, ImportRefused> {
+    if !cfg!(test) && !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_ACCOUNTS").as_deref() == Ok("1")) { return Err(ImportRefused::BadToken); }
+    let token = token.trim();
+    if token.len() < 20 || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ImportRefused::BadToken);
+    }
+    // A sane mint day: after 2025 and not in the future (one day of clock slack).
+    if minted_ms < 1_735_689_600_000 || minted_ms > now_millis() + 24 * 3600 * 1000 {
+        return Err(ImportRefused::BadDates);
+    }
+    let expires_ms = expires_ms.unwrap_or(minted_ms + LONG_LIVED_LIFETIME_MS);
+    if expires_ms <= minted_ms {
+        return Err(ImportRefused::BadDates);
+    }
+    let Some((key, email)) = resolve_known_account(state, account).await else {
+        return Err(ImportRefused::UnknownAccount(account.trim().to_string()));
+    };
+    let new = LongLivedToken {
+        access_token: token.to_string(),
+        minted_ms,
+        expires_ms,
+    };
+    let changed = {
+        let mut vault = state.usage_vault.lock().await;
+        let Some(e) = vault.accounts.get_mut(&key) else {
+            return Err(ImportRefused::UnknownAccount(account.trim().to_string()));
+        };
+        let changed = e.long_lived.as_ref() != Some(&new);
+        if changed {
+            e.long_lived = Some(new);
+            vault.save_or_warn("usage: long-lived token import");
+        }
+        changed
+    };
+    tracing::info!(
+        account = %email.clone().unwrap_or_else(|| key.clone()),
+        changed,
+        expires = %fmt_local_ms(expires_ms),
+        "long-lived token imported"
+    );
+    Ok(ImportOutcome {
+        account_key: key,
+        email,
+        minted_ms,
+        expires_ms,
+        changed,
+        token_sha256_prefix: token_fingerprint(token),
+    })
+}
+
+// ---- usage from a turn's `rate_limit_event` (operator, 23 Dec 2026) ----------------------
+
+/// The weekly reading in one stream-json `rate_limit_event` line, if it carries one:
+/// `rate_limit_info.unifiedWindows.seven_day {utilization, resetsAt, status}` (measured by the
+/// observer on a long-lived token, 23 Dec: `utilization` is a FRACTION, 0.27 = 27%). An older
+/// flat shape (`rate_limit_info.rateLimitType == "seven_day"` with the same keys) is read too.
+/// `resetsAt` may be epoch seconds, epoch ms or an RFC 3339 string. Anything else is `None`.
+pub fn parse_rate_limit_event(v: &serde_json::Value) -> Option<(f64, Option<i64>, String)> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("rate_limit_event") {
+        return None;
+    }
+    let info = v.get("rate_limit_info")?;
+    let w = info
+        .get("unifiedWindows")
+        .and_then(|u| u.get("seven_day"))
+        .filter(|w| w.is_object())
+        .or_else(|| {
+            (info.get("rateLimitType").and_then(|t| t.as_str()) == Some("seven_day"))
+                .then_some(info)
+        })?;
+    let util = w.get("utilization").and_then(|u| u.as_f64())?;
+    if !util.is_finite() || util < 0.0 {
+        return None;
+    }
+    let pct = (util * 100.0 * 100.0).round() / 100.0;
+    let resets = w.get("resetsAt").and_then(|r| match r {
+        serde_json::Value::Number(n) => n.as_f64().map(|x| {
+            if x > 1e11 {
+                x as i64
+            } else {
+                (x * 1000.0) as i64
+            }
+        }),
+        serde_json::Value::String(t) => parse_rfc3339_ms(t).or_else(|| {
+            t.parse::<f64>().ok().map(|x| {
+                if x > 1e11 {
+                    x as i64
+                } else {
+                    (x * 1000.0) as i64
+                }
+            })
+        }),
+        _ => None,
+    });
+    // The WEEKLY window's own status only: an event-level status may be another window's (a
+    // shorter window's `rejected` must never cap-mark the weekly one).
+    let status = w
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(32)
+        .collect();
+    Some((pct, resets, status))
+}
+
+/// Credit one stream reading to the ACTIVE account (the one in the live credentials file is
+/// the one every turn runs on). Ignored within `stream_quiet_after_swap_secs` of a swap (a
+/// turn in flight at the swap may report the old account). Stores it in the vault (the row is
+/// rebuilt from it each cycle, and failover reads it through the same threshold rules), marks
+/// a `rejected` account capped until its reset, and logs the warning at 95% or on
+/// `allowed_warning`. Returns whether it was credited.
+pub async fn ingest_rate_limit_event(state: &AppState, v: &serde_json::Value) -> bool {
+    let Some((pct, resets_at_ms, status)) = parse_rate_limit_event(v) else {
+        return false;
+    };
+    let cfg = &state.usage_config;
+    let now = now_millis();
+    let last_swap = state.usage_last_swap_ms.load(Ordering::Relaxed);
+    if last_swap > 0
+        && now >= last_swap
+        && now - last_swap < cfg.stream_quiet_after_swap_secs * 1000
+    {
+        tracing::debug!("rate_limit_event within the post-swap quiet time; not credited");
+        return false;
+    }
+    let Some(active) = state
+        .usage
+        .load()
+        .iter()
+        .find(|u| u.is_active)
+        .map(|u| (u.account_key.clone(), u.label.clone()))
+    else {
+        return false;
+    };
+    let reading = StreamReading {
+        seven_day_pct: pct,
+        resets_at_ms,
+        status: status.clone(),
+        at_ms: now,
+    };
+    {
+        let mut vault = state.usage_vault.lock().await;
+        let Some(e) = vault.accounts.get_mut(&active.0) else {
+            return false;
+        };
+        if reading.capped() {
+            let until = resets_at_ms
+                .filter(|r| *r > now)
+                .unwrap_or(now + cfg.cap_mark_default_secs * 1000);
+            e.capped_until_ms = e.capped_until_ms.max(until);
+        }
+        e.stream_reading = Some(reading.clone());
+        vault.save_or_warn("usage: weekly reading from a turn's rate_limit_event");
+    }
+    let resets = resets_at_ms.map(fmt_local_ms).unwrap_or_else(|| "?".into());
+    if status == "allowed_warning" || reading.capped() || pct >= cfg.swap_threshold_pct {
+        tracing::warn!(
+            account = %active.1,
+            seven_day_pct = pct,
+            status = %status,
+            resets = %resets,
+            "weekly usage is maxing out shortly on the active account (from its own turns); \
+             failover swaps at {}%",
+            cfg.swap_threshold_pct
+        );
+    } else {
+        tracing::info!(
+            account = %active.1,
+            seven_day_pct = pct,
+            status = %status,
+            resets = %resets,
+            "weekly usage read from a turn's rate_limit_event"
+        );
+    }
+    true
 }
 
 /// Is the anti-thrash cooldown currently blocking a swap?
@@ -2385,29 +3394,78 @@ async fn record_swap_now(state: &AppState) {
     vault.save_or_warn("account swap: anti-thrash cooldown timestamp");
 }
 
+/// Which credential a swap writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapCred {
+    /// The long-lived token when the account has a usable one and no live browser login with a
+    /// fresh reading; otherwise the browser login (`raw_oauth`), as before.
+    Auto,
+    /// The long-lived token, or refuse (the handover of an active account whose browser login
+    /// is about to expire).
+    LongLived,
+}
+
 /// Swap the live credentials file to `target_key`'s account, under Claude's own
 /// mkdir-lock, so every running session moves to it at its next turn. Callable
 /// from the poller (auto) and the route/WS handlers (manual).
 pub async fn perform_swap(state: &AppState, target_key: &str) -> anyhow::Result<()> {
+    perform_swap_with(state, target_key, SwapCred::Auto, true).await
+}
+
+/// Whether `target_key`'s current row is a real usage-endpoint reading of its browser login
+/// (Fresh and not from the stream): the one case a swap still writes the browser login over a
+/// usable long-lived token, so usage stays readable for as long as that login lives.
+fn has_fresh_browser_reading(state: &AppState, target_key: &str) -> bool {
+    state.usage.load().iter().any(|u| {
+        u.account_key == target_key
+            && u.state == UsageState::Fresh
+            && !u.usage_unmeasurable
+            && u.usage_source.is_none()
+    })
+}
+
+async fn perform_swap_with(
+    state: &AppState,
+    target_key: &str,
+    want: SwapCred,
+    stamp_cooldown: bool,
+) -> anyhow::Result<()> {
+    if !cfg!(test) && !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_ACCOUNTS").as_deref() == Ok("1")) { anyhow::bail!("review account switching is disabled"); }
     let cfg = &state.usage_config;
     let client = &state.usage_http;
+    let now = now_millis();
 
-    // 1. Make sure the target has a fresh access token (it's inactive → safe to
-    //    refresh). We refresh outside the lock to keep the lock window tiny.
-    {
-        let entry = {
-            let vault = state.usage_vault.lock().await;
-            vault.accounts.get(target_key).cloned()
-        };
-        let Some(entry) = entry else {
-            anyhow::bail!("unknown target account {target_key}");
-        };
-        let near_expiry = entry.expires_at_ms <= now_millis() + cfg.refresh_margin_secs * 1000;
+    let entry = {
+        let vault = state.usage_vault.lock().await;
+        vault.accounts.get(target_key).cloned()
+    };
+    let Some(entry) = entry else {
+        anyhow::bail!("unknown target account {target_key}");
+    };
+    let has_ll = entry.usable_long_lived(now).is_some();
+    let use_long_lived = match want {
+        SwapCred::LongLived => {
+            if !has_ll {
+                anyhow::bail!("target {target_key} has no usable long-lived token");
+            }
+            true
+        }
+        SwapCred::Auto => {
+            has_ll
+                && !(entry.access_token().is_some() && has_fresh_browser_reading(state, target_key))
+        }
+    };
+
+    // 1. A browser login: make sure the target has a fresh access token (it's inactive → safe
+    //    to refresh). We refresh outside the lock to keep the lock window tiny. A long-lived
+    //    token is never refreshed.
+    if !use_long_lived {
+        let near_expiry = entry.expires_at_ms <= now + cfg.refresh_margin_secs * 1000;
         if near_expiry {
             let Some(rt) = entry.refresh_token() else {
                 anyhow::bail!("target {target_key} has no refresh token — needs login");
             };
-            let r = refresh_access(client, &rt).await?;
+            let r = refresh_access(client, &cfg.token_urls(), &rt).await?;
             persist_refresh(state, target_key, &r).await;
         }
     }
@@ -2415,47 +3473,55 @@ pub async fn perform_swap(state: &AppState, target_key: &str) -> anyhow::Result<
     // 2. Under Claude's mkdir-lock: capture the outgoing account fresh, then
     //    atomically write the target's credentials.
     let creds_path = cfg.credential_path();
-    let config_dir = claude_config_dir();
-    let target_oauth = {
-        let vault = state.usage_vault.lock().await;
-        vault
-            .accounts
-            .get(target_key)
-            .map(|e| e.raw_oauth.clone())
-            .ok_or_else(|| anyhow::anyhow!("target vanished from vault"))?
-    };
-
-    let lock = ClaudeLock::acquire(&config_dir)?;
+    let lock = ClaudeLock::acquire(&cfg.lock_dir())?;
 
     // Capture the outgoing active account's freshest tokens into the vault
-    // BEFORE overwriting (so we never lose its rotated refresh token).
+    // BEFORE overwriting (so we never lose its rotated refresh token). Identity by local match
+    // first. A long-lived live file is NOT captured: `raw_oauth` keeps the browser login and
+    // `long_lived` is untouched.
     if let Some(outgoing) = read_creds(&creds_path) {
         // We can only key it if we already know its identity; if not, we still
         // keep the previous vault entry for it (captured while it was active).
         let mut ident_cache = std::collections::HashMap::new();
-        if let Some(ident) =
-            resolve_identity(client, &outgoing.access_token, &mut ident_cache).await
+        if let Some(ident) = resolve_identity(state, &outgoing.access_token, &mut ident_cache).await
         {
-            let mut vault = state.usage_vault.lock().await;
-            let e = vault
-                .accounts
-                .entry(ident.account_key.clone())
-                .or_insert_with(VaultEntry::default);
-            e.account_key = ident.account_key.clone();
-            e.raw_oauth = outgoing.raw.clone();
-            e.expires_at_ms = outgoing.expires_at_ms;
-            e.refresh_token_expires_at_ms = outgoing.refresh_token_expires_at_ms;
-            e.subscription_type = outgoing.subscription_type.clone();
-            vault.save_or_warn("account swap");
+            if ident.local != Some(CredKind::LongLived) {
+                let mut vault = state.usage_vault.lock().await;
+                let e = vault
+                    .accounts
+                    .entry(ident.account_key.clone())
+                    .or_insert_with(VaultEntry::default);
+                e.account_key = ident.account_key.clone();
+                capture_browser_login(e, &outgoing);
+                vault.save_or_warn("account swap");
+            }
         }
     }
+
+    let target_oauth = {
+        let vault = state.usage_vault.lock().await;
+        let e = vault
+            .accounts
+            .get(target_key)
+            .ok_or_else(|| anyhow::anyhow!("target vanished from vault"))?;
+        if use_long_lived {
+            e.long_lived
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("target's long-lived token vanished"))?
+                .creds_object(e)
+        } else {
+            e.raw_oauth.clone()
+        }
+    };
 
     // Write the target credentials atomically at 0600.
     let new_file = serde_json::json!({ "claudeAiOauth": target_oauth });
     write_creds_atomic(&creds_path, &new_file)?;
     drop(lock);
 
-    record_swap_now(state).await;
+    if stamp_cooldown {
+        record_swap_now(state).await;
+    }
     // IMMEDIATE feedback: flip `is_active` on the current snapshot + rebroadcast
     // so the panel's "active" tag jumps to the new account (and its ACTIVATE
     // button disappears) right away, instead of looking dead until the next
@@ -2463,7 +3529,14 @@ pub async fn perform_swap(state: &AppState, target_key: &str) -> anyhow::Result<
     // nothing" symptom). The next poll re-derives everything from the live file
     // and confirms.
     mark_active_now(state, target_key);
-    tracing::info!("swapped credentials → account {target_key}");
+    tracing::info!(
+        credential = if use_long_lived {
+            "long-lived token"
+        } else {
+            "browser login"
+        },
+        "swapped credentials → account {target_key}"
+    );
     Ok(())
 }
 
@@ -2692,6 +3765,11 @@ mod tests {
             nopoll: true,
             nopoll_until_ms: Some(1_787_000_900_000),
             nopoll_reason: Some("429 storm".into()),
+            usage_unmeasurable: false,
+            token_expires_at_ms: None,
+            usage_source: None,
+            usage_status: None,
+            capped_until_ms: 0,
         };
         let s = serde_json::to_string(&u).unwrap();
         assert!(!s.contains("accessToken") && !s.contains("access_token"));
@@ -2772,6 +3850,11 @@ mod tests {
             nopoll: false,
             nopoll_until_ms: None,
             nopoll_reason: None,
+            usage_unmeasurable: false,
+            token_expires_at_ms: None,
+            usage_source: None,
+            usage_status: None,
+            capped_until_ms: 0,
         }
     }
 
@@ -2829,6 +3912,11 @@ mod tests {
             nopoll: false,
             nopoll_until_ms: None,
             nopoll_reason: None,
+            usage_unmeasurable: false,
+            token_expires_at_ms: None,
+            usage_source: None,
+            usage_status: None,
+            capped_until_ms: 0,
         }
     }
 
@@ -3481,8 +4569,10 @@ mod tests {
         }"#;
         let cfg: UsageConfig = serde_json::from_str(json).expect("config parses");
         assert_eq!(cfg.prefer_last_emails, vec!["account07@example.com"]);
-        // Unspecified fields fall back to defaults (container #[serde(default)]).
-        assert_eq!(cfg.swap_threshold_pct, 90.0);
+        // Unspecified fields fall back to defaults (container #[serde(default)]). 95, not 90
+        // (operator, 23 Dec 2026: "make the swap threshold 95%").
+        assert_eq!(cfg.swap_threshold_pct, 95.0);
+        assert_eq!(cfg.swap_final_threshold_pct, 98.0);
         assert!(!cfg.autoswap_default);
         // Absent field defaults to empty (existing configs stay valid).
         let empty: UsageConfig = serde_json::from_str("{}").unwrap();
@@ -4790,5 +5880,917 @@ mod tests {
             assert_eq!(fake.hits() - before, 2, "{}: both asked", path.display());
             assert!(rows.iter().all(|u| !u.nopoll));
         }
+    }
+
+    // ---- long-lived tokens (operator, 23 Dec 2026) -----------------------------------------
+
+    const LL_TOKEN: &str = concat!("synthetic-", "review-fixture-", "LL_TOKEN");
+
+    fn ll(expires_ms: i64) -> LongLivedToken {
+        LongLivedToken {
+            access_token: LL_TOKEN.into(),
+            minted_ms: 1_765_584_000_000,
+            expires_ms,
+        }
+    }
+
+    /// Fake profile + token endpoints that COUNT requests. The profile answers 403 (what a
+    /// long-lived token gets, fact 4 of the plan) unless `profile_ok` names a token, then 200 with
+    /// that account's uuid. The token endpoint answers 400 invalid_grant.
+    struct FakeAuth {
+        profile_url: String,
+        token_url: String,
+        profile_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        token_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn fake_auth_endpoints(profile_ok: Option<(&'static str, &'static str)>) -> FakeAuth {
+        use axum::response::IntoResponse;
+        let ph = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let th = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ph2, th2) = (ph.clone(), th.clone());
+        let app = axum::Router::new()
+            .route(
+                "/api/oauth/profile",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let ph = ph2.clone();
+                    async move {
+                        ph.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        match profile_ok {
+                            Some((tok, uuid)) if auth == format!("Bearer {tok}") => (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                format!(r#"{{"account":{{"uuid":"{uuid}","email":"{uuid}@example.com"}}}}"#),
+                            )
+                                .into_response(),
+                            _ => (
+                                axum::http::StatusCode::FORBIDDEN,
+                                "{\"error\":\"OAuth token does not meet scope requirement user:profile\"}",
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/oauth/token",
+                axum::routing::post(move || {
+                    let th = th2.clone();
+                    async move {
+                        th.fetch_add(1, Ordering::SeqCst);
+                        (axum::http::StatusCode::BAD_REQUEST, "{\"error\":\"invalid_grant\"}")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FakeAuth {
+            profile_url: format!("http://{addr}/api/oauth/profile"),
+            token_url: format!("http://{addr}/v1/oauth/token"),
+            profile_hits: ph,
+            token_hits: th,
+        }
+    }
+
+    /// A test state whose credentials file, Claude lock, profile and refresh endpoints are all
+    /// throwaway: never the operator's `~/.claude`, never the real hosts.
+    fn ll_state(dir: &std::path::Path, auth: &FakeAuth) -> crate::state::AppState {
+        let mut state = crate::state::AppState::for_test();
+        let cfg = &mut std::sync::Arc::get_mut(&mut state.inner)
+            .expect("fresh test state")
+            .usage_config;
+        cfg.credential_path = Some(dir.join(".credentials.json").to_string_lossy().into());
+        cfg.profile_url = Some(auth.profile_url.clone());
+        cfg.token_urls = Some(vec![auth.token_url.clone()]);
+        state
+    }
+
+    fn write_live(dir: &std::path::Path, oauth: serde_json::Value) {
+        std::fs::write(
+            dir.join(".credentials.json"),
+            serde_json::to_string(&serde_json::json!({ "claudeAiOauth": oauth })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read_live(dir: &std::path::Path) -> serde_json::Value {
+        let s = std::fs::read_to_string(dir.join(".credentials.json")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&s).unwrap()["claudeAiOauth"].clone()
+    }
+
+    #[test]
+    fn an_empty_refresh_token_is_no_refresh_token() {
+        let e = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a", "refreshToken": ""}),
+            ..Default::default()
+        };
+        assert_eq!(
+            e.refresh_token(),
+            None,
+            "no refresh POST may carry an empty token"
+        );
+        let n = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "", "refreshToken": "r"}),
+            ..Default::default()
+        };
+        assert_eq!(n.access_token(), None);
+        assert_eq!(n.refresh_token().as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn a_long_lived_token_never_prints_or_serializes_outward() {
+        let t = ll(i64::MAX);
+        assert!(
+            !format!("{t:?}").contains(LL_TOKEN),
+            "Debug redacts the token"
+        );
+        let mut u = mk_usage("a", true);
+        u.usage_unmeasurable = true;
+        u.token_expires_at_ms = Some(t.expires_ms);
+        let s = serde_json::to_string(&u).unwrap();
+        assert!(!s.contains(LL_TOKEN) && !s.contains("sk-ant"));
+        let v: serde_json::Value = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["usage_unmeasurable"], serde_json::json!(true));
+        assert_eq!(v["token_expires_at_ms"], serde_json::json!(i64::MAX));
+        // An older row without the keys still decodes.
+        let mut old = v.clone();
+        for k in [
+            "usage_unmeasurable",
+            "token_expires_at_ms",
+            "usage_source",
+            "usage_status",
+            "capped_until_ms",
+        ] {
+            old.as_object_mut().unwrap().remove(k);
+        }
+        let back: AccountUsage = serde_json::from_value(old).unwrap();
+        assert!(!back.usage_unmeasurable && back.token_expires_at_ms.is_none());
+    }
+
+    /// The twin of `auto_failover_skips_accounts_without_a_refresh_token` (panel222b:K0, kept
+    /// unchanged above): a long-lived account IS a target, admitted by its explicit kind plus an
+    /// unexpired expiry; a blank refresh token alone still admits nothing; an expired one is not.
+    #[test]
+    fn auto_failover_admits_a_long_lived_account_by_kind_and_expiry_only() {
+        let now = now_millis();
+        let w = vec!["five_hour".to_string(), "seven_day".to_string()];
+        let own = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a", "refreshToken": "r"}),
+            ..Default::default()
+        };
+        let blank = VaultEntry {
+            raw_oauth: serde_json::json!({"accessToken": "a", "refreshToken": ""}),
+            ..Default::default()
+        };
+        let longlived = VaultEntry {
+            long_lived: Some(ll(now + 86_400_000)),
+            ..Default::default()
+        };
+        let expired = VaultEntry {
+            long_lived: Some(ll(now - 1)),
+            ..Default::default()
+        };
+        let mut vault = BTreeMap::new();
+        vault.insert("active".to_string(), own);
+        vault.insert("blank".to_string(), blank);
+        vault.insert("longlived".to_string(), longlived);
+        vault.insert("expired".to_string(), expired);
+        let sw = swappable_keys(&vault, now);
+        assert!(sw.contains("longlived") && sw.contains("active"));
+        assert!(
+            !sw.contains("blank"),
+            "refreshToken == \"\" never admits an account"
+        );
+        assert!(
+            !sw.contains("expired"),
+            "an expired long-lived token is not a target"
+        );
+
+        let results = vec![
+            mk_acct("active", 50.0, 96.0, true, UsageState::Fresh, true),
+            mk_acct("blank", 1.0, 1.0, false, UsageState::Fresh, true),
+            mk_acct("expired", 0.0, 2.0, false, UsageState::Fresh, true),
+            mk_acct("longlived", 0.0, 30.0, false, UsageState::Fresh, true),
+        ];
+        let c = auto_swap_candidates(&results, "active", &sw);
+        let t = select_swap_target(&c, "active", 95.0, 98.0, &w, &[]).unwrap();
+        assert_eq!(t.account_key, "longlived");
+    }
+
+    /// The cap-driven fallback: a capped active account with no measured reserve moves onto a
+    /// long-lived reserve with no reading, least recently active first; never one cap-marked,
+    /// expired, disabled or dead; and a healthy active account is never moved by it.
+    #[test]
+    fn cap_driven_fallback_round_robins_unmarked_unexpired_long_lived_reserves() {
+        let now = now_millis();
+        let cfg = UsageConfig::default();
+        let mk = |seen: i64, exp: i64, capped: i64| VaultEntry {
+            long_lived: Some(ll(exp)),
+            last_seen_active_ms: seen,
+            capped_until_ms: capped,
+            ..Default::default()
+        };
+        let mut vault = BTreeMap::new();
+        vault.insert("active".to_string(), mk(now, now + 86_400_000, 0));
+        vault.insert("b".to_string(), mk(100, now + 86_400_000, 0));
+        vault.insert("c".to_string(), mk(50, now + 86_400_000, 0));
+        vault.insert("old".to_string(), mk(1, now - 1, 0));
+        vault.insert(
+            "marked".to_string(),
+            mk(2, now + 86_400_000, now + 3_600_000),
+        );
+        vault.insert("off".to_string(), mk(3, now + 86_400_000, 0));
+        let unknown = |k: &str, active: bool| {
+            let mut u = mk_acct(k, 0.0, 0.0, active, UsageState::Stale, true);
+            u.usage_unmeasurable = true;
+            u
+        };
+        let mut rows = vec![
+            unknown("active", true),
+            unknown("b", false),
+            unknown("c", false),
+            unknown("old", false),
+            unknown("marked", false),
+            unknown("off", false),
+        ];
+        rows[5].auto_enabled = false;
+        rows[4].capped_until_ms = now + 3_600_000;
+        // A healthy (unknown, unmarked) active account is not moved.
+        assert!(choose_target(&rows, "active", &vault, &cfg, now).is_none());
+        // Marked capped: the least recently active usable reserve, bypassing the cooldown.
+        rows[0].capped_until_ms = now + 3_600_000;
+        let (t, tier) = choose_target(&rows, "active", &vault, &cfg, now).unwrap();
+        assert_eq!(t, "c");
+        assert!(tier.why().contains("cap-driven") && tier.bypasses_cooldown());
+        // Round robin: once c has been active it goes to the back.
+        vault.get_mut("c").unwrap().last_seen_active_ms = now;
+        assert_eq!(
+            choose_target(&rows, "active", &vault, &cfg, now).unwrap().0,
+            "b"
+        );
+        // With no usable reserve at all there is no target.
+        vault.get_mut("b").unwrap().capped_until_ms = now + 1;
+        vault.get_mut("c").unwrap().long_lived = Some(ll(now - 1));
+        assert!(choose_target(&rows, "active", &vault, &cfg, now).is_none());
+    }
+
+    /// The operator's rule with stream readings: at 95% weekly (read from the active account's
+    /// own turns) failover moves to a reserve with a reading under 95%; at 94% it stays put. A
+    /// measured reserve wins over one with no reading.
+    #[test]
+    fn stream_readings_drive_the_same_threshold_rule() {
+        let now = now_millis();
+        let cfg = UsageConfig::default();
+        let entry = |seen: i64| VaultEntry {
+            long_lived: Some(ll(now + 86_400_000)),
+            last_seen_active_ms: seen,
+            ..Default::default()
+        };
+        let mut vault = BTreeMap::new();
+        for (k, seen) in [("active", now), ("read", 10), ("unknown", 1)] {
+            vault.insert(k.to_string(), entry(seen));
+        }
+        let stream = |k: &str, pct: f64, active: bool| {
+            let mut u = mk_acct(k, 0.0, pct, active, UsageState::Fresh, true);
+            u.five_hour = UsageWindow::absent();
+            u.usage_unmeasurable = true;
+            u.usage_source = Some("stream".into());
+            u
+        };
+        let mut unk = mk_acct("unknown", 0.0, 0.0, false, UsageState::Stale, true);
+        unk.usage_unmeasurable = true;
+        let rows = vec![
+            stream("active", 94.0, true),
+            stream("read", 40.0, false),
+            unk.clone(),
+        ];
+        assert!(
+            choose_target(&rows, "active", &vault, &cfg, now).is_none(),
+            "94% stays"
+        );
+        let rows = vec![
+            stream("active", 95.0, true),
+            stream("read", 40.0, false),
+            unk.clone(),
+        ];
+        let (t, tier) = choose_target(&rows, "active", &vault, &cfg, now).unwrap();
+        assert_eq!((t.as_str(), tier), ("read", SwapTier::Relieve));
+        // Every reading reserve is over the threshold: the unknown reserve is the fallback.
+        let rows = vec![
+            stream("active", 96.0, true),
+            stream("read", 97.0, false),
+            unk,
+        ];
+        let (t, tier) = choose_target(&rows, "active", &vault, &cfg, now).unwrap();
+        assert_eq!(t, "unknown");
+        assert!(
+            !tier.bypasses_cooldown(),
+            "a live 96% account waits out the cooldown"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_event_is_read_by_name_as_a_weekly_percent() {
+        let v = serde_json::json!({"type":"rate_limit_event","rate_limit_info":{
+            "status":"allowed","unifiedWindows":{"seven_day":{"utilization":0.27,
+            "resetsAt":1_767_000_000,"status":"allowed_warning"}}}});
+        let (pct, resets, status) = parse_rate_limit_event(&v).unwrap();
+        assert_eq!(pct, 27.0, "utilization is a fraction (observer, 23 Dec)");
+        assert_eq!(resets, Some(1_767_000_000_000), "epoch seconds -> ms");
+        assert_eq!(status, "allowed_warning");
+        // ms and RFC 3339 reset times.
+        let ms = serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":
+            {"seven_day":{"utilization":0.9,"resetsAt":1_767_000_000_123i64}}}});
+        assert_eq!(
+            parse_rate_limit_event(&ms).unwrap().1,
+            Some(1_767_000_000_123)
+        );
+        let iso = serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":
+            {"seven_day":{"utilization":1.0,"resetsAt":"2026-12-29T10:00:00Z","status":"rejected"}}}});
+        let (p, r, st) = parse_rate_limit_event(&iso).unwrap();
+        assert_eq!((p, st.as_str()), (100.0, "rejected"));
+        assert!(r.is_some());
+        // The older flat shape.
+        let flat = serde_json::json!({"type":"rate_limit_event","rate_limit_info":{
+            "rateLimitType":"seven_day","utilization":0.5,"status":"allowed"}});
+        assert_eq!(parse_rate_limit_event(&flat).unwrap().0, 50.0);
+        // Not a weekly reading: nothing (no 5h window any more; operator, 23 Dec).
+        for v in [
+            serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.5}}),
+            serde_json::json!({"type":"rate_limit_event","rate_limit_info":{}}),
+            serde_json::json!({"type":"assistant","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.5}}}}),
+        ] {
+            assert!(parse_rate_limit_event(&v).is_none(), "{v}");
+        }
+    }
+
+    /// A turn's reading is credited to the ACTIVE account, drives its row (Fresh, weekly only,
+    /// `usage_source: stream`), marks a `rejected` account capped until its reset, and is not
+    /// credited inside the post-swap quiet time. Past its reset the row reads usage unknown.
+    #[tokio::test]
+    async fn a_turns_reading_is_credited_to_the_active_account_and_builds_its_row() {
+        let state = crate::state::AppState::for_test();
+        let now = now_millis();
+        {
+            let mut v = state.usage_vault.lock().await;
+            for k in ["act", "res"] {
+                v.accounts.insert(
+                    k.into(),
+                    VaultEntry {
+                        account_key: k.into(),
+                        long_lived: Some(ll(now + 86_400_000)),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        state.usage.store(std::sync::Arc::new(vec![
+            mk_usage("act", true),
+            mk_usage("res", false),
+        ]));
+        let reset_s = (now + 3 * 86_400_000) / 1000;
+        let ev = |u: f64, st: &str| {
+            serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":
+                {"seven_day":{"utilization":u,"resetsAt":reset_s,"status":st}}}})
+        };
+        assert!(ingest_rate_limit_event(&state, &ev(0.96, "allowed_warning")).await);
+        let e = state.usage_vault.lock().await.accounts["act"].clone();
+        let r = e.stream_reading.clone().unwrap();
+        assert_eq!(
+            (r.seven_day_pct, r.status.as_str()),
+            (96.0, "allowed_warning")
+        );
+        assert!(state.usage_vault.lock().await.accounts["res"]
+            .stream_reading
+            .is_none());
+        let row = long_lived_row("act", "act".into(), &e, true, now_millis());
+        assert_eq!(row.state, UsageState::Fresh);
+        assert_eq!(row.seven_day.utilization, 96.0);
+        assert!(!row.five_hour.open, "no 5h window");
+        assert_eq!(row.usage_source.as_deref(), Some("stream"));
+        assert!(row.usage_unmeasurable);
+
+        // rejected: capped until the reset.
+        assert!(ingest_rate_limit_event(&state, &ev(1.0, "rejected")).await);
+        let e = state.usage_vault.lock().await.accounts["act"].clone();
+        assert_eq!(e.capped_until_ms, reset_s * 1000);
+        // Inside the quiet time after a swap: not credited.
+        state
+            .usage_last_swap_ms
+            .store(now_millis(), Ordering::Relaxed);
+        assert!(!ingest_rate_limit_event(&state, &ev(0.1, "allowed")).await);
+        // Past its reset the reading is no longer its value: usage unknown.
+        let mut past = e.clone();
+        past.stream_reading.as_mut().unwrap().resets_at_ms = Some(now - 1);
+        let row = long_lived_row("act", "act".into(), &past, true, now_millis());
+        assert_eq!(row.state, UsageState::Stale);
+        assert!(row.usage_source.is_none() && row.usage_unmeasurable);
+    }
+
+    /// A long-lived-only entry, over N poll cycles: ZERO usage requests and ZERO refresh POSTs
+    /// (also for a blank refresh token near expiry), never NeedsLogin before its expiry, and an
+    /// expired one reads NeedsLogin (the deny half). Before this change (the plan's code read,
+    /// not re-run) a token-only entry had no token to use and read NeedsLogin.
+    #[tokio::test]
+    async fn a_long_lived_row_sends_no_usage_poll_and_no_refresh_over_n_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = fake_auth_endpoints(None).await;
+        let usage = fake_usage_endpoint(FakeReply::Ok).await;
+        let state = ll_state(dir.path(), &auth);
+        let now = now_millis();
+        {
+            let mut v = state.usage_vault.lock().await;
+            v.accounts.insert(
+                "tokenonly".into(),
+                VaultEntry {
+                    account_key: "tokenonly".into(),
+                    long_lived: Some(ll(now + 86_400_000)),
+                    ..Default::default()
+                },
+            );
+            v.accounts.insert(
+                "blank".into(),
+                VaultEntry {
+                    account_key: "blank".into(),
+                    raw_oauth: serde_json::json!({"accessToken": "lent-x", "refreshToken": ""}),
+                    expires_at_ms: now + 60_000, // inside the 40-min refresh margin
+                    long_lived: Some(ll(now + 86_400_000)),
+                    ..Default::default()
+                },
+            );
+            v.accounts.insert(
+                "expired".into(),
+                VaultEntry {
+                    account_key: "expired".into(),
+                    long_lived: Some(ll(now - 1)),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut cache = std::collections::HashMap::new();
+        let mut rows = Vec::new();
+        for _ in 0..5 {
+            rows = cycle_rows(&state, None, &NoPollList::default(), &mut cache, &usage.url).await;
+            state.usage.store(std::sync::Arc::new(rows.clone()));
+        }
+        assert_eq!(usage.hits(), 0, "no usage request for a long-lived row");
+        assert_eq!(auth.token_hits.load(Ordering::SeqCst), 0, "no refresh POST");
+        let get = |k: &str| rows.iter().find(|u| u.account_key == k).unwrap().clone();
+        for k in ["tokenonly", "blank"] {
+            let u = get(k);
+            assert_ne!(u.state, UsageState::NeedsLogin, "{k}");
+            assert!(u.usage_unmeasurable, "{k}");
+            assert_eq!(u.token_expires_at_ms, Some(now + 86_400_000), "{k}");
+        }
+        let x = get("expired");
+        assert_eq!(
+            x.state,
+            UsageState::NeedsLogin,
+            "an expired token-only account is dead"
+        );
+        assert!(!x.usage_unmeasurable);
+        assert_eq!(
+            x.token_expires_at_ms,
+            Some(now - 1),
+            "and readers can say expired"
+        );
+    }
+
+    /// Identity with NO profile call: a live file holding a long-lived token is named by local
+    /// match (the fake profile answers 403 and counts), so `maybe_swap` gets an active key. The
+    /// capture leaves `raw_oauth` and `long_lived` byte-identical.
+    #[tokio::test]
+    async fn capture_names_a_long_lived_live_file_without_the_profile_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = fake_auth_endpoints(None).await;
+        let state = ll_state(dir.path(), &auth);
+        let now = now_millis();
+        let entry = VaultEntry {
+            account_key: "acct".into(),
+            raw_oauth: serde_json::json!({"accessToken": "browser-at", "refreshToken": "browser-rt",
+                                          "subscriptionType": "max"}),
+            long_lived: Some(ll(now + 86_400_000)),
+            ..Default::default()
+        };
+        state
+            .usage_vault
+            .lock()
+            .await
+            .accounts
+            .insert("acct".into(), entry.clone());
+        write_live(dir.path(), ll(now + 86_400_000).creds_object(&entry));
+        let mut cache = std::collections::HashMap::new();
+        assert_eq!(
+            capture_active(&state, &mut cache).await.as_deref(),
+            Some("acct")
+        );
+        assert_eq!(
+            auth.profile_hits.load(Ordering::SeqCst),
+            0,
+            "no profile call"
+        );
+        let after = state.usage_vault.lock().await.accounts["acct"].clone();
+        assert_eq!(
+            after.raw_oauth, entry.raw_oauth,
+            "the browser login is untouched"
+        );
+        assert_eq!(
+            serde_json::to_string(&after.long_lived).unwrap(),
+            serde_json::to_string(&entry.long_lived).unwrap()
+        );
+        assert!(after.last_seen_active_ms > 0);
+        // The active row reads unmeasurable and sends no usage request.
+        let usage = fake_usage_endpoint(FakeReply::Ok).await;
+        let u = poll_one(&state, "acct", true, &mut cache, &usage.url).await;
+        assert!(u.usage_unmeasurable && u.is_active);
+        assert_eq!(usage.hits(), 0);
+        // Control: a token the vault does not know goes to the profile endpoint (403 -> None).
+        write_live(
+            dir.path(),
+            serde_json::json!({"accessToken": "stranger", "refreshToken": "r"}),
+        );
+        assert!(capture_active(&state, &mut cache).await.is_none());
+        assert_eq!(auth.profile_hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A poll with a BROWSER login live for the account captures it into `raw_oauth` and leaves
+    /// `long_lived` byte-identical.
+    #[tokio::test]
+    async fn capturing_a_browser_login_leaves_long_lived_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = fake_auth_endpoints(Some(("rotated-at", "acct"))).await;
+        let state = ll_state(dir.path(), &auth);
+        let now = now_millis();
+        let entry = VaultEntry {
+            account_key: "acct".into(),
+            raw_oauth: serde_json::json!({"accessToken": "old-at", "refreshToken": "old-rt"}),
+            long_lived: Some(ll(now + 86_400_000)),
+            browser_refresh_failed_ms: 5,
+            ..Default::default()
+        };
+        state
+            .usage_vault
+            .lock()
+            .await
+            .accounts
+            .insert("acct".into(), entry.clone());
+        let before = serde_json::to_vec(&entry.long_lived).unwrap();
+        write_live(
+            dir.path(),
+            serde_json::json!({"accessToken": "rotated-at",
+            "refreshToken": "new-rt", "expiresAt": now + 3_600_000}),
+        );
+        let mut cache = std::collections::HashMap::new();
+        assert_eq!(
+            capture_active(&state, &mut cache).await.as_deref(),
+            Some("acct")
+        );
+        let after = state.usage_vault.lock().await.accounts["acct"].clone();
+        assert_eq!(after.raw_oauth["accessToken"], "rotated-at");
+        assert_eq!(serde_json::to_vec(&after.long_lived).unwrap(), before);
+        assert_eq!(
+            after.browser_refresh_failed_ms, 0,
+            "a new login clears the failure mark"
+        );
+    }
+
+    /// `perform_swap` writes the long-lived token in the credentials-file shape (subscription
+    /// and tier copied from the entry), refreshes nothing, does not capture a long-lived
+    /// outgoing file into `raw_oauth`, and still writes the browser login when that login has a
+    /// fresh reading.
+    #[tokio::test]
+    async fn perform_swap_writes_the_long_lived_credential_and_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = fake_auth_endpoints(None).await;
+        let state = ll_state(dir.path(), &auth);
+        let now = now_millis();
+        let a = VaultEntry {
+            account_key: "a".into(),
+            raw_oauth: serde_json::json!({"accessToken": "a-at", "refreshToken": "a-rt",
+                "expiresAt": now + 8 * 3_600_000}),
+            expires_at_ms: now + 8 * 3_600_000,
+            ..Default::default()
+        };
+        let b = VaultEntry {
+            account_key: "b".into(),
+            raw_oauth: serde_json::json!({"accessToken": "b-at", "refreshToken": "b-rt",
+                "expiresAt": now - 1, "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_20x"}),
+            expires_at_ms: now - 1, // a browser swap would have to refresh it
+            long_lived: Some(ll(now + 86_400_000)),
+            ..Default::default()
+        };
+        {
+            let mut v = state.usage_vault.lock().await;
+            v.accounts.insert("a".into(), a.clone());
+            v.accounts.insert("b".into(), b.clone());
+        }
+        write_live(dir.path(), a.raw_oauth.clone());
+        perform_swap(&state, "b").await.unwrap();
+        let live = read_live(dir.path());
+        assert_eq!(
+            live,
+            serde_json::json!({"accessToken": LL_TOKEN, "refreshToken": "", "expiresAt": now + 86_400_000,
+                "scopes": ["user:inference"], "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_20x"})
+        );
+        assert_eq!(
+            auth.token_hits.load(Ordering::SeqCst),
+            0,
+            "a long-lived swap refreshes nothing"
+        );
+        assert_eq!(
+            auth.profile_hits.load(Ordering::SeqCst),
+            0,
+            "outgoing named by local match"
+        );
+        // Back to a: the outgoing long-lived file is NOT captured into b's raw_oauth.
+        perform_swap(&state, "a").await.unwrap();
+        assert_eq!(read_live(dir.path())["accessToken"], "a-at");
+        let v = state.usage_vault.lock().await;
+        assert_eq!(v.accounts["b"].raw_oauth, b.raw_oauth);
+        assert_eq!(v.accounts["b"].long_lived, b.long_lived);
+        drop(v);
+        // A live browser login with a FRESH reading is still preferred over the long-lived token.
+        {
+            let mut v = state.usage_vault.lock().await;
+            let e = v.accounts.get_mut("b").unwrap();
+            e.expires_at_ms = now + 8 * 3_600_000;
+        }
+        state.usage.store(std::sync::Arc::new(vec![
+            mk_usage("a", true),
+            mk_usage("b", false),
+        ]));
+        perform_swap(&state, "b").await.unwrap();
+        assert_eq!(read_live(dir.path())["accessToken"], "b-at");
+        // The handover writes the long-lived token for the SAME account, without the cooldown.
+        let stamp = state.usage_last_swap_ms.load(Ordering::Relaxed);
+        perform_swap_with(&state, "b", SwapCred::LongLived, false)
+            .await
+            .unwrap();
+        assert_eq!(read_live(dir.path())["accessToken"], LL_TOKEN);
+        assert_eq!(state.usage_last_swap_ms.load(Ordering::Relaxed), stamp);
+        // No long-lived token: the handover refuses.
+        assert!(perform_swap_with(&state, "a", SwapCred::LongLived, false)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn the_handover_is_due_only_for_a_browser_login_near_its_end_with_a_long_lived_token() {
+        let now = now_millis();
+        let cfg = UsageConfig::default();
+        let mut v = BTreeMap::new();
+        v.insert(
+            "a".to_string(),
+            VaultEntry {
+                long_lived: Some(ll(now + 86_400_000)),
+                refresh_token_expires_at_ms: now + 3_600_000,
+                ..Default::default()
+            },
+        );
+        let browser = vec![mk_usage("a", true)];
+        assert!(handover_due(&browser, "a", &v, &cfg, now));
+        let mut on_ll = browser.clone();
+        on_ll[0].usage_unmeasurable = true;
+        assert!(!handover_due(&on_ll, "a", &v, &cfg, now), "already on it");
+        v.get_mut("a").unwrap().refresh_token_expires_at_ms = now + 5 * 3_600_000;
+        assert!(!handover_due(&browser, "a", &v, &cfg, now), "not yet");
+        v.get_mut("a").unwrap().refresh_token_expires_at_ms = 0;
+        assert!(
+            !handover_due(&browser, "a", &v, &cfg, now),
+            "unknown expiry"
+        );
+        v.get_mut("a").unwrap().refresh_token_expires_at_ms = now + 60_000;
+        v.get_mut("a").unwrap().long_lived = Some(ll(now - 1));
+        assert!(
+            !handover_due(&browser, "a", &v, &cfg, now),
+            "expired long-lived"
+        );
+    }
+
+    /// `POST /usage/capped`'s core: marks the active account capped until reset and swaps to
+    /// the next long-lived reserve, round robin.
+    #[tokio::test]
+    async fn mark_active_capped_marks_and_moves_round_robin() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = fake_auth_endpoints(None).await;
+        let state = ll_state(dir.path(), &auth);
+        let now = now_millis();
+        {
+            let mut v = state.usage_vault.lock().await;
+            for (k, seen) in [("act", now), ("b", 100), ("c", 50)] {
+                v.accounts.insert(
+                    k.into(),
+                    VaultEntry {
+                        account_key: k.into(),
+                        long_lived: Some(LongLivedToken {
+                            access_token: format!("{LL_TOKEN}-{k}"),
+                            minted_ms: 1,
+                            expires_ms: now + 86_400_000,
+                        }),
+                        last_seen_active_ms: seen,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let unknown = |k: &str, active: bool| {
+            let mut u = mk_acct(k, 0.0, 0.0, active, UsageState::Stale, true);
+            u.usage_unmeasurable = true;
+            u
+        };
+        state.usage.store(std::sync::Arc::new(vec![
+            unknown("act", true),
+            unknown("b", false),
+            unknown("c", false),
+        ]));
+        let o = mark_active_capped(&state, Some(now + 7_200_000))
+            .await
+            .unwrap();
+        assert_eq!(o.active, "act");
+        assert_eq!(o.capped_until_ms, now + 7_200_000);
+        assert_eq!((o.target.as_deref(), o.swapped), (Some("c"), true), "{o:?}");
+        assert_eq!(
+            read_live(dir.path())["accessToken"],
+            format!("{LL_TOKEN}-c")
+        );
+        assert_eq!(
+            state.usage_vault.lock().await.accounts["act"].capped_until_ms,
+            now + 7_200_000
+        );
+        // No reset given and none known: the default mark.
+        let o = mark_active_capped(&state, None).await.unwrap();
+        assert_eq!(o.active, "c");
+        assert!(o.capped_until_ms >= now + 5 * 3_600_000 - 1_000);
+        assert!(o.capped_until_ms <= now + 5 * 3_600_000 + 60_000);
+        assert_eq!(
+            o.target.as_deref(),
+            Some("b"),
+            "act is marked, so b is next"
+        );
+    }
+
+    /// PRIME is off by default (operator's checkpoint order, 23 Dec 2026): a 0%-weekly reserve
+    /// does not pull the fleet off a healthy active account; the swap line still moves it, and
+    /// the flag turns priming back on.
+    #[test]
+    fn priming_is_off_by_default_so_a_healthy_account_keeps_its_lanes() {
+        let now = now_millis();
+        let mut accounts = BTreeMap::new();
+        for k in ["act", "zero"] {
+            accounts.insert(
+                k.to_string(),
+                VaultEntry {
+                    account_key: k.into(),
+                    raw_oauth: serde_json::json!({"accessToken": "a", "refreshToken": "r"}),
+                    ..Default::default()
+                },
+            );
+        }
+        let rows = |active_pct: f64| {
+            vec![
+                mk_acct("act", 0.0, active_pct, true, UsageState::Fresh, true),
+                mk_acct("zero", 0.0, 0.0, false, UsageState::Fresh, true),
+            ]
+        };
+        let mut cfg = UsageConfig::default();
+        assert!(!cfg.prime_zero_weekly, "off by default");
+        assert_eq!(
+            choose_target(&rows(40.0), "act", &accounts, &cfg, now),
+            None
+        );
+        assert_eq!(
+            choose_target(&rows(95.0), "act", &accounts, &cfg, now),
+            Some(("zero".to_string(), SwapTier::Relieve)),
+            "the swap line still moves it"
+        );
+        cfg.prime_zero_weekly = true;
+        assert_eq!(
+            choose_target(&rows(40.0), "act", &accounts, &cfg, now),
+            Some(("zero".to_string(), SwapTier::Prime))
+        );
+        let off: UsageConfig = serde_json::from_str("{}").unwrap();
+        assert!(!off.prime_zero_weekly);
+    }
+
+    /// A stop may be a shorter window's: without a weekly reading that is itself spent, the cap
+    /// mark is the short default, never the weekly reset days away. A spent weekly reading marks
+    /// to its reset. An event-level `rejected` (another window's) is not the weekly status.
+    #[tokio::test]
+    async fn a_cap_mark_lasts_to_the_weekly_reset_only_when_the_week_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = fake_auth_endpoints(None).await;
+        let state = ll_state(dir.path(), &auth);
+        let now = now_millis();
+        let weekly_reset = now + 5 * 86_400_000;
+        let reading = |pct: f64, status: &str| StreamReading {
+            seven_day_pct: pct,
+            resets_at_ms: Some(weekly_reset),
+            status: status.into(),
+            at_ms: now,
+        };
+        {
+            let mut v = state.usage_vault.lock().await;
+            for k in ["act", "b"] {
+                v.accounts.insert(
+                    k.into(),
+                    VaultEntry {
+                        account_key: k.into(),
+                        long_lived: Some(LongLivedToken {
+                            access_token: format!("{LL_TOKEN}-{k}"),
+                            minted_ms: 1,
+                            expires_ms: now + 86_400_000 * 30,
+                        }),
+                        stream_reading: Some(reading(40.0, "allowed")),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let row = |k: &str, active: bool| {
+            let mut u = mk_acct(k, 0.0, 40.0, active, UsageState::Fresh, true);
+            u.seven_day.resets_at_ms = Some(weekly_reset);
+            u.usage_unmeasurable = true;
+            u
+        };
+        state
+            .usage
+            .store(std::sync::Arc::new(vec![row("act", true), row("b", false)]));
+        let o = mark_active_capped(&state, None).await.unwrap();
+        assert!(
+            o.capped_until_ms <= now + 5 * 3_600_000 + 60_000,
+            "a 40% week is not a spent week: the short mark, not the weekly reset ({} h)",
+            (o.capped_until_ms - now) / 3_600_000
+        );
+
+        // A spent week marks to its reset.
+        state
+            .usage_vault
+            .lock()
+            .await
+            .accounts
+            .get_mut("b")
+            .unwrap()
+            .stream_reading = Some(reading(100.0, "rejected"));
+        let o = mark_active_capped(&state, None).await.unwrap();
+        assert_eq!(o.active, "b");
+        assert_eq!(o.capped_until_ms, weekly_reset);
+
+        // The weekly status is the weekly window's own.
+        let ev = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "five_hour",
+            "unifiedWindows": {"seven_day": {"utilization": 0.4, "resetsAt": 4102444800u64}}}});
+        let (pct, _, status) = parse_rate_limit_event(&ev).unwrap();
+        assert_eq!((pct, status.as_str()), (40.0, ""));
+    }
+
+    #[tokio::test]
+    async fn import_files_a_long_lived_token_only_against_a_known_account() {
+        let state = crate::state::AppState::for_test();
+        state.usage_vault.lock().await.accounts.insert(
+            "k1".into(),
+            VaultEntry {
+                account_key: "k1".into(),
+                email: Some("Dev1@Example.com".into()),
+                raw_oauth: serde_json::json!({"accessToken": "b", "refreshToken": "r"}),
+                ..Default::default()
+            },
+        );
+        let mint = 1_765_584_000_000; // 2025-12-13
+        assert_eq!(
+            import_long_lived(&state, "nobody@example.com", LL_TOKEN, mint, None).await,
+            Err(ImportRefused::UnknownAccount("nobody@example.com".into()))
+        );
+        assert_eq!(
+            import_long_lived(&state, "dev1@example.com", "short", mint, None).await,
+            Err(ImportRefused::BadToken)
+        );
+        assert_eq!(
+            import_long_lived(&state, "dev1@example.com", LL_TOKEN, 5, None).await,
+            Err(ImportRefused::BadDates)
+        );
+        let o = import_long_lived(&state, "dev1@example.com", LL_TOKEN, mint, None)
+            .await
+            .unwrap();
+        assert_eq!(o.account_key, "k1");
+        assert!(o.changed);
+        assert_eq!(o.expires_ms, mint + LONG_LIVED_LIFETIME_MS);
+        assert_eq!(o.token_sha256_prefix, token_fingerprint(LL_TOKEN));
+        assert!(!serde_json::to_string(&o).unwrap().contains(LL_TOKEN));
+        let e = state.usage_vault.lock().await.accounts["k1"].clone();
+        assert_eq!(e.long_lived.as_ref().unwrap().access_token, LL_TOKEN);
+        assert_eq!(e.raw_oauth["accessToken"], "b", "raw_oauth untouched");
+        let again = import_long_lived(&state, "k1", LL_TOKEN, mint, None)
+            .await
+            .unwrap();
+        assert!(!again.changed, "idempotent");
     }
 }

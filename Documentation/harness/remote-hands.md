@@ -78,7 +78,9 @@ What the XO does, every tick:
 4. Mark each lane on that server "restart at next idle". The next time the lane is idle between tasks,
    `touch ~/.local/nostromo-remote/continue-next/<the lane folder's name>` (for example `remote-l13`) and
    restart it. The wrapper adds `--continue` to that one start and removes the marker, so the lane comes
-   back on the new account with its conversation (`wrapper.log` says `remote+continue`). Check it by asking
+   back on the new account with its conversation (`wrapper.log` says `remote+continue`). Then send it the
+   resume instruction (`POST /usage/checkpoint {"action":"resume","panes":["<label>"]}`, `pane-ops`
+   Checkpoints.md): it reads its checkpoint and says where it resumes. Check it by asking
    the lane what it was doing; if it does not know, re-brief it from its branch, its notes and its plan
    row. Never restart a lane mid-turn or mid-build for this.
 5. Report one line per remote server in the tick: server, account, 7-day percent.
