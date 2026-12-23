@@ -1,0 +1,14 @@
+[Unit]
+ConditionEnvironment=NOSTROMO_LIVE_OPT_IN=1
+Description=Run the NOSTROMO batch prime (--due) every 30 minutes
+
+[Timer]
+# Wall-clock schedule: it keeps firing after a run that exits non-zero (an account it could not
+# prime is exit 1, by design, so it shows in systemctl --user status).
+OnBootSec=5min
+OnCalendar=*:0/30
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target
