@@ -107,6 +107,9 @@ pub struct AppStateInner {
     pub console_last_seen_ms: AtomicI64,
     /// Shared HTTP client for the OAuth endpoints.
     pub usage_http: reqwest::Client,
+    /// Account switches as a sequence with the lanes (checkpoint before, resume after;
+    /// operator, 23 Dec 2026): see `account_switch.rs`.
+    pub account_switch: crate::account_switch::SwitchState,
 
     /// Broker-owned Slack client (independent token; see `slack.rs`). Lets the
     /// controller talk to Slack via the `slack_send`/`slack_poll` MCP tools
@@ -224,6 +227,7 @@ impl AppState {
                 usage_last_swap_ms,
                 console_last_seen_ms: AtomicI64::new(0),
                 usage_http,
+                account_switch: Default::default(),
                 slack,
                 slots: Mutex::new(slots),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
@@ -262,6 +266,7 @@ impl AppState {
                 usage_last_swap_ms: AtomicI64::new(Vault::default().last_swap_ms),
                 console_last_seen_ms: AtomicI64::new(0),
                 usage_http: crate::usage::build_client(),
+                account_switch: Default::default(),
                 slack: crate::slack::Slack::disabled(),
                 slots: Mutex::new(crate::slots::SlotStore::default()),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
@@ -359,6 +364,10 @@ mod state_field_census {
             "geometry_req_seq", // in-process correlation counter
             "usage",            // the snapshot; the next poll re-derives it
             "usage_http",       // an HTTP client
+            // A switch sequence in flight dies with the process: before the file is written a
+            // restart leaves the old account active (the next poll re-decides); the periodic
+            // checkpoint timer restarts one interval after start.
+            "account_switch",
             "harness_summary",  // its source re-pushes it
             "console_announce", // its source re-pushes it
             // §9.8 PART 2: the bridge re-announces every ~30 s (one fleet-tick), so a restart's

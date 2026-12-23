@@ -38,6 +38,10 @@ fi
 #   A4 every other account borrowed                   -> "NO refresh-capable account"
 #   A5 a 401 younger than the grace                   -> no AUTH line
 #   A6 a swap inside the cooldown                     -> "swap to local@x SKIPPED"
+#   L1-L3 an active account on its long-lived token     -> never a freeze, never "could not measure"; reserves still judged
+#   L4-L6 limit-stopped on a long-lived account         -> "DRY would mark it capped and rotate"; cooldown; a marked one WAITS
+#   L7-L8 401 with only long-lived reserves              -> swap to an unexpired one (the active's own first), never an expired one
+#   L9-L10 401, the dead login reads needs_login         -> the active's own long-lived token before a refresh-capable reserve
 #   K1 active in a live 429 back-off (12 Oct)          -> "429 back-off", no restart
 #   K2 all old, Retry-After 0 stamp 91 s past (13 Oct) -> "429 back-off", no restart
 #   K3 active never measured, in back-off              -> "429 back-off", not "could not measure"
@@ -273,6 +277,84 @@ au a5 1 0; runa a5
 check A5 a5 absent "auth-stopped"
 au a6 20 0; date +%s > "$F/a6/.outside-guard-last-authswap"; runa a6
 check A6 a6 present "swap to local@x SKIPPED"
+
+# L1-L8 (long-lived tokens, operator 23 Dec 2026). An account on its long-lived token cannot be read
+# by the usage poller, so it never shows a freeze; a rate_limit stop on it is the cap signal (rotate);
+# and 3b may swap to an unexpired long-lived token, the active account's own first.
+run l1 '{"accounts":[{"email":"a@x","state":"fresh","measured_age_min":300,"active":true,"usage_unmeasurable":true}]}'
+check L1a l1 absent "restart the broker"
+check L1b l1 absent "could not measure"
+run l2 '{"accounts":[{"email":"a@x","state":"stale","measured_age_min":null,"active":true,"usage_unmeasurable":true},{"email":"r@x","state":"fresh","measured_age_min":1.1,"active":false}]}'
+check L2a l2 absent "restart the broker"
+check L2b l2 absent "could not measure"
+run l3 '{"accounts":[{"email":"a@x","state":"stale","measured_age_min":null,"active":true,"usage_unmeasurable":true},{"email":"r@x","state":"fresh","measured_age_min":45,"active":false}]}'
+check L3 l3 present "DRY would restart the broker"
+runll() {  # $1 case dir, $2 active-account json
+  printf '{"accounts":[%s]}' "$2" > "$F/$1/usage.json"
+  NOSTROMO_USAGE_JSON_FILE="$F/$1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/$1" \
+    NOSTROMO_CONTROLLER_TRANSCRIPT="$F/$1/tx.jsonl" NOSTROMO_PANES_JSON_FILE="$F/$1/panes.json" \
+    bash "$G" --dry-run >/dev/null 2>&1
+  echo $? > "$F/$1/rc"
+}
+tx l4 20 limit 0; runll l4 '{"email":"ll@x","state":"stale","active":true,"usage_unmeasurable":true,"unusable":false}'
+check L4a l4 present "DRY would mark it capped and rotate (POST /usage/capped)"
+check L4b l4 absent "resume WAITING"
+tx l5 20 limit 0; date +%s > "$F/l5/.outside-guard-last-rotate"
+runll l5 '{"email":"ll@x","state":"stale","active":true,"usage_unmeasurable":true}'
+check L5 l5 present "rotation SKIPPED"
+tx l6 20 limit 0; runll l6 '{"email":"ll@x","state":"stale","active":true,"usage_unmeasurable":true,"unusable":true,"capped_until_local":"21:00"}'
+check L6a l6 present "resume WAITING"
+check L6b l6 absent "rotate"
+# 3b with long-lived reserves: no refresh-capable reserve; an expired token is never chosen; the
+# active account's own long-lived token comes first.
+ll3b() {  # $1 case dir, $2 active has its own unexpired long-lived token (1/0)
+  mkdir -p "$F/$1"; ts="$(date -u -d "-20 min" +%Y-%m-%dT%H:%M:%S.000Z)"; nowms=$(( $(date +%s) * 1000 ))
+  printf '{"type":"assistant","isApiErrorMessage":true,"error":"authentication_failed","timestamp":"%s","message":{"content":[{"type":"text","text":"401"}]}}\n' "$ts" > "$F/$1/tx.jsonl"
+  printf '{"accounts":[{"email":"dead@x","state":"fresh","measured_age_min":1,"active":true}]}' > "$F/$1/usage.json"
+  printf '{"accounts":{"k-dead":{"raw_oauth":{"accessToken":"a","refreshToken":"r"}},"k-ll":{},"k-old":{}}}' > "$F/$1/vault.json"
+  if [ "$2" = 1 ]; then dexp=$(( nowms + 86400000 )); else dexp=null; fi
+  printf '{"accounts":[{"account_key":"k-dead","email":"dead@x","is_active":true,"state":"stale","auto_enabled":true,"token_expires_at_ms":%s},{"account_key":"k-old","email":"old@x","is_active":false,"state":"stale","auto_enabled":true,"usage_unmeasurable":true,"token_expires_at_ms":%s},{"account_key":"k-ll","email":"ll@x","is_active":false,"state":"stale","auto_enabled":true,"usage_unmeasurable":true,"token_expires_at_ms":%s}]}' \
+    "$dexp" "$(( nowms - 1000 ))" "$(( nowms + 86400000 ))" > "$F/$1/busage.json"
+}
+ll3b l7 0; runa l7
+check L7a l7 present "DRY would swap the broker to ll@x (long-lived)"
+check L7b l7 absent "old@x"
+ll3b l8 1; runa l8
+check L8 l8 present "DRY would swap the broker to dead@x (long-lived)"
+# L9 (review of 4604282b, MED 5): the realistic case. The dead login reads needs_login, and a
+# refresh-capable reserve exists: the active account's own long-lived token still comes first
+# (the same account, so no lane changes account).
+ll3b l9 1
+python3 - "$F/l9" <<'PY'
+import json, sys
+d = sys.argv[1]
+b = json.load(open(d + "/busage.json"))
+b["accounts"][0]["state"] = "needs_login"
+b["accounts"].append({"account_key": "k-rc", "email": "rc@x", "is_active": False, "state": "fresh",
+                      "auto_enabled": True, "five_hour": {"utilization": 1}})
+json.dump(b, open(d + "/busage.json", "w"))
+v = json.load(open(d + "/vault.json"))
+v["accounts"]["k-rc"] = {"raw_oauth": {"accessToken": "a2", "refreshToken": "r2"}}
+json.dump(v, open(d + "/vault.json", "w"))
+PY
+runa l9
+check L9a l9 present "DRY would swap the broker to dead@x (long-lived)"
+check L9b l9 absent "rc@x"
+# L10: with no own token, a refresh-capable reserve still wins over another long-lived one.
+ll3b l10 0
+python3 - "$F/l10" <<'PY'
+import json, sys
+d = sys.argv[1]
+b = json.load(open(d + "/busage.json"))
+b["accounts"].append({"account_key": "k-rc", "email": "rc@x", "is_active": False, "state": "fresh",
+                      "auto_enabled": True, "five_hour": {"utilization": 1}})
+json.dump(b, open(d + "/busage.json", "w"))
+v = json.load(open(d + "/vault.json"))
+v["accounts"]["k-rc"] = {"raw_oauth": {"accessToken": "a2", "refreshToken": "r2"}}
+json.dump(v, open(d + "/vault.json", "w"))
+PY
+runa l10
+check L10 l10 present "DRY would swap the broker to rc@x (refresh-capable)"
 
 # X1-X8 (panelwfe9a99a:M4, panelwf2e97e5:M6, panelwfd58218:M4, panelwf0670d8:M1): an xo-silent outage
 # row is closed by the guard itself once decision rows or floor runs resume, in the stood_down shape

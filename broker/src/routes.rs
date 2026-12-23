@@ -58,6 +58,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/usage", get(usage_get))
         .route("/usage/swap", post(usage_swap))
         .route("/usage/autoswap", post(usage_autoswap))
+        .route("/usage/import-long-lived", post(usage_import_long_lived))
+        .route("/usage/capped", post(usage_capped))
+        .route("/usage/checkpoint", post(usage_checkpoint))
         .route(
             "/usage/nopoll",
             get(usage_nopoll_get).post(usage_nopoll_add),
@@ -1891,21 +1894,53 @@ async fn usage_get(State(state): State<AppState>) -> Json<Value> {
         "swap_cooldown_secs": cooldown_secs,
         "cooldown_active": remaining > 0,
         "cooldown_remaining_ms": remaining,
+        // The last or running account-switch sequence (checkpoint, swap, resume); no secrets.
+        "switch": crate::account_switch::status(&state),
     }))
 }
 
 #[derive(Debug, Deserialize)]
 struct SwapBody {
     target_key: String,
+    /// A PLANNED switch by hand (operator, 23 Dec 2026): the lanes update their checkpoints
+    /// first (up to `checkpoint_timeout_secs`), then the sign-in file is written, then the lanes
+    /// are told to resume. Runs in the background; GET /usage `switch` shows its progress.
+    /// Default false: the swap happens now (callers that need it done on return: the outside
+    /// guard, sync-claude-accounts), and the lanes are still told to resume afterwards.
+    #[serde(default)]
+    planned: bool,
 }
 
 async fn usage_swap(
     State(state): State<AppState>,
     Json(body): Json<SwapBody>,
 ) -> AppResult<Json<Value>> {
-    crate::usage::perform_swap(&state, &body.target_key).await?;
+    if body.planned {
+        if crate::account_switch::in_progress(&state) {
+            return Ok(Json(
+                json!({ "ok": false, "error": "an account switch is already in progress" }),
+            ));
+        }
+        crate::account_switch::spawn_switch(
+            &state,
+            body.target_key.clone(),
+            true,
+            "a switch by hand".into(),
+        );
+        return Ok(Json(json!({
+            "ok": true,
+            "active": body.target_key,
+            "planned": true,
+            "pending": true,
+            "checkpoint_timeout_secs": state.usage_config.checkpoint_timeout_secs,
+        })));
+    }
+    let st =
+        crate::account_switch::switch(&state, &body.target_key, false, "a switch by hand").await?;
     crate::usage::broadcast_usage_feed(&state);
-    Ok(Json(json!({ "ok": true, "active": body.target_key })))
+    Ok(Json(
+        json!({ "ok": true, "active": body.target_key, "switch": st }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1928,6 +1963,149 @@ async fn usage_autoswap(
         "persisted": persisted,
         "persist_error": persist_error,
     }))
+}
+
+// ----- /usage/import-long-lived -------------------------------------------
+//
+// Files an account's long-lived (one-year, inference-only) token in the vault (operator, 23 Dec
+// 2026; bin/nostromo-long-lived-load.py is the caller). The token travels in the request body
+// ONLY. The body is parsed here from raw bytes, never through axum's `Json` extractor, whose
+// rejection text can quote the body; no error, log line or response carries the token.
+
+fn import_err(code: StatusCode, msg: &str) -> (StatusCode, Json<Value>) {
+    (code, Json(json!({ "ok": false, "error": msg })))
+}
+
+async fn usage_import_long_lived(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return import_err(StatusCode::BAD_REQUEST, "body is not a JSON object");
+    };
+    let account = v.get("account").and_then(Value::as_str).unwrap_or("");
+    let token = v.get("access_token").and_then(Value::as_str).unwrap_or("");
+    let Some(minted_ms) = v.get("minted_ms").and_then(Value::as_i64) else {
+        return import_err(StatusCode::BAD_REQUEST, "minted_ms (epoch ms) is required");
+    };
+    let expires_ms = v.get("expires_ms").and_then(Value::as_i64);
+    if account.trim().is_empty() {
+        return import_err(
+            StatusCode::BAD_REQUEST,
+            "account (an email in the usage vault) is required",
+        );
+    }
+    match crate::usage::import_long_lived(&state, account, token, minted_ms, expires_ms).await {
+        Ok(o) => {
+            crate::usage::broadcast_usage_feed(&state);
+            (StatusCode::OK, Json(json!({ "ok": true, "imported": o })))
+        }
+        Err(crate::usage::ImportRefused::UnknownAccount(a)) => {
+            // The account name is the caller's own label text, never the token.
+            let a: String = a.chars().take(120).collect();
+            import_err(
+                StatusCode::NOT_FOUND,
+                &format!("unknown account {a:?}: not an email or account_key in the usage vault"),
+            )
+        }
+        Err(crate::usage::ImportRefused::BadToken) => {
+            import_err(StatusCode::BAD_REQUEST, "access_token is missing or malformed")
+        }
+        Err(crate::usage::ImportRefused::BadDates) => import_err(
+            StatusCode::BAD_REQUEST,
+            "minted_ms/expires_ms are not plausible (mint after 2025, not in the future; expiry after mint)",
+        ),
+    }
+}
+
+// ----- /usage/capped ------------------------------------------------------
+//
+// The cap-driven switch (operator, 23 Dec 2026): the outside guard saw the XO stop on a
+// rate_limit error while the active account's usage cannot be read. Marks it capped until reset
+// and swaps to the next target (`usage::mark_active_capped`).
+
+#[derive(Debug, Deserialize, Default)]
+struct CappedBody {
+    #[serde(default)]
+    resets_at_ms: Option<i64>,
+}
+
+async fn usage_capped(
+    State(state): State<AppState>,
+    body: Option<Json<CappedBody>>,
+) -> (StatusCode, Json<Value>) {
+    let resets = body.and_then(|Json(b)| b.resets_at_ms);
+    match crate::usage::mark_active_capped(&state, resets).await {
+        Ok(o) => (
+            StatusCode::OK,
+            Json(json!({ "ok": o.error.is_none(), "capped": o })),
+        ),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+// ----- /usage/checkpoint --------------------------------------------------
+//
+// Lane checkpoints outside an account switch (operator, 23 Dec 2026; account_switch.rs):
+// `{"action":"request"}` asks lanes to update their checkpoint now (the tick's scheduled
+// request); `{"action":"resume"}` gives a lane the read-verify-continue instruction (a remote
+// lane restarted with --continue on the new account). `panes`: pane ids or labels; omitted =
+// every worker.
+
+#[derive(Debug, Deserialize)]
+struct CheckpointBody {
+    action: String,
+    #[serde(default)]
+    panes: Option<Vec<String>>,
+}
+
+async fn usage_checkpoint(
+    State(state): State<AppState>,
+    Json(body): Json<CheckpointBody>,
+) -> (StatusCode, Json<Value>) {
+    let only: Option<Vec<PaneId>> = body.panes.as_ref().map(|names| {
+        state
+            .registry
+            .iter()
+            .filter(|p| {
+                names
+                    .iter()
+                    .any(|n| *n == p.label || *n == p.pane_id.to_string())
+            })
+            .map(|p| p.pane_id)
+            .collect()
+    });
+    match body.action.as_str() {
+        "request" => {
+            let asks =
+                crate::account_switch::ask_checkpoints(&state, "requested", only.as_deref()).await;
+            let told: Vec<_> = asks
+                .iter()
+                .filter(|a| a.sent)
+                .map(|a| a.label.clone())
+                .collect();
+            let missed: Vec<_> = asks
+                .iter()
+                .filter(|a| !a.sent)
+                .map(|a| a.label.clone())
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "asked": told, "not_reached": missed })),
+            )
+        }
+        "resume" => {
+            let told = crate::account_switch::tell_resume(&state, only.as_deref()).await;
+            (StatusCode::OK, Json(json!({ "ok": true, "told": told })))
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "action must be request or resume" })),
+        ),
+    }
 }
 
 // ----- /usage/nopoll ------------------------------------------------------
@@ -2193,4 +2371,110 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
 #[allow(dead_code)]
 fn problem(status: StatusCode, body: Value) -> impl IntoResponse {
     (status, Json(body))
+}
+
+#[cfg(test)]
+mod usage_import_route_tests {
+    use super::*;
+
+    const TOKEN: &str = concat!("synthetic-", "review-fixture-", "TOKEN");
+
+    /// Captures every tracing line the handler emits on this thread.
+    #[derive(Clone, Default)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn call(state: &AppState, body: Value) -> (StatusCode, Value) {
+        let (code, Json(v)) = usage_import_long_lived(
+            State(state.clone()),
+            axum::body::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+        (code, v)
+    }
+
+    /// The import route refuses an account the vault does not know, files a known one, and
+    /// the token appears in NO response body and NO log line (DEBUG and up), success or failure.
+    #[tokio::test]
+    async fn the_import_route_refuses_unknown_accounts_and_never_echoes_the_token() {
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || w.clone())
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+
+        let state = AppState::for_test();
+        state.usage_vault.lock().await.accounts.insert(
+            "k1".into(),
+            crate::usage::VaultEntry {
+                account_key: "k1".into(),
+                email: Some("dev1@example.com".into()),
+                ..Default::default()
+            },
+        );
+        let mint = 1_765_584_000_000i64;
+        let mut bodies = Vec::new();
+        let (c, v) = call(
+            &state,
+            json!({"account": "nobody@example.com", "access_token": TOKEN, "minted_ms": mint}),
+        )
+        .await;
+        assert_eq!(c, StatusCode::NOT_FOUND, "{v}");
+        bodies.push(v);
+        let (c, v) = call(
+            &state,
+            json!({"account": "dev1@example.com", "access_token": TOKEN}),
+        )
+        .await;
+        assert_eq!(c, StatusCode::BAD_REQUEST, "no mint date: {v}");
+        bodies.push(v);
+        let (c, v) = call(&state, json!({"account": "dev1@example.com", "access_token": format!("{TOKEN} x"), "minted_ms": mint})).await;
+        assert_eq!(c, StatusCode::BAD_REQUEST, "malformed token: {v}");
+        bodies.push(v);
+        let (c, v) = call(
+            &state,
+            json!({"account": "dev1@example.com", "access_token": TOKEN, "minted_ms": mint}),
+        )
+        .await;
+        assert_eq!(c, StatusCode::OK, "{v}");
+        assert_eq!(v["imported"]["account_key"], "k1");
+        bodies.push(v);
+        let (code, Json(v)) = usage_import_long_lived(
+            State(state.clone()),
+            axum::body::Bytes::from_static(b"{not json"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        bodies.push(v);
+
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("long-lived token imported"),
+            "the success is logged: {logs}"
+        );
+        for b in &bodies {
+            let s = b.to_string();
+            assert!(
+                !s.contains(TOKEN) && !s.contains(&TOKEN[TOKEN.len() - 20..]),
+                "{s}"
+            );
+        }
+        assert!(
+            !logs.contains(TOKEN) && !logs.contains(&TOKEN[TOKEN.len() - 20..]),
+            "{logs}"
+        );
+        // The GET /usage shape carries the expiry, never the token.
+        let g = usage_get(State(state.clone())).await.0.to_string();
+        assert!(!g.contains(TOKEN));
+    }
 }

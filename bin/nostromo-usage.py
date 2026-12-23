@@ -33,8 +33,8 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              30 minutes away (and before its 5h window resets).
     WEEKLY_HIGH_PCT   = 85   budget_pressure if EVERY account with 5h headroom has weekly >= 85%
                              (or no account has 5h headroom at all): failover has nowhere to go.
-    SWAP_THRESHOLD_PCT = 90  the broker's auto-failover threshold (broker/src/usage.rs
-                             swap_threshold_pct). `projected_swap_in_min` is the time until the
+    SWAP_THRESHOLD_PCT = 95  the broker's auto-failover threshold (broker/src/usage.rs
+                             swap_threshold_pct; 95 since the operator's 23 Dec 2026 order). `projected_swap_in_min` is the time until the
                              ACTIVE account reaches it, which is when the broker swaps the active
                              login, possibly onto a borrowed one (panel715a:C2/C4: the gates timed
                              the 100% cap and missed the 90% swap). budget_pressure if the swap is
@@ -89,6 +89,20 @@ THRESHOLDS (the whole definition of budget_pressure; nothing else sets it)
                              `weekly_runway.accounts_excluded_from_failover`). Its measured burn
                              still counts (a conservative floor). The ACTIVE account always counts.
 
+    LONG-LIVED        (operator, 23 Dec 2026) GET /usage `usage_unmeasurable` true: the account runs on
+                             its long-lived (inference-only) token, which cannot read the usage
+                             endpoint. With `usage_source` "stream" its WEEKLY numbers come from its own
+                             turns (a rate_limit_event, kept until its weekly reset): shown "weekly from
+                             its turns", never STALE. Without a reading it reads "usage unknown", never
+                             STALE or never-measured, is not counted as headroom, and its presence as an
+                             unexpired, unmarked reserve keeps "no account has headroom" from firing
+                             (the broker's cap-driven fallback can still move onto it).
+                             `token_expires_at_ms` -> "token N days left" (TOKEN EXPIRED when past);
+                             `capped_until_ms` ahead -> CAPPED until HH:MM and UNUSABLE.
+    WEEKLY WARNING    budget_pressure when the ACTIVE account's weekly % is at or over
+                             SWAP_THRESHOLD_PCT, or its turns report status allowed_warning: "usage
+                             maxing out shortly" (the broker swaps at the threshold).
+
 EXIT  0 measured; 1 could not measure (one clear line, never a traceback). Never raises.
 """
 from __future__ import annotations
@@ -105,7 +119,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 CAP_SOON_MIN = 30
-SWAP_THRESHOLD_PCT = 90.0
+SWAP_THRESHOLD_PCT = 95.0
 WEEKLY_HIGH_PCT = 85.0
 HEADROOM_5H_MAX = 90.0
 MIN_BASELINE_MIN = 5.0
@@ -183,6 +197,12 @@ def _snapshot(usage: dict, now: datetime) -> dict:
             "nopoll": a.get("nopoll") is True,
             "nopoll_until_ms": a.get("nopoll_until_ms"),
             "nopoll_reason": a.get("nopoll_reason"),
+            # Long-lived tokens (operator, 23 Dec 2026).
+            "usage_unmeasurable": a.get("usage_unmeasurable") is True,
+            "usage_source": a.get("usage_source"),
+            "usage_status": a.get("usage_status"),
+            "token_expires_at_ms": a.get("token_expires_at_ms"),
+            "capped_until_ms": a.get("capped_until_ms") or 0,
         })
     return {"ts": now.isoformat(timespec="seconds"), "source": "broker /usage",
             "autoswap": usage.get("autoswap"), "accounts": accts}
@@ -480,6 +500,31 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         rec["nopoll_reason"] = a.get("nopoll_reason") if rec["nopoll"] else None
         if rec["nopoll"]:
             rec["trend"] = "paused (no-poll) " + _nopoll_words(rec)
+        # Long-lived tokens (operator, 23 Dec 2026).
+        rec["usage_unmeasurable"] = a.get("usage_unmeasurable") is True
+        rec["usage_source"] = a.get("usage_source")
+        rec["usage_status"] = a.get("usage_status")
+        rec["usage_unknown"] = rec["usage_unmeasurable"] and rec["usage_source"] != "stream"
+        if rec["usage_unmeasurable"]:
+            # Not a frozen poller and not a stale reading: the poller cannot ask for it.
+            rec["stale"] = False
+            rec.pop("never_measured", None)
+            if rec["usage_unknown"]:
+                rec["seven_day_pct"] = None
+                rec["five_hour_pct"] = None
+                rec["trend"] = "usage unknown (long-lived token: no usage scope; no reading from its turns yet)"
+            else:
+                rec["trend"] = (f"weekly from its own turns (read {_local(a.get('updated_at_ms'))}"
+                                + (f", {rec['usage_status']}" if rec["usage_status"] else "") + ")")
+        exp = _num(a.get("token_expires_at_ms"))
+        rec["token_expires_at_ms"] = a.get("token_expires_at_ms")
+        rec["token_days_left"] = None if exp is None else round((exp - now_ms) / 86_400_000.0, 1)
+        rec["token_expired"] = exp is not None and exp <= now_ms
+        cap = _num(a.get("capped_until_ms")) or 0.0
+        rec["capped_until_ms"] = a.get("capped_until_ms") or 0
+        rec["capped_until_local"] = _local(cap) if cap > now_ms else None
+        if cap > now_ms:
+            rec["unusable"] = True
         out_accts.append(rec)
 
     active = next((r for r in out_accts if r["active"]), None)
@@ -487,7 +532,14 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         reasons.append("no account is marked active in /usage")
     elif active["unusable"]:
         reasons.append(f"active {active['email']} is AT its cap (5h {_fmt(active['five_hour_pct'])}, "
-                       f"7d {_fmt(active['seven_day_pct'])})")
+                       f"7d {_fmt(active['seven_day_pct'])}"
+                       + (f", capped until {active['capped_until_local']}" if active.get("capped_until_local") else "")
+                       + ")")
+    elif ((active["seven_day_pct"] is not None and active["seven_day_pct"] >= SWAP_THRESHOLD_PCT)
+          or active.get("usage_status") == "allowed_warning"):
+        reasons.append(f"active {active['email']} weekly at {_fmt(active['seven_day_pct'])}"
+                       + (f" ({active['usage_status']}, from its own turns)" if active.get("usage_source") == "stream" else "")
+                       + f": usage maxing out shortly; the broker swaps at {SWAP_THRESHOLD_PCT:g}%")
     elif active.get("projected_swap_in_min") is not None and active["projected_swap_in_min"] < CAP_SOON_MIN:
         reasons.append(f"active {active['email']} at {_fmt(active['five_hour_pct'])} (5h) projected to reach the "
                        f"broker's {SWAP_THRESHOLD_PCT:g}% auto-swap threshold in ~{active['projected_swap_in_min']} min"
@@ -501,10 +553,14 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
                 if _failover_target(r) and not r.get("never_measured") and not r.get("nopoll")
                 and not r["unusable"] and r["five_hour_pct"] is not None and r["five_hour_pct"] < HEADROOM_5H_MAX
                 and not (r["seven_day_pct"] is not None and r["seven_day_pct"] >= 100)]
-    if not headroom:
+    # An unexpired, unmarked long-lived reserve with no reading yet is where the broker's cap-driven
+    # fallback goes, so "nowhere to go" is not true while one exists.
+    unknown_reserves = [r for r in out_accts if r.get("usage_unknown") and not r["active"] and not r["unusable"]
+                        and _failover_target(r) and not r.get("token_expired")]
+    if not headroom and not unknown_reserves:
         reasons.append(f"no account has 5h headroom (every failover-eligible account 5h >= {HEADROOM_5H_MAX:g}% "
                        "or weekly 100%; accounts excluded from auto-failover do not count)")
-    elif all(r["seven_day_pct"] is not None and r["seven_day_pct"] >= WEEKLY_HIGH_PCT for r in headroom):
+    elif headroom and all(r["seven_day_pct"] is not None and r["seven_day_pct"] >= WEEKLY_HIGH_PCT for r in headroom):
         reasons.append("every account with 5h headroom has weekly >= %g%% (%s)" % (
             WEEKLY_HIGH_PCT, ", ".join(f"{r['email']} {r['seven_day_pct']:g}%" for r in headroom)))
     for r in out_accts:
@@ -532,6 +588,8 @@ def _analyse(snap: dict, rows: list, now: datetime) -> dict:
         "backoff_accounts": [r["email"] for r in out_accts if r["backoff_429"]],
         "nopoll_accounts": [r["email"] for r in out_accts if r["nopoll"]],
         "unusable_accounts": [r["email"] for r in out_accts if r["unusable"]],
+        "usage_unknown_accounts": [r["email"] for r in out_accts if r.get("usage_unknown")],
+        "token_expired_accounts": [r["email"] for r in out_accts if r.get("token_expired")],
         "reserve_drain_accounts": [r["email"] for r in out_accts if r.get("reserve_drain")],
         "source": "bin/nostromo-usage.py (measured this run)",
     }
@@ -575,6 +633,15 @@ def _human(res: dict, recorded) -> str:
         if r["stale"] and not r.get("nopoll"):
             flags.append("STALE broker reading " + ("never taken" if r["measured_age_min"] is None
                                                     else f"{r['measured_age_min']:g}m old"))
+        if r.get("usage_unknown"):
+            flags.append("usage unknown (long-lived token)")
+        elif r.get("usage_unmeasurable"):
+            flags.append(r["trend"])
+        if r.get("capped_until_local"):
+            flags.append(f"CAPPED until {r['capped_until_local']}")
+        if r.get("token_days_left") is not None:
+            flags.append("TOKEN EXPIRED" if r.get("token_expired")
+                         else f"long-lived token {r['token_days_left']:g} days left")
         h5_txt = (f"{_fmt(r['five_hour_pct'])} (resets {r['five_hour_resets_local']})"
                   if r.get("five_hour_open", True) else "none (no 5h window open)")
         line = (f"{mark} {r['email']}: 5h {h5_txt} "
@@ -593,7 +660,7 @@ def _human(res: dict, recorded) -> str:
         if r["projected_5h_cap_local"]:
             line += f" | 5h CAP projected {r['projected_5h_cap_local']} (~{r['projected_5h_cap_in_min']}m)"
         elif (r["trend"] not in ("measured", "no earlier snapshot") and not r.get("backoff_429")
-              and not r.get("nopoll")):
+              and not r.get("nopoll") and not r.get("usage_unmeasurable")):
             line += f" | {r['trend']}"
         if flags:
             line += " | " + ", ".join(flags)

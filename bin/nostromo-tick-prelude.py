@@ -422,9 +422,16 @@ def summarize(g) -> list:
         # (usage-429-prelude-display; the outside guard's bounces of 3, 12 and 13 Oct): it is unmeasured,
         # never FROZEN, and a fresh 429 on any account proves the poller ran, so "every account" is not frozen.
         old = lambda a: (age(a) is None or age(a) > FROZEN_MIN) and not bo(a)  # noqa: E731
-        # A no-poll account is neither the frozen active reading nor part of "every account".
-        polled = [a for a in accts if not np(a)]
-        if act is not None and np(act):
+        a_src = lambda a: a.get("usage_source")  # noqa: E731
+        # A no-poll account is neither the frozen active reading nor part of "every account". Nor is an
+        # account on its long-lived token (operator, 23 Dec 2026): the poller cannot read it at all.
+        ll = lambda a: a.get("usage_unmeasurable") is True  # noqa: E731
+        polled = [a for a in accts if not np(a) and not ll(a)]
+        if act is not None and ll(act):
+            res.insert(1, f"  usage: active {act.get('email')} runs on its long-lived token: "
+                          + ("weekly from its own turns" if a_src(act) == "stream" else "usage unknown")
+                          + " (the poller cannot read it; not FROZEN, no restart)")
+        elif act is not None and np(act):
             res.insert(1, f"  usage PAUSED: active {act.get('email')} is on the operator's no-poll list "
                           f"{np_words(act)} (not FROZEN, no restart; bin/nostromo-usage-nopoll.py remove "
                           f"{act.get('email')} to resume); cap gates skip its numbers")

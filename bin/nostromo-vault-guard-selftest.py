@@ -79,6 +79,34 @@ def main():
                     "TOKEN=$(python3 -c \"import json,os;print(json.load(open(os.path.expanduser('~/.nostromo-review-agent/.review-fixture.json')))['claudeAiOauth']['accessToken'])\")",
                     "git status"):
             expect(f"allow Bash: {cmd[:60]}", run(h, "Bash", {"command": cmd}), 0)
+        # Long-lived Claude token files in a repo's NOTTRACKED (operator, 23 Dec 2026; plan item f)
+        nt = pathlib.Path(h, "repo", "NOTTRACKED")
+        nt.mkdir(parents=True)
+        (nt / "claude-oauth-mac.txt").write_text("fake")
+        (nt / "other-secret.txt").write_text("fake")
+        expect("deny Read claude-oauth file", run(h, "Read", {"file_path": str(nt / "claude-oauth-mac.txt")}), 2)
+        expect("deny Read claude-oauth via symlink",
+               run(h, "Read", {"file_path": _link2(h, str(nt / "claude-oauth-mac.txt"))}), 2)
+        expect("deny Edit claude-oauth file", run(h, "Edit", {"file_path": str(nt / "claude-oauth-mac.txt"),
+                                                             "old_string": "a", "new_string": "b"}), 2)
+        expect("deny Grep over NOTTRACKED", run(h, "Grep", {"pattern": "sk-ant", "path": str(nt)}), 2)
+        expect("deny Glob for claude-oauth", run(h, "Glob", {"pattern": "NOTTRACKED/claude-oauth-*"}), 2)
+        expect("allow Read another repo file", run(h, "Read", {"file_path": str(GUARD)}), 0)
+        for cmd in ("cat NOTTRACKED/claude-oauth-mac.txt",
+                    "head -c 20 ~/src/x/NOTTRACKED/claude-oauth-gmail.txt",
+                    "cat NOTTRACKED/*",
+                    "grep -r sk-ant NOTTRACKED",
+                    "tar czf /tmp/t.tgz NOTTRACKED/",
+                    "ssm-secrets get claude-oauth-mac.txt --out -",
+                    "python3 bin/ssm-secrets.py get claude-oauth-mac.txt --out /tmp/x"):
+            expect(f"deny Bash: {cmd[:60]}", run(h, "Bash", {"command": cmd}), 2)
+        for cmd in ("python3 bin/nostromo-long-lived-load.py --dry-run",
+                    "python3 bin/nostromo-long-lived-load.py selftest",
+                    "ls NOTTRACKED",
+                    "ssm-secrets list",
+                    "ssm-secrets get some-other-key.txt --out /tmp/x",
+                    "grep -rn claude-oauth bin .nostromo-review-agent"):
+            expect(f"allow Bash: {cmd[:60]}", run(h, "Bash", {"command": cmd}), 0)
         # Off switch and bad input
         expect("off switch allows", run(h, "Read", {"file_path": vault}, {"NOSTROMO_VAULT_GUARD_OFF": "1"}), 0)
         p = subprocess.run([sys.executable, str(GUARD)], input="not json", capture_output=True, text=True)
@@ -89,6 +117,12 @@ def main():
 
 def _link(h, target):
     link = f"{h}/innocent.json"
+    os.symlink(target, link)
+    return link
+
+
+def _link2(h, target):
+    link = f"{h}/innocent2.txt"
     os.symlink(target, link)
     return link
 
