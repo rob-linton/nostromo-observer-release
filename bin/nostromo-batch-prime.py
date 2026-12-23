@@ -42,10 +42,32 @@ USAGE
                 ~/.local/nostromo-remote/real-claude.conf, else the newest in
                 ~/.local/share/claude/versions)
   --no-broker   do not read GET /usage for the before/after reading
-EXIT  0 every account ok; 1 any account failed; 2 bad map, labels or binary (nothing run);
-      3 ABORTED: a live sign-in file changed.
+  --due         prime ONLY the accounts whose weekly window needs a start (what the timer runs;
+                see DUE below). Keeps reports/orchestrator/batch-prime-state.json and appends its
+                output to reports/orchestrator/batch-prime.log
+  --install     install + enable the systemd USER timer (ops/systemd/nostromo-batch-prime.timer,
+                every 30 min, runs --due) for THIS repo path; --uninstall removes it
+EXIT  0 every account ok; 1 any account failed (or, with --due, could not be primed); 2 bad map,
+      labels or binary (nothing run); 3 ABORTED: a live sign-in file changed.
 The broker's reading (GET /usage, before and after) is printed for comparison; the broker polls on
 its own cycle, so its "after" may lag the turn's own reading.
+
+DUE (operator, 24 Dec 2026: "make sure you implement the priming"; #1038 turns the broker's own
+in-broker priming off). The timer runs `--due` every 30 minutes. Per mapped account, from ONE read of
+the broker's GET /usage (bearer ${NOSTROMO_REVIEW_OBSERVER_TERM_DIR:-~/.observer-term}/token, URL
+$OBSERVER_TERM_BROKER_URL, else that key in <repo>/.env, else http://127.0.0.1:8910) and the state
+file (label -> the window the last prime started, `until_ms`):
+  not due   the state's `until_ms` is still ahead (primed once this weekly window), or the broker
+            shows a running window (weekly > 0% with its reset ahead), or a cap mark is ahead;
+  due       no weekly reading (no window open, a long-lived reserve with no stream reading), the
+            weekly reset has passed, a 0% reading, no broker row, or the broker is unreadable
+            (then the state file alone decides);
+  CANNOT    printed by name with the reason, never skipped silently: its long-lived token expired,
+            needs_login with no long-lived token in the broker, an SSM read failure, no e-mail for
+            the label, or a broker account with no map entry.
+After a turn the state records the turn's own weekly `resets_at` (else 6 h on, to retry; a failed
+turn backs off 2 h). Workers are NOT paused: the turn never writes the fleet's sign-in file and the
+script proves that by hash before and after every turn (exit 3 on any change).
 """
 from __future__ import annotations
 
@@ -70,8 +92,17 @@ import urllib.request
 from datetime import datetime, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent
+REPORTS = pathlib.Path(os.environ.get("NOSTROMO_REPORTS_DIR") or REPO / "reports" / "orchestrator")
 MAP_PATH = pathlib.Path(os.environ.get("NOSTROMO_LONG_LIVED_MAP")
-                        or HERE.parent / "reports" / "orchestrator" / "long-lived-map.json")
+                        or REPO / "reports" / "orchestrator" / "long-lived-map.json")
+STATE_PATH = REPORTS / "batch-prime-state.json"
+LOG_PATH = REPORTS / "batch-prime.log"
+LOCK_PATH = REPORTS / ".batch-prime.lock"
+UNIT_SRC = REPO / "ops" / "systemd"
+UNITS = ("nostromo-batch-prime.service", "nostromo-batch-prime.timer")
+RETRY_NO_RESET_MS = 6 * 3_600_000   # a turn that gave no weekly resets_at: try again after this
+FAIL_BACKOFF_MS = 2 * 3_600_000     # a failed turn with no running window: try again after this
 EXAMPLE = "bin/nostromo-long-lived-map.example.json"
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 TOKEN_LINE_RE = re.compile(r"^sk-ant-[A-Za-z0-9_-]+$")
@@ -104,8 +135,26 @@ def token_from_value(value: str):
     return cands[0] if len(cands) == 1 else None
 
 
+def dotenv_value(key: str, path: pathlib.Path | None = None):
+    """One key from <repo>/.env (setup.sh's per-clone ports), for the systemd timer, which does
+    not load .env. Only the named key is read; the file's other values are never kept."""
+    try:
+        for line in (path or REPO / ".env").read_text().splitlines():
+            line = line.strip()
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'") or None
+    except OSError:
+        pass
+    return None
+
+
+def env_or_dotenv(key: str):
+    return os.environ.get(key) or dotenv_value(key)
+
+
 def observer_dir() -> pathlib.Path:
-    return pathlib.Path(os.environ.get("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") or pathlib.Path.home() / ".observer-term-review")
+    d = env_or_dotenv("NOSTROMO_REVIEW_OBSERVER_TERM_DIR")
+    return pathlib.Path(os.path.expanduser(d)) if d else pathlib.Path.home() / ".observer-term-review"
 
 
 def live_files(usage_config: pathlib.Path | None = None) -> list[pathlib.Path]:
@@ -236,18 +285,21 @@ class Broker:
     def __init__(self, url: str, bearer: str):
         self.url, self.bearer = url.rstrip("/"), bearer
 
-    def row(self, email: str):
+    def accounts(self) -> list:
         req = urllib.request.Request(self.url + "/usage", headers={"Authorization": "Bearer " + self.bearer})
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=10) as r:  # noqa: S310 — loopback broker
             d = json.loads(r.read().decode())
-        for a in d.get("accounts") or []:
+        return [a for a in d.get("accounts") or [] if isinstance(a, dict)]
+
+    def row(self, email: str):
+        for a in self.accounts():
             if (a.get("email") or "").lower() == email.lower():
                 return a
         return None
 
 
 def default_broker():
-    url = os.environ.get("OBSERVER_TERM_BROKER_URL", "http://127.0.0.1:8910")
+    url = env_or_dotenv("OBSERVER_TERM_BROKER_URL") or "http://127.0.0.1:8910"
     try:
         return Broker(url, (observer_dir() / "token").read_text().strip())
     except OSError:
@@ -304,22 +356,153 @@ def run_turn(claude: pathlib.Path, token: str, d: pathlib.Path, model: str, time
     return ok, reading, note, p.stderr.decode(errors="replace")[-400:]
 
 
+# ---------------------------------------------------------------- --due
+def load_state(path: pathlib.Path) -> dict:
+    try:
+        d = json.loads(path.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path: pathlib.Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+def due_plan(labels, emails: dict, accounts, state: dict, now_ms: int):
+    """Which labels need a prime now. Returns (due, lines, cannot): `due` the labels to prime in
+    order, `lines` one line per label (and per unmapped broker account) saying why, `cannot` how
+    many could not be primed. `accounts` is GET /usage's list, or None when the broker was
+    unreadable (the state file alone decides then). Pure: no I/O."""
+    due, lines, cannot = [], [], 0
+    by_email = {}
+    if accounts is not None:
+        for a in accounts:
+            if a.get("email"):
+                by_email[a["email"].lower()] = a
+    for label in labels:
+        email = emails.get(label)
+        st = state.get(label) or {}
+        until = st.get("until_ms") or 0
+        if not email:
+            lines.append(f"{label:16} CANNOT no e-mail for this label (map entry or the SSM description)")
+            cannot += 1
+            continue
+        if until > now_ms:
+            lines.append(f"{label:16} skip  primed {fmt_ms(st.get('primed_at_ms'))}; its window runs to "
+                         f"{fmt_ms(until)}")
+            continue
+        if accounts is None:
+            due.append(label)
+            lines.append(f"{label:16} due   broker unreadable; " +
+                         ("no prime recorded" if not st else f"last prime's window ended {fmt_ms(until)}"))
+            continue
+        row = by_email.get(email.lower())
+        if row is None:
+            due.append(label)
+            lines.append(f"{label:16} due   the broker has no row for it")
+            continue
+        exp = row.get("token_expires_at_ms")
+        if isinstance(exp, (int, float)) and exp and exp <= now_ms:
+            lines.append(f"{label:16} CANNOT its long-lived token expired {fmt_ms(exp)}: mint a new one "
+                         f"(claude setup-token) and load it (bin/nostromo-long-lived-load.py)")
+            cannot += 1
+            continue
+        if row.get("state") == "needs_login" and not exp:
+            lines.append(f"{label:16} CANNOT needs_login and the broker holds no long-lived token for it "
+                         f"(load one: bin/nostromo-long-lived-load.py)")
+            cannot += 1
+            continue
+        capped = row.get("capped_until_ms") or 0
+        if capped > now_ms:
+            lines.append(f"{label:16} skip  capped until {fmt_ms(capped)}: its window is running")
+            continue
+        sd = row.get("seven_day") or {}
+        util = sd.get("utilization")
+        util = float(util) if isinstance(util, (int, float)) else 0.0
+        resets = sd.get("resets_at_ms")
+        is_open = sd.get("open", True) is not False
+        if is_open and util > 0 and isinstance(resets, (int, float)) and resets > now_ms:
+            lines.append(f"{label:16} skip  window running: weekly={util:.0f}% resets={fmt_ms(resets)}")
+            continue
+        if not is_open or not resets:
+            why = "no weekly reading" + (" (long-lived reserve, no reading from its turns)"
+                                         if row.get("usage_unmeasurable") else "")
+        elif resets <= now_ms:
+            why = f"weekly reset passed {fmt_ms(resets)}"
+        else:
+            why = f"weekly reads 0% (reset {fmt_ms(resets)})"
+        due.append(label)
+        lines.append(f"{label:16} due   {why}")
+    if accounts is not None:
+        mapped = {e.lower() for e in emails.values() if e}
+        for a in accounts:
+            e = (a.get("email") or "").lower()
+            if e and e not in mapped:
+                lines.append(f"{a.get('label') or e:16} CANNOT no map entry for {e} (add it to the account "
+                             f"map; shape in {EXAMPLE})")
+                cannot += 1
+    return due, lines, cannot
+
+
+def state_after(reading, ok: bool, t0: int) -> dict:
+    """The state entry a turn leaves: the window it started (the turn's own weekly resets_at), else a
+    retry time."""
+    pct, resets, status = reading if reading else (None, None, "")
+    if resets and resets > t0:
+        until = resets
+    elif ok:
+        until = t0 + RETRY_NO_RESET_MS
+    else:
+        until = t0 + FAIL_BACKOFF_MS
+    return {"primed_at_ms": t0, "until_ms": int(until), "resets_at_ms": resets, "weekly_pct": pct,
+            "status": status or None, "result": "ok" if ok else "fail"}
+
+
 # ---------------------------------------------------------------- the batch
 def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only=False,
-        model="haiku", timeout=180, out=print, now=lambda: int(time.time() * 1000)) -> int:
+        model="haiku", timeout=180, out=print, now=lambda: int(time.time() * 1000),
+        due=False, state_path: pathlib.Path | None = None) -> int:
     prefix = cmap["ssm_prefix"].rstrip("/")
     pattern = cmap.get("name_pattern", "claude-oauth-{label}.txt")
-    base = hashes(files)
-    out(f"live sign-in file(s) at start: {short(base)}")
     meta = ctx.meta(prefix, False)
-    failed = 0
+    emails = {}
     for label in labels:
         spec = cmap["labels"][label]
-        full = f"{prefix}/{pattern.format(label=label)}"
         email = spec.get("email")
         if spec.get("email_from_description"):
+            full = f"{prefix}/{pattern.format(label=label)}"
             found = sorted(set(EMAIL_RE.findall((meta.get(full) or {}).get("Description") or "")))
             email = found[0] if len(found) == 1 else None
+        emails[label] = email
+    cannot = 0
+    state = {}
+    if due:
+        state_path = state_path or STATE_PATH
+        state = load_state(state_path)
+        accounts = None
+        if broker is not None:
+            try:
+                accounts = broker.accounts()
+            except Exception as e:  # noqa: BLE001
+                out(f"broker /usage unreadable ({type(e).__name__}); the state file alone decides")
+        else:
+            out("no broker (no token file): the state file alone decides")
+        labels, plan_lines, cannot = due_plan(labels, emails, accounts, state, now())
+        for ln in plan_lines:
+            out(ln)
+        if not labels:
+            out(f"--due: nothing to prime{f'; {cannot} could not be primed (above)' if cannot else ''}")
+            return EXIT_FAIL if cannot else EXIT_OK
+    base = hashes(files)
+    out(f"live sign-in file(s) at start: {short(base)}")
+    failed = 0
+    for label in labels:
+        full = f"{prefix}/{pattern.format(label=label)}"
+        email = emails[label]
         cur = hashes(files)
         if cur != base:
             out(f"ABORT before {label}: a live sign-in file changed ({short(cur)}); nothing more run")
@@ -363,6 +546,10 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
             out(line)
             out(f"{'':16}       before: {before}")
             out(f"{'':16}       after:  {broker_reading(broker, email)} (the broker polls on its own cycle)")
+            if due:
+                state[label] = state_after(reading, ok, t0)
+                save_state(state_path, state)
+                out(f"{'':16}       next prime due after {fmt_ms(state[label]['until_ms'])}")
         finally:
             token = None
             shutil.rmtree(d, ignore_errors=True)
@@ -376,7 +563,63 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
             out("--first-only: stopping after one account")
             break
     out(f"live sign-in file(s) at end: {short(hashes(files))} (unchanged)")
-    return EXIT_FAIL if failed else EXIT_OK
+    return EXIT_FAIL if failed or cannot else EXIT_OK
+
+
+# ---------------------------------------------------------------- the timer
+def install(dst: pathlib.Path, systemctl=("systemctl", "--user"), src: pathlib.Path = UNIT_SRC,
+            repo: pathlib.Path = REPO, out=print) -> int:
+    """Render ops/systemd/nostromo-batch-prime.{service,timer} for THIS repo path into the user unit
+    folder and enable the timer (the same pattern as nostromo-outside-guard.sh --install)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for u in UNITS:
+        (dst / u).write_text((src / u).read_text().replace("@REPO@", str(repo)))
+    for args in (["daemon-reload"], ["enable", "--now", UNITS[1]]):
+        if subprocess.run(list(systemctl) + args).returncode != 0:
+            out(f"nostromo-batch-prime: systemctl {' '.join(args)} failed")
+            return EXIT_FAIL
+    subprocess.run(list(systemctl) + ["list-timers", "--no-pager", UNITS[1]])
+    return EXIT_OK
+
+
+def uninstall(dst: pathlib.Path, systemctl=("systemctl", "--user")) -> int:
+    subprocess.run(list(systemctl) + ["disable", "--now", UNITS[1]], stderr=subprocess.DEVNULL)
+    for u in UNITS:
+        (dst / u).unlink(missing_ok=True)
+    subprocess.run(list(systemctl) + ["daemon-reload"])
+    return EXIT_OK
+
+
+def unit_dir() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config") / "systemd" / "user"
+
+
+def logged(out, path: pathlib.Path):
+    """`out` that also appends each line, time-stamped, to the --due log (no line holds a token:
+    every error text is scrubbed before it reaches out)."""
+    def f(line):
+        out(line)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a") as fh:
+                fh.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {line}\n")
+        except OSError:
+            pass
+    return f
+
+
+def take_lock(path: pathlib.Path):
+    """An exclusive, non-blocking lock so the timer and a hand run never prime at once. Returns the
+    open file (keep it) or None when another run holds it."""
+    import fcntl
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
 
 
 def main(argv) -> int:
@@ -393,27 +636,52 @@ def main(argv) -> int:
     ap.add_argument("--no-broker", action="store_true")
     ap.add_argument("--profile")
     ap.add_argument("--region")
+    ap.add_argument("--due", action="store_true")
+    ap.add_argument("--state", default=str(STATE_PATH))
+    ap.add_argument("--install", action="store_true")
+    ap.add_argument("--uninstall", action="store_true")
     a = ap.parse_args(argv)
+    if a.install:
+        return install(unit_dir())
+    if a.uninstall:
+        return uninstall(unit_dir())
+    out = print
+    lock = None
+    if a.due:
+        out = logged(print, LOG_PATH)
+        lock = take_lock(LOCK_PATH)
+        if lock is None:
+            out("nostromo-batch-prime --due: another batch-prime run holds the lock. Nothing run.")
+            return EXIT_OK
+        out(f"--due run starts{' (dry run)' if a.dry_run else ''}")
+    try:
+        return _main(a, out)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def _main(a, out) -> int:
     mp = pathlib.Path(a.map)
     try:
         cmap = json.loads(mp.read_text())
         assert isinstance(cmap.get("labels"), dict) and cmap.get("ssm_prefix")
     except (OSError, ValueError, AssertionError):
-        print(f"nostromo-batch-prime: REFUSED: no readable account map at {mp} (this ship's own data, "
-              f"never committed; shape in {EXAMPLE}). Nothing run.")
+        out(f"nostromo-batch-prime: REFUSED: no readable account map at {mp} (this ship's own data, "
+            f"never committed; shape in {EXAMPLE}). Nothing run.")
         return EXIT_REFUSED
     labels = sorted(cmap["labels"])
     if a.labels:
         want = [x.strip() for x in a.labels.split(",") if x.strip()]
         bad = [x for x in want if x not in cmap["labels"]]
         if bad:
-            print(f"nostromo-batch-prime: REFUSED: not in the map: {', '.join(bad)}. Nothing run.")
+            out(f"nostromo-batch-prime: REFUSED: not in the map: {', '.join(bad)}. Nothing run.")
             return EXIT_REFUSED
         labels = want
     claude = resolve_claude(a.claude)
     if claude is None:
-        print("nostromo-batch-prime: REFUSED: no real claude binary (the remote-hands wrapper is never "
-              "used: it could run the turn on a VM). Pass --claude. Nothing run.")
+        out("nostromo-batch-prime: REFUSED: no real claude binary (the remote-hands wrapper is never "
+            "used: it could run the turn on a VM). Pass --claude. Nothing run.")
         return EXIT_REFUSED
     mod = load_ssm_module()
     ns = argparse.Namespace(dir=None, prefix=cmap["ssm_prefix"], root=None, kms_key=None,
@@ -421,9 +689,10 @@ def main(argv) -> int:
     try:
         ctx = mod.Ctx(ns)
         return run(ctx, mod, cmap, labels, claude, live_files(), None if a.no_broker else default_broker(),
-                   dry_run=a.dry_run, first_only=a.first_only, model=a.model, timeout=a.timeout)
+                   dry_run=a.dry_run, first_only=a.first_only, model=a.model, timeout=a.timeout,
+                   out=out, due=a.due, state_path=pathlib.Path(a.state))
     except Exception as e:  # noqa: BLE001 — one redacted line, never a traceback
-        print("nostromo-batch-prime: ERROR " + scrub(mod, f"{type(e).__name__}: {e}"))
+        out("nostromo-batch-prime: ERROR " + scrub(mod, f"{type(e).__name__}: {e}"))
         return EXIT_FAIL
 
 
@@ -592,6 +861,167 @@ def selftest() -> int:
         with redirect_stdout(so):
             rc = main(["--map", str(mp), "--labels", "zzz", "--dry-run"])
         check("an unmapped --labels entry is refused (exit 2)", rc == EXIT_REFUSED and "zzz" in so.getvalue())
+
+        # 8. --due: the decision (pure)
+        T = 1_800_000_000_000
+        H = 3_600_000
+
+        def row(email, **kw):
+            r = {"email": email, "label": email.split("@")[0], "state": "fresh",
+                 "seven_day": {"utilization": 0.0, "resets_at_ms": None, "open": False}}
+            r.update(kw)
+            return r
+
+        em = {"run": "member3c35af7@example.invalid", "absent": "memberbaba871@example.invalid", "passed": "memberc7064a6@example.invalid", "zero": "member8623c98@example.invalid",
+              "primed": "member1c0b8a6@example.invalid", "capped": "memberfcf0c92@example.invalid", "expired": "membere4cc1af@example.invalid",
+              "dead": "memberbec9207@example.invalid", "deadll": "member3659e67@example.invalid", "norow": "member56afcc6@example.invalid", "noemail": None}
+        accts = [
+            row("member3c35af7@example.invalid", seven_day={"utilization": 12.0, "resets_at_ms": T + 3 * DAY_MS, "open": True}),
+            row("memberbaba871@example.invalid", usage_unmeasurable=True),
+            row("memberc7064a6@example.invalid", seven_day={"utilization": 40.0, "resets_at_ms": T - H, "open": True}),
+            row("member8623c98@example.invalid", seven_day={"utilization": 0.0, "resets_at_ms": T + 6 * DAY_MS, "open": True}),
+            row("member1c0b8a6@example.invalid"),
+            row("memberfcf0c92@example.invalid", capped_until_ms=T + H),
+            row("membere4cc1af@example.invalid", token_expires_at_ms=T - 1),
+            row("memberbec9207@example.invalid", state="needs_login"),
+            row("member3659e67@example.invalid", state="needs_login", token_expires_at_ms=T + 300 * DAY_MS),
+            row("member305852f@example.invalid"),
+        ]
+        st = {"primed": {"primed_at_ms": T - DAY_MS, "until_ms": T + 6 * DAY_MS}}
+        due, plines, cannot = due_plan(list(em), em, accts, st, T)
+        pl = {ln.split()[0]: ln for ln in plines}
+        check("due: a running window (weekly > 0%, reset ahead) is not primed",
+              "run" not in due and "window running" in pl["run"])
+        check("due: no weekly reading (a long-lived reserve) is primed",
+              "absent" in due and "no weekly reading" in pl["absent"])
+        check("due: a passed weekly reset is primed", "passed" in due and "reset passed" in pl["passed"])
+        check("due: a 0% reading is primed", "zero" in due and "0%" in pl["zero"])
+        check("due: an account primed this window is not primed again (state until ahead)",
+              "primed" not in due and "primed" in pl["primed"] and " skip " in pl["primed"])
+        check("due: a cap mark ahead is not primed", "capped" not in due and "capped until" in pl["capped"])
+        check("due: an expired long-lived token is CANNOT, named, not primed",
+              "expired" not in due and "CANNOT" in pl["expired"] and "expired" in pl["expired"])
+        check("due: needs_login with no long-lived token is CANNOT, named",
+              "dead" not in due and "CANNOT" in pl["dead"] and "needs_login" in pl["dead"])
+        check("due: needs_login WITH a long-lived token is still primed (the turn uses that token)",
+              "deadll" in due)
+        check("due: a label the broker has no row for is primed", "norow" in due and "no row" in pl["norow"])
+        check("due: a label with no e-mail is CANNOT, named", "CANNOT" in pl["noemail"] and "noemail" not in due)
+        check("due: a broker account with no map entry is CANNOT, named",
+              any("member305852f@example.invalid" in ln and "CANNOT" in ln and "no map entry" in ln for ln in plines))
+        check("due: CANNOT count is every unprimeable account (expired, dead, noemail, stranger)", cannot == 4)
+        check("due: every label gets a line (none skipped silently)",
+              all(lab in pl for lab in em))
+        due, plines, _ = due_plan(["primed", "norow"], em, None, st, T)
+        check("due: broker unreadable -> the state file alone decides",
+              due == ["norow"] and any("broker unreadable" in ln for ln in plines))
+        check("state_after: the turn's own resets_at is the window",
+              state_after((1.0, T + 7 * DAY_MS, "allowed"), True, T)["until_ms"] == T + 7 * DAY_MS)
+        check("state_after: ok with no reset retries in 6 h; a failure backs off 2 h",
+              state_after(None, True, T)["until_ms"] == T + RETRY_NO_RESET_MS
+              and state_after(None, False, T)["until_ms"] == T + FAIL_BACKOFF_MS)
+
+        # 9. --due end to end (fake broker, fake claude, real state file)
+        class FakeBroker:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def accounts(self):
+                if self.rows is None:
+                    raise OSError("down")
+                return self.rows
+
+            def row(self, email):
+                return next((r for r in self.accounts() if r.get("email") == email), None)
+
+        live.write_text('{"claudeAiOauth": {"accessToken": "box-login"}}')
+        ctl_p.write_text("{}")
+        log_p.unlink(missing_ok=True)
+        sp = root / "state" / "batch-prime-state.json"
+        brows = [row("a@example.com", seven_day={"utilization": 33.0, "resets_at_ms": int(time.time() * 1000)
+                                                 + 2 * DAY_MS, "open": True}),
+                 row("b@example.com", usage_unmeasurable=True)]
+        fb = FakeBroker(brows)
+
+        def due_batch(labels, broker, **kw):
+            lines = []
+            rc = run(Ctx(), mod, cmap, labels, fake, [live], broker, out=lines.append, due=True,
+                     state_path=sp, **kw)
+            return rc, lines
+
+        rc, lines = due_batch(["a", "b"], fb, dry_run=True)
+        check("due dry run: no turn and no state written", not calls() and not sp.exists())
+        rc, lines = due_batch(["a", "b"], fb)
+        cs = calls()
+        check("due: only the due account (b: no reading) gets a turn; a's running window is left",
+              rc == 0 and len(cs) == 1 and any(ln.startswith("b ") and " ok " in ln for ln in lines))
+        s = load_state(sp)
+        check("due: the state records b's window from the turn's own resets_at (~7 d ahead)",
+              "b" in s and "a" not in s and s["b"]["until_ms"] > time.time() * 1000 + 6.5 * DAY_MS)
+        check("due: the live hash is unchanged after a due prime", any("unchanged" in ln for ln in lines))
+        rc, lines = due_batch(["a", "b"], fb)
+        check("due: a second run in the same window primes nothing (once per weekly window)",
+              rc == 0 and len(calls()) == 1 and any("nothing to prime" in ln for ln in lines))
+        later = int(time.time() * 1000) + 8 * DAY_MS
+        rc, lines = due_batch(["a", "b"], FakeBroker(None), now=lambda: later)
+        check("due: after b's window passes (broker down) both are primed again from the state file",
+              len(calls()) == 3)
+        ctl_p.write_text(json.dumps({"fail": True}))
+        sp.unlink(missing_ok=True)
+        log_p.unlink(missing_ok=True)
+        rc, lines = due_batch(["b"], fb)
+        s = load_state(sp)
+        check("due: a failed turn is FAIL (exit 1), named, and backs off 2 h, not every 30 min",
+              rc == 1 and any(ln.startswith("b ") and "FAIL" in ln for ln in lines)
+              and s.get("b", {}).get("result") == "fail"
+              and abs(s.get("b", {}).get("until_ms", 0) - (time.time() * 1000 + FAIL_BACKOFF_MS)) < 60_000)
+        check("due: the failed turn's stderr (which echoes the token) is scrubbed", not leaked("\n".join(lines)))
+        rc, lines = due_batch(["b"], fb)
+        check("due: within the back-off the failed account is not retried", len(calls()) == 1)
+        ctl_p.write_text("{}")
+        rc, lines = due_batch(["a", "gone"], FakeBroker([row("g@example.com")] + brows))
+        check("due: an SSM read failure (no parameter) is FAIL by name, exit 1",
+              rc == 1 and any(ln.startswith("gone") and "FAIL" in ln for ln in lines))
+
+        # 10. lock, log and the timer units
+        lk = root / "lk" / ".lock"
+        first = take_lock(lk)
+        check("lock: a second run cannot take the lock while one holds it",
+              first is not None and take_lock(lk) is None)
+        first.close()
+        again = take_lock(lk)
+        check("lock: free again after the first run ends", again is not None)
+        again.close()
+        lp = root / "lg" / "batch-prime.log"
+        seen = []
+        logged(seen.append, lp)("b                due   no weekly reading")
+        check("log: a --due line is printed and appended with a time stamp",
+              seen and lp.read_text().strip().endswith("due   no weekly reading"))
+        svc = (UNIT_SRC / UNITS[0]).read_text()
+        tmr = (UNIT_SRC / UNITS[1]).read_text()
+        check("units: the service runs this script with --due", "bin/nostromo-batch-prime.py --due" in svc
+              and "@REPO@" in svc)
+        check("units: the timer fires every 30 minutes on the wall clock",
+              "OnCalendar=*:0/30" in tmr and "WantedBy=timers.target" in tmr)
+        sc_log = root / "systemctl.log"
+        sc = root / "fake-systemctl"
+        sc.write_text(f"#!/bin/sh\necho \"$@\" >> {sc_log}\n")
+        sc.chmod(0o755)
+        dst = root / "units"
+        with redirect_stdout(io.StringIO()):
+            rc = install(dst, systemctl=(str(sc),), repo=pathlib.Path("/srv/clone"))
+        body = (dst / UNITS[0]).read_text() if (dst / UNITS[0]).exists() else ""
+        check("install: units rendered for this repo path (no @REPO@ left)",
+              rc == 0 and "/srv/clone/bin/nostromo-batch-prime.py --due" in body and "@REPO@" not in body
+              and (dst / UNITS[1]).exists())
+        check("install: daemon-reload then enable --now the timer",
+              sc_log.read_text().splitlines()[:2] == ["daemon-reload", "enable --now nostromo-batch-prime.timer"])
+        uninstall(dst, systemctl=(str(sc),))
+        check("uninstall: units removed", not any((dst / u).exists() for u in UNITS))
+        de = root / "dotenv"
+        de.write_text("# c\nBRIDGE_PASS=hunter2\nOBSERVER_TERM_BROKER_URL=http://127.0.0.1:8912\n")
+        check("dotenv: reads only the named key", dotenv_value("OBSERVER_TERM_BROKER_URL", de)
+              == "http://127.0.0.1:8912" and dotenv_value("NOPE", de) is None)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAIL'} ({len(fails)} failed)")
