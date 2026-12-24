@@ -8,5 +8,9 @@ Type=oneshot
 # The fleet's sign-in file is never written (the script checks its sha256 before and after every
 # turn and aborts on any change), so the workers are not paused. Up to 14 accounts x 180 s a turn.
 ExecStart=/usr/bin/env python3 @REPO@/bin/nostromo-batch-prime.py --due
+# Exit 4: the run did its job but named an account it CANNOT prime (logged in batch-prime.log).
+# That is not a failure of the unit; 1 (a turn or SSM read failed), 2 (refused) and 3 (a live
+# sign-in file changed) stay red.
+SuccessExitStatus=4
 Nice=10
 TimeoutStartSec=50min

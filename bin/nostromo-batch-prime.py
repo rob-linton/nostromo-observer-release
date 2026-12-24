@@ -47,8 +47,13 @@ USAGE
                 output to reports/orchestrator/batch-prime.log
   --install     install + enable the systemd USER timer (ops/systemd/nostromo-batch-prime.timer,
                 every 30 min, runs --due) for THIS repo path; --uninstall removes it
-EXIT  0 every account ok; 1 any account failed (or, with --due, could not be primed); 2 bad map,
-      labels or binary (nothing run); 3 ABORTED: a live sign-in file changed.
+EXIT  0 every account ok; 1 any account failed (a turn refused or failed, an SSM read failure or a
+      missing SSM parameter, SSM unreachable, an exception); 2 bad map, labels or binary (nothing
+      run); 3 ABORTED: a live sign-in file changed; 4 (--due only) the run did its job (primed what
+      was due, skipped the rest) but named one or more accounts CANNOT. The service unit accepts 4
+      as success (SuccessExitStatus=4), so it turns red only on a real failure; the CANNOT lines are
+      still logged and counted. A CANNOT while the broker was unreadable AND the state file was
+      empty (nothing to decide from) stays 1.
 The broker's reading (GET /usage, before and after) is printed for comparison; the broker polls on
 its own cycle, so its "after" may lag the turn's own reading.
 
@@ -63,8 +68,9 @@ file (label -> the window the last prime started, `until_ms`):
             weekly reset has passed, a 0% reading, no broker row, or the broker is unreadable
             (then the state file alone decides);
   CANNOT    printed by name with the reason, never skipped silently: its long-lived token expired,
-            needs_login with no long-lived token in the broker, an SSM read failure, no e-mail for
-            the label, or a broker account with no map entry.
+            needs_login with no long-lived token in the broker, no e-mail for the label, or a
+            broker account with no map entry (exit 4 when nothing else failed). An SSM read failure
+            is a FAIL for that account (exit 1).
 After a turn the state records the turn's own weekly `resets_at` (else 6 h on, to retry; a failed
 turn backs off 2 h). Workers are NOT paused: the turn never writes the fleet's sign-in file and the
 script proves that by hash before and after every turn (exit 3 on any change).
@@ -110,7 +116,7 @@ SK_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{4,}")
 DAY_MS = 86_400_000
 SEVEN_DAYS_LO, SEVEN_DAYS_HI = 6.5 * DAY_MS, 7 * DAY_MS + 3_600_000
 CHILD_PATH = "/usr/local/bin:/usr/bin:/bin"
-EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_ABORT = 0, 1, 2, 3
+EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_ABORT, EXIT_CANNOT = 0, 1, 2, 3, 4
 
 
 # ---------------------------------------------------------------- helpers
@@ -448,6 +454,17 @@ def due_plan(labels, emails: dict, accounts, state: dict, now_ms: int):
     return due, lines, cannot
 
 
+def due_exit(failed: int, cannot: int, decided: bool) -> int:
+    """The exit of a run. A failure is red (1). CANNOT alone is EXIT_CANNOT, which the service unit
+    accepts as success, but only when the run had something to decide from (`decided`: the broker
+    answered or the state file holds an entry); otherwise it stays red."""
+    if failed:
+        return EXIT_FAIL
+    if cannot:
+        return EXIT_CANNOT if decided else EXIT_FAIL
+    return EXIT_OK
+
+
 def state_after(reading, ok: bool, t0: int) -> dict:
     """The state entry a turn leaves: the window it started (the turn's own weekly resets_at), else a
     retry time."""
@@ -480,6 +497,7 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
         emails[label] = email
     cannot = 0
     state = {}
+    decided = True
     if due:
         state_path = state_path or STATE_PATH
         state = load_state(state_path)
@@ -491,12 +509,13 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
                 out(f"broker /usage unreadable ({type(e).__name__}); the state file alone decides")
         else:
             out("no broker (no token file): the state file alone decides")
+        decided = accounts is not None or bool(state)
         labels, plan_lines, cannot = due_plan(labels, emails, accounts, state, now())
         for ln in plan_lines:
             out(ln)
         if not labels:
             out(f"--due: nothing to prime{f'; {cannot} could not be primed (above)' if cannot else ''}")
-            return EXIT_FAIL if cannot else EXIT_OK
+            return due_exit(0, cannot, decided)
     base = hashes(files)
     out(f"live sign-in file(s) at start: {short(base)}")
     failed = 0
@@ -563,7 +582,7 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
             out("--first-only: stopping after one account")
             break
     out(f"live sign-in file(s) at end: {short(hashes(files))} (unchanged)")
-    return EXIT_FAIL if failed or cannot else EXIT_OK
+    return due_exit(failed, cannot, decided)
 
 
 # ---------------------------------------------------------------- the timer
@@ -983,6 +1002,57 @@ def selftest() -> int:
         check("due: an SSM read failure (no parameter) is FAIL by name, exit 1",
               rc == 1 and any(ln.startswith("gone") and "FAIL" in ln for ln in lines))
 
+        # 9b. --due exit codes: CANNOT alone is EXIT_CANNOT (the unit accepts it); a real failure is 1
+        check("exit codes: EXIT_CANNOT is distinct from every other exit",
+              EXIT_CANNOT not in (EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_ABORT))
+        ctl_p.write_text("{}")
+        sp.unlink(missing_ok=True)
+        log_p.unlink(missing_ok=True)
+        rc, lines = due_batch(["a", "b"], fb)
+        check("due exit: all clean (b primed, a's window running, nobody CANNOT) -> 0",
+              rc == EXIT_OK and len(calls()) == 1 and not any("CANNOT" in ln for ln in lines))
+        sp.unlink(missing_ok=True)
+        log_p.unlink(missing_ok=True)
+        rc, lines = due_batch(["b"], fb)   # a@example.com is in the broker but not in this run's map
+        check(f"due exit: b primed and a@ CANNOT (no map entry) -> {EXIT_CANNOT}, the CANNOT line logged",
+              rc == EXIT_CANNOT and len(calls()) == 1
+              and any(ln.startswith("b ") and " ok " in ln for ln in lines)
+              and any("a@example.com" in ln and "CANNOT" in ln for ln in lines))
+        rc, lines = due_batch(["b"], fb)
+        check(f"due exit: nothing due and one CANNOT -> {EXIT_CANNOT}, counted in the summary line",
+              rc == EXIT_CANNOT and len(calls()) == 1
+              and any("nothing to prime; 1 could not be primed" in ln for ln in lines))
+        ctl_p.write_text(json.dumps({"fail": True}))
+        sp.unlink(missing_ok=True)
+        rc, lines = due_batch(["b"], fb)
+        check("due exit: a failed prime alongside a CANNOT is still 1 (red)",
+              rc == EXIT_FAIL and any(ln.startswith("b ") and "FAIL" in ln for ln in lines)
+              and any("CANNOT" in ln for ln in lines))
+        ctl_p.write_text("{}")
+        cmap["labels"]["noemail"] = {}
+        try:
+            sp.unlink(missing_ok=True)
+            rc, lines = due_batch(["noemail"], FakeBroker(None))
+            check("due exit: broker unreachable AND no state, with a CANNOT -> 1 (nothing to decide from)",
+                  rc == EXIT_FAIL and any("CANNOT" in ln for ln in lines))
+            save_state(sp, {"b": {"primed_at_ms": 1, "until_ms": int(time.time() * 1000) + DAY_MS}})
+            rc, lines = due_batch(["noemail", "b"], FakeBroker(None))
+            check(f"due exit: broker unreachable but the state decides, with a CANNOT -> {EXIT_CANNOT}",
+                  rc == EXIT_CANNOT and any("CANNOT" in ln for ln in lines))
+        finally:
+            cmap["labels"].pop("noemail", None)
+
+        class DeadSSM(Ctx):
+            def meta(self, path, rec):
+                raise OSError("ssm unreachable")
+
+        try:
+            run(DeadSSM(), mod, cmap, ["b"], fake, [live], fb, out=lambda _l: None, due=True, state_path=sp)
+            ssm_raised = False
+        except OSError:
+            ssm_raised = True
+        check("due exit: SSM unreachable raises out of run() (main turns it into ERROR, exit 1)", ssm_raised)
+
         # 10. lock, log and the timer units
         lk = root / "lk" / ".lock"
         first = take_lock(lk)
@@ -1001,6 +1071,9 @@ def selftest() -> int:
         tmr = (UNIT_SRC / UNITS[1]).read_text()
         check("units: the service runs this script with --due", "bin/nostromo-batch-prime.py --due" in svc
               and "@REPO@" in svc)
+        check(f"units: the service accepts exit {EXIT_CANNOT} (CANNOT only) as success, nothing else",
+              [ln for ln in svc.splitlines() if ln.startswith("SuccessExitStatus=")]
+              == [f"SuccessExitStatus={EXIT_CANNOT}"])
         check("units: the timer fires every 30 minutes on the wall clock",
               "OnCalendar=*:0/30" in tmr and "WantedBy=timers.target" in tmr)
         sc_log = root / "systemctl.log"
