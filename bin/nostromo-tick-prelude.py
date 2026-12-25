@@ -734,8 +734,9 @@ def remote_lanes(groups) -> list:
               if isinstance(rec, dict) else " · server record UNREAD (reports/orchestrator/remote-vm-accounts.json)")] + out
     if any("DOES NOT FOLLOW" in ln for ln in out):
         res.append("  DOES NOT FOLLOW → Documentation/harness/remote-hands.md, \"What the XO does, every tick\" steps 2-5: "
-                   "write the active account's token to each server, update the record (box_active = the email), "
-                   "restart each lane at its next idle with the continue-next marker")
+                   "run `python3 bin/nostromo-remote-follow.py` now, without asking the operator (it writes the active "
+                   "account's token to each server and the record), then restart each lane at its next idle with the "
+                   "continue-next marker")
     return res
 
 

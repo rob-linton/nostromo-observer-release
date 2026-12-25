@@ -69,12 +69,19 @@ What the XO does, every tick:
 
 1. Read the prelude's "remote lanes" lines: it compares the box's active account with each lane's start time
    and with `box_active` in `reports/orchestrator/remote-vm-accounts.json`.
-2. If they differ (the box has swapped), write the active account's setup-token to each remote server's
-   token file: fetched with `/ssm-secrets`, piped over SSH stdin, written to a temporary file at 0600 and
-   renamed into place. Never on a command line, never printed. Read it back by comparing the file's sha256
-   with the SSM copy's.
-3. Update `remote-vm-accounts.json`: server, account, time written, and each lane's state. Write `box_active`
-   as the ACTIVE row's email, first on the line: the prelude reads it.
+2. If they differ (the box has swapped), run `python3 bin/nostromo-remote-follow.py` in the same tick,
+   without asking the operator (operator, 25 Dec 2026: [private quotation omitted]).
+   The helper asks the broker for the active account, reads that account's long-lived token from SSM in its
+   own process, pipes it over SSH stdin into a temporary 0600 file beside each server's token file, renames
+   it into place and reads it back by sha256. It prints names only; `--dry-run` writes nothing. Never fetch
+   the token yourself: the vault guard refuses a session any command that names a long-lived token, and
+   that refusal is about the one command, not a ban on the hand-over. On 25 Dec 2026 a refused look was
+   read as a ban, the question went to the operator's queue, and twelve remote lanes stood for eleven hours.
+   If the helper itself fails, tell the operator in those words at once: it is a broken standing order,
+   not a routine question.
+3. The helper writes `remote-vm-accounts.json`: `box_active` (the ACTIVE row's email, which the prelude
+   reads) and, per server, the account, the time written and the sha256's first 16 hex. Add each lane's
+   state there yourself.
 4. Mark each lane on that server "restart at next idle". The next time the lane is idle between tasks,
    `touch ~/.local/nostromo-remote/continue-next/<the lane folder's name>` (for example `remote-l13`) and
    restart it. The wrapper adds `--continue` to that one start and removes the marker, so the lane comes
