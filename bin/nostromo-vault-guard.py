@@ -95,7 +95,9 @@ def check(tool, inp):
     elif tool == "Bash":
         cmd = inp.get("command") or ""
         if SHELL_OAUTH.search(cmd) or SHELL_NOTTRACKED_DIR.search(cmd) or SSM_GET_OAUTH.search(cmd):
-            refuse("a shell command that names a long-lived Claude token file")
+            refuse("a shell command that names a long-lived Claude token file (allowed by name: "
+                   "bin/nostromo-long-lived-load.py loads them, bin/nostromo-remote-follow.py puts the active "
+                   "account on the remote servers)")
         if any(n in cmd for n in SHELL_NAMES) and (".observer-term-review" in cmd or "NOSTROMO_REVIEW_OBSERVER_TERM_DIR" in cmd):
             refuse("a shell command that names an account-token file")
         if WHOLE_DIR.search(cmd):
