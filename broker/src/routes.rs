@@ -60,6 +60,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/usage/autoswap", post(usage_autoswap))
         .route("/usage/import-long-lived", post(usage_import_long_lived))
         .route("/usage/capped", post(usage_capped))
+        .route("/usage/reading", post(usage_reading))
         .route("/usage/checkpoint", post(usage_checkpoint))
         .route(
             "/usage/nopoll",
@@ -2043,6 +2044,53 @@ async fn usage_capped(
         Err(e) => (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+// ----- /usage/reading -----------------------------------------------------
+//
+// A weekly reading for a named account, taken from a turn on that account's own long-lived token
+// (operator, 28 Dec 2026; bin/nostromo-batch-prime.py is the caller). Numbers and the account's
+// name only: no token is in the body, and none is in the answer.
+
+#[derive(Debug, Deserialize)]
+struct ReadingBody {
+    account: String,
+    seven_day_pct: f64,
+    #[serde(default)]
+    resets_at_ms: Option<i64>,
+    #[serde(default)]
+    status: String,
+}
+
+async fn usage_reading(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let Ok(b) = serde_json::from_slice::<ReadingBody>(&body) else {
+        return import_err(
+            StatusCode::BAD_REQUEST,
+            "body must be {account, seven_day_pct, resets_at_ms?, status?}",
+        );
+    };
+    match crate::usage::store_account_reading(
+        &state,
+        &b.account,
+        b.seven_day_pct,
+        b.resets_at_ms,
+        &b.status,
+    )
+    .await
+    {
+        Ok(o) => (StatusCode::OK, Json(json!({ "ok": true, "stored": o }))),
+        Err(crate::usage::ReadingRefused::UnknownAccount(a)) => import_err(
+            StatusCode::NOT_FOUND,
+            &format!("unknown account {a:?}: not an email or account_key in the usage vault"),
+        ),
+        Err(crate::usage::ReadingRefused::BadNumbers) => import_err(
+            StatusCode::BAD_REQUEST,
+            "seven_day_pct must be a percent (0..1000) and resets_at_ms ahead, within eight days",
         ),
     }
 }

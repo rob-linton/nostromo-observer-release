@@ -1555,12 +1555,17 @@ struct PollCandidate {
     rate_limited: bool,
     /// Last cycle's row for it is a real measurement (`Fresh`).
     has_fresh_row: bool,
+    /// Last cycle's row came from its long-lived token (`usage_unmeasurable`): `poll_one` sends
+    /// no usage request for it, so it costs nothing and is no spare.
+    token_only: bool,
 }
 
 /// The accounts `run_cycle` hands to `poll_one` this cycle; every other account keeps last
 /// cycle's good row. Always polled: the active account, an account in a 429 back-off (the
 /// gate in `poll_one` answers it with no request), and any account without a good row (never
-/// measured, or its last request failed). A spare with a good row is due once its reading is
+/// measured, or its last request failed), and an account whose row comes from its long-lived
+/// token (no request either; counted as a spare, its never-moving `last_ok_ms` took every slot
+/// of the spares that can be asked, 28 Dec 2026). A spare with a good row is due once its reading is
 /// `spare_secs` old, and at most `ceil(spares x interval_secs / spare_secs)` due spares are
 /// polled per cycle, oldest reading first, so they spread across cycles.
 fn plan_polls(
@@ -1573,7 +1578,7 @@ fn plan_polls(
     let mut due: Vec<&PollCandidate> = Vec::new();
     let mut spares = 0u64;
     for c in candidates {
-        if c.is_active || c.rate_limited || !c.has_fresh_row {
+        if c.is_active || c.rate_limited || !c.has_fresh_row || c.token_only {
             out.insert(c.key.clone());
             continue;
         }
@@ -1674,6 +1679,9 @@ async fn cycle_rows(
                     has_fresh_row: prev
                         .iter()
                         .any(|u| &u.account_key == k && u.state == UsageState::Fresh),
+                    token_only: prev
+                        .iter()
+                        .any(|u| &u.account_key == k && u.usage_unmeasurable),
                 }
             })
             .collect();
@@ -1949,17 +1957,24 @@ async fn poll_one(
             // RIGHT NOW — if this account just became the active login (operator
             // switched mid-cycle), never refresh it; use the file token.
             let live = read_creds(&cfg.credential_path());
-            let live_key = match &live {
-                Some(c) => resolve_identity(state, &c.access_token, ident_cache)
-                    .await
-                    .map(|i| i.account_key),
-                None => None,
-            };
             let now = now_millis();
             let browser_dead = entry.refresh_token().is_none()
                 || entry.browser_refresh_failed_ms > 0
                 || (entry.refresh_token_expires_at_ms > 0
                     && entry.refresh_token_expires_at_ms <= now);
+            // An account that lives on its long-lived token has nothing to refresh, so the live
+            // file is matched against the vault only: no profile request is spent on it, however
+            // many such accounts a cycle holds and whatever the live file's token is.
+            let live_key = match &live {
+                Some(c) if ll_usable && browser_dead => {
+                    let vault = state.usage_vault.lock().await;
+                    match_local(&vault.accounts, &c.access_token).map(|(k, _)| k)
+                }
+                Some(c) => resolve_identity(state, &c.access_token, ident_cache)
+                    .await
+                    .map(|i| i.account_key),
+                None => None,
+            };
             if live_key.as_deref() == Some(account_key) {
                 match live {
                     Some(c) if entry.is_long_lived_token(&c.access_token) => long_lived_cred = true,
@@ -3319,6 +3334,103 @@ pub async fn ingest_rate_limit_event(state: &AppState, v: &serde_json::Value) ->
         );
     }
     true
+}
+
+/// What `store_account_reading` stored. No token is in it.
+#[derive(Debug, Serialize)]
+pub struct ReadingOutcome {
+    pub account_key: String,
+    pub email: Option<String>,
+    pub seven_day_pct: f64,
+    pub resets_at_ms: Option<i64>,
+    pub status: String,
+    pub capped_until_ms: i64,
+}
+
+/// Why a reading was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadingRefused {
+    UnknownAccount(String),
+    BadNumbers,
+}
+
+/// Store a weekly reading for a NAMED account, taken from a turn run on that account's own
+/// long-lived token (`bin/nostromo-batch-prime.py`; operator, 28 Dec 2026). The broker itself
+/// sees a `rate_limit_event` only from the fleet's turns, which are the ACTIVE account's, so a
+/// reserve on its long-lived token kept a reading days old or none ("stale" in the panel) while
+/// its usage could be read at any time. `account` is an email (case-insensitive) or account_key
+/// already in the vault. Numbers only: `seven_day_pct` is a PERCENT (0..100, as the event's
+/// fraction x 100), `resets_at_ms` epoch ms and still ahead (a window that has reset is no
+/// reading), `status` the weekly window's own. Stored exactly as a reading from the account's
+/// own turns (`stream_reading`), so its row and the failover rules read it the same way; a
+/// `rejected` one marks the account capped until its reset. Never swaps, never touches a token.
+pub async fn store_account_reading(
+    state: &AppState,
+    account: &str,
+    seven_day_pct: f64,
+    resets_at_ms: Option<i64>,
+    status: &str,
+) -> Result<ReadingOutcome, ReadingRefused> {
+    let now = now_millis();
+    const EIGHT_DAYS_MS: i64 = 8 * 24 * 3600 * 1000;
+    if !seven_day_pct.is_finite() || !(0.0..=1000.0).contains(&seven_day_pct) {
+        return Err(ReadingRefused::BadNumbers);
+    }
+    if resets_at_ms.is_some_and(|r| r <= now || r > now + EIGHT_DAYS_MS) {
+        return Err(ReadingRefused::BadNumbers);
+    }
+    let status: String = status
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || *c == '_')
+        .take(32)
+        .collect();
+    // An empty name would match a vault entry whose e-mail is empty: it names nobody.
+    if account.trim().is_empty() {
+        return Err(ReadingRefused::UnknownAccount(String::new()));
+    }
+    let Some((key, email)) = resolve_known_account(state, account).await else {
+        return Err(ReadingRefused::UnknownAccount(
+            account.trim().chars().take(120).collect(),
+        ));
+    };
+    let reading = StreamReading {
+        seven_day_pct,
+        resets_at_ms,
+        status: status.clone(),
+        at_ms: now,
+    };
+    let capped_until_ms = {
+        let mut vault = state.usage_vault.lock().await;
+        let Some(e) = vault.accounts.get_mut(&key) else {
+            return Err(ReadingRefused::UnknownAccount(
+                account.trim().chars().take(120).collect(),
+            ));
+        };
+        if reading.capped() {
+            let until = resets_at_ms
+                .unwrap_or(now + state.usage_config.cap_mark_default_secs * 1000);
+            e.capped_until_ms = e.capped_until_ms.max(until);
+        }
+        e.stream_reading = Some(reading);
+        let capped = e.capped_until_ms;
+        vault.save_or_warn("usage: weekly reading from a turn on the account's own token");
+        capped
+    };
+    tracing::info!(
+        account = %email.clone().unwrap_or_else(|| key.clone()),
+        seven_day_pct,
+        status = %status,
+        resets = %resets_at_ms.map(fmt_local_ms).unwrap_or_else(|| "?".into()),
+        "weekly usage read from a turn on the account's own token"
+    );
+    Ok(ReadingOutcome {
+        account_key: key,
+        email,
+        seven_day_pct,
+        resets_at_ms,
+        status,
+        capped_until_ms: if capped_until_ms > now { capped_until_ms } else { 0 },
+    })
 }
 
 /// Is the anti-thrash cooldown currently blocking a swap?
@@ -5603,7 +5715,38 @@ mod tests {
             last_ok_ms: last_ok,
             rate_limited: limited,
             has_fresh_row: fresh,
+            token_only: false,
         }
+    }
+
+    /// 28 Dec 2026: five reserves on their long-lived token (a `Fresh` row from their own turns,
+    /// a `last_ok_ms` that never moves) took every spare slot, and the five reserves that can be
+    /// asked kept a reading of 17:13 for six hours.
+    #[test]
+    fn plan_polls_gives_no_spare_slot_to_an_account_read_from_its_token() {
+        let now = 100_000_000;
+        let mut c: Vec<_> = (0..5)
+            .map(|i| cand(&format!("ll{i}"), false, 1_000 + i, false, true))
+            .collect();
+        for x in c.iter_mut() {
+            x.token_only = true;
+        }
+        c.extend((0..5).map(|i| cand(&format!("b{i}"), false, now - 800_000 - i * 1000, false, true)));
+        let p = plan_polls(&c, now, 180, 720);
+        // The token-only five are handed to `poll_one` (which sends nothing for them) ...
+        for i in 0..5 {
+            assert!(p.contains(&format!("ll{i}")), "{p:?}");
+        }
+        // ... and the budget, ceil(5 x 180 / 720) = 2, goes to the oldest two that can be asked.
+        let asked: Vec<_> = p.iter().filter(|k| k.starts_with('b')).collect();
+        assert_eq!(asked.len(), 2, "{p:?}");
+        assert!(p.contains("b4") && p.contains("b3"), "{p:?}");
+        // Red before the fix: with the five counted as spares, no `b` was asked at all.
+        for x in c.iter_mut() {
+            x.token_only = false;
+        }
+        let old = plan_polls(&c, now, 180, 720);
+        assert!(!old.iter().any(|k| k.starts_with('b')), "{old:?}");
     }
 
     #[test]
@@ -6292,6 +6435,100 @@ mod tests {
         let row = long_lived_row("act", "act".into(), &past, true, now_millis());
         assert_eq!(row.state, UsageState::Stale);
         assert!(row.usage_source.is_none() && row.usage_unmeasurable);
+    }
+
+    /// 28 Dec 2026: a reserve's reading taken on its own token becomes its row; the deny half:
+    /// an unknown account, a number that is none, a window already reset.
+    #[tokio::test]
+    async fn a_reading_for_a_named_reserve_becomes_its_row() {
+        let state = crate::state::AppState::for_test();
+        let now = now_millis();
+        {
+            let mut v = state.usage_vault.lock().await;
+            for (k, m) in [("act", "account01@example.com"), ("res", "ACCOUNT05@EXAMPLE.COM"), ("cap", "account02@example.com")] {
+                v.accounts.insert(
+                    k.into(),
+                    VaultEntry {
+                        account_key: k.into(),
+                        email: Some(m.into()),
+                        long_lived: Some(ll(now + 86_400_000)),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        // Before: usage unknown.
+        let e = state.usage_vault.lock().await.accounts["res"].clone();
+        let row = long_lived_row("res", "res".into(), &e, false, now);
+        assert_eq!(row.state, UsageState::Stale);
+        let reset = now + 3 * 86_400_000;
+        let o = store_account_reading(&state, "ACCOUNT05@EXAMPLE.COM", 26.0, Some(reset), "allowed")
+            .await
+            .unwrap();
+        assert_eq!((o.account_key.as_str(), o.capped_until_ms), ("res", 0));
+        let e = state.usage_vault.lock().await.accounts["res"].clone();
+        let row = long_lived_row("res", "res".into(), &e, false, now_millis());
+        assert_eq!(row.state, UsageState::Fresh);
+        assert_eq!(row.seven_day.utilization, 26.0);
+        assert_eq!(row.seven_day.resets_at_ms, Some(reset));
+        assert_eq!(row.usage_source.as_deref(), Some("stream"));
+        // Nobody else's row moved.
+        assert!(state.usage_vault.lock().await.accounts["act"]
+            .stream_reading
+            .is_none());
+        // A refused turn's reading: capped until its reset, and the row reads 100%.
+        let o = store_account_reading(&state, "cap", 100.0, Some(reset), "rejected")
+            .await
+            .unwrap();
+        assert_eq!(o.capped_until_ms, reset);
+        let e = state.usage_vault.lock().await.accounts["cap"].clone();
+        assert_eq!(e.capped_until_ms, reset);
+        // The deny half.
+        assert_eq!(
+            store_account_reading(&state, "account04@example.com", 5.0, Some(reset), "allowed")
+                .await
+                .unwrap_err(),
+            ReadingRefused::UnknownAccount("account04@example.com".into())
+        );
+        // An entry with an empty e-mail is never reached by an empty name.
+        state.usage_vault.lock().await.accounts.insert(
+            "blank".into(),
+            VaultEntry {
+                account_key: "blank".into(),
+                email: Some(String::new()),
+                long_lived: Some(ll(now + 86_400_000)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            store_account_reading(&state, "  ", 5.0, Some(reset), "allowed")
+                .await
+                .unwrap_err(),
+            ReadingRefused::UnknownAccount(String::new())
+        );
+        for (pct, r) in [
+            (f64::NAN, Some(reset)),
+            (-1.0, Some(reset)),
+            (5000.0, Some(reset)),
+            (5.0, Some(now - 1)),
+            (5.0, Some(now + 30 * 86_400_000)),
+        ] {
+            assert_eq!(
+                store_account_reading(&state, "res", pct, r, "allowed")
+                    .await
+                    .unwrap_err(),
+                ReadingRefused::BadNumbers,
+                "{pct} {r:?}"
+            );
+        }
+        // A refused reading left the stored one as it was.
+        let e = state.usage_vault.lock().await.accounts["res"].clone();
+        assert_eq!(e.stream_reading.unwrap().seven_day_pct, 26.0);
+        // The status is the window's word only: nothing else is kept of it.
+        let o = store_account_reading(&state, "res", 27.0, Some(reset), "allowed_warning <b>X1")
+            .await
+            .unwrap();
+        assert_eq!(o.status, "allowed_warningb");
     }
 
     /// A long-lived-only entry, over N poll cycles: ZERO usage requests and ZERO refresh POSTs
