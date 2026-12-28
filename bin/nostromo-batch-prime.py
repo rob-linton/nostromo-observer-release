@@ -74,6 +74,18 @@ file (label -> the window the last prime started, `until_ms`):
 After a turn the state records the turn's own weekly `resets_at` (else 6 h on, to retry; a failed
 turn backs off 2 h). Workers are NOT paused: the turn never writes the fleet's sign-in file and the
 script proves that by hash before and after every turn (exit 3 on any change).
+
+READINGS (operator, 28 Dec 2026: usage must stay readable through the token). The broker sees a
+turn's weekly reading only from the fleet's own turns, which are the ACTIVE account's, so a reserve
+on its long-lived token showed a reading days old, or "stale" with none, while its usage could be
+read at any time. So every turn this script runs hands its reading to the broker
+(POST /usage/reading: the account's e-mail and numbers, never a token; not with --no-broker or
+--dry-run), and a --due run also runs a READING turn for each reserve the broker cannot ask
+(`usage_unmeasurable`, not the active one, not cap-marked, token not expired) whose last turn here
+is READ_EVERY (55 min; $NOSTROMO_BATCH_PRIME_READ_MIN) old. A refused turn that carries a reading
+(a capped account) is a reading, not a failure. A reading turn with no reading is named (READFAIL)
+and turns the run red only the second time in a row. A broker without the route (older build)
+is named in the line and is no failure.
 """
 from __future__ import annotations
 
@@ -94,6 +106,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -109,6 +122,10 @@ UNIT_SRC = REPO / "ops" / "systemd"
 UNITS = ("nostromo-batch-prime.service", "nostromo-batch-prime.timer")
 RETRY_NO_RESET_MS = 6 * 3_600_000   # a turn that gave no weekly resets_at: try again after this
 FAIL_BACKOFF_MS = 2 * 3_600_000     # a failed turn with no running window: try again after this
+try:                                # a reserve the broker cannot ask is read again after this
+    READ_EVERY_MS = int(float(os.environ.get("NOSTROMO_BATCH_PRIME_READ_MIN") or 55) * 60_000)
+except ValueError:
+    READ_EVERY_MS = 55 * 60_000
 EXAMPLE = "bin/nostromo-long-lived-map.example.json"
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 TOKEN_LINE_RE = re.compile(r"^sk-ant-[A-Za-z0-9_-]+$")
@@ -303,6 +320,36 @@ class Broker:
                 return a
         return None
 
+    def post_reading(self, email: str, reading) -> dict:
+        """Hand one weekly reading to the broker. The body is the account's e-mail and numbers."""
+        pct, resets, status = reading
+        body = json.dumps({"account": email, "seven_day_pct": pct, "resets_at_ms": resets,
+                           "status": status or ""}).encode()
+        req = urllib.request.Request(self.url + "/usage/reading", data=body, method="POST",
+                                     headers={"Authorization": "Bearer " + self.bearer,
+                                              "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:  # noqa: S310 — loopback broker
+            return json.loads(r.read().decode())
+
+
+def hand_over(broker, email, reading):
+    """(handed over?, one line). Never raises: a broker that cannot take it is named, not fatal."""
+    if broker is None or not email or not reading:
+        return False, "not handed to the broker (no broker, no e-mail or no reading)"
+    post = getattr(broker, "post_reading", None)
+    if post is None:
+        return False, "not handed to the broker (this broker client cannot post)"
+    try:
+        post(email, reading)
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 405):
+            return False, (f"not handed to the broker: it has no /usage/reading (HTTP {e.code}); it runs an "
+                           f"older build, restart it on the new one")
+        return False, f"not handed to the broker: HTTP {e.code} (a reset already passed, or not its account)"
+    except Exception as e:  # noqa: BLE001
+        return False, f"not handed to the broker ({type(e).__name__})"
+    return True, f"handed to the broker: weekly={reading[0]:.1f}% resets={fmt_ms(reading[1])}"
+
 
 def default_broker():
     url = env_or_dotenv("OBSERVER_TERM_BROKER_URL") or "http://127.0.0.1:8910"
@@ -454,6 +501,32 @@ def due_plan(labels, emails: dict, accounts, state: dict, now_ms: int):
     return due, lines, cannot
 
 
+def read_plan(labels, emails: dict, accounts, state: dict, now_ms: int, skip=(), every_ms=None):
+    """Which labels get a READING turn now, in order: a reserve the broker cannot ask
+    (`usage_unmeasurable`: it runs on its long-lived token), not the active account (its own turns
+    are its reading), not cap-marked (nothing moves before its reset), token not expired, not in
+    `skip` (primed this run), and no turn here for `every_ms`. Without the broker's list there is
+    nobody to hand a reading to: none. Pure: no I/O."""
+    every_ms = READ_EVERY_MS if every_ms is None else every_ms
+    if accounts is None:
+        return []
+    by_email = {a["email"].lower(): a for a in accounts if a.get("email")}
+    out = []
+    for label in labels:
+        email = emails.get(label)
+        row = by_email.get(email.lower()) if email else None
+        if label in skip or row is None or not row.get("usage_unmeasurable") or row.get("is_active"):
+            continue
+        exp = row.get("token_expires_at_ms")
+        if isinstance(exp, (int, float)) and exp and exp <= now_ms:
+            continue
+        if (row.get("capped_until_ms") or 0) > now_ms:
+            continue
+        if now_ms - ((state.get(label) or {}).get("read_at_ms") or 0) >= every_ms:
+            out.append(label)
+    return out
+
+
 def due_exit(failed: int, cannot: int, decided: bool) -> int:
     """The exit of a run. A failure is red (1). CANNOT alone is EXIT_CANNOT, which the service unit
     accepts as success, but only when the run had something to decide from (`decided`: the broker
@@ -498,6 +571,7 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
     cannot = 0
     state = {}
     decided = True
+    read_only = []
     if due:
         state_path = state_path or STATE_PATH
         state = load_state(state_path)
@@ -510,12 +584,19 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
         else:
             out("no broker (no token file): the state file alone decides")
         decided = accounts is not None or bool(state)
+        every = labels
         labels, plan_lines, cannot = due_plan(labels, emails, accounts, state, now())
         for ln in plan_lines:
             out(ln)
+        read_only = read_plan(every, emails, accounts, state, now(), skip=labels)
         if not labels:
             out(f"--due: nothing to prime{f'; {cannot} could not be primed (above)' if cannot else ''}")
-            return due_exit(0, cannot, decided)
+            if not read_only:
+                return due_exit(0, cannot, decided)
+        if read_only:
+            out(f"--due: a reading turn for {len(read_only)} reserve(s) the broker cannot ask: "
+                f"{', '.join(read_only)}")
+        labels = labels + read_only
     base = hashes(files)
     out(f"live sign-in file(s) at start: {short(base)}")
     failed = 0
@@ -558,15 +639,36 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
                 rl = f"weekly={pct:.1f}% resets={fmt_ms(resets)} {seven_days_ahead(resets, t0)} status={status or '-'}"
             else:
                 rl = "no rate_limit_event"
+            if label in read_only:
+                # A reading turn: a refused turn that carries a reading (a capped account) is a reading.
+                st = dict(state.get(label) or {})
+                fails = 0 if reading else int(st.get("read_fails") or 0) + 1
+                st.update(read_at_ms=t0, read_fails=fails)
+                if reading:
+                    st.update(weekly_pct=reading[0], status=reading[2] or None)
+                    if reading[1] and reading[1] > t0:
+                        st.update(resets_at_ms=reading[1], until_ms=max(int(st.get("until_ms") or 0), reading[1]))
+                    out(f"{label:16} read  {rl}")
+                    out(f"{'':16}       {hand_over(broker, email, reading)[1]}")
+                else:
+                    out(f"{label:16} READFAIL {rl} | {note}: {scrub(mod, err).strip()[-200:]}"
+                        + ("" if fails < 2 else f" | {fails} in a row"))
+                    if fails >= 2:
+                        failed += 1
+                state[label] = st
+                save_state(state_path, state)
+                continue
             line = f"{label:16} {'ok  ' if ok else 'FAIL'}  {rl}"
             if not ok:
                 failed += 1
                 line += f" | {note}: {scrub(mod, err).strip()[-200:]}"
             out(line)
             out(f"{'':16}       before: {before}")
+            if broker is not None and reading:
+                out(f"{'':16}       {hand_over(broker, email, reading)[1]}")
             out(f"{'':16}       after:  {broker_reading(broker, email)} (the broker polls on its own cycle)")
             if due:
-                state[label] = state_after(reading, ok, t0)
+                state[label] = dict(state_after(reading, ok, t0), read_at_ms=t0)
                 save_state(state_path, state)
                 out(f"{'':16}       next prime due after {fmt_ms(state[label]['until_ms'])}")
         finally:
@@ -1001,6 +1103,81 @@ def selftest() -> int:
         rc, lines = due_batch(["a", "gone"], FakeBroker([row("g@example.com")] + brows))
         check("due: an SSM read failure (no parameter) is FAIL by name, exit 1",
               rc == 1 and any(ln.startswith("gone") and "FAIL" in ln for ln in lines))
+
+        # 9a. readings: a reserve the broker cannot ask is read through its own token and handed over
+        ll_row = dict(usage_unmeasurable=True, seven_day={"utilization": 96.0, "resets_at_ms": T + DAY_MS,
+                                                          "open": True})
+        em2 = {"ll": "member1b09b7d@example.invalid", "fresh": "member282638d@example.invalid", "act": "member5050675@example.invalid", "cap": "member892d13a@example.invalid",
+               "exp": "memberb5f3c84@example.invalid", "read": "member0fa388f@example.invalid", "primednow": "memberc9266bc@example.invalid", "norow": "member56afcc6@example.invalid"}
+        ac2 = [row("member1b09b7d@example.invalid", **ll_row), row("member282638d@example.invalid"), row("member5050675@example.invalid", is_active=True, **ll_row),
+               row("member892d13a@example.invalid", capped_until_ms=T + H, **ll_row), row("memberb5f3c84@example.invalid", token_expires_at_ms=T - 1, **ll_row),
+               row("member0fa388f@example.invalid", **ll_row), row("memberc9266bc@example.invalid", **ll_row)]
+        st2 = {"read": {"read_at_ms": T - 10 * 60_000}, "ll": {"read_at_ms": T - 2 * H}}
+        rp = read_plan(list(em2), em2, ac2, st2, T, skip=["primednow"], every_ms=55 * 60_000)
+        check("read plan: only a token-only reserve, not active, not capped, not expired, not read lately, "
+              "not primed this run", rp == ["ll"])
+        check("read plan: read again once its last turn is old enough",
+              read_plan(["read"], em2, ac2, st2, T + H, every_ms=55 * 60_000) == ["read"])
+        check("read plan: without the broker's list there is nobody to hand it to",
+              read_plan(list(em2), em2, None, st2, T) == [])
+
+        class PostBroker(FakeBroker):
+            def __init__(self, rows, code=None):
+                super().__init__(rows)
+                self.posts, self.code = [], code
+
+            def post_reading(self, email, reading):
+                if self.code:
+                    raise urllib.error.HTTPError("http://x/usage/reading", self.code, "no", {}, None)
+                self.posts.append((email, reading))
+                return {"ok": True}
+
+        now_ms = int(time.time() * 1000)
+        running = {"utilization": 96.0, "resets_at_ms": now_ms + 2 * DAY_MS, "open": True}
+        prow = [row("a@example.com", seven_day=running),
+                row("b@example.com", usage_unmeasurable=True, seven_day=running)]
+        ctl_p.write_text(json.dumps({"util": 0.97}))
+        sp.unlink(missing_ok=True)
+        log_p.unlink(missing_ok=True)
+        save_state(sp, {"b": {"primed_at_ms": now_ms - DAY_MS, "until_ms": now_ms + 2 * DAY_MS}})
+        pb = PostBroker(prow)
+        rc, lines = due_batch(["a", "b"], pb)
+        s = load_state(sp)
+        check("reading: nothing to prime, yet b (token-only reserve) gets one reading turn; a (askable) none",
+              rc == 0 and len(calls()) == 1 and any("nothing to prime" in ln for ln in lines)
+              and any(ln.startswith("b ") and " read " in ln and "weekly=97.0%" in ln for ln in lines))
+        check("reading: handed to the broker with the e-mail and numbers only",
+              len(pb.posts) == 1 and pb.posts[0][0] == "b@example.com" and pb.posts[0][1][0] == 97.0
+              and pb.posts[0][1][2] == "allowed" and any("handed to the broker" in ln for ln in lines)
+              and not leaked(json.dumps(pb.posts) + "\n".join(lines)))
+        check("reading: the prime's window is kept and the read time recorded",
+              s["b"]["primed_at_ms"] == now_ms - DAY_MS and s["b"]["until_ms"] >= now_ms + 2 * DAY_MS
+              and s["b"]["read_at_ms"] >= now_ms and s["b"]["read_fails"] == 0)
+        rc, lines = due_batch(["a", "b"], pb)
+        check("reading: not read again within READ_EVERY", len(calls()) == 1 and len(pb.posts) == 1)
+        rc, lines = due_batch(["a", "b"], pb, now=lambda: int(time.time() * 1000) + READ_EVERY_MS + 1000)
+        check("reading: read again after READ_EVERY", len(calls()) == 2 and len(pb.posts) == 2 and rc == 0)
+        old = PostBroker(prow, code=404)
+        rc, lines = due_batch(["a", "b"], old, now=lambda: int(time.time() * 1000) + 3 * READ_EVERY_MS)
+        check("reading: a broker without the route is named and is no failure",
+              rc == 0 and any("no /usage/reading (HTTP 404)" in ln for ln in lines))
+        ctl_p.write_text(json.dumps({"fail": True}))
+        rc1, l1 = due_batch(["a", "b"], pb, now=lambda: int(time.time() * 1000) + 5 * READ_EVERY_MS)
+        rc2, l2 = due_batch(["a", "b"], pb, now=lambda: int(time.time() * 1000) + 7 * READ_EVERY_MS)
+        check("reading: a turn with no reading is READFAIL by name; red only the second time in a row",
+              rc1 == 0 and rc2 == 1 and any(ln.startswith("b ") and "READFAIL" in ln for ln in l1)
+              and any("2 in a row" in ln for ln in l2) and not leaked("\n".join(l1 + l2)))
+        check("reading: a failed reading turn hands nothing over", len(pb.posts) == 2)
+        ctl_p.write_text("{}")
+        log_p.unlink(missing_ok=True)
+        pm = PostBroker(prow)
+        lines = []
+        rc = run(Ctx(), mod, cmap, ["a"], fake, [live], pm, out=lines.append)
+        check("a plain run hands each turn's reading over too",
+              rc == 0 and len(pm.posts) == 1 and pm.posts[0][0] == "a@example.com")
+        check("hand_over: no broker, or no reading, is said and is no error",
+              hand_over(None, "membera1561b9@example.invalid", (1.0, 1, "allowed"))[0] is False
+              and hand_over(pm, "membera1561b9@example.invalid", None)[0] is False)
 
         # 9b. --due exit codes: CANNOT alone is EXIT_CANNOT (the unit accepts it); a real failure is 1
         check("exit codes: EXIT_CANNOT is distinct from every other exit",
