@@ -1957,17 +1957,24 @@ async fn poll_one(
             // RIGHT NOW — if this account just became the active login (operator
             // switched mid-cycle), never refresh it; use the file token.
             let live = read_creds(&cfg.credential_path());
-            let live_key = match &live {
-                Some(c) => resolve_identity(state, &c.access_token, ident_cache)
-                    .await
-                    .map(|i| i.account_key),
-                None => None,
-            };
             let now = now_millis();
             let browser_dead = entry.refresh_token().is_none()
                 || entry.browser_refresh_failed_ms > 0
                 || (entry.refresh_token_expires_at_ms > 0
                     && entry.refresh_token_expires_at_ms <= now);
+            // An account that lives on its long-lived token has nothing to refresh, so the live
+            // file is matched against the vault only: no profile request is spent on it, however
+            // many such accounts a cycle holds and whatever the live file's token is.
+            let live_key = match &live {
+                Some(c) if ll_usable && browser_dead => {
+                    let vault = state.usage_vault.lock().await;
+                    match_local(&vault.accounts, &c.access_token).map(|(k, _)| k)
+                }
+                Some(c) => resolve_identity(state, &c.access_token, ident_cache)
+                    .await
+                    .map(|i| i.account_key),
+                None => None,
+            };
             if live_key.as_deref() == Some(account_key) {
                 match live {
                     Some(c) if entry.is_long_lived_token(&c.access_token) => long_lived_cred = true,
@@ -3377,6 +3384,10 @@ pub async fn store_account_reading(
         .filter(|c| c.is_ascii_lowercase() || *c == '_')
         .take(32)
         .collect();
+    // An empty name would match a vault entry whose e-mail is empty: it names nobody.
+    if account.trim().is_empty() {
+        return Err(ReadingRefused::UnknownAccount(String::new()));
+    }
     let Some((key, email)) = resolve_known_account(state, account).await else {
         return Err(ReadingRefused::UnknownAccount(
             account.trim().chars().take(120).collect(),
@@ -6478,6 +6489,22 @@ mod tests {
                 .await
                 .unwrap_err(),
             ReadingRefused::UnknownAccount("account04@example.com".into())
+        );
+        // An entry with an empty e-mail is never reached by an empty name.
+        state.usage_vault.lock().await.accounts.insert(
+            "blank".into(),
+            VaultEntry {
+                account_key: "blank".into(),
+                email: Some(String::new()),
+                long_lived: Some(ll(now + 86_400_000)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            store_account_reading(&state, "  ", 5.0, Some(reset), "allowed")
+                .await
+                .unwrap_err(),
+            ReadingRefused::UnknownAccount(String::new())
         );
         for (pct, r) in [
             (f64::NAN, Some(reset)),

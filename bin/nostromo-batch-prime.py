@@ -332,20 +332,39 @@ class Broker:
             return json.loads(r.read().decode())
 
 
-def hand_over(broker, email, reading):
-    """(handed over?, one line). Never raises: a broker that cannot take it is named, not fatal."""
+def weekly_spent(reading) -> bool:
+    return bool(reading) and (reading[2] == "rejected" or reading[0] >= 100.0)
+
+
+def hand_over(broker, email, reading, turn_ok=True):
+    """(handed over?, one line). Never raises: a broker that cannot take it is named, not fatal.
+    A refused turn's reading goes over only when the weekly window itself is spent: a turn refused for
+    another reason carries a healthy weekly figure, and the broker would rank that account as a target."""
     if broker is None or not email or not reading:
         return False, "not handed to the broker (no broker, no e-mail or no reading)"
+    if not turn_ok and not weekly_spent(reading):
+        return False, ("not handed to the broker: the turn was refused for another reason than the weekly "
+                       "window, so this account is no target yet")
     post = getattr(broker, "post_reading", None)
     if post is None:
         return False, "not handed to the broker (this broker client cannot post)"
     try:
         post(email, reading)
     except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode(errors="replace")[:400]
+        except Exception:  # noqa: BLE001
+            body = ""
+        if e.code == 404 and "unknown account" in body:
+            return False, "not handed to the broker: its vault holds no account of that e-mail (HTTP 404)"
         if e.code in (404, 405):
             return False, (f"not handed to the broker: it has no /usage/reading (HTTP {e.code}); it runs an "
                            f"older build, restart it on the new one")
-        return False, f"not handed to the broker: HTTP {e.code} (a reset already passed, or not its account)"
+        if e.code == 400:
+            return False, "not handed to the broker: HTTP 400 (it refused the numbers, e.g. a reset already passed)"
+        if e.code in (401, 403):
+            return False, f"not handed to the broker: HTTP {e.code} (it refused this caller's bearer)"
+        return False, f"not handed to the broker: HTTP {e.code}"
     except Exception as e:  # noqa: BLE001
         return False, f"not handed to the broker ({type(e).__name__})"
     return True, f"handed to the broker: weekly={reading[0]:.1f}% resets={fmt_ms(reading[1])}"
@@ -649,7 +668,7 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
                     if reading[1] and reading[1] > t0:
                         st.update(resets_at_ms=reading[1], until_ms=max(int(st.get("until_ms") or 0), reading[1]))
                     out(f"{label:16} read  {rl}")
-                    out(f"{'':16}       {hand_over(broker, email, reading)[1]}")
+                    out(f"{'':16}       {hand_over(broker, email, reading, ok)[1]}")
                 else:
                     out(f"{label:16} READFAIL {rl} | {note}: {scrub(mod, err).strip()[-200:]}"
                         + ("" if fails < 2 else f" | {fails} in a row"))
@@ -657,20 +676,20 @@ def run(ctx, mod, cmap, labels, claude, files, broker, dry_run=False, first_only
                         failed += 1
                 state[label] = st
                 save_state(state_path, state)
-                continue
-            line = f"{label:16} {'ok  ' if ok else 'FAIL'}  {rl}"
-            if not ok:
-                failed += 1
-                line += f" | {note}: {scrub(mod, err).strip()[-200:]}"
-            out(line)
-            out(f"{'':16}       before: {before}")
-            if broker is not None and reading:
-                out(f"{'':16}       {hand_over(broker, email, reading)[1]}")
-            out(f"{'':16}       after:  {broker_reading(broker, email)} (the broker polls on its own cycle)")
-            if due:
-                state[label] = dict(state_after(reading, ok, t0), read_at_ms=t0)
-                save_state(state_path, state)
-                out(f"{'':16}       next prime due after {fmt_ms(state[label]['until_ms'])}")
+            else:
+                line = f"{label:16} {'ok  ' if ok else 'FAIL'}  {rl}"
+                if not ok:
+                    failed += 1
+                    line += f" | {note}: {scrub(mod, err).strip()[-200:]}"
+                out(line)
+                out(f"{'':16}       before: {before}")
+                if broker is not None and reading:
+                    out(f"{'':16}       {hand_over(broker, email, reading, ok)[1]}")
+                out(f"{'':16}       after:  {broker_reading(broker, email)} (the broker polls on its own cycle)")
+                if due:
+                    state[label] = dict(state_after(reading, ok, t0), read_at_ms=t0)
+                    save_state(state_path, state)
+                    out(f"{'':16}       next prime due after {fmt_ms(state[label]['until_ms'])}")
         finally:
             token = None
             shutil.rmtree(d, ignore_errors=True)
@@ -1168,6 +1187,29 @@ def selftest() -> int:
               rc1 == 0 and rc2 == 1 and any(ln.startswith("b ") and "READFAIL" in ln for ln in l1)
               and any("2 in a row" in ln for ln in l2) and not leaked("\n".join(l1 + l2)))
         check("reading: a failed reading turn hands nothing over", len(pb.posts) == 2)
+        ctl_p.write_text(json.dumps({"touch_live": str(live), "util": 0.97}))
+        rc, lines = due_batch(["a", "b"], pb, now=lambda: int(time.time() * 1000) + 9 * READ_EVERY_MS)
+        check("reading: a live sign-in file that changes during a reading turn aborts the run (exit 3), "
+              "never 'unchanged'",
+              rc == EXIT_ABORT and any(ln.startswith("ABORT after b") for ln in lines)
+              and not any("(unchanged)" in ln for ln in lines))
+        live.write_text('{"claudeAiOauth": {"accessToken": "box-login"}}')
+
+        class BodyBroker(FakeBroker):
+            def post_reading(self, email, reading):
+                import io
+                raise urllib.error.HTTPError("http://x/usage/reading", 404, "no", {},
+                                             io.BytesIO(b'{"error":"unknown account \\"memberd82296c@example.invalid\\"","ok":false}'))
+
+        check("hand_over: a 404 that names an unknown account is not called an older build",
+              "vault holds no account" in hand_over(BodyBroker(prow), "memberd82296c@example.invalid", (1.0, now_ms + H, "allowed"))[1])
+        n0 = len(pb.posts)
+        refused = hand_over(pb, "b@example.com", (40.0, now_ms + H, "allowed"), False)
+        check("hand_over: a refused turn's healthy weekly figure is not handed over",
+              refused[0] is False and "refused for another reason" in refused[1] and len(pb.posts) == n0)
+        check("hand_over: a refused turn whose weekly window is spent is handed over",
+              hand_over(pb, "b@example.com", (100.0, now_ms + H, "rejected"), False)[0] is True
+              and len(pb.posts) == n0 + 1)
         ctl_p.write_text("{}")
         log_p.unlink(missing_ok=True)
         pm = PostBroker(prow)
