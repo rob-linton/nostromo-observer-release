@@ -246,12 +246,27 @@ else
   PROJ="${NOSTROMO_CONTROLLER_PROJECT_DIR:-$HOME/.nostromo-review-agent/projects/$(printf '%s' "$REPO" | sed 's#/#-#g')}"
   tx="$(PROJ="$PROJ" python3 -c '
 import glob, json, os, time
+def tail(p, n=400, win=16 * 1024 * 1024):
+    # The last n lines, read from the END of the file. Reading a transcript whole to keep 400 lines cost
+    # 8 to 12 GB every two minutes on files of 1 to 2 GB (backlog: outside-guard-reads-whole-transcripts-
+    # every-two-minutes). The window grows only when it holds fewer than n whole lines.
+    with open(p, "rb") as fh:
+        size = fh.seek(0, 2)
+        while True:
+            start = max(0, size - win)
+            fh.seek(start)
+            lines = fh.read().decode("utf-8", "ignore").splitlines()
+            if start == 0:
+                return lines[-n:]
+            if len(lines) > n:
+                return lines[-n:]
+            win *= 4
 best, best_ts = "", ""
 for f in glob.glob(os.path.join(os.environ["PROJ"], "*.jsonl")):
     try:
         if time.time() - os.path.getmtime(f) > 3 * 86400:
             continue
-        lines = open(f, errors="ignore").read().splitlines()[-400:]
+        lines = tail(f)
     except Exception:
         continue
     for l in reversed(lines):
@@ -270,8 +285,23 @@ print(best)
 fi
 stopped="$(TX="$tx" GRACE="$RESUME_GRACE_MIN" AUTH_GRACE="$AUTH_GRACE_MIN" python3 -c '
 import datetime, json, os
+def tail(p, n=400, win=16 * 1024 * 1024):
+    # The last n lines, read from the END of the file. Reading a transcript whole to keep 400 lines cost
+    # 8 to 12 GB every two minutes on files of 1 to 2 GB (backlog: outside-guard-reads-whole-transcripts-
+    # every-two-minutes). The window grows only when it holds fewer than n whole lines.
+    with open(p, "rb") as fh:
+        size = fh.seek(0, 2)
+        while True:
+            start = max(0, size - win)
+            fh.seek(start)
+            lines = fh.read().decode("utf-8", "ignore").splitlines()
+            if start == 0:
+                return lines[-n:]
+            if len(lines) > n:
+                return lines[-n:]
+            win *= 4
 try:
-    lines = open(os.environ.get("TX") or "", errors="ignore").read().splitlines()[-400:]
+    lines = tail(os.environ.get("TX") or "")
 except Exception:
     print("no-transcript"); raise SystemExit
 last = None

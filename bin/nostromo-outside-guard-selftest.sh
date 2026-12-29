@@ -22,6 +22,8 @@ fi
 #   R7 a resume >= 4 min old, still limit-stopped   -> "RESUME FAILED" + a critical escalation, once per resume
 #   R8 a resume < 4 min old                        -> no failure report yet
 #   R9 transcript chosen by newest record, not mtime -> resumes from the controller's file
+#   R10 a transcript larger than the guard's read window (it reads the END, never the whole file) -> still resumes
+#   R11 the last record alone is larger than the window -> the window grows, still resumes
 #   S1 newest decision row >= 60 min old            -> "SILENT" + one high escalation
 #   S2 the same outage on the next run              -> no second escalation
 #   S1p/S2p the same outage                         -> the operator is paged once ("DRY would page")
@@ -199,6 +201,42 @@ NOSTROMO_USAGE_JSON_FILE="$F/r9/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/r9" \
   bash "$G" --dry-run >/dev/null 2>&1
 echo $? > "$F/r9/rc"
 check R9 r9 present "DRY would resume the controller (ctl-1) with /tick"
+
+# R10, R11: the guard reads only the end of a transcript (16 MB, growing when that holds too few lines).
+# Reading each one whole cost 8 to 12 GB every two minutes on transcripts of 1 to 2 GB.
+# R10: 17 MB in one old record, 500 small old records, then a 20-min-old limit stop: the cut falls inside
+# the big record and the stop is still the last record read. R11: the limit stop itself is 17 MB.
+big() {  # $1 case dir, $2 kind: tail|last
+  mkdir -p "$F/$1/proj"
+  python3 - "$F/$1/proj/ctl.jsonl" "$ts_ctl" "$ts_old" "$2" <<'PY'
+import json, sys
+path, ts_ctl, ts_old, kind = sys.argv[1:5]
+pad = "x" * (17 * 1024 * 1024)
+old = lambda text: json.dumps({"type": "assistant", "timestamp": ts_old, "message": {"content": [{"type": "text", "text": text}]}})
+stop = lambda text: json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "timestamp": ts_ctl,
+                                "message": {"content": [{"type": "text", "text": text}]}})
+with open(path, "w") as fh:
+    if kind == "tail":
+        fh.write(old(pad) + "\n")
+        for i in range(500):
+            fh.write(old("tick %d done" % i) + "\n")
+        fh.write(stop("You have hit your weekly limit") + "\n")
+    else:
+        fh.write(old("tick done") + "\n")
+        fh.write(stop("You have hit your weekly limit " + pad) + "\n")
+PY
+  touch -d '-15 min' "$F/$1/proj/ctl.jsonl"
+  printf '[{"pane_id":"ctl-1","role":"controller","connected":true},{"pane_id":"w-1","role":"worker","connected":true}]' > "$F/$1/panes.json"
+  printf '{"accounts":[{"email":"u@x","state":"fresh","measured_age_min":1,"active":true,"five_hour_pct":2,"seven_day_pct":40}]}' > "$F/$1/usage.json"
+  NOSTROMO_USAGE_JSON_FILE="$F/$1/usage.json" NOSTROMO_GUARD_STATE_DIR="$F/$1" \
+    NOSTROMO_CONTROLLER_PROJECT_DIR="$F/$1/proj" NOSTROMO_PANES_JSON_FILE="$F/$1/panes.json" \
+    bash "$G" --dry-run >/dev/null 2>&1
+  echo $? > "$F/$1/rc"
+}
+big r10 tail
+check R10 r10 present "DRY would resume the controller (ctl-1) with /tick"
+big r11 last
+check R11 r11 present "DRY would resume the controller (ctl-1) with /tick"
 
 # S1-S4 (panel35f5:K1): a silent controller is filed once per outage, keyed on the newest row.
 sil() {  # $1 case dir, $2 minutes ago of the newest decision row ("" = no log)
