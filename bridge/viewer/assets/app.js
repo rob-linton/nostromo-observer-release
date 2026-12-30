@@ -53,7 +53,6 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const isPhone = () => phone.matches;
 const effectiveFocus = () => isPhone() || focusMode;
 const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-// Controller first, then workers by label.
 const rank = (r) => (r === 'controller' ? 0 : 1);
 const sortedPanes = () => [...panes.values()].sort(
   (a, b) => rank(a.sum.role) - rank(b.sum.role) || (a.sum.label || '').localeCompare(b.sum.label || ''));
@@ -62,7 +61,6 @@ const setText = (e, t) => { if (e && e.textContent !== t) e.textContent = t; };
 const setCls = (e, c) => { if (e && e.className !== c) e.className = c; };
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-// ---- terminals / panes ------------------------------------------------
 
 function makeTerm(sum) {
   return new Terminal({
@@ -94,14 +92,10 @@ function ensurePane(sum) {
     body.appendChild(wrap);
     tile.appendChild(head);
     tile.appendChild(body);
-    // Click a tile to SELECT it (the dock controls below then target it, while
-    // the whole grid stays visible); the zoom button enlarges it to focus.
     tile.addEventListener('click', () => setActive(sum.id));
     head.querySelector('.zoom').addEventListener('click', (e) => { e.stopPropagation(); focusPane(sum.id); });
     grid.appendChild(tile);
     term.open(wrap);
-    // Read-only mirror: stop xterm's hidden textarea from ever opening the iOS
-    // keyboard / a text editor (it has no input role here — disableStdin is on).
     const ta = wrap.querySelector('.xterm-helper-textarea');
     if (ta) { ta.readOnly = true; ta.setAttribute('inputmode', 'none'); ta.setAttribute('aria-hidden', 'true'); ta.tabIndex = -1; }
 
@@ -156,7 +150,6 @@ function updateChrome(p) {
   if (activeId === p.sum.id) updateFocusHead();
 }
 
-// ---- incoming data ----------------------------------------------------
 
 function applySnap(id, b64, seq) {
   const p = panes.get(id);
@@ -173,8 +166,6 @@ function applyOut(id, b64, seq) {
   if (seq != null) p.lastSeq = seq;
 }
 
-// When paused, buffer frames instead of writing (a snap collapses the buffer),
-// so the displayed screen freezes and history can be read without it scrolling.
 function onFrame(id, t, b64, seq) {
   if (paused) {
     let buf = pauseBuf.get(id) || [];
@@ -195,19 +186,14 @@ function renderRoster(list, broker) {
     ensurePane(sum);
   }
   for (const id of [...panes.keys()]) if (!seen.has(id)) { removePane(id); structureChanged = true; }
-  // Order controller-first in both the grid and the switcher (write only on change).
   sortedPanes().forEach((p, i) => {
     const o = String(i);
     if (p.tile.style.order !== o) { p.tile.style.order = o; p.chip.style.order = o; }
   });
-  // Default the active/focused pane to the controller (first sorted).
   if (!activeId || !panes.has(activeId)) { activeId = sortedIds()[0] || null; structureChanged = true; }
   if (broker === 'offline') { led.classList.add('off'); setText(ledtext, 'BROKER DOWN'); }
   else if (broker === 'online') { led.classList.remove('off'); setText(ledtext, 'ONLINE'); }
   renderRailRoster(list); // rail ROSTER updates every tick (separate from terminal layout)
-  // CRITICAL: only re-mount / re-layout when the pane SET changed. A routine
-  // 1 Hz status tick must NOT run layout — that DOM write interrupts the
-  // in-progress touch scroll and is what made scrolling janky on both axes.
   if (structureChanged) applyView();
 }
 
@@ -221,7 +207,6 @@ function onMsg(m) {
   else if (m.t === 'bus_snapshot') renderTrafficSnapshot(m.events);
 }
 
-// ---- NOSTROMO-LINK rail: traffic log + roster + bus throughput ---------
 
 function fmtTs(ms) { const d = ms ? new Date(ms) : new Date(); return d.toTimeString().slice(0, 8); }
 function trafficRow(ev) {
@@ -276,8 +261,6 @@ function renderRailRoster(list) {
 }
 function applyRail() { $('app').classList.toggle('rail-show', railShow); scheduleLayout(); }
 
-// Yellow boxes at the top — every connected viewer, grouped by IP, so it's
-// obvious who is watching the bridge. The current browser is marked "(you)".
 function renderClients(list) {
   if (!list || !list.length) { clientsBar.innerHTML = ''; return; }
   const groups = new Map();
@@ -296,7 +279,6 @@ function renderClients(list) {
   clientsBar.innerHTML = html;
 }
 
-// ---- pause ------------------------------------------------------------
 
 function setPaused(p) {
   paused = p;
@@ -319,7 +301,6 @@ function updatePauseBadge() {
   $('pausebadge').textContent = paused && n ? `+${n}` : '';
 }
 
-// ---- view / layout ----------------------------------------------------
 
 function focusPane(id) { activeId = id; focusMode = true; userFont = null; applyView(); }
 function backToGrid() { focusMode = false; applyView(); }
@@ -374,9 +355,6 @@ function updateActiveTile() {
   for (const [id, p] of panes) p.tile.classList.toggle('active', id === activeId);
 }
 
-// Layout scheduling with a BOUNDED retry budget so a font-fit that can't settle
-// (e.g. sub-pixel rounding oscillation) can never become a perpetual timer
-// (battery rule). External triggers refill the budget; internal re-measures spend it.
 let layoutScheduled = false;
 let layoutBudget = 0;
 function scheduleLayout() {
@@ -401,8 +379,6 @@ function layoutAll() {
   }
 }
 
-// Grid: fit each terminal to its column width by FONT SIZE (no transform, no
-// clipping). Column count is operator-selected; tiles shrink text, not content.
 function layoutGrid() {
   grid.style.gridTemplateColumns = `repeat(${gridCols}, minmax(0, 1fr))`;
   let retry = false;
@@ -421,16 +397,12 @@ function layoutGrid() {
   if (retry) retryLayout();
 }
 
-// Focus: fit terminal HEIGHT to the stage (readable rows), let width overflow →
-// the stage scrolls horizontally. A−/A+/FIT override the font; ⤓ jumps to live.
 function layoutFocus(p) {
   const elem = p.term.element;
   if (!elem) { retryLayout(); return; }
   elem.style.transform = '';
   let fs = userFont;
   if (fs == null) {
-    // Fill the screen HEIGHT — the terminal's rows span the full stage height at
-    // a readable font; the wide line scrolls horizontally. (A+/A−/FIT W override.)
     const cur = p.term.options.fontSize;
     const availH = focusStage.clientHeight;
     const renderedH = elem.offsetHeight;
@@ -438,11 +410,6 @@ function layoutFocus(p) {
     fs = clamp(Math.round(cur * availH / renderedH), 7, 28);
   }
   if (p.term.options.fontSize !== fs) { p.term.options.fontSize = fs; retryLayout(); return; }
-  // Give the wrapper a DEFINITE size matching the terminal so the scroll extent
-  // is correct in BOTH directions. xterm's text lives in a position:absolute
-  // `.xterm-screen`, so `.xterm`.offsetWidth reports only the CONTAINER width —
-  // measure the screen itself to get the true line width (else you can scroll
-  // right into the overflow but get stuck there, unable to return left).
   const screen = elem.querySelector('.xterm-screen');
   const w = ((screen && screen.offsetWidth) || elem.offsetWidth) + 'px';
   const h = elem.offsetHeight + 'px';
@@ -476,7 +443,6 @@ function setGridCols(n) {
   if (!effectiveFocus()) scheduleLayout();
 }
 
-// ---- input ------------------------------------------------------------
 
 function api(path, body) {
   return fetch(path, {
@@ -490,7 +456,6 @@ function sendInput(text, pressEnter) { if (activeId) api(`/api/panes/${activeId}
 function sendControl(key) { if (activeId) api(`/api/panes/${activeId}/control`, { key }); }
 function doSend() { const t = cmd.value; cmd.value = ''; sendInput(t, true); }
 
-// ---- websocket --------------------------------------------------------
 
 let ws = null;
 let backoff = 500;
@@ -514,7 +479,6 @@ function afterClose() {
 }
 function reconnect() { setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 15000); }
 
-// ---- wiring -----------------------------------------------------------
 
 cmd.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSend(); } });
 $('send').addEventListener('click', doSend);
@@ -539,8 +503,6 @@ document.querySelectorAll('.key[data-ctl]').forEach((b) =>
 const SEQ = { tab: '\t', up: '\x1b[A', down: '\x1b[B' };
 document.querySelectorAll('.key[data-seq]').forEach((b) =>
   b.addEventListener('click', () => { const s = SEQ[b.dataset.seq]; if (s != null) sendInput(s, false); }));
-// Single-keystroke picks for surveys/pickers — one raw char, NO Enter, so Claude
-// sees a real keypress rather than a pasted line that lands in the prompt.
 document.querySelectorAll('.qk[data-char]').forEach((b) =>
   b.addEventListener('click', () => sendInput(b.dataset.char, false)));
 

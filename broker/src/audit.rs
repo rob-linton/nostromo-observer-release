@@ -1,7 +1,3 @@
-//! Audit log: one JSONL line per privileged broker action.
-//!
-//! File: `~/.nostromo-review-term/audit-YYYY-MM-DD.jsonl` (local time, daily rollover).
-//! Payload bytes are not logged — only length + content hash.
 
 use crate::time_util::{local_date_yyyy_mm_dd, rfc3339_now};
 use parking_lot_helper::SimpleAsyncMutex;
@@ -17,9 +13,7 @@ pub enum AuditKind {
     SendControl,
     SetPaused,
     GuardRejection,
-    /// A bus event was published by the controller (one row per publish).
     BusPublish,
-    /// A bus event was delivered into a pane's channel (one row per pane).
     BusDeliver,
 }
 
@@ -96,8 +90,6 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
     hex::encode(h.as_bytes())
 }
 
-/// Minimal async mutex wrapper to avoid pulling in tokio::sync::Mutex's
-/// Send-bound issues with non-Send file handles in older versions.
 mod parking_lot_helper {
     pub struct SimpleAsyncMutex<T> {
         inner: tokio::sync::Mutex<T>,

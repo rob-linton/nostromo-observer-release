@@ -8,7 +8,7 @@
 PRODUCT_NAME = nostromo-term
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = net.ExampleCompany.claudeterminal
+PRODUCT_BUNDLE_IDENTIFIER = org.example.observerReview.term
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 net.ExampleCompany. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 org.example.observerReview. All rights reserved.

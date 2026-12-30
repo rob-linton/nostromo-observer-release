@@ -489,7 +489,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = net.ExampleCompany.term.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.observerReview.term.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/term.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/term";
@@ -504,7 +504,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = net.ExampleCompany.term.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.observerReview.term.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/term.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/term";
@@ -519,7 +519,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = net.ExampleCompany.term.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.observerReview.term.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/term.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/term";

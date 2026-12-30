@@ -4,7 +4,7 @@
 
 use observerd::{app, db, ingest::AppState};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
@@ -40,26 +40,25 @@ async fn healthz_responds_under_500ms_with_50_file_backlog() {
     let addr = listener.local_addr().unwrap();
     let replay_dir = tmp.path().to_path_buf();
     let server = tokio::spawn(async move {
-        // prime_macos = false so the test doesn't trigger AppleScript noise.
-        app::serve_on_listener(state, listener, replay_dir, false)
+        app::serve_on_listener(state, listener, replay_dir)
             .await
             .ok();
     });
 
-    let started = Instant::now();
-    let body = loop {
-        let last_err = match reqwest::get(format!("http://{addr}/healthz")).await {
-            Ok(resp) if resp.status().is_success() => {
-                break resp.text().await.unwrap();
-            }
-            Ok(resp) => format!("status {}", resp.status()),
-            Err(e) => e.to_string(),
-        };
-        if started.elapsed() > Duration::from_millis(500) {
-            panic!("healthz did not respond within 500ms (last error: {last_err})");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    // Bound the request itself, including response-body delivery. Checking
+    // elapsed time only after a failed attempt misses slow successful calls.
+    let body = tokio::time::timeout(Duration::from_millis(500), async {
+        reqwest::get(format!("http://{addr}/healthz"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("healthz exceeded 500 ms with replay pending");
     assert!(body.contains("\"ok\":true"));
 
     server.abort();

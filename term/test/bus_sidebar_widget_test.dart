@@ -31,7 +31,6 @@ void main() {
     ));
     await tester.pump(const Duration(milliseconds: 100));
     expect(tester.takeException(), isNull);
-    // Roster + log content is present.
     expect(find.textContaining('NODE w1'), findsOneWidget);
   });
 
@@ -53,7 +52,6 @@ void main() {
 
   testWidgets('ActivityBanner renders (empty + with directive) without exceptions',
       (tester) async {
-    // empty → STANDING BY fallback
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(body: ActivityBanner(directive: '', model: BusSidebarModel())),
     ));
@@ -61,7 +59,6 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.byType(ActivityBanner), findsOneWidget);
 
-    // with a directive
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: ActivityBanner(
@@ -72,8 +69,6 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);
 
-    // Dispose the banner so its periodic/marquee timers are cancelled (no
-    // pending-timer teardown failure), then drain any in-flight one-shots.
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 3));
     expect(tester.takeException(), isNull);
@@ -92,9 +87,6 @@ void main() {
           BusEventSummary(1, 'ctrl', 'git_push', longPayload, 1700000000000,
               const ['w1'], const []),
           [_pane('w1')]))
-      // A newer event so the long-payload row is NOT the newest — the newest
-      // row uses a typewriter reveal driven by a post-mount model change, which
-      // wouldn't have fired in a static pump. Non-newest rows render in full.
       ..ingestFeed(GlobalBusFeedCmd(
           BusEventSummary(2, 'ctrl', 'k', 'newer', 1700000001000,
               const ['w1'], const []),
@@ -103,7 +95,6 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: SizedBox(
-          // Full-width content area (terminal hidden) — fullscreen layout.
           width: 800,
           height: 600,
           child: BusSidebar(
@@ -113,7 +104,6 @@ void main() {
     ));
     await tester.pump(const Duration(milliseconds: 200));
     expect(tester.takeException(), isNull);
-    // The full payload (untruncated) is present and wrapped (no '…' ellipsis).
     expect(find.textContaining('readable rather than clipped'), findsOneWidget);
   });
 }

@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:macos_ui/macos_ui.dart';
 
-/// "3 s", "12 m", "4 h", "2 d" relative-time label that auto-ticks every 10 s.
 class RelativeTime extends StatefulWidget {
   final double epochSecs;
   final TextStyle? style;

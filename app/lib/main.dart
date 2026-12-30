@@ -16,19 +16,9 @@ const _defaultSize = Size(900, 720);
 const _minSize = Size(640, 480);
 
 Future<void> main() async {
-  if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) {
-    runApp(const Directionality(
-      textDirection: TextDirection.ltr,
-      child: Center(child: Text('NOSTROMO review • Live connections disabled. See the README for the offline demo.')),
-    ));
-    return;
-  }
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
 
-  // Restore last bounds, clamped to a visible display. Falls back to
-  // centered on the primary display if the saved rect is offscreen (e.g.
-  // external monitor disconnected since last run).
   final bounds = await _restoreClampedBounds();
 
   final options = WindowOptions(
@@ -72,8 +62,6 @@ Future<Rect> _restoreClampedBounds() async {
 Future<Rect> _clampToVisible(Rect rect) async {
   try {
     final displays = await screenRetriever.getAllDisplays();
-    // Accept the rect if any display's visible area overlaps at least a
-    // tolerance band of the title bar area.
     const tolerance = 60.0;
     final topLeftBand = Rect.fromLTWH(rect.left, rect.top, rect.width, tolerance);
     final anyVisible = displays.any((d) {
@@ -83,7 +71,6 @@ Future<Rect> _clampToVisible(Rect rect) async {
       return bounds.overlaps(topLeftBand);
     });
     if (anyVisible) return rect;
-    // Fall back to centered on the primary display.
     final primary = await screenRetriever.getPrimaryDisplay();
     final pSize = primary.visibleSize ?? primary.size;
     final pPos = primary.visiblePosition ?? const Offset(0, 0);

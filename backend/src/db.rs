@@ -2,23 +2,6 @@
 
 use anyhow::{Context, Result};
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
-use std::{path::PathBuf, str::FromStr};
-
-pub const OBSERVER_DIR_ENV: &str = "NOSTROMO_REVIEW_OBSERVER_DIR";
-
-/// Default observer directory: $HOME/.nostromo-review-observer, overridable via $NOSTROMO_REVIEW_OBSERVER_DIR for tests.
-pub fn observer_dir() -> PathBuf {
-    if let Ok(v) = std::env::var(OBSERVER_DIR_ENV) {
-        return PathBuf::from(v);
-    }
-    let home = std::env::var("HOME").expect("$HOME unset");
-    PathBuf::from(home).join(".nostromo-review-observer")
-}
-
-pub fn db_path() -> PathBuf {
-    observer_dir().join("events.db")
-}
-
 /// Set the process umask so newly-created files are 0600 / dirs 0700. Must run
 /// BEFORE any file creation on daemon boot.
 pub fn harden_umask() {
@@ -28,20 +11,14 @@ pub fn harden_umask() {
     }
 }
 
-/// Open (or create) the SQLite pool at `events.db` in the observer dir.
-/// Default dir is `$NOSTROMO_REVIEW_OBSERVER_DIR` or `$HOME/.nostromo-review-observer`; override in tests.
-pub async fn open_pool() -> Result<SqlitePool> {
-    open_pool_in(&observer_dir()).await
-}
-
 /// Open the pool in an explicit directory — use for tests to avoid env-var races.
 pub async fn open_pool_in(dir: &std::path::Path) -> Result<SqlitePool> {
     std::fs::create_dir_all(dir).with_context(|| format!("create_dir_all {}", dir.display()))?;
     chmod(dir, 0o700)?;
 
     let path = dir.join("events.db");
-    let url = format!("sqlite://{}?mode=rwc", path.display());
-    let opts = SqliteConnectOptions::from_str(&url)?
+    let opts = SqliteConnectOptions::new()
+        .filename(&path)
         .create_if_missing(true)
         .busy_timeout(std::time::Duration::from_secs(5))
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)

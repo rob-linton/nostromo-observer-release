@@ -1,7 +1,3 @@
-//! Thin reqwest client for the live broker's read-only + input surface.
-//! Every call injects the broker bearer token (never exposed to the browser).
-//! The bridge talks to the broker over loopback, so the broker's Host allowlist
-//! and localhost bind are satisfied with zero broker config change.
 
 use crate::AppState;
 
@@ -12,9 +8,6 @@ use axum::{
 };
 use serde_json::Value;
 
-/// Forward a POST (input / control) to the broker and relay its status + body
-/// back to the browser verbatim, so guard rejections (paused / user_active /
-/// not-ready) surface with the broker's own message.
 pub async fn proxy_post(state: &AppState, path: &str, body: Value) -> Response {
     let url = format!("{}{}", state.broker_http, path);
     match state
@@ -44,7 +37,6 @@ pub async fn proxy_post(state: &AppState, path: &str, body: Value) -> Response {
     }
 }
 
-/// GET /panes — the fleet roster as raw JSON values.
 pub async fn get_panes(state: &AppState) -> anyhow::Result<Vec<Value>> {
     let url = format!("{}/panes", state.broker_http);
     let resp = state
@@ -57,9 +49,6 @@ pub async fn get_panes(state: &AppState) -> anyhow::Result<Vec<Value>> {
     Ok(resp.json::<Vec<Value>>().await?)
 }
 
-/// Current plain-text viewport for a pane (used by the colour-less fallback
-/// path before the broker has the `/output` endpoint). The roster already
-/// carries cols/rows, so only the text is needed here.
 pub async fn get_screen(state: &AppState, pane_id: &str) -> anyhow::Result<String> {
     let url = format!("{}/panes/{}/screen", state.broker_http, pane_id);
     let resp = state

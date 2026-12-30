@@ -1,6 +1,5 @@
 import 'session_state.dart';
 
-/// One session card's data.
 class Session {
   final String sessionId;
   final String cwd;
@@ -13,9 +12,6 @@ class Session {
   final SessionState state;
   final List<SessionPrompt> lastPrompts;
   final String? currentTool;
-  /// First user prompt since the last conversation reset (compact boundary
-  /// or session start). Rendered as the bold subtitle under the cwd on each
-  /// tile. `null` until the session has at least one prompt.
   final String? headline;
 
   const Session({
@@ -63,7 +59,6 @@ class Session {
     );
   }
 
-  /// Parse from a session row emitted by `/sessions` or `/ws` snapshot.
   factory Session.fromJson(Map<String, dynamic> j) {
     final prompts = (j['last_prompts'] as List?)
             ?.cast<Map<String, dynamic>>()

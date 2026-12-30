@@ -9,10 +9,7 @@ import '../data/models/session_state.dart';
 import '../data/models/ws_message.dart';
 import '../data/ws_client.dart';
 
-// ---------- singletons ----------
 
-/// Max prompt history kept per session (ring-buffer cap + refetch limit).
-/// The backend's `/sessions/:id/prompts` endpoint caps at 50 as well.
 const _kMaxPrompts = 50;
 
 final apiClientProvider = Provider<ApiClient>((ref) => ApiClient());
@@ -27,22 +24,15 @@ final connectionStatusProvider = StreamProvider<WsConnectionStatus>((ref) {
   return ref.watch(wsClientProvider).status;
 });
 
-// ---------- sessions map ----------
 
-/// Map keyed by session_id. Bootstraps from the first `WsSnapshot`, then
-/// applies incremental WS messages. Single source of truth for session-card UI.
 class SessionsNotifier extends StateNotifier<Map<String, Session>> {
   final Ref ref;
   StreamSubscription? _sub;
   Timer? _promptPoll;
-  // Coalesce per-session prompt refetches — at most one in flight at a time.
   final Set<String> _promptFetchInFlight = {};
 
   SessionsNotifier(this.ref) : super(const {}) {
     _sub = ref.read(wsClientProvider).stream.listen(_onMsg);
-    // Poll active sessions for prompt-freshness every 5 s. VS Code sessions
-    // don't fire UserPromptSubmit hooks reliably, so we can't depend on an
-    // event-driven refresh.
     _promptPoll = Timer.periodic(const Duration(seconds: 5), (_) {
       for (final entry in state.entries) {
         if (_isActive(entry.value.state)) {
@@ -64,11 +54,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
     super.dispose();
   }
 
-  /// Async refetch of the last-5 prompts for a session. Used after any event
-  /// for that session arrives — the VS Code extension doesn't fire a
-  /// `UserPromptSubmit` hook, so the only reliable way to keep prompts fresh
-  /// is to re-read the session's transcript (which the backend does on
-  /// every `/sessions/:id/prompts` call).
   Future<void> _refreshPrompts(String sessionId) async {
     if (_promptFetchInFlight.contains(sessionId)) return;
     _promptFetchInFlight.add(sessionId);
@@ -77,7 +62,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
       final resp = await api.getPrompts(sessionId, limit: _kMaxPrompts);
       final existing = state[sessionId];
       if (existing == null) return;
-      // Only update if something actually changed to avoid a rebuild storm.
       final sameLen = existing.lastPrompts.length == resp.prompts.length;
       final sameTexts = sameLen &&
           List.generate(resp.prompts.length, (i) => i).every(
@@ -108,7 +92,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
           map[ses.sessionId] = ses;
         }
         state = map;
-        // Also seed the alert set.
         ref.read(alertingSessionsProvider.notifier)
             .replaceAll(s.unackAlerts.map((a) => a.sessionId).toSet(), s.unackAlerts);
       case WsEvent e:
@@ -130,9 +113,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
             resetCurrentTool: reset,
           ),
         };
-        // Prompt freshness is driven by the 5 s poll above, not by per-event
-        // refetch — the VS Code extension doesn't fire UserPromptSubmit
-        // reliably, so individual events here wouldn't catch new prompts anyway.
       case WsState st:
         final s = state[st.sessionId];
         if (s == null) return;
@@ -147,7 +127,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
         while (updated.length > _kMaxPrompts) {
           updated.removeLast();
         }
-        // First prompt since reset becomes the headline if one isn't set.
         final nextHeadline = s.headline ?? p.prompt;
         state = {
           ...state,
@@ -159,8 +138,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
       case WsCompactBoundary cb:
         final s = state[cb.sessionId];
         if (s == null) return;
-        // Flush the ring buffer + headline; the 5 s poll will refetch, and
-        // an immediate refetch races in parallel for a faster update.
         state = {
           ...state,
           cb.sessionId: s.copyWith(
@@ -189,11 +166,7 @@ final sessionsProvider =
   (ref) => SessionsNotifier(ref),
 );
 
-// ---------- alerting sessions ----------
 
-/// Tracks which sessions currently have unacknowledged alerts AND the most
-/// recent alert id for each so the UI can fire audio / animate / call the ack
-/// endpoint on tap.
 class AlertingState {
   final Map<String, List<Alert>> _alertsBySession;
   const AlertingState(this._alertsBySession);
@@ -221,19 +194,12 @@ class AlertingState {
 
 class AlertingNotifier extends StateNotifier<AlertingState> {
   final Ref ref;
-  // Pulse ends automatically — no click-to-clear. One timer per session is
-  // enough because repeat alerts from the same session just refresh the
-  // deadline.
   final Map<String, Timer> _expiryTimers = {};
 
-  /// How long the "just beeped" pulse is visible before auto-dismissing.
   static const Duration pulseDuration = Duration(seconds: 5);
 
   AlertingNotifier(this.ref) : super(AlertingState.empty);
 
-  /// Snapshot-delivered unacked alerts. Their "just beeped" moment has long
-  /// passed — ack them silently on the backend so they don't leave stale
-  /// pulses on reconnect. No visual.
   void replaceAll(Set<String> ids, List<Alert> alerts) {
     final api = ref.read(apiClientProvider);
     for (final a in alerts) {
@@ -287,13 +253,6 @@ final alertingSessionsProvider =
   (ref) => AlertingNotifier(ref),
 );
 
-/// True if any session with the given `cwd` has an unacknowledged alert.
-///
-/// Cards on the grid are keyed by cwd (freshest session per cwd wins — see
-/// `visibleSessionsByCwdProvider`). Alerts carry `session_id`, so a bare
-/// `session_id` match would miss an alert fired by an older, shadowed session
-/// in the same project. Matching on cwd keeps the highlight on the visible
-/// card no matter which `session_id` beeped.
 final cardAlertingProvider = Provider.family<bool, String>((ref, cwd) {
   final alerts = ref.watch(alertingSessionsProvider);
   if (alerts.sessionIds.isEmpty) return false;
@@ -305,13 +264,7 @@ final cardAlertingProvider = Provider.family<bool, String>((ref, cwd) {
   return false;
 });
 
-// ---------- sticky attention markers ----------
 
-/// Per-cwd "you missed this" markers. A card joins this set when an alert
-/// arrives and stays until the app regains focus (any pointer in the window
-/// or an `AppLifecycleState.resumed`). Independent from the 5-second pulse:
-/// the pulse exists for users who are watching; the sticky dot exists for
-/// users who aren't.
 class StickyAlertNotifier extends StateNotifier<Set<String>> {
   final Ref ref;
   StreamSubscription? _sub;

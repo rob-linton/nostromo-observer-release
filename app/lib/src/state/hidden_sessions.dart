@@ -9,14 +9,6 @@ import '../data/models/session_state.dart';
 import '../data/models/ws_message.dart';
 import 'providers.dart';
 
-/// Tracks session ids the user has explicitly hidden. A hidden session is
-/// suppressed from the main stack UNTIL something "active" happens for it —
-/// then it is auto-unhidden and surfaces again.
-///
-/// "Active" = `busy_tool | busy_thinking | waiting_input | error`, i.e. the
-/// session needs attention or is doing work.
-///
-/// Persisted in SharedPreferences as a JSON array of session ids.
 class HiddenSessionsNotifier extends StateNotifier<Set<String>> {
   static const _prefsKey = 'hidden_sessions_v1';
 
@@ -63,7 +55,6 @@ class HiddenSessionsNotifier extends StateNotifier<Set<String>> {
       case WsState s:
         if (_isActive(s.state)) _autoUnhide(s.sessionId);
       case WsAlert a:
-        // Any alert => automatically unhide.
         _autoUnhide(a.sessionId);
       default:
         break;
@@ -86,7 +77,6 @@ class HiddenSessionsNotifier extends StateNotifier<Set<String>> {
     _save(next);
   }
 
-  /// Hide a session until it becomes active again.
   void hide(String sessionId) {
     if (state.contains(sessionId)) return;
     final next = Set<String>.from(state)..add(sessionId);
@@ -94,7 +84,6 @@ class HiddenSessionsNotifier extends StateNotifier<Set<String>> {
     _save(next);
   }
 
-  /// Un-hide explicitly (e.g. from a "show all" toggle in the toolbar).
   void unhide(String sessionId) {
     if (!state.contains(sessionId)) return;
     final next = Set<String>.from(state)..remove(sessionId);

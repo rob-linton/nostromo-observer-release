@@ -1,4 +1,3 @@
-//! WebSocket handler — bridges the broker registry to a `term` client.
 
 use crate::error::AppError;
 use crate::registry::{
@@ -22,35 +21,22 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-/// Message types the term sends to the broker.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TermToServer {
-    /// Raw pty bytes (base64). Appended to the raw ring.
     Output {
         seq: Option<u64>,
         bytes_b64: String,
     },
-    /// Plain-text snapshot of the current viewport. Replaces screen_text and
-    /// appends to the text ring.
     Screen {
         seq: Option<u64>,
         cols: u16,
         rows: u16,
         text: String,
     },
-    /// One-shot: terminal observed a stable prompt.
     Ready,
-    /// User typed a local keystroke (debounced on the term side).
     UserInputMarker,
-    /// Liveness probe sent by the term every ~8s. Has no payload action;
-    /// the act of *receiving* it proves the term's WS-receive isolate
-    /// is alive (i.e. not wedged). Term builds <= 2026-05-13 don't emit
-    /// this; the broker's watchdog falls back to silence-based detection
-    /// in that case, which works equally well for any kind of wedge.
     Heartbeat,
-    /// User toggled paused via Cmd+P. Broker echoes a Paused message back so
-    /// the title bar reflects state changes from any source.
     Paused {
         paused: bool,
     },
@@ -58,8 +44,6 @@ pub enum TermToServer {
         cols: u16,
         rows: u16,
     },
-    /// Term confirms it received + injected a bus event. Advances the pane's
-    /// `last_bus_ack_id` so the broker stops considering that event undelivered.
     BusAck {
         id: u64,
     },
@@ -81,8 +65,6 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
 
     tracing::info!(pane_id=%pane.pane_id, "ws connected");
 
-    // Seed the freshly-connected sidebar with the current fleet roster so its
-    // STATUS BOARD populates immediately (events stream in from here forward).
     let _ = pane.try_send(crate::registry::ServerToTerm::GlobalBusFeed {
         event: None,
         roster: crate::bus::build_roster(&state.registry),
@@ -104,20 +86,10 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
         }
     });
 
-    // Wedge watchdog: scans last_term_to_server_at_ms every WATCHDOG_INTERVAL_SECS.
-    // When silence exceeds WEDGE_FORCE_CLOSE_MS on a still-connected WS, the
-    // term's Dart isolate is wedged at the application layer (TCP is fine,
-    // upper layers have stopped). Force-close so the broker can recover; if
-    // the term is alive enough to notice the WS drop, it'll reconnect via
-    // broker_client.dart's `_onWsDone → _scheduleReconnect`. If the isolate
-    // is fully wedged, the broker at least stops wasting effort on a dead
-    // pane and reports it as disconnected.
     let pane_for_watchdog = pane.clone();
     let force_close_for_watchdog = force_close.clone();
     let watchdog = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(WATCHDOG_INTERVAL_SECS));
-        // First tick fires immediately; skip it so we honour the grace
-        // period freshly-reconnected panes get from `open_ws_channel`.
         tick.tick().await;
         loop {
             tick.tick().await;
@@ -151,7 +123,6 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
                     }
                     Message::Binary(_) => { /* unused for now */ }
                     Message::Ping(p) => {
-                        // axum handles auto-pongs by default; nothing to do.
                         drop(p);
                     }
                     Message::Pong(_) => {}
@@ -177,8 +148,6 @@ async fn handle_term_message(
     raw: &str,
 ) -> anyhow::Result<()> {
     let msg: TermToServer = serde_json::from_str(raw)?;
-    // Any message at all = the term is alive on the WS. Distinct from
-    // `bump_activity` because that's also called after broker→term sends.
     pane.bump_term_to_server();
     match msg {
         TermToServer::Output { bytes_b64, .. } => {
@@ -188,8 +157,6 @@ async fn handle_term_message(
                 .unwrap_or_default();
             let chunk = Bytes::from(decoded);
             pane.ring_raw.lock().await.push(chunk.clone());
-            // Fan the raw coloured bytes out to any read-only observers
-            // (the remote-viewer bridge). Never blocks; no subscribers = no-op.
             let _ = pane.output_tx.send(chunk);
             pane.bump_activity();
         }
@@ -213,15 +180,9 @@ async fn handle_term_message(
             pane.mark_user_active();
         }
         TermToServer::Heartbeat => {
-            // No-op beyond the bump_term_to_server() call at the top of
-            // this function. The point of the heartbeat is purely to reset
-            // the watchdog's silence timer when a pane has nothing else to
-            // ship (e.g. claude is fully idle and not redrawing).
         }
         TermToServer::Paused { paused } => {
             pane.paused.store(paused, Ordering::Relaxed);
-            // Echo back so any other observers of this pane (e.g. another
-            // controller MCP client) see the update if we add a fan-out later.
             let _ = pane.try_send(ServerToTerm::Paused { paused });
         }
         TermToServer::Resize { cols, rows } => {
@@ -229,8 +190,6 @@ async fn handle_term_message(
             pane.rows.store(rows as i64, Ordering::Relaxed);
         }
         TermToServer::BusAck { id } => {
-            // Advance the high-water mark (monotonic; ignore out-of-order/dup
-            // acks) and drop everything acked from the undelivered queue.
             let prev = pane.last_bus_ack_id.load(Ordering::Relaxed);
             if id > prev {
                 pane.last_bus_ack_id.store(id, Ordering::Relaxed);
@@ -240,26 +199,14 @@ async fn handle_term_message(
                 q.retain(|e| e.id > id);
                 pane.bus_queue_len.store(q.len(), Ordering::Relaxed);
             } // drop the bus_queue guard BEFORE building the roster (build_roster
-              // is lock-free, but this keeps the no-reentrant-lock rule explicit).
-            // Roster-only refresh so every sidebar flips this pane's row QUEUED→ACK.
             crate::bus::broadcast_global_feed(state, None, crate::bus::build_roster(&state.registry));
         }
     }
     Ok(())
 }
 
-/// Cap on the initial raw-output snapshot sent to a freshly-connected observer.
-/// `ring_raw` holds up to 1 MB; replaying the last 256 KB is enough for an
-/// xterm to converge to the current screen (Claude's TUI uses absolute cursor
-/// positioning + clears) while keeping first paint snappy over the tunnel.
 const OBSERVE_SNAPSHOT_CAP: usize = 256 * 1024;
 
-/// `GET /panes/:id/output` — read-only WebSocket that mirrors a pane's raw pty
-/// output (full ANSI/colour) to any number of observers. It snapshots the
-/// recent `ring_raw`, then streams live bytes from the pane's broadcast
-/// channel. It NEVER calls `open_ws_channel` / touches `ws_in_tx`, so it cannot
-/// hijack the pane's single term channel or disturb keystroke injection, the
-/// bus, or the orchestrator. Used by the remote-viewer bridge.
 pub async fn observe_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -276,8 +223,6 @@ async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
 
     tracing::info!(pane_id=%pane.pane_id, "observe ws connected (read-only)");
 
-    // Initial paint: replay the tail of the raw ring so the observer's terminal
-    // converges to the current screen immediately.
     let snapshot = raw_snapshot(&pane).await;
     if !snapshot.is_empty() && tx.send(Message::Binary(snapshot)).await.is_err() {
         return;
@@ -291,8 +236,6 @@ async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
                         break;
                     }
                 }
-                // Observer fell behind: skip the gap and resync with a fresh
-                // snapshot so the screen stays correct.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let snap = raw_snapshot(&pane).await;
                     if tx.send(Message::Binary(snap)).await.is_err() {
@@ -301,8 +244,6 @@ async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            // Drain/ignore anything the observer sends (it's read-only) and
-            // notice a client-side close promptly.
             inbound = rx.next() => match inbound {
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Err(_)) => break,
@@ -314,8 +255,6 @@ async fn run_observe(socket: WebSocket, pane: Arc<PaneState>) {
     tracing::info!(pane_id=%pane.pane_id, "observe ws disconnected");
 }
 
-/// Concatenate the tail (up to `OBSERVE_SNAPSHOT_CAP` bytes) of the pane's raw
-/// ring into a single buffer for an observer's initial paint / resync.
 async fn raw_snapshot(pane: &Arc<PaneState>) -> Vec<u8> {
     let ring = pane.ring_raw.lock().await;
     let full: Vec<u8> = ring.iter().flat_map(|b| b.iter().copied()).collect();

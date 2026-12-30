@@ -28,7 +28,6 @@ void main() {
       m.ingestFeed(feed(event: ev(i, delivered: ['w1'])));
     }
     expect(m.log.length, 14); // _logCap
-    // re-ingesting an already-seen id does not append a duplicate.
     final before = m.log.length;
     m.ingestFeed(feed(event: ev(30, delivered: ['w1'])));
     expect(m.log.length, before);
@@ -58,13 +57,11 @@ void main() {
 
   test('QUEUED flips to OK once the target catches up in the roster', () {
     final m = BusSidebarModel();
-    // event 5 queued for w1, w1 has not acked it yet.
     m.ingestFeed(feed(
       event: ev(5, queued: ['w1']),
       roster: [pane('w1', ack: 4, qlen: 1)],
     ));
     expect(m.log.single.tag, 'QUEUED');
-    // roster update: w1 now acked through 5 → tag settles to OK.
     m.ingestFeed(feed(roster: [pane('w1', ack: 5, qlen: 0)]));
     expect(m.log.single.tag, 'OK');
   });
@@ -76,7 +73,6 @@ void main() {
     final out = BusSidebarModel.sanitize(long, max: 20);
     expect(out.length, 20);
     expect(out.endsWith('…'), true);
-    // No max → full collapsed text is preserved (fullscreen shows it all).
     expect(BusSidebarModel.sanitize(long).length, 200);
   });
 
@@ -86,7 +82,6 @@ void main() {
     final out = BusSidebarModel.truncate(long, max: 20);
     expect(out.length, 20);
     expect(out.endsWith('…'), true);
-    // Boundary: exactly max chars is not truncated.
     final exact = 'z' * 80;
     expect(BusSidebarModel.truncate(exact), exact);
   });
@@ -95,8 +90,6 @@ void main() {
     final m = BusSidebarModel();
     final longText = 'w' * 300;
     m.ingestFeed(feed(event: ev(1, payload: longText, delivered: ['w1'])));
-    // Whitespace-collapsed but NOT truncated at ingest — the docked view
-    // truncates at render via truncate(); fullscreen shows the full text.
     expect(m.log.single.payload.length, 300);
   });
 
@@ -105,7 +98,6 @@ void main() {
     expect(m.booted, false);
     m.markBooted();
     expect(m.booted, true);
-    // a later link drop/restore does not clear the latch or the log.
     m.ingestFeed(feed(event: ev(1, delivered: ['w1'])));
     m.setLink(BrokerConnectionState.offline);
     m.setLink(BrokerConnectionState.reconnected);
@@ -124,7 +116,6 @@ void main() {
 
   test('own-event before its feed row still flashes when the row appears', () {
     final m = BusSidebarModel();
-    // BusEvent is delivered to the target BEFORE the fleet GlobalBusFeed.
     m.ingestOwnEvent(BusEventCmd(9, 'ctrl', 'k', 'p'));
     expect(m.log, isEmpty);
     m.ingestFeed(feed(event: ev(9, delivered: ['w1'])));
@@ -134,12 +125,10 @@ void main() {
 
   test('dedup survives a broker id reset (no stale seen-set)', () {
     final m = BusSidebarModel();
-    // Fill past the cap so old low ids age out of the log.
     for (var i = 1; i <= 20; i++) {
       m.ingestFeed(feed(event: ev(i, delivered: ['w1'])));
     }
     expect(m.log.length, 14);
-    // Broker restarts → ids reset to 1. The fresh id=1 must NOT be dropped.
     m.ingestFeed(feed(event: ev(1, kind: 'after_restart', delivered: ['w1'])));
     expect(m.log.last.id, 1);
     expect(m.log.last.kind, 'after_restart');

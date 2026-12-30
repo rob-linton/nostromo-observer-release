@@ -1,4 +1,3 @@
-//! Pane registry. Owns the in-memory state for every active term pane.
 
 use crate::bus::{BusEnvelope, BusEnvelopeSummary, PaneRosterSnapshot};
 use crate::error::GuardRejection;
@@ -22,12 +21,6 @@ const RING_TEXT_MAX_LINES: usize = 5000;
 const USER_ACTIVE_WINDOW_MS: i64 = 60_000;
 const PANE_PURGE_AFTER_DISCONNECT_MS: i64 = 5 * 60 * 1000;
 const WS_CHANNEL_BUFFER: usize = 1024;
-/// Capacity of the per-pane raw-output broadcast channel. Each item is one
-/// decoded pty Output chunk. Read-only observers (e.g. `nostromo-bridge`'s
-/// remote viewer) subscribe via `GET /panes/:id/output`. A slow observer that
-/// falls this far behind gets `RecvError::Lagged` and resyncs from a fresh
-/// `ring_raw` snapshot — the publisher (the term ingest path) is NEVER blocked
-/// or slowed, so this cannot affect the live fleet.
 const OUTPUT_BROADCAST_CAP: usize = 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -45,19 +38,12 @@ pub enum ServerToTerm {
     Paused { paused: bool },
     Notify { text: String },
     Resize { cols: u16, rows: u16 },
-    /// A coordination event from the broker-native bus. The term injects it
-    /// into the pty as a `[bus]`-prefixed line and replies with `BusAck { id }`.
     BusEvent {
         id: u64,
         from: String,
         kind: String,
         payload: String,
     },
-    /// Fleet-wide bus telemetry for the NOSTROMO-LINK sidebar — broadcast to
-    /// every connected pane. `event` is `Some` for a newly-published event,
-    /// `None` for a roster-only refresh (ack / sweeper / connect). The term
-    /// renders it in the sidebar and **must not** inject it into the pty or ack
-    /// it (it is display-only telemetry, not a coordination injection).
     GlobalBusFeed {
         event: Option<BusEnvelopeSummary>,
         roster: Vec<PaneRosterSnapshot>,
@@ -66,7 +52,6 @@ pub enum ServerToTerm {
 
 pub type PaneId = Uuid;
 
-/// Per-pane state. Wrapped in `Arc<PaneState>` and stored in the registry.
 pub struct PaneState {
     pub pane_id: PaneId,
     pub role: Role,
@@ -84,60 +69,25 @@ pub struct PaneState {
     pub user_active_until_ms: AtomicI64,
 
     pub last_activity_at_ms: AtomicI64,
-    /// Last time the broker received ANY message from the term over the
-    /// WS. Distinct from `last_activity_at_ms` because that field is bumped
-    /// by outbound sends too (see routes.rs after try_send), so it can't tell
-    /// us whether the term is actually still alive on the other end.
-    /// Used by `try_send` to flag the "WS connected but term not consuming"
-    /// failure mode where the Flutter app's inbound handler has wedged.
     pub last_term_to_server_at_ms: AtomicI64,
-    /// 0 = connected, otherwise epoch ms when WS dropped.
     pub disconnected_at_ms: AtomicI64,
     pub dropped_output_frames: AtomicU64,
-    /// Reserved for ordering output frames; not used yet by any consumer.
     #[allow(dead_code)]
     pub seq: AtomicU64,
 
-    /// Highest bus-event `id` this pane has acked. 0 = none yet. Used to dedup
-    /// queue flushes so a reconnect never redelivers an already-handled event.
     pub last_bus_ack_id: AtomicU64,
-    /// Per-pane undelivered bus events: pushed when delivery is blocked
-    /// (disconnected or guard-rejected), drained by the sweeper once the pane
-    /// clears. Bounded by `bus::BUS_QUEUE_MAX` + TTL.
     pub bus_queue: Mutex<VecDeque<BusEnvelope>>,
-    /// Lock-free mirror of `bus_queue.len()`, kept in sync at every queue
-    /// mutation (under the queue lock). Lets `bus::build_roster` report queue
-    /// depth WITHOUT locking `bus_queue` — which is what keeps roster-building
-    /// synchronous and free of the reentrant-lock deadlock (see `bus.rs`).
     pub bus_queue_len: AtomicUsize,
-    /// The orchestrator's clean-English description of what this pane is working
-    /// on, set via the `set_pane_topic` MCP tool and surfaced in the roster for
-    /// the activity banner. `ArcSwap` so reads are lock-free.
     pub topic: ArcSwap<String>,
 
     pub ring_raw: Mutex<ByteRing<Bytes>>,
     pub ring_text: Mutex<ByteRing<String>>,
     pub screen_text: Mutex<String>,
 
-    /// Channel for messages broker -> term. The WS handler owns the receiver.
-    /// Wrapped in ArcSwapOption so reconnection can swap in a fresh sender.
     pub ws_in_tx: ArcSwapOption<mpsc::Sender<ServerToTerm>>,
 
-    /// Fired by either the wedge-watchdog or `try_send`-on-channel-full to
-    /// signal the `run_socket` main loop that it should drop the WS and let
-    /// the term reconnect. Installed by `open_ws_channel` and cleared by
-    /// `mark_disconnected`. Wrapped in ArcSwapOption so a reconnect can
-    /// install a fresh Notify without racing the old one.
     pub force_close: ArcSwapOption<Notify>,
 
-    /// Read-only fan-out of raw pty Output chunks. The term-ingest path
-    /// (`ws.rs::handle_term_message`) publishes every decoded Output chunk here
-    /// IN ADDITION to pushing it onto `ring_raw`. Any number of observers can
-    /// `subscribe()` and stream the live coloured bytes via `GET
-    /// /panes/:id/output` WITHOUT touching `ws_in_tx` — so the remote viewer
-    /// can mirror the exact screen (full ANSI/colour) while the one true term
-    /// connection, keystroke injection, and the bus are completely unaffected.
-    /// `send` never blocks; with no subscribers it's a cheap no-op.
     pub output_tx: broadcast::Sender<Bytes>,
 }
 
@@ -151,8 +101,6 @@ impl PaneState {
         reconnect_token: String,
     ) -> Arc<Self> {
         let now = now_millis();
-        // Receiver dropped immediately; observers create their own via
-        // `subscribe()`. The sender is retained so it's always live.
         let (output_tx, _) = broadcast::channel(OUTPUT_BROADCAST_CAP);
         Arc::new(Self {
             pane_id: Uuid::now_v7(),
@@ -200,26 +148,17 @@ impl PaneState {
             .store(now_millis(), Ordering::Relaxed);
     }
 
-    /// Called from the WS receive path (`ws.rs::handle_term_message`) on
-    /// every message the term sends us. Separate from `bump_activity` so
-    /// `try_send` can detect a one-way-flow wedge (broker sending, term not
-    /// responding with anything — neither output nor user-input markers).
     pub fn bump_term_to_server(&self) {
         self.last_term_to_server_at_ms
             .store(now_millis(), Ordering::Relaxed);
     }
 
-    /// New WS channel; returns the receiver for the handler. Also installs
-    /// a fresh `force_close` Notify on the pane so the watchdog and
-    /// channel-full path can signal this WS connection specifically.
     pub fn open_ws_channel(&self) -> (mpsc::Receiver<ServerToTerm>, Arc<Notify>) {
         let (tx, rx) = mpsc::channel(WS_CHANNEL_BUFFER);
         self.ws_in_tx.store(Some(Arc::new(tx)));
         let notify = Arc::new(Notify::new());
         self.force_close.store(Some(notify.clone()));
         self.disconnected_at_ms.store(0, Ordering::Relaxed);
-        // Reset the term-to-server timer so a freshly reconnected pane gets
-        // the full grace period before the watchdog even considers it stale.
         self.last_term_to_server_at_ms
             .store(now_millis(), Ordering::Relaxed);
         (rx, notify)
@@ -232,8 +171,6 @@ impl PaneState {
             .store(now_millis(), Ordering::Relaxed);
     }
 
-    /// Signal the WS handler to drop the connection at the next select tick.
-    /// Idempotent and safe to call from any task. If no WS is open, no-op.
     pub fn request_force_close(&self) {
         if let Some(n) = self.force_close.load_full() {
             n.notify_one();
@@ -248,13 +185,6 @@ impl PaneState {
         let Some(tx) = self.ws_in_tx.load_full() else {
             return Err("disconnected");
         };
-        // Diagnostic: if we're about to push an Input or Control to a pane
-        // that's been silent on its inbound WS for a long time, that's the
-        // signature of a wedged Flutter receive/pty-write path — WS is open
-        // (TCP) but the term isn't actually consuming. Audit log shows the
-        // send "succeeded" while in practice no bytes reach the pty. Naturally
-        // rate-limited by the orchestrator's tick cadence (~2 min), so no
-        // explicit debounce.
         let pre_send_silence_ms =
             now_millis().saturating_sub(self.last_term_to_server_at_ms.load(Ordering::Relaxed));
         if matches!(
@@ -277,11 +207,6 @@ impl PaneState {
         match tx.try_send(msg) {
             Ok(()) => Ok(()),
             Err(_) => {
-                // Channel-full means the term has been wedged long enough
-                // that 1024 outbound messages have piled up unread. That's
-                // definitive — request a force-close so the WS layer drops
-                // the connection and the term (if its Dart isolate is still
-                // alive enough to notice) can reconnect.
                 tracing::error!(
                     pane_id = %self.pane_id,
                     "outbound channel full ({} buffered); force-closing WS so term can reconnect",
@@ -294,21 +219,10 @@ impl PaneState {
     }
 }
 
-/// Threshold for the wedged-term diagnostic in `try_send`. Picked at 30s
-/// because Claude redraws its status line ~constantly, so an idle pty still
-/// produces continuous Output frames — any silence longer than this on a
-/// connected pane is suspicious.
 pub(crate) const SILENT_PANE_WARN_MS: i64 = 30_000;
 
-/// Threshold at which the watchdog stops warning and force-closes the WS,
-/// letting the term reconnect from scratch. Greater than `SILENT_PANE_WARN_MS`
-/// so the warn fires first as an early-detection signal; if silence persists
-/// past this, the broker assumes the Dart isolate is wedged and recovers.
 pub(crate) const WEDGE_FORCE_CLOSE_MS: i64 = 90_000;
 
-/// How often the watchdog wakes to evaluate per-pane silence. Cheap (one
-/// atomic load + one branch per pane per interval); 15s gives at most a
-/// ~15s detection latency past `WEDGE_FORCE_CLOSE_MS`.
 pub(crate) const WATCHDOG_INTERVAL_SECS: u64 = 15;
 
 pub struct Registry {
@@ -337,7 +251,6 @@ impl Registry {
             .map(|kv| kv.value().clone())
     }
 
-    /// Reserved for explicit removal API; current callers use `purge_stale`.
     #[allow(dead_code)]
     pub fn remove(&self, id: &PaneId) -> Option<Arc<PaneState>> {
         self.panes.remove(id).map(|(_, v)| v)
@@ -356,10 +269,6 @@ impl Registry {
             .collect()
     }
 
-    /// The active controller is the role=controller pane that registered
-    /// first. Primary sort: `started_at_ms`. Tiebreak: pane_id (UUIDv7, which
-    /// is itself monotonic at micros), so two controllers registered in the
-    /// same millisecond still produce a deterministic winner.
     pub fn active_controller(&self) -> Option<Arc<PaneState>> {
         let mut controllers: Vec<_> = self.iter().filter(|p| p.role == Role::Controller).collect();
         controllers.sort_by(|a, b| {
@@ -370,8 +279,6 @@ impl Registry {
         controllers.into_iter().next()
     }
 
-    /// Purge panes that have been disconnected longer than the reconnect window.
-    /// Returns the count of purged panes.
     pub fn purge_stale(&self) -> usize {
         let now = now_millis();
         let mut purged = 0;
@@ -391,29 +298,17 @@ impl Registry {
     }
 }
 
-/// Server-side guard checks. Returns `Ok(())` if all clear, else the most
-/// specific rejection per plan precedence.
-///
-/// `caller_pane_id` identifies the calling pane if known (used for the
-/// inactive-controller check). For raw HTTP without a known caller, pass `None`
-/// — this skips the inactive-controller check.
 pub fn check_send_guards(
     registry: &Registry,
     target: &PaneState,
     caller_pane_id: Option<PaneId>,
     allow_controller: bool,
 ) -> Result<(), GuardRejection> {
-    // 1. role — the orchestration loop (MCP send_input/send_control) and bus
-    // delivery must NEVER inject into a controller, so refusing role=Controller is
-    // the default. `allow_controller` is an explicit opt-in wired ONLY to the
-    // raw-HTTP /panes/:id/input + /control endpoints, for an operator/watchdog
-    // answering a controller's AskUserQuestion picker.
     if target.role == Role::Controller && !allow_controller {
         return Err(GuardRejection::Role {
             reason: "target-is-controller",
         });
     }
-    // 2. inactive-controller (only if caller is identifiably a controller)
     if let Some(caller_id) = caller_pane_id {
         if let Some(caller) = registry.get(&caller_id) {
             if caller.role == Role::Controller {
@@ -427,23 +322,14 @@ pub fn check_send_guards(
             }
         }
     }
-    // 3. paused — also bypassed by `allow_controller`. A controller pane is
-    // routinely left paused (the operator's "orchestrator, don't manage this
-    // pane" signal aimed at the /tick loop), so refusing on paused would make the
-    // picker-answer path dead-on-arrival. The operator/watchdog opt-in overrides
-    // it. `user_active` below is NOT bypassed — that is the real "a human has the
-    // keyboard right now" guard, so the watchdog still steps aside if the operator
-    // is actively answering the picker themselves.
     if target.paused.load(Ordering::Relaxed) && !allow_controller {
         return Err(GuardRejection::Paused);
     }
-    // 4. user-active (always enforced — never type over a live human)
     if target.is_user_active() {
         return Err(GuardRejection::UserActive {
             until_ms: target.user_active_until_ms.load(Ordering::Relaxed),
         });
     }
-    // 5. ready
     if !target.ready.load(Ordering::Relaxed) {
         return Err(GuardRejection::NotReady);
     }
@@ -464,7 +350,6 @@ mod tests {
         let c1 = mk_pane(Role::Controller, "c1");
         std::thread::sleep(std::time::Duration::from_millis(20));
         let c2 = mk_pane(Role::Controller, "c2");
-        // c2 is newer by ms; c1 should win.
         r.insert(c1.clone());
         r.insert(c2.clone());
         let active = r.active_controller().unwrap();
@@ -479,7 +364,6 @@ mod tests {
         let c = mk_pane(Role::Controller, "c1");
         r.insert(w.clone());
         r.insert(c.clone());
-        // send_input target=controller -> role rejection
         let res = check_send_guards(&r, &c, None, false);
         assert!(matches!(res, Err(GuardRejection::Role { .. })));
     }
@@ -489,8 +373,6 @@ mod tests {
         let r = Registry::new();
         let c = mk_pane(Role::Controller, "c1");
         r.insert(c.clone());
-        // allow_controller bypasses role — but readiness still applies
-        // (ready=false by default), so it must NOT pass yet.
         assert!(
             matches!(
                 check_send_guards(&r, &c, None, true),
@@ -499,18 +381,14 @@ mod tests {
             "allow_controller must NOT bypass the readiness guard"
         );
         c.ready.store(true, Ordering::Relaxed);
-        // ready + not paused + not user-active -> passes through to the controller.
         assert!(check_send_guards(&r, &c, None, true).is_ok());
-        // paused IS bypassed by allow_controller (a controller is routinely paused).
         c.paused.store(true, Ordering::Relaxed);
         assert!(
             check_send_guards(&r, &c, None, true).is_ok(),
             "allow_controller must bypass the paused guard"
         );
-        // ...but without the flag, the controller is still refused (role fires first).
         assert!(check_send_guards(&r, &c, None, false).is_err());
         c.paused.store(false, Ordering::Relaxed);
-        // user_active is NEVER bypassed — never type over a live human.
         c.mark_user_active();
         assert!(
             matches!(
@@ -548,7 +426,6 @@ mod tests {
         let r = Registry::new();
         let w = mk_pane(Role::Worker, "w1");
         r.insert(w.clone());
-        // ready=false by default
         let res = check_send_guards(&r, &w, None, false);
         assert!(matches!(res, Err(GuardRejection::NotReady)));
     }

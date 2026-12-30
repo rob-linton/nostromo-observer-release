@@ -1,0 +1,10 @@
+/target/
+.DS_Store
+.env*
+*.db
+*.db-*
+*.sqlite*
+*.jsonl*
+*.log
+/logs/
+/reports/

@@ -3,8 +3,6 @@ import 'package:macos_ui/macos_ui.dart';
 
 class PromptLine extends StatelessWidget {
   final String? text;
-  /// When true (fullscreen card), wrap the prompt across lines instead of
-  /// truncating. When false (collapsed card), one-line ellipsis.
   final bool expanded;
   const PromptLine({super.key, required this.text, this.expanded = false});
 

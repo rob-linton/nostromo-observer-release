@@ -8,9 +8,6 @@ import '../data/models/alert.dart';
 import '../data/models/ws_message.dart';
 import '../state/providers.dart';
 
-/// Listens for `WsAlert` messages on the shared WS stream and plays a macOS
-/// system sound. Visual pulse is driven separately by `alertingSessionsProvider`
-/// via `SessionCard`.
 class AlertService {
   final Ref ref;
   final AudioPlayer _player = AudioPlayer();
@@ -32,7 +29,6 @@ class AlertService {
     });
   }
 
-  /// Path lookup. macOS system sounds work as plain AIFF files.
   String _soundFor(AlertKind kind) {
     switch (kind) {
       case AlertKind.waitingInput:
@@ -75,7 +71,6 @@ final alertServiceProvider = Provider<AlertService>((ref) {
   return svc;
 });
 
-/// Tiny reactive wrapper so the toolbar mute button can `setState` via Riverpod.
 class MuteController extends StateNotifier<bool> {
   final Ref ref;
   MuteController(this.ref) : super(false);

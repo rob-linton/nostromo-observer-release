@@ -1,7 +1,3 @@
-/// NOSTROMO-LINK — a retro-CRT phosphor "mission control" sidebar that renders
-/// fleet-wide bus telemetry (the broker's `GlobalBusFeed`) to the right of the
-/// terminal. Pure Flutter — `ChangeNotifier` + `CustomPainter` + animation
-/// controllers, no new packages.
 library;
 
 import 'dart:async';
@@ -12,7 +8,6 @@ import '../broker_client.dart';
 import 'mono_font.dart';
 import 'nostromo_art.dart';
 
-// ---- phosphor palette ------------------------------------------------------
 const _bg = Color(0xFF02160A);
 const _bright = Color(0xFF00FF66);
 const _base = Color(0xFF33CC55);
@@ -21,8 +16,6 @@ const _amber = Color(0xFFE5C100);
 const _ackFlash = Color(0xFF9CFFB8);
 const _red = Color(0xFFFF5C5C);
 
-/// One row in the TRAFFIC LOG. Identity is the **target** pane(s) — every bus
-/// event is controller-published, so `from` is ~always the controller.
 class BusLogRow {
   final int id;
   final String target;
@@ -44,8 +37,6 @@ class BusLogRow {
   });
 }
 
-/// Sidebar state. Persists `log`/`roster`/`booted` across WS reconnects (the
-/// stream survives; we never clear on offline→reconnected).
 class BusSidebarModel extends ChangeNotifier {
   static const int _logCap = 14;
 
@@ -55,11 +46,6 @@ class BusSidebarModel extends ChangeNotifier {
   bool booted = false;
   String? selfPaneId;
 
-  /// This pane's label + whether to show fleet-wide traffic. The controller
-  /// sees EVERY event (`fleetView = true`); a worker's TRAFFIC LOG shows only
-  /// events targeting itself. (The ROSTER is always fleet-wide regardless.)
-  /// Defaults to fleet view — fail OPEN (show events) until a worker opts into
-  /// filtering via configureView, so nothing is silently hidden.
   String selfLabel = '';
   bool fleetView = true;
 
@@ -68,21 +54,13 @@ class BusSidebarModel extends ChangeNotifier {
     fleetView = fleet;
   }
 
-  /// Monotonic counter bumped on each new event — the widget watches it to
-  /// trigger the typewriter reveal of the newest row.
   int eventSeq = 0;
 
-  /// Ids whose own-event arrived before the GlobalBusFeed row existed — the
-  /// flash is applied when the row is appended (BusEvent is delivered to the
-  /// target before the fleet broadcast, so the row may not exist yet).
   final Set<int> _pendingFlash = {};
   final Map<int, Timer> _flashTimers = {};
 
-  /// Receive-times (epoch ms) of events shown to THIS pane, for the UPLINK
-  /// throughput meter. Pruned to a rolling 60-minute window so it stays small.
   final List<int> _eventTimes = [];
 
-  /// Events shown to this pane in the last 60 min == the events/hour rate.
   int eventsPerHour() {
     final cut = DateTime.now().millisecondsSinceEpoch - 3600000;
     _eventTimes.removeWhere((t) => t < cut);
@@ -106,9 +84,6 @@ class BusSidebarModel extends ChangeNotifier {
   void ingestFeed(GlobalBusFeedCmd feed) {
     roster = feed.roster;
     final ev = feed.event;
-    // Dedup against the CURRENT log (not an unbounded seen-set): bounds memory
-    // AND survives a broker restart, which resets the broker's monotonic id back
-    // to 1 — an old seen-set would wrongly drop those fresh post-restart events.
     final targetSet = ev == null ? const <String>{} : {...ev.delivered, ...ev.queued};
     final forMe = fleetView || targetSet.contains(selfLabel);
     if (ev != null && forMe && !log.any((r) => r.id == ev.id)) {
@@ -124,12 +99,9 @@ class BusSidebarModel extends ChangeNotifier {
       );
       log.add(row);
       while (log.length > _logCap) {
-        // Cancel + drop the evicted row's flash timer so _flashTimers stays
-        // bounded to the live log (it was leaking one entry per flashed event).
         final evicted = log.removeAt(0);
         _flashTimers.remove(evicted.id)?.cancel();
       }
-      // An own-event for this id may have arrived first — apply its flash now.
       if (_pendingFlash.remove(ev.id)) _flashRow(row);
       _eventTimes.add(DateTime.now().millisecondsSinceEpoch);
       eventSeq++;
@@ -138,17 +110,12 @@ class BusSidebarModel extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// This pane received its own targeted bus event → flash its row's tag. The
-  /// BusEvent is delivered to the target BEFORE the fleet broadcast, so the row
-  /// may not exist yet; if so, remember the id and flash on append.
   void ingestOwnEvent(BusEventCmd ev) {
     final row = _rowFor(ev.id);
     if (row != null) {
       _flashRow(row);
     } else {
       _pendingFlash.add(ev.id);
-      // Bound it: if the matching feed never arrives (dropped frame / restart),
-      // drop the oldest so this can't grow without limit.
       while (_pendingFlash.length > 64) {
         _pendingFlash.remove(_pendingFlash.first);
       }
@@ -189,10 +156,6 @@ class BusSidebarModel extends ChangeNotifier {
     }
   }
 
-  /// Collapse whitespace/control chars to a single tidy line — bus payloads can
-  /// be long and multi-line (e.g. the git-pull nudge). The FULL collapsed text
-  /// is stored on the row so fullscreen mode can show it all; the docked
-  /// (compact) view truncates at render time via [truncate].
   static String sanitize(String s, {int? max}) {
     final collapsed = s.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (max != null && collapsed.length > max) {
@@ -201,8 +164,6 @@ class BusSidebarModel extends ChangeNotifier {
     return collapsed;
   }
 
-  /// Render-time truncation for the docked (compact) log view. Fullscreen mode
-  /// shows the full (un-truncated) payload instead.
   static String truncate(String s, {int max = 80}) {
     if (s.length > max) return '${s.substring(0, max - 1)}…';
     return s;
@@ -217,15 +178,11 @@ class BusSidebarModel extends ChangeNotifier {
   }
 }
 
-/// The CRT instrument widget.
 class BusSidebar extends StatefulWidget {
   final BusSidebarModel model;
   final Role role;
   final String label;
 
-  /// When true the sidebar fills the whole content area (Cmd+B fullscreen): the
-  /// TRAFFIC LOG wraps payloads onto multiple lines and shows the full text.
-  /// When false (docked) the log rows stay compact single-line clipped.
   final bool expanded;
   const BusSidebar(
       {super.key,
@@ -255,11 +212,6 @@ class _BusSidebarState extends State<BusSidebar>
         vsync: this, duration: const Duration(milliseconds: 600));
     _boot = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 2600));
-    // Low-frequency TIMERS only for the steady-state UI — NOT forever-repeating
-    // AnimationControllers. A repeating controller keeps a 60fps vsync frame
-    // pump alive permanently, continuously re-rasterizing the blurred phosphor
-    // text on Metal — the term never idles and GPU/raster memory climbs over
-    // time. Timers fire one frame each; the engine idles in between.
     _cursorTimer = Timer.periodic(const Duration(milliseconds: 600), (_) {
       if (mounted) setState(() => _cursorOn = !_cursorOn);
     });
@@ -272,7 +224,6 @@ class _BusSidebarState extends State<BusSidebar>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // MediaQuery (reduce-motion) must be read here, NOT in initState.
     _maybeBoot();
   }
 
@@ -326,8 +277,6 @@ class _BusSidebarState extends State<BusSidebar>
               padding: const EdgeInsets.fromLTRB(8, 8, 8, 6),
               child: _booting ? _bootView() : _dashboardView(),
             ),
-            // CRT overlay (scanlines + bloom) — STATIC (painted once, cached).
-            // No per-frame flicker: that would force a 60fps repaint loop.
             const Positioned.fill(
               child: IgnorePointer(
                 child: CustomPaint(painter: _CrtOverlayPainter()),
@@ -339,13 +288,11 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  // ---- boot view -----------------------------------------------------------
   Widget _bootView() {
     return AnimatedBuilder(
       animation: _boot,
       builder: (_, _) {
         final t = _boot.value;
-        // First ~40% reveals the crawl lines, then the ship draws in.
         final crawlN = (kBootCrawl.length * (t / 0.4).clamp(0.0, 1.0)).ceil();
         final shipT = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
         final shipN = (kNostromoShip.length * shipT).ceil();
@@ -365,20 +312,14 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  // ---- dashboard view ------------------------------------------------------
   Widget _dashboardView() {
     final m = widget.model;
     final connected = m.link == BrokerConnectionState.connected ||
         m.link == BrokerConnectionState.reconnected;
     final roleStr = widget.role == Role.worker ? 'WORKER' : 'CONTROLLER';
-    // stretch → children fill the full width; in fullscreen this is what makes
-    // the logo, rules, traffic log and roster actually use the whole screen
-    // instead of staying pinned at the 260px rail width.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // WEYLAND-YUTANI emblem — body-size box filling the width (edges align
-        // with the rules below).
         _logo(),
         _ruleW(),
         _line('NODE ${widget.label} · $roleStr', color: _base),
@@ -404,9 +345,6 @@ class _BusSidebarState extends State<BusSidebar>
   }
 
   Widget _uplink(bool connected) {
-    // BUS throughput: events/hour shown to this pane (fleet-wide on the
-    // controller) over a rolling 60-minute window. The bar is FULL at 10 events
-    // (one filled cell per event), plus the raw rate.
     final rate = widget.model.eventsPerHour();
     const cells = 10;
     const full = 10; // events/hour that fills the bar (one cell per event)
@@ -442,11 +380,8 @@ class _BusSidebarState extends State<BusSidebar>
       _ => _base,
     };
     final expanded = widget.expanded;
-    // Full collapsed payload is stored on the row; the docked view truncates
-    // here at render, fullscreen shows it all (and wraps).
     var payload = expanded ? r.payload : BusSidebarModel.truncate(r.payload);
     if (newest) {
-      // typewriter reveal of the newest row's payload
       final n = (payload.length * _type.value).round();
       payload = payload.substring(0, n.clamp(0, payload.length));
     }
@@ -454,8 +389,6 @@ class _BusSidebarState extends State<BusSidebar>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         RichText(
-          // In fullscreen the title line may wrap (long target lists); docked
-          // stays a single clipped line.
           maxLines: expanded ? null : 1,
           overflow: TextOverflow.clip,
           softWrap: expanded,
@@ -463,8 +396,6 @@ class _BusSidebarState extends State<BusSidebar>
             style: _style(color: newest ? _bright : _base, size: 11),
             children: [
               TextSpan(text: '${_hhmmss(r.tsMs)} '),
-              // Target only matters in the controller's fleet view — on a worker
-              // every row is for itself, so the prefix is just noise.
               if (widget.model.fleetView)
                 TextSpan(
                     text: '→${r.target} ',
@@ -534,7 +465,6 @@ class _BusSidebarState extends State<BusSidebar>
     return ('·', _dim);
   }
 
-  // ---- text helpers --------------------------------------------------------
   String _cursorChar() => _cursorOn ? '▮' : ' ';
 
   String _clockStr() {
@@ -573,11 +503,6 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  /// Exact width (px) of one monospace glyph at the body size — measured once
-  /// and cached, using the same family+fallback stack the text renders with so
-  /// the measurement matches what is actually drawn (see mono_font.dart). Used to count how many monospace chars fill a given pixel width so
-  /// the rules and the logo box span the rail at the SAME (body) font size with
-  /// no scaling.
   double? _charW;
   double _charWidth() {
     return _charW ??= (TextPainter(
@@ -592,15 +517,11 @@ class _BusSidebarState extends State<BusSidebar>
         .width;
   }
 
-  /// Interior char count for a `+--+` / `| |` frame filling [maxWidth] at the
-  /// body font size. `floor(maxWidth / charW)` total chars (incl. the two
-  /// corners) never overflows; subtract the 2 corners for the interior.
   int _frameInner(double maxWidth) {
     final n = (maxWidth / _charWidth()).floor() - 2;
     return n < 2 ? 2 : n;
   }
 
-  /// Centre [s] inside a [width]-column field with spaces (truncate if longer).
   String _centreIn(String s, int width) {
     if (s.length >= width) return s.substring(0, width);
     final pad = width - s.length;
@@ -608,8 +529,6 @@ class _BusSidebarState extends State<BusSidebar>
     return '${' ' * left}$s${' ' * (pad - left)}';
   }
 
-  /// Horizontal rule `+----+` filling the available width at the body font size
-  /// (no scaling), so it shares the logo box's exact left/right edges.
   Widget _ruleW() {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
@@ -620,10 +539,6 @@ class _BusSidebarState extends State<BusSidebar>
     );
   }
 
-  /// WEYLAND-YUTANI emblem — a `+--+` / `| |` box drawn at the BODY font size
-  /// (same glyph size as every other line; no FittedBox scaling) and sized by
-  /// character count to fill the rail, so its borders land on the exact same
-  /// edges as [_ruleW]. The winged-pillar rows are centred inside the box.
   Widget _logo() {
     return Padding(
       padding: const EdgeInsets.only(top: 2, bottom: 2),
@@ -663,9 +578,6 @@ class _BusSidebarState extends State<BusSidebar>
   }
 }
 
-/// Scanlines + a faint flickering wash. Cheap: a few `drawRect`s + one alpha
-/// from the flicker controller. Painted (not an `Opacity` widget) so it never
-/// forces an offscreen layer or dims the phosphor text.
 class _CrtOverlayPainter extends CustomPainter {
   const _CrtOverlayPainter();
 
@@ -675,7 +587,6 @@ class _CrtOverlayPainter extends CustomPainter {
     for (double y = 0; y < s.height; y += 3) {
       c.drawRect(Rect.fromLTWH(0, y, s.width, 1), line);
     }
-    // Static top phosphor bloom band (no per-frame flicker animation).
     final bloom = Paint()
       ..shader = const LinearGradient(
         begin: Alignment.topCenter,

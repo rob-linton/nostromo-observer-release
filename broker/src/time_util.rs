@@ -1,7 +1,3 @@
-//! Local-tz timestamp helpers.
-//!
-//! `set_local_offset` is called once at startup, before tokio worker threads
-//! spawn — `time::UtcOffset::current_local_offset()` is unsound otherwise.
 
 use std::sync::OnceLock;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
@@ -34,7 +30,6 @@ pub fn rfc3339_now() -> String {
     now_local().format(&Rfc3339).unwrap_or_else(|_| "?".into())
 }
 
-/// Unix millis (epoch). Used for serializable timestamps.
 pub fn now_millis() -> i64 {
     let now = OffsetDateTime::now_utc();
     (now.unix_timestamp_nanos() / 1_000_000) as i64

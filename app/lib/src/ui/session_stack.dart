@@ -7,11 +7,6 @@ import '../data/models/session.dart';
 import '../state/grid_layout.dart';
 import 'session_card.dart';
 
-/// Spatial grid of session tiles. Each cwd is placed by the user into a
-/// specific cell so the observer's layout mirrors the positions of the
-/// terminals on the main screen. Unplaced cwds sit in a horizontally
-/// scrollable tray strip below the grid. Drag a tile from tray to cell,
-/// cell to cell, or cell back to tray. Drop onto an occupied cell swaps.
 class SessionGrid extends ConsumerWidget {
   const SessionGrid({super.key});
 
@@ -162,8 +157,6 @@ class _Cell extends StatelessWidget {
             ? _EmptyCell(theme: theme, hovering: hovering)
             : LongPressDraggable<String>(
                 data: session!.cwd,
-                // Short delay — enough to distinguish from a click without
-                // making drag feel laggy.
                 delay: const Duration(milliseconds: 120),
                 feedback: _DragFeedback(session: session!),
                 childWhenDragging: Opacity(
@@ -197,7 +190,6 @@ class _EmptyCell extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // If the tray has items, signal that empty cells are drop targets.
     final trayHasItems = ref.watch(trayedSessionsProvider).isNotEmpty;
     return Container(
       decoration: BoxDecoration(
@@ -246,9 +238,6 @@ class _DragFeedback extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Draggable feedback renders outside the widget tree so it loses the
-    // ancestor `Material`/`Directionality` context that `Text` etc. need.
-    // A bare `Material` wrap is enough.
     return Material(
       color: const Color(0x00000000),
       child: SizedBox(

@@ -118,9 +118,6 @@ class WsSessionEnd extends WsMessage {
   const WsSessionEnd({required this.sessionId});
 }
 
-/// Broadcast when `/compact` has written a new `compact_boundary` record to
-/// the transcript. The frontend flushes its ring buffer + headline for this
-/// session and refetches from the backend.
 class WsCompactBoundary extends WsMessage {
   final String sessionId;
   const WsCompactBoundary({required this.sessionId});

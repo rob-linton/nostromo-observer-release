@@ -1,4 +1,3 @@
-//! Error type for HTTP handlers. Maps cleanly to status + JSON body.
 
 use axum::{
     http::StatusCode,
@@ -28,8 +27,6 @@ pub enum AppError {
     Io(#[from] std::io::Error),
 }
 
-/// Server-side guard rejection. Precedence (per plan Operational invariants):
-/// role -> inactive-controller -> paused -> user_active -> ready.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GuardRejection {

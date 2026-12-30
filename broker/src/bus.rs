@@ -1,42 +1,3 @@
-//! Broker-native push bus.
-//!
-//! Replaces the old crude "shared file each term polls with a Claude shell
-//! monitor" coordination channel (which silently missed events — see the
-//! `feedback_orchestrator_handoff_relay` memory) with reliable server-side
-//! delivery over the WebSocket the broker already holds to every term.
-//!
-//! Flow: the controller calls `publish_bus_event` (MCP) → the broker stamps a
-//! monotonic `id` + `from`, records the event to a durable jsonl + an in-memory
-//! ring (for `read_bus`), then pushes a `ServerToTerm::BusEvent` down each
-//! target worker pane's existing channel. If a pane is disconnected or blocked
-//! by a send-guard, the event is **queued** per-pane and flushed by the sweeper
-//! once the pane clears its guards / reconnects — so events are never silently
-//! missed. The term replies `TermToServer::BusAck { id }`; the broker advances
-//! `last_bus_ack_id` and drops acked events from the queue.
-//!
-//! Injection safety: delivering a bus event into a pane's pty is functionally a
-//! `send_input`, so it inherits the exact same `check_send_guards` precedence
-//! (role / inactive-controller / paused / user_active / ready) and is audited.
-//! Only the controller has MCP access, so only the controller can publish;
-//! workers receive deliveries but cannot inject into each other. The term
-//! prefixes every delivered line with a literal `[bus]` token so the receiving
-//! Claude session knows it's a coordination message, not operator input.
-//!
-//! Delivery semantics (deliberate, per the design):
-//! - A pane that is **connected + clears guards** at publish time gets a direct
-//!   push (the event is NOT queued). This is at-most-once for that pane: if its
-//!   WS drops in the sub-millisecond window after the channel accepts the frame
-//!   but before the term writes+acks, the event is not redelivered. This matches
-//!   the plan (push-direct-on-connected); the dominant failure mode — pane
-//!   disconnected/blocked at publish time — IS covered by the queue below.
-//! - A pane that is **disconnected or guard-blocked** gets the event queued and
-//!   redelivered on the next sweep once it clears (at-least-once until acked,
-//!   deduped by `last_bus_ack_id` so a reconnect never replays an acked event).
-//! - No publish rate limit: publishing is controller-only (the trusted
-//!   orchestrator), so throttling its own coordination broadcasts would only
-//!   risk dropping legitimate events. The injection vector the plan worried
-//!   about (worker→worker) is closed structurally by controller-only access,
-//!   not by a limiter.
 
 use crate::audit::{blake3_hex, AuditKind, AuditRow};
 use crate::registry::{check_send_guards, PaneId, PaneState, Registry, Role, ServerToTerm};
@@ -51,25 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Per-pane undelivered-queue cap. Oldest dropped (with a logged warning) when
-/// exceeded — a wedged pane can't grow broker memory without bound.
 pub const BUS_QUEUE_MAX: usize = 200;
-/// Queued events older than this are discarded on the next flush — a pane that
-/// has been gone for a day doesn't get a stale flood when it returns.
 pub const BUS_QUEUE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-/// How many recent events `read_bus` can surface from the in-memory ring.
 pub const BUS_RING_MAX: usize = 1000;
-/// Sweeper cadence: how often the broker retries queued deliveries.
 pub const BUS_SWEEP_INTERVAL_SECS: u64 = 3;
-/// Delay before the follow-up `Control{enter}` that submits a just-delivered
-/// bus line. Long enough for the term to have written the text into the pty
-/// and for Claude Code's input box to register it as typed text; short enough
-/// that the line never visibly "sits". Mirrors the 150 ms text→Enter beat the
-/// term uses for the ultracode inject, with headroom for the WS hop.
 pub const BUS_ENTER_FLUSH_DELAY_MS: u64 = 300;
 
-/// One coordination event. `id` is broker-assigned and strictly monotonic so a
-/// reconnecting pane can dedup by comparing against its `last_bus_ack_id`.
 #[derive(Debug, Clone, Serialize)]
 pub struct BusEnvelope {
     pub id: u64,
@@ -79,10 +27,6 @@ pub struct BusEnvelope {
     pub ts_ms: i64,
 }
 
-/// A published event projected for the fleet-wide `GlobalBusFeed`. Carries the
-/// publish-time **target** labels (`delivered`/`queued`) because every bus event
-/// is published by the controller — so `from` is ~always the controller and the
-/// meaningful identity for the sidebar log is which pane(s) it was for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BusEnvelopeSummary {
     pub id: u64,
@@ -94,9 +38,6 @@ pub struct BusEnvelopeSummary {
     pub queued: Vec<String>,
 }
 
-/// Per-pane snapshot for the `GlobalBusFeed` roster. All fields are read
-/// lock-free (atomics / arc-swap / the `bus_queue_len` mirror) so building a
-/// roster never locks `bus_queue` — see the deadlock note on `build_roster`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaneRosterSnapshot {
     pub pane_id: String,
@@ -112,19 +53,13 @@ pub struct PaneRosterSnapshot {
     pub topic: String,
 }
 
-/// Where a publish should be delivered.
 pub enum BusTarget {
-    /// Every connected/queued worker pane.
     Broadcast,
-    /// A single pane by id.
     Pane(PaneId),
-    /// Every worker pane whose `label` matches (handles sibling clones sharing
-    /// a label, though labels are normally unique).
     Label(String),
 }
 
 impl BusTarget {
-    /// Parse the MCP `to` argument: `"broadcast"` | a pane UUID | a label.
     pub fn parse(s: &str) -> Self {
         if s.eq_ignore_ascii_case("broadcast") {
             BusTarget::Broadcast
@@ -153,15 +88,12 @@ pub struct Bus {
 impl Bus {
     pub fn new(base_dir: PathBuf) -> Self {
         Self {
-            // Start at 1 so 0 is a sentinel meaning "no event acked yet".
             next_id: AtomicU64::new(1),
             ring: Mutex::new(VecDeque::new()),
             log: BusLog::new(base_dir),
         }
     }
 
-    /// Allocate an id, append to the durable log + in-memory ring, return the
-    /// stamped envelope. Does not deliver — that's `publish`.
     async fn record(&self, from: String, kind: String, payload: String) -> BusEnvelope {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let env = BusEnvelope {
@@ -182,7 +114,6 @@ impl Bus {
         env
     }
 
-    /// Events in the ring with `id > since_id`, oldest first.
     pub async fn read_since(&self, since_id: u64) -> Vec<BusEnvelope> {
         self.ring
             .lock()
@@ -194,8 +125,6 @@ impl Bus {
     }
 }
 
-/// Publish + best-effort immediate delivery. Returns a JSON summary the MCP
-/// tool hands back to the controller.
 pub async fn publish(
     state: &AppState,
     from: String,
@@ -221,9 +150,6 @@ pub async fn publish(
         })
         .await;
 
-    // Resolve targets. Bus events are worker coordination only — never inject
-    // into a controller (check_send_guards would reject role=controller anyway,
-    // but skipping here avoids queueing-forever on a controller target).
     let targets: Vec<Arc<PaneState>> = match &to {
         BusTarget::Broadcast => state
             .registry
@@ -254,7 +180,6 @@ pub async fn publish(
         }
     }
 
-    // Fleet telemetry: the event entered the log exactly once, here at publish.
     let summary = BusEnvelopeSummary {
         id: env.id,
         from: env.from.clone(),
@@ -276,12 +201,6 @@ pub async fn publish(
     })
 }
 
-/// Build a lock-free snapshot of every pane for the fleet feed.
-///
-/// **Synchronous + lock-free** (atomics + arc-swap `is_connected` + the
-/// `bus_queue_len` mirror) — it deliberately does NOT lock `bus_queue`. That is
-/// what lets it be called from inside a `bus_queue`-locked section (e.g. the
-/// `BusAck` handler) without a reentrant-`Mutex` self-deadlock.
 pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
     let now = now_millis();
     registry
@@ -309,9 +228,6 @@ pub fn build_roster(registry: &Registry) -> Vec<PaneRosterSnapshot> {
         .collect()
 }
 
-/// Broadcast a `GlobalBusFeed` to EVERY connected pane (fleet-wide). Uses the
-/// synchronous, non-blocking `try_send`; per-pane send errors are ignored (a
-/// wedged pane just misses a telemetry frame). NOT audited — high volume.
 pub fn broadcast_global_feed(
     state: &AppState,
     event: Option<BusEnvelopeSummary>,
@@ -323,12 +239,6 @@ pub fn broadcast_global_feed(
     }
 }
 
-/// Surface a controller→pane INJECTION (a `send_input` nudge) on the bus feed so
-/// it shows in the NOSTROMO-LINK traffic log. The vast majority of orchestrator
-/// activity is `send_input`, NOT `publish_bus_event`, so without this the log
-/// looks empty even while nudges fly every few minutes. Assigns an id + records
-/// to the ring/durable log (history persists), then broadcasts — but does NOT
-/// re-inject (the caller already wrote it to the pty).
 pub async fn record_injection(
     state: &AppState,
     from: String,
@@ -349,13 +259,10 @@ pub async fn record_injection(
     broadcast_global_feed(state, Some(summary), build_roster(&state.registry));
 }
 
-/// Attempt a single immediate delivery. Returns true if the event reached the
-/// pane's channel (or was already acked); false if it should be queued.
 async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope) -> bool {
     if check_send_guards(&state.registry, pane, None, false).is_err() {
         return false;
     }
-    // Already handled by this pane (e.g. a duplicate publish path) — nothing to do.
     if env.id <= pane.last_bus_ack_id.load(Ordering::Relaxed) {
         return true;
     }
@@ -375,18 +282,6 @@ async fn try_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelope)
     }
 }
 
-/// Submit a just-delivered `[bus]` line with a SEPARATE Enter keystroke, a beat
-/// after the text frame. Claude Code's input box unreliably treats a CR glued
-/// into the same pty write as a submit (autocomplete / multiline-paste
-/// swallowing — the same failure mode behind the orchestrator's
-/// `send_input` + `send_control(enter)` pairing and the term's 150 ms-separated
-/// ultracode inject), so a delivered-and-acked bus event could still sit parked
-/// in the input box ("BusAck ≠ consumed"). Guards are re-checked at fire time so
-/// we never type over an operator who grabbed the keyboard mid-beat; if blocked
-/// we skip silently (the parked line is harmless and a human Enter clears it).
-/// Idempotent with the term-side fix (a separated CR of its own): a second bare
-/// Enter lands on an empty prompt and is a no-op. Not audited — the delivery
-/// already produced a `bus_deliver` row and this frame carries no payload.
 fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
     let state = state.clone();
     let pane = pane.clone();
@@ -410,7 +305,6 @@ fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
     });
 }
 
-/// Append to the pane's undelivered queue, deduped by id and bounded.
 async fn enqueue(pane: &Arc<PaneState>, env: &BusEnvelope) {
     let mut q = pane.bus_queue.lock().await;
     if q.iter().any(|e| e.id == env.id) {
@@ -429,8 +323,6 @@ async fn enqueue(pane: &Arc<PaneState>, env: &BusEnvelope) {
     pane.bus_queue_len.store(q.len(), Ordering::Relaxed);
 }
 
-/// Flush one pane's queue: drop acked/expired events, then deliver in order
-/// until the channel rejects or the queue empties. Called by the sweeper.
 pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
     let acked = pane.last_bus_ack_id.load(Ordering::Relaxed);
     let now = now_millis();
@@ -442,7 +334,6 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
             return;
         }
     }
-    // Re-check guards once before draining; if blocked, leave the queue intact.
     if check_send_guards(&state.registry, pane, None, false).is_err() {
         return;
     }
@@ -464,7 +355,6 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
                 audit_deliver(state, pane, &env).await;
                 delivered_any = true;
                 let mut q = pane.bus_queue.lock().await;
-                // Pop only if it's still the front (it will be — single sweeper).
                 if q.front().map(|e| e.id) == Some(env.id) {
                     q.pop_front();
                 }
@@ -473,7 +363,6 @@ pub async fn flush_pane(state: &AppState, pane: &Arc<PaneState>) {
             Err(_) => break,
         }
     }
-    // ONE Enter after the whole drain — it submits every line injected above.
     if delivered_any {
         schedule_enter_flush(state, pane);
     }
@@ -500,11 +389,7 @@ async fn audit_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelop
         .await;
 }
 
-// ----- durable jsonl ------------------------------------------------------
 
-/// `~/.nostromo-review-term/bus-YYYY-MM-DD.jsonl`, one event per line, daily rollover.
-/// Created under the global `umask(0o077)` so the file is mode 0600 like the
-/// other broker state files.
 struct BusLog {
     base_dir: PathBuf,
     handle: Mutex<Option<(String, tokio::fs::File)>>,
@@ -576,7 +461,6 @@ mod tests {
         let w = mk_worker(&state, "w1");
         w.ready.store(true, Ordering::Relaxed); // ready, but no WS channel open
 
-        // No WS open → try_send fails → event queues.
         let res = publish(
             &state,
             "controller".into(),
@@ -589,7 +473,6 @@ mod tests {
         assert_eq!(res["delivered"].as_array().unwrap().len(), 0);
         assert_eq!(w.bus_queue.lock().await.len(), 1);
 
-        // Open a channel (simulating WS connect) and flush.
         let (mut rx, _notify) = w.open_ws_channel();
         flush_pane(&state, &w).await;
         assert_eq!(w.bus_queue.lock().await.len(), 0, "queue drained on connect");
@@ -613,10 +496,8 @@ mod tests {
         )
         .await;
         let id = res["id"].as_u64().unwrap();
-        // Term acks.
         w.last_bus_ack_id.store(id, Ordering::Relaxed);
 
-        // A stale re-queue of the same id must not redeliver.
         enqueue(&w, &BusEnvelope { id, from: "c".into(), kind: "k".into(), payload: "p".into(), ts_ms: now_millis() }).await;
         flush_pane(&state, &w).await;
         assert_eq!(w.bus_queue.lock().await.len(), 0, "acked event dropped on flush");
@@ -626,7 +507,6 @@ mod tests {
     async fn guarded_pane_queues_not_delivers() {
         let state = test_state();
         let w = mk_worker(&state, "w1");
-        // ready=false → NotReady guard → must queue, never deliver.
         let (_rx, _n) = w.open_ws_channel();
         let res = publish(
             &state,
@@ -672,7 +552,6 @@ mod tests {
         let target = mk_worker(&state, "w-target");
         target.ready.store(true, Ordering::Relaxed);
         let (_rxt, _nt) = target.open_ws_channel();
-        // A second, NON-target pane (a controller) should still see the feed.
         let observer = mk_role(&state, Role::Controller, "ctrl");
         let (mut rxo, _no) = observer.open_ws_channel();
 
@@ -717,7 +596,6 @@ mod tests {
         assert_eq!(e1.bus_queue_len, 2, "atomic mirror tracks queue depth");
         assert_eq!(e1.last_bus_ack_id, 0);
 
-        // Mimic the ws BusAck path: retain id>2 + update the mirror + ack id.
         {
             let mut q = w.bus_queue.lock().await;
             q.retain(|e| e.id > 2);
@@ -769,7 +647,6 @@ mod tests {
         )
         .await;
 
-        // Cross the flush delay (virtual time) and let the spawned task run.
         tokio::time::sleep(std::time::Duration::from_millis(BUS_ENTER_FLUSH_DELAY_MS + 50)).await;
         tokio::task::yield_now().await;
 
@@ -805,8 +682,6 @@ mod tests {
             "p".into(),
         )
         .await;
-        // Operator starts typing inside the beat (wall-clock user_active —
-        // independent of the paused tokio clock).
         w.user_active_until_ms
             .store(now_millis() + 60_000, Ordering::Relaxed);
 
@@ -842,7 +717,6 @@ mod tests {
         }
         assert_eq!(w.bus_queue.lock().await.len(), 2);
 
-        // Pane connects; sweeper drains the backlog.
         let (mut rx, _n) = w.open_ws_channel();
         flush_pane(&state, &w).await;
 

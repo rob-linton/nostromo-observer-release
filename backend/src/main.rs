@@ -1,90 +1,37 @@
-use clap::{Parser, Subcommand};
+use clap::Parser;
+use observerd::{app, db, ingest::AppState};
 
-use observerd::{app, db, hooks, prompt_log};
-
-#[derive(Parser, Debug)]
-#[command(name = "observerd", version, about = "Claude Code Session Observer")]
+#[derive(Parser)]
+#[command(version, about)]
 struct Cli {
-    #[command(subcommand)]
-    cmd: Cmd,
+    /// Loopback port. Let the operating system pick a free port by default.
+    #[arg(long, default_value_t = 0)]
+    port: u16,
 }
 
-#[derive(Subcommand, Debug)]
-enum Cmd {
-    /// Run the HTTP + WebSocket daemon.
-    Serve {
-        /// Bind address.
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        bind: String,
-    },
-    /// Install Claude Code hooks into ~/.nostromo-review-agent/settings.json.
-    InstallHooks,
-    /// Remove Claude Code hooks from ~/.nostromo-review-agent/settings.json.
-    UninstallHooks,
-    /// Print daemon liveness + stats.
-    Status,
-}
-
-fn main() -> anyhow::Result<()> {
-    if std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() != Ok("1") {
-        eprintln!("Live observer disabled. See examples/observer for the offline demo.");
-        return Ok(());
-    }
-    let cli = Cli::parse();
-    init_tracing();
-
-    // Cache the local timezone offset before tokio spawns worker threads —
-    // `UtcOffset::current_local_offset` is unsound once threads exist.
-    prompt_log::init_local_offset();
-
-    match cli.cmd {
-        Cmd::Serve { bind } => {
-            if !bind.parse::<std::net::SocketAddr>()?.ip().is_loopback() {
-                anyhow::bail!("The review daemon requires a loopback address");
-            }
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(app::serve(&bind))
-        }
-        Cmd::InstallHooks => hooks::install::install(),
-        Cmd::UninstallHooks => hooks::install::uninstall(),
-        Cmd::Status => status_cmd(),
-    }
-}
-
-fn status_cmd() -> anyhow::Result<()> {
-    let dir = db::observer_dir();
-    let pid_path = dir.join("daemon.pid");
-    let db_path = db::db_path();
-    let running = std::fs::read_to_string(&pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .map(|pid| {
-            // kill 0 checks existence without signalling.
-            // SAFETY: no threading concerns; we're just asking the kernel.
-            unsafe { libc::kill(pid, 0) == 0 }
-        })
-        .unwrap_or(false);
-    println!("observer dir : {}", dir.display());
-    println!(
-        "pid file     : {} (running: {})",
-        pid_path.display(),
-        running
-    );
-    println!(
-        "database     : {} (exists: {})",
-        db_path.display(),
-        db_path.exists()
-    );
-    Ok(())
-}
-
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,observerd=debug"));
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Cli::parse();
+    db::harden_umask();
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+
+    // Never open a real observer's database or consume its pending events.
+    let dir = tempfile::TempDir::new()?;
+    let pool = db::open_pool_in(dir.path()).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await?;
+    println!(
+        "Open http://{}/ to run the synthetic example.",
+        listener.local_addr()?
+    );
+    println!("Press Ctrl+C to stop and remove the temporary database.");
+    let state = AppState::new(pool.clone());
+    tokio::select! {
+        result = app::serve_on_listener(state, listener, dir.path().to_owned()) => result?,
+        signal = tokio::signal::ctrl_c() => signal?,
+    }
+    pool.close().await;
+    dir.close()?;
+    Ok(())
 }

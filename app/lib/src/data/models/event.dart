@@ -1,4 +1,3 @@
-/// Minimal event row for timeline use. Raw payload omitted — fetched on demand.
 class Event {
   final int id;
   final double ts;

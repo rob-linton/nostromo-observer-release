@@ -1,14 +1,3 @@
-/// CURRENT DIRECTIVE — a full-width retro-CRT strip above the terminal that
-/// narrates, in clear English wrapped in Nostromo phrasing, what this pane is
-/// currently working on. Source: the latest PROMPT submitted to the pane
-/// (orchestrator-injected or human-typed, captured in main.dart), with the
-/// orchestrator's per-pane `topic` from the bus roster as the fallback. The
-/// text only changes on a new prompt, so the typewriter reveals once then holds.
-///
-/// If the directive is too long to fit, it MARQUEE-scrolls once every couple of
-/// minutes (and shortly after a new long directive) to reveal the full text,
-/// then settles back to the start. Deliberately a one-shot scroll per cycle —
-/// NOT a forever-repeating animation — so the term still idles between sweeps.
 library;
 
 import 'dart:async';
@@ -29,11 +18,9 @@ const _flavorLabels = [
   'WORKING ORDER',
 ];
 
-/// How often to auto-scroll a too-long directive to reveal the full text.
 const _scrollInterval = Duration(minutes: 2);
 
 class ActivityBanner extends StatefulWidget {
-  /// The latest prompt submitted to this pane (already prompt-derived).
   final String directive;
   final BusSidebarModel model;
   const ActivityBanner(
@@ -62,8 +49,6 @@ class _ActivityBannerState extends State<ActivityBanner>
     _scroll = AnimationController(vsync: this);
     _shown = _resolve();
     _type.value = 1.0;
-    // Periodic, low-frequency: fire a single sweep if the text overflows. Idle
-    // (no animation pump) between sweeps.
     _scrollTimer = Timer.periodic(_scrollInterval, (_) => _maybeScroll());
     widget.model.addListener(_onModel);
   }
@@ -92,7 +77,6 @@ class _ActivityBannerState extends State<ActivityBanner>
       _type.value = 1.0;
     } else {
       _type.forward(from: 0).then((_) {
-        // Give a new long directive an early sweep instead of waiting ~2 min.
         if (!mounted) return;
         _initialSweepTimer?.cancel();
         _initialSweepTimer = Timer(const Duration(seconds: 2), _maybeScroll);
@@ -100,20 +84,15 @@ class _ActivityBannerState extends State<ActivityBanner>
     }
   }
 
-  /// One there-and-back marquee sweep, if the text overflows and we're idle.
   void _maybeScroll() {
     if (!mounted || _overflow <= 1 || _scroll.isAnimating || _type.isAnimating) {
       return;
     }
     if (MediaQuery.maybeOf(context)?.disableAnimations ?? false) return;
-    // Speed: ~one second per ~70px of overflow, clamped to a sane range.
     final ms = (_overflow * 14).round().clamp(3000, 14000);
     _scroll.duration = Duration(milliseconds: ms);
     _scroll.forward(from: 0).then((_) {
       if (!mounted) return;
-      // Hold at the end so the tail is readable, then SNAP back to the start —
-      // do NOT reverse (sliding the text rightward reads as scrolling the wrong
-      // way). All visible motion is a single leftward reveal, like a ticker.
       _holdTimer?.cancel();
       _holdTimer = Timer(const Duration(milliseconds: 1400), () {
         if (mounted && _scroll.value == 1.0) _scroll.value = 0;
@@ -121,7 +100,6 @@ class _ActivityBannerState extends State<ActivityBanner>
     });
   }
 
-  /// Latest prompt (primary) → orchestrator topic (fallback) → standing by.
   String _resolve() {
     final directive = _clean(widget.directive);
     if (directive.isNotEmpty) return directive;

@@ -1,6 +1,5 @@
 import 'package:flutter/painting.dart';
 
-/// Mirror of `backend::models::SessionState` — same wire strings.
 enum SessionState {
   starting,
   idle,
@@ -34,7 +33,6 @@ enum SessionState {
     }
   }
 
-  /// User-facing label for the card header.
   String get label => switch (this) {
         SessionState.starting => 'starting',
         SessionState.idle => 'idle',
@@ -46,9 +44,6 @@ enum SessionState {
         SessionState.ended => 'ended',
       };
 
-  /// State-indicator colour.
-  /// Green = working, amber = paused waiting for input, red = error,
-  /// gray for neutral states (idle/starting/abandoned/ended).
   Color get color => switch (this) {
         SessionState.starting => const Color(0xFF8E8E93),     // systemGray
         SessionState.idle => const Color(0xFF8E8E93),         // systemGray (not working, not waiting)
@@ -60,8 +55,6 @@ enum SessionState {
         SessionState.ended => const Color(0xFF636366),        // systemGray2
       };
 
-  /// True for finished-or-forgotten sessions that should visually recede
-  /// (dim the dot + state label, leave content legible).
   bool get isPastTense =>
       this == SessionState.abandoned || this == SessionState.ended;
 }

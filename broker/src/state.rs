@@ -1,4 +1,3 @@
-//! `AppState` — shared state injected into every axum handler.
 
 use crate::audit::AuditLog;
 use crate::bus::Bus;
@@ -34,8 +33,6 @@ impl std::ops::Deref for AppState {
 
 impl AppState {
     pub async fn initialize() -> anyhow::Result<Self> {
-        // Set umask before opening the token file so any race-window
-        // between create() and chmod() can't expose the file to other users.
         unsafe {
             libc::umask(0o077);
         }
@@ -63,8 +60,6 @@ impl AppState {
         })
     }
 
-    /// In-memory state for unit tests — writes audit/bus logs under a temp dir
-    /// (never the real `~/.nostromo-review-term`). No token file is created.
     #[cfg(test)]
     pub fn for_test() -> Self {
         let dir = std::env::temp_dir().join("observer-term-test");
@@ -82,15 +77,13 @@ impl AppState {
 }
 
 pub fn observer_term_dir() -> anyhow::Result<PathBuf> {
-    if let Ok(p) = std::env::var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") {
+    if let Ok(p) = std::env::var("OBSERVER_TERM_DIR") {
         return Ok(PathBuf::from(p));
     }
     let home = std::env::var_os("HOME").context("HOME unset")?;
-    Ok(PathBuf::from(home).join(".nostromo-review-term"))
+    Ok(PathBuf::from(home).join(".observer-term-review"))
 }
 
-/// Read existing token; if absent, generate a 32-byte hex token, create the
-/// file atomically with mode 0o600.
 fn load_or_generate_token(path: &PathBuf) -> anyhow::Result<String> {
     if let Ok(content) = std::fs::read_to_string(path) {
         let t = content.trim().to_string();
@@ -108,7 +101,6 @@ fn load_or_generate_token(path: &PathBuf) -> anyhow::Result<String> {
     let mut f = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Lost a race; re-read.
             return Ok(std::fs::read_to_string(path)?.trim().to_string());
         }
         Err(e) => return Err(e.into()),

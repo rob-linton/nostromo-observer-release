@@ -10,7 +10,7 @@ set(BINARY_NAME "nostromo-term")
 # The unique GTK application identifier for this application. See:
 # https://wiki.gnome.org/HowDoI/ChooseApplicationID
 # Mirrors the macOS PRODUCT_BUNDLE_IDENTIFIER.
-set(APPLICATION_ID "net.ExampleCompany.claudeterminal")
+set(APPLICATION_ID "org.example.observerReview.term")
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.

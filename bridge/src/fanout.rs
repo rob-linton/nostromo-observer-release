@@ -1,12 +1,3 @@
-//! Pane fan-out: one upstream connection per pane on the bridge, fanned out to
-//! every connected browser over a single multiplexed WebSocket.
-//!
-//! Per pane the bridge runs ONE upstream task that prefers the broker's
-//! read-only `GET /panes/:id/output` colour stream (full ANSI), and falls back
-//! to polling `GET /panes/:id/screen` (plain text) when that endpoint isn't
-//! present yet — so the bridge works before the one-time broker restart and
-//! auto-upgrades to colour after it, with no bridge restart. A bounded per-pane
-//! ring holds the recent bytes so a freshly-connected browser paints instantly.
 
 use crate::{broker, AppState, ClientInfo, PANE_RING_CAP};
 
@@ -35,7 +26,6 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 type UpstreamWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Browser-facing pane roster row (the subset the UI needs).
 #[derive(Clone, Serialize)]
 pub struct PaneSummary {
     pub id: String,
@@ -51,17 +41,11 @@ pub struct PaneSummary {
     pub rows: u16,
 }
 
-/// Recent bytes + a monotonic version. `seq` is bumped on every reset/append
-/// UNDER the same lock as the buffer, so a snapshot's `(buf, seq)` is always
-/// consistent: every `out` delta carries the seq it produced, and a browser can
-/// drop any `out` whose seq <= the last snapshot it applied — which kills the
-/// "buffered pre-snapshot delta re-applied after a snapshot/resync" corruption.
 struct Ring {
     buf: Vec<u8>,
     seq: u64,
 }
 
-/// Per-pane state held by the bridge.
 pub struct PaneHub {
     ring: Mutex<Ring>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -74,7 +58,6 @@ impl PaneHub {
             task: Mutex::new(None),
         }
     }
-    /// Replace the ring (full repaint) and return the new version.
     fn reset(&self, bytes: &[u8]) -> u64 {
         let mut r = self.ring.lock().unwrap();
         r.buf.clear();
@@ -82,7 +65,6 @@ impl PaneHub {
         r.seq += 1;
         r.seq
     }
-    /// Append a delta and return the new version.
     fn append(&self, bytes: &[u8]) -> u64 {
         let mut r = self.ring.lock().unwrap();
         r.buf.extend_from_slice(bytes);
@@ -93,7 +75,6 @@ impl PaneHub {
         r.seq += 1;
         r.seq
     }
-    /// Current bytes + the version they reflect (read atomically).
     pub fn snapshot(&self) -> (Vec<u8>, u64) {
         let r = self.ring.lock().unwrap();
         (r.buf.clone(), r.seq)
@@ -135,8 +116,6 @@ fn parse_summary(v: &serde_json::Value) -> Option<PaneSummary> {
     })
 }
 
-/// Poll the broker roster every second; reconcile per-pane upstream tasks;
-/// broadcast roster changes to browsers.
 pub async fn roster_loop(state: AppState) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -153,9 +132,6 @@ pub async fn roster_loop(state: AppState) {
             Err(e) => {
                 fails += 1;
                 tracing::debug!("roster poll failed ({fails}): {e}");
-                // After a short grace window, declare the broker offline ONCE:
-                // mark the known panes disconnected so the UI shows a real
-                // outage instead of a frozen-but-live-looking fleet.
                 if fails == 3 {
                     state.broker_online.store(false, Ordering::Relaxed);
                     let stale: Vec<PaneSummary> = state
@@ -178,7 +154,6 @@ pub async fn roster_loop(state: AppState) {
         let summaries: Vec<PaneSummary> = values.iter().filter_map(parse_summary).collect();
         let live: HashSet<String> = summaries.iter().map(|s| s.id.clone()).collect();
 
-        // Start upstream tasks for new panes.
         for s in &summaries {
             if !state.hubs.contains_key(&s.id) {
                 let hub = Arc::new(PaneHub::new());
@@ -188,7 +163,6 @@ pub async fn roster_loop(state: AppState) {
                 tracing::info!(pane = %s.id, label = %s.label, "tracking pane");
             }
         }
-        // Stop tasks for panes that vanished.
         let gone: Vec<String> = state
             .hubs
             .iter()
@@ -213,9 +187,6 @@ pub async fn roster_loop(state: AppState) {
     }
 }
 
-/// One pane's upstream loop. Prefers colour; falls back to mono; retries
-/// colour forever (so it upgrades automatically after the broker restart).
-/// Aborted by `roster_loop` when the pane disappears.
 async fn pane_upstream(state: AppState, id: String, hub: Arc<PaneHub>) {
     loop {
         match connect_output(&state, &id).await {
@@ -248,7 +219,6 @@ async fn stream_colour(state: &AppState, id: &str, hub: &Arc<PaneHub>, mut strea
         match msg {
             Ok(WsMessage::Binary(bytes)) => {
                 if first {
-                    // First frame is the broker's ring snapshot — reset.
                     let seq = hub.reset(&bytes);
                     fan(state, snap_envelope(id, &bytes, seq));
                     first = false;
@@ -263,8 +233,6 @@ async fn stream_colour(state: &AppState, id: &str, hub: &Arc<PaneHub>, mut strea
     }
 }
 
-/// Plain-text fallback: poll the viewport, repaint on change. Returns after a
-/// bounded window so the caller re-probes the colour endpoint.
 async fn mono_fallback(state: &AppState, id: &str, hub: &Arc<PaneHub>) {
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     let mut last = String::new();
@@ -288,14 +256,10 @@ async fn mono_fallback(state: &AppState, id: &str, hub: &Arc<PaneHub>) {
     }
 }
 
-/// Wrap a plain-text viewport into a full-screen repaint for xterm: clear
-/// screen + scrollback, home the cursor, then the text with CRLF line ends.
 fn paint_plain(text: &str) -> String {
     format!("\x1b[2J\x1b[3J\x1b[H{}", text.replace('\n', "\r\n"))
 }
 
-/// `GET /ws` — one multiplexed WS per browser. Cookie-gated by the
-/// `require_session` middleware before the upgrade completes.
 pub async fn browser_ws(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -306,8 +270,6 @@ pub async fn browser_ws(
     ws.on_upgrade(move |socket| browser_conn(state, socket, ip))
 }
 
-/// Source IP of a browser viewer — the WireGuard peer address, or the first
-/// `X-Forwarded-For` hop if the bridge is fronted by a proxy.
 fn client_ip(headers: &HeaderMap, addr: &SocketAddr) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         let first = xff.split(',').next().unwrap_or("").trim();
@@ -344,8 +306,6 @@ async fn browser_conn(state: AppState, socket: WebSocket, ip: String) {
     broadcast_clients(&state); // tell the other viewers a new one joined
     tracing::info!(client = id, %ip, "viewer connected");
 
-    // Initial paint: who-am-I + the current viewer list + recent bus traffic,
-    // then roster + snapshots.
     let _ = tx.send(AxMessage::Text(whoami_envelope(id, &ip))).await;
     let _ = tx.send(AxMessage::Text(clients_envelope(&state))).await;
     let _ = tx.send(AxMessage::Text(crate::bus::bus_snapshot(&state))).await;
@@ -379,8 +339,6 @@ async fn browser_conn(state: AppState, socket: WebSocket, ip: String) {
     tracing::info!(client = id, "viewer disconnected");
 }
 
-/// Send the current roster + each pane's snapshot (initial paint / resync).
-/// Collects from the DashMap first so no map guard is held across an await.
 async fn send_initial(
     state: &AppState,
     tx: &mut futures_util::stream::SplitSink<WebSocket, AxMessage>,

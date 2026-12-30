@@ -1,11 +1,3 @@
-//! Tail the broker's bus log (`~/.nostromo-review-term/bus-YYYY-MM-DD.jsonl`) and feed
-//! the new events to browsers for the NOSTROMO-LINK rail's TRAFFIC LOG. This is
-//! read-only on a file the broker already writes — no broker change / restart.
-//!
-//! The file rows are bus envelopes: `{id, from, kind, payload, ts_ms}`. We track
-//! a byte offset so each tick only parses appended bytes, pick the newest
-//! `bus-*.jsonl` by mtime (so date rollover is automatic), and reset on a
-//! rollover / shorter file (a fresh broker session restarts ids).
 
 use crate::AppState;
 
@@ -27,7 +19,6 @@ pub async fn bus_loop(state: AppState) {
             continue;
         };
         let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-        // New file (rollover) or it shrank (fresh broker session): start over.
         if path.as_deref() != Some(file.as_path()) || len < offset {
             path = Some(file.clone());
             offset = 0;
@@ -47,7 +38,6 @@ pub async fn bus_loop(state: AppState) {
         if f.read_to_string(&mut buf).is_err() {
             continue;
         }
-        // Only consume up to the last complete line; leave any partial tail.
         let consume = match buf.rfind('\n') {
             Some(i) => i + 1,
             None => continue,
@@ -96,8 +86,6 @@ fn newest_bus_file(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// The recent bus events as a `bus_snapshot` envelope for a freshly-connected
-/// viewer (so its TRAFFIC LOG populates immediately).
 pub fn bus_snapshot(state: &AppState) -> String {
     let events: Vec<serde_json::Value> = state.bus_ring.lock().unwrap().iter().cloned().collect();
     serde_json::json!({ "t": "bus_snapshot", "events": events }).to_string()

@@ -1,15 +1,3 @@
-//! Password gate + signed session cookie.
-//!
-//! SECURITY MODEL. The bridge is the only thing facing the WireGuard network;
-//! the broker stays loopback-only and never learns the bridge exists. Because
-//! other staff share the VPN, the WireGuard tunnel is NOT treated as the
-//! perimeter — every UI/API/WS route requires a valid session, minted only by
-//! presenting the configured username + password. Credentials are compared in
-//! constant time (HMAC-tag compare, so even length doesn't leak), a fixed delay
-//! blunts brute force, and the session cookie is an HMAC-signed, HttpOnly,
-//! SameSite=Strict token over a random per-process secret (so a bridge restart
-//! invalidates all sessions). The broker bearer token is held server-side and
-//! never sent to the browser.
 
 use crate::AppState;
 
@@ -30,9 +18,7 @@ use subtle::ConstantTimeEq;
 type HmacSha256 = Hmac<Sha256>;
 
 const COOKIE_NAME: &str = "nostromo_session";
-/// Session lifetime. Sliding is not implemented; re-login after this.
 const SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
-/// Fixed delay applied to every failed login to slow online brute force.
 const LOGIN_FAIL_DELAY: Duration = Duration::from_millis(600);
 
 const DEFAULT_USER: &str = "captain";
@@ -41,9 +27,6 @@ const DEFAULT_USER: &str = "captain";
 pub struct Creds {
     pub user: String,
     pub pass: String,
-    /// True when `BRIDGE_PASS` was NOT set, so `pass` is a random one-time value
-    /// rather than an operator-chosen secret. `main` refuses to serve a
-    /// non-loopback bind in this state (the login is the VPN-facing perimeter).
     is_default: bool,
 }
 
@@ -52,10 +35,6 @@ impl Creds {
         let user = std::env::var("BRIDGE_USER")
             .ok()
             .unwrap_or_else(|| DEFAULT_USER.into());
-        // The password is the secret — there is deliberately NO committed
-        // default. If unset, generate a random one-time password (only usable on
-        // a loopback bind; main bails on a non-loopback bind when this is the
-        // case) so there is nothing guessable shipped in the repo.
         match std::env::var("BRIDGE_PASS") {
             Ok(pass) if !pass.is_empty() => Creds {
                 user,
@@ -86,8 +65,6 @@ fn hmac_tag(secret: &[u8], msg: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Constant-time string equality independent of length (compares HMAC tags
-/// over a fixed process secret).
 fn ct_eq(secret: &[u8], a: &str, b: &str) -> bool {
     hmac_tag(secret, a.as_bytes())
         .ct_eq(&hmac_tag(secret, b.as_bytes()))
@@ -135,13 +112,11 @@ fn cookie_from_headers(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Returns the authenticated user if the request carries a valid session.
 pub fn session_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let value = cookie_from_headers(headers)?;
     verify_cookie_value(&state.secret, &value, crate::now_millis())
 }
 
-/// Middleware gating the API + browser WS. 401 on missing/invalid session.
 pub async fn require_session(
     State(state): State<AppState>,
     req: Request,
@@ -160,7 +135,6 @@ pub struct LoginBody {
     pass: String,
 }
 
-/// POST /login — validate credentials, mint the session cookie.
 pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Response {
     let ok = ct_eq(&state.secret, &body.user, &state.creds.user)
         & ct_eq(&state.secret, &body.pass, &state.creds.pass);
@@ -179,7 +153,6 @@ pub async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -
     ([(header::SET_COOKIE, attrs)], "NOSTROMO LINK ESTABLISHED").into_response()
 }
 
-/// POST /logout — clear the session cookie.
 pub async fn logout() -> Response {
     let attrs = format!("{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     ([(header::SET_COOKIE, attrs)], "LINK TERMINATED").into_response()

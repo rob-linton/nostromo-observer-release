@@ -42,7 +42,7 @@ pub struct Event {
     pub tool_use_id: Option<String>,
     pub cwd: String,
     pub transcript_path: Option<String>,
-    /// Raw JSON as TEXT. Deserialise downstream if needed.
+    /// Allowlisted event metadata, serialized as JSON.
     pub payload: String,
     pub summary: Option<String>,
     pub dedupe_key: String,

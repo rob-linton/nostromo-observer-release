@@ -5,9 +5,6 @@ import '../../data/models/session_state.dart';
 class StateIndicator extends StatelessWidget {
   final SessionState state;
   final double size;
-  /// Dim mode for past-tense sessions (ended / abandoned): drops the glow
-  /// and lowers the fill alpha so the dot recedes without affecting the
-  /// card's body text.
   final bool dim;
   const StateIndicator({
     super.key,

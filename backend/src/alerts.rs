@@ -1,7 +1,7 @@
-//! Alert rule engine (PLAN.md §4.1).
+//! Alert rule engine.
 //!
 //! Evaluates state transitions and fires alerts when they match. Persists the
-//! alert row so the Flutter client can recover via snapshot.unack_alerts on
+//! alert row so the viewer can recover via snapshot.unack_alerts on
 //! reconnect. Debounces identical alerts within a 30 s window.
 
 use anyhow::Result;
@@ -135,7 +135,7 @@ fn leaving_alert_kind(prev: SessionState, new: &SessionState) -> Option<AlertKin
 /// One-time startup sweep: ack any unack alert whose session has had no
 /// events in the last hour. Such alerts almost always come from a daemon
 /// crash that prevented `auto_ack_on_state_leave` from running — without
-/// this sweep, the Flutter app's first snapshot.unack_alerts on next launch
+/// this sweep, the viewer's first snapshot.unack_alerts on next launch
 /// rings the bell for sessions that ended hours ago. Returns the number of
 /// rows acked.
 pub async fn ack_stale_unack_alerts(pool: &SqlitePool) -> Result<u64> {
