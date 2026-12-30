@@ -18,3 +18,9 @@ The review retains the field survey, design studies, technical plans, implementa
 The [previous offline walkthrough](../examples/observer/) has its own copy of the reduced observer. The original service is in [backend](../backend/). The fleet viewer carries forward the accessibility improvements from the earlier review.
 
 Earlier technical passages on event delivery, storage, alerts and terminal transport appear in the history of `docs/harness/historical-architecture.md`. The upstream file later became an instruction index, so those extracts have no current counterpart. Use `git log --all -p -- docs/harness/historical-architecture.md` to follow them.
+
+## How much of the source remains
+
+Of the 1,265 original commits, 886 still change at least one file compared with their first parent. Of the 379 entries where the filtered trees are identical, 342 changed only the assistant configuration, instruction files or operator home. The remaining 37 include private records, deployment material and edits whose differences disappear after redaction. These counts exclude review preparation commits.
+
+At the imported default branch tip, 167,380 of 169,141 code and script lines have exact corresponding lines in the review. This comparison aligns each original file with its retained path, including renamed paths, and counts unchanged lines in order. It excludes the added example, third-party terminal bundle, prose and release scaffolding. An unchanged line count measures source retention. It cannot establish feature parity with a private installation.
