@@ -6,7 +6,7 @@ The example uses three simulated sessions. It needs no API key, coding assistant
 
 ## Try the example
 
-Use macOS or Linux with a current stable Rust toolchain, Cargo and a C compiler. On Linux, install the OpenSSL development headers and pkg-config for the HTTP integration tests. Run the following from the repository root.
+Use macOS or Linux with a current stable Rust toolchain, Cargo and a C compiler. On Linux, install the OpenSSL development headers and pkg-config for the HTTP integration tests. Run all Cargo commands on this page from the `backend/` directory.
 
 ```sh
 cargo run --locked

@@ -26,6 +26,19 @@
 *.cast
 *.pcap*
 *.token
+# Broker and fleet runtime data in custom state directories
+token
+*.crt
+client-id
+pairing.json
+peers.json
+layouts.json
+questions.json
+slots.json
+inbox.json
+answers.json
+FLEET_STATUS.md
+FLEET_PLAN.md
 *.credentials
 **/logs/
 **/reports/

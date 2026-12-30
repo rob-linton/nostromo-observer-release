@@ -26,8 +26,11 @@ readiness. Stop the broker with Ctrl+C. The example leaves the temporary state
 directory in place. Keep its contents private. They can include authorization
 tokens, pairing material, question text and logs.
 
-The default state directory is `~/.observer-term-review`. Clients must use the
-same `OBSERVER_TERM_DIR` as the broker. The listener accepts loopback binds only.
+The temporary directory above is for standalone checks. The web bridge can
+share it by setting the same `OBSERVER_TERM_DIR`. The [desktop terminal](../term/README.md)
+always uses `~/.observer-term-review`. To connect it, start a new broker in a
+dedicated test account with `OBSERVER_TERM_DIR` unset and use the same account
+for the terminal. The broker accepts loopback binds only.
 The authenticated `/identity` endpoint reports a synthetic login and hostname.
 The health response uses a process-local instance ID. It changes on restart. Connected terminals can receive commands, so use test panes for review.
 

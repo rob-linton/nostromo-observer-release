@@ -1,6 +1,6 @@
 # Event walkthrough
 
-Start the local service in one terminal.
+From the `backend/` directory, start the local service in one terminal.
 
 ```sh
 cargo run --locked -- --port 8787
