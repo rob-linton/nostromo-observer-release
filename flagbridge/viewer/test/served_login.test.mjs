@@ -76,7 +76,7 @@ test('L4 — there IS a first-run experience: what this is, what happens next, h
     assert.ok(new RegExp(`<b>${s}</b>`).test(login), `step named: ${s}`);
   }
   // the path to the FIRST ship must name the real command, the same one the console's hero uses
-  assert.ok(/<code>bin\/nostromo-dock\.sh mint<\/code>/.test(login), 'names the real minting command');
+  assert.ok(/<code>POST \/pairing\/keys<\/code>/.test(login), 'names the broker API route');
   assert.ok(/DOCKING panel/.test(login), 'names the other place a code comes from');
   assert.ok(/fingerprint/.test(login), 'sets the expectation that the code is verified before it is sent');
   assert.ok(/aria-labelledby="flowhead"/.test(login), 'the flow list is labelled by its heading');

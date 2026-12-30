@@ -1,3 +1,5 @@
+> **Historical instructions.** This document describes the original environment. For the isolated example, use the [current README](README.md) and [security notes](SECURITY.md).
+
 # Orchestrator v2 quickstart
 
 Five-minute path from clean checkout to a working orchestrator session.

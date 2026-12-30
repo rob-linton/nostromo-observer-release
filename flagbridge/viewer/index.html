@@ -25,7 +25,7 @@
       color-scheme: dark;
       --ground:#0b0f0b; --surface:#0d120d; --surface-raised:#101710; --surface-inset:#000;
       --edge:#1c2a1c; --edge-bright:#2a3; --edge-selected:#6f6;
-      --text-primary:#cfe; --text-secondary:#8fb; --text-tertiary:#6a9a7f; --text-ghost:#4a6a54;
+      --text-primary:#cfe; --text-secondary:#8fb; --text-tertiary:#6a9a7f; --text-ghost:#658c70;
       --accent:#2a3; --on-accent:#0b0f0b;
       --ok:#9f9; --warn:#fd8; --crit:#f99; --offline:#6a9a7f;
       /* The unread badge ground. Its OWN token, not --crit: --crit is a FOREGROUND colour in
@@ -59,7 +59,7 @@
       color-scheme: light;
       --ground:#eef2ee; --surface:#dde6dd; --surface-raised:#e6ede6; --surface-inset:#f4f8f4;
       --edge:#b7c7b7; --edge-bright:#3a7d52; --edge-selected:#6f6;
-      --text-primary:#122016; --text-secondary:#2a6a4a; --text-tertiary:#3a7d52; --text-ghost:#5a8a6a;
+      --text-primary:#122016; --text-secondary:#2a6a4a; --text-tertiary:#3a7d52; --text-ghost:#43694e;
       --accent:#3a7d52; --on-accent:#eef2ee;
       --ok:#2e8b57; --warn:#8a5a00; --crit:#a33; --offline:#5a8a6a;
       --ok-soft:#d6ecdd; --warn-soft:#efe2c0; --crit-soft:#f0d6d6;
@@ -69,24 +69,18 @@
       color-scheme: dark;
       --ground:#0e0e12; --surface:#16161c; --surface-raised:#1c1c24; --surface-inset:#000;
       --edge:#33343d; --edge-bright:#5566aa; --edge-selected:#6f6;
-      --text-primary:#dde; --text-secondary:#99a; --text-tertiary:#8888aa; --text-ghost:#66667a;
+      --text-primary:#dde; --text-secondary:#99a; --text-tertiary:#8888aa; --text-ghost:#88889e;
       --accent:#5566aa; --on-accent:#0e0e12;
       --ok:#9f9; --warn:#caa050; --crit:#e77; --offline:#8888aa;
       --ok-soft:#12241a; --warn-soft:#2a2410; --crit-soft:#2a1414;
       --focus-ring:#5566aa;
     }
-    /* graphite — a DARK theme in the graphite brand palette (latest brand guide, graphite-marketing
-       @22fad74, restored 9 Sep 2026). Grounds are darkened graphite Graphite (#373a36); text is
-       Off-white (#fafaf9) + warm Platinum (#d0d0d0); the highlight is graphite ORANGE (#ff6600,
-       brand accent 2) for accent / selection / focus / links (operator 2026-09-09: orange, NOT the
-       red accent 1). WARN is brand Gold (#dbb166); CRIT keeps a brand red (red-80 #e85e51) for the
-       DANGER semantic only — a status colour, never a highlight. Same token contract as the other
-       base themes; the unread --badge-red is inherited (one red across every theme, by design). */
+    /* The graphite theme uses orange for selection and red for critical alerts. */
     :root[data-theme="graphite"] {
       color-scheme: dark;
       --ground:#111210; --surface:#191b17; --surface-raised:#21231d; --surface-inset:#000;
       --edge:#2f322b; --edge-bright:#ff8533; --edge-selected:#ff6600;
-      --text-primary:#faf9f6; --text-secondary:#c9c6bf; --text-tertiary:#948f86; --text-ghost:#6b675f;
+      --text-primary:#faf9f6; --text-secondary:#c9c6bf; --text-tertiary:#948f86; --text-ghost:#918b81;
       --accent:#ff6600; --on-accent:#160f04;
       --ok:#6fbf90; --warn:#dbb166; --crit:#e85e51; --offline:#948f86;
       --ok-soft:#123021; --warn-soft:#2e2611; --crit-soft:#2e1512;
@@ -97,7 +91,7 @@
     html,body{margin:0}
     /* THE VIEWPORT LOCK, for EVERY theme. LCARS has had `height:100dvh;overflow:hidden` since the
        fit-to-window work; the base themes kept `min-height:100vh`, which is the opposite
-       instruction — grow to at least the viewport, and past it without limit. Measured by cso-w5:
+       instruction — grow to at least the viewport, and past it without limit. Measured by worker-5:
        CRT ran 2482px past the fold at 1180 and 4259px at 390, more than five viewports tall, while
        LCARS reported 0px everywhere. The operator's instruction was about the WINDOW, not about one
        skin, so the shell is locked here rather than under a theme selector.
@@ -106,11 +100,17 @@
        specific and still wins, so LCARS is untouched. */
     body{background:var(--ground);color:var(--text-primary);font-family:'IBM Plex Mono',ui-monospace,Menlo,monospace;font-size:14px;line-height:1.5;height:100vh;height:100dvh;overflow:hidden;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
     h1,h2,h3{margin:0}
+    .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+    .ship button.call{padding:0;border:none;background:none;text-align:left;line-height:inherit}
+    .ship button.call:hover{text-decoration:underline}
+    .ship:has(button.call:focus-visible){outline:2px solid var(--focus-ring);outline-offset:2px}
     .tnum{font-variant-numeric:tabular-nums}
     button{font-family:inherit;cursor:pointer}
     /* P0.1 (7): a disabled control must LOOK disabled (VERIFY/DOCK read live while inert). */
     button:disabled,button[disabled]{opacity:.45;cursor:not-allowed}
     :focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+    [data-theme="lcars"] .cmdbar :focus-visible,
+    [data-theme="lcars"] #lcars-rail .lc-pill:focus-visible{outline:2px solid var(--on-accent);outline-offset:2px;box-shadow:0 0 0 2px var(--text-primary)}
     /* CRT scanline + vignette — scoped to the crt theme only (the validated look). */
     [data-theme="crt"] body::before{content:"";position:fixed;inset:0;z-index:9999;pointer-events:none;
       background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0 2px,rgba(0,20,8,.14) 2px 3px),radial-gradient(120% 90% at 50% 40%,rgba(0,0,0,0) 55%,rgba(0,0,0,.5) 100%);mix-blend-mode:multiply}
@@ -180,7 +180,7 @@
     /* P2.1 sweep pills: theme cycle · ⚑ N INBOX (alt style) · ● fleet ONLINE (state classes) */
     .pill-btn{line-height:1.2;text-decoration:none;white-space:nowrap}
     /* LIVE-link pill: FIXED width so it never reflows as the "updated Ns ago" seconds tick /
-       LIVE↔STALE flips (operator 2026-09-09). Reserve the badge (the varying part) to the widest
+       changes between LIVE and STALE (operator 2026-09-09). Reserve the badge (the varying part) to the widest
        state text — LCARS uppercase "STALE · UPDATED 120S AGO" (measured 189px across all 5 themes),
        + a small buffer. The pill is then a constant ~230px in every theme. The badge is hidden in
        the compact cmdbar tier (.cmdbar #badge{display:none}), so a hidden badge's min-width is inert. */
@@ -816,7 +816,7 @@
       color-scheme:dark;
       --ground:#000; --surface:#141019; --surface-raised:#1c1b22; --surface-inset:#000;
       --edge:#241f2b; --edge-bright:#FF9966; --edge-selected:#FFCC66;
-      --text-primary:#F2E6D8; --text-secondary:#C89B7B; --text-tertiary:#C89B7B; --text-ghost:#7A6B5C;
+      --text-primary:#F2E6D8; --text-secondary:#C89B7B; --text-tertiary:#C89B7B; --text-ghost:#A28B76;
       --accent:#FF9966; --on-accent:#000;
       --ok:#99CCFF; --warn:#FFCC66; --crit:#CC6666; --offline:#5A5A6E;
       --ok-soft:#12202e; --warn-soft:#2a2410; --crit-soft:#2a1414; --focus-ring:#99CCFF;
@@ -1060,7 +1060,7 @@
     .welcome-h .hl{color:var(--accent)}
     .wall-empty .lede{margin:0;font-size:13.5px;color:var(--text-secondary);line-height:1.6;max-width:64ch;overflow-wrap:anywhere}
     /* the registration strip: three numbered steps side by side at desktop, stacked on narrow */
-    /* step 01 (the command) takes a FULL row so `bin/nostromo-dock.sh mint` is never squeezed behind a
+    /* step 01 (the command) takes a FULL row so `POST /pairing/keys` is never squeezed behind a
        scroller at laptop widths (review-measured: 3 equal columns hid 25–88px of it at 901–1540px);
        02 / 03 pair beneath it */
     .wall-empty .steps{list-style:none;margin:4px 0 0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
@@ -1902,7 +1902,8 @@
     </div>
   </header>
 
-  <main class="workspace">
+  <main class="workspace" aria-labelledby="console-title">
+    <h1 id="console-title" class="sr-only">NOSTROMO Fleet Console</h1>
     <!-- ============ LEFT: FLEET WALL + DRILL-IN (both always visible) ============ -->
     <section class="col">
       <!-- The Fleet Wall was the ONE region that never took the panel idiom: a bare .section-head
@@ -1921,7 +1922,7 @@
            panel heads, so out here the toggle rendered as an unstyled 26px stub. It now gets the
            same chevron as every other panel without a new rule. -->
       <div class="panel" id="fleetview">
-        <div class="panel-h"><span class="htitle">▦ Fleet Wall</span><span class="hmeta"><span class="count" id="wallcount"></span></span><button class="hcollapse" type="button" id="shipcards-toggle" data-collapse="shipcards" aria-expanded="true" aria-controls="shipcards" title="Hide the ship cards" aria-label="Hide the ship cards"></button></div>
+        <div class="panel-h"><h2 class="htitle">▦ Fleet Wall</h2><span class="hmeta"><span class="count" id="wallcount"></span></span><button class="hcollapse" type="button" id="shipcards-toggle" data-collapse="shipcards" aria-expanded="true" aria-controls="shipcards" title="Hide the ship cards" aria-label="Hide the ship cards"></button></div>
         <!-- the cards live in their own region so they can be hidden without taking the band
              (and its count) with them — hiding the band too would remove the only affordance
              for getting them back -->
@@ -1937,7 +1938,7 @@
                pushed the name pill ~16px in and broke the mockup's flush-left inset, which starts
                its band with the pill. Moving it costs no signal — it is the same dot, at the end,
                beside the freshness stamp that already reads the link. -->
-          <span class="htitle" id="drilltitle">—</span><span class="hlabel">Drill-in</span>
+          <h2 class="htitle" id="drilltitle">—</h2><span class="hlabel">Drill-in</span>
           <span class="hmeta" id="drillsub"></span>
           <span class="dot ok" id="drilldot" title="Ship health"></span>
           <!-- Expand this ONE ship's bridge to fill the app window. Top-right of the ship-bridge
@@ -1960,7 +1961,7 @@
     </section>
 
     <!-- ============ RIGHT: FLEET INBOX + DOCK + ROSTER ============ -->
-    <aside class="col" id="rightcol">
+    <aside class="col" id="rightcol" aria-label="Fleet inbox, docking and fleet link">
       <!-- OPERATOR 2026-09-07: "i think the right hand side panel needs to be resizable". The
            workspace is a GRID, so this drags the TRACK (--col-w) — a CSS `resize:` on a grid child
            would resize the child inside a track that never moves. The handle is absolutely
@@ -1976,7 +1977,7 @@
            moves INTO the head, which is where the mockup's `.inbox-head` puts it. -->
       <div class="panel" id="questionsview">
         <div class="panel-h">
-          <span class="htitle">⚑ Fleet inbox</span><span class="hmeta"><span class="count" id="qbadge"></span></span>
+          <h2 class="htitle">⚑ Fleet inbox</h2><span class="hmeta"><span class="count" id="qbadge" role="status" aria-live="polite" aria-atomic="true"></span></span>
           <!-- P2.1: ANSWER ALL submits every open card's selected option in one go — the same
                second-press CONFIRM rule as a single high / GO-bearing answer; hidden at 0. -->
           <button class="answerall" id="answerall" type="button" hidden>Answer all ▸</button>
@@ -1991,7 +1992,7 @@
       <!-- P2 registration: labelled fields with real helper text, VERIFY → DOCK as visible progress
            (code · verify · dock), inline errors on the field, a live status line. -->
       <div class="panel dock" id="dockview">
-        <div class="panel-h"><span class="htitle">⚓ Dock a ship</span><span class="hmeta"><ol class="dockprog" id="dockprog" aria-label="Docking progress"><li data-step="code" class="on">code</li><li data-step="verify">verify</li><li data-step="dock">dock</li></ol></span><button class="hcollapse" type="button" data-collapse="dock" aria-expanded="true" aria-controls="dockbody" title="Collapse this panel" aria-label="Collapse the Dock a ship panel"></button></div>
+        <div class="panel-h"><h2 class="htitle">⚓ Dock a ship</h2><span class="hmeta"><ol class="dockprog" id="dockprog" aria-label="Docking progress"><li data-step="code" class="on">code</li><li data-step="verify">verify</li><li data-step="dock">dock</li></ol></span><button class="hcollapse" type="button" data-collapse="dock" aria-expanded="true" aria-controls="dockbody" title="Collapse this panel" aria-label="Collapse the Dock a ship panel"></button></div>
         <div class="panel-b" id="dockbody">
           <form class="dock" id="dockform" novalidate>
             <!-- the two IDENTITY fields side-by-side (operator 2026-09-07): docking code + nickname
@@ -2000,7 +2001,7 @@
               <label class="field" for="dockcode">
                 <span class="fl">Docking code</span>
                 <input name="code" id="dockcode" placeholder="nk1…" autocomplete="off" spellcheck="false" required aria-describedby="dockcode-help" />
-                <span class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>bin/nostromo-dock.sh mint</code> on the ship.</span>
+                <span class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>POST /pairing/keys</code> on the ship.</span>
               </label>
               <label class="field" for="docknick">
                 <span class="fl">Nickname <span class="opt">optional</span></span>
@@ -2023,7 +2024,7 @@
       </div>
 
       <div class="panel roster" id="rosterview">
-        <div class="panel-h"><span class="htitle">▚ Fleet link</span><span class="hmeta">roster · bus</span><button class="hcollapse" type="button" data-collapse="link" aria-expanded="true" aria-controls="rosterlist buslog" title="Collapse this panel" aria-label="Collapse the Fleet link panel"></button></div>
+        <div class="panel-h"><h2 class="htitle">▚ Fleet link</h2><span class="hmeta">roster · bus</span><button class="hcollapse" type="button" data-collapse="link" aria-expanded="true" aria-controls="rosterlist buslog" title="Collapse this panel" aria-label="Collapse the Fleet link panel"></button></div>
         <ul id="rosterlist"></ul>
         <div class="buslog" id="buslog"></div>
       </div>

@@ -1,3 +1,5 @@
+> **Historical instructions.** This document describes the original environment. For the isolated example, use the [current README](README.md) and [security notes](SECURITY.md).
+
 # RUNSHEET — bring up a parallel NOSTROMO instance on a shared host
 
 This is the step-by-step to stand up a **second, independent NOSTROMO stack** on a

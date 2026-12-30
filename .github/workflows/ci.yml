@@ -1,0 +1,39 @@
+name: NOSTROMO review checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify fleet viewer and accessibility contracts
+        run: A11Y_STRICT=1 node --test flagbridge/viewer/test/*.test.mjs
+      - name: Verify the observer and isolated example
+        run: |
+          cargo +stable test --locked --manifest-path backend/Cargo.toml
+          cargo +stable test --locked --manifest-path examples/observer/Cargo.toml
+  services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Compile all targets of each service and shared library
+        run: |
+          for crate in backend broker bridge flagbridge console-auth nostromo-headless nostromo-wire nostromo-slack
+          do
+            cargo +stable check --locked --manifest-path "$crate/Cargo.toml" --all-targets || exit 1
+          done

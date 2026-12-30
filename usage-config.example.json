@@ -1,0 +1,10 @@
+{
+  "_note": "Example only. NOSTROMO_USAGE_AUTOSWAP changes the default. In this edition the live broker and the isolated account subsystem both require explicit opt-in.",
+  "enabled": false,
+  "autoswap": null,
+  "autoswap_default": false,
+  "swap_cooldown_secs": 900,
+  "prefer_last_emails": [],
+  "labels": {},
+  "extra_credential_paths": []
+}

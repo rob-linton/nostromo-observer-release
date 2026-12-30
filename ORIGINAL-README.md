@@ -1,3 +1,5 @@
+> **Historical instructions.** This document describes the original environment. For the isolated example, use the [current README](README.md) and [security notes](SECURITY.md).
+
 # NOSTROMO — observer + orchestrator for parallel Claude Code sessions
 
 A local toolkit for **running and watching many Claude Code CLI sessions in

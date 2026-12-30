@@ -1,3 +1,5 @@
+> **Historical instructions.** This document describes the original environment. For the isolated example, use the [current README](README.md) and [security notes](SECURITY.md).
+
 # NOSTROMO Flag Bridge — deploy runbook (reviewnode)
 
 Operator runbook to stand up, redeploy and verify the Flag Bridge console (and the

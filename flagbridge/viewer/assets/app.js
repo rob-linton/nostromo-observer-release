@@ -139,7 +139,7 @@ function saveSettings() {
     /* private mode / quota */
   }
 }
-const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'graphite · orange' };
+const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'Graphite · orange' };
 function applySettings() {
   const c = settings.console;
   // LCARS is the default (operator order 2026-09-06); an unknown persisted value falls back to it.
@@ -416,7 +416,7 @@ function shipCardHtml(s) {
   // text sits in a .fmeta span (min-width:0 + overflow-wrap) so a long login@host wraps in-card.
   return (
     `<div class="stripe" aria-hidden="true"></div>` +
-    `<div class="top"><span class="call" title="${esc(displayName(s))}">${call}</span>${tag}` +
+    `<div class="top"><button type="button" class="call" aria-pressed="${s.instance_id === selectedShip}" title="${esc(displayName(s))}">${call}</button>${tag}` +
     `<span class="xo">XO ${esc(s.xo || '—')}</span>${qBadge}` +
     `<button class="tilemode" type="button" data-tilemode aria-pressed="${tileMode === 'crew' ? 'true' : 'false'}" title="${tileMode === 'crew' ? 'Show the XO only' : "Tile this ship's terms"}" aria-label="${tileMode === 'crew' ? 'Show the XO only' : "Tile this ship's terms"}">▤</button></div>` +
     `<div class="mission" title="${esc(missionPlain)}">${esc(missionPlain)}</div>` +
@@ -452,11 +452,8 @@ function shipCardHash(s) {
     silenceKey(s)]);
 }
 
-// The REAL ship-side docking-code command (ux-spec §4.1 — never invented): DEPLOY.md:274-275
-// + ARCHITECTURE.md:114-115 name `bin/nostromo-dock.sh mint` (usage at bin/nostromo-dock.sh:5),
-// the shell fallback for the XO window's DOCKING panel; both hit the broker mint
-// `POST /pairing/keys` → `pairing_mint` (broker/src/routes.rs:406) → nostromo_wire::encode.
-const DOCK_CMD = 'bin/nostromo-dock.sh mint';
+// Pairing codes are minted by the ship's broker. This is an API reference.
+const DOCK_CMD = 'POST /pairing/keys';
 
 // P2 (operator order 2026-09-06): the 0-ships hero is the console's WELCOME — designed to the #333
 // login welcome (gold stripe, elbow radius, display-face heading, purpose line) with a three-step
@@ -469,8 +466,8 @@ function wallEmptyHtml() {
     `<p class="lede">The Flag Bridge shows every NOSTROMO ship that docks here — its XO, crew, mission progress and the questions it needs answered. Register your first ship in three steps.</p>` +
     `<ol class="steps reg">` +
     `<li class="step"><span class="n">01</span><div class="sbody"><span class="st">Mint a docking code on the ship</span>` +
-    `<div class="cmdblock"><code class="cmd" id="dockcmd" data-scroll="x">${esc(DOCK_CMD)}</code><button class="copy" id="copycmd" type="button" aria-label="Copy the docking command">Copy</button></div>` +
-    `<span class="sd">Run it in the ship's repo — or use the XO window's DOCKING panel. Either prints a one-time code that identifies the ship and how to reach it.</span></div></li>` +
+    `<div class="cmdblock"><code class="cmd" id="dockcmd" data-scroll="x">${esc(DOCK_CMD)}</code><button class="copy" id="copycmd" type="button" aria-label="Copy the broker API route">Copy</button></div>` +
+    `<span class="sd">Use the ship’s DOCKING panel or request a code from its authenticated broker API. Treat the code as a secret.</span></div></li>` +
     `<li class="step"><span class="n">02</span><div class="sbody"><span class="st">Paste it into DOCK A SHIP → VERIFY</span>` +
     `<span class="sd">The console decodes the code and shows the ship's endpoint and access scope before anything connects.</span></div></li>` +
     `<li class="step"><span class="n">03</span><div class="sbody"><span class="st">DOCK — the ship appears here</span>` +
@@ -601,20 +598,28 @@ function renderFleet(data) {
       const hash = shipCardHash(s);
       let rec = wallEls.get(id);
       if (!rec) {
-        const el = document.createElement('button');
+        // The ship selector, tile mode and plan toggle are separate native buttons.
+        const el = document.createElement('div');
         el.className = 'ship';
         el.dataset.ship = id;
-        el.type = 'button';
-        el.addEventListener('click', () => { railView = id; selectShip(id); });
+        el.addEventListener('click', (ev) => {
+          if (ev.target.closest('button:not(.call), a, input, select, textarea')) return;
+          railView = id;
+          selectShip(id);
+        });
         rec = { hash: '', el };
         wallEls.set(id, rec);
       }
       if (rec.hash !== hash) {
+        const focused = rec.el.contains(document.activeElement)
+          ? ['button.call', '[data-tilemode]', '[data-shipplan-x]'].find((selector) => document.activeElement.matches(selector))
+          : null;
         rec.el.innerHTML = shipCardHtml(s);
+        if (focused) rec.el.querySelector(focused)?.focus({ preventScroll: true });
         rec.hash = hash;
       }
       rec.el.className = `ship ${cardStateOf(s)}${s.identified ? '' : ' unid'}${id === selectedShip ? ' sel' : ''}`;
-      rec.el.setAttribute('aria-pressed', id === selectedShip ? 'true' : 'false');
+      rec.el.querySelector('button.call').setAttribute('aria-pressed', id === selectedShip ? 'true' : 'false');
       desired.push(rec.el);
     }
   }
@@ -940,7 +945,7 @@ async function selectShip(id) {
   for (const c of document.querySelectorAll('#wall .ship')) {
     const on = c.dataset.ship === id;
     c.classList.toggle('sel', on);
-    c.setAttribute('aria-pressed', on ? 'true' : 'false');
+    c.querySelector('button.call').setAttribute('aria-pressed', on ? 'true' : 'false');
   }
   if (changed) {
     document.getElementById('drilltitle').textContent = '…';
@@ -2447,7 +2452,8 @@ function renderQuestions(data) {
   // the same "confident number we cannot stand behind" this whole change is about.
   const openCount = typeof data.open_badge === 'number' ? data.open_badge : r.openBadge;
   const badgeText = badgeKnown ? `· ${openCount} open` : `· at least ${openCount} open · ${unreadable || '?'} ship(s) unreadable`;
-  document.getElementById('qbadge').textContent = badgeText;
+  const qbadge = document.getElementById('qbadge');
+  if (qbadge.textContent !== badgeText) qbadge.textContent = badgeText;
   // P0.1 (8) attention-first on narrow: with open questions — or with an inbox we cannot read —
   // the Inbox precedes the wall.
   document.body.classList.toggle('has-questions', openCount > 0 || !badgeKnown);
@@ -2614,7 +2620,7 @@ function buildQmore(cards) {
 function buildSettingsPanel() {
   const c = settings.console;
   const el = document.getElementById('settingsbody');
-  const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'graphite · orange' };
+  const THEME_LABELS = { lcars: 'LCARS · Star Trek (default)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'Graphite · orange' };
   const themeOpts = THEMES.map((t) => `<option value="${t}"${t === c.theme ? ' selected' : ''}>${THEME_LABELS[t] || t}</option>`).join('');
   el.innerHTML =
     `<div class="row"><label for="setTheme">Theme</label><select id="setTheme">${themeOpts}</select></div>` +
@@ -2901,7 +2907,7 @@ const RAIL_ORDER = ['fleetview', 'questionsview', 'drillview', 'dockview'];
 // restart the pill transitions twice a second for a number that usually has not moved.
 // ============ THE WALL ENDS ON A CARD BOUNDARY ============
 // The XO opened the deployed console against the mockup and found RIPLEY and LAMBERT sliced
-// horizontally through the DoD row. The page fits the viewport — cso-w5's gate measures 0px
+// horizontally through the DoD row. The page fits the viewport — worker-5's gate measures 0px
 // document overflow at every LCARS width and is right — but it fits by giving the wall a fixed
 // slice, and a percentage cap lands wherever it lands. Where it landed was through a card.
 //
@@ -3152,7 +3158,7 @@ function ansiRenderTail(raw, n) {
   }).join('')).join('\n');
 }
 // ============ PTY panes render through XTERM, not a cursor-blind <pre> (the REAL storm fix) ============
-// ROOT CAUSE (byte-grounded, cso-w6 capture 2026-09-07 — DIRECTIVE #2): the XO/controller pane is a
+// ROOT CAUSE (byte-grounded, worker-6 capture 2026-09-07 — DIRECTIVE #2): the XO/controller pane is a
 // FULLSCREEN-TUI pty whose spinner + status line redraw IN PLACE via cursor-up / carriage-return
 // (1746 sync frames, 657 "thinking" reprints, 3494 cursor-ups, 240 OSC title-sets in ~10 s). A
 // `<pre>` fed by stripAnsi/ansiRenderTail is CURSOR-BLIND — it drops the cursor moves and APPENDS
@@ -3481,12 +3487,12 @@ let consoleAcctOpen = false; // the ACCOUNTS drawer's open state (persists acros
 // new seam. The model display→arg map MIRRORS the fleet's canonical one (term _knownModelIds /
 // broker model_relay): `/model claude-opus-4-8` is live-confirmed (headless_worker.dart). A
 // bare-family `/model` arg (opus/…) is always valid too. EFFORT: every pane (XO + crew) gets its
-// effort from the LAUNCH flag `--effort <level>` (repo-root .env OBSERVER_TERM_EFFORT, default
+// effort from the LAUNCH flag `--effort <level>` (OBSERVER_TERM_EFFORT, default
 // xhigh), NOT from an injected slash-command; the old session-only effort mode is no longer
 // offered (operator directive). So xhigh is listed FIRST, marked as the fleet default; picking a
 // level here still sends a live `/effort <level>` change to the shown XO — and, because the XO is an
 // interactive session, claude also saves that level as the login's default in settings.json. "fleet
-// default" is the harness default; a ship whose .env sets OBSERVER_TERM_EFFORT runs at that instead.
+// default" is the harness default; a ship that sets OBSERVER_TERM_EFFORT runs at that instead.
 // The <select> opens on
 // the disabled "EFFORT" placeholder (nothing pre-selected or auto-sent): list order is display-only.
 const CONSOLE_MODEL_CHOICES = [
@@ -3581,7 +3587,7 @@ function consoleHomeHtml(ranked, z) {
     // plan.summary stays live and the EXPANDED set preserves an open expander across the refresh.
     `<div class="chome-planwrap" id="chomeplan">${shipPlanBandHtml(s, { variant: 'console' })}</div>` +
     `<div class="szoom chome-stage" data-ship="${esc(z.ship)}" data-pane="${esc(z.pane)}" data-headless="${z.headless ? 1 : 0}"${isPty ? ' data-pty="1"' : ''} data-xo="1">` +
-      `<div class="chome-ttitle"><span class="k">XO · ${esc(z.shipLabel)}${z.label ? ' · ' + esc(z.label) : ''}</span><span class="sub" id="chomesub">interactive — toggle ⌨ CAPTURE → XO below to type into the live XO</span><span class="live" id="chomelive"></span></div>` +
+      `<div class="chome-ttitle"><span class="k">XO · ${esc(z.shipLabel)}${z.label ? ' · ' + esc(z.label) : ''}</span><span class="sub" id="chomesub">interactive — toggle CAPTURE → XO below to type into the live XO</span><span class="live" id="chomelive"></span></div>` +
       termEl +
       `<div class="szoom-ctl chome-ctl" id="chomectl"></div>` +
     `</div>`
@@ -3783,7 +3789,7 @@ async function buildConsolePassthrough(el, z, termEl) {
   el.className = 'szoom-ctl chome-ctl';
   el.innerHTML =
     // The sticky CAPTURE → XO toggle — the single reliable keystroke path (replaces click-to-focus).
-    `<button id="chomecapture" type="button" class="chome-capture" aria-pressed="false" title="Capture keystrokes and send them straight to the XO">⌨ CAPTURE → XO</button>` +
+    `<button id="chomecapture" type="button" class="chome-capture" aria-pressed="false" title="Capture keystrokes and send them straight to the XO">CAPTURE → XO</button>` +
     `<span id="chomehint" class="chome-hint"></span>` +
     `<select id="chomemodel" class="chome-sel" aria-label="change the XO model" title="change the XO's model (/model)">${modelOpts}</select>` +
     `<select id="chomeeffort" class="chome-sel" aria-label="change the XO effort" title="change the XO's effort (/effort)">${effortOpts}</select>` +
@@ -3819,7 +3825,7 @@ async function buildConsolePassthrough(el, z, termEl) {
   function refreshHint() {
     recover.hidden = true;
     if (capturing) { hint.textContent = '▸ CAPTURING → XO'; hint.classList.remove('muted'); }
-    else { hint.textContent = '▸ read-only — click ⌨ CAPTURE → XO to type (scroll / select / copy work)'; hint.classList.add('muted'); }
+    else { hint.textContent = '▸ read-only — click CAPTURE → XO to type (scroll / select / copy work)'; hint.classList.add('muted'); }
   }
   function arm() { armedOnce = true; setNote('typing → XO'); refreshHint(); }
   // A refusal presents a VISIBLE recovery, not a dead-end corner note. xo-confirm-required →
@@ -3840,7 +3846,7 @@ async function buildConsolePassthrough(el, z, termEl) {
     if (typingEnabled()) return true;
     if (armedOnce === 'declined') { refreshHint(); return false; } // stay muted until a fresh click re-prompts
     if (window.confirm(`Type into the XO of ${z.shipLabel}?\n\nKeystrokes on this terminal go straight to the XO's live session until you leave the console home.`)) { arm(); return true; }
-    armedOnce = 'declined'; setNote('XO typing cancelled — toggle ⌨ CAPTURE → XO to enable', true); refreshHint(); return false;
+    armedOnce = 'declined'; setNote('XO typing cancelled — toggle CAPTURE → XO to enable', true); refreshHint(); return false;
   }
   async function send(text, pressEnter) {
     if (!ensureConfirm()) return;
@@ -3927,7 +3933,7 @@ async function buildConsolePassthrough(el, z, termEl) {
     if (captureBtn) {
       captureBtn.classList.toggle('on', capturing);
       captureBtn.setAttribute('aria-pressed', capturing ? 'true' : 'false');
-      captureBtn.textContent = capturing ? '⌨ CAPTURING → XO ●' : '⌨ CAPTURE → XO';
+      captureBtn.textContent = capturing ? 'CAPTURING → XO ●' : 'CAPTURE → XO';
       captureBtn.title = capturing ? 'Keystrokes are going to the XO — click to stop capturing' : 'Capture keystrokes and send them straight to the XO';
     }
     refreshHint();
