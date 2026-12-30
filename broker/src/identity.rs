@@ -1,12 +1,6 @@
-//! Machine identity for the Flag Bridge (MASTER_PLAN H1 / S2.1, spec §9.6.1).
-//!
-//! `GET /identity` lets a console tell one ship from another: a stable
-//! `instance_id` (UUIDv5 of the host's machine-id ‖ login, so a cloned mirror
-//! that regenerates its machine-id self-heals to a fresh id), the `login`
-//! (getpwuid — matches `id -un`), the `hostname` (gethostname — matches
-//! `$(hostname)`), the fleet-unique `callsign`, and the broker `version` stamped
-//! with the git SHA at build time. Display words (XO/Crew) are the console's job,
-//! so there is deliberately **no** `role_display` field here.
+//! The review broker reports a synthetic host and login. Each process has
+//! its own ID, shared across the identity and health endpoints for its lifetime.
+//! A configured callsign remains visible to the authenticated console.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,59 +8,18 @@ use std::path::Path;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-/// The host machine-id (`/etc/machine-id`, then the dbus copy), falling back to
-/// the hostname so `instance_id` is still stable per host if neither exists.
+/// Avoid reading host identifiers or user account records in the review build.
 pub fn machine_id() -> String {
-    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_IDENTITY").as_deref() == Ok("1")) { return "review-machine".into(); }
-    for p in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(s) = std::fs::read_to_string(p) {
-            let t = s.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
-    }
-    hostname()
+    static ID: OnceLock<Uuid> = OnceLock::new();
+    ID.get_or_init(Uuid::now_v7).to_string()
 }
 
-/// The current login name via `getpwuid(getuid())` (matches `id -un`), falling
-/// back to `$USER` / `$LOGNAME`.
 pub fn login() -> String {
-    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_IDENTITY").as_deref() == Ok("1")) { return "reviewer".into(); }
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() {
-            let name = (*pw).pw_name;
-            if !name.is_null() {
-                if let Ok(s) = std::ffi::CStr::from_ptr(name).to_str() {
-                    if !s.is_empty() {
-                        return s.to_string();
-                    }
-                }
-            }
-        }
-    }
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_default()
+    "reviewer".to_string()
 }
 
-/// The host name via `gethostname(2)` (matches `$(hostname)`), falling back to
-/// `$HOSTNAME`.
 pub fn hostname() -> String {
-    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_IDENTITY").as_deref() == Ok("1")) { return "review-host".into(); }
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if rc == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        if let Ok(s) = std::str::from_utf8(&buf[..end]) {
-            let s = s.trim();
-            if !s.is_empty() {
-                return s.to_string();
-            }
-        }
-    }
-    std::env::var("HOSTNAME").unwrap_or_default()
+    "localhost".to_string()
 }
 
 /// Fleet-unique callsign from `NOSTROMO_CALLSIGN` (required for `ask_operator` and
@@ -85,7 +38,7 @@ pub fn session_index() -> Option<u32> {
         .and_then(|s| s.trim().parse::<u32>().ok())
 }
 
-/// `instance_id` = UUIDv5(machine-id ‖ login), re-derived on every start.
+/// `instance_id` = UUIDv5 of the process-local ID and the synthetic login.
 pub fn instance_id() -> Uuid {
     let name = format!("{}\u{0}{}", machine_id(), login());
     Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
@@ -96,7 +49,7 @@ pub fn version() -> String {
     format!("{}+{}", env!("CARGO_PKG_VERSION"), env!("BROKER_GIT_SHA"))
 }
 
-/// The static (host-fact) half of the identity document — no `AppState` needed,
+/// The process-local half of the identity document — no `AppState` needed,
 /// so it is directly unit-testable. The route handler merges the live fields
 /// (XO pane state, slot counts, `now_ms`).
 pub fn machine_facts_json() -> Value {
@@ -115,7 +68,7 @@ pub fn machine_facts_json() -> Value {
 
 /// The console TLS identity (H2 / S2.2): the **pin material** derived from a P-256
 /// self-signed cert. The cert + private key themselves are **persisted to disk** at
-/// `~/.nostromo-review-term/console-identity.{key,crt}` (key 0600), because the party that
+/// `~/.observer-term-review/console-identity.{key,crt}` (key 0600), because the party that
 /// serves TLS is the **bridge**, which loads those files directly
 /// (`bridge/src/main.rs` → `RustlsConfig::from_pem_file(console-identity.{crt,key})`,
 /// S4.2/H9) — the broker never binds TLS. So this struct carries only the SPKI hash,
@@ -247,11 +200,11 @@ mod tests {
         let a = machine_facts_json();
         // Schema pin.
         assert_eq!(a["schema"], json!("nostromo.identity/1"));
-        // login matches the helper (and, on a real box, `id -un`).
-        assert_eq!(a["login"], json!(login()));
-        assert_eq!(a["hostname"], json!(hostname()));
+        // Never expose the OS account name or hostname.
+        assert_eq!(a["login"], json!("reviewer"));
+        assert_eq!(a["hostname"], json!("localhost"));
         // instance_id is a valid UUID and deterministic across calls (stable
-        // across restarts on the same host+login).
+        // for this process only).
         let id = a["instance_id"].as_str().expect("instance_id string");
         assert!(Uuid::parse_str(id).is_ok(), "instance_id must be a UUID");
         assert_eq!(machine_facts_json()["instance_id"], a["instance_id"], "instance_id stable");

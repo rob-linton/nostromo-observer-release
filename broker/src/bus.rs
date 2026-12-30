@@ -467,7 +467,7 @@ fn schedule_enter_flush(state: &AppState, pane: &Arc<PaneState>) {
 /// (raw-HTTP `/panes/:id/input` only). The fire-time guard re-check must honour
 /// it: without it a controller target always fails the role guard here, so the
 /// text lands but its Enter is silently dropped while the audit row still says
-/// `submitted:true` (adversary panel wf_a9db463b-67b C0, 2026-09-24: the outside
+/// `submitted:true` (adversary panel review C0, 2026-09-24: the outside
 /// guard's `/tick` resume of a usage-limit-stopped controller started no turn).
 pub fn schedule_submit_enter(
     state: &AppState,
@@ -609,7 +609,7 @@ async fn audit_deliver(state: &AppState, pane: &Arc<PaneState>, env: &BusEnvelop
 
 // ----- durable jsonl ------------------------------------------------------
 
-/// `~/.nostromo-review-term/bus-YYYY-MM-DD.jsonl`, one event per line, daily rollover.
+/// `~/.observer-term-review/bus-YYYY-MM-DD.jsonl`, one event per line, daily rollover.
 /// Created under the global `umask(0o077)` so the file is mode 0600 like the
 /// other broker state files.
 struct BusLog {
@@ -1004,7 +1004,7 @@ mod tests {
         );
     }
 
-    // Adversary panel wf_a9db463b-67b C0 (2026-09-24): the outside guard resumes a
+    // Adversary panel review C0 (2026-09-24): the outside guard resumes a
     // usage-limit-stopped CONTROLLER over raw HTTP with allow_controller:true +
     // submit:true. The fire-time re-check used to hard-code allow_controller=false,
     // so the controller's Enter was always dropped and no turn started.

@@ -8,7 +8,7 @@ void main() {
   test('prose merely mentioning the phrase does not fire', () {
     expect(isFatalContextError('the doc says a prompt is too long when it overflows'), isFalse);
   });
-  test('the 09-24 outage line (a revoked login) does not fire (panele159:K2)', () {
+  test('a revoked login does not trigger a context warning', () {
     const line = 'Prompt is too long · automatic compaction failed: Please run /login · '
         'API Error: 401 OAuth access token has been revoked';
     expect(isFatalContextError(line), isFalse);

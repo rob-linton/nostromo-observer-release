@@ -18,7 +18,7 @@ enum Role { worker, controller }
 
 /// FROZEN wire value for a role (§9.3 chain-of-command). Every hop keys on the
 /// byte strings `controller`/`worker` — serde, `?role=`, `role_filter`,
-/// `allow_controller`, `OBSERVER_TERM_SPAWN_ROLE`, `layouts.json`, audit/bus
+/// `allow_controller`, `OBSERVER_REVIEW_SPAWN_ROLE`, `layouts.json`, audit/bus
 /// JSONL, the register body. NEVER change these strings; `role_wire_test.dart`
 /// is the tripwire that pins them.
 String roleWire(Role role) => role == Role.worker ? 'worker' : 'controller';
@@ -27,7 +27,7 @@ String roleWire(Role role) => role == Role.worker ? 'worker' : 'controller';
 /// Anything that is not the exact byte string `controller` — including the
 /// DISPLAY words `XO` / `CREW` — is a worker, matching every read site's
 /// historical default. Like [roleWire], this is the ONLY place the term turns a
-/// wire string back into a role: the spawn env (`OBSERVER_TERM_SPAWN_ROLE`), the
+/// wire string back into a role: the spawn env (`OBSERVER_REVIEW_SPAWN_ROLE`), the
 /// roster frames and the dock-icon arg all go through this pair, so
 /// `role_wire_test.dart` pins them all at once.
 Role roleFromWire(String? wire) =>
@@ -562,15 +562,6 @@ class BrokerClient {
                 .toList(),
           ));
           break;
-        case 'usage_feed':
-          _inbound.add(UsageFeedCmd(
-            ((msg['accounts'] as List?) ?? const [])
-                .whereType<Map<String, dynamic>>()
-                .map(AccountUsage.fromJson)
-                .toList(),
-            (msg['autoswap'] as bool?) ?? false,
-          ));
-          break;
         case 'spawn':
           _inbound.add(SpawnWorkerCmd(
             (msg['role'] as String?) ?? roleWire(Role.worker),
@@ -614,7 +605,7 @@ class BrokerClient {
       }
     } catch (e) {
       // ignore: avoid_print
-      print('[broker] ws decode error: $e raw=$data');
+      print('[broker] malformed websocket frame');
     }
   }
 
@@ -762,45 +753,6 @@ class BrokerClient {
   /// and drops it from this pane's undelivered queue.
   void sendBusAck(int id) {
     _trySendJson(jsonEncode({'type': 'bus_ack', 'id': id}), 'bus_ack');
-  }
-
-  /// Controller-only: toggle usage-failover auto-swap (broker ignores it from a
-  /// worker pane). The broker echoes the new state back via `UsageFeedCmd`.
-  void setAutoSwap(bool enabled) {
-    _trySendJson(
-      jsonEncode({'type': 'set_auto_swap', 'enabled': enabled}),
-      'set_auto_swap',
-    );
-  }
-
-  /// Controller-only: swap the active login to `targetKey`'s account now.
-  void swapAccount(String targetKey) {
-    _trySendJson(
-      jsonEncode({'type': 'swap_account', 'target_key': targetKey}),
-      'swap_account',
-    );
-  }
-
-  /// Controller-only: include/exclude an account from auto-swap target selection
-  /// (the per-account ENABLED/DISABLED toggle).
-  void setAccountAutoEnabled(String accountKey, bool enabled) {
-    _trySendJson(
-      jsonEncode({
-        'type': 'set_account_auto_enabled',
-        'account_key': accountKey,
-        'enabled': enabled,
-      }),
-      'set_account_auto_enabled',
-    );
-  }
-
-  /// Controller-only: forget an inactive account (the ACCOUNTS panel's REMOVE).
-  /// The broker refuses the active account and rebroadcasts the usage feed.
-  void removeAccount(String accountKey) {
-    _trySendJson(
-      jsonEncode({'type': 'remove_account', 'account_key': accountKey}),
-      'remove_account',
-    );
   }
 
   /// Reply to a `QueryGeometry` with this window's native geometry. `nativeGeom`

@@ -273,7 +273,7 @@ mod tests {
         let bogus = post(
             &http,
             &url,
-            Some("00000000-0000-0000-0000-000000000000"),
+            Some("00000000-0000-4000-8000-12b9377cbe7e"),
             tool_call(2, "read_bus", json!({})),
         )
         .await;

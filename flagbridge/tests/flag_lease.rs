@@ -1,4 +1,4 @@
-//! S8.4 (F4): the fleet lease is PUBLISHED on `#nostromo-bus` (§9.4.4 / T15) and read
+//! S8.4 (F4): the fleet lease is PUBLISHED on `#example-bus` (§9.4.4 / T15) and read
 //! back, so a second Flag Bridge on another host starts observe-only. A stateful fake
 //! Slack stores posted messages and serves them via conversations.history; one Flag
 //! Bridge acquires the lease, a second reads it back and sees the live peer.
@@ -18,7 +18,7 @@ use flagbridge::flagxo::{
 };
 use flagbridge::model::{Identity, PaneSummary, Summary};
 
-const BUS: &str = "C06D9A12EB";
+const BUS: &str = "CEXAMPLE1";
 
 struct Empty;
 impl FleetSource for Empty {
@@ -79,10 +79,10 @@ async fn spawn_stateful_slack() -> String {
 }
 
 fn bridge(base: &str, dir: &std::path::Path) -> FlagBridgeTools {
-    let slack = nostromo_slack::Slack::with_base(Some("xoxb-test".into()), base.to_string());
+    let slack = nostromo_slack::Slack::with_base(Some("fixture-token".into()), base.to_string());
     FlagBridgeTools::new(Arc::new(Empty), dir.into()).with_slack(FlagBridgeSlack {
         slack,
-        inform: "C07A463EA4".into(),
+        inform: "CEXAMPLE3".into(),
         bus: BUS.into(),
     })
 }
@@ -96,7 +96,7 @@ async fn fleet_lease_publishes_to_bus_and_a_second_bridge_reads_the_live_peer() 
     let beta = bridge(&base, dir_b.path());
     let now = 1_000_000i64;
 
-    // beta acquires the fleet lease → it lands on #nostromo-bus.
+    // beta acquires the fleet lease → it lands on #example-bus.
     let r = beta.acquire_lease("flag-beta", now).await;
     assert_eq!(r["acquired"], true);
     assert_eq!(r["delivered"], true, "lease published to the bus: {r}");

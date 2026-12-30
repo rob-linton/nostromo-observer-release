@@ -1,6 +1,6 @@
 /// The REAL [DockingApi] — talks to the broker's loopback pairing routes,
 /// ground-truthed against the LANDED S3.2b contract (broker/src/routes.rs
-/// `pairing_*` handlers + broker/src/pairing.rs on main @ 33420ba), NOT a
+/// `pairing_*` handlers + broker/src/pairing.rs), NOT a
 /// summary. Wired into main.dart at S3.5; the panel + state machine are
 /// unchanged from the fake path.
 ///
@@ -21,7 +21,7 @@
 ///     a stub for the ship side.
 ///
 /// Auth (H3 caller classes): mint/renew/control-window use the **term mint
-/// token** (`$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/mint.token`); list + revoke use the broker
+/// token** (`~/.observer-term-review/mint.token`); list + revoke use the broker
 /// bearer.
 library;
 
@@ -88,7 +88,7 @@ class BrokerDockingApi implements DockingApi {
   /// Broker base URL, e.g. `http://127.0.0.1:8912` (loopback only, §9.4.1).
   final String baseUrl;
 
-  /// `$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/mint.token` — the widen-route caller class (H3/H11).
+  /// `~/.observer-term-review/mint.token` — the widen-route caller class (H3/H11).
   final String mintToken;
 
   /// The broker bearer — the deny-route caller class (list + revoke).

@@ -128,7 +128,7 @@ impl ActivityLog {
     /// its status line + cycles a glyph many times a second via cursor-up + carriage-return),
     /// and sets the window title with OSC `ESC ] 0 ; ... BEL`. The plain `push_out` split
     /// (`split(['\n','\r'])` + a CSI-only strip) turned every redraw frame into a NEW feed
-    /// line and leaked the OSC title text ("0;... Example documentation website") — captured
+    /// line and leaked the OSC title text ("0;... Example workspace") — captured
     /// on the live controller (137 spinner reprints + 24 title-sets in one 25 s window ->
     /// 245 flood lines + 24 OSC leaks). This routes such panes through a small cursor-aware
     /// virtual screen so: (a) OSC/DCS are fully consumed and dropped; (b) an in-place redraw
@@ -785,32 +785,26 @@ mod tests {
         assert_eq!(tail[0]["text"], "l7");
         assert_eq!(tail[2]["text"], "l9");
     }
-    const CAP: &[u8] = include_bytes!("../tests/fixtures/controller_pty_capture.bin");
 
     #[test]
-    fn pty_derivation_collapses_the_spinner_and_strips_osc_over_a_synthetic_redraw() {
-        // NON-VACUITY: the fixture really is a live controller spinner storm with OSC title-sets.
-        let raw = String::from_utf8_lossy(CAP);
-        assert!(
-            raw.matches("thinking with xhigh effort").count() > 50,
-            "fixture must be a synthetic spinner storm"
-        );
-        assert!(
-            CAP.windows(4).filter(|w| *w == b"\x1b]0;").count() > 5,
-            "fixture must carry OSC title-sets"
-        );
-        assert!(
-            raw.contains("Example documentation website"),
-            "fixture must contain the leaking title text"
-        );
+    fn pty_derivation_collapses_the_spinner_and_strips_osc_titles() {
+        // Alternate spinner glyphs to defeat adjacent duplicate suppression. Every
+        // redraw replaces the current row and sends a fresh terminal-title control.
+        let frames = (0..128)
+            .map(|i| {
+                let glyph = ["-", "/", "|", "\\"][i % 4];
+                format!("\r\x1b[2K\x1b]0;Example workspace\x07{glyph} thinking with xhigh effort")
+            })
+            .collect::<String>();
+        let capture = frames.as_bytes();
 
-        // RED behaviour, proven on the real bytes: the plain derivation FLOODS + LEAKS OSC.
+        // Check that the old line splitter floods and leaks the title on these frames.
         let mut old = ActivityLog::default();
-        old.push_out("ctl", 1, CAP);
+        old.push_out("ctl", 1, capture);
         let old_lines = old.recent_activity(100_000);
         let old_osc = old_lines
             .iter()
-            .filter(|l| l["text"].as_str().unwrap_or("").contains("Example"))
+            .filter(|l| l["text"].as_str().unwrap_or("").contains("Example workspace"))
             .count();
         assert!(
             old_lines.len() > 100,
@@ -824,11 +818,11 @@ mod tests {
 
         // GREEN: the cursor-aware PTY derivation neither floods nor leaks.
         let mut new = ActivityLog::default();
-        new.push_out_pty("ctl", 1, CAP);
+        new.push_out_pty("ctl", 1, capture);
         let new_lines = new.recent_activity(100_000);
         let new_osc = new_lines
             .iter()
-            .filter(|l| l["text"].as_str().unwrap_or("").contains("Example"))
+            .filter(|l| l["text"].as_str().unwrap_or("").contains("Example workspace"))
             .count();
         let new_think = new_lines
             .iter()

@@ -1,0 +1,39 @@
+name: NOSTROMO review checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Use stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Format
+        run: cargo +stable fmt --check
+      - name: Lint
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo +stable test --locked
+      - name: Check the other Rust packages
+        working-directory: .
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          for crate in broker bridge flagbridge console-auth nostromo-headless nostromo-wire nostromo-slack
+          do
+            cargo +stable check --locked --manifest-path "$crate/Cargo.toml" --all-targets || exit 1
+          done
+      - name: Test the fleet viewer
+        working-directory: .
+        run: A11Y_STRICT=1 node --test flagbridge/viewer/test/*.test.mjs

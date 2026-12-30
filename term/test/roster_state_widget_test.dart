@@ -8,6 +8,7 @@
 // tree for both the LABEL and its themed COLOUR (amber=working, green=idle/ready,
 // red=error), so a regression in either the wiring or the palette fails here.
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:term/src/broker_client.dart';
 import 'package:term/src/ui/bus_sidebar.dart';

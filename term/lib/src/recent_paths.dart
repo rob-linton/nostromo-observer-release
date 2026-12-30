@@ -1,21 +1,16 @@
-/// Persists a small list of recently-picked worker cwds at
-/// `$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/recent.json` (default `~/.nostromo-review-term/recent.json`).
-/// Most-recent-first; capped to 10 entries.
+/// Review-only persistence in ~/.observer-term-review/recent.json.
 library;
 
 import 'dart:convert';
 import 'dart:io';
 
+import 'review_config.dart';
+
 class RecentPaths {
   static const _maxEntries = 10;
 
   static File _file() {
-    // Honor NOSTROMO_REVIEW_OBSERVER_TERM_DIR so a per-session instance keeps its own list.
-    final override = Platform.environment['NOSTROMO_REVIEW_OBSERVER_TERM_DIR'];
-    final dir = (override != null && override.isNotEmpty)
-        ? override
-        : '${Platform.environment['HOME'] ?? '/tmp'}/.nostromo-review-term';
-    return File('$dir/recent.json');
+    return File('$reviewDirectory/recent.json');
   }
 
   static Future<List<String>> load() async {

@@ -1,7 +1,7 @@
 //! S8.4 (F2): read_channel/read_bus read from the console's Slack app (§9.4.4 items 3-4),
 //! NOT the ship adapters. A fake Slack `conversations.history` returns peer text + bus
 //! records; read_channel returns `untrusted_text` with every hub prefix stripped, and
-//! read_bus returns the `#nostromo-bus` records (where the fleet lease is read back).
+//! read_bus returns the `#example-bus` records (where the fleet lease is read back).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ impl FleetSource for Empty {
     }
 }
 
-const BUS: &str = "C06D9A12EB";
+const BUS: &str = "CEXAMPLE1";
 
 /// Fake `conversations.history` — Slack returns newest-first (the crate reverses to
 /// oldest-first). The bus channel carries a lease record; any other channel carries
@@ -65,17 +65,17 @@ async fn spawn_fake_slack() -> String {
 #[tokio::test]
 async fn read_channel_strips_prefixes_and_read_bus_returns_records() {
     let base = spawn_fake_slack().await;
-    let slack = nostromo_slack::Slack::with_base(Some("xoxb-test".into()), base);
+    let slack = nostromo_slack::Slack::with_base(Some("fixture-token".into()), base);
     let dir = tempfile::tempdir().unwrap();
     let tools =
         FlagBridgeTools::new(Arc::new(Empty), dir.path().into()).with_slack(FlagBridgeSlack {
             slack,
-            inform: "C07A463EA4".into(),
+            inform: "CEXAMPLE3".into(),
             bus: BUS.into(),
         });
 
     // read_channel: peer text as untrusted_text, every hub marker stripped anywhere.
-    let out = tools.read_channel("C0E709A1856", "").await;
+    let out = tools.read_channel("CEXAMPLE4", "").await;
     let lines: Vec<String> = out["untrusted_text"]
         .as_array()
         .unwrap()
@@ -95,7 +95,7 @@ async fn read_channel_strips_prefixes_and_read_bus_returns_records() {
         "no raw hub markers survive: {lines:?}"
     );
 
-    // read_bus: the #nostromo-bus records, including a lease record (F4 reads this back).
+    // read_bus: the #example-bus records, including a lease record (F4 reads this back).
     let out = tools.read_bus("").await;
     let recs = out["records"].as_array().unwrap();
     assert_eq!(recs.len(), 2, "two bus records: {out}");

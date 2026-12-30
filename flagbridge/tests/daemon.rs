@@ -48,7 +48,7 @@ async fn pair(State(st): State<Arc<ShipState>>, Json(_b): Json<Value>) -> Respon
     st.pairs.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "ok": true, "client_id": "cid-1", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "DALLAS" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "DALLAS" },
         "expires_at": 1893456000000i64
     }))
     .into_response()
@@ -57,7 +57,7 @@ async fn pair(State(st): State<Arc<ShipState>>, Json(_b): Json<Value>) -> Respon
 async fn identity() -> Response {
     Json(json!({
         "schema": "nostromo.identity/1", "instance_id": IID,
-        "login": "operator2", "hostname": "reviewnode", "callsign": "DALLAS"
+        "login": "sample-user", "hostname": "test-host", "callsign": "DALLAS"
     }))
     .into_response()
 }
@@ -160,7 +160,7 @@ async fn daemon_docks_ingests_a_question_and_routes_an_answer() {
     let ships = fleet["ships"].as_array().unwrap();
     assert_eq!(ships.len(), 1);
     assert_eq!(ships[0]["callsign"], "DALLAS");
-    assert_eq!(ships[0]["login_host"], "operator2@reviewnode");
+    assert_eq!(ships[0]["login_host"], "sample-user@test-host");
     assert_eq!(ships[0]["open_questions"], 1);
 
     // Answering routes to the owning ship (via the question's instance_id).

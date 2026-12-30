@@ -1,23 +1,23 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:term/src/headless_worker.dart';
 
-// Parser tests against REAL claude 2.1.259 captured shapes (Phase C PoC) —
+// Parser tests with synthetic stream events —
 // mirrors the broker's Rust parser tests so both halves agree on the wire.
 void main() {
   test('parses system/init', () {
     final e = parseHeadlessEvent({
       'type': 'system',
       'subtype': 'init',
-      'session_id': '9cd7c6f7-bfbf-49a1-acd3-217dd6a6b17f',
+      'session_id': '00000000-0000-4000-8000-000000000001',
       'model': 'claude-opus-4-8',
-      'permissionMode': 'bypassPermissions',
+      'permissionMode': 'default',
       'tools': ['Bash', 'Read'],
     });
     expect(e, isA<HeadlessInit>());
     e as HeadlessInit;
-    expect(e.sessionId, '9cd7c6f7-bfbf-49a1-acd3-217dd6a6b17f');
+    expect(e.sessionId, '00000000-0000-4000-8000-000000000001');
     expect(e.model, 'claude-opus-4-8');
-    expect(e.permissionMode, 'bypassPermissions');
+    expect(e.permissionMode, 'default');
   });
 
   test('parses assistant text + tool_use names AND input args', () {
@@ -81,14 +81,14 @@ void main() {
       'subtype': 'success',
       'is_error': false,
       'result': 'PONG',
-      'total_cost_usd': 0.087962,
-      'session_id': '5bd032e4',
+      'total_cost_usd': 0.012345,
+      'session_id': '00000001',
     });
     expect(e, isA<HeadlessResult>());
     e as HeadlessResult;
     expect(e.isError, false);
     expect(e.result, 'PONG');
-    expect(e.costUsd, closeTo(0.087962, 1e-9));
+    expect(e.costUsd, closeTo(0.012345, 1e-9));
   });
 
   test('delta, rate_limit_event, and unknown types', () {

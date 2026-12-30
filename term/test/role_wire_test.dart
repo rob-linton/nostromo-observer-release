@@ -59,7 +59,7 @@ void main() {
 
     test('roleFromWire round-trips, and a DISPLAY word is never a controller',
         () {
-      // The read side of every wire surface: OBSERVER_TERM_SPAWN_ROLE, the
+      // The read side of every wire surface: OBSERVER_REVIEW_SPAWN_ROLE, the
       // roster/spawn frames, the dock-icon arg.
       for (final r in Role.values) {
         expect(roleFromWire(roleWire(r)), r,
@@ -90,7 +90,7 @@ void main() {
     // place the term turns a role into a wire string or back. A rename that
     // hand-rolls a fresh `role == 'controller' ? …` somewhere else would slip past
     // the value assertions above entirely — which is exactly how the spawn env
-    // (OBSERVER_TERM_SPAWN_ROLE), the dock-icon arg and the roster comparisons were
+    // (OBSERVER_REVIEW_SPAWN_ROLE), the dock-icon arg and the roster comparisons were
     // left unpinned before DoD-1.
     test('no hand-rolled role literals outside the canonical mappers', () {
       // `flutter test` runs with CWD = the package root, so `lib/` resolves.
@@ -124,7 +124,7 @@ void main() {
 
     // The literal scan above catches a bare `'controller'` creeping back, but not a
     // DISPLAY word substituted into a wire position (`setDockIcon('XO')`). These two
-    // named surfaces — the dock-icon arg and OBSERVER_TERM_SPAWN_ROLE — are therefore
+    // named surfaces — the dock-icon arg and OBSERVER_REVIEW_SPAWN_ROLE — are therefore
     // pinned to the mapper itself: whatever the argument is, it must come from
     // roleWire()/roleFromWire().
     test('the dock-icon arg and the spawn-role env come from the mapper', () {
@@ -132,8 +132,8 @@ void main() {
       final checks = <String, RegExp>{
         // setDockIcon(<expr>) — the arg is a wire value, never a display word.
         'setDockIcon(': RegExp(r'setDockIcon\(\s*roleWire\('),
-        // env['OBSERVER_TERM_SPAWN_ROLE'] = <expr>;
-        "OBSERVER_TERM_SPAWN_ROLE'] =": RegExp(r'=\s*roleWire\('),
+        // env['OBSERVER_REVIEW_SPAWN_ROLE'] = <expr>;
+        "OBSERVER_REVIEW_SPAWN_ROLE'] =": RegExp(r'=\s*roleWire\('),
       };
       final bad = <String>[];
       final seen = <String, int>{for (final k in checks.keys) k: 0};
@@ -152,7 +152,7 @@ void main() {
       // refactor moves them, this fails loudly rather than passing on an empty scan.
       expect(seen['setDockIcon(']!, greaterThanOrEqualTo(2),
           reason: 'both dock-icon call sites must be seen');
-      expect(seen["OBSERVER_TERM_SPAWN_ROLE'] ="]!, greaterThanOrEqualTo(1),
+      expect(seen["OBSERVER_REVIEW_SPAWN_ROLE'] ="]!, greaterThanOrEqualTo(1),
           reason: 'the spawn-role env write must be seen');
       expect(bad, isEmpty,
           reason: 'these wire positions must be fed by roleWire(), not a literal '

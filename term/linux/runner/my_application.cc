@@ -14,7 +14,7 @@
 // `setDockIcon` on it — see `_windowChannel` in term/lib/main.dart. Both
 // runners must implement the same method names, or the Dart side throws
 // MissingPluginException on one platform.
-static constexpr char kWindowChannel[] = "net.ExampleCompany.term/window";
+static constexpr char kWindowChannel[] = "org.example.observerReview.term/window";
 
 // Window title before Dart sets a real one. Matches BINARY_NAME.
 static constexpr char kDefaultTitle[] = "nostromo-term";
@@ -193,7 +193,7 @@ static FlMethodResponse* handle_set_dock_icon(MyApplication* self,
   return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
 }
 
-// ---- Window-layout geometry (net.ExampleCompany.term/window) --------------------
+// ---- Window-layout geometry (org.example.observerReview.term/window) --------------------
 //
 // GDK is already TOP-LEFT origin (the wire format the broker's layout store
 // uses), so — unlike the macOS runner — no coordinate flip is needed here.

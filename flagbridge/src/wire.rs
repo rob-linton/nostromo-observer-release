@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn parses_each_frozen_variant() {
         let cases = [
-            r#"{"t":"whoami","id":3,"ip":"192.0.2.105"}"#,
+            r#"{"t":"whoami","id":3,"ip":"192.0.2.11"}"#,
             r#"{"t":"clients","clients":[{"id":1,"ip":"x","since_ms":0}]}"#,
             r#"{"t":"bus_snapshot","events":[]}"#,
             r#"{"t":"roster","panes":[],"broker":"online"}"#,
@@ -168,7 +168,7 @@ mod tests {
     fn roster_reads_embedded_identity_and_summary_when_present() {
         let e = Envelope::parse(
             r#"{"t":"roster","panes":[],"broker":"online",
-                "identity":{"instance_id":"iid","login":"operator2","hostname":"reviewnode"},
+                "identity":{"instance_id":"iid","login":"sample-user","hostname":"test-host"},
                 "summary":{"generated_at":"2026-09-04T12:00:00+10:00",
                            "plan":{"loaded":true,"name":"NOSTROMO Flag Bridge","state":"IN_FLIGHT"}}}"#,
         )
@@ -177,7 +177,7 @@ mod tests {
             Envelope::Roster {
                 identity, summary, ..
             } => {
-                assert_eq!(identity.unwrap().login, "operator2");
+                assert_eq!(identity.unwrap().login, "sample-user");
                 let s = summary.unwrap();
                 assert_eq!(s.plan.name, "NOSTROMO Flag Bridge");
                 assert_eq!(s.plan.state, "IN_FLIGHT");

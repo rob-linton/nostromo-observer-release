@@ -70,8 +70,7 @@ class _EmptyState extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(
-              'Start a `claude` CLI session on any project, or un-hide '
-              'sessions from the toolbar.',
+              'Show hidden sessions in the toolbar, or check your local review server.',
               textAlign: TextAlign.center,
               style: theme.typography.body.copyWith(
                 color: theme.typography.body.color?.withValues(alpha: 0.7),

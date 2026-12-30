@@ -252,25 +252,16 @@ impl SessionObs {
 /// object. `None` when the probe could not be run or parsed — reported as such rather
 /// than as a fabricated "not logged in", which would be a different (and alarming) claim.
 ///
-/// 🚨 **This proves a credential is PRESENT, not that it WORKS.** Measured on reviewnode
+/// 🚨 **This proves a credential is PRESENT, not that it WORKS.** Measured on test-host
 /// 2026-09-07: with a deliberately invalid `CLAUDE_CODE_OAUTH_TOKEN`, this command
 /// returns `loggedIn: true, authMethod: "oauth_token"` while every real turn fails
 /// `401 OAuth access token is invalid`. So `logged_in: true` here is necessary but not
 /// sufficient — the turn counters in the same beat are what actually prove the tier
 /// works, and a reader must not treat this block as a health verdict on its own.
 pub async fn auth_snapshot() -> Option<Value> {
-    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_WORKERS").as_deref() == Ok("1")) { return None; }
-    let agent_dir = std::env::var_os("NOSTROMO_REVIEW_AGENT_DIR").map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".nostromo-review-agent")))?;
-    if !agent_dir.is_absolute() { return None; }
     let out = tokio::time::timeout(
         Duration::from_secs(20),
         tokio::process::Command::new("claude")
-            .env("CLAUDE_CONFIG_DIR", &agent_dir)
-            .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &agent_dir)
-            .env_remove("ANTHROPIC_API_KEY")
-            .env_remove("ANTHROPIC_AUTH_TOKEN")
-            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .args(["auth", "status", "--json"])
             .output(),
     )
@@ -296,10 +287,8 @@ pub async fn auth_snapshot() -> Option<Value> {
 
 /// POSTs the beat to the console. Built once and reused.
 ///
-/// The driver is the ONLY component that can carry this data across the login boundary:
-/// the console runs as `flag` with `ProtectHome=read-only` and `/home/reviewer` is `0750
-/// flagxo:flagxo`, so no file the driver writes is readable by the console. The network
-/// is the only channel, and this is it.
+/// The optional driver and console can run as separate OS users. Report
+/// health over the authenticated heartbeat endpoint without shared files.
 pub struct BeatSender {
     http: reqwest::Client,
     url: String,
@@ -445,7 +434,7 @@ pub fn build_beat(
         "lease_read": d.lease_read(),
         "observe_only_peer": d.observe_only_peer(),
 
-        // ---- the session: previously unknowable outside /home/reviewer ----
+        // ---- the session: previously unknowable outside /example/driver ----
         "session": {
             "session_id": obs.session_id,
             "model": obs.model,

@@ -18,7 +18,7 @@ void main() {
       // A git branch or cwd basename beginning with "claude-" must not be
       // mistaken for a model id (mirrors the broker's model_display).
       expect(resolveModelArg('claude-fix-status-line'), isNull);
-      expect(resolveModelArg('nostromo-observer'), isNull);
+      expect(resolveModelArg('claude-demo-project'), isNull);
     });
 
     test('accepts a bare family alias (lowercased)', () {

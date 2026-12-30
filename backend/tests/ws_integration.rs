@@ -1,8 +1,7 @@
 //! Full WebSocket + alert + ack integration test. Spins up the server on an
 //! ephemeral port, connects a client, pokes events, and verifies the expected
-//! `snapshot` / `event` / `state` / `alert` messages arrive in order.
+//! `snapshot` / `event` / `state` / `alert` messages arrive after the snapshot.
 
-use futures_util::sink::SinkExt as _;
 use futures_util::StreamExt;
 use observerd::{app::router, db, ingest::AppState};
 use serde_json::{json, Value};
@@ -42,7 +41,7 @@ async fn ws_snapshot_then_event_and_alert() {
     let http = reqwest::Client::new();
     let event = json!({
         "session_id":"itS","cwd":"/tmp/p","hook_event_name":"Notification",
-        "notification_kind":"permission_prompt","_ts":1776_700_000.0
+        "notification_kind":"permission_prompt","_ts":1_776_700_000.0
     });
     let resp = http
         .post(format!("http://{addr}/event?hook=Notification"))
@@ -91,7 +90,7 @@ async fn ws_snapshot_then_event_and_alert() {
     // POST a *second* permission_prompt within 30 s → should debounce; no new alert.
     let event2 = json!({
         "session_id":"itS","cwd":"/tmp/p","hook_event_name":"Notification",
-        "notification_kind":"permission_prompt","_ts":1776_700_010.0
+        "notification_kind":"permission_prompt","_ts":1_776_700_010.0
     });
     http.post(format!("http://{addr}/event?hook=Notification"))
         .json(&event2)

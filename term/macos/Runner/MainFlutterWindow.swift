@@ -17,7 +17,7 @@ class MainFlutterWindow: NSWindow {
 
     // Method channel so Dart can update the macOS window title.
     let channel = FlutterMethodChannel(
-      name: "net.ExampleCompany.term/window",
+      name: "org.example.observerReview.term/window",
       binaryMessenger: flutterViewController.engine.binaryMessenger
     )
     channel.setMethodCallHandler { [weak self] (call, result) in
@@ -133,7 +133,7 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(cascaded, display: true)
   }
 
-  // MARK: - Window-layout geometry (net.ExampleCompany.term/window)
+  // MARK: - Window-layout geometry (org.example.observerReview.term/window)
   //
   // macOS is bottom-origin: the global coordinate space has (0,0) at the
   // bottom-left of the PRIMARY screen (NSScreen.screens.first), y increasing

@@ -50,7 +50,7 @@ fn roster_frame() -> String {
     json!({
         "t": "roster", "broker": "online",
         "identity": {
-            "instance_id": IID, "login": "operator2", "hostname": "reviewnode",
+            "instance_id": IID, "login": "sample-user", "hostname": "test-host",
             "callsign": "RIPLEY"
         },
         "panes": [ { "id": "p-xo", "label": "xo", "role": "controller", "ready": true } ]
@@ -89,7 +89,7 @@ async fn ship_pair(State(cfg): State<ShipCfg>, body: Json<Value>) -> Response {
     Json(json!({
         "ok": true, "client_id": who, "scope": "control", "first_bind": true,
         "identity": {
-            "instance_id": IID, "login": "operator2", "hostname": "reviewnode",
+            "instance_id": IID, "login": "sample-user", "hostname": "test-host",
             "callsign": "RIPLEY"
         },
         "expires_at": 1_893_456_000_000i64
@@ -99,8 +99,8 @@ async fn ship_pair(State(cfg): State<ShipCfg>, body: Json<Value>) -> Response {
 
 async fn ship_identity() -> Json<Value> {
     Json(json!({
-        "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2",
-        "hostname": "reviewnode", "callsign": "RIPLEY"
+        "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user",
+        "hostname": "test-host", "callsign": "RIPLEY"
     }))
 }
 
@@ -246,7 +246,7 @@ fn the_console_identity_is_generated_once_and_reused_for_ever() {
     // `from_env` reads process-global environment, so this lives in its own test binary
     // where nothing else can race it.
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("NOSTROMO_REVIEW_FLAGBRIDGE_DIR", dir.path());
+    std::env::set_var("FLAGBRIDGE_DIR", dir.path());
     std::env::remove_var("FLAGBRIDGE_CLIENT_ID");
 
     let first = FlagbridgeConfig::from_env().client_id;
@@ -277,5 +277,5 @@ fn the_console_identity_is_generated_once_and_reused_for_ever() {
         "flag-console-pinned"
     );
     std::env::remove_var("FLAGBRIDGE_CLIENT_ID");
-    std::env::remove_var("NOSTROMO_REVIEW_FLAGBRIDGE_DIR");
+    std::env::remove_var("FLAGBRIDGE_DIR");
 }

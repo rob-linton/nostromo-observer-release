@@ -36,13 +36,13 @@ async fn pair(State(hits): State<Arc<AtomicUsize>>, Json(_b): Json<Value>) -> Js
     hits.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "ok": true, "client_id": "cid-1", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host" },
         "expires_at": 1893456000000i64
     }))
 }
 async fn identity() -> Json<Value> {
     Json(
-        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode" }),
+        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user", "hostname": "test-host" }),
     )
 }
 

@@ -378,13 +378,13 @@ pub async fn run_effort_relay(state: AppState) {
 mod tests {
     use super::*;
 
-    // Real screen lines captured from claude 2.1.280 on 2026-09-23/24.
+    // Anonymized screen lines captured from claude 2.1.280 on 2026-09-23/24.
     const BADGE_XHIGH: &str =
         "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent      ◉ xhigh · /effort";
     const BADGE_MAX: &str = "                                                   ◈ max · /effort";
     const BANNER_MAX: &str = "           Opus 5.5 (1M context) with max effort · Claude Max";
     const BANNER_OLD: &str = "▝▜██████▀  Opus 4.8 with xhigh effort · Claude Max";
-    const STATUS: &str = "  operator2@reviewnode:~/src/nostromo-observer · nostromo-v3-phase-c · Opus 4.8 · xhigh /rc";
+    const STATUS: &str = "  reviewer@localhost:~/src/claude-demo · review · Opus 4.8 · xhigh /rc";
     const MODE_NO_BADGE: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle)       /rc";
 
     fn confirm(level: &str) -> String {
@@ -561,7 +561,7 @@ mod tests {
     fn reads_the_2_1_318_picker_reply_and_status_line() {
         let picker = "❯ /effort\n  ⎿  Set effort level to high (saved as your default for new sessions): Comprehensive…";
         assert_eq!(effort_signals(picker).confirm.as_deref(), Some("high"));
-        let status = "  ~/src/nostromo-observer · nostromo-observer · ⎇ main · Opus 5.5 · high · 37% …";
+        let status = "  ~/src/claude-demo · claude-demo · ⎇ main · Opus 5.5 · high · 37% …";
         assert_eq!(effort_signals(status).status.as_deref(), Some("high"));
         let mut t = EffortTracker::default();
         assert_eq!(

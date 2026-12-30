@@ -15,7 +15,7 @@
 //! function and unit-tested as one, but a pure function nobody calls serves nothing: the
 //! failure mode being guarded here is the projection existing and being wired to the
 //! DRILL-IN only, leaving the wall to fetch `/api/ships/:id` per ship — 120–354 KB each,
-//! measured live on reviewnode — to obtain the ~2 KB it needs. So this test reads the fleet
+//! measured live on test-host — to obtain the ~2 KB it needs. So this test reads the fleet
 //! snapshot, which is the document the wall actually loads.
 
 use std::sync::Arc;
@@ -33,7 +33,7 @@ use flagbridge::server::{DockRequest, FleetManager};
 
 const IID: &str = "iid-CREWTILES-01";
 
-/// A ship reporting a roster shaped like the real docked ship on reviewnode: six panes, one
+/// A ship reporting a roster shaped like the real docked ship on test-host: six panes, one
 /// pty controller and five HEADLESS workers. That ratio is the point — it is why a tile
 /// cannot simply pipe pane output into a terminal widget.
 async fn ship_ws(up: WebSocketUpgrade) -> Response {
@@ -45,20 +45,20 @@ async fn ship_ws(up: WebSocketUpgrade) -> Response {
                 // Models mirror what the broker now emits: a headless pane reports the
                 // ID form from its own `system/init`, a pty pane the DISPLAY form from
                 // its status line. Both travel verbatim; nothing maps between them.
-                { "id": "p-w1", "label": "sampleproject2", "role": "worker",
+                { "id": "p-w1", "label": "sample-task2", "role": "worker",
                   "ready": true, "connected": true, "headless": true,
                   "headless_state": "working", "idle_for_secs": 0,
                   "model": "claude-opus-5" },
                 { "id": "p-xo", "label": "ctrl", "role": "controller",
                   "ready": true, "connected": true, "headless": false,
                   "idle_for_secs": 141, "model": "Opus 4.8" },
-                { "id": "p-w2", "label": "sampleproject3", "role": "worker",
+                { "id": "p-w2", "label": "sample-task3", "role": "worker",
                   "ready": true, "connected": true, "headless": true,
                   "headless_state": "idle", "idle_for_secs": 2751 },
                 { "id": "p-w3", "label": "docs-build", "role": "worker",
                   "ready": true, "connected": true, "headless": true,
                   "headless_state": "error", "idle_for_secs": 12 },
-                { "id": "p-w4", "label": "sampleproject4", "role": "worker",
+                { "id": "p-w4", "label": "sample-task4", "role": "worker",
                   "ready": true, "connected": true, "headless": true,
                   "headless_state": "starting", "idle_for_secs": 3 },
                 { "id": "p-w5", "label": "docs-deploy", "role": "worker",
@@ -75,13 +75,13 @@ async fn ship_ws(up: WebSocketUpgrade) -> Response {
 async fn ship_pair(Json(_b): Json<Value>) -> Json<Value> {
     Json(json!({
         "ok": true, "client_id": "c", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" },
         "expires_at": 1893456000000i64
     }))
 }
 
 /// A Mission summary shaped like the live one on the docked ship: worker `label` is a
-/// COMPOSITE ("W1/sampleproject2") that does NOT equal the pane label, while `pane_id` does
+/// COMPOSITE ("W1/sample-task2") that does NOT equal the pane label, while `pane_id` does
 /// match. That mismatch is the whole bug — a label join finds nothing on every pane.
 async fn ship_summary() -> Json<Value> {
     Json(json!({
@@ -90,13 +90,13 @@ async fn ship_summary() -> Json<Value> {
         "generator": "tick",
         "plan": { "loaded": true, "name": "AUDIT", "state": "IN_FLIGHT" },
         "workers": [
-            { "pane_id": "p-w1", "label": "W1/sampleproject2",
+            { "pane_id": "p-w1", "label": "W1/sample-task2",
               "topic": "batch-2 committed (1eecd81e9); hit 5h cap; re-kick next tick",
               "current_step": "audit batch 2 done" },
-            { "pane_id": "p-w2", "label": "W2/sampleproject3",
+            { "pane_id": "p-w2", "label": "W2/sample-task3",
               "topic": "Architecture 5/11; re-kicked after 5h cap" },
             // topic blank -> current_step must back it up
-            { "pane_id": "p-w3", "label": "docs-build/sampleproject",
+            { "pane_id": "p-w3", "label": "docs-build/sample-task",
               "topic": "", "current_step": "v3 done; await deploy handoff" }
             // p-w4, p-w5 and the XO deliberately have NO worker entry
         ]
@@ -105,7 +105,7 @@ async fn ship_summary() -> Json<Value> {
 
 async fn ship_identity() -> Json<Value> {
     Json(json!({ "schema": "nostromo.identity/1", "instance_id": IID,
-                 "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }))
+                 "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" }))
 }
 
 async fn spawn_ship() -> String {
@@ -273,7 +273,7 @@ async fn every_pane_carries_the_fields_a_tile_must_branch_on() {
 /// Production rendered `DOCS-DEPLOY · Crew · ?` against a design showing
 /// `CREW-1 · wiring the console UI`. The topic was never missing from the console — it
 /// arrives every poll in `summary.workers[]` — it was joined on `label`, which is a
-/// composite ("W1/sampleproject2") that never equals the pane's bare label. Measured on the
+/// composite ("W1/sample-task2") that never equals the pane's bare label. Measured on the
 /// live ship, that join matched 0 of 5; `pane_id` matches 5 of 5.
 #[tokio::test]
 async fn the_summary_topic_reaches_the_crew_panes_joined_by_pane_id() {
@@ -311,7 +311,7 @@ async fn the_summary_topic_reaches_the_crew_panes_joined_by_pane_id() {
     assert_eq!(
         by_id("p-w1")["topic"],
         "batch-2 committed (1eecd81e9); hit 5h cap; re-kick next tick",
-        "joined on pane_id despite the label being W1/sampleproject2"
+        "joined on pane_id despite the label being W1/sample-task2"
     );
     assert_eq!(
         by_id("p-w2")["topic"],
@@ -325,7 +325,7 @@ async fn the_summary_topic_reaches_the_crew_panes_joined_by_pane_id() {
 
     // The premise, asserted so this cannot pass for the wrong reason: the labels really
     // do differ, so a label join would have found nothing here either.
-    assert_eq!(by_id("p-w1")["label"], "sampleproject2");
+    assert_eq!(by_id("p-w1")["label"], "sample-task2");
 
     // A pane with no worker entry keeps topic ABSENT — the viewer then falls back to the
     // role word. `Some("")` would render an empty chip, which reads as "doing nothing"

@@ -418,10 +418,10 @@ mod tests {
     fn first_use_binds_then_idempotent_rebind_then_bound_elsewhere() {
         let (mut s, cred) = minted();
         // First console binds.
-        let a = s.consume(&cred, "client-1", "laptop", Some("192.0.2.105"), NOW + 1000).unwrap();
+        let a = s.consume(&cred, "client-1", "laptop", Some("192.0.2.11"), NOW + 1000).unwrap();
         assert!(a.first_bind && a.scope == Scope::Control);
         // Same client re-presents -> idempotent re-pair (NOT a new bind).
-        let b = s.consume(&cred, "client-1", "laptop", Some("192.0.2.105"), NOW + 2000).unwrap();
+        let b = s.consume(&cred, "client-1", "laptop", Some("192.0.2.11"), NOW + 2000).unwrap();
         assert!(!b.first_bind, "same client_id is an idempotent re-pair");
         assert_eq!(s.clients.len(), 1, "no duplicate client");
         // A DIFFERENT console is refused cred-bound-elsewhere.

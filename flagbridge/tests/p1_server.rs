@@ -115,7 +115,7 @@ async fn ship_ws(State(cfg): State<ShipCfg>, up: WebSocketUpgrade) -> Response {
                 .expect("rfc3339");
             let roster = json!({
                 "t": "roster", "broker": "online",
-                "identity": { "instance_id": cfg.iid, "login": "operator2", "hostname": "reviewnode", "callsign": cfg.callsign },
+                "identity": { "instance_id": cfg.iid, "login": "sample-user", "hostname": "test-host", "callsign": cfg.callsign },
                 "summary": {
                     "generated_at": generated_at,
                     "plan": {
@@ -172,15 +172,15 @@ async fn pane_input(
 async fn ship_pair(State(cfg): State<ShipCfg>, _b: Json<Value>) -> Json<Value> {
     Json(json!({
         "ok": true, "client_id": "c", "scope": cfg.scope, "first_bind": true,
-        "identity": { "instance_id": cfg.iid, "login": "operator2", "hostname": "reviewnode", "callsign": cfg.callsign },
+        "identity": { "instance_id": cfg.iid, "login": "sample-user", "hostname": "test-host", "callsign": cfg.callsign },
         "expires_at": 1893456000000i64
     }))
 }
 
 async fn ship_identity(State(cfg): State<ShipCfg>) -> Json<Value> {
     Json(json!({
-        "schema": "nostromo.identity/1", "instance_id": cfg.iid, "login": "operator2",
-        "hostname": "reviewnode", "callsign": cfg.callsign
+        "schema": "nostromo.identity/1", "instance_id": cfg.iid, "login": "sample-user",
+        "hostname": "test-host", "callsign": cfg.callsign
     }))
 }
 

@@ -161,26 +161,6 @@ fn tool_err(msg: impl Into<String>) -> CallToolResult {
     )])
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SlackSendArgs {
-    /// Channel name (with or without '#') or a channel id.
-    pub channel: String,
-    /// The message text.
-    pub text: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SlackPollArgs {
-    /// Channel name (with or without '#') or a channel id.
-    pub channel: String,
-    /// Only return messages newer than this Slack ts (a prior poll's latest_ts).
-    #[serde(default)]
-    pub since_ts: Option<String>,
-    /// Max messages to return (default 30, clamped 1..200).
-    #[serde(default)]
-    pub limit: Option<u32>,
-}
-
 fn default_true() -> bool {
     true
 }
@@ -651,7 +631,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Ask the operator a question via the Fleet Inbox (H16), replacing the old Slack ask post. severity is 'high' or 'routine'. context is an optional full plain-English context paragraph shown ABOVE the question in the console (the situation, why it's asked, what each choice implies) so the operator can decide without the terminal. options_json is an optional JSON array of {key,label,effect,recommended?} choices where key is the option's NUMBER (1, 2, 3 … — the digit the operator presses; a numeric string like \"1\" is accepted, a name like \"go\" is not) — put the PREFERRED option first with \"recommended\":true and the console badges it, ending in an implicit 'Something else…' free-text fallback. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}; a question that cannot be minted yet (e.g. no callsign) returns {ok:false,error,spooled:true,spool_id} and is held and retried, expiring unsent after 24h."
+        description = "Ask the operator a question via the Fleet Inbox (H16). severity is 'high' or 'routine'. context is an optional full plain-English context paragraph shown ABOVE the question in the console (the situation, why it's asked, what each choice implies) so the operator can decide without the terminal. options_json is an optional JSON array of {key,label,effect,recommended?} choices where key is the option's NUMBER (1, 2, 3 … — the digit the operator presses; a numeric string like \"1\" is accepted, a name like \"go\" is not) — put the PREFERRED option first with \"recommended\":true and the console badges it, ending in an implicit 'Something else…' free-text fallback. Dedups by text (a re-ask returns the same id), mints a fully-qualified id <CALLSIGN>-q<n>, caps <=20 open + <=6/10min. Returns {ok,id} or {ok:false,error}; a question that cannot be minted yet (e.g. no callsign) returns {ok:false,error,spooled:true,spool_id} and is held and retried, expiring unsent after 24h."
     )]
     async fn ask_operator(
         &self,
@@ -870,45 +850,6 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Post a message to Slack via the broker's OWN Slack app token (independent of the Claude account — survives account failover, needs no per-start re-auth). channel = a name (with or without '#') or a channel id. Returns {ok, channel, ts} or {ok:false, error}."
-    )]
-    async fn slack_send(
-        &self,
-        Parameters(args): Parameters<SlackSendArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        match self.state.slack.post_message(&args.channel, &args.text).await {
-            Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
-                json!({"ok": false, "error": e}).to_string(),
-            )])),
-        }
-    }
-
-    #[tool(
-        description = "Read recent Slack messages from a channel via the broker's Slack app token. Pass since_ts (a prior latest_ts) to get only NEWER messages. Returns {ok, channel, messages:[{ts,user,bot_id,text,author_kind,is_operator}] (oldest-first), latest_ts} or {ok:false, error}. author_kind is 'bot' or 'user'; is_operator is true only for a 'user' message whose author is in the broker's operator allowlist (a bot is NEVER the operator). Skip any message whose text starts with the 🛰️ marker when polling — those are NOSTROMO's own posts."
-    )]
-    async fn slack_poll(
-        &self,
-        Parameters(args): Parameters<SlackPollArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        match self
-            .state
-            .slack
-            .history(
-                &args.channel,
-                args.since_ts.as_deref(),
-                args.limit.unwrap_or(30),
-            )
-            .await
-        {
-            Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
-                json!({"ok": false, "error": e}).to_string(),
-            )])),
-        }
-    }
-
-    #[tool(
         description = "List the fleet's SLOTS — the allocated worker directories that define capacity, independent of which workers are running. For each slot: cwd, label, filled (a live worker is bound to it now), pane_id (if filled), idle_for_secs (if filled). Use this for slot-aware planning: split work / grade DoD by capacity, not by list_panes (which only sees RUNNING workers), so a spun-down slot still counts. Returns {capacity, slots:[...]}."
     )]
     async fn list_slots(
@@ -952,7 +893,7 @@ impl TermBroker {
     }
 
     #[tool(
-        description = "Spawn a worker on demand into an allocated slot: the broker asks the resident controller term to fork a new detached worker window that boots straight into `cwd` with `label`. The new worker inherits the controller's CURRENT model and effort level at spawn, and follows later changes to either (effort: any standard level; ultracode is not relayed); when headless mode is enabled it comes up as a Phase C stream-json worker. `cwd` MUST be an allocated slot (list_slots) when slots are configured. Refuses if no controller term is running (the launcher) or a live worker already occupies that slot. Returns {ok, cwd, label} or {ok:false, error}."
+        description = "Spawn a worker on demand into an allocated slot (requires OBSERVER_ALLOW_WORKERS=1): the broker asks the resident controller term to fork a new detached worker window that boots straight into `cwd` with `label`. The new worker inherits the controller's CURRENT model and effort level at spawn, and follows later changes to either (effort: any standard level; ultracode is not relayed); when headless mode is enabled it comes up as a Phase C stream-json worker. `cwd` MUST be an allocated slot (list_slots) when slots are configured. Refuses if no controller term is running (the launcher) or a live worker already occupies that slot. Returns {ok, cwd, label} or {ok:false, error}."
     )]
     async fn spawn_worker(
         &self,
@@ -1121,10 +1062,7 @@ impl ServerHandler for TermBroker {
                  (fleet capacity = allocated worker dirs, for slot-aware planning), \
                  spawn_worker (on-demand spawn a worker into a slot) / stop_worker \
                  (spin a worker down) / set_worker_visible (hide/show a worker \
-                 window without killing it), \
-                 slack_send, \
-                 slack_poll (Slack via the broker's own token — independent of the \
-                 Claude account, survives failover, no re-auth). All send_* tools \
+                 window without killing it). All send_* tools \
                  and bus deliveries refuse on controller targets, \
                  inactive-controller callers, paused panes, user-active panes, \
                  and not-ready panes (bus events queue instead of dropping). \

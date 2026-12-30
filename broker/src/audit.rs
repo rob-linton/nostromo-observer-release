@@ -1,6 +1,6 @@
 //! Audit log: one JSONL line per privileged broker action.
 //!
-//! File: `~/.nostromo-review-term/audit-YYYY-MM-DD.jsonl` (local time, daily rollover).
+//! File: `~/.observer-term-review/audit-YYYY-MM-DD.jsonl` (local time, daily rollover).
 //! Payload bytes are not logged — only length + content hash.
 
 use crate::time_util::{local_date_yyyy_mm_dd, rfc3339_now};

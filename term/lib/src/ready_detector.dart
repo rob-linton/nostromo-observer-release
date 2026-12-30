@@ -9,7 +9,6 @@
 /// The markers we look for:
 ///   - `❯` chevron (the input prompt)
 ///   - `╭`, `╰`, `│` (rounded prompt frame; appears on launch)
-///   - `bypass permissions` (only when --dangerously-skip-permissions is on)
 ///   - `tokens` (the trailing token-count footer)
 /// Any one is enough.
 library;
@@ -48,7 +47,6 @@ class ReadyDetector {
         s.contains('╭') ||
         s.contains('╰') ||
         s.contains('│') ||
-        s.contains('bypass permissions') ||
         s.contains('tokens');
   }
 }

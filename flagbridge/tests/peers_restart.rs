@@ -36,7 +36,7 @@ async fn ship_ws(State(_cfg): State<ShipCfg>, up: WebSocketUpgrade) -> Response 
     up.on_upgrade(move |mut socket: WebSocket| async move {
         let roster = json!({
             "t": "roster", "broker": "online",
-            "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" },
+            "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" },
             "summary": { "generated_at": "2026-09-06T12:00:00+10:00", "plan": { "loaded": true, "name": "Flag Bridge", "state": "IN_FLIGHT", "summary": "persist", "dod": [], "steps": [] } },
             "panes": [ { "id": "p-xo", "label": "xo", "role": "controller", "ready": true, "connected": true } ]
         })
@@ -53,14 +53,14 @@ async fn ship_pair(State(cfg): State<ShipCfg>, _b: Json<Value>) -> Json<Value> {
     cfg.pairs.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "ok": true, "client_id": "c", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" },
         "expires_at": 1893456000000i64
     }))
 }
 
 async fn ship_identity(State(_cfg): State<ShipCfg>) -> Json<Value> {
     Json(
-        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }),
+        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" }),
     )
 }
 
@@ -244,7 +244,7 @@ async fn flaky_identity(State(cfg): State<FlakyCfg>) -> Response {
         )
             .into_response();
     }
-    Json(json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" })).into_response()
+    Json(json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" })).into_response()
 }
 
 async fn spawn_flaky_ship(refuse: usize) -> (String, Arc<AtomicUsize>) {

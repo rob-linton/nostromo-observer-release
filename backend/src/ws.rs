@@ -1,6 +1,6 @@
 //! WebSocket `/ws` handler.
 //!
-//! PLAN.md §4 protocol. Subscribe-first connection ordering (no snapshot/live
+//! Subscribe-first connection ordering (no snapshot/live
 //! race), `RecvError::Lagged` emits `resync` instead of silently dropping,
 //! 30 s ping / 180 s drop.
 
@@ -36,11 +36,6 @@ pub enum WsMsg {
         state: String,
         since: f64,
     },
-    Prompt {
-        session_id: String,
-        prompt: String,
-        ts: f64,
-    },
     Alert {
         alert_id: i64,
         session_id: String,
@@ -51,11 +46,6 @@ pub enum WsMsg {
         session: Value,
     },
     SessionEnd {
-        session_id: String,
-    },
-    /// A `/compact` ran in this session's transcript. The frontend should
-    /// flush its prompt ring buffer + headline and refetch.
-    CompactBoundary {
         session_id: String,
     },
     /// Tells the client to discard cached state and refetch via REST. Sent
@@ -92,7 +82,7 @@ async fn ws_session(mut socket: WebSocket, app: AppState) {
     //    snapshot compute is lost.
     let mut rx = app.ws_tx.subscribe();
 
-    // 2. Snapshot + high_water_id inside an IMMEDIATE transaction.
+    // 2. Snapshot + high_water_id inside one read transaction.
     let snapshot = match build_snapshot(&app.pool).await {
         Ok(s) => s,
         Err(err) => {
@@ -186,7 +176,7 @@ async fn ws_session(mut socket: WebSocket, app: AppState) {
 }
 
 /// Build the `{"type":"snapshot", ...}` payload.
-/// Uses BEGIN IMMEDIATE so high_water_id is consistent with sessions/alerts.
+/// Uses one read transaction so high_water_id is consistent with sessions/alerts.
 async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
     let mut tx = pool.begin().await?;
 
@@ -218,7 +208,6 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
     let state_ctx = crate::state::StateCtx::now();
     let mut sessions = Vec::with_capacity(session_rows.len());
     for (sid, cwd, proj, started, last, last_id, ended, label) in session_rows {
-        let (prompts, headline) = last_prompts_for_session(&mut tx, &sid, 5).await?;
         let current_tool = latest_active_tool(&mut tx, &sid).await?;
         // Compute state from this same transaction's view.
         let computed_state = crate::state::compute_state_tx(&mut tx, &sid, &state_ctx).await?;
@@ -231,8 +220,6 @@ async fn build_snapshot(pool: &SqlitePool) -> anyhow::Result<Value> {
             "last_event_id": last_id,
             "ended_at": ended,
             "label": label,
-            "last_prompts": prompts,
-            "headline": headline,
             "state": computed_state.as_str(),
             "current_tool": current_tool,
         }));
@@ -286,35 +273,4 @@ async fn latest_active_tool(
         .last()
         .map(|(_, n)| n.clone())
         .filter(|s| !s.is_empty()))
-}
-
-async fn last_prompts_for_session(
-    conn: &mut sqlx::SqliteConnection,
-    session_id: &str,
-    limit: i64,
-) -> anyhow::Result<(Vec<Value>, Option<String>)> {
-    // Resolve transcript path from the latest event for this session, then
-    // read prompts from the transcript JSONL.
-    let transcript_path: Option<String> = sqlx::query_scalar(
-        r#"SELECT transcript_path
-             FROM events
-            WHERE session_id = ? AND transcript_path IS NOT NULL
-            ORDER BY ts DESC, id DESC
-            LIMIT 1"#,
-    )
-    .bind(session_id)
-    .fetch_optional(conn)
-    .await?;
-    let Some(tp) = transcript_path else {
-        return Ok((Vec::new(), None));
-    };
-    let p = crate::transcript::last_prompts(&tp, limit as usize)
-        .await
-        .unwrap_or_default();
-    let arr: Vec<Value> = p
-        .recent
-        .into_iter()
-        .map(|(ts, text)| json!({ "ts": ts, "prompt": text }))
-        .collect();
-    Ok((arr, p.headline))
 }

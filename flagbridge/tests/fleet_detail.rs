@@ -56,14 +56,14 @@ async fn ship_ws(up: WebSocketUpgrade) -> Response {
 async fn ship_pair(Json(_b): Json<Value>) -> Json<Value> {
     Json(json!({
         "ok": true, "client_id": "c", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" },
         "expires_at": 1893456000000i64
     }))
 }
 
 async fn ship_identity() -> Json<Value> {
     Json(
-        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }),
+        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" }),
     )
 }
 
@@ -266,7 +266,7 @@ async fn a_foreign_paired_console_raises_the_new_console_signal() {
     );
     // The ship's bindings carry a console we did NOT dock (alongside our own "c").
     let pairings = json!([
-        { "client_id": "c", "label": "flag@reviewnode", "scope": "control", "control_open": true, "expires_at": 1893456000000i64 },
+        { "client_id": "c", "label": "flag@test-host", "scope": "control", "control_open": true, "expires_at": 1893456000000i64 },
         { "client_id": "attacker-99", "label": "unknown", "scope": "control", "control_open": false, "expires_at": 1893456000000i64 }
     ]);
     dock(&mgr, spawn_ship_with_pairings(pairings).await).await;
@@ -293,7 +293,7 @@ async fn only_our_own_paired_console_raises_no_signal() {
             .with_poll_interval(Duration::from_millis(100)),
     );
     let pairings = json!([
-        { "client_id": "c", "label": "flag@reviewnode", "scope": "control", "control_open": true, "expires_at": 1893456000000i64 }
+        { "client_id": "c", "label": "flag@test-host", "scope": "control", "control_open": true, "expires_at": 1893456000000i64 }
     ]);
     dock(&mgr, spawn_ship_with_pairings(pairings).await).await;
     // Several poll cycles (>> 100 ms) so the signal is a computed false, not the init default.

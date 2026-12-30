@@ -1,19 +1,7 @@
-//! `nostromo-slack` — the broker-owned Slack Web API client (seam crate, owned by w2).
+//! Optional Slack Web API client for fleet digests and status messages.
 //!
-//! Extracted from `broker/src/slack.rs` (S2.9). INDEPENDENT of the Claude-Code
-//! Slack MCP OAuth: the bot token lives at `~/.nostromo-review-term/slack.token` (or the
-//! env var `$OBSERVER_SLACK_TOKEN`), never inside `~/.nostromo-review-agent/.credentials.json`,
-//! so an Anthropic-account failover can never touch it and there is no per-start
-//! re-auth.
-//!
-//! The existing broker methods
-//! ([`Slack::disabled`], [`Slack::load`], [`Slack::enabled`],
-//! [`Slack::resolve_channel`], [`Slack::post_message`], [`Slack::history`]) keep
-//! their exact signatures so the broker rewire is a drop-in import swap. S2.9
-//! adds the Fleet-Inbox / digest surface consumed by the broker timer (w1) and
-//! the Flag Bridge digest poster (w4):
-//! [`Slack::post_message_thread`], [`Slack::update_message`], [`Slack::replies`],
-//! [`Slack::pin`], [`Slack::unpin`], [`Slack::pins_list`], [`Slack::users_lookup`].
+//! The client loads a bot token only when `OBSERVER_SLACK_ENABLED=1` and
+//! `OBSERVER_SLACK_TOKEN` are supplied. No token files or OAuth stores are read.
 //!
 //! Required Slack bot scopes: `chat:write`, `channels:read`, `channels:history`,
 //! `groups:read`, `groups:history` (private channels), plus — new in S2.9 —
@@ -27,8 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// Default Slack Web API base. Overridable via `$OBSERVER_SLACK_BASE_URL` (for a
-/// fake-Slack test server) — the trailing `/method` is appended by the client.
+/// Public Slack Web API base. Tests use [`Slack::with_base`] with a loopback server.
 pub const DEFAULT_BASE: &str = "https://slack.com/api";
 
 #[derive(Clone)]
@@ -53,26 +40,17 @@ impl Slack {
         }
     }
 
-    /// Load the bot token from `$OBSERVER_SLACK_TOKEN`, else `<dir>/slack.token`.
-    /// The API base is `$OBSERVER_SLACK_BASE_URL` when set, else [`DEFAULT_BASE`].
-    pub fn load(dir: &Path) -> Self {
-    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_SLACK").as_deref() == Ok("1")) { return Self::disabled(); }
+    /// Keep the directory parameter for compatibility with broker and console callers.
+    /// Credentials and the API endpoint never come from files in that directory.
+    pub fn load(_dir: &Path) -> Self {
+        if std::env::var("OBSERVER_SLACK_ENABLED").as_deref() != Ok("1") {
+            return Self::disabled();
+        }
         let token = std::env::var("OBSERVER_SLACK_TOKEN")
             .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::fs::read_to_string(dir.join("slack.token"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-        let base = std::env::var("OBSERVER_SLACK_BASE_URL")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE.to_string());
-        Self::with_base(token, base)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self::with_base(token, DEFAULT_BASE)
     }
 
     /// Construct with an explicit token and API base URL — for tests and for
@@ -96,8 +74,7 @@ impl Slack {
 
     fn tok(&self) -> Result<&str, String> {
         self.token.as_ref().map(|a| a.as_str()).ok_or_else(|| {
-            "slack not configured — put a Slack bot token in $OBSERVER_SLACK_TOKEN \
-             or ~/.nostromo-review-term/slack.token"
+            "slack not configured — set OBSERVER_SLACK_ENABLED=1 and OBSERVER_SLACK_TOKEN"
                 .to_string()
         })
     }
@@ -597,31 +574,32 @@ mod tests {
     }
 
     fn client(base: &str) -> Slack {
-        Slack::with_base(Some("synthetic-slack-test".to_string()), base)
+        Slack::with_base(Some("fixture-token".to_string()), base)
     }
 
     #[tokio::test]
     async fn resolve_channel_id_short_circuits_without_network() {
         // No fake server is started — an id-shaped channel must not hit the wire.
         let s = client("http://127.0.0.1:1"); // unreachable on purpose
-        assert_eq!(s.resolve_channel("C0152CD63").await.unwrap(), "C0152CD63");
-        assert_eq!(s.resolve_channel("#C0152CD63").await.unwrap(), "C0152CD63");
+        assert_eq!(s.resolve_channel("CEXAMPLE8").await.unwrap(), "CEXAMPLE8");
+        assert_eq!(s.resolve_channel("#CEXAMPLE8").await.unwrap(), "CEXAMPLE8");
     }
 
     #[tokio::test]
     async fn disabled_and_no_token_error_without_network() {
         assert!(!Slack::disabled().enabled());
         let err = Slack::disabled()
-            .post_message("C0152CD63", "hi")
+            .post_message("CEXAMPLE8", "hi")
             .await
             .unwrap_err();
         assert!(err.contains("not configured"), "got: {err}");
-        // load() from a dir with no token file and no env → disabled.
-        let tmp = std::env::temp_dir().join(format!("nostromo-slack-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        // Guard against a leaked env token in the test process.
-        if std::env::var("OBSERVER_SLACK_TOKEN").is_err() {
-            assert!(!Slack::load(&tmp).enabled());
+        // An old token file alone must never switch on the integration.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("slack.token"), "fixture-only").unwrap();
+        if std::env::var("OBSERVER_SLACK_ENABLED").as_deref() != Ok("1")
+            || std::env::var("OBSERVER_SLACK_TOKEN").is_err()
+        {
+            assert!(!Slack::load(tmp.path()).enabled());
         }
     }
 
@@ -629,17 +607,17 @@ mod tests {
     async fn post_message_sends_bearer_and_channel_text() {
         let (base, h) = fake_once(r#"{"ok":true,"ts":"1700000000.000100"}"#).await;
         let out = client(&base)
-            .post_message("C0152CD63", "hello crew")
+            .post_message("CEXAMPLE8", "hello crew")
             .await
             .unwrap();
         assert_eq!(out["ts"], "1700000000.000100");
-        assert_eq!(out["channel"], "C0152CD63");
+        assert_eq!(out["channel"], "CEXAMPLE8");
         let req = h.await.unwrap();
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/chat.postMessage");
-        assert_eq!(req.auth, "Bearer synthetic-slack-test");
+        assert_eq!(req.auth, "Bearer fixture-token");
         let body: Value = serde_json::from_str(&req.body).unwrap();
-        assert_eq!(body["channel"], "C0152CD63");
+        assert_eq!(body["channel"], "CEXAMPLE8");
         assert_eq!(body["text"], "hello crew");
         assert!(
             body.get("thread_ts").is_none(),
@@ -651,7 +629,7 @@ mod tests {
     async fn post_message_thread_includes_thread_ts() {
         let (base, h) = fake_once(r#"{"ok":true,"ts":"1700000000.000200"}"#).await;
         let out = client(&base)
-            .post_message_thread("C0152CD63", "reply", "1700000000.000100")
+            .post_message_thread("CEXAMPLE8", "reply", "1700000000.000100")
             .await
             .unwrap();
         assert_eq!(out["thread_ts"], "1700000000.000100");
@@ -665,7 +643,7 @@ mod tests {
     async fn update_message_hits_chat_update() {
         let (base, h) = fake_once(r#"{"ok":true,"ts":"1700000000.000100"}"#).await;
         let out = client(&base)
-            .update_message("C0152CD63", "1700000000.000100", "edited digest")
+            .update_message("CEXAMPLE8", "1700000000.000100", "edited digest")
             .await
             .unwrap();
         assert_eq!(out["ts"], "1700000000.000100");
@@ -687,7 +665,7 @@ mod tests {
         )
         .await;
         let out = client(&base)
-            .history("C0152CD63", Some("0"), 50)
+            .history("CEXAMPLE8", Some("0"), 50)
             .await
             .unwrap();
         let msgs = out["messages"].as_array().unwrap();
@@ -713,7 +691,7 @@ mod tests {
         )
         .await;
         let out = client(&base)
-            .replies("C0152CD63", "10", None, 100)
+            .replies("CEXAMPLE8", "10", None, 100)
             .await
             .unwrap();
         let msgs = out["messages"].as_array().unwrap();
@@ -730,21 +708,21 @@ mod tests {
     #[tokio::test]
     async fn pin_unpin_and_list() {
         let (base, h) = fake_once(r#"{"ok":true}"#).await;
-        client(&base).pin("C0152CD63", "1.0").await.unwrap();
+        client(&base).pin("CEXAMPLE8", "1.0").await.unwrap();
         let req = h.await.unwrap();
         assert_eq!(req.path, "/pins.add");
         let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["timestamp"], "1.0");
 
         let (base, h) = fake_once(r#"{"ok":true}"#).await;
-        client(&base).unpin("C0152CD63", "1.0").await.unwrap();
+        client(&base).unpin("CEXAMPLE8", "1.0").await.unwrap();
         assert_eq!(h.await.unwrap().path, "/pins.remove");
 
         let (base, h) = fake_once(
             r#"{"ok":true,"items":[{"type":"message","message":{"ts":"1.0","text":"pinned"}}]}"#,
         )
         .await;
-        let out = client(&base).pins_list("C0152CD63").await.unwrap();
+        let out = client(&base).pins_list("CEXAMPLE8").await.unwrap();
         assert_eq!(out["items"][0]["message"]["ts"], "1.0");
         let req = h.await.unwrap();
         assert_eq!(req.method, "GET");
@@ -754,12 +732,12 @@ mod tests {
     #[tokio::test]
     async fn users_lookup_by_email() {
         let (base, h) =
-            fake_once(r#"{"ok":true,"user":{"id":"U01ECE7D9E","name":"captain"}}"#).await;
+            fake_once(r#"{"ok":true,"user":{"id":"UEXAMPLE9","name":"captain"}}"#).await;
         let out = client(&base)
             .users_lookup("captain@example.com")
             .await
             .unwrap();
-        assert_eq!(out["user_id"], "U01ECE7D9E");
+        assert_eq!(out["user_id"], "UEXAMPLE9");
         assert_eq!(out["user"]["name"], "captain");
         let req = h.await.unwrap();
         assert_eq!(req.path, "/users.lookupByEmail");
@@ -774,14 +752,14 @@ mod tests {
     #[tokio::test]
     async fn resolve_channel_by_name_via_conversations_list() {
         let (base, h) = fake_once(
-            r#"{"ok":true,"channels":[{"name":"nostromo-fleet-ask","id":"C0CCC5CEFD"}]}"#,
+            r#"{"ok":true,"channels":[{"name":"example-ask","id":"CEXAMPLE5"}]}"#,
         )
         .await;
         let id = client(&base)
-            .resolve_channel("#nostromo-fleet-ask")
+            .resolve_channel("#example-ask")
             .await
             .unwrap();
-        assert_eq!(id, "C0CCC5CEFD");
+        assert_eq!(id, "CEXAMPLE5");
         let req = h.await.unwrap();
         assert_eq!(req.path, "/conversations.list");
     }
@@ -790,7 +768,7 @@ mod tests {
     async fn api_error_surfaces_slack_error_code() {
         let (base, h) = fake_once(r#"{"ok":false,"error":"channel_not_found"}"#).await;
         let err = client(&base)
-            .post_message("C0152CD63", "hi")
+            .post_message("CEXAMPLE8", "hi")
             .await
             .unwrap_err();
         assert!(err.contains("channel_not_found"), "got: {err}");

@@ -18,7 +18,7 @@ import 'providers.dart';
 ///
 /// Persisted in SharedPreferences as a JSON array of session ids.
 class HiddenSessionsNotifier extends StateNotifier<Set<String>> {
-  static const _prefsKey = 'hidden_sessions_v1';
+  static const _prefsKey = '${sessionPrefsPrefix}_hidden_sessions_v1';
 
   final Ref ref;
   StreamSubscription<WsMessage>? _wsSub;

@@ -21,7 +21,7 @@
 ///
 /// Styled-background cells in Claude's banner often have cp == 0 width == 0;
 /// without the explicit space we drop the visual gap and the controller
-/// reads `ClaudeCodev2.1.138` instead of `Claude Code v2.1.138`.
+/// reads `ProjectName` instead of `Project Name`.
 library;
 
 import 'package:xterm/xterm.dart';

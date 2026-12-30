@@ -191,7 +191,7 @@ void main() {
   group('spawn seed (the XO\'s effort handed to a broker-spawned worker)', () {
     test('a valid seed wins over OBSERVER_TERM_EFFORT', () {
       final r = resolve(const {
-        'OBSERVER_TERM_SPAWN_EFFORT': 'medium',
+        'OBSERVER_REVIEW_SPAWN_EFFORT': 'medium',
         'OBSERVER_TERM_EFFORT': 'high',
       });
       expect(r.level, 'medium');
@@ -199,21 +199,21 @@ void main() {
     });
     test('every standard level is accepted as a seed', () {
       for (final l in ['low', 'medium', 'high', 'xhigh', 'max']) {
-        expect(resolve({'OBSERVER_TERM_SPAWN_EFFORT': l}).level, l);
+        expect(resolve({'OBSERVER_REVIEW_SPAWN_EFFORT': l}).level, l);
       }
-      expect(resolve(const {'OBSERVER_TERM_SPAWN_EFFORT': ' MAX '}).level,
+      expect(resolve(const {'OBSERVER_REVIEW_SPAWN_EFFORT': ' MAX '}).level,
           'max');
     });
     test('an invalid seed is ignored (ultracode, garbage, empty, off)', () {
       for (final bad in ['ultracode', 'bogus', '', 'off']) {
         final r = resolve({
-          'OBSERVER_TERM_SPAWN_EFFORT': bad,
+          'OBSERVER_REVIEW_SPAWN_EFFORT': bad,
           'OBSERVER_TERM_EFFORT': 'high',
         });
         expect(r.level, 'high', reason: 'seed "$bad" must fall through');
       }
       // …and with no OBSERVER_TERM_EFFORT, falls to the default.
-      expect(resolve(const {'OBSERVER_TERM_SPAWN_EFFORT': 'ultracode'}).level,
+      expect(resolve(const {'OBSERVER_REVIEW_SPAWN_EFFORT': 'ultracode'}).level,
           kDefaultSpawnEffort);
     });
   });

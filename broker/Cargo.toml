@@ -40,15 +40,6 @@ tokio-util = "0.7"
 # the tree through rmcp, so this adds no new crate.
 async-trait = "0.1"
 schemars = "0.8"
-# HTTP client for the OAuth usage/profile/refresh endpoints (account-usage panel
-# + failover). Kept on the default (native-tls) backend it already used as a
-# dev-dependency so the resolved dep tree — which already builds on this Rust
-# 1.93 toolchain — is unchanged (avoids the MSRV surprise a TLS-backend swap
-# could introduce).
-reqwest = { version = "0.12", features = ["json"] }
-# Retry-After as an HTTP-date (all three RFC 9110 forms) for the usage endpoint's 429
-# backoff. Already in the tree through hyper, so this adds no new crate.
-httpdate = "1"
 # Console TLS identity (H2/S2.2): generate a P-256 self-signed cert whose SPKI
 # SHA-256 is the Docking Code pin. `ring` backend (not aws-lc-rs) to keep the C
 # build minimal; toolchain is rustc 1.96 so the MSRV concern the plan flagged is
@@ -62,6 +53,8 @@ nostromo-wire = { path = "../nostromo-wire" }
 nostromo-headless = { path = "../nostromo-headless" }
 
 [dev-dependencies]
+# MCP transport tests use a local HTTP client.
+reqwest = { version = "0.12", features = ["json"] }
 tempfile = "3"
 tokio-tungstenite = "0.24"
 # test-util enables tokio::time::pause / start_paused for the bus enter-flush tests.

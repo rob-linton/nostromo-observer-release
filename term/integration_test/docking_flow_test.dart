@@ -11,7 +11,6 @@ import 'package:term/src/docking.dart';
 import 'package:term/src/ui/docking_panel.dart';
 
 void main() {
-  if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) return;
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets('mint → visible → collapse → REVOKE against a fake broker',
@@ -21,7 +20,7 @@ void main() {
         clientId: 'c1',
         label: 'laptop',
         scope: DockingScope.control,
-        lastIp: '192.0.2.105',
+        lastIp: '192.0.2.10',
       ),
     ]);
 

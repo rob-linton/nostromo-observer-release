@@ -139,7 +139,7 @@ fn roster_frame(cfg: &ShipCfg) -> String {
     let mut frame = json!({
         "t": "roster", "broker": "online",
         "identity": {
-            "instance_id": IID, "login": "operator2", "hostname": "reviewnode",
+            "instance_id": IID, "login": "sample-user", "hostname": "test-host",
             "callsign": "RIPLEY"
         },
         "summary": {
@@ -229,7 +229,7 @@ async fn ship_pair(State(_cfg): State<ShipCfg>, _b: Json<Value>) -> Json<Value> 
     Json(json!({
         "ok": true, "client_id": "flag-console", "scope": "control", "first_bind": true,
         "identity": {
-            "instance_id": IID, "login": "operator2", "hostname": "reviewnode",
+            "instance_id": IID, "login": "sample-user", "hostname": "test-host",
             "callsign": "RIPLEY"
         },
         "expires_at": 1_893_456_000_000i64
@@ -243,8 +243,8 @@ async fn ship_identity(State(cfg): State<ShipCfg>) -> Response {
         return (StatusCode::SERVICE_UNAVAILABLE, "broker-unreachable").into_response();
     }
     Json(json!({
-        "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2",
-        "hostname": "reviewnode", "callsign": "RIPLEY"
+        "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user",
+        "hostname": "test-host", "callsign": "RIPLEY"
     }))
     .into_response()
 }
@@ -876,7 +876,7 @@ async fn pending_questions_survive_a_restart_with_the_ship_still_down() {
     // never restart the fake ship's question feed — its replay set is irrelevant now)
     ship.cfg.identity_ok.store(false, Ordering::SeqCst);
 
-    // ---- second process, same NOSTROMO_REVIEW_FLAGBRIDGE_DIR ----
+    // ---- second process, same FLAGBRIDGE_DIR ----
     let mgr2 = manager(dir.path());
     let (questions, answers) = mgr2.restore_inbox();
     assert_eq!(questions, 1, "the pending question was read back from disk");

@@ -1,30 +1,9 @@
-//! Stamp the broker binary with the current git short SHA at compile time
-//! (MASTER_PLAN H1 / S2.1 — the identity + `/healthz` `version` field). Falls back
-//! to `unknown` when git is unavailable (e.g. a source tarball or a sandbox with
-//! no `.git`), so the build never fails on this.
-
-use std::process::Command;
-
+//! Use an optional build identifier without invoking Git or inspecting the host.
 fn main() {
-    // Re-run when HEAD moves (handles worktrees via `--git-path`), and when this
-    // script changes.
-    println!("cargo:rerun-if-changed=build.rs");
-    if let Ok(out) = Command::new("git").args(["rev-parse", "--git-path", "HEAD"]).output() {
-        if out.status.success() {
-            let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !head.is_empty() {
-                println!("cargo:rerun-if-changed={head}");
-            }
-        }
-    }
-
-    let sha = Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .output()
+    println!("cargo:rerun-if-env-changed=BROKER_GIT_SHA");
+    let sha = std::env::var("BROKER_GIT_SHA")
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+        .filter(|s| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=BROKER_GIT_SHA={sha}");
 }

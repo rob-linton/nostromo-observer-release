@@ -3,7 +3,7 @@
 //!
 //! Until 2026-09-06 the paired-ship store was IN-MEMORY ONLY — every flagbridge restart
 //! wiped the operator's dock ("you keep losing the docking credentials"). Now every
-//! dock / re-dock / undock writes `<NOSTROMO_REVIEW_FLAGBRIDGE_DIR>/peers.json` ATOMICALLY (tmp + fsync +
+//! dock / re-dock / undock writes `<FLAGBRIDGE_DIR>/peers.json` ATOMICALLY (tmp + fsync +
 //! rename, mode 0600 — it holds the ship credential), and `server::run` loads it on boot
 //! and re-docks each record, retrying an unreachable ship in the background until it
 //! answers. A ship that is down at boot therefore STAYS docked (its record survives) and
@@ -151,13 +151,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = PeerStore::new(dir.path());
         let mut peers = BTreeMap::new();
-        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.228:8921"));
-        peers.insert("iid-b".to_string(), peer("iid-b", "192.0.2.204:8921"));
+        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.6:8921"));
+        peers.insert("iid-b".to_string(), peer("iid-b", "192.0.2.110:8921"));
         store.save(&peers).unwrap();
         let loaded = store.load();
         assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0], peer("iid-a", "192.0.2.228:8921"));
-        assert_eq!(loaded[1], peer("iid-b", "192.0.2.204:8921"));
+        assert_eq!(loaded[0], peer("iid-a", "192.0.2.6:8921"));
+        assert_eq!(loaded[1], peer("iid-b", "192.0.2.110:8921"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -176,8 +176,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = PeerStore::new(dir.path());
         let mut peers = BTreeMap::new();
-        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.228:8921"));
-        peers.insert("iid-b".to_string(), peer("iid-b", "192.0.2.204:8921"));
+        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.6:8921"));
+        peers.insert("iid-b".to_string(), peer("iid-b", "192.0.2.110:8921"));
         store.save(&peers).unwrap();
         peers.remove("iid-a");
         store.save(&peers).unwrap();
@@ -203,8 +203,8 @@ mod tests {
         // A legacy file: one genuine dock, one ghost whose dock never bound.
         let file = format!(
             r#"{{"schema":{SCHEMA},"peers":[
-                {{"instance_id":"","endpoint":"192.0.2.101:8921","cred_hex":"aa","pin":[]}},
-                {{"instance_id":"iid-real","endpoint":"10.0.0.12:8921","cred_hex":"bb","pin":[]}}
+                {{"instance_id":"","endpoint":"192.0.2.149:8921","cred_hex":"aa","pin":[]}},
+                {{"instance_id":"iid-real","endpoint":"192.0.2.47:8921","cred_hex":"bb","pin":[]}}
             ]}}"#
         );
         fs::write(store.path(), file).unwrap();
@@ -229,8 +229,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = PeerStore::new(dir.path());
         let mut peers = BTreeMap::new();
-        peers.insert(String::new(), peer("", "192.0.2.101:8921"));
-        peers.insert("iid-real".to_string(), peer("iid-real", "10.0.0.12:8921"));
+        peers.insert(String::new(), peer("", "192.0.2.149:8921"));
+        peers.insert("iid-real".to_string(), peer("iid-real", "192.0.2.47:8921"));
         store.save(&peers).unwrap();
         let loaded = store.load();
         assert_eq!(loaded.len(), 1, "a ghost must not be written to the store");
@@ -245,7 +245,7 @@ mod tests {
         assert!(store.load().is_empty());
         // and a later save recovers the file
         let mut peers = BTreeMap::new();
-        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.228:8921"));
+        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.6:8921"));
         store.save(&peers).unwrap();
         assert_eq!(store.load().len(), 1);
     }
@@ -262,7 +262,7 @@ mod tests {
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
         }
         let mut peers = BTreeMap::new();
-        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.228:8921"));
+        peers.insert("iid-a".to_string(), peer("iid-a", "192.0.2.6:8921"));
         store.save(&peers).unwrap();
         #[cfg(unix)]
         {

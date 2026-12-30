@@ -1,3 +1,0 @@
-# Example mappings for the remote helper. No machine is preconfigured.
-# <local-root> <user@host> [remote-root]
-# /home/reviewer/demo operator@review-node.invalid /home/reviewer/demo

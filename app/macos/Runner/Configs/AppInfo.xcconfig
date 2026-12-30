@@ -8,7 +8,7 @@
 PRODUCT_NAME = session_observer
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = com.robl.observer.sessionObserver
+PRODUCT_BUNDLE_IDENTIFIER = org.example.observerReview.sessionObserver
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 com.robl.observer. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026. All rights reserved.

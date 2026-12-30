@@ -78,7 +78,7 @@ const INBOX_WATCH_INTERVAL: Duration = Duration::from_secs(60);
 /// max staleness of `console-heartbeat` while the console is healthy, which the external
 /// probe `bin/check-flag-console-alive.sh` reads.
 const CONSOLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-/// Basename of the liveness heartbeat file written under `NOSTROMO_REVIEW_FLAGBRIDGE_DIR`. Holds the
+/// Basename of the liveness heartbeat file written under `FLAGBRIDGE_DIR`. Holds the
 /// console's own `now_ms()` as decimal milliseconds, rewritten every
 /// `CONSOLE_HEARTBEAT_INTERVAL`. Its ABSENCE (never written / went stale) is what turns a
 /// silent console death into an alarm — the whole point of §9.8.
@@ -93,28 +93,20 @@ struct Assets;
 pub struct FlagbridgeConfig {
     pub bind: SocketAddr,
     pub dir: PathBuf,
-    /// The console login password. If unset, a random one is generated and logged
-    /// (a bare clone still runs; no committed default — mirrors the bridge gate).
+    /// Supplied by the operator. The daemon refuses an empty password.
     pub password: String,
     pub client_id: String,
     /// The fleet Slack channel ids for the pinned digest (S5.6). Both must be set
-    /// (and a Slack token present in `dir`) for the digest task to run.
+    /// (and Slack explicitly enabled with a token) for the digest task to run.
     pub slack_ask: Option<String>,
     pub slack_inform: Option<String>,
-    /// `#nostromo-bus` channel (name or id) for the Flag XO's `post_bus` + the fleet
-    /// lease (§9.4.4). Defaults to `nostromo-bus` when the Slack sink is wired.
+    /// The bus channel for peer records and the fleet lease. No implicit destination.
     pub slack_bus: Option<String>,
-    /// The bearer token guarding the flag-bridge `/mcp` endpoint (S8.4 live). The flagxo
-    /// `.mcp.json` presents it as `Authorization: Bearer <token>`. Generated + logged if
-    /// unset (mirrors the console password); the flagxo session env must carry the same
-    /// value as `FLAGBRIDGE_MCP_TOKEN`.
+    /// Set FLAGBRIDGE_MCP_TOKEN explicitly to mount the MCP and beat routes.
     pub mcp_token: String,
-    /// The Flag XO runtime home (cwd for the headless `claude`, laid down by
-    /// `install-flagxo-home.sh`). `None` → the driver is NOT launched (the console + MCP
-    /// still serve). S8.5 (the operator `flagxo` login) sets it.
+    /// Optional separate driver's working directory, used for diagnostic messages.
     pub flagxo_home: Option<String>,
-    /// Launch the Flag XO headless driver (needs `flagxo_home` + a real `claude`). Off by
-    /// default so the console runs standalone until the operator opts in.
+    /// Legacy option. Enabling in-process AI sessions is rejected on startup.
     pub flagxo_enable: bool,
     /// Per-ship health-probe cadence in ms (default 30 000). A black-holed ship goes DARK
     /// after three consecutive failures (§9.4.4).
@@ -127,20 +119,13 @@ impl FlagbridgeConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| "127.0.0.1:8930".parse().unwrap());
-        let dir = std::env::var("NOSTROMO_REVIEW_FLAGBRIDGE_DIR")
+        let dir = std::env::var("FLAGBRIDGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
                 let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                PathBuf::from(home).join(".nostromo-review-flag")
+                PathBuf::from(home).join(".nostromo-flag-review")
             });
-        let password = match std::env::var("FLAGBRIDGE_PASS") {
-            Ok(p) if !p.is_empty() => p,
-            _ => {
-                let p = random_hex(12);
-                tracing::warn!("FLAGBRIDGE_PASS unset — generated an unpublished password");
-                p
-            }
-        };
+        let password = std::env::var("FLAGBRIDGE_PASS").unwrap_or_default();
         // The console's identity must OUTLIVE the process. The ship binds a Docking Code
         // to the first client_id that presents it and refuses every other one after that
         // (`broker/src/pairing.rs`: `Some(_) => Err(ConsumeError::BoundElsewhere)`). A
@@ -155,26 +140,17 @@ impl FlagbridgeConfig {
         };
         let slack_ask = std::env::var("FLAGBRIDGE_FLEET_ASK")
             .ok()
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
         let slack_inform = std::env::var("FLAGBRIDGE_FLEET_INFORM")
             .ok()
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
         let slack_bus = std::env::var("FLAGBRIDGE_FLEET_BUS")
             .ok()
-            .filter(|s| !s.is_empty());
-        let mcp_token = match std::env::var("FLAGBRIDGE_MCP_TOKEN") {
-            Ok(t) if !t.is_empty() => t,
-            _ => {
-                let t = random_hex(24);
-                tracing::warn!(
-                    "FLAGBRIDGE_MCP_TOKEN unset — generated one; set it in the flagxo .mcp.json env"
-                );
-                t
-            }
-        };
+            .filter(|s| !s.trim().is_empty());
+        let mcp_token = std::env::var("FLAGBRIDGE_MCP_TOKEN").unwrap_or_default();
         let flagxo_home = std::env::var("FLAGBRIDGE_FLAGXO_HOME")
             .ok()
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
         let flagxo_enable = matches!(
             std::env::var("FLAGBRIDGE_FLAGXO").ok().as_deref(),
             Some("1") | Some("true")
@@ -975,7 +951,7 @@ impl FleetManager {
             )
         } else if logged_in == Some(false) {
             "beating, but NOT LOGGED IN — no turn can succeed until the credential is fixed \
-             (DEPLOY.md §8b)"
+             (see flagbridge/README.md)"
                 .to_string()
         } else if turns_ok == 0 {
             "beating; no turn has completed successfully yet".to_string()
@@ -1986,7 +1962,7 @@ impl FleetManager {
             // how many crew a ship has and nothing about who they are, which is why the
             // tiling check reads "the ship card exposes no crew pane list".
             //
-            // Cost measured live on reviewnode: ~2 KB/ship here, versus the 120–354 KB
+            // Cost measured live on test-host: ~2 KB/ship here, versus the 120–354 KB
             // `/api/ships/:id` a wall would otherwise fetch per ship to obtain the same
             // ~2 KB (that document is 97%+ activity + bus feed). Six ships: ~13 KB
             // instead of 0.7–2.1 MB.
@@ -2489,7 +2465,7 @@ fn rfc3339_to_ms(s: &str) -> Option<i64> {
 /// from the flag-wire stream — so `FlagBridgeTools` return real fleet state, not a fake.
 ///
 /// `channel_lines` / `bus_records` are empty until the console holds a Slack
-/// channel-history reader + a `#nostromo-bus` ring (a follow-on wiring; the tools return
+/// channel-history reader + a `#example-bus` ring (a follow-on wiring; the tools return
 /// well-formed empty results meanwhile — `read_channel` → `{untrusted_text:[]}`).
 impl FleetSource for FleetManager {
     fn harnesses(&self, _now_ms: i64) -> Vec<HarnessView> {
@@ -2652,11 +2628,11 @@ fn sd_notify_watchdog() {
     const MSG: &[u8] = b"WATCHDOG=1";
     // systemd passes either a filesystem path (system services, e.g. /run/systemd/notify)
     // or, prefixed with '@', an abstract-namespace socket (some user sessions).
-    if let Some(name) = path.strip_prefix('@') {
+    if let Some(_name) = path.strip_prefix('@') {
         #[cfg(target_os = "linux")]
         {
             use std::os::linux::net::SocketAddrExt;
-            if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) {
+            if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(_name.as_bytes()) {
                 let _ = sock.send_to_addr(MSG, &addr);
             }
         }
@@ -3006,6 +2982,7 @@ pub struct DockRequest {
 const COOKIE: &str = "nostromo_flag_session";
 
 pub struct Auth {
+    secure_cookie: bool,
     password: String,
     secret: [u8; 32],
 }
@@ -3015,7 +2992,14 @@ impl Auth {
         use rand::RngCore;
         let mut secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret);
-        Auth { password, secret }
+        Auth {
+            password,
+            secret,
+            secure_cookie: false,
+        }
+    }
+    fn cookie_suffix(&self) -> &'static str {
+        if self.secure_cookie { "; Secure" } else { "" }
     }
     fn check_password(&self, given: &str) -> bool {
         use subtle::ConstantTimeEq;
@@ -3412,8 +3396,9 @@ async fn login(State(state): State<AppState>, Json(body): Json<LoginBody>) -> Re
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let cookie = format!(
-        "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
-        state.auth.mint_cookie()
+        "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/{}",
+        state.auth.mint_cookie(),
+        state.auth.cookie_suffix()
     );
     let next = sanitize_next(body.next.as_deref());
     (
@@ -3444,8 +3429,11 @@ fn sanitize_next(next: Option<&str>) -> String {
     }
 }
 
-async fn logout() -> Response {
-    let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+async fn logout(State(state): State<AppState>) -> Response {
+    let cookie = format!(
+        "{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        state.auth.cookie_suffix()
+    );
     ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
 }
 
@@ -3823,7 +3811,7 @@ fn default_scrollback_lines() -> u32 {
 /// console TLS key, and the human `/input`+`/control` creds). Returns the fatal
 /// message when the operator tried to enable it (`FLAGBRIDGE_FLAGXO`), `None`
 /// otherwise. The compliant tier runs under its own `flagxo` login via
-/// `nostromo-flagxo.service` (DEPLOY.md §8).
+/// `nostromo-flagxo`.
 pub(crate) fn reject_in_process_flagxo(enable: bool, home: &Option<String>) -> Option<String> {
     if !enable {
         return None;
@@ -3833,21 +3821,31 @@ pub(crate) fn reject_in_process_flagxo(enable: bool, home: &Option<String>) -> O
          REJECTED (decision-6: it runs the AI's `claude` under the console login, sharing \
          FLAGBRIDGE_PASS + the console TLS key + the human /input+/control creds). Unset \
          FLAGBRIDGE_FLAGXO and run the Flag XO under its own `flagxo` login via \
-         nostromo-flagxo.service (see DEPLOY.md §8)."
+         the separate nostromo-flagxo binary."
     ))
 }
 
 pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
-    if !cfg.bind.ip().is_loopback() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Use a loopback console address for review"));
-    }
     // HARD GATE (decision-6): the console must NEVER spawn the Flag XO in-process —
     // that runs the AI's `claude` under the CONSOLE login, sharing FLAGBRIDGE_PASS,
     // the console TLS key, and the human /input+/control creds (decision-6 REJECTED).
     // Refuse to START rather than let any deploy select the rejected topology; the
-    // compliant tier runs under its own `flagxo` login via nostromo-flagxo.service.
+    // compliant tier runs under its own `flagxo` login via nostromo-flagxo.
     if let Some(msg) = reject_in_process_flagxo(cfg.flagxo_enable, &cfg.flagxo_home) {
         return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, msg));
+    }
+    if cfg.password.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "set FLAGBRIDGE_PASS before starting the console",
+        ));
+    }
+    let plaintext = std::env::var("FLAGBRIDGE_TLS").as_deref() == Ok("0");
+    if plaintext && !cfg.bind.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "FLAGBRIDGE_TLS=0 is restricted to loopback",
+        ));
     }
     std::fs::create_dir_all(&cfg.dir)?;
     let manager = Arc::new(
@@ -3898,20 +3896,19 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
         _ => {}
     }
 
-    let auth = Arc::new(Auth::new(cfg.password.clone()));
+    let auth = Arc::new(Auth {
+        secure_cookie: !plaintext,
+        ..Auth::new(cfg.password.clone())
+    });
     // ONE FlagBridgeTools, owned here and shared by the MCP transport now and the S8.5
     // headless driver later (one fleet lease, one hash-chained audit, one per-tick
     // counter set). The console IS the live FleetSource.
     let fleet_source: Arc<dyn FleetSource> = manager.clone();
     let mut tools = FlagBridgeTools::new(fleet_source, cfg.dir.clone());
     // Wire the console's Slack sink so post_flag/post_bus actually deliver (§9.4.4 §7):
-    // [FLAG] status → #nostromo-fleet-inform, peer records + fleet lease → #nostromo-bus.
+    // [FLAG] status → #example-inform, peer records + fleet lease → #example-bus.
     if slack.enabled() {
-        if let Some(inform) = cfg.slack_inform.clone() {
-            let bus = cfg
-                .slack_bus
-                .clone()
-                .unwrap_or_else(|| "nostromo-bus".to_string());
+        if let (Some(inform), Some(bus)) = (cfg.slack_inform.clone(), cfg.slack_bus.clone()) {
             tools = tools.with_slack(crate::flagxo::FlagBridgeSlack {
                 slack: slack.clone(),
                 inform,
@@ -3919,32 +3916,22 @@ pub async fn run(cfg: FlagbridgeConfig) -> std::io::Result<()> {
             });
             tracing::info!("flag-bridge Slack sink wired (post_flag/post_bus deliver)");
         } else {
-            tracing::info!("Slack present but FLEET_INFORM unset — post_flag/post_bus audit-only");
+            tracing::info!("Missing FLAGBRIDGE_FLEET_INFORM or FLAGBRIDGE_FLEET_BUS — post_flag/post_bus audit-only");
         }
     }
     let tools = Arc::new(tools);
 
-    // NOTE (decision-6): the console does NOT spawn the Flag XO in-process — that path
-    // was removed and is hard-gated at the top of `run()` (`reject_in_process_flagxo`).
-    // The Flag XO runs under its OWN `flagxo` login via `nostromo-flagxo.service`
-    // (`src/bin/nostromo-flagxo.rs`), which sets the MCP handshake env
-    // (FLAG_BRIDGE_MCP_URL / FLAGBRIDGE_MCP_TOKEN / NODE_EXTRA_CA_CERTS) from its own
-    // EnvironmentFile — never from this console process. See DEPLOY.md §8.
+    // Never spawn a driver in the console. Only an explicitly configured bearer
+    // enables the separate driver's tools and heartbeat endpoints.
+    let mut router = app(manager.clone(), auth);
+    if !cfg.mcp_token.trim().is_empty() {
+        router = router
+            .merge(mcp_router(tools, cfg.mcp_token.clone()))
+            .merge(flagxo_beat_router(manager, cfg.mcp_token.clone()));
+        tracing::info!("MCP and beat endpoints enabled");
+    }
 
-    // The flag-bridge MCP (`/mcp`, bearer-authed) alongside the browser console: the
-    // Flag XO session dials it; the human viewer uses the cookie-gated `/api/*`.
-    tracing::info!("flag-bridge MCP mounted at /mcp (bearer FLAGBRIDGE_MCP_TOKEN)");
-    // …and the Flag XO's beat ingest beside it. The driver runs as `flagxo` and this
-    // console as `flag` with ProtectHome=read-only, so no file the driver writes is
-    // readable here — the network is the only channel by which the operator can learn
-    // the AI tier is alive.
-    tracing::info!("flag-bridge beat ingest mounted at /flagxo/beat (same bearer)");
-    let router = app(manager.clone(), auth)
-        .merge(mcp_router(tools, cfg.mcp_token.clone()))
-        .merge(flagxo_beat_router(manager, cfg.mcp_token.clone()));
-
-    // FLAGBRIDGE_TLS=0 is the plaintext-loopback escape hatch (headless tests / dev).
-    if std::env::var("FLAGBRIDGE_TLS").as_deref() == Ok("0") {
+    if plaintext {
         let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
         tracing::info!(bind = %cfg.bind, "listening PLAINTEXT (FLAGBRIDGE_TLS=0)");
         return axum::serve(listener, router.into_make_service())
@@ -4290,17 +4277,17 @@ mod tests {
         // Disabled → no rejection (the normal, compliant case).
         assert!(reject_in_process_flagxo(false, &None).is_none());
         assert!(
-            reject_in_process_flagxo(false, &Some("/home/reviewer/nostromo-flag".into())).is_none()
+            reject_in_process_flagxo(false, &Some("/example/driver/nostromo-flag".into())).is_none()
         );
         // Enabled → a fatal message that names the compliant path.
-        let msg = reject_in_process_flagxo(true, &Some("/home/reviewer/nostromo-flag".into()))
+        let msg = reject_in_process_flagxo(true, &Some("/example/driver/nostromo-flag".into()))
             .expect("enabling the in-process Flag XO must be rejected");
         assert!(
             msg.contains("REJECTED"),
             "message names the rejection: {msg}"
         );
         assert!(
-            msg.contains("nostromo-flagxo.service"),
+            msg.contains("nostromo-flagxo"),
             "message points to the compliant unit: {msg}"
         );
     }

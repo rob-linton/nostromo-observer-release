@@ -37,16 +37,16 @@ void main() {
   });
 
   group('ptyClaudeArgs (XO + pty workers)', () {
-    test('retain permission checks; effort and model when given', () {
+    test('preserves normal permissions and forwards effort and model', () {
       final a = ptyClaudeArgs(effort: 'xhigh', model: 'claude-opus-4-8');
-      expect(a, isNot(contains('--' 'dangerously-skip-permissions')));
+      expect(a, isNot(contains('--dangerously-skip-permissions')));
       expect(valueOf(a, '--effort'), 'xhigh');
       expect(valueOf(a, '--model'), 'claude-opus-4-8');
     });
     test('no effort level → no --effort flag at all', () {
       final a = ptyClaudeArgs(effort: null, model: null);
       expect(a.contains('--effort'), isFalse);
-      expect(a, isNot(contains('--' 'dangerously-skip-permissions')));
+      expect(a, isNot(contains('--dangerously-skip-permissions')));
     });
     test('always forces ultracode off (a settings-file ultracode:true '
         'would otherwise beat --effort)', () {
@@ -67,7 +67,7 @@ void main() {
       expect(valueOf(a, '--input-format'), 'stream-json');
       expect(valueOf(a, '--output-format'), 'stream-json');
       expect(a, contains('--verbose'));
-      expect(a, isNot(contains('--' 'dangerously-skip-permissions')));
+      expect(a, isNot(contains('--dangerously-skip-permissions')));
       expect(valueOf(a, '--effort'), 'xhigh');
       expect(a.contains('--model'), isFalse);
       expect(a.contains('--include-partial-messages'), isFalse);

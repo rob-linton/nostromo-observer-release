@@ -13,32 +13,32 @@ const ip = (id, addr) => ({ id, ip: addr, since_ms: 1_700_000_000_000 + id });
 
 test('S11 parity: the ship’s clients are grouped by IP and counted, exactly as the bridge does', () => {
   const r = groupClients({
-    clients: [ip(1, '192.0.2.105'), ip(2, '192.0.2.105'), ip(3, '192.0.2.65')],
+    clients: [ip(1, '192.0.2.11'), ip(2, '192.0.2.11'), ip(3, '192.0.2.124')],
     myClientId: 2,
   });
   assert.equal(r.source, SOURCE.SHIP, 'a real list is reported as the ship’s own');
   const boxes = r.boxes.filter((b) => b.kind === 'client');
   assert.equal(boxes.length, 2, 'three clients on two IPs group into two boxes');
-  const shared = boxes.find((b) => b.label === '192.0.2.105');
+  const shared = boxes.find((b) => b.label === '192.0.2.11');
   assert.equal(shared.n, 2, 'duplicates on one IP are counted, not listed twice');
-  assert.equal(boxes.find((b) => b.label === '192.0.2.65').n, 1);
+  assert.equal(boxes.find((b) => b.label === '192.0.2.124').n, 1);
 });
 
 test('S11 parity: "(you)" is marked by CLIENT ID, and only the row that is actually us', () => {
   const r = groupClients({
-    clients: [ip(1, '192.0.2.105'), ip(2, '192.0.2.105'), ip(3, '192.0.2.65')],
+    clients: [ip(1, '192.0.2.11'), ip(2, '192.0.2.11'), ip(3, '192.0.2.124')],
     myClientId: 3,
   });
   assert.equal(r.youKnown, true);
   const you = r.boxes.filter((b) => b.you);
   assert.equal(you.length, 1, 'exactly one group is us');
-  assert.equal(you[0].label, '192.0.2.65', 'the group holding OUR id, not the busiest one');
+  assert.equal(you[0].label, '192.0.2.124', 'the group holding OUR id, not the busiest one');
 });
 
 test('S11: with no id from the ship, NO row is marked "you" — a guess by IP is wrong behind one NAT', () => {
   // Two consoles on one dev box share an IP. Marking the shared row "(you)" would tell the
   // operator that the other console is them. Better to say nothing and admit it.
-  const r = groupClients({ clients: [ip(1, '192.0.2.105'), ip(2, '192.0.2.105')] });
+  const r = groupClients({ clients: [ip(1, '192.0.2.11'), ip(2, '192.0.2.11')] });
   assert.equal(r.youKnown, false, 'the console knows it cannot identify itself');
   assert.equal(r.boxes.filter((b) => b.you).length, 0, 'so it marks nobody');
 });
@@ -61,7 +61,7 @@ test('S11 superset: named consoles off the roster are ADDITIVE evidence, never m
   // There is no join key between a console label and a client IP. Folding them together
   // would invent an attribution the data does not support.
   const r = groupClients({
-    clients: [ip(1, '192.0.2.105')],
+    clients: [ip(1, '192.0.2.11')],
     myClientId: 1,
     consoleLabels: ['captain-laptop', 'captain-laptop', 'ops-desk'],
   });
@@ -71,7 +71,7 @@ test('S11 superset: named consoles off the roster are ADDITIVE evidence, never m
   assert.equal(named.length, 2, 'two distinct labels');
   assert.equal(named.find((b) => b.label === 'captain-laptop').n, 2, 'held on two panes');
   assert.equal(
-    r.boxes.filter((b) => b.label === '192.0.2.105').length,
+    r.boxes.filter((b) => b.label === '192.0.2.11').length,
     1,
     'the IP row is untouched by the labels',
   );
@@ -79,7 +79,7 @@ test('S11 superset: named consoles off the roster are ADDITIVE evidence, never m
 
 test('S11: junk rows are dropped rather than rendered as blank boxes', () => {
   const r = groupClients({
-    clients: [ip(1, '192.0.2.105'), { id: 2 }, { id: 3, ip: '   ' }, null],
+    clients: [ip(1, '192.0.2.11'), { id: 2 }, { id: 3, ip: '   ' }, null],
     myClientId: 1,
   });
   assert.equal(r.boxes.filter((b) => b.kind === 'client').length, 1);

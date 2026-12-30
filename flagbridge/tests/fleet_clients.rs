@@ -34,7 +34,7 @@ const IID: &str = "iid-CLIENTS-01";
 async fn ship_ws(up: WebSocketUpgrade) -> Response {
     up.on_upgrade(|mut socket: WebSocket| async move {
         // This console's own id on the ship's fan-out.
-        let whoami = json!({ "t": "whoami", "id": 7, "ip": "192.0.2.105" }).to_string();
+        let whoami = json!({ "t": "whoami", "id": 7, "ip": "192.0.2.11" }).to_string();
         let _ = socket.send(Message::Text(whoami)).await;
 
         // Three attached clients on two IPs — one of them (id 7) is this console. The
@@ -43,9 +43,9 @@ async fn ship_ws(up: WebSocketUpgrade) -> Response {
         let clients = json!({
             "t": "clients",
             "clients": [
-                { "id": 5, "ip": "192.0.2.105", "since_ms": 1_700_000_000_000i64 },
-                { "id": 7, "ip": "192.0.2.105", "since_ms": 1_700_000_000_100i64 },
-                { "id": 9, "ip": "192.0.2.65", "since_ms": 1_700_000_000_200i64 }
+                { "id": 5, "ip": "192.0.2.11", "since_ms": 1_700_000_000_000i64 },
+                { "id": 7, "ip": "192.0.2.11", "since_ms": 1_700_000_000_100i64 },
+                { "id": 9, "ip": "192.0.2.124", "since_ms": 1_700_000_000_200i64 }
             ]
         })
         .to_string();
@@ -85,14 +85,14 @@ async fn silent_ws(up: WebSocketUpgrade) -> Response {
 async fn ship_pair(Json(_b): Json<Value>) -> Json<Value> {
     Json(json!({
         "ok": true, "client_id": "c", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" },
         "expires_at": 1893456000000i64
     }))
 }
 
 async fn ship_identity() -> Json<Value> {
     Json(
-        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }),
+        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" }),
     )
 }
 
@@ -168,7 +168,7 @@ async fn a_ship_that_reports_its_clients_populates_the_drill_in() {
     let ids: Vec<i64> = clients.iter().map(|c| c["id"].as_i64().unwrap()).collect();
     assert_eq!(ids, vec![5, 7, 9], "ids preserved, in the ship's order");
     let ips: Vec<&str> = clients.iter().map(|c| c["ip"].as_str().unwrap()).collect();
-    assert_eq!(ips, vec!["192.0.2.105", "192.0.2.105", "192.0.2.65"]);
+    assert_eq!(ips, vec!["192.0.2.11", "192.0.2.11", "192.0.2.124"]);
     assert_eq!(
         clients[0]["since_ms"].as_i64(),
         Some(1_700_000_000_000),

@@ -7,23 +7,13 @@
 /// level ([kSpawnSeedEffortEnvVar]), and a later `/effort` change in the XO is
 /// relayed live as a `/effort <level>` turn (broker `effort_relay.rs`; the
 /// standard levels only — never ultracode).
-/// (`/clear` keeps the launch level — verified live on claude 2.1.280 — so the
-/// controller's context-overflow recovery does not re-assert it.)
 ///
 /// Every launch also carries `--settings '{"ultracode":false}'`
 /// (`kNoUltracodeArgs`, claude_args.dart), because an `"ultracode": true` in
 /// ANY settings source would otherwise start the pane in ultracode despite
 /// `--effort`.
 ///
-/// One override sits outside this file: a `CLAUDE_CODE_EFFORT_LEVEL` in the
-/// term's environment reaches every pane (env.dart passes the `CLAUDE_` prefix)
-/// and claude lets it override `--effort`. Leave it unset.
-///
-/// The level comes from the repo-root `.env` lever [kSpawnEffortEnvVar]
-/// (`OBSERVER_TERM_EFFORT`), which `term/startup.sh` exports into the term's
-/// environment and every child term inherits. Kept pure and dependency-free
-/// (the env is passed in, the warning sink is injectable) so every branch is
-/// unit-testable — see `test/effort_test.dart`.
+/// [kSpawnEffortEnvVar] selects the level unless a worker seed overrides it.
 library;
 
 import 'dart:io' show stderr;
@@ -36,7 +26,7 @@ const String kDefaultSpawnEffort = 'high';
 /// The levels the harness passes as `--effort` — the ones `claude --help` lists.
 /// `ultracode` is deliberately NOT here. `claude` does accept it as an unlisted
 /// `--effort` alias (since 2.1.203), which would switch ultracode on, but the
-/// operator directive (2026-09-23) is no ultracode — so asking for it
+/// launcher disables ultracode, so asking for it
 /// is refused like any other invalid value: warn and fall back to the default.
 const Set<String> kValidSpawnEfforts = {
   'low',
@@ -63,7 +53,7 @@ const String kSpawnEffortEnvVar = 'OBSERVER_TERM_EFFORT';
 /// CURRENT effort (read from its screen by the broker), so a new worker starts
 /// at the XO's level. Takes precedence over [kSpawnEffortEnvVar] when it holds a
 /// valid level; anything else (empty, ultracode, garbage) is ignored.
-const String kSpawnSeedEffortEnvVar = 'OBSERVER_TERM_SPAWN_EFFORT';
+const String kSpawnSeedEffortEnvVar = 'OBSERVER_REVIEW_SPAWN_EFFORT';
 
 /// The effort level named in claude's reply to an `/effort` command —
 /// `Set effort level to xhigh (…)` or `Current effort level: xhigh (…)` — or

@@ -853,7 +853,7 @@ mod tests {
             "label": "w2",
             "role": "worker",
             "ready": true,
-            "cwd": "/home/reviewer/src/cso-w2",
+            "cwd": "/workspace/worker-2",
             "topic": "bridge + shared crates",
             "model": "claude-opus-4-8",
             "visible": true,
@@ -861,7 +861,7 @@ mod tests {
             "console_active_by": "captain-laptop"
         });
         let s = parse_summary(&v).expect("parse");
-        assert_eq!(s.cwd.as_deref(), Some("/home/reviewer/src/cso-w2"));
+        assert_eq!(s.cwd.as_deref(), Some("/workspace/worker-2"));
         assert_eq!(s.topic.as_deref(), Some("bridge + shared crates"));
         assert_eq!(s.model.as_deref(), Some("claude-opus-4-8"));
         assert_eq!(s.visible, Some(true));
@@ -1124,19 +1124,19 @@ mod tests {
         // H10: the console gets identity + Mission in the same frame as its panes.
         let panes: Vec<PaneSummary> = vec![];
         let identity =
-            json!({"schema": "nostromo.identity/1", "login": "operator2", "hostname": "box"});
+            json!({"schema": "nostromo.identity/1", "login": "sample-user", "hostname": "box"});
         let summary =
             json!({"schema": "nostromo.harness-summary/1", "plan": {"name": "Flag Bridge"}});
         let s = roster_envelope(&panes, true, &identity, &summary, &serde_json::Value::Null);
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["t"], "roster");
         assert_eq!(v["broker"], "online");
-        assert_eq!(v["identity"]["login"], "operator2");
+        assert_eq!(v["identity"]["login"], "sample-user");
         assert_eq!(v["summary"]["plan"]["name"], "Flag Bridge");
         // Offline path still carries the last-known identity/summary.
         let s2 = roster_envelope(&panes, false, &identity, &summary, &serde_json::Value::Null);
         let v2: serde_json::Value = serde_json::from_str(&s2).unwrap();
         assert_eq!(v2["broker"], "offline");
-        assert_eq!(v2["identity"]["login"], "operator2");
+        assert_eq!(v2["identity"]["login"], "sample-user");
     }
 }

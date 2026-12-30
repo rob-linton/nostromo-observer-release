@@ -1,9 +1,7 @@
 //! Password gate + signed session cookie.
 //!
-//! SECURITY MODEL. The bridge is the only thing facing the WireGuard network;
-//! the broker stays loopback-only and never learns the bridge exists. Because
-//! other staff share the VPN, the WireGuard tunnel is NOT treated as the
-//! perimeter — every UI/API/WS route requires a valid session, minted only by
+//! The broker stays on loopback. Network access alone never grants a browser
+//! session. Each protected UI, API or WebSocket route checks the session after
 //! presenting the configured username + password. Credentials are compared in
 //! constant time (HMAC-tag compare, so even length doesn't leak), a fixed delay
 //! blunts brute force, and the session cookie is an HMAC-signed, HttpOnly,
@@ -22,7 +20,6 @@ use axum::{
 };
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -42,40 +39,15 @@ const DEFAULT_USER: &str = "captain";
 pub struct Creds {
     pub user: String,
     pub pass: String,
-    /// True when `BRIDGE_PASS` was NOT set, so `pass` is a random one-time value
-    /// rather than an operator-chosen secret. `main` refuses to serve a
-    /// non-loopback bind in this state (the login is the VPN-facing perimeter).
-    is_default: bool,
 }
 
 impl Creds {
     pub fn from_env() -> Self {
-        let user = std::env::var("BRIDGE_USER")
-            .ok()
-            .unwrap_or_else(|| DEFAULT_USER.into());
-        // The password is the secret — there is deliberately NO committed
-        // default. If unset, generate a random one-time password (only usable on
-        // a loopback bind; main bails on a non-loopback bind when this is the
-        // case) so there is nothing guessable shipped in the repo.
-        match std::env::var("BRIDGE_PASS") {
-            Ok(pass) if !pass.is_empty() => Creds {
-                user,
-                pass,
-                is_default: false,
-            },
-            _ => {
-                let mut b = [0u8; 9];
-                rand::thread_rng().fill_bytes(&mut b);
-                Creds {
-                    user,
-                    pass: hex::encode(b),
-                    is_default: true,
-                }
-            }
+        Creds {
+            user: std::env::var("BRIDGE_USER").unwrap_or_else(|_| DEFAULT_USER.into()),
+            // Empty values are rejected before the daemon reads broker credentials.
+            pass: std::env::var("BRIDGE_PASS").unwrap_or_default(),
         }
-    }
-    pub fn is_default(&self) -> bool {
-        self.is_default
     }
 }
 
@@ -190,7 +162,7 @@ fn client_ip(state: &AppState, req: &Request) -> String {
 }
 
 /// A synthetic peer for a cookie (password) session: scope from
-/// [`console_auth::cookie_scope`] (view on a non-loopback bind), control window
+/// [`console_auth::cookie_scope`] (view by default), control window
 /// open. It runs the SAME console-auth gate as a real console, so a cookie
 /// session on a WG bind is view-only.
 fn cookie_peer(user: &str, scope: console_auth::Scope) -> console_auth::PeerRecord {
@@ -232,7 +204,7 @@ pub async fn require_session(State(state): State<AppState>, req: Request, next: 
                 .into_response(),
         };
     }
-    // 2. Cookie (password) session — scope defaults per bind (view on non-loopback).
+    // 2. Cookie (password) session — read-only unless explicitly configured.
     if let Some(user) = session_user(&state, req.headers()) {
         let scope = console_auth::cookie_scope(state.cookie_scope, state.bind_loopback);
         let peer = cookie_peer(&user, scope);

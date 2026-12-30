@@ -1,5 +1,5 @@
 //! S8.3/S8.4 (F5): the driver's observe-only gate is LIVE — `sync_lease` reads the fleet
-//! lease off `#nostromo-bus` and `can_act()` is false while a peer Flag Bridge holds a
+//! lease off `#example-bus` and `can_act()` is false while a peer Flag Bridge holds a
 //! live lease, true once it lapses (the driver acquires + acts). Exercised directly
 //! against a fake Slack — no `claude` needed.
 
@@ -19,7 +19,7 @@ use flagbridge::flagxo::{
 };
 use flagbridge::model::{Identity, PaneSummary, Summary};
 
-const BUS: &str = "C06D9A12EB";
+const BUS: &str = "CEXAMPLE1";
 
 struct Empty;
 impl FleetSource for Empty {
@@ -78,10 +78,10 @@ async fn spawn_stateful_slack() -> String {
 }
 
 fn bridge(base: &str, dir: &std::path::Path) -> FlagBridgeTools {
-    let slack = nostromo_slack::Slack::with_base(Some("xoxb-test".into()), base.to_string());
+    let slack = nostromo_slack::Slack::with_base(Some("fixture-token".into()), base.to_string());
     FlagBridgeTools::new(Arc::new(Empty), dir.into()).with_slack(FlagBridgeSlack {
         slack,
-        inform: "C07A463EA4".into(),
+        inform: "CEXAMPLE3".into(),
         bus: BUS.into(),
     })
 }

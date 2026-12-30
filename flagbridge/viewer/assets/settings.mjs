@@ -4,10 +4,7 @@
 // (keychain, own TLS fingerprint, audit export, log-out-all). Pure model +
 // validation; the DOM binds to it. node --test covers it.
 
-// LCARS ("Star Trek") is the DEFAULT console theme (operator order 2026-09-06); crt / light /
-// dark / graphite stay selectable and a persisted choice always wins over the default. `graphite`
-// (added 2026-09-09) is a dark theme in the graphite brand palette — Graphite grounds, off-white/
-// platinum text, ORANGE (#ff6600) highlights (brand accent 2, not the red accent 1).
+// Saved preferences take precedence over the default console theme.
 export const THEMES = ['lcars', 'crt', 'light', 'dark', 'graphite'];
 export const ARM_WINDOW_MIN = { min: 1, max: 60, default: 5 };
 

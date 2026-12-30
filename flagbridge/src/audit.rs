@@ -9,7 +9,7 @@
 //! payload the broker also hashes); reconcile the exact canonicalisation when the
 //! send path is wired to the live bridge (S5.4).
 //!
-//! Rows land in `~/.nostromo-review-flag/audit-YYYY-MM-DD.jsonl` (0600, UTC-dated,
+//! Rows land in `~/.nostromo-flag-review/audit-YYYY-MM-DD.jsonl` (0600, UTC-dated,
 //! append-only), exportable as-is.
 
 use std::fs::OpenOptions;

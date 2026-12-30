@@ -11,14 +11,26 @@ import '../data/ws_client.dart';
 
 // ---------- singletons ----------
 
-/// Max prompt history kept per session (ring-buffer cap + refetch limit).
-/// The backend's `/sessions/:id/prompts` endpoint caps at 50 as well.
+/// Max prompt history retained from snapshots and stream events.
 const _kMaxPrompts = 50;
 
-final apiClientProvider = Provider<ApiClient>((ref) => ApiClient());
+// Only an explicit, valid compile-time port enables loopback traffic.
+const reviewPort = int.fromEnvironment('OBSERVER_REVIEW_PORT');
+const offlinePreview = reviewPort <= 0 || reviewPort > 65535;
+const sessionPrefsPrefix = offlinePreview ? 'preview' : 'review';
+
+final apiClientProvider = Provider<ApiClient>((ref) {
+  if (offlinePreview) throw StateError('Offline preview has no API client');
+  return ApiClient(baseUrl: 'http://127.0.0.1:$reviewPort');
+});
 
 final wsClientProvider = Provider<WsClient>((ref) {
-  final client = WsClient(api: ref.watch(apiClientProvider));
+  final client = offlinePreview
+      ? WsClient.offline()
+      : WsClient(
+          api: ref.watch(apiClientProvider),
+          url: 'ws://127.0.0.1:$reviewPort/ws',
+        );
   ref.onDispose(client.dispose);
   return client;
 });
@@ -34,70 +46,39 @@ final connectionStatusProvider = StreamProvider<WsConnectionStatus>((ref) {
 class SessionsNotifier extends StateNotifier<Map<String, Session>> {
   final Ref ref;
   StreamSubscription? _sub;
-  Timer? _promptPoll;
-  // Coalesce per-session prompt refetches — at most one in flight at a time.
-  final Set<String> _promptFetchInFlight = {};
 
-  SessionsNotifier(this.ref) : super(const {}) {
+  SessionsNotifier(this.ref) : super(offlinePreview ? _sampleSessions() : const {}) {
     _sub = ref.read(wsClientProvider).stream.listen(_onMsg);
-    // Poll active sessions for prompt-freshness every 5 s. VS Code sessions
-    // don't fire UserPromptSubmit hooks reliably, so we can't depend on an
-    // event-driven refresh.
-    _promptPoll = Timer.periodic(const Duration(seconds: 5), (_) {
-      for (final entry in state.entries) {
-        if (_isActive(entry.value.state)) {
-          unawaited(_refreshPrompts(entry.key));
-        }
-      }
-    });
   }
 
-  static bool _isActive(SessionState s) =>
-      s == SessionState.busyTool ||
-      s == SessionState.busyThinking ||
-      s == SessionState.waitingInput;
+  static Map<String, Session> _sampleSessions() {
+    final now = DateTime.now().millisecondsSinceEpoch / 1000;
+    const examples = [
+      ('calendar', SessionState.busyTool, 'Test recurring events', 'Run the date range tests.'),
+      ('reader', SessionState.waitingInput, 'Review text size controls', 'Show the large type layout.'),
+      ('notes', SessionState.idle, 'Check the export format', 'Verify Markdown headings.'),
+    ];
+    return {
+      for (final (name, state, headline, prompt) in examples)
+        name: Session(
+          sessionId: name,
+          cwd: '/demo/$name',
+          projectName: name,
+          startedAt: now - 300,
+          lastEventAt: now - 20,
+          lastEventId: 1,
+          state: state,
+          currentTool: state == SessionState.busyTool ? 'Test' : null,
+          headline: headline,
+          lastPrompts: [SessionPrompt(ts: now - 60, prompt: prompt)],
+        ),
+    };
+  }
 
   @override
   void dispose() {
-    _promptPoll?.cancel();
     _sub?.cancel();
     super.dispose();
-  }
-
-  /// Async refetch of the last-5 prompts for a session. Used after any event
-  /// for that session arrives — the VS Code extension doesn't fire a
-  /// `UserPromptSubmit` hook, so the only reliable way to keep prompts fresh
-  /// is to re-read the session's transcript (which the backend does on
-  /// every `/sessions/:id/prompts` call).
-  Future<void> _refreshPrompts(String sessionId) async {
-    if (_promptFetchInFlight.contains(sessionId)) return;
-    _promptFetchInFlight.add(sessionId);
-    try {
-      final api = ref.read(apiClientProvider);
-      final resp = await api.getPrompts(sessionId, limit: _kMaxPrompts);
-      final existing = state[sessionId];
-      if (existing == null) return;
-      // Only update if something actually changed to avoid a rebuild storm.
-      final sameLen = existing.lastPrompts.length == resp.prompts.length;
-      final sameTexts = sameLen &&
-          List.generate(resp.prompts.length, (i) => i).every(
-            (i) => existing.lastPrompts[i].prompt == resp.prompts[i].prompt,
-          );
-      final sameHeadline = existing.headline == resp.headline;
-      if (sameTexts && sameHeadline) return;
-      state = {
-        ...state,
-        sessionId: existing.copyWith(
-          lastPrompts: resp.prompts,
-          headline: resp.headline,
-          resetHeadline: resp.headline == null,
-        ),
-      };
-    } catch (_) {
-      /* best-effort */
-    } finally {
-      _promptFetchInFlight.remove(sessionId);
-    }
   }
 
   void _onMsg(WsMessage m) {
@@ -130,9 +111,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
             resetCurrentTool: reset,
           ),
         };
-        // Prompt freshness is driven by the 5 s poll above, not by per-event
-        // refetch — the VS Code extension doesn't fire UserPromptSubmit
-        // reliably, so individual events here wouldn't catch new prompts anyway.
       case WsState st:
         final s = state[st.sessionId];
         if (s == null) return;
@@ -159,8 +137,7 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
       case WsCompactBoundary cb:
         final s = state[cb.sessionId];
         if (s == null) return;
-        // Flush the ring buffer + headline; the 5 s poll will refetch, and
-        // an immediate refetch races in parallel for a faster update.
+        // Reset prompt history until the next stream event.
         state = {
           ...state,
           cb.sessionId: s.copyWith(
@@ -168,7 +145,6 @@ class SessionsNotifier extends StateNotifier<Map<String, Session>> {
             resetHeadline: true,
           ),
         };
-        unawaited(_refreshPrompts(cb.sessionId));
       case WsSessionNew n:
         state = {...state, n.session.sessionId: n.session};
       case WsSessionEnd e:

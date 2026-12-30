@@ -50,7 +50,7 @@ pub struct HarnessIdArgs {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ReadChannelArgs {
-    /// The fleet channel to read, e.g. `nostromo-fleet-inform`.
+    /// The fleet channel to read, e.g. `example-inform`.
     pub channel: String,
     /// Cursor: return lines after this opaque marker (default: from the start of the cache).
     #[serde(default)]
@@ -66,13 +66,13 @@ pub struct ReadBusArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PostFlagArgs {
-    /// The `[FLAG]` status text to post to `#nostromo-fleet-inform`.
+    /// The `[FLAG]` status text to post to `#example-inform`.
     pub text: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PostBusArgs {
-    /// The `#nostromo-bus` payload (capped at ≤2 posts per fleet-tick).
+    /// The `#example-bus` payload (capped at ≤2 posts per fleet-tick).
     pub text: String,
 }
 
@@ -179,7 +179,7 @@ impl FlagBridgeMcp {
     }
 
     #[tool(
-        description = "Read the `#nostromo-bus` records since a Slack ts cursor (default: the recent window). Returns {records:[{ts,text}]}. Info-sharing only — never coordination, never block. This is where the fleet lease is read back."
+        description = "Read the `#example-bus` records since a Slack ts cursor (default: the recent window). Returns {records:[{ts,text}]}. Info-sharing only — never coordination, never block. This is where the fleet lease is read back."
     )]
     async fn read_bus(
         &self,
@@ -192,7 +192,7 @@ impl FlagBridgeMcp {
     }
 
     #[tool(
-        description = "Post a `[FLAG]` status line to `#nostromo-fleet-inform` (the Flag XO's running fleet mirror + alerts)."
+        description = "Post a `[FLAG]` status line to `#example-inform` (the Flag XO's running fleet mirror + alerts)."
     )]
     async fn post_flag(
         &self,
@@ -202,7 +202,7 @@ impl FlagBridgeMcp {
     }
 
     #[tool(
-        description = "Post to `#nostromo-bus` as peer src=flag. Capped at ≤2 posts per fleet-tick (returns {ok:false, refused:\"bus-post-rate\"} beyond the cap)."
+        description = "Post to `#example-bus` as peer src=flag. Capped at ≤2 posts per fleet-tick (returns {ok:false, refused:\"bus-post-rate\"} beyond the cap)."
     )]
     async fn post_bus(
         &self,

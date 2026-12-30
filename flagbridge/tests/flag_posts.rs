@@ -1,7 +1,7 @@
 //! S8.4 (F3): post_flag/post_bus actually DELIVER through the console's Slack app — the
 //! both-halves proof (assert on the sink), not a unit test on a fake FleetSource. A fake
 //! Slack server records every `chat.postMessage`; post_flag lands `[FLAG]`-prefixed on
-//! `#nostromo-fleet-inform`, post_bus lands on `#nostromo-bus`.
+//! `#example-inform`, post_bus lands on `#example-bus`.
 
 use std::sync::{Arc, Mutex};
 
@@ -58,9 +58,9 @@ async fn post_flag_and_post_bus_deliver_to_slack() {
     let (base, recorded) = spawn_fake_slack().await;
     // Channel IDs (≥9 chars, start C, uppercase/digits) so resolve_channel short-circuits
     // without a conversations.list call.
-    let inform = "C07A463EA4";
-    let bus = "C06D9A12EB";
-    let slack = nostromo_slack::Slack::with_base(Some("xoxb-test".into()), base);
+    let inform = "CEXAMPLE3";
+    let bus = "CEXAMPLE1";
+    let slack = nostromo_slack::Slack::with_base(Some("fixture-token".into()), base);
     let dir = tempfile::tempdir().unwrap();
     let tools =
         FlagBridgeTools::new(Arc::new(Empty), dir.path().into()).with_slack(FlagBridgeSlack {

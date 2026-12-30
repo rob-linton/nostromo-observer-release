@@ -125,7 +125,7 @@ class DockingError implements Exception {
 }
 
 /// The pairing surface the DOCKING panel needs. [FakeDockingApi] implements it
-/// for tests today; a `BrokerDockingApi` (reads `~/.nostromo-review-term/mint.token`
+/// for tests today; a `BrokerDockingApi` (reads `~/.observer-term-review/mint.token`
 /// and calls the broker's `/pairing/*` routes) implements it when the S3.2/S3.1
 /// seams land.
 abstract interface class DockingApi {

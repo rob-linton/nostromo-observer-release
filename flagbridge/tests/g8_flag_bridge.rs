@@ -1,7 +1,7 @@
 //! S8 G-8 verification bar (from the box): the Flag Bridge end-to-end over the REAL
 //! `/mcp` transport with a fake ship and a stateful fake Slack. Proves:
 //!   (1) verb() refuses `fleet-gate-not-passed` over the wire (G-8 tripwire);
-//!   (2) the fleet lease is published on #nostromo-bus and returned by read_bus;
+//!   (2) the fleet lease is published on #example-bus and returned by read_bus;
 //!   (3) a black-holed ship goes DARK within three polls (LIVE → DARK via failed_polls);
 //!   (4) post_flag/post_bus actually deliver (asserted on the Slack sink).
 //! The driver→claude→/mcp loop needs a real `claude` (S8.5); its cadence + observe-only
@@ -34,8 +34,8 @@ use rmcp::ServiceExt;
 
 const IID: &str = "iid-DALLAS-0001";
 const TOKEN: &str = "g8-token-abcdef0123";
-const BUS: &str = "C06D9A12EB";
-const INFORM: &str = "C07A463EA4";
+const BUS: &str = "CEXAMPLE1";
+const INFORM: &str = "CEXAMPLE3";
 
 // ---- an abortable fake ship (LIVE via a future-dated summary; killed to black-hole) ----
 
@@ -61,7 +61,7 @@ async fn ship_ws(up: WebSocketUpgrade) -> Response {
 async fn ship_pair(Json(_b): Json<Value>) -> Json<Value> {
     Json(json!({
         "ok": true, "client_id": "cid-1", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "DALLAS" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "DALLAS" },
         "expires_at": 1893456000000i64
     }))
 }
@@ -74,7 +74,7 @@ async fn ship_identity(State(alive): State<Arc<AtomicBool>>) -> Response {
     if alive.load(Ordering::SeqCst) {
         Json(json!({
             "schema": "nostromo.identity/1", "instance_id": IID,
-            "login": "operator2", "hostname": "reviewnode", "callsign": "DALLAS"
+            "login": "sample-user", "hostname": "test-host", "callsign": "DALLAS"
         }))
         .into_response()
     } else {
@@ -183,7 +183,7 @@ async fn g8_flag_bridge_end_to_end_over_mcp() {
 
     // Tools wired to the fake Slack sink — shared with the MCP AND used directly for the
     // lease (as the driver would).
-    let slack = nostromo_slack::Slack::with_base(Some("xoxb-test".into()), slack_base);
+    let slack = nostromo_slack::Slack::with_base(Some("fixture-token".into()), slack_base);
     let source: Arc<dyn FleetSource> = manager.clone();
     let tools = Arc::new(FlagBridgeTools::new(source, dir.path().into()).with_slack(
         FlagBridgeSlack {
@@ -222,7 +222,7 @@ async fn g8_flag_bridge_end_to_end_over_mcp() {
         "G-8: verb refused over /mcp"
     );
 
-    // (2) the fleet lease is published on #nostromo-bus and read back via read_bus.
+    // (2) the fleet lease is published on #example-bus and read back via read_bus.
     tools.acquire_lease("flag-g8", 1_000_000).await;
     let r = client
         .call_tool(params("read_bus", json!({})))
@@ -254,11 +254,11 @@ async fn g8_flag_bridge_end_to_end_over_mcp() {
         assert!(
             g.iter()
                 .any(|(c, _, t)| c == INFORM && t.contains("[FLAG]")),
-            "G-8: post_flag reached #nostromo-fleet-inform"
+            "G-8: post_flag reached #example-inform"
         );
         assert!(
             g.iter().any(|(c, _, t)| c == BUS && t.contains("nb1|k=hb")),
-            "G-8: post_bus reached #nostromo-bus"
+            "G-8: post_bus reached #example-bus"
         );
     }
 

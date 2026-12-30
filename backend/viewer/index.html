@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nostromo / Local session observer</title>
+<style>
+:root { color-scheme:light; --ink:#162b32; --green:#006957; --line:#d2dedc; --paper:#f5f7f5; --muted:#52666b }
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); font:16px/1.5 system-ui,sans-serif; color:var(--ink) }
+main,header div { width:min(1100px,91%); margin:auto }
+header { background:var(--ink); color:#fff }
+header div, .row { display:flex; align-items:center; justify-content:space-between; gap:.85rem; flex-wrap:wrap }
+header div { padding:1rem 0 }
+header b,small,code,#status { font:600 .79rem/1.5 ui-monospace,monospace; letter-spacing:.025em }
+header b { letter-spacing:.16em }
+#status { color:#a4f0db }
+h1 { font-size:clamp(1.85rem,4vw,3rem); letter-spacing:-.045em; font-weight:630; margin:1.55rem 0 .15rem }
+h2 { font-size:1.05rem; margin:0 0 1rem }
+p { margin:.2rem 0; color:var(--muted) }
+.controls { display:flex; flex-wrap:wrap; align-items:center; margin:1.5rem 0 .5rem; gap:.65rem }
+button { color:var(--green); background:white; border:1px solid var(--green); border-radius:.45rem; padding:.57rem .9rem; font:600 .9rem system-ui; cursor:pointer }
+#step { background:var(--green); color:white }
+button:hover { box-shadow:0 2px 8px #163b3225 }
+button:disabled { opacity:.5; cursor:default }
+button:focus-visible { outline:3px solid #ce8000; outline-offset:3px }
+#notice { min-height:2rem; font-size:.9rem }
+.grid { display:grid; gap:1rem; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr); margin:1.2rem 0 }
+section { background:#fff; border:1px solid var(--line); border-radius:.75rem; padding:1.25rem; overflow-wrap:anywhere }
+.row { border-top:1px solid var(--line); padding:.8rem 0 }
+.row:last-child { padding-bottom:0 }
+small { color:var(--muted); display:block; margin-top:.16rem; font-weight:400 }
+mark { padding:.18rem .55rem; border-radius:.35rem; background:#eef2f4; color:#425563; font-size:.85rem; font-weight:600 }
+[data-state^="busy"] { background:#d9f4ea; color:#00574b }
+[data-state="waiting_input"] { background:#ffedc3; color:#805109 }
+[data-state="error"] { background:#ffe2dc; color:#8c301a }
+#stream .row { justify-content:flex-start; align-items:baseline; padding:.6rem 0; font-size:.93rem }
+#stream code { font-size:.8rem; min-width:6rem; color:var(--green) }
+footer { margin:1.2rem 0 2rem; color:var(--muted); font-size:.85rem }
+@media(max-width:740px){.grid{grid-template-columns:1fr}section{padding:1rem}.row{gap:.45rem}}
+</style>
+</head>
+<body>
+<header><div><b>NOSTROMO</b><span id="status" role="status">Connecting…</span></div></header>
+<main>
+<h1>Session observer</h1>
+<p>Follow three simulated coding sessions. Every step writes events to the local Rust service.</p>
+<div class="controls">
+<button id="step" disabled>Start example</button>
+<button id="retry" disabled>Retry last event</button>
+</div>
+<p id="notice" aria-live="polite">Start the example to see how a permission request changes a session.</p>
+<div class="grid">
+<section><h2>Sessions</h2><div id="sessions"><p>No sessions yet.</p></div></section>
+<section><h2>Open alerts</h2><div id="alerts"><p>Nothing needs attention.</p></div></section>
+</div>
+<section><h2>Live events</h2><div id="stream"><p>Recent WebSocket events will appear here.</p></div></section>
+<footer>Local process · Temporary SQLite store · No account required. Stop the server with Ctrl+C to discard the run.</footer>
+</main>
+<script>
+'use strict'
+const el = id => document.getElementById(id)
+const names = {
+  waiting_input:'Waiting for input', busy_thinking:'Thinking', busy_tool:'Using a tool',
+  starting:'Starting', idle:'Idle', ended:'Ended', abandoned:'Abandoned',
+  error:'Error', idle_after_wait:'Task finished'
+}
+const steps = [
+  ['Start example', [
+    ['indexer','PreToolUse',{tool_name:'Search',tool_use_id:'scan'}],
+    ['web','UserPromptSubmit'],
+    ['checks','Notification',{notification_kind:'permission_prompt'}]
+  ], 'Checks is waiting for input. Retry that exact event to test deduplication.'],
+  ['Resume checks', [['checks','UserPromptSubmit']], 'Resuming checks clears its outstanding request.'],
+  ['Finish search', [['indexer','PostToolUse',{tool_name:'Search',tool_use_id:'scan'}]], 'The matching tool result moves the indexer to thinking.'],
+  ['Complete web task', [['web','Stop']], 'Web is idle. Acknowledge its completion alert.'],
+  ['Simulate check failure', [['checks','Stop',{is_error:true}]], 'Checks reports an error. You can acknowledge it while the session stays in error.'],
+  ['End sessions', [['checks','SessionEnd'],['web','SessionEnd'],['indexer','SessionEnd']], 'The three sessions ended. Their remaining alerts closed automatically.']
+]
+let step = 0, last, pending = false, connected = false, socket, revision = 0
+function buttons() {
+  el('step').disabled = pending || !connected
+  el('retry').disabled = pending || !connected || !last
+  el('step').textContent = steps[step][0]
+}
+function node(tag, text, style) {
+  const item = document.createElement(tag)
+  item.textContent = text
+  if (style) item.className = style
+  return item
+}
+async function request(path, body) {
+  const options = body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {}
+  const response = await fetch(path,options)
+  if (!response.ok) throw Error('Local request failed (' + response.status + ')')
+  return response
+}
+async function refresh() {
+  const current = ++revision
+  const [state, alerts] = await Promise.all(['/state','/alerts?unacknowledged=1'].map(async path => (await request(path)).json()))
+  if (current !== revision) return
+  const sessions = el('sessions')
+  sessions.replaceChildren()
+  if (!state.sessions.length) sessions.append(node('p','No sessions yet.'))
+  for (const s of state.sessions.sort((a,b)=>a.session_id.localeCompare(b.session_id))) {
+    const row = node('div','','row'), name = node('strong',s.project_name)
+    name.append(node('small',s.session_id + ' · event #' + s.last_event_id))
+    const mark = node('mark', names[s.state] || s.state)
+    mark.dataset.state = s.state
+    row.append(name,mark)
+    sessions.append(row)
+  }
+  const list = el('alerts')
+  list.replaceChildren()
+  if (!alerts.length) list.append(node('p','Nothing needs attention.'))
+  for (const alert of alerts) {
+    const row = node('div','','row'), label = node('strong',names[alert.kind] || alert.kind)
+    label.append(node('small',alert.session_id))
+    const ack = node('button','Acknowledge')
+    ack.setAttribute('aria-label','Acknowledge ' + alert.session_id)
+    ack.onclick = async () => {
+      ack.disabled = true
+      try { await request('/alerts/' + alert.id + '/ack',{}); await refresh() }
+      catch(e) { ack.disabled = false; notice(e.message) }
+    }
+    row.append(label,ack)
+    list.append(row)
+  }
+}
+function notice(text) { el('notice').textContent = text }
+async function send(retry) {
+  pending = true
+  buttons()
+  try {
+    if (retry) {
+      await request('/event',last)
+      notice('Retried the same event. Its ID stays unchanged and no new broadcast is expected.')
+    } else {
+      const [,events,message] = steps[step]
+      for (const [project,hook,extras] of events) {
+        const packet = {session_id:'demo-' + project,cwd:'/example/' + project,hook_event_name:hook,_ts:Date.now()/1000,...extras}
+        await request('/event',packet)
+        last = packet
+      }
+      notice(message)
+      step = (step+1) % steps.length
+    }
+    await refresh()
+  } catch(e) { notice(e.message) }
+  finally { pending = false; buttons() }
+}
+el('step').onclick = () => send(false)
+el('retry').onclick = () => send(true)
+function connect() {
+  socket = new WebSocket('ws://' + location.host + '/ws')
+  socket.onmessage = event => {
+    const data = JSON.parse(event.data)
+    if (data.type === 'ping') { socket.send(JSON.stringify({type:'pong'})); return }
+    if (data.type === 'snapshot') {
+      connected = true
+      el('status').textContent = '● Live on ' + location.host
+      buttons()
+    }
+    if (data.type === 'event') {
+      const log = el('stream'), payload = data.event
+      log.querySelector('p')?.remove()
+      const row = node('div','','row')
+      row.append(node('code','#' + payload.id), node('strong',data.session_id), node('span',payload.hook_event))
+      log.prepend(row)
+      while (log.children.length > 10) log.lastChild.remove()
+    }
+    if (['snapshot','resync','event','alert'].includes(data.type)) refresh().catch(e=>notice(e.message))
+  }
+  socket.onclose = () => {
+    connected = false
+    el('status').textContent = 'Reconnecting…'
+    buttons()
+    setTimeout(connect,1500)
+  }
+}
+connect()
+</script>
+</body>
+</html>

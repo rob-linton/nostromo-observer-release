@@ -48,7 +48,7 @@ async fn pair(State(st): State<Arc<ShipState>>, Json(_b): Json<Value>) -> Respon
     st.pairs.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "ok": true, "client_id": "cid-1", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "DALLAS" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "DALLAS" },
         "expires_at": 1893456000000i64
     }))
     .into_response()
@@ -57,7 +57,7 @@ async fn pair(State(st): State<Arc<ShipState>>, Json(_b): Json<Value>) -> Respon
 async fn identity() -> Response {
     Json(json!({
         "schema": "nostromo.identity/1", "instance_id": IID,
-        "login": "operator2", "hostname": "reviewnode", "callsign": "DALLAS"
+        "login": "sample-user", "hostname": "test-host", "callsign": "DALLAS"
     }))
     .into_response()
 }
@@ -210,14 +210,11 @@ async fn mcp_over_the_wire_lists_harnesses_and_verb_refuses() {
         "no FLEET_PLAN → observe-only"
     );
 
-    // (b) The SHIPPED day-one template is ~3.9 KB of NON-EMPTY prose but MUST parse
-    // loaded=false (it declares FLEET_STATE: NONE · loaded=false) — a non-empty check would
-    // invert the gate. This is the exact bug the adversary panel found.
-    let template = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/flagxo-home/FLEET_PLAN.md"
-    ))
-    .expect("the shipped template exists");
+    // A long observe-only plan exercises the gate independently of operator files.
+    let template = format!(
+        "# Fleet plan\nFLEET_STATE: NONE\nloaded=false\n{}",
+        "Example notes for reviewers.\n".repeat(140)
+    );
     std::fs::write(dir.path().join("FLEET_PLAN.md"), &template).unwrap();
     let res = client
         .call_tool(fleet_plan())
@@ -230,7 +227,7 @@ async fn mcp_over_the_wire_lists_harnesses_and_verb_refuses() {
     );
     assert_eq!(
         body["loaded"], false,
-        "the shipped observe-only template parses loaded=false"
+        "the synthetic observe-only template parses loaded=false"
     );
 
     // (c) An ACTIVE portfolio (FLEET_STATE: IN_FLIGHT) parses loaded=true.

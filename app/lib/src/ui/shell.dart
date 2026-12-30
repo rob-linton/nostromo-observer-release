@@ -84,7 +84,9 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
     return ToolBar(
       leading: Padding(
         padding: const EdgeInsets.only(left: 12, right: 8),
-        child: _connectionDot(connected),
+        child: offlinePreview
+            ? const Text('Offline preview')
+            : _connectionDot(connected),
       ),
       title: const Text('Claude Observer'),
       titleWidth: 180,
@@ -106,7 +108,7 @@ class _ObserverShellState extends ConsumerState<ObserverShell>
           showLabel: true,
           onPressed: () => ref.read(muteControllerProvider.notifier).toggle(),
         ),
-        ToolBarIconButton(
+        if (!offlinePreview) ToolBarIconButton(
           label: 'Reconnect',
           icon: const MacosIcon(CupertinoIcons.arrow_clockwise),
           showLabel: true,

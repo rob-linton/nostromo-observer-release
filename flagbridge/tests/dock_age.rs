@@ -55,7 +55,7 @@ async fn ship_pair(body: Json<Value>) -> Response {
         .to_string();
     Json(json!({
         "ok": true, "client_id": who, "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host" },
         "expires_at": 1_893_456_000_000i64
     }))
     .into_response()
@@ -65,7 +65,7 @@ async fn ship_pair(body: Json<Value>) -> Response {
 async fn ship_identity() -> Json<Value> {
     Json(json!({
         "schema": "nostromo.identity/1", "instance_id": IID,
-        "login": "operator2", "hostname": "reviewnode"
+        "login": "sample-user", "hostname": "test-host"
     }))
 }
 

@@ -47,7 +47,7 @@ void main() {
     final api = FakeDockingApi()
       ..failMintWith = const DockingError(
         'bridge is on loopback — cannot mint',
-        envFix: 'BRIDGE_BIND=192.0.2.101:8922\nBRIDGE_PASS=…',
+        envFix: 'BRIDGE_BIND=192.0.2.14:8922\nBRIDGE_PASS=…',
       );
     await tester.pumpWidget(_panel(api));
     await tester.pump(const Duration(milliseconds: 20));
@@ -59,7 +59,7 @@ void main() {
     expect(find.byKey(const ValueKey('docking-error')), findsOneWidget);
     expect(find.textContaining('cannot mint'), findsOneWidget);
     // The .env fix is shown verbatim, not paraphrased.
-    expect(find.textContaining('BRIDGE_BIND=192.0.2.101:8922'), findsOneWidget);
+    expect(find.textContaining('BRIDGE_BIND=192.0.2.14:8922'), findsOneWidget);
     // No code was shown.
     expect(find.byKey(const ValueKey('docking-code')), findsNothing);
   });
@@ -130,13 +130,13 @@ void main() {
         clientId: 'c9',
         label: 'phone',
         scope: DockingScope.control,
-        lastIp: '192.0.2.7',
+        lastIp: '192.0.2.15',
       ),
     ]);
     await tester.pumpWidget(_panel(api));
     await tester.pump(const Duration(milliseconds: 20));
 
-    expect(find.textContaining('phone · 192.0.2.7 · CONTROL'), findsOneWidget);
+    expect(find.textContaining('phone · 192.0.2.15 · CONTROL'), findsOneWidget);
     expect(find.byKey(const ValueKey('renew-c9')), findsOneWidget);
     expect(find.byKey(const ValueKey('window-c9')), findsOneWidget);
 

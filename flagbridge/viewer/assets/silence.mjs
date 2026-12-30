@@ -1,6 +1,6 @@
 // THE SILENT-SHIP CLOCK — how long a ship that has NEVER reported has been docked.
 //
-// The gap (cso-w5, #389 → #396): a ship docked thirty seconds ago and one docked six hours
+// The gap (worker-5, #389 → #396): a ship docked thirty seconds ago and one docked six hours
 // ago that never spoke were IDENTICAL on the wall. Both read `LIVE`, because the LINK is
 // genuinely fine — the console is reaching the ship, the ship is answering, it simply never
 // streams a roster or a summary. `summary_age_ms` is null for such a ship (there is no

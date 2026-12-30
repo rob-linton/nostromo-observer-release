@@ -75,10 +75,10 @@ test('decode → /api/dock body: endpoint auto-filled from the code; cred + pin 
 test('operator override: the corrected endpoint is posted; cred + pin still come from the code', () => {
   const pin = Array.from({ length: 12 }, () => 7);
   const cred = Array.from({ length: 16 }, () => 0x5a);
-  const code = encodeDockingCode({ v6: false, scopeHint: 'view', addr4: [192, 0, 2, 29], port: 8922, pin, cred });
+  const code = encodeDockingCode({ v6: false, scopeHint: 'view', addr4: [10, 9, 9, 9], port: 8922, pin, cred });
 
   const flow = new DockFlow();
-  assert.equal(flow.paste(code).preview.endpoint, '192.0.2.29:8922', 'decoded endpoint is prefilled');
+  assert.equal(flow.paste(code).preview.endpoint, '10.9.9.9:8922', 'decoded endpoint is prefilled');
   const f = flow.decoded.fields;
 
   // Operator edits the endpoint (multi-homed box: wrong interface encoded → WG vs LAN).

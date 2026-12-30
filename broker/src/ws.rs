@@ -2,7 +2,7 @@
 
 use crate::error::AppError;
 use crate::registry::{
-    PaneId, PaneState, Role, ServerToTerm, WATCHDOG_INTERVAL_SECS, WEDGE_FORCE_CLOSE_MS,
+    PaneId, PaneState, ServerToTerm, WATCHDOG_INTERVAL_SECS, WEDGE_FORCE_CLOSE_MS,
 };
 use crate::state::AppState;
 use crate::time_util::now_millis;
@@ -82,29 +82,6 @@ pub enum TermToServer {
         abs_x: i32,
         abs_y: i32,
     },
-    /// Controller-only: toggle usage-failover auto-swap (the AUTO/MANUAL switch
-    /// in the ACCOUNTS panel). Ignored from a worker pane.
-    SetAutoSwap {
-        enabled: bool,
-    },
-    /// Controller-only: swap the active login to `target_key`'s account now
-    /// (the manual "SWAP TO …" affordance). Ignored from a worker pane.
-    SwapAccount {
-        target_key: String,
-    },
-    /// Controller-only: include/exclude an account from auto-swap target
-    /// selection (the per-account ENABLED/DISABLED toggle). Ignored from a
-    /// worker pane.
-    SetAccountAutoEnabled {
-        account_key: String,
-        enabled: bool,
-    },
-    /// Controller-only: forget an inactive account (the per-account REMOVE in
-    /// the ACCOUNTS panel). The broker refuses the active account. Ignored from
-    /// a worker pane.
-    RemoveAccount {
-        account_key: String,
-    },
 }
 
 pub async fn ws_handler(
@@ -130,11 +107,10 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
         roster: crate::bus::build_roster(&state.registry),
     });
 
-    // Seed the current account-usage snapshot too, so the controller's ACCOUNTS
-    // panel populates on connect instead of waiting for the next poll cycle.
-    let _ = pane.try_send(crate::registry::ServerToTerm::UsageFeed {
-        accounts: (*state.usage.load_full()).clone(),
-        autoswap: state.usage_autoswap.load(Ordering::Relaxed),
+    // Keep the display protocol stable without reading account data.
+    let _ = pane.try_send(ServerToTerm::UsageFeed {
+        accounts: Vec::new(),
+        autoswap: false,
     });
 
     let pane_for_send = pane.clone();
@@ -223,22 +199,6 @@ async fn run_socket(socket: WebSocket, pane: Arc<PaneState>, state: AppState) {
     }
 }
 
-/// Hand every `rate_limit_event` line in a headless pane's output chunk to the usage
-/// subsystem. A cheap byte check first, so ordinary lines cost one scan.
-async fn ingest_usage_lines(state: &AppState, chunk: &[u8]) {
-    if !chunk
-        .windows(b"rate_limit_event".len())
-        .any(|w| w == b"rate_limit_event")
-    {
-        return;
-    }
-    for line in String::from_utf8_lossy(chunk).lines() {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-            crate::usage::ingest_rate_limit_event(state, &v).await;
-        }
-    }
-}
-
 async fn handle_term_message(
     state: &AppState,
     pane: &Arc<PaneState>,
@@ -255,17 +215,6 @@ async fn handle_term_message(
                 .decode(bytes_b64.as_bytes())
                 .unwrap_or_default();
             let chunk = Bytes::from(decoded);
-            // A headless pane ships one stream-json line per frame. A `rate_limit_event` line
-            // carries the active account's weekly usage, the only usage a long-lived token can
-            // give (operator, 23 Dec 2026): credit it to the account (usage.rs).
-            // Only a lane on this box's live credentials file: a remote-hands lane runs on its
-            // VM's token, which lags the box's active account, so its readings are not the
-            // active account's.
-            if pane.headless.load(Ordering::Relaxed)
-                && !crate::usage::pane_runs_remote(&state.usage_config, &pane.cwd)
-            {
-                ingest_usage_lines(state, &chunk).await;
-            }
             pane.ring_raw.lock().await.push(chunk.clone());
             // Fan the raw coloured bytes out to any read-only observers
             // (the remote-viewer bridge). Never blocks; no subscribers = no-op.
@@ -362,71 +311,6 @@ async fn handle_term_message(
                     abs_x,
                     abs_y,
                 });
-            }
-        }
-        TermToServer::SetAutoSwap { enabled } => {
-            // Controller-only: a worker pane must never flip the failover mode.
-            if pane.role == Role::Controller {
-                // Persist, exactly as `POST /usage/autoswap` does. This is the path with a
-                // button on it — the ACCOUNTS panel's AUTO/MANUAL tap — so leaving it
-                // unpersisted meant the toggle the operator actually uses was the one that
-                // silently reverted on restart.
-                let (persisted, _err) = crate::usage::apply_autoswap(state, enabled);
-                tracing::info!(
-                    pane_id=%pane.pane_id,
-                    persisted,
-                    "usage autoswap set to {enabled}"
-                );
-                crate::usage::broadcast_usage_feed(state);
-            } else {
-                tracing::warn!(pane_id=%pane.pane_id, "SetAutoSwap ignored: pane is not a controller");
-            }
-        }
-        TermToServer::SwapAccount { target_key } => {
-            // Controller-only manual failover: the ACCOUNTS panel's SWAP is a PLANNED switch
-            // by hand (operator, 23 Dec 2026): the lanes checkpoint, then the sign-in file is
-            // written, then they are told to resume (account_switch.rs). In the background,
-            // off the WS receive loop.
-            if pane.role == Role::Controller {
-                tracing::info!("manual account switch → {target_key}: starting the sequence");
-                crate::account_switch::spawn_switch(
-                    state,
-                    target_key,
-                    true,
-                    "a switch by hand (ACCOUNTS panel)".into(),
-                );
-            } else {
-                tracing::warn!(pane_id=%pane.pane_id, "SwapAccount ignored: pane is not a controller");
-            }
-        }
-        TermToServer::SetAccountAutoEnabled {
-            account_key,
-            enabled,
-        } => {
-            if pane.role == Role::Controller {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    crate::usage::set_account_auto(&st, &account_key, enabled).await;
-                });
-            } else {
-                tracing::warn!(pane_id=%pane.pane_id, "SetAccountAutoEnabled ignored: pane is not a controller");
-            }
-        }
-        TermToServer::RemoveAccount { account_key } => {
-            if pane.role == Role::Controller {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    match crate::usage::remove_account(&st, &account_key).await {
-                        Ok(()) => tracing::info!(account_key, "ACCOUNTS panel: account removed"),
-                        Err(why) => tracing::warn!(
-                            account_key,
-                            ?why,
-                            "ACCOUNTS panel: REMOVE refused; nothing was changed"
-                        ),
-                    }
-                });
-            } else {
-                tracing::warn!(pane_id=%pane.pane_id, "RemoveAccount ignored: pane is not a controller");
             }
         }
     }
@@ -558,6 +442,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_commands_are_unavailable() {
+        for kind in ["swap_account", "set_auto_swap", "set_account_auto_enabled", "remove_account"] {
+            let frame = serde_json::json!({
+                "type": kind,
+                "enabled": true,
+                "account_key": "sample",
+                "target_key": "sample",
+            });
+            assert!(serde_json::from_value::<TermToServer>(frame).is_err(), "{kind}");
+        }
+    }
+
+
+    #[test]
     fn frame_output_marks_only_when_framing_on() {
         let payload = b"hello\x1b[0m";
         let mut checked = 0;
@@ -601,189 +499,5 @@ mod tests {
         assert!(wants_framing(&q(&[("framing", "yes")])));
         checked += 3;
         assert_eq!(checked, 7, "non-vacuity: every framing-flag case exercised");
-    }
-}
-
-#[cfg(test)]
-mod remove_account_wire_tests {
-    use super::TermToServer;
-
-    /// Pins the frame `BrokerClient.removeAccount` (term/lib/src/broker_client.dart) sends.
-    #[test]
-    fn remove_account_frame_decodes() {
-        let m: TermToServer =
-            serde_json::from_str(r#"{"type":"remove_account","account_key":"k1"}"#).unwrap();
-        match m {
-            TermToServer::RemoveAccount { account_key } => assert_eq!(account_key, "k1"),
-            _ => panic!("remove_account decoded to the wrong variant"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod usage_stream_tests {
-    use super::*;
-
-    /// The real path: a headless pane ships a `rate_limit_event` line as an `output` frame, and
-    /// the broker credits its weekly reading to the active account. A pty pane's bytes are not
-    /// read as stream-json.
-    #[tokio::test]
-    async fn a_headless_output_frame_carrying_a_rate_limit_event_reaches_the_usage_vault() {
-        use base64::Engine as _;
-        let state = AppState::for_test();
-        state.usage_vault.lock().await.accounts.insert(
-            "act".into(),
-            crate::usage::VaultEntry {
-                account_key: "act".into(),
-                ..Default::default()
-            },
-        );
-        let mut row: crate::usage::AccountUsage = serde_json::from_value(serde_json::json!({
-            "account_key": "act", "label": "act", "email": null,
-            "five_hour": {"utilization": 0.0, "resets_at_ms": null},
-            "seven_day": {"utilization": 0.0, "resets_at_ms": null},
-            "subscription_type": "max", "is_active": true, "auto_enabled": true,
-            "updated_at_ms": 0, "state": "stale"
-        }))
-        .unwrap();
-        row.is_active = true;
-        state.usage.store(std::sync::Arc::new(vec![row]));
-        let line = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"seven_day\":{\"utilization\":0.42,\"resetsAt\":4102444800,\"status\":\"allowed\"}}}}\n";
-        let frame = serde_json::json!({
-            "type": "output",
-            "bytes_b64": base64::engine::general_purpose::STANDARD.encode(line),
-        })
-        .to_string();
-
-        let pty = PaneState::new(
-            Role::Worker,
-            "w1".into(),
-            "/tmp".into(),
-            80,
-            24,
-            "tok".into(),
-        );
-        handle_term_message(&state, &pty, &frame).await.unwrap();
-        assert!(
-            state.usage_vault.lock().await.accounts["act"]
-                .stream_reading
-                .is_none(),
-            "a pty pane's output is not stream-json"
-        );
-
-        let hw = PaneState::new(
-            Role::Worker,
-            "w2".into(),
-            "/tmp".into(),
-            80,
-            24,
-            "tok".into(),
-        );
-        hw.headless.store(true, Ordering::Relaxed);
-        handle_term_message(&state, &hw, &frame).await.unwrap();
-        let r = state.usage_vault.lock().await.accounts["act"]
-            .stream_reading
-            .clone()
-            .expect("credited");
-        assert_eq!(r.seven_day_pct, 42.0);
-        assert_eq!(r.resets_at_ms, Some(4_102_444_800_000));
-    }
-
-    /// A remote-hands lane runs on its VM's token, which lags the box's active account: its
-    /// readings must never be credited to the box's active account (a lane still on A would
-    /// give B A's 95%, and a rejected A would cap-mark whatever is active). A local headless
-    /// lane's are.
-    #[tokio::test]
-    async fn a_remote_lanes_rate_limit_event_is_never_credited_to_the_boxs_active_account() {
-        use base64::Engine as _;
-        let dir = tempfile::tempdir().unwrap();
-        let remote_dir = dir.path().join("remote-l13");
-        let local_dir = dir.path().join("sampleproject3");
-        std::fs::create_dir_all(remote_dir.join("sub")).unwrap();
-        std::fs::create_dir_all(&local_dir).unwrap();
-        let map = dir.path().join("remote-map.conf");
-        std::fs::write(
-            &map,
-            format!(
-                "# comment\n{} developer@192.0.2.115\n",
-                remote_dir.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let mut state = AppState::for_test();
-        std::sync::Arc::get_mut(&mut state.inner)
-            .unwrap()
-            .usage_config
-            .remote_map_path = Some(map.to_string_lossy().into());
-        state.usage_vault.lock().await.accounts.insert(
-            "act".into(),
-            crate::usage::VaultEntry {
-                account_key: "act".into(),
-                ..Default::default()
-            },
-        );
-        let row: crate::usage::AccountUsage = serde_json::from_value(serde_json::json!({
-            "account_key": "act", "label": "act", "email": null,
-            "five_hour": {"utilization": 0.0, "resets_at_ms": null},
-            "seven_day": {"utilization": 0.0, "resets_at_ms": null},
-            "subscription_type": "max", "is_active": true, "auto_enabled": true,
-            "updated_at_ms": 0, "state": "stale"
-        }))
-        .unwrap();
-        state.usage.store(std::sync::Arc::new(vec![row]));
-        let line = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"seven_day\":{\"utilization\":1.0,\"resetsAt\":4102444800,\"status\":\"rejected\"}}}}\n";
-        let frame = serde_json::json!({
-            "type": "output",
-            "bytes_b64": base64::engine::general_purpose::STANDARD.encode(line),
-        })
-        .to_string();
-        let pane = |cwd: &std::path::Path| {
-            let p = PaneState::new(
-                Role::Worker,
-                "w".into(),
-                cwd.to_string_lossy().into(),
-                80,
-                24,
-                "tok".into(),
-            );
-            p.headless.store(true, Ordering::Relaxed);
-            p
-        };
-        handle_term_message(&state, &pane(&remote_dir.join("sub")), &frame)
-            .await
-            .unwrap();
-        {
-            let v = state.usage_vault.lock().await;
-            assert!(
-                v.accounts["act"].stream_reading.is_none(),
-                "a remote lane's reading is not the box's"
-            );
-            assert_eq!(
-                v.accounts["act"].capped_until_ms, 0,
-                "and never cap-marks it"
-            );
-        }
-        handle_term_message(&state, &pane(&local_dir), &frame)
-            .await
-            .unwrap();
-        assert!(
-            state.usage_vault.lock().await.accounts["act"]
-                .stream_reading
-                .is_some(),
-            "a local headless lane's reading is credited"
-        );
-    }
-
-    #[test]
-    fn the_remote_map_reads_like_the_wrapper() {
-        let r = crate::usage::cwd_runs_remote;
-        let map = "# x\n/home/d/src/remote-l10 developer@h\n/home/d/src/sd8/ developer@h /r\nbad\n";
-        assert!(r(map, "/home/reviewer/src/remote-l10"));
-        assert!(r(map, "/home/reviewer/src/remote-l10/a"));
-        assert!(r(map, "/home/reviewer/src/sd8"));
-        assert!(!r(map, "/home/reviewer/src/remote-l100"));
-        assert!(!r(map, "/home/reviewer/src/sampleproject3"));
-        assert!(!r("# /home developer@h\n", "/home/reviewer"));
-        assert!(r("/ developer@h\n", "/anything"));
     }
 }

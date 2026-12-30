@@ -12,7 +12,7 @@ import 'package:http/http.dart' as http;
 import 'package:xterm/xterm.dart';
 
 import 'src/fatal_context.dart';
-import 'src/harness_news.dart';
+import 'src/review_config.dart';
 import 'src/ansi_sanitize.dart';
 import 'src/auth.dart';
 import 'src/broker_client.dart';
@@ -38,7 +38,7 @@ import 'src/ui/theme/nostromo_tokens.dart';
 import 'src/ui/theme/theme_settings.dart';
 import 'src/ui/theme/lcars_chrome.dart';
 
-const _windowChannel = MethodChannel('net.ExampleCompany.term/window');
+const _windowChannel = MethodChannel('org.example.observerReview.term/window');
 
 /// Linux/VNC scrollback: force the pty this many rows tall (see
 /// _wrapTerminalScroll) so Claude Code renders that much transcript. Only used
@@ -51,65 +51,8 @@ const int _kTallRows = 200;
 /// [serializeRecent] and `_scheduleShipScreen`.
 const int _kShipScreenLines = 200;
 
-/// Broker base URL. Session-aware so multiple logged-in NOSTROMO instances can
-/// coexist on one host: `term/startup.sh` derives `OBSERVER_TERM_BROKER_URL`
-/// from `BROKER_BIND` (see repo-root `setup.sh` / `.env`), so each session's
-/// term talks to its own broker port instead of a shared 8910. Falls back to
-/// the single-instance default when the env var is absent (bare `flutter run`).
-final String _brokerBaseUrl =
-    Platform.environment['OBSERVER_TERM_BROKER_URL'] ?? 'http://127.0.0.1:8910';
-
-/// Where a controller pane spawns `claude` — this observer repo, where CLAUDE.md
-/// and the slash commands live. `term/startup.sh` exports OBSERVER_REPO_ROOT with
-/// the repo root; fall back to the process cwd for a bare `flutter run` launched
-/// from the checkout.
-String _controllerCwd() =>
-    Platform.environment['OBSERVER_REPO_ROOT'] ?? Directory.current.path;
-
-/// The harness checkout a crew session's cost levers point at (its bin/ scripts),
-/// or null when it cannot be found: the session then launches without them
-/// rather than with broken paths. Only OBSERVER_REPO_ROOT counts here; a worker
-/// window's own cwd is its lane's clone.
-String? _harnessRootForCrew() {
-  final root = Platform.environment['OBSERVER_REPO_ROOT'];
-  if (root == null || root.isEmpty) return null;
-  return File('$root/bin/nostromo-slice').existsSync() ? root : null;
-}
-
-/// A4 (NOSTROMO v3): when `OBSERVER_TERM_AUTOSTART` is truthy, the first window
-/// boots straight into a controller pane instead of the launch screen — no
-/// Spawn-controller / pick-dir / Spawn-worker dance. Any truthy value means
-/// "controller"; `0`/`off`/`false`/`no`/empty disables it. `term/startup.sh`
-/// sets it by default (opt out with `OBSERVER_TERM_AUTOSTART=0`). Two guards
-/// keep extra windows from each starting a controller: `spawnAnotherTerm`
-/// strips the var from the child env, and `_controllerAlreadyRegistered` skips
-/// the autostart when the broker already has one.
-bool _autostartController() {
-  final v = (Platform.environment['OBSERVER_TERM_AUTOSTART'] ?? '')
-      .trim()
-      .toLowerCase();
-  if (v.isEmpty) return false;
-  return v != '0' && v != 'off' && v != 'false' && v != 'no';
-}
-
-/// True if the broker already has a controller pane registered (connected or
-/// reconnecting). Best-effort: any failure (broker down, timeout, non-200)
-/// returns false — the launch screen's token warning already covers a dead
-/// broker, and a missed guard here is still caught by the env-strip in
-/// `spawnAnotherTerm`.
-Future<bool> _controllerAlreadyRegistered(String token) async {
-  try {
-    final res = await http.get(
-      Uri.parse('$_brokerBaseUrl/panes?role=controller'),
-      headers: {'Authorization': 'Bearer $token'},
-    ).timeout(const Duration(seconds: 3));
-    if (res.statusCode != 200) return false;
-    final body = jsonDecode(res.body);
-    return body is List && body.isNotEmpty;
-  } catch (_) {
-    return false;
-  }
-}
+/// Loopback only. The port must be supplied at build time.
+const _brokerBaseUrl = reviewBrokerUrl;
 
 /// One configured fleet slot (from `GET /slots`) with live fill-state. A slot is
 /// an allocated worker directory; the set defines the fleet's capacity,
@@ -192,10 +135,11 @@ Future<void> setWindowVisible(bool visible) async {
 }
 
 /// B5: whether this process was spawned to start hidden (broker on-demand fleet
-/// spawn seeds OBSERVER_TERM_SPAWN_HIDDEN=1).
+/// spawn seeds OBSERVER_REVIEW_SPAWN_HIDDEN=1).
 bool _spawnHidden() {
+  if (!agentsEnabled) return false;
   final v =
-      (Platform.environment['OBSERVER_TERM_SPAWN_HIDDEN'] ?? '').trim();
+      (Platform.environment['OBSERVER_REVIEW_SPAWN_HIDDEN'] ?? '').trim();
   return v == '1' || v.toLowerCase() == 'true';
 }
 
@@ -207,6 +151,7 @@ bool _spawnHidden() {
 /// back to the legacy pty screen-scraping path. Controllers are always
 /// interactive pty (unchanged).
 bool _headlessEnabled() {
+  if (!agentsEnabled) return false;
   final v = Platform.environment['OBSERVER_TERM_HEADLESS']?.trim().toLowerCase();
   if (v == null) return true; // default ON
   return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
@@ -324,35 +269,35 @@ Future<void> spawnAnotherTerm(
     bool hidden = false,
     String? model,
     String? effort}) async {
+  if (cwd != null && !agentsEnabled) return;
   try {
     // Always start from a clean copy of the env with the routing flags stripped
     // (`environment` merges over the parent by default, so we must pass the full
-    // env explicitly with includeParentEnvironment:false). Strip A4's autostart
-    // and any inherited B3 spawn seed so a plain Ctrl+Shift+T child lands on the
+    // env explicitly with includeParentEnvironment:false). Strip any inherited
+    // spawn seed so a plain Ctrl+Shift+T child lands on the
     // launch screen — never re-boots this pane's role.
     final env = Map<String, String>.from(Platform.environment)
-      ..remove('OBSERVER_TERM_AUTOSTART')
-      ..remove('OBSERVER_TERM_SPAWN_ROLE')
-      ..remove('OBSERVER_TERM_SPAWN_CWD')
-      ..remove('OBSERVER_TERM_SPAWN_LABEL')
-      ..remove('OBSERVER_TERM_SPAWN_HIDDEN')
-      ..remove('OBSERVER_TERM_SPAWN_MODEL')
+      ..remove('OBSERVER_REVIEW_SPAWN_ROLE')
+      ..remove('OBSERVER_REVIEW_SPAWN_CWD')
+      ..remove('OBSERVER_REVIEW_SPAWN_LABEL')
+      ..remove('OBSERVER_REVIEW_SPAWN_HIDDEN')
+      ..remove('OBSERVER_REVIEW_SPAWN_MODEL')
       ..remove(kSpawnSeedEffortEnvVar);
     // B3: a broker-commanded spawn seeds the child to boot straight into the
     // requested pane (bypassing the launch screen). B5: hidden starts it with
     // its window ordered out.
     if (cwd != null && cwd.trim().isNotEmpty) {
-      env['OBSERVER_TERM_SPAWN_ROLE'] = roleWire(role ?? Role.worker);
-      env['OBSERVER_TERM_SPAWN_CWD'] = cwd;
+      env['OBSERVER_REVIEW_SPAWN_ROLE'] = roleWire(role ?? Role.worker);
+      env['OBSERVER_REVIEW_SPAWN_CWD'] = cwd;
       if (label != null && label.trim().isNotEmpty) {
-        env['OBSERVER_TERM_SPAWN_LABEL'] = label;
+        env['OBSERVER_REVIEW_SPAWN_LABEL'] = label;
       }
       if (hidden) {
-        env['OBSERVER_TERM_SPAWN_HIDDEN'] = '1';
+        env['OBSERVER_REVIEW_SPAWN_HIDDEN'] = '1';
       }
       // Phase C: pass the controller's model down so the new worker inherits it.
       if (model != null && model.trim().isNotEmpty) {
-        env['OBSERVER_TERM_SPAWN_MODEL'] = model;
+        env['OBSERVER_REVIEW_SPAWN_MODEL'] = model;
       }
       // …and the controller's current effort level, so it launches at it
       // (resolveSpawnEffort prefers a valid seed over OBSERVER_TERM_EFFORT).
@@ -426,13 +371,6 @@ class _PerAddStringSink implements Sink<String> {
 }
 
 void main() async {
-  if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) {
-    runApp(const Directionality(
-      textDirection: TextDirection.ltr,
-      child: Center(child: Text('NOSTROMO review • Live connections disabled. See the README for the offline demo.')),
-    ));
-    return;
-  }
   // Resolve + activate the persisted skin (default crt) before the first frame,
   // so every chrome getter reads the right NostromoTokens from boot (PR-1, OP-4).
   WidgetsFlutterBinding.ensureInitialized();
@@ -457,9 +395,9 @@ class TermApp extends StatelessWidget {
         // them via Theme.of(context).extension<NostromoTokens>() (PR-1, OP-4).
         theme: ThemeData.dark(useMaterial3: true)
             .copyWith(extensions: [nostromoTokens]),
-        // B3: a broker-commanded spawn seeds OBSERVER_TERM_SPAWN_* in this
+        // B3: a broker-commanded spawn seeds OBSERVER_REVIEW_SPAWN_* in this
         // process's env; if present, boot straight into that pane, bypassing the
-        // launch screen. Otherwise the launch screen (which handles A4 autostart).
+        // launch screen. Only an explicit agent build accepts a spawn seed.
         home: _seededSpawnHome() ?? const LaunchScreen(),
       ),
     );
@@ -467,17 +405,18 @@ class TermApp extends StatelessWidget {
 }
 
 /// B3: if this process was forked by a broker `Spawn` (the launcher term seeds
-/// OBSERVER_TERM_SPAWN_CWD/ROLE/LABEL), return the pane to boot directly.
+/// OBSERVER_REVIEW_SPAWN_CWD/ROLE/LABEL), return the pane to boot directly.
 Widget? _seededSpawnHome() {
-  final cwd = Platform.environment['OBSERVER_TERM_SPAWN_CWD'];
+  if (!agentsEnabled) return null;
+  final cwd = Platform.environment['OBSERVER_REVIEW_SPAWN_CWD'];
   if (cwd == null || cwd.trim().isEmpty) return null;
-  final role = roleFromWire(Platform.environment['OBSERVER_TERM_SPAWN_ROLE']);
-  final rawLabel = (Platform.environment['OBSERVER_TERM_SPAWN_LABEL'] ?? '').trim();
+  final role = roleFromWire(Platform.environment['OBSERVER_REVIEW_SPAWN_ROLE']);
+  final rawLabel = (Platform.environment['OBSERVER_REVIEW_SPAWN_LABEL'] ?? '').trim();
   final label = rawLabel.isEmpty
       ? cwd.split('/').where((e) => e.isNotEmpty).lastOrNull ?? cwd
       : rawLabel;
   // Phase C: the controller's model to inherit (seeded by the launcher term).
-  final model = (Platform.environment['OBSERVER_TERM_SPAWN_MODEL'] ?? '').trim();
+  final model = (Platform.environment['OBSERVER_REVIEW_SPAWN_MODEL'] ?? '').trim();
   return TerminalScreen(role: role, cwd: cwd, label: label, model: model);
 }
 
@@ -507,6 +446,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
   }
 
   Future<void> _bootstrap() async {
+    if (!brokerEnabled) return;
     final tok = await BrokerAuth.readToken();
     final slots = tok != null ? await fetchSlots(tok) : <FleetSlot>[];
     if (!mounted) return;
@@ -514,19 +454,10 @@ class _LaunchScreenState extends State<LaunchScreen> {
       _token = tok;
       _slots = slots;
       _brokerWarning = tok == null
-          ? 'broker token not found at ${BrokerAuth.tokenPathHint()} — '
-              'start broker first (./broker/startup.sh)'
+          ? 'Start the local review broker first. Expected a token at '
+              '${BrokerAuth.tokenPathHint()}.'
           : null;
     });
-    // A4 + B2: on launch, boot straight into a controller pane — but only once
-    // the fleet has been set up. With no slots configured yet, stay on this
-    // (fleet-setup) screen so the operator allocates worker slots first. Extra
-    // windows still land here because the broker already has a controller.
-    if (tok != null && _autostartController() && slots.isNotEmpty) {
-      if (await _controllerAlreadyRegistered(tok)) return;
-      if (!mounted) return;
-      _spawnController();
-    }
   }
 
   /// Add a directory as a fleet slot (B2). The broker normalizes + basenames
@@ -565,8 +496,15 @@ class _LaunchScreenState extends State<LaunchScreen> {
     });
   }
 
-  void _spawnController() {
-    _go(Role.controller, _controllerCwd(), 'ctrl');
+  Future<void> _spawnController() async {
+    if (_token == null || !brokerEnabled) return;
+    final cwd = await FilePicker.getDirectoryPath(
+      dialogTitle: agentsEnabled
+          ? 'Choose an isolated folder for a live Claude Code session'
+          : 'Choose an isolated folder to register with the review broker',
+    );
+    if (cwd == null || !mounted) return;
+    _go(Role.controller, cwd, 'ctrl');
   }
 
   void _go(Role role, String cwd, String label) {
@@ -714,7 +652,7 @@ class _LaunchScreenState extends State<LaunchScreen> {
                   icon: const Icon(Icons.play_arrow),
                   label: const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
-                    child: Text('Start XO'),
+                    child: Text(agentsEnabled ? 'Start live XO' : 'Open console'),
                   ),
                 ),
               ),
@@ -798,8 +736,24 @@ class _LaunchScreenState extends State<LaunchScreen> {
                     child: Text(_brokerWarning!),
                   ),
                 ],
-                if (_brokerWarning == null) ...[
+                if (!brokerEnabled) ...[
                   const SizedBox(height: 24),
+                  const Text(
+                    'Offline preview · synthetic data only',
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: () => _go(Role.controller, '/demo/calendar', 'demo'),
+                    icon: const Icon(Icons.terminal),
+                    label: const Text('Preview console'),
+                  ),
+                ] else if (_token != null) ...[
+                  const SizedBox(height: 24),
+                  Text(agentsEnabled
+                      ? 'Live agents enabled. Starting XO will launch Claude Code.'
+                      : 'Local review broker · agent launches disabled'),
+                  const SizedBox(height: 12),
                   _fleetSlotsSection(),
                 ],
               ],
@@ -823,7 +777,7 @@ class TerminalScreen extends StatefulWidget {
   /// Phase C: the controller's model DISPLAY (e.g. "Opus 4.8") this worker should
   /// inherit at spawn. Empty = account default. Resolved to a `--model` arg in
   /// `_startHeadless`. Only meaningful for a broker-spawned worker (seeded via
-  /// OBSERVER_TERM_SPAWN_MODEL); a hand-launched pane leaves it empty.
+  /// OBSERVER_REVIEW_SPAWN_MODEL); a hand-launched pane leaves it empty.
   final String model;
   const TerminalScreen({
     super.key,
@@ -1038,10 +992,34 @@ class _TerminalScreenState extends State<TerminalScreen> {
   }
 
   Future<void> _bootstrap() async {
+    if (!brokerEnabled) {
+      _busModel
+        ..markBooted()
+        ..ingestFeed(GlobalBusFeedCmd(null, [
+          for (final (label, state) in const [
+            ('calendar', 'working'), ('reader', 'idle'), ('notes', 'idle'),
+          ])
+            PaneRosterEntry.fromJson({
+              'pane_id': 'demo-$label',
+              'label': label,
+              'ready': true,
+              'connected': true,
+              'state': state,
+            }),
+        ]));
+      _terminal.write(
+        'Offline preview · no broker or agent is running.\r\n\r\n'
+        '  calendar   Checking date ranges\r\n'
+        '  reader     Waiting for input\r\n'
+        '  notes      Export complete\r\n\r\n'
+        'Use ${appShortcutLabel('/')} for help.\r\n',
+      );
+      return;
+    }
     final token = await BrokerAuth.readToken();
     if (token == null) {
       _terminal.write(
-          '[term] broker token not found; cannot register. Start ./broker/startup.sh\r\n');
+          '[term] Start the review broker first. Missing broker token.\r\n');
       return;
     }
     final broker = BrokerClient(
@@ -1150,12 +1128,16 @@ class _TerminalScreenState extends State<TerminalScreen> {
       cancelOnError: false,
     );
     setWindowTitle(_titleString());
+    if (!agentsEnabled) {
+      _terminal.write('[term] Connected to the review broker. Agent launches disabled.\r\n');
+      return;
+    }
     // Model A: a worker runs headless by default (opt out with
     // OBSERVER_TERM_HEADLESS=0); the controller is always an interactive pty.
     if (widget.role == Role.worker && _headlessEnabled()) {
-      _startHeadless(token);
+      _startHeadless();
     } else {
-      _startPty(token);
+      _startPty();
     }
   }
 
@@ -1163,7 +1145,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
   /// process via HeadlessWorker, ships its NDJSON to the broker (which parses it
   /// for read_screen), and renders it in the hybrid TranscriptView (C3), driving
   /// turns from broker Input.
-  Future<void> _startHeadless(String brokerToken) async {
+  Future<void> _startHeadless() async {
+    if (!agentsEnabled) return;
     final paneId = _paneId ?? 'unset';
     // C3: create the transcript model first so the window shows TranscriptView
     // (STARTING / "awaiting first turn") immediately.
@@ -1175,22 +1158,10 @@ class _TerminalScreenState extends State<TerminalScreen> {
     // default), shown as "default" in the transcript header until the opening
     // `/effort current` reply reports the real level.
     final effortLevel = _spawnEffort();
-    // C3 header identity — the controller's status-line fields the term knows:
-    // login@host · folder · effort (branch resolved async below).
     model.setHeaderInfo(
-      login: Platform.environment['USER'] ??
-          Platform.environment['LOGNAME'] ??
-          '',
-      host: Platform.localHostname,
       folder: cwdLabel(widget.cwd),
       effort: effortLevel ?? 'default',
     );
-    unawaited(_refreshWorkerBranch(model));
-    // Marker: harness (broker-token prefix) + worker (paneId). Unique, and lets
-    // the reaper backstop (W2) identify THIS harness's own workers via
-    // /proc/<pid>/environ — never a box-wide pattern sweep.
-    final tokPrefix =
-        brokerToken.substring(0, brokerToken.length < 8 ? brokerToken.length : 8);
     // Phase C: inherit the controller's model at spawn (seeded via widget.model
     // as a display like "Opus 4.8"). Resolve display → arg; null → '' = account
     // default (a wrong id would fail spawn, so "unknown" stays safe).
@@ -1198,36 +1169,29 @@ class _TerminalScreenState extends State<TerminalScreen> {
         widget.model.isEmpty ? '' : (resolveModelArg(widget.model) ?? '');
     final hw = HeadlessWorker(
       cwd: widget.cwd,
-      marker: 'nostromo:$tokPrefix:$paneId',
+      marker: 'review:$paneId',
       partial: _windowVisible, // D2: token-streaming only for the visible worker
       effort: effortLevel ?? '', // '' → no --effort flag
       model: inheritedModel,
-      harnessRoot: _harnessRootForCrew(),
     );
     _headless = hw;
     final ok = await hw.start(
-      env: buildEnvAllowlist(
-        paneId: paneId,
-        isController: false,
-        brokerToken: brokerToken,
-        brokerBaseUrl: _brokerBaseUrl,
-      ),
+      env: buildEnvAllowlist(paneId: paneId),
     );
     if (!ok || !mounted) {
       return; // TranscriptView shows the empty/STARTING state
     }
     // Ship raw NDJSON lines to the broker (it parses them for read_screen).
     _headlessRawSub = hw.rawLines.listen((b) => _broker?.shipOutput(b));
-    // Feed the hybrid transcript render (C3); refresh the branch each turn end.
+    // Feed the hybrid transcript render (C3).
     _headlessEventSub = hw.events.listen((e) {
       model.ingest(e);
-      if (e is HeadlessResult) unawaited(_refreshWorkerBranch(model));
     });
     // Opening turn: the free ($0), read-only [kHeadlessInitTurn]
     // (`/effort current`). It does NOT set the effort (the --effort launch flag
     // already did) — it exists because a stream-json `claude` emits
-    // `system/init` only AFTER its first stdin turn (term/tool/
-    // headless_kill_probe.dart). With no turn, the NDJSON ring stays empty, the
+    // `system/init` only AFTER its first stdin turn. With no turn the
+    // NDJSON ring stays empty, the
     // broker reports headless_state=starting, and /tick leaves a `starting` pane
     // alone — so a freshly spawned worker would never get its first briefing
     // (the same stuck-at-starting class the reconnect handler above recovers
@@ -1243,17 +1207,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _broker?.markReady();
   }
 
-  /// C3: resolve the worker cwd's current git branch for the transcript header.
-  Future<void> _refreshWorkerBranch(TranscriptModel model) async {
-    try {
-      final r = await Process.run(
-          'git', ['-C', widget.cwd, 'rev-parse', '--abbrev-ref', 'HEAD']);
-      final b = (r.stdout as String).trim();
-      if (mounted && b.isNotEmpty) model.setHeaderInfo(branch: b);
-    } catch (_) {/* not a git repo / git absent — leave branch blank */}
-  }
-
-  void _startPty(String brokerToken) {
+  void _startPty() {
+    if (!agentsEnabled) return;
     final paneId = _paneId ?? 'unset';
     try {
       final effortLevel = _spawnEffort();
@@ -1266,8 +1221,6 @@ class _TerminalScreenState extends State<TerminalScreen> {
           widget.model.isEmpty ? null : resolveModelArg(widget.model);
       _pty = Pty.start(
         'claude',
-        // Both workers and the controller spawn in bypass-permissions mode
-        // so the orchestrator's /tick loop never stalls on a permission prompt.
         // Effort is set ONLY here, by the launch flag: `--effort <level>` (the
         // OBSERVER_TERM_EFFORT level, default high) from the first token, with
         // no session-mode effort injected afterwards. No level configured → no
@@ -1275,26 +1228,14 @@ class _TerminalScreenState extends State<TerminalScreen> {
         arguments: ptyClaudeArgs(
           effort: effortLevel,
           model: inheritedModel,
-          harnessRoot:
-              widget.role == Role.controller ? null : _harnessRootForCrew(),
-          env: Platform.environment,
         ),
         workingDirectory: widget.cwd,
-        environment: buildEnvAllowlist(
-          paneId: paneId,
-          isController: widget.role == Role.controller,
-          brokerToken: brokerToken,
-          brokerBaseUrl: _brokerBaseUrl,
-        ),
+        environment: buildEnvAllowlist(paneId: paneId),
         rows: _rows,
         columns: _cols,
       );
     } catch (e) {
-      _terminal.write('[term] failed to spawn claude: $e\r\n');
-      _terminal.write(
-        '[term] PATH=${Platform.environment['PATH']}\r\n'
-        '[term] try: which claude\r\n',
-      );
+      _terminal.write('[term] Failed to launch Claude Code. Check your installation.\r\n');
       return;
     }
 
@@ -1535,107 +1476,15 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   void _onReady() {
     _broker?.markReady();
-    // The ready-time injects are the controller-only `/tui default` (see
-    // _maybeInjectTuiDefault) and, when operator policy orders are pending,
-    // `/harness-news` (_maybeInjectHarnessNews). Effort is NOT injected here: it is set by the
-    // `--effort <level>` launch flag in _startPty, so there is no session-mode
-    // effort to (re)apply and nothing to order after the renderer switch.
-    _maybeInjectTuiDefault();
-    _maybeInjectHarnessNews();
-  }
-
-  // ---- `/harness-news` inject (CONTROLLER only) ---------------------------
-  bool _newsChecked = false;
-
-  /// Once per launch, on the CONTROLLER only: when this instance has operator
-  /// policy orders it has not applied (`bin/nostromo-harness-news.py pending
-  /// --count` > 0), type `/harness-news` so the XO applies them. Nothing is
-  /// typed when none are pending, the script is missing or fails, or
-  /// `OBSERVER_TERM_HARNESS_NEWS=0`. Typed after the `/tui default` inject has
-  /// settled, text then a separate Enter (slash-command autocomplete can
-  /// swallow a glued CR). The authority is the merged news entry, not this
-  /// keystroke: /harness-news re-checks it is the XO and reads the entries.
-  Future<void> _maybeInjectHarnessNews() async {
-    if (_newsChecked ||
-        widget.role != Role.controller ||
-        !harnessNewsEnabled(Platform.environment)) {
-      return;
-    }
-    _newsChecked = true;
-    final root = _controllerCwd();
-    final script = '$root/bin/nostromo-harness-news.py';
-    if (!File(script).existsSync()) return;
-    int pending;
-    try {
-      final r = await Process.run('python3', [script, 'pending', '--count'],
-              workingDirectory: root)
-          .timeout(const Duration(seconds: 20));
-      pending = r.exitCode == 0 ? parsePendingCount('${r.stdout}') : 0;
-    } catch (_) {
-      return;
-    }
-    if (pending <= 0) return;
-    await Future.delayed(const Duration(seconds: 6));
-    if (!mounted || _pty == null) return;
-    _pty!.write(Uint8List.fromList(utf8.encode(kHarnessNewsCommand)));
-    Future.delayed(const Duration(milliseconds: 150), () {
-      if (!mounted || _pty == null) return;
-      _pty!.write(Uint8List.fromList(utf8.encode('\r')));
-    });
-  }
-
-  // ---- `/tui default` renderer inject (CONTROLLER only) -------------------
-  bool _tuiInjected = false;
-
-  /// Whether the controller runs `/tui default` on startup to set the terminal
-  /// renderer to the default. On by default; set `OBSERVER_TERM_TUI_DEFAULT=0`
-  /// (in repo-root `.env`) to disable.
-  bool _tuiDefaultEnabled() {
-    final v =
-        Platform.environment['OBSERVER_TERM_TUI_DEFAULT']?.trim().toLowerCase();
-    if (v == null) return true;
-    return !(v == '0' || v == 'false' || v == 'off' || v == 'no' || v.isEmpty);
-  }
-
-  /// Run `/tui default` ONCE, on the CONTROLLER only. The renderer is also
-  /// pinned to `default` persistently in settings.json (term/startup.sh's
-  /// ensure_tui_default), but the controller re-asserts it live as
-  /// belt-and-braces because the `fullscreen` renderer breaks mouse-wheel
-  /// scrolling / text selection in the Flutter term (root-caused: the
-  /// scroll-wheel bug is fullscreen-only; `default` resolves it). Typed the same
-  /// way an operator would (text, then a separate Enter so slash-command
-  /// autocomplete can't swallow the submitting CR). When settings.json already
-  /// holds `default` — the normal case, since startup.sh guarantees the key —
-  /// `/tui default` is a harmless no-op confirm with no session restart. The
-  /// ReadyDetector is one-shot (`_onReady` fires once), and [_tuiInjected]
-  /// guards against a second call regardless.
-  void _maybeInjectTuiDefault() {
-    if (_tuiInjected ||
-        widget.role != Role.controller ||
-        !_tuiDefaultEnabled()) {
-      return;
-    }
-    _tuiInjected = true;
-    Future.delayed(const Duration(milliseconds: 600), () {
-      if (!mounted || _pty == null) return;
-      _pty!.write(Uint8List.fromList(utf8.encode('/tui default')));
-      Future.delayed(const Duration(milliseconds: 150), () {
-        if (!mounted || _pty == null) return;
-        _pty!.write(Uint8List.fromList(utf8.encode('\r')));
-      });
-    });
   }
 
   // ---- controller fatal-context-error watchdog ----------------------------
-  // The orchestrator can't recover its own overflowed context — a "Prompt too
-  // long" / context-overflow error is terminal for the conversation. The term,
-  // as an external observer, detects it and drives the recovery: /clear, then a
-  // kickstarter prompt that re-orients the freshly-cleared controller from disk.
+  // Report overflow locally. Never clear the session or inject a prompt.
   final StringBuffer _fatalTail = StringBuffer();
   bool _fatalRecovering = false;
 
   /// See [isFatalContextError] (lib/src/fatal_context.dart): it excludes login
-  /// failures, which /clear cannot fix (panele159:K2).
+  /// failures, which clearing context cannot fix.
   bool _isFatalContextError(String s) => isFatalContextError(s);
 
   // Cheap pre-filter for the watcher: the full check needs a "too long" phrase
@@ -1649,8 +1498,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   int _charsSinceTooLong = 1 << 30;
 
   void _watchControllerFatalError(String decoded) {
-    // Controller only (the kickstarter is orchestrator-specific), and never
-    // re-enter while a recovery is already in flight / cooling down.
+    // Rate-limit repeat warnings for the controller.
     if (widget.role != Role.controller || _fatalRecovering) return;
     _fatalTail.write(decoded);
     // Trim lazily (at 2× the window) so the copy happens once per ~4 KB of
@@ -1682,74 +1530,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _fatalOverlap = '';
     _charsSinceTooLong = 1 << 30;
     _terminal.write(
-        '\r\n[term] PRIORITY ONE: context-overflow error detected — '
-        'auto-recovering (/clear + re-orient)…\r\n');
-    // Let the error finish painting, then drive the recovery sequence.
-    Future.delayed(const Duration(seconds: 2), _recoverFromFatalContext);
-  }
-
-  /// Recovery: /clear (drop the dead context) → kickstarter re-orientation
-  /// prompt. Each command's submitting Enter is a separate keystroke
-  /// (slash-command autocomplete can swallow a glued CR). Effort is NOT
-  /// re-asserted: `/clear` keeps the launch `--effort` level (verified live on
-  /// claude 2.1.280), and an interactive `/effort <level>` would also save that
-  /// level as the login's default in ~/.nostromo-review-agent/settings.json.
-  void _recoverFromFatalContext() {
-    if (!mounted || _pty == null) {
-      _fatalRecovering = false;
-      return;
-    }
-    void send(String text) =>
-        _pty!.write(Uint8List.fromList(utf8.encode(text)));
-    void enter() => send('\r');
-
-    // 1. /clear — wipe the overflowed conversation.
-    send('/clear');
-    Future.delayed(const Duration(milliseconds: 200), () {
-      if (!mounted || _pty == null) return;
-      enter();
-      // 2. Kickstarter: once /clear has settled, re-orient the freshly-cleared
-      //    controller from disk.
-      Future.delayed(const Duration(seconds: 5), () {
-        if (!mounted || _pty == null) return;
-        send(_kickstarterPrompt());
-        Future.delayed(const Duration(milliseconds: 200), () {
-          if (!mounted || _pty == null) return;
-          enter();
-          // Cooldown before the watchdog can fire again (also long enough
-          // for the kickstarter's own echo to leave the 4 KB scan tail).
-          Future.delayed(const Duration(minutes: 2),
-              () => _fatalRecovering = false);
-        });
-      });
-    });
-  }
-
-  /// Single-line (no embedded newlines — Claude Code treats `\n` as multi-line,
-  /// not submit) re-orientation prompt for a controller whose context was just
-  /// cleared. Drives it to rebuild situational awareness from disk + the broker
-  /// before acting, then resume the orchestration loops.
-  String _kickstarterPrompt() {
-    return '[recovery] Your conversation context was just auto-cleared by the '
-        'term after an unrecoverable context-overflow error (the context window '
-        'filled and could not be compacted). You are NOSTROMO, the orchestrator '
-        'for this repo, and you have LOST all in-conversation memory of what you '
-        'were doing — the files on disk are now your only source of truth. '
-        'Before taking ANY orchestration action, rebuild situational awareness: '
-        '(1) read CLAUDE.md (an index of your operating doctrine) and load the '
-        'skills it names when a situation calls for them, starting with pane-ops; '
-        '(2) read MASTER_PLAN.md and ORCHESTRATOR_STATUS.md; '
-        '(3) read the most recent files under reports/orchestrator/ '
-        '(orchestrator-*.jsonl, super-tick-*.md, coordination-hints.json, '
-        'pane-state.json) to recover recent decisions and per-pane state; '
-        '(4) inspect every worker pane via the broker MCP tools (list_panes, '
-        'get_pane_status, read_screen) to see what each worker is doing right '
-        'now; (5) reconcile what you find, update ORCHESTRATOR_STATUS.md, then '
-        'resume management: run CronList, then start only the loops that are '
-        'missing (/nostromo-standup starts all three; singly, /orchestrate starts '
-        '/loop 15m /tick, /super-orchestrate starts /loop 1h /super-tick, and the '
-        'watchdog is /loop 1h /nostromo-watchdog). Never run two /tick loops. '
-        'Do not skip the disk read — your in-memory plan is gone.';
+        '\r\n[term] Context limit reached. Review the session before continuing.\r\n');
+    Future.delayed(const Duration(minutes: 2), () => _fatalRecovering = false);
   }
 
   /// Intercept key events BEFORE xterm.dart's keytab / shortcut handlers.
@@ -2019,12 +1801,6 @@ class _TerminalScreenState extends State<TerminalScreen> {
         _busModel.ingestFeed(msg);
         return;
       }
-      if (msg is UsageFeedCmd) {
-        // SIDEBAR-ONLY telemetry: per-account Max usage for the controller's
-        // ACCOUNTS panel. Never written to the pty, never acked.
-        _busModel.ingestUsage(msg);
-        return;
-      }
       if (msg is QueryGeometryCmd) {
         // Window-layout "save": report this window's native geometry. Never
         // touches the pty — pure window telemetry.
@@ -2118,6 +1894,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
         // B3: this term is the resident launcher (the controller). Fork a new
         // detached worker window seeded to boot straight into the slot cwd —
         // hidden by default (B5) for the managed fleet.
+        if (!agentsEnabled) return;
         final role = roleFromWire(msg.role);
         spawnAnotherTerm(
             role: role,
@@ -2371,12 +2148,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
           role: widget.role,
           label: widget.label,
           expanded: expanded,
-          onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
-          onSwapAccount: (k) => _broker?.swapAccount(k),
-          onSetAccountEnabled: (k, e) => _broker?.setAccountAutoEnabled(k, e),
-          onRemoveAccount: (k) => _broker?.removeAccount(k),
-          onSetWorkerVisible: (id, v) => _broker?.setPaneVisible(id, v),
-          onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
+
+          onSetWorkerVisible: brokerEnabled ? (id, v) => _broker?.setPaneVisible(id, v) : null,
+          onSpawnSlot: agentsEnabled ? (cwd) => _broker?.spawnWorker(cwd) : null,
           onConfigureSlots: _openFleetSlots,
           dockingApi: _dockingApi,
         ),
@@ -2708,15 +2482,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                     model: _busModel,
                                     role: widget.role,
                                     label: widget.label,
-                                    onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
-                                    onSwapAccount: (k) => _broker?.swapAccount(k),
-                                    onSetAccountEnabled: (k, e) =>
-                                        _broker?.setAccountAutoEnabled(k, e),
-                                    onRemoveAccount: (k) => _broker?.removeAccount(k),
-                                    onSetWorkerVisible: (id, v) =>
-                                        _broker?.setPaneVisible(id, v),
-                                    onSpawnSlot: (cwd) =>
-                                        _broker?.spawnWorker(cwd),
+
+                                    onSetWorkerVisible: brokerEnabled ? (id, v) => _broker?.setPaneVisible(id, v) : null,
+                                    onSpawnSlot: agentsEnabled ? (cwd) => _broker?.spawnWorker(cwd) : null,
                                     onConfigureSlots: _openFleetSlots,
                                     dockingApi: _dockingApi,
                                   ),
@@ -2733,14 +2501,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
                                 role: widget.role,
                                 label: widget.label,
                                 expanded: true,
-                                onSetAutoSwap: (v) => _broker?.setAutoSwap(v),
-                                onSwapAccount: (k) => _broker?.swapAccount(k),
-                                onSetAccountEnabled: (k, e) =>
-                                    _broker?.setAccountAutoEnabled(k, e),
-                                onRemoveAccount: (k) => _broker?.removeAccount(k),
-                                onSetWorkerVisible: (id, v) =>
-                                    _broker?.setPaneVisible(id, v),
-                                onSpawnSlot: (cwd) => _broker?.spawnWorker(cwd),
+
+                                onSetWorkerVisible: brokerEnabled ? (id, v) => _broker?.setPaneVisible(id, v) : null,
+                                onSpawnSlot: agentsEnabled ? (cwd) => _broker?.spawnWorker(cwd) : null,
                                 onConfigureSlots: _openFleetSlots,
                                 dockingApi: _dockingApi,
                               ),

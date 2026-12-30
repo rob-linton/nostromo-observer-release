@@ -1,6 +1,6 @@
 /// Model A (Phase C): the TERM owns a headless `claude` worker process and
 /// bridges its stream-json to the broker — replacing the pty + screen-scraping
-/// model for workers. See `nostromo-v3-phaseC-design.html`.
+/// model for workers.
 ///
 /// KILL / NO-ZOMBIE / NO-ORPHAN / NO-CROSS-HARNESS design (research-validated
 /// 2026-09-03) — the operator's hard condition for Model A:
@@ -11,10 +11,7 @@
 ///    VM's background reaper thread collects the child — no zombies, even
 ///    unawaited. `await exitCode` observes the reap and confirms "really gone".
 ///  - Kill = group SIGTERM → grace → group SIGKILL → await exitCode.
-///  - A unique per-(harness,worker) MARKER env var is injected so a backstop
-///    reaper can identify THIS harness's own workers by `/proc/<pid>/environ`
-///    and NEVER touch another login's or another clone's workers. Track, don't
-///    sweep — never a `pkill -f 'claude…'`, never sudo.
+///  - The per-pane marker contains the pane ID only.
 ///  - Interrupt (SIGINT) ends the current turn but KEEPS the session — distinct
 ///    from kill. (busy_stuck recovery, not shutdown.)
 ///  - A pty-less child gets NO kernel SIGHUP on window-close, so the owner MUST
@@ -28,6 +25,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'claude_args.dart';
+import 'review_config.dart';
 
 /// One parsed event from the NDJSON stdout stream. `raw` keeps the full object
 /// (the schema is undocumented and drifts — parse leniently). Mirrors the
@@ -125,8 +123,7 @@ HeadlessEvent parseHeadlessEvent(Map<String, dynamic> v) {
 }
 
 /// Map a controller status-line model DISPLAY (e.g. `Opus 4.8`, `Sonnet 5`) to a
-/// `/model` / `--model` argument, so a worker can inherit the controller's model
-/// (operator directive 2026-09-03: "inherit whatever the controller is set to").
+/// `/model` / `--model` argument, so a worker can inherit the controller's model.
 ///
 /// Returns `null` when the display can't be resolved with confidence — the caller
 /// then passes NO `--model`, so the worker falls back to the account default
@@ -235,7 +232,7 @@ class HeadlessWorker {
   /// a full id like `claude-opus-4-8` or an alias like `opus`). Passed as
   /// `--model`. Empty = the account default (settings.json / built-in). The
   /// model — unlike the effort — CAN change live via [setModel] when the
-  /// controller's model changes (operator directive 2026-09-03).
+  /// controller's model changes.
   final String model;
 
   Process? _proc; // `setsid claude …`; setsid exec's in-place so this IS claude
@@ -262,16 +259,12 @@ class HeadlessWorker {
     this.partial = false,
     required this.effort,
     this.model = '',
-    this.harnessRoot,
   });
-
-  /// The harness checkout, for the crew cost levers (cost_levers.dart); null
-  /// launches without them.
-  final String? harnessRoot;
 
   /// Spawn the worker. `env` is the child environment (the marker is added).
   /// Returns false if the process couldn't start.
   Future<bool> start({required Map<String, String> env}) async {
+    if (!agentsEnabled) return false;
     // setsid: run claude in a NEW session so it's its own process-group leader
     // (kill the GROUP to reap claude + its Bash-tool children). setsid exec's
     // IN-PLACE here (the runner isn't a group leader), so _proc.pid IS claude.
@@ -281,10 +274,6 @@ class HeadlessWorker {
         effort: effort,
         model: model,
         partial: partial,
-        harnessRoot: harnessRoot,
-        // The term's own environment, as the pty path passes: `env` is the
-        // child allowlist, which drops OBSERVER_TERM_CHORE_MODEL.
-        env: Platform.environment,
       ),
       hasSetsid: !Platform.isMacOS,
     );
@@ -293,8 +282,8 @@ class HeadlessWorker {
         exe,
         args,
         workingDirectory: cwd,
+        environment: {...env, 'OBSERVER_REVIEW_WORKER_MARKER': marker},
         includeParentEnvironment: false,
-      environment: {...env, 'NOSTROMO_WORKER_MARKER': marker},
         // Normal mode: attached → exitCode available → VM auto-reaps (no zombie).
         mode: ProcessStartMode.normal,
       );
@@ -382,8 +371,7 @@ class HeadlessWorker {
     }
   }
 
-  /// Change the running worker's model LIVE (operator directive 2026-09-03: the
-  /// model, unlike the effort, may change when the controller's does). Sends
+  /// Change the running worker's model when the controller's changes. Sends
   /// `/model <arg>` as a turn — a slash command, honored by the headless CLI and
   /// billed $0 (proven for `/effort` headless). `arg` is a full id
   /// (`claude-opus-4-8`) or an alias (`opus`). Returns false if not delivered

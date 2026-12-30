@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:macos_ui/macos_ui.dart';
@@ -17,7 +15,6 @@ import 'common/state_indicator.dart';
 /// Gesture map:
 ///   * long-press → start drag (initiated by the enclosing `LongPressDraggable`
 ///     in `SessionGrid`; this widget just renders)
-///   * double-tap → surface the terminal for this session
 ///
 /// Alerts pulse the tile for 5 s and auto-dismiss. A small yellow corner dot
 /// also appears on alert and persists past the pulse, to catch your eye when
@@ -74,19 +71,11 @@ class SessionCard extends ConsumerWidget {
       ],
     );
 
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onDoubleTap: () => _surface(ref),
-      child: _AlertPulse(
-        pulsing: alerting && !reduceMotion,
-        borderRadius: BorderRadius.circular(8),
-        child: cardWithMarker,
-      ),
+    return _AlertPulse(
+      pulsing: alerting && !reduceMotion,
+      borderRadius: BorderRadius.circular(8),
+      child: cardWithMarker,
     );
-  }
-
-  void _surface(WidgetRef ref) {
-    unawaited(ref.read(apiClientProvider).surfaceSession(session.sessionId));
   }
 
   Widget _header(BuildContext context, WidgetRef ref, MacosThemeData theme) {
@@ -122,12 +111,6 @@ class SessionCard extends ConsumerWidget {
         const SizedBox(width: 6),
         RelativeTime(epochSecs: session.lastEventAt),
         const SizedBox(width: 6),
-        _HeaderIconButton(
-          icon: CupertinoIcons.arrow_up_right_square,
-          tooltip: 'Raise the claude window',
-          onTap: () => _surface(ref),
-        ),
-        const SizedBox(width: 4),
         _HeaderIconButton(
           icon: CupertinoIcons.xmark_circle,
           tooltip: 'Return to tray',
@@ -315,14 +298,15 @@ class _AlertPulse extends StatefulWidget {
 class _AlertPulseState extends State<_AlertPulse>
     with SingleTickerProviderStateMixin {
   static const _color = Color(0xFFFFCC00); // systemYellow
-  late final AnimationController _ctrl = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 600),
-  );
+  late final AnimationController _ctrl;
 
   @override
   void initState() {
     super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 600),
+    );
     if (widget.pulsing) _ctrl.repeat(reverse: true);
   }
 

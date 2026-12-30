@@ -1,9 +1,9 @@
 //! The Fleet-Inbox Slack digest (§9.6.1 "The digest in Slack") — S5.6. One pinned
-//! message in `#nostromo-fleet-ask`, edited in place with `chat.update` as the
+//! message in `#example-ask`, edited in place with `chat.update` as the
 //! inbox changes, re-found via `pins.list` on restart, edits coalesced to one per
 //! 5 s, lease-gated so two consoles never fight, plus the `[FLAG]` heartbeat.
 //!
-//! The console holds its OWN Slack app token (`~/.nostromo-review-flag/slack.token`);
+//! The console holds its OWN Slack app token (`OBSERVER_SLACK_TOKEN`);
 //! it never holds any ship's token (§9.8 T4). The render is a pure function so the
 //! ≤160-char lines / top-15 / 3,800-cap / "No questions pending" rules are tested
 //! without Slack; the poster wraps it with `nostromo-slack` (S2.9).
@@ -422,7 +422,7 @@ impl DigestPoster {
     }
 
     /// The `🛰️ [FLAG] on station · N ships · M pending · XO <state>` heartbeat to
-    /// `#nostromo-fleet-inform` every fleet-tick (§9.6.1 "Who watches the console").
+    /// `#example-inform` every fleet-tick (§9.6.1 "Who watches the console").
     ///
     /// **`flagxo` is not decoration — it is the correction of a wrong-subject defect.**
     /// This line used to report only `ship_count` and `pending`, both of which are
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn coalesce_predicate() {
         let slack = Slack::disabled();
-        let mut p = DigestPoster::new(slack, "C0CCC5CEFD", "C032B4EF30");
+        let mut p = DigestPoster::new(slack, "CEXAMPLE5", "CEXAMPLE6");
         p.last_edit_ms = 10_000;
         assert!(!p.should_edit(12_000), "within 5 s window → coalesced");
         assert!(p.should_edit(15_000), "after 5 s → editable");

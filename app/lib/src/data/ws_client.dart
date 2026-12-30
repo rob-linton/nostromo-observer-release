@@ -21,8 +21,8 @@ enum WsConnectionStatus { connecting, connected, disconnected }
 /// On `WsResync`, refetches missed events via `ApiClient.getEvents` and pushes
 /// them into the same stream.
 class WsClient {
-  final String url;
-  final ApiClient api;
+  final String? url;
+  final ApiClient? api;
 
   final _controller = StreamController<WsMessage>.broadcast();
   final _statusController = StreamController<WsConnectionStatus>.broadcast();
@@ -37,20 +37,23 @@ class WsClient {
   final Map<String, int> _lastSeenBySession = {};
 
   WsClient({
-    required this.api,
-    this.url = 'ws://127.0.0.1:8787/ws',
+    required ApiClient this.api,
+    required String this.url,
   }) {
     _connect();
   }
+
+  /// Offline previews stay offline even if the app resumes or reconnects.
+  WsClient.offline() : url = null, api = null;
 
   Stream<WsMessage> get stream => _controller.stream;
   Stream<WsConnectionStatus> get status => _statusController.stream;
 
   void _connect() {
-    if (_disposed) return;
+    if (_disposed || url == null) return;
     _statusController.add(WsConnectionStatus.connecting);
     try {
-      final ch = WebSocketChannel.connect(Uri.parse(url));
+      final ch = WebSocketChannel.connect(Uri.parse(url!));
       _channel = ch;
       _sub = ch.stream.listen(
         _onData,
@@ -135,7 +138,7 @@ class WsClient {
     final entries = _lastSeenBySession.entries.toList();
     for (final e in entries) {
       try {
-        final evs = await api.getEvents(e.key, sinceId: e.value, limit: 500);
+        final evs = await api!.getEvents(e.key, sinceId: e.value, limit: 500);
         for (final ev in evs.reversed) {
           if (ev.id <= e.value) continue;
           _lastSeenBySession[ev.sessionId] = ev.id;

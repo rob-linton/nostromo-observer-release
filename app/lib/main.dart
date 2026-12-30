@@ -16,13 +16,6 @@ const _defaultSize = Size(900, 720);
 const _minSize = Size(640, 480);
 
 Future<void> main() async {
-  if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) {
-    runApp(const Directionality(
-      textDirection: TextDirection.ltr,
-      child: Center(child: Text('NOSTROMO review • Live connections disabled. See the README for the offline demo.')),
-    ));
-    return;
-  }
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
 

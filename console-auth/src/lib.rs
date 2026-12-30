@@ -197,16 +197,10 @@ pub fn authorize_usage(peer: &PeerRecord, ip: &str, now_ms: u64) -> Authorizatio
     })
 }
 
-/// The scope a cookie (password) session gets. On a non-loopback bind the default
-/// is [`Scope::View`] (closing the path where any password holder could type into
-/// the XO, H9); on loopback it defaults to [`Scope::Control`]. An explicit
-/// `BRIDGE_COOKIE_SCOPE` always wins.
-pub fn cookie_scope(configured: Option<Scope>, is_loopback: bool) -> Scope {
-    configured.unwrap_or(if is_loopback {
-        Scope::Control
-    } else {
-        Scope::View
-    })
+/// Browser sessions default to read-only on all interfaces. A local user
+/// can explicitly opt into a different scope through `BRIDGE_COOKIE_SCOPE`.
+pub fn cookie_scope(configured: Option<Scope>, _is_loopback: bool) -> Scope {
+    configured.unwrap_or(Scope::View)
 }
 
 #[cfg(test)]
@@ -249,7 +243,7 @@ mod tests {
     fn view_scope_cannot_type_crew_or_xo() {
         let p = peer(Scope::View);
         assert_eq!(
-            authorize_input(&p, &input("ls"), false, false, "192.0.2.50", 1000),
+            authorize_input(&p, &input("ls"), false, false, "192.0.2.72", 1000),
             Authorization::Deny(DenyReason::ViewScope)
         );
         assert_eq!(
@@ -260,7 +254,7 @@ mod tests {
                 },
                 false,
                 false,
-                "192.0.2.50",
+                "192.0.2.72",
                 1000
             ),
             Authorization::Deny(DenyReason::ViewScope)
@@ -271,12 +265,12 @@ mod tests {
     fn usage_control_is_view_refused_control_allowed_and_window_gated() {
         // view scope may not activate an account / toggle auto-swap
         assert_eq!(
-            authorize_usage(&peer(Scope::View), "192.0.2.50", 1000),
+            authorize_usage(&peer(Scope::View), "192.0.2.72", 1000),
             Authorization::Deny(DenyReason::ViewScope)
         );
         // control + xo scope may, and the origin is stamped server-side
         for scope in [Scope::Control, Scope::Xo] {
-            match authorize_usage(&peer(scope), "192.0.2.105", 1000) {
+            match authorize_usage(&peer(scope), "192.0.2.11", 1000) {
                 Authorization::Allow(a) => {
                     assert!(
                         !a.allow_controller,
@@ -284,7 +278,7 @@ mod tests {
                     );
                     assert!(!a.target_is_xo);
                     assert_eq!(a.origin.client_id, "cid-42");
-                    assert_eq!(a.origin.ip, "192.0.2.105");
+                    assert_eq!(a.origin.ip, "192.0.2.11");
                 }
                 other => panic!("expected Allow for {scope:?}, got {other:?}"),
             }
@@ -293,7 +287,7 @@ mod tests {
         let mut closed = peer(Scope::Control);
         closed.control_window_until_ms = Some(500); // window ended at t=500, now=1000
         assert_eq!(
-            authorize_usage(&closed, "192.0.2.50", 1000),
+            authorize_usage(&closed, "192.0.2.72", 1000),
             Authorization::Deny(DenyReason::ControlWindowClosed)
         );
     }
@@ -301,13 +295,13 @@ mod tests {
     #[test]
     fn control_types_into_crew_and_stamps_origin_server_side() {
         let p = peer(Scope::Control);
-        match authorize_input(&p, &input("git status"), false, false, "192.0.2.50", 1000) {
+        match authorize_input(&p, &input("git status"), false, false, "192.0.2.72", 1000) {
             Authorization::Allow(a) => {
                 assert!(!a.allow_controller, "crew send is not allow_controller");
                 assert_eq!(a.origin.kind, OriginKind::Human);
                 assert_eq!(a.origin.client_id, "cid-42");
                 assert_eq!(a.origin.label, "captain-laptop");
-                assert_eq!(a.origin.ip, "192.0.2.50");
+                assert_eq!(a.origin.ip, "192.0.2.72");
                 assert!(!a.target_is_xo);
             }
             other => panic!("expected Allow, got {other:?}"),
@@ -319,11 +313,11 @@ mod tests {
         let p = peer(Scope::Control);
         // Into the XO without confirm → refused.
         assert_eq!(
-            authorize_input(&p, &input("continue"), true, false, "192.0.2.50", 1000),
+            authorize_input(&p, &input("continue"), true, false, "192.0.2.72", 1000),
             Authorization::Deny(DenyReason::XoConfirmRequired)
         );
         // With the second-arm confirm → allowed AND allow_controller set server-side.
-        match authorize_input(&p, &input("continue"), true, true, "192.0.2.50", 1000) {
+        match authorize_input(&p, &input("continue"), true, true, "192.0.2.72", 1000) {
             Authorization::Allow(a) => {
                 assert!(a.allow_controller && a.target_is_xo);
                 assert_eq!(a.origin.label, "captain-laptop");
@@ -337,13 +331,13 @@ mod tests {
         let mut p = peer(Scope::Xo);
         p.control_window_until_ms = Some(500); // closed at t=500
         assert_eq!(
-            authorize_input(&p, &input("ls"), false, false, "192.0.2.50", 1000),
+            authorize_input(&p, &input("ls"), false, false, "192.0.2.72", 1000),
             Authorization::Deny(DenyReason::ControlWindowClosed)
         );
         // Re-open (window in the future) → allowed again.
         p.control_window_until_ms = Some(5000);
         assert!(matches!(
-            authorize_input(&p, &input("ls"), false, false, "192.0.2.50", 1000),
+            authorize_input(&p, &input("ls"), false, false, "192.0.2.72", 1000),
             Authorization::Allow(_)
         ));
     }
@@ -353,7 +347,7 @@ mod tests {
         let mut p = peer(Scope::Control);
         p.revoked = true;
         assert_eq!(
-            authorize_input(&p, &input("ls"), false, false, "192.0.2.50", 1000),
+            authorize_input(&p, &input("ls"), false, false, "192.0.2.72", 1000),
             Authorization::Deny(DenyReason::Unpaired)
         );
     }
@@ -362,7 +356,7 @@ mod tests {
     fn byte_whitelist_runs_after_gates() {
         let p = peer(Scope::Control);
         // A valid crew send with an escape sequence in the text → refused by the whitelist.
-        match authorize_input(&p, &input("clear\x1b[2J"), false, false, "192.0.2.50", 1000) {
+        match authorize_input(&p, &input("clear\x1b[2J"), false, false, "192.0.2.72", 1000) {
             Authorization::Deny(DenyReason::ByteWhitelist(TextReject::ControlChar { .. })) => {}
             other => panic!("expected ByteWhitelist deny, got {other:?}"),
         }
@@ -388,11 +382,11 @@ mod tests {
             key: NamedKey::CtrlC,
         };
         assert_eq!(
-            authorize_control(&p, &cc, true, false, "192.0.2.50", 1000),
+            authorize_control(&p, &cc, true, false, "192.0.2.72", 1000),
             Authorization::Deny(DenyReason::XoConfirmRequired)
         );
         assert!(matches!(
-            authorize_control(&p, &cc, true, true, "192.0.2.50", 1000),
+            authorize_control(&p, &cc, true, true, "192.0.2.72", 1000),
             Authorization::Allow(a) if a.allow_controller
         ));
     }
@@ -406,8 +400,8 @@ mod tests {
         );
         assert_eq!(
             cookie_scope(None, true),
-            Scope::Control,
-            "loopback default is control"
+            Scope::View,
+            "loopback default is view"
         );
         assert_eq!(
             cookie_scope(Some(Scope::Xo), false),
@@ -418,11 +412,11 @@ mod tests {
 
     #[test]
     fn origin_serializes_with_lowercase_kind() {
-        let o = origin_for(&peer(Scope::Control), "192.0.2.105");
+        let o = origin_for(&peer(Scope::Control), "192.0.2.11");
         let v = serde_json::to_value(&o).unwrap();
         assert_eq!(v["kind"], "human");
         assert_eq!(v["client_id"], "cid-42");
-        assert_eq!(v["ip"], "192.0.2.105");
+        assert_eq!(v["ip"], "192.0.2.11");
     }
 
     #[test]
@@ -431,7 +425,7 @@ mod tests {
         let mut cache = PeerCache::with_ttl(30_000);
         cache.refresh(vec![("credhashX".into(), peer(Scope::Control))], 1_000);
         let peer = resolve_peer(cache.lookup("credhashX", 5_000)).expect("live peer");
-        let auth = authorize_input(&peer, &input("git pull"), false, false, "192.0.2.50", 5_000);
+        let auth = authorize_input(&peer, &input("git pull"), false, false, "192.0.2.72", 5_000);
         assert!(matches!(auth, Authorization::Allow(a) if !a.allow_controller));
         // 40s later the cache is stale → fail closed regardless of the peer.
         assert_eq!(

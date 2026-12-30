@@ -83,7 +83,7 @@ fn roster_frame() -> String {
     json!({
         "t": "roster",
         "broker": "online",
-        "identity": { "instance_id": INSTANCE_ID, "login": "operator2", "hostname": "reviewnode" },
+        "identity": { "instance_id": INSTANCE_ID, "login": "sample-user", "hostname": "test-host" },
         "panes": [ { "id": "p", "label": "w1", "role": "controller", "ready": true } ]
     })
     .to_string()
@@ -160,7 +160,7 @@ async fn pair_handler(State(st): State<Arc<FakeState>>, Json(_body): Json<Value>
     Json(json!({
         "client_id": "cid-1",
         "scope": "control",
-        "identity": { "instance_id": INSTANCE_ID, "login": "operator2", "hostname": "reviewnode" },
+        "identity": { "instance_id": INSTANCE_ID, "login": "sample-user", "hostname": "test-host" },
         "expires_at": "2026-12-01T00:00:00+10:00"
     }))
     .into_response()
@@ -169,7 +169,7 @@ async fn pair_handler(State(st): State<Arc<FakeState>>, Json(_body): Json<Value>
 async fn identity_handler() -> Response {
     Json(json!({
         "schema": "nostromo.identity/1",
-        "instance_id": INSTANCE_ID, "login": "operator2", "hostname": "reviewnode",
+        "instance_id": INSTANCE_ID, "login": "sample-user", "hostname": "test-host",
         "callsign": "DALLAS", "version": "test", "now_ms": 0
     }))
     .into_response()
@@ -333,7 +333,7 @@ async fn pin_match_pairs_once() {
     );
     // Read path works after pairing (identity works even with no readable pane).
     let id = a.identity().await.expect("identity");
-    assert_eq!(id.login, "operator2");
+    assert_eq!(id.login, "sample-user");
     assert_eq!(id.instance_id, INSTANCE_ID);
 }
 

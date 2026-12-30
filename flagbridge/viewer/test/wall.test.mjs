@@ -9,8 +9,8 @@ const panes = (n) =>
     shipId: `iid${i}`,
     callsign: ['DALLAS', 'KANE', 'RIPLEY', 'LAMBERT', 'ASH', 'PARKER', 'BRETT', 'HOLD', 'NOSTROMO', 'MU'][i],
     paneId: 'ctrl',
-    login: 'operator2',
-    host: `node-0${i}`,
+    login: 'sample-user',
+    host: `test-host${i}`,
     hasReported: true,
   }));
 
@@ -85,7 +85,7 @@ test('nameplate carries colour + login@host; unreported ships say so', () => {
   const np = w.nameplate();
   assert.equal(np.callsign, 'DALLAS');
   assert.ok(np.colour.hex);
-  assert.equal(np.loginHost, 'operator2@node-00');
+  assert.equal(np.loginHost, 'sample-user@test-host0');
   assert.equal(np.reportState, 'not-reported');
   assert.equal(np.report, 'XO has not reported yet');
 });

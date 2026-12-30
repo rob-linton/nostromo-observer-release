@@ -6,10 +6,10 @@
 //!
 //! The controller is a pty pane whose status line the broker already holds as
 //! plain text (`PaneState::screen_text`). Its live model appears there as a
-//! ` · `-delimited field, e.g. (real capture 2026-09-04):
+//! ` · `-delimited field, e.g. (anonymized capture 2026-09-04):
 //!
 //! ```text
-//!   operator2@reviewnode:~/src/nostromo-observer · nostromo-v3-phase-c · Opus 4.8 · xhigh /rc
+//!   reviewer@localhost:~/src/claude-demo · review · Opus 4.8 · xhigh /rc
 //! ```
 //!
 //! We extract the model DISPLAY ("Opus 4.8") — NOT the launch-time banner (which
@@ -75,7 +75,7 @@ pub(crate) fn model_display(field: &str) -> Option<String> {
     // Model-id form: `claude-<family>-…`. Require a KNOWN family after the prefix
     // — NOT any `claude-*` token — so a ` · `-delimited field that merely starts
     // with "claude-" (a git branch like `claude-fix-x`, or a bare cwd basename
-    // `nostromo-observer` under a non-default statusLine) can't shadow
+    // `claude-demo` under a non-default statusLine) can't shadow
     // the real model field that follows it in the line.
     let lower = field.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("claude-") {
@@ -175,11 +175,11 @@ pub async fn run_model_relay(state: AppState) {
 mod tests {
     use super::*;
 
-    // The real controller screen captured live 2026-09-04.
+    // Controller screen (identifiers replaced), captured live 2026-09-04.
     const REAL_SCREEN: &str = "\
  ▐▛███▛█   Claude Code v2.1.259
 ▝▜██████▀  Opus 4.8 with xhigh effort · Claude Max
-  ▝▝ ▝▝    ~/src/nostromo-observer
+  ▝▝ ▝▝    ~/src/claude-demo
 
 ❯ /effort ultracode
   ⎿  Set effort level to ultracode (this session only): xhigh + dynamic workflow orchestration
@@ -187,7 +187,7 @@ mod tests {
 ──────────────────────────────── ultracode ─
 ❯
 ──────────────────────────────────────────────
-  operator2@reviewnode:~/src/nostromo-observer · nostromo-v3-phase-c · Opus 4.8 · xhigh /rc
+  reviewer@localhost:~/src/claude-demo · review · Opus 4.8 · xhigh /rc
   ⏵⏵ bypass permissions on (shift+tab to cycle) · 2 memories recalled · ← for agents";
 
     #[test]
@@ -206,7 +206,7 @@ mod tests {
 ▝▜██████▀  Opus 5 with xhigh effort · Claude Max
 ❯ /model opus
   ⎿  Set model to `Opus 5` for this session only
-  dev@host:~/x · main · Opus 4.8 · xhigh";
+  reviewer@localhost:~/x · main · Opus 4.8 · xhigh";
         // The live status line (bottom) is Opus 4.8, not the banner's Opus 5.
         assert_eq!(
             extract_model_from_screen(screen),
@@ -228,9 +228,9 @@ mod tests {
         );
         // Not model fields:
         assert_eq!(model_display("Opus 4.8 with xhigh effort"), None);
-        assert_eq!(model_display("nostromo-v3-phase-c"), None);
+        assert_eq!(model_display("review"), None);
         assert_eq!(model_display("xhigh /rc"), None);
-        assert_eq!(model_display("operator2@reviewnode:~/src/x"), None);
+        assert_eq!(model_display("reviewer@localhost:~/src/x"), None);
         assert_eq!(model_display(""), None);
     }
 
@@ -246,7 +246,7 @@ mod tests {
         // iterated first. A branch named "claude-fix-status-line" must NOT be
         // mistaken for a model id — the real "Opus 4.8" field must win.
         let screen =
-            "  dev@host:~/x · claude-fix-status-line · Opus 4.8 · xhigh /rc";
+            "  reviewer@localhost:~/x · claude-fix-status-line · Opus 4.8 · xhigh /rc";
         assert_eq!(
             extract_model_from_screen(screen),
             Some("Opus 4.8".to_string())
@@ -254,7 +254,7 @@ mod tests {
         // model_display itself rejects a non-model claude- token but accepts a
         // real claude-<family>- id.
         assert_eq!(model_display("claude-fix-status-line"), None);
-        assert_eq!(model_display("nostromo-observer"), None);
+        assert_eq!(model_display("claude-demo"), None);
         assert_eq!(
             model_display("claude-opus-4-8"),
             Some("claude-opus-4-8".to_string())
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn handles_one_meg_context_suffix_on_status_line() {
-        let screen = "  dev@host:~/x · main · Opus 4.8 (1M context) · xhigh";
+        let screen = "  reviewer@localhost:~/x · main · Opus 4.8 (1M context) · xhigh";
         assert_eq!(
             extract_model_from_screen(screen),
             Some("Opus 4.8".to_string())

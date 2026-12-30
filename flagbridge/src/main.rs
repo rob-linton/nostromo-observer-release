@@ -7,13 +7,6 @@
 //! hatch for headless tests).
 
 fn main() -> std::io::Result<()> {
-    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1")) {
-        eprintln!("Review service is off. NOSTROMO_LIVE_OPT_IN=1 is required in an isolated test account.");
-        std::process::exit(2);
-    }
-    if std::env::var("FLAGBRIDGE_PASS").unwrap_or_default().is_empty() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Supply an isolated FLAGBRIDGE_PASS"));
-    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

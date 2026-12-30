@@ -18,7 +18,9 @@ pub async fn spawn_worker_impl(
     label: Option<&str>,
     hidden: bool,
 ) -> Result<Value, String> {
-    if !cfg!(test) && !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_WORKERS").as_deref() == Ok("1")) { return Err("review worker launches are off".into()); }
+    if !nostromo_headless::workers_enabled() {
+        return Err("worker launches are disabled (OBSERVER_ALLOW_WORKERS=1 to enable)".into());
+    }
     let cwd = crate::slots::normalize_cwd(cwd);
 
     // Slot membership (when any slots are configured) + default label.

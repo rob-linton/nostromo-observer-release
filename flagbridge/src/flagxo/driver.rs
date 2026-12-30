@@ -27,15 +27,8 @@ pub const FAILURE_ALERT_THRESHOLD: u32 = 3;
 /// A respawn (context overflow) is rate-limited to one per this window.
 pub const RESPAWN_COOLDOWN_MS: i64 = 2 * 60 * 1000;
 
-/// Tools the Flag XO session is DENIED at spawn (`--disallowedTools`), code-enforcing
-/// the shipped `flagxo-home/.claude/settings.json` deny-list. Under
-/// `normal permission checks` (which the flagxo keeps so it never hangs on a
-/// prompt) that settings deny-list is otherwise inert — the CLI emits no permission
-/// control-requests and would run these anyway. This makes it actually enforced
-/// (defense-in-depth; OS confinement, operator S8.5, remains the primary boundary).
-/// MUST stay in sync with the settings.json `permissions.deny` array (asserted by a
-/// test). The MCP layer already withholds send_input/read_screen ("the AI never types");
-/// this closes the general Bash/WebFetch/WebSearch escape.
+/// Restrict the optional driver further than an interactive worker. These
+/// restrictions supplement normal permission checks and OS-level isolation.
 pub const FLAGXO_DISALLOWED: &[&str] = &["Bash", "WebFetch", "WebSearch"];
 
 pub fn now_ms() -> i64 {
@@ -266,7 +259,7 @@ impl FlagXoDriver {
         self.lease_read && !self.observe_only_peer
     }
 
-    /// Sync the fleet lease off `#nostromo-bus` (§9.4.4 / T15). If a DIFFERENT bridge
+    /// Sync the fleet lease off `#example-bus` (§9.4.4 / T15). If a DIFFERENT bridge
     /// holds a still-live lease, stay observe-only; otherwise acquire/renew it. Either
     /// way the lease has now been READ once, lifting the observe-only-until-read gate.
     /// Returns whether this bridge may act. No `claude` needed — testable directly.
@@ -461,7 +454,7 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
     let mut last_psi = 0i64;
 
     // The beat: the only channel by which the console can learn this tier is alive (it
-    // runs as `flag`, cannot read `/home/reviewer`, and this process writes no file it
+    // runs as `flag`, cannot read `/example/driver`, and this process writes no file it
     // could read). `None` if it cannot be configured — diagnostics must never be able to
     // stop the Flag XO working.
     let driver_started_ms = now_ms();
@@ -600,7 +593,7 @@ pub async fn run(cwd: String, tools: Arc<FlagBridgeTools>, flag_id: String) -> a
                 {
                     // The only evidence a respawn happened, and the only report of which
                     // model this tier is actually running — unknowable from outside
-                    // /home/flagxo, which the console cannot read.
+                    // /example/driver, which the console cannot read.
                     tracing::info!(
                         session_id = %session_id,
                         model = %model,
@@ -986,7 +979,7 @@ mod tests {
             &HeadlessEvent::Init {
                 session_id: "s1".into(),
                 model: "claude-opus-4-8".into(),
-                permission_mode: "default".into(),
+                permission_mode: "bypassPermissions".into(),
             },
             10,
         ));
@@ -995,7 +988,7 @@ mod tests {
             o.model, "claude-opus-4-8",
             "the tier's model was previously unknowable"
         );
-        assert_eq!(o.permission_mode, "default");
+        assert_eq!(o.permission_mode, "bypassPermissions");
 
         assert!(o.observe(
             &HeadlessEvent::Assistant {

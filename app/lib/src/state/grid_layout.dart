@@ -67,8 +67,8 @@ class GridLayout {
 }
 
 class GridLayoutNotifier extends StateNotifier<GridLayout> {
-  static const _prefsKey = 'grid_layout_v1';
-  static const _seenKey = 'grid_layout_seen_cwds_v1';
+  static const _prefsKey = '${sessionPrefsPrefix}_grid_layout_v1';
+  static const _seenKey = '${sessionPrefsPrefix}_grid_layout_seen_cwds_v1';
 
   /// Every cwd this notifier has seen at least once. Persisted alongside
   /// the layout so `autoPlaceIfNew` knows whether a cwd is a brand-new

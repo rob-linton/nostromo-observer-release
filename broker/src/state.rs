@@ -6,15 +6,13 @@ use crate::layout::{GeometryReply, LayoutStore};
 use crate::registry::Registry;
 use crate::time_util::now_millis;
 
-use crate::usage::{UsageConfig, UsageStore, Vault};
-
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use rand::RngCore;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
@@ -25,7 +23,7 @@ pub struct AppState {
 
 /// THE RULE FOR A NEW FIELD — read this before adding one.
 ///
-/// Two fields here were bugs of exactly the same shape, found six weeks apart, and both were
+/// Two fields in the original broker were bugs of exactly the same shape, found six weeks apart, and both were
 /// invisible until a restart: `usage_autoswap` (#443) and `usage_last_swap_ms`. Both looked
 /// like ordinary runtime state. The test below forces every field to be classified, but the
 /// classification needs a rule, and it is one question:
@@ -45,7 +43,7 @@ pub struct AppState {
 ///      the term keeps its own copy and pushes it again on every reconnect
 ///      (`term/lib/main.dart`: `if (connected && _paused) setPausedLocal(true)`). Same for
 ///      the rest of the pane flags, for `harness_summary` and `console_announce` — their
-///      source re-sends them — and for `usage`, which the next poll re-derives. Correctly
+///      source re-sends them. Correctly
 ///      ephemeral, but note this is a claim about OTHER code: if the term ever stops
 ///      re-asserting, `paused` silently becomes case 3.
 ///
@@ -74,7 +72,7 @@ pub struct AppStateInner {
     /// by the bridge process.
     pub bridge_token: String,
     pub started_at_ms: i64,
-    /// Window-layout presets, persisted to `~/.nostromo-review-term/layouts.json`.
+    /// Window-layout presets, persisted to `~/.observer-term-review/layouts.json`.
     /// Behind a Mutex so save/apply serialize cleanly (writes are infrequent).
     pub layouts: Mutex<LayoutStore>,
     /// In-flight `save`-layout requests, keyed by req_id. Each pane's
@@ -83,42 +81,8 @@ pub struct AppStateInner {
     /// Monotonic source of `QueryGeometry` request ids.
     pub geometry_req_seq: AtomicU64,
 
-    // ---- account usage / failover (see `usage.rs`) ----
-    /// Latest per-account usage snapshot, broadcast to the controller sidebar.
-    /// Lock-free swap so the poller, the `/usage` route, and the broadcaster
-    /// share it without contention.
-    pub usage: UsageStore,
-    /// Immutable (post-load) usage/failover config.
-    pub usage_config: UsageConfig,
-    /// Per-account OAuth vault (holds refresh tokens — 0600 on disk, never
-    /// serialized outward). Behind a Mutex so the poller and swap handlers
-    /// serialize cleanly.
-    pub usage_vault: Mutex<Vault>,
-    /// Failover toggle. Default = `usage_config.autoswap_default` (false).
-    pub usage_autoswap: AtomicBool,
-    /// Epoch ms of the last credential swap (anti-thrash cooldown).
-    pub usage_last_swap_ms: AtomicI64,
-    /// §9.8 console-death watchdog (PART 2, broker/consumer half). Epoch ms the ship's
-    /// bridge — the console's path to this ship — last checked in via `POST /bridge/announce`
-    /// (the bridge re-announces every ~30 s = one fleet-tick; bridge_token-gated, so local
-    /// term/controller traffic never freshens it). 0 = never announced. When this goes stale
-    /// (≥3 fleet-ticks), the Fleet-Inbox loop appends "(Flag Bridge not seen for N min)" to its
-    /// next operator ask post so a dark console surfaces to the operator instead of going silent.
-    pub console_last_seen_ms: AtomicI64,
-    /// Shared HTTP client for the OAuth endpoints.
-    pub usage_http: reqwest::Client,
-    /// Account switches as a sequence with the lanes (checkpoint before, resume after;
-    /// operator, 23 Dec 2026): see `account_switch.rs`.
-    pub account_switch: crate::account_switch::SwitchState,
-
-    /// Broker-owned Slack client (independent token; see `slack.rs`). Lets the
-    /// controller talk to Slack via the `slack_send`/`slack_poll` MCP tools
-    /// without the Claude-Code Slack MCP OAuth, so account-usage failover can
-    /// never clobber it and there's no per-start re-auth.
-    pub slack: crate::slack::Slack,
-
     /// The slot registry — allocated worker dirs = the fleet's capacity,
-    /// persisted to `~/.nostromo-review-term/slots.json`. Behind a Mutex so
+    /// persisted to `~/.observer-term-review/slots.json`. Behind a Mutex so
     /// set/add/remove serialize (writes are infrequent). Fill-state is derived
     /// from `registry` at query time, not stored here. See `slots.rs`.
     pub slots: Mutex<crate::slots::SlotStore>,
@@ -130,12 +94,12 @@ pub struct AppStateInner {
     pub harness_summary: ArcSwap<serde_json::Value>,
 
     /// The Fleet-Inbox question store (H16). Persisted to
-    /// `~/.nostromo-review-term/questions.json`; guarded by a Mutex so the MCP tools,
-    /// the HTTP routes and (later) the Slack timer serialize load/mutate/save.
+    /// `~/.observer-term-review/questions.json`; guarded by a Mutex so the MCP tools,
+    /// the HTTP routes and the local retry timer serialize load/mutate/save.
     pub questions: Mutex<crate::questions::QuestionStore>,
 
     /// The Docking Code pairing store (H3). Persisted to
-    /// `~/.nostromo-review-term/pairing.json`; guarded by a Mutex so the caller-class
+    /// `~/.observer-term-review/pairing.json`; guarded by a Mutex so the caller-class
     /// routes serialize load/mutate/save.
     pub pairing: Mutex<crate::pairing::PairingStore>,
 
@@ -175,36 +139,6 @@ impl AppState {
         let bus = Bus::new(dir.clone());
         let layouts = LayoutStore::load();
 
-        let usage_config = UsageConfig::load();
-        let usage_vault = Vault::load();
-        // The anti-thrash cooldown is RESTORED, not reset. Seeding this to 0 meant a broker
-        // that had just swapped came back believing it never had, so the ~15 min window was
-        // not enforced across a restart — and a restart is exactly when a fresh swap is most
-        // likely to be wrong. A stamp older than the window reads as expired on its own
-        // (see usage::cooldown_blocks), so restoring it cannot block a legitimate swap.
-        // Report an impossible stamp HERE, at the moment it is first observed, rather than
-        // only where it is used. `cooldown_blocks` also warns, but that runs solely on the
-        // poller's swap path — which never executes with the poller disabled or auto-swap
-        // off, so a clock-skew condition could otherwise sit undetected indefinitely. It is
-        // not clamped: if the clock is corrected forward later the stamp becomes meaningful
-        // again, and clamping would throw that away to tidy a value that already reads as
-        // expired.
-        let boot_now = now_millis();
-        if usage_vault.last_swap_ms > boot_now {
-            tracing::warn!(
-                last_swap_ms = usage_vault.last_swap_ms,
-                now_ms = boot_now,
-                "restored swap cooldown is stamped in the FUTURE — the clock moved back, or \
-                 usage-accounts.json came from another host. Treating it as expired; failover \
-                 is NOT blocked."
-            );
-        }
-        let usage_last_swap_ms = AtomicI64::new(usage_vault.last_swap_ms);
-        // effective_autoswap(), NOT autoswap_default: the explicit setting written
-        // by POST /usage/autoswap must win here, or the toggle reverts on restart.
-        let usage_autoswap = AtomicBool::new(usage_config.effective_autoswap());
-        let usage_http = crate::usage::build_client();
-        let slack = crate::slack::Slack::load(&dir);
         let slots = crate::slots::SlotStore::load();
 
         Ok(AppState {
@@ -220,15 +154,6 @@ impl AppState {
                 layouts: Mutex::new(layouts),
                 geometry_pending: DashMap::new(),
                 geometry_req_seq: AtomicU64::new(1),
-                usage: UsageStore::from_pointee(Vec::new()),
-                usage_config,
-                usage_vault: Mutex::new(usage_vault),
-                usage_autoswap,
-                usage_last_swap_ms,
-                console_last_seen_ms: AtomicI64::new(0),
-                usage_http,
-                account_switch: Default::default(),
-                slack,
                 slots: Mutex::new(slots),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
                 questions: Mutex::new(crate::questions::QuestionStore::load()),
@@ -239,7 +164,7 @@ impl AppState {
     }
 
     /// In-memory state for unit tests — writes audit/bus logs under a temp dir
-    /// (never the real `~/.nostromo-review-term`). No token file is created.
+    /// (never the real `~/.observer-term-review`). No token file is created.
     #[cfg(test)]
     pub fn for_test() -> Self {
         let dir = std::env::temp_dir().join("observer-term-test");
@@ -256,18 +181,6 @@ impl AppState {
                 layouts: Mutex::new(LayoutStore::default()),
                 geometry_pending: DashMap::new(),
                 geometry_req_seq: AtomicU64::new(1),
-                usage: UsageStore::from_pointee(Vec::new()),
-                usage_config: UsageConfig::default(),
-                // for_test(): saves go to a throwaway file, never the operator's live vault.
-                usage_vault: Mutex::new(Vault::for_test()),
-                usage_autoswap: AtomicBool::new(false),
-                // Seeded from the same source as the real constructor (an empty vault, so
-                // 0) rather than a hardcoded 0, so the two cannot drift apart.
-                usage_last_swap_ms: AtomicI64::new(Vault::default().last_swap_ms),
-                console_last_seen_ms: AtomicI64::new(0),
-                usage_http: crate::usage::build_client(),
-                account_switch: Default::default(),
-                slack: crate::slack::Slack::disabled(),
                 slots: Mutex::new(crate::slots::SlotStore::default()),
                 harness_summary: ArcSwap::from_pointee(serde_json::Value::Null),
                 questions: Mutex::new(crate::questions::QuestionStore::default()),
@@ -279,11 +192,11 @@ impl AppState {
 }
 
 pub fn observer_term_dir() -> anyhow::Result<PathBuf> {
-    if let Ok(p) = std::env::var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR") {
+    if let Ok(p) = std::env::var("OBSERVER_TERM_DIR") {
         return Ok(PathBuf::from(p));
     }
     let home = std::env::var_os("HOME").context("HOME unset")?;
-    Ok(PathBuf::from(home).join(".nostromo-review-term"))
+    Ok(PathBuf::from(home).join(".observer-term-review"))
 }
 
 /// Read existing token; if absent, generate a 32-byte hex token, create the
@@ -338,19 +251,14 @@ mod state_field_census {
 
         // Restored from disk at startup, or a fact about the world that outlives the process.
         const PERSISTED: &[&str] = &[
-            "token",              // ~/.nostromo-review-term/token
+            "token",              // ~/.observer-term-review/token
             "token_path",         // derived from the configured dir
             "mint_token",         // mint.token
             "bridge_token",       // bridge.token
             "layouts",            // layouts.json
-            "slack",              // slack.token + operator allowlist
             "slots",              // slots.json
             "questions",          // the fleet inbox store
             "pairing",            // pairing.json
-            "usage_config",       // usage-config.json
-            "usage_vault",        // usage-accounts.json
-            "usage_autoswap",     // usage-config.json (#443)
-            "usage_last_swap_ms", // usage-accounts.json — the anti-thrash cooldown
         ];
 
         // Correctly ephemeral: the referent died with the process, a peer re-asserts it, or
@@ -362,18 +270,8 @@ mod state_field_census {
             "started_at_ms",    // describes THIS process, by definition
             "geometry_pending", // in-flight requests cannot outlive the process that issued them
             "geometry_req_seq", // in-process correlation counter
-            "usage",            // the snapshot; the next poll re-derives it
-            "usage_http",       // an HTTP client
-            // A switch sequence in flight dies with the process: before the file is written a
-            // restart leaves the old account active (the next poll re-decides); the periodic
-            // checkpoint timer restarts one interval after start.
-            "account_switch",
             "harness_summary",  // its source re-pushes it
             "console_announce", // its source re-pushes it
-            // §9.8 PART 2: the bridge re-announces every ~30 s (one fleet-tick), so a restart's
-            // 0 is re-stamped within one tick — and a 0 correctly yields no "not seen" note
-            // (see inbox::console_unseen_note: never-seen is not "died").
-            "console_last_seen_ms",
         ];
 
         let body = SRC
@@ -396,7 +294,7 @@ mod state_field_census {
 
         // NON-VACUITY: a parse that found nothing would satisfy every assertion below.
         assert!(
-            fields.len() >= 20,
+            fields.len() >= 16,
             "the field census parsed only {} fields out of AppStateInner. Either the struct \
              shrank dramatically or the parse broke — fix the parse before trusting a pass.",
             fields.len()

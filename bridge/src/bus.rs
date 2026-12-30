@@ -1,4 +1,4 @@
-//! Tail the broker's bus log (`~/.nostromo-review-term/bus-YYYY-MM-DD.jsonl`) and feed
+//! Tail the broker's bus log (`~/.observer-term-review/bus-YYYY-MM-DD.jsonl`) and feed
 //! the new events to browsers for the NOSTROMO-LINK rail's TRAFFIC LOG. This is
 //! read-only on a file the broker already writes — no broker change / restart.
 //!

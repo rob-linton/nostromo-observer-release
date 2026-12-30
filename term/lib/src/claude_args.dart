@@ -4,8 +4,6 @@
 /// `test/claude_args_test.dart`.
 library;
 
-import 'cost_levers.dart';
-
 /// `--effort <level>`, or nothing when [level] is null/empty (no flag = the
 /// session/account default). [level] is the resolved OBSERVER_TERM_EFFORT
 /// value from `resolveSpawnEffort` (effort.dart).
@@ -29,29 +27,15 @@ const String kNoUltracodeSettings = '{"ultracode":false}';
 const List<String> kNoUltracodeArgs = ['--settings', kNoUltracodeSettings];
 
 /// Arguments for an interactive pty `claude` (the XO and any pty worker).
-/// Both roles retain the normal permission checks. [model] is the inherited `/model` arg
-/// for a broker-spawned worker; null/empty → no `--model` (account default).
-///
-/// [harnessRoot] non-null marks a crew session: its `--settings` also carry the
-/// lane-state hook and it gets the cost arguments (cost_levers.dart). The XO
-/// passes null and launches exactly as before.
+/// Keep the CLI's normal permission checks for both roles.
 List<String> ptyClaudeArgs({
   String? effort,
   String? model,
-  String? harnessRoot,
-  Map<String, String> env = const {},
 }) => [
   ...effortArgs(effort),
-  ...crewSettingsArgs(harnessRoot),
+  ...kNoUltracodeArgs,
   if (model != null && model.isNotEmpty) ...['--model', model],
-  ...crewCostArgs(harnessRoot, env),
 ];
-
-/// `--settings` for a launch: [kNoUltracodeArgs] for the XO, and for a crew
-/// session the same JSON plus the lane-state SessionStart hook.
-List<String> crewSettingsArgs(String? harnessRoot) => harnessRoot == null
-    ? kNoUltracodeArgs
-    : ['--settings', spawnSettingsJson(harnessRoot: harnessRoot)];
 
 /// perl one-liner equivalent of util-linux `setsid`: start a new session (so
 /// the process leads its own process group) and exec the command IN PLACE (so
@@ -78,8 +62,6 @@ List<String> headlessClaudeArgs({
   required String effort,
   required String model,
   bool partial = false,
-  String? harnessRoot,
-  Map<String, String> env = const {},
 }) => [
   'claude',
   '-p',
@@ -89,8 +71,7 @@ List<String> headlessClaudeArgs({
   'stream-json',
   '--verbose',
   ...effortArgs(effort),
-  ...crewSettingsArgs(harnessRoot),
+  ...kNoUltracodeArgs,
   if (model.isNotEmpty) ...['--model', model],
   if (partial) '--include-partial-messages',
-  ...crewCostArgs(harnessRoot, env),
 ];

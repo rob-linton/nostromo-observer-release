@@ -1,5 +1,5 @@
 name: term
-description: "A new Flutter project."
+description: "A Flutter desktop terminal and local broker client."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -46,9 +46,7 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
 
-  # Native (macOS/Linux) end-to-end tests under integration_test/ (S3.6).
-  # Prefer these over Chrome-MCP for term e2e (operator directive 2026-06-26):
-  # compiled-Dart-in-the-loop, autonomous, a permanent regression suite.
+  # Native desktop tests use a local fake broker.
   integration_test:
     sdk: flutter
 

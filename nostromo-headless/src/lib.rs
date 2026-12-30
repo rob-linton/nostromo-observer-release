@@ -9,16 +9,15 @@
 //! `PaneState` → transcript / state adapters (`*_from_pane`) that call into the
 //! pure functions here (`render_transcript`, `headless_state`).
 //!
-//! Command (proven on claude 2.1.259):
+//! Review launcher (live use requires OBSERVER_ALLOW_WORKERS=1):
 //!   claude -p --input-format stream-json --output-format stream-json
-//!          --verbose [--include-partial-messages] normal permission checks
+//!          --verbose [--include-partial-messages]
 //!
 //! Write one `{"type":"user",...}` line per turn to stdin (newline + flush);
 //! read NDJSON events from stdout. The `result` event is the turn-complete
 //! signal — assert its `is_error`, NOT the process exit code.
-//! `normal permission checks` (= default) means the CLI emits
-//! zero permission control-requests, so the driver never implements the control
-//! protocol and can't wedge on an unanswered prompt.
+//! The launcher preserves CLI permission checks. This driver does not answer
+//! interactive permission prompts, so a turn requiring approval may stall or fail.
 //!
 //! Backpressure: OS pipe buffers are ~64 KB, so stdout AND stderr are drained on
 //! their own tasks — writing stdin without concurrently draining stdout
@@ -333,14 +332,13 @@ fn extract_assistant(v: &Value) -> (String, Vec<String>) {
     (text, tools)
 }
 
-/// Build the `claude` argv (everything after the program name) for a headless
-/// session. `normal permission checks` is ALWAYS present so the session
-/// never hangs on a permission prompt; `disallowed_tools`, when non-empty, adds
-/// `--disallowedTools <comma-joined>`, which composes with bypass-permissions to
-/// CODE-ENFORCE a tool deny-list (the Flag XO confinement: under
-/// `normal permission checks` a settings.json deny-list is otherwise inert,
-/// because the CLI emits no permission control-requests). Extracted as a pure fn
-/// so the spawn argv is unit-testable without spawning `claude`.
+/// Opt in to real worker processes explicitly. Parsing has no such requirement.
+pub fn workers_enabled() -> bool {
+    std::env::var("OBSERVER_ALLOW_WORKERS").as_deref() == Ok("1")
+}
+
+/// Build CLI arguments without overriding permissions. A caller may also
+/// restrict tools using `--disallowedTools`.
 pub fn build_claude_args(partial: bool, disallowed_tools: &[&str]) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -353,7 +351,6 @@ pub fn build_claude_args(partial: bool, disallowed_tools: &[&str]) -> Vec<String
     if partial {
         args.push("--include-partial-messages".to_string());
     }
-    // Keep normal CLI permissions in review mode.
     if !disallowed_tools.is_empty() {
         args.push("--disallowedTools".to_string());
         args.push(disallowed_tools.join(","));
@@ -373,34 +370,22 @@ pub struct HeadlessSession {
 impl HeadlessSession {
     /// Spawn `claude` headless in `cwd`. `partial` toggles
     /// `--include-partial-messages` (D2: on for the visible worker only). Workers
-    /// use this — full tool access; no `--disallowedTools`.
+    /// use this without an additional tool deny-list.
     pub async fn spawn(cwd: &str, partial: bool) -> anyhow::Result<Self> {
         Self::spawn_with_disallowed(cwd, partial, &[]).await
     }
 
-    /// As [`Self::spawn`], but code-enforce a tool deny-list via `--disallowedTools`
-    /// (composes with `normal permission checks`). The Flag XO uses this so its
-    /// shipped `settings.json` deny-list is actually enforced under bypass permissions
-    /// (defense-in-depth; OS confinement remains the primary boundary). Pass an empty
-    /// slice for the normal worker behaviour.
+    /// Like [`Self::spawn`], with an optional `--disallowedTools` list.
     pub async fn spawn_with_disallowed(
         cwd: &str,
         partial: bool,
         disallowed_tools: &[&str],
     ) -> anyhow::Result<Self> {
-        if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1") && std::env::var("NOSTROMO_REVIEW_WORKERS").as_deref() == Ok("1")) {
-            anyhow::bail!("review worker launches are off");
-        }
-        let agent_dir = std::env::var_os("NOSTROMO_REVIEW_AGENT_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".nostromo-review-agent"));
-        if !agent_dir.is_absolute() { anyhow::bail!("Use an absolute review agent directory"); }
+        anyhow::ensure!(
+            workers_enabled(),
+            "worker launches are disabled (OBSERVER_ALLOW_WORKERS=1 to enable)"
+        );
         let mut cmd = Command::new("claude");
-        cmd.env("CLAUDE_CONFIG_DIR", &agent_dir)
-           .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &agent_dir)
-           .env_remove("ANTHROPIC_API_KEY")
-           .env_remove("ANTHROPIC_AUTH_TOKEN")
-           .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
         cmd.args(build_claude_args(partial, disallowed_tools))
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -506,13 +491,11 @@ mod tests {
 
     // ---- flagxo tool confinement: the spawn argv (build_claude_args) ----
     #[test]
-    fn worker_spawn_argv_has_no_disallowed_tools() {
-        // A worker passes an empty deny-list — full tool access, so NO
-        // `--disallowedTools`; bypass-permissions is still present so it never hangs.
+    fn worker_argv_keeps_default_permissions() {
         let args = build_claude_args(false, &[]);
         assert!(
             !args.iter().any(|a| a.contains("skip-permissions")),
-            "workers retain CLI approval checks"
+            "workers must retain CLI permission checks"
         );
         assert!(
             !args.iter().any(|a| a == "--disallowedTools"),
@@ -521,9 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn flagxo_spawn_argv_enforces_the_deny_list() {
-        // The Flag XO passes its deny-list — the argv must carry `--disallowedTools`
-        // with those tools, composed with (not replacing) bypass-permissions.
+    fn flagxo_argv_preserves_tool_restrictions() {
         let args = build_claude_args(false, &["Bash", "WebFetch", "WebSearch"]);
         let i = args
             .iter()
@@ -535,7 +516,7 @@ mod tests {
         );
         assert!(
             !args.iter().any(|a| a.contains("skip-permissions")),
-            "tool restrictions retain CLI approval checks"
+            "tool restrictions must preserve CLI permission checks"
         );
     }
 
@@ -594,11 +575,11 @@ mod tests {
     #[test]
     fn state_matches_the_real_two_turn_worker_transcript() {
         // Two completed $0 slash-command turns (an `/effort` confirm, then a
-        // `/model` confirm) → idle. Synthetic, modelled on the live sampleproject
+        // `/model` confirm) → idle. Synthetic, modelled on the live sample-task
         // shape; the effort level is the launch default (xhigh).
         let mk = |m: &str| {
             vec![
-                line(json!({"type":"system","subtype":"init","session_id":"672f2ad0","model":"claude-opus-4-8"})),
+                line(json!({"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000003","model":"claude-opus-4-8"})),
                 line(json!({"type":"assistant","message":{"content":[{"type":"text","text":m}]}})),
                 line(json!({"type":"result","is_error":false,"total_cost_usd":0.0,"result":m})),
             ]
@@ -654,21 +635,21 @@ mod tests {
         assert_eq!(headless_effort(&[]), None);
     }
 
-    // Golden captures from a REAL claude 2.1.259 turn (Phase C PoC), so the
+    // Golden captures (session IDs replaced) from a live claude 2.1.259 turn (Phase C PoC), so the
     // parser is tested against the actual wire shapes, not doc guesses.
     #[test]
     fn parse_init() {
         let v = json!({
             "type": "system", "subtype": "init",
-            "session_id": "9cd7c6f7-bfbf-49a1-acd3-217dd6a6b17f",
-            "model": "claude-opus-4-8", "permissionMode": "default",
+            "session_id": "00000000-0000-4000-8000-000000000002",
+            "model": "claude-opus-4-8", "permissionMode": "bypassPermissions",
             "cwd": "/tmp/x", "tools": ["Bash", "Read"]
         });
         match parse_event(&v) {
             HeadlessEvent::Init { session_id, model, permission_mode } => {
-                assert_eq!(session_id, "9cd7c6f7-bfbf-49a1-acd3-217dd6a6b17f");
+                assert_eq!(session_id, "00000000-0000-4000-8000-000000000002");
                 assert_eq!(model, "claude-opus-4-8");
-                assert_eq!(permission_mode, "default");
+                assert_eq!(permission_mode, "bypassPermissions");
             }
             e => panic!("expected Init, got {e:?}"),
         }
@@ -697,7 +678,7 @@ mod tests {
         let v = json!({
             "type": "result", "subtype": "success", "is_error": false,
             "result": "PONG", "total_cost_usd": 0.087962,
-            "session_id": "5bd032e4", "permission_denials": []
+            "session_id": "00000000-0000-4000-8000-000000000001", "permission_denials": []
         });
         let ev = parse_event(&v);
         assert!(ev.is_turn_end(), "result must signal turn end");
@@ -765,7 +746,7 @@ mod tests {
     #[test]
     fn headless_model_reads_the_init_event() {
         let lines = vec![
-            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5","permissionMode":"default"}"#,
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5","permissionMode":"bypassPermissions"}"#,
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#,
         ];
         assert_eq!(headless_model(&lines), Some("claude-opus-5".to_string()));

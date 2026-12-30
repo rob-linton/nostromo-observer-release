@@ -1,20 +1,9 @@
 //! The Flag XO beat, end to end: the driver's only channel to the console, and the
 //! console's only way to tell a DEAD AI tier from a QUIET one.
 //!
-//! # The incident these tests encode (reviewnode, 2026-09-07)
-//!
-//! The Flag XO produced nothing for 21 hours. `systemctl is-active` said `active` the
-//! whole time; the driver process and its `claude` child were both 21 h old and had never
-//! respawned; `journalctl -u nostromo-flagxo` held exactly ONE line for the period. The
-//! credential had been established by copying the operator's own
-//! `~/.nostromo-review-agent/.credentials.json` into `/home/reviewer`, so two logins shared one OAuth
-//! grant — and Claude's refresh token rotates and is single-use, so the loser of the race
-//! wrote back `accessToken: ""` / `refreshToken: ""` / `expiresAt: 0`. Every turn then
-//! ended `Failed to authenticate`, and because `is_turn_end()` is
-//! `matches!(self, Result{..})`, every failure was counted as a completed turn.
-//!
-//! Nothing in the console could see any of it, because nothing in the console could see
-//! the Flag XO at all. These tests assert the two properties that fixes that:
+//! A driver can keep running even while every turn fails authentication.
+//! A completed turn alone cannot establish that a session is healthy.
+//! These tests cover two independent requirements.
 //!
 //! 1. the beat actually crosses the login boundary, bearer-authenticated; and
 //! 2. **absence is legible** — the console derives staleness from its own receipt clock,
@@ -47,7 +36,7 @@ async fn serve() -> (SocketAddr, Arc<FleetManager>, tempfile::TempDir) {
 
 fn beat_body() -> serde_json::Value {
     json!({
-        "flag_id": "flagxo-reviewnode",
+        "flag_id": "flagxo-test-host",
         "sent_at_ms": 1,
         "child_pid": 2452321,
         "child_alive": true,
@@ -195,7 +184,7 @@ async fn staleness_is_derived_from_arrival_so_a_driver_that_stops_goes_dark() {
 async fn a_beating_driver_whose_turns_all_fail_is_not_reported_as_working() {
     let (_b, manager, _d) = serve().await;
     manager.record_flagxo_beat(json!({
-        "flag_id": "flagxo-reviewnode",
+        "flag_id": "flagxo-test-host",
         "child_alive": true,
         // The real shape of the outage: alive, dispatching, and producing nothing.
         "turns_ok": 0,
@@ -267,7 +256,7 @@ async fn console_derived_fields_cannot_be_spoofed_by_the_driver_payload() {
 async fn a_tier_with_no_credential_is_never_reported_as_working() {
     let (_b, manager, _d) = serve().await;
     manager.record_flagxo_beat(json!({
-        "flag_id": "flagxo-reviewnode",
+        "flag_id": "flagxo-test-host",
         "child_alive": true,
         // Freshly restarted: nothing has happened yet in either direction.
         "turns_ok": 0,

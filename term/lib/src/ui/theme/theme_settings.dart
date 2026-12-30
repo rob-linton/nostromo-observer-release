@@ -1,30 +1,16 @@
-/// Persists the selected NOSTROMO skin at `$NOSTROMO_REVIEW_OBSERVER_TERM_DIR/term-settings.json`
-/// (default `~/.nostromo-review-term/term-settings.json`), mirroring the zero-dep
-/// File/jsonEncode pattern of `recent_paths.dart`.
-///
-/// Resolution order at startup (`init`):
-///   1. the persisted `{"theme": "<id>"}` in term-settings.json, if present;
-///   2. otherwise the `OBSERVER_TERM_THEME` env (first-launch default seed, so
-///      broker/term startup can push a fleet-wide skin, like the other
-///      OBSERVER_TERM_* levers);
-///   3. otherwise `crt` (the default).
-///
-/// PR-1 default is `crt`, and lcars/dark/light are placeholders equal to crt, so
-/// the resolved skin renders identically no matter what is set.
+/// Review-only persistence in ~/.observer-term-review/term-settings.json.
 library;
 
 import 'dart:convert';
 import 'dart:io';
 
+import '../../review_config.dart';
+
 import 'nostromo_tokens.dart';
 
 class ThemeSettings {
   static File _file() {
-    final override = Platform.environment['NOSTROMO_REVIEW_OBSERVER_TERM_DIR'];
-    final dir = (override != null && override.isNotEmpty)
-        ? override
-        : '${Platform.environment['HOME'] ?? '/tmp'}/.nostromo-review-term';
-    return File('$dir/term-settings.json');
+    return File('$reviewDirectory/term-settings.json');
   }
 
   /// Read the persisted skin (falling back to the env seed, then crt) and make

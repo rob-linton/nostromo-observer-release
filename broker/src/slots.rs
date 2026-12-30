@@ -206,15 +206,15 @@ mod tests {
     fn set_normalizes_and_dedups() {
         let mut s = SlotStore::default();
         s.set(vec![
-            slot("  /home/reviewer/proj/  ", ""), // trailing slash + whitespace
-            slot("/home/reviewer/proj", "dup"),   // same after normalize → dropped
+            slot("  /example/reviewer/proj/  ", ""), // trailing slash + whitespace
+            slot("/example/reviewer/proj", "dup"),   // same after normalize → dropped
             slot("", "empty"),             // dropped
-            slot("/home/reviewer/other", "Other"),
+            slot("/example/reviewer/other", "Other"),
         ]);
         assert_eq!(s.capacity(), 2);
-        assert_eq!(s.slots[0].cwd, "/home/reviewer/proj");
+        assert_eq!(s.slots[0].cwd, "/example/reviewer/proj");
         assert_eq!(s.slots[0].label, "proj");
-        assert_eq!(s.slots[1].cwd, "/home/reviewer/other");
+        assert_eq!(s.slots[1].cwd, "/example/reviewer/other");
         assert_eq!(s.slots[1].label, "Other");
     }
 
@@ -232,8 +232,8 @@ mod tests {
 
     #[test]
     fn basename_handles_edges() {
-        assert_eq!(basename("/home/reviewer/proj"), "proj");
-        assert_eq!(basename("/home/reviewer/proj/"), "proj");
+        assert_eq!(basename("/example/reviewer/proj"), "proj");
+        assert_eq!(basename("/example/reviewer/proj/"), "proj");
         assert_eq!(basename("/"), "/");
         assert_eq!(basename("/single"), "single");
     }

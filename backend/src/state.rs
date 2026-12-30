@@ -1,4 +1,4 @@
-//! Session state derivation (PLAN.md §2 state machine).
+//! Session state derivation.
 //!
 //! Pure function over the events table + a configurable "abandoned" threshold.
 
@@ -186,7 +186,7 @@ fn is_waiting_notification(kind: &str) -> bool {
 
 /// Look for failure hints in a Stop payload. Conservative: we'd rather miss
 /// a failure alert than fire false positives during a healthy Stop.
-fn stop_payload_is_failure(v: &Value) -> bool {
+pub(crate) fn stop_payload_is_failure(v: &Value) -> bool {
     // Known keys to probe. Extend once real failure fixtures land.
     if let Some(reason) = v.get("stop_reason").and_then(|x| x.as_str()) {
         if matches!(

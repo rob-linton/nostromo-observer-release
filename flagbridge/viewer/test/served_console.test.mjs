@@ -17,7 +17,8 @@ const app = read('assets/app.js');
 
 test('index.html IS a unified dashboard: command bar + workspace grid + wall + inline drill + inbox aside', () => {
   assert.ok(/class="cmdbar"/.test(html), 'a top command bar');
-  assert.ok(/<main class="workspace">/.test(html), 'a single workspace grid (not a view stack)');
+  assert.equal((html.match(/<main\b/g) || []).length, 1, 'one main landmark');
+  assert.match(html, /<main class="workspace" aria-labelledby="console-title">\s*<h1 id="console-title" class="sr-only">NOSTROMO Fleet Console<\/h1>/, 'the workspace grid is labelled by its heading');
   assert.ok(/main\.workspace\{[^}]*grid-template-columns/.test(html), 'the workspace is a CSS grid');
   assert.ok(/id="wall"/.test(html) && /class="fleet-wall"/.test(html), 'the FLEET WALL grid is mounted');
   assert.ok(/id="drillview"/.test(html) && /id="questionsview"/.test(html), 'drill-in + inbox both present');
@@ -66,8 +67,7 @@ test('all FIVE themes reskin the one layout through the token seam', () => {
   assert.ok(/\[data-theme="dark"\]/.test(html), 'dark theme');
   assert.ok(/\[data-theme="lcars"\]/.test(html), 'lcars theme');
   assert.ok(/\[data-theme="graphite"\]/.test(html), 'graphite theme (added 2026-09-09)');
-  // graphite's highlight is graphite ORANGE (#ff6600, brand accent 2), NOT the red accent (#e23626)
-  assert.match(html, /:root\[data-theme="graphite"\][^}]*--accent:#ff6600/, 'graphite accent is the brand orange');
+  assert.match(html, /:root\[data-theme="graphite"\][^}]*--accent:#ff6600/, 'graphite accent is orange');
   assert.ok(!/:root\[data-theme="graphite"\][^}]*--accent:#e23626/.test(html), 'graphite does NOT use the red accent for the highlight');
   assert.ok(/documentElement\.dataset\.theme/.test(app), 'the theme is applied as [data-theme] on :root');
   // The layout uses token vars, not hardcoded colours, so a theme reskins it.
@@ -350,11 +350,10 @@ test('SUPERSET: the ship\'s CREW SLOTS inventory reaches the operator, and an un
   assert.ok(/hidden/.test(block), 'hidden slots are surfaced when the ship reports them');
 });
 
-test('§4: designed empty states — hero with the REAL docking command, single NO-SHIPS chip, drill/inbox/roster empties', () => {
+test('§4: designed empty states — hero with the broker API route, single NO-SHIPS chip, drill/inbox/roster empties', () => {
   assert.ok(/function wallEmptyHtml/.test(app) && /class="wall-empty panel welcome"/.test(app), 'the zero-ships hero (the welcome) renders inside #wall');
   assert.ok(/No ships docked/.test(app) && /class="steps reg"/.test(app) && /id="emptydock"/.test(app), 'hero has eyebrow, steps, and the DOCK A SHIP button');
-  // The docking command is the documented ship-side mint command, not invented (DEPLOY.md:274-275).
-  assert.ok(/const DOCK_CMD = 'bin\/nostromo-dock\.sh mint'/.test(app), 'step 01 uses the real `bin/nostromo-dock.sh mint`');
+  assert.ok(/const DOCK_CMD = 'POST \/pairing\/keys'/.test(app), 'step 01 uses the broker route `POST /pairing/keys`');
   assert.ok(/id="copycmd"/.test(app) && /clipboard\.writeText\(DOCK_CMD\)/.test(app), 'copy button copies the command');
   assert.ok(/getElementById\('dockcode'\)/.test(app) && /dc\.focus\(\)/.test(app), 'DOCK A SHIP focuses #dockcode');
   assert.ok(/NO SHIPS DOCKED/.test(app), 'a single NO SHIPS DOCKED chip replaces four zeros');
@@ -525,7 +524,7 @@ test('P2 (1): LCARS is the DEFAULT theme — settings.mjs literal, THEMES lcars-
   assert.ok(/export const THEMES = \['lcars', 'crt', 'light', 'dark', 'graphite'\]/.test(settingsSrc), 'THEMES lists lcars first and keeps all five (graphite added 2026-09-09)');
   assert.ok(/<html lang="en" data-theme="lcars">/.test(html), 'initial attribute is lcars (no CRT flash before the persisted choice applies)');
   assert.ok(/THEMES\.includes\(c\.theme\) \? c\.theme : 'lcars'/.test(app), 'app.js falls back to lcars, never crt');
-  assert.ok(/THEME_LABELS = \{ lcars: 'LCARS · Star Trek \(default\)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'graphite · orange' \}/.test(app), 'the picker offers all five, labelled');
+  assert.ok(/THEME_LABELS = \{ lcars: 'LCARS · Star Trek \(default\)', crt: 'CRT green', light: 'Light', dark: 'Dark', graphite: 'Graphite · orange' \}/.test(app), 'the picker offers all five, labelled');
   assert.ok(/\[data-theme="crt"\] body::before/.test(html), 'the CRT scanline stays scoped to crt (selectable, not default)');
 });
 
@@ -538,7 +537,7 @@ test('P2 (2): the first-run WELCOME — display heading, purpose line, 3-step st
   assert.ok((app.match(/<li class="step"><span class="n">0[123]<\/span>/g) || []).length === 3, 'three numbered registration steps');
   assert.ok(/<code class="cmd" id="dockcmd" data-scroll="x">\$\{esc\(DOCK_CMD\)\}<\/code><button class="copy" id="copycmd"/.test(app), 'the command is a code block with a SEPARATE copy button');
   assert.ok(/\.wall-empty code\.cmd\{[^}]*overflow-x:auto/.test(html) && /\.wall-empty \.cmdblock\{[^}]*gap:10px/.test(html), 'overflow-x:auto on the code block only; a gap separates the pill');
-  assert.ok(/class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>bin\/nostromo-dock\.sh mint<\/code> on the ship\./.test(html), 'docking-code helper text');
+  assert.ok(/class="fh" id="dockcode-help">From the XO window's DOCKING panel, or <code>POST \/pairing\/keys<\/code> on the ship\./.test(html), 'docking-code helper text');
   assert.ok(/class="fh" id="docknick-help">How this ship is labelled on the wall/.test(html), 'nickname helper text');
   assert.ok(/id="dockprog"/.test(html) && /data-step="code"/.test(html) && /data-step="verify"/.test(html) && /data-step="dock"/.test(html), 'code · verify · dock progress strip');
   for (const st of ["case 'verifying':", "case 'verified':", "case 'docking':", "case 'docked':", "case 'error':"]) assert.ok(app.includes(st), `dock state ${st}`);
@@ -670,10 +669,6 @@ test('adversarial-review fixes (CSS lens): command never squeezed, .call never s
   assert.ok(/\[data-theme="lcars"\] #lcars-foot\{padding:0 16px;font-size:12px\}/.test(html), 'the LCARS ribbon is 12px on the narrow tiers (the one sub-12px phone text the gate could not see)');
   assert.ok(/\.cmdbar \.wordmark \.tier\{display:none\}/.test(at700) && /\.cmdbar #settingsbtn \.lbl\{display:none\}/.test(at700), '≤700 every theme drops the tier and collapses ⚙ Settings to its glyph');
   assert.ok(/id="settingsbtn" type="button" aria-label="Settings">⚙ <span class="lbl">Settings<\/span>/.test(html), 'the Settings label is a span (glyph keeps an aria-label)');
-  // the audit tool now measures what the review found it could not: a scrolling designed scroller,
-  // and an ANSWERED card with a long token
-  const tool = read('tools/overflow-audit.mjs');
-  assert.ok(/designed scroller is scrolling/.test(tool) && /async function answerCheck/.test(tool) && /\/answer\$\/\.test\(u\)\) return json\(\{ ok: true \}\)/.test(tool), 'audit: data-scroll must not scroll; the free-text answer flow is exercised');
 });
 
 // ===== OP-13 (operator directive 2026-09-06): the console is a SUPERSET of bridge/viewer. Every
@@ -1472,16 +1467,6 @@ test('drill-in centre: GRID default + FEED alternate toggle (PR-E) — keep both
   assert.match(app, /closest\('#drillmodectl button\[data-drillmode\]'\)/, 'a click on the toggle switches mode');
   // the grid ResizeObserver stands aside in FEED (does not re-impose the grid)
   assert.match(app, /if \(drillFeed\) return; \/\/ FEED mode owns the layout/, 'the grid ResizeObserver yields to FEED');
-});
-
-test('drill-centre divergence is RESOLVED in the register (operator ruled keep-both; toggle is the mechanism)', () => {
-  const reg = read('tools/emit-divergences.mjs');
-  const i = reg.indexOf("id: 'drill-centre-pane-grid-vs-single-feed'");
-  assert.ok(i >= 0, 'the item is still registered');
-  const block = reg.slice(i, i + 1400);
-  assert.match(block, /state: 'mockup_stale'/, 'no longer an open by_decision — resolved (live is the superset, the mockup is behind)');
-  assert.ok(/KEEP BOTH/.test(block) && /toggle/i.test(block), 'the note records the operator ruling + the toggle as the mechanism');
-  assert.ok(/drillFeed/.test(block) && /drillmodectl/.test(block), 'its predicate asserts the toggle actually exists (non-vacuous)');
 });
 
 test('console home DEFECT-1: paints on mount (scrollback prefetch); an empty snap never wipes to black', () => {

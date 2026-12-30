@@ -14,8 +14,8 @@ use nostromo_slack::Slack;
 
 // Channel ids that look like real Slack ids (>=9 chars, C + uppercase/digits) so
 // `resolve_channel` short-circuits without a conversations.list call.
-const ASK: &str = "C0CCC5CEFD";
-const INFORM: &str = "C032B4EF30";
+const ASK: &str = "CEXAMPLE5";
+const INFORM: &str = "CEXAMPLE6";
 
 struct SlackState {
     posts: Mutex<Vec<Value>>,
@@ -75,7 +75,7 @@ async fn spawn_slack_with_replies(pins_items: Value, replies: Value) -> (String,
 }
 
 fn poster(base: &str) -> DigestPoster {
-    let slack = Slack::with_base(Some("xoxb-test".into()), base);
+    let slack = Slack::with_base(Some("fixture-token".into()), base);
     DigestPoster::new(slack, ASK, INFORM)
 }
 

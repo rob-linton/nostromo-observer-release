@@ -1,5 +1,5 @@
 // S3.5 — BrokerDockingApi against a fake broker that mirrors the LANDED S3.2b
-// contract (broker/src/routes.rs `pairing_*` @ 33420ba): 200 + `{ok: bool}`
+// contract (broker/src/routes.rs `pairing_*`): 200 + `{ok: bool}`
 // envelopes, the `fix` env-key, epoch-ms timestamps, and per-client
 // control-window. Proves routes, the two caller classes (mint token vs broker
 // bearer), request bodies, response parsing, and typed error mapping — without
@@ -124,8 +124,8 @@ void main() {
             {'kid': 'k2', 'label': 'used', 'scope': 'view', 'unbound_until': unbound, 'bound_client': 'cid-9'},
           ],
           'clients': [
-            {'client_id': 'cid-1', 'label': 'laptop', 'scope': 'control', 'last_ip': '192.0.2.105', 'revoked': false, 'control_window_until': win},
-            {'client_id': 'cid-2', 'label': 'gone', 'scope': 'view', 'last_ip': '192.0.2.15', 'revoked': true, 'control_window_until': 0},
+            {'client_id': 'cid-1', 'label': 'laptop', 'scope': 'control', 'last_ip': '192.0.2.10', 'revoked': false, 'control_window_until': win},
+            {'client_id': 'cid-2', 'label': 'gone', 'scope': 'view', 'last_ip': '192.0.2.11', 'revoked': true, 'control_window_until': 0},
           ],
         });
 
@@ -140,7 +140,7 @@ void main() {
     expect(l.keys.single.unboundUntil.millisecondsSinceEpoch, unbound);
     // The revoked console is dropped.
     expect(l.consoles.map((c) => c.clientId), ['cid-1']);
-    expect(l.consoles.single.lastIp, '192.0.2.105');
+    expect(l.consoles.single.lastIp, '192.0.2.10');
     expect(l.consoles.single.scope, DockingScope.control);
     expect(l.consoles.single.controlWindowUntil!.millisecondsSinceEpoch, win);
   });
@@ -150,7 +150,7 @@ void main() {
           'ok': true,
           'codes': const [],
           'clients': [
-            {'client_id': 'x', 'label': 'a', 'scope': 'xo', 'last_ip': '192.0.2.228', 'revoked': false, 'control_window_until': 0},
+            {'client_id': 'x', 'label': 'a', 'scope': 'xo', 'last_ip': '192.0.2.12', 'revoked': false, 'control_window_until': 0},
           ],
         });
     final l = await api.list();
@@ -212,7 +212,7 @@ void main() {
     broker.responder = (_) => (200, {
           'ok': true,
           'kid': 'k1',
-          'parts': {'ipv6': false, 'addr': '10.0.0.12', 'port': 8921, 'pin': [1], 'cred': [2], 'scope': 'control'},
+          'parts': {'ipv6': false, 'addr': '192.0.2.122', 'port': 8921, 'pin': [1], 'cred': [2], 'scope': 'control'},
         });
     await expectLater(
       api.mint(scope: DockingScope.control, validity: const Duration(minutes: 10)),

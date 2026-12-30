@@ -80,7 +80,7 @@ fn ship_pair_scope(scope: &'static str) -> impl Fn() -> Json<Value> + Clone {
     move || {
         Json(json!({
             "ok": true, "client_id": "c", "scope": scope, "first_bind": true,
-            "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" },
+            "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" },
             "expires_at": 1893456000000i64
         }))
     }
@@ -88,7 +88,7 @@ fn ship_pair_scope(scope: &'static str) -> impl Fn() -> Json<Value> + Clone {
 
 async fn ship_identity() -> Json<Value> {
     Json(
-        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }),
+        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" }),
     )
 }
 

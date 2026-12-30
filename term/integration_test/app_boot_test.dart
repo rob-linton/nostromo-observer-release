@@ -2,15 +2,14 @@
 //
 // It proves three things end to end, on the real Flutter engine:
 //   1. the integration_test harness runs on this host (Linux needs a display —
-//      run under DISPLAY or xvfb-run, see integration_test/README.md);
+//      run under DISPLAY or xvfb-run, see README.md);
 //   2. a real BrokerClient registers over real HTTP against a fake broker and
 //      opens its WebSocket (reaching the `connected` state);
 //   3. the byte string it puts on the wire for `role` is the FROZEN value
 //      (`worker` / `controller`), not the XO/CREW display word — a live,
 //      over-the-wire companion to the pure-Dart pin test (test/role_wire_test).
 //
-// Run each integration_test file in its OWN `flutter test` invocation (a second
-// app relaunch in the same run flakes — see the README).
+// Run each integration_test file in its OWN `flutter test` invocation to avoid relaunch races.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -19,7 +18,6 @@ import 'package:term/src/broker_client.dart';
 import 'fake_broker.dart';
 
 void main() {
-  if (!const bool.fromEnvironment('NOSTROMO_LIVE_OPT_IN')) return;
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
   Future<Map<String, dynamic>> registerAndCapture(

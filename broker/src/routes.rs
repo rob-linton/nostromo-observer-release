@@ -56,23 +56,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/layouts/:name/apply", post(layout_apply))
         .route("/layouts/:name", delete(layout_delete))
         .route("/usage", get(usage_get))
-        .route("/usage/swap", post(usage_swap))
-        .route("/usage/autoswap", post(usage_autoswap))
-        .route("/usage/import-long-lived", post(usage_import_long_lived))
-        .route("/usage/capped", post(usage_capped))
-        .route("/usage/reading", post(usage_reading))
-        .route("/usage/checkpoint", post(usage_checkpoint))
-        .route(
-            "/usage/nopoll",
-            get(usage_nopoll_get).post(usage_nopoll_add),
-        )
-        .route("/usage/nopoll/:account", delete(usage_nopoll_remove))
         .route("/slots", get(slots_list).put(slots_set))
         .route("/identity", get(identity_get))
         .route("/summary", get(summary_get))
         .route("/questions", get(questions_since))
         .route("/questions/:id/answer", post(question_answer))
-        .route("/slack/raw", get(slack_raw))
         .route("/spawn", post(pane_spawn))
         .nest_service("/mcp", mcp_service)
         .route_layer(middleware::from_fn_with_state(
@@ -151,7 +139,7 @@ async fn identity_get(State(state): State<AppState>) -> Json<Value> {
         json!({ "capacity": capacity, "workers_connected": workers_connected }),
     );
 
-    obj.insert("slack_enabled".to_string(), json!(state.slack.enabled()));
+    obj.insert("slack_enabled".to_string(), json!(false));
     obj.insert("now_ms".to_string(), json!(crate::time_util::now_millis()));
     // Console TLS identity (H2): the SPKI pin + fingerprint phrase the console
     // verifies against the pin in the Docking Code. `null` if unavailable. Merge
@@ -236,14 +224,14 @@ struct AnswerBody {
     text: String,
     #[serde(default)]
     option_key: Option<u8>,
-    /// Provenance the BRIDGE stamps server-side (`console:<label>` / `slack:<user>`).
+    /// Provenance the BRIDGE stamps server-side (`console:<label>`).
     /// H9/S4 hardens this to be set from the authenticated peer, dropping any
     /// client-supplied value; today the broker trusts the bridge's stamp.
     #[serde(default)]
     by: Option<String>,
 }
 
-/// `POST /questions/:id/answer` — the console/Slack answer path, proxied by the
+/// `POST /questions/:id/answer` — the console answer path, proxied by the
 /// bridge which stamps a human `by` (§9.6.1). Precedence (second answer refused,
 /// withdrawn refuses answer) is enforced in the store.
 async fn question_answer(
@@ -259,26 +247,6 @@ async fn question_answer(
             let _ = store.save();
             Json(json!({ "ok": true, "id": id }))
         }
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct SlackRawQuery {
-    channel: String,
-    #[serde(default)]
-    since: Option<String>,
-}
-
-/// `GET /slack/raw?channel=&since=` (bearer+host) — raw Slack history via the
-/// broker's own token, so `bin/slack-corpus-merge.py` reads it from one endpoint
-/// instead of a second Slack poll (§9.6.2).
-async fn slack_raw(
-    State(state): State<AppState>,
-    Query(q): Query<SlackRawQuery>,
-) -> Json<Value> {
-    match state.slack.history(&q.channel, q.since.as_deref(), 100).await {
-        Ok(v) => Json(v),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
@@ -314,14 +282,6 @@ async fn bridge_announce(
     state.console_announce.store(std::sync::Arc::new(json!({
         "advertised_addr": adv, "version": body.version, "tls": body.tls,
     })));
-    // §9.8 PART 2: stamp the console-path liveness. The bridge re-announces every ~30 s
-    // (bridge/src/fanout.rs `% 30`) — one fleet-tick — so this is the broker's periodic
-    // check-in from the console's path to this ship. bridge_token-gated (require_token above),
-    // so no local term/controller traffic can freshen it. The Fleet-Inbox loop reads it to
-    // warn the operator when the console path goes dark (see inbox::console_unseen_note).
-    state
-        .console_last_seen_ms
-        .store(now_millis(), std::sync::atomic::Ordering::Relaxed);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -932,13 +892,13 @@ mod pairing_route_tests {
     #[test]
     fn resolve_endpoint_prefers_announce_and_refuses_bad() {
         // A bridge-announced ip:port with tls is used verbatim.
-        let a = json!({"advertised_addr": "192.0.2.50:8921", "tls": true, "version": "x"});
+        let a = json!({"advertised_addr": "192.0.2.72:8921", "tls": true, "version": "x"});
         assert_eq!(
             resolve_console_endpoint(&a).unwrap(),
-            ("192.0.2.50".parse::<std::net::IpAddr>().unwrap(), 8921u16)
+            ("192.0.2.72".parse::<std::net::IpAddr>().unwrap(), 8921u16)
         );
         // tls:false is refused.
-        let b = json!({"advertised_addr": "192.0.2.50:8921", "tls": false});
+        let b = json!({"advertised_addr": "192.0.2.72:8921", "tls": false});
         assert!(resolve_console_endpoint(&b).unwrap_err().contains("tls"));
         // A loopback advertised address is refused.
         let c = json!({"advertised_addr": "127.0.0.1:8921", "tls": true});
@@ -1867,448 +1827,26 @@ async fn layout_delete(
     Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 
-// ----- /usage -------------------------------------------------------------
-//
-// Per-account Max-plan usage + failover controls. The poller (`usage.rs`) keeps
-// `state.usage` fresh; these endpoints expose it (derived numbers only, never
-// tokens) and let the controller trigger a manual swap / toggle auto-swap.
+#[cfg(test)]
+#[tokio::test]
+async fn local_usage_is_empty_and_inactive() {
+    let Json(snapshot) = usage_get().await;
+    assert_eq!(snapshot["accounts"], json!([]));
+    assert_eq!(snapshot["autoswap"], false);
+    assert!(snapshot["switch"].is_null());
+}
 
-async fn usage_get(State(state): State<AppState>) -> Json<Value> {
-    let accounts = (*state.usage.load_full()).clone();
-    // The anti-thrash cooldown, made visible. It used to gate silently — the poller found a
-    // target, hit the window, and `return`ed with no log and nothing in the API, so an
-    // operator watching a capped account had no way to tell "no swap is warranted" from
-    // "a swap is warranted but suppressed for another 11 minutes". Now it is persisted
-    // across restarts too, so it can be in force on a broker that has only just started,
-    // which makes it that much less guessable.
-    let last_swap_ms = state.usage_last_swap_ms.load(Ordering::Relaxed);
-    let cooldown_secs = state.usage_config.swap_cooldown_secs;
-    let remaining = crate::usage::cooldown_remaining_ms(
-        last_swap_ms,
-        crate::time_util::now_millis(),
-        cooldown_secs,
-    );
+/// Display-only compatibility endpoint. This broker has no account provider.
+async fn usage_get() -> Json<Value> {
     Json(json!({
-        "autoswap": state.usage_autoswap.load(Ordering::Relaxed),
-        "accounts": accounts,
-        "last_swap_ms": last_swap_ms,
-        "swap_cooldown_secs": cooldown_secs,
-        "cooldown_active": remaining > 0,
-        "cooldown_remaining_ms": remaining,
-        // The last or running account-switch sequence (checkpoint, swap, resume); no secrets.
-        "switch": crate::account_switch::status(&state),
+        "autoswap": false,
+        "accounts": Vec::<crate::usage::AccountUsage>::new(),
+        "last_swap_ms": 0,
+        "swap_cooldown_secs": 0,
+        "cooldown_active": false,
+        "cooldown_remaining_ms": 0,
+        "switch": null,
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct SwapBody {
-    target_key: String,
-    /// A PLANNED switch by hand (operator, 23 Dec 2026): the lanes update their checkpoints
-    /// first (up to `checkpoint_timeout_secs`), then the sign-in file is written, then the lanes
-    /// are told to resume. Runs in the background; GET /usage `switch` shows its progress.
-    /// Default false: the swap happens now (callers that need it done on return: the outside
-    /// guard, sync-claude-accounts), and the lanes are still told to resume afterwards.
-    #[serde(default)]
-    planned: bool,
-}
-
-async fn usage_swap(
-    State(state): State<AppState>,
-    Json(body): Json<SwapBody>,
-) -> AppResult<Json<Value>> {
-    if body.planned {
-        if crate::account_switch::in_progress(&state) {
-            return Ok(Json(
-                json!({ "ok": false, "error": "an account switch is already in progress" }),
-            ));
-        }
-        crate::account_switch::spawn_switch(
-            &state,
-            body.target_key.clone(),
-            true,
-            "a switch by hand".into(),
-        );
-        return Ok(Json(json!({
-            "ok": true,
-            "active": body.target_key,
-            "planned": true,
-            "pending": true,
-            "checkpoint_timeout_secs": state.usage_config.checkpoint_timeout_secs,
-        })));
-    }
-    let st =
-        crate::account_switch::switch(&state, &body.target_key, false, "a switch by hand").await?;
-    crate::usage::broadcast_usage_feed(&state);
-    Ok(Json(
-        json!({ "ok": true, "active": body.target_key, "switch": st }),
-    ))
-}
-
-#[derive(Debug, Deserialize)]
-struct AutoswapBody {
-    enabled: bool,
-}
-
-async fn usage_autoswap(
-    State(state): State<AppState>,
-    Json(body): Json<AutoswapBody>,
-) -> Json<Value> {
-    // Set + persist via the shared helper, so this route and the term's ACCOUNTS
-    // panel (a `SetAutoSwap` WS frame) cannot drift apart again — they did, and the
-    // panel was the unpersisted half.
-    let (persisted, persist_error) = crate::usage::apply_autoswap(&state, body.enabled);
-    crate::usage::broadcast_usage_feed(&state);
-    Json(json!({
-        "ok": true,
-        "autoswap": body.enabled,
-        "persisted": persisted,
-        "persist_error": persist_error,
-    }))
-}
-
-// ----- /usage/import-long-lived -------------------------------------------
-//
-// Files an account's long-lived (one-year, inference-only) token in the vault (operator, 23 Dec
-// 2026; bin/nostromo-long-lived-load.py is the caller). The token travels in the request body
-// ONLY. The body is parsed here from raw bytes, never through axum's `Json` extractor, whose
-// rejection text can quote the body; no error, log line or response carries the token.
-
-fn import_err(code: StatusCode, msg: &str) -> (StatusCode, Json<Value>) {
-    (code, Json(json!({ "ok": false, "error": msg })))
-}
-
-async fn usage_import_long_lived(
-    State(state): State<AppState>,
-    body: axum::body::Bytes,
-) -> (StatusCode, Json<Value>) {
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return import_err(StatusCode::BAD_REQUEST, "body is not a JSON object");
-    };
-    let account = v.get("account").and_then(Value::as_str).unwrap_or("");
-    let token = v.get("access_token").and_then(Value::as_str).unwrap_or("");
-    let Some(minted_ms) = v.get("minted_ms").and_then(Value::as_i64) else {
-        return import_err(StatusCode::BAD_REQUEST, "minted_ms (epoch ms) is required");
-    };
-    let expires_ms = v.get("expires_ms").and_then(Value::as_i64);
-    if account.trim().is_empty() {
-        return import_err(
-            StatusCode::BAD_REQUEST,
-            "account (an email in the usage vault) is required",
-        );
-    }
-    match crate::usage::import_long_lived(&state, account, token, minted_ms, expires_ms).await {
-        Ok(o) => {
-            crate::usage::broadcast_usage_feed(&state);
-            (StatusCode::OK, Json(json!({ "ok": true, "imported": o })))
-        }
-        Err(crate::usage::ImportRefused::UnknownAccount(a)) => {
-            // The account name is the caller's own label text, never the token.
-            let a: String = a.chars().take(120).collect();
-            import_err(
-                StatusCode::NOT_FOUND,
-                &format!("unknown account {a:?}: not an email or account_key in the usage vault"),
-            )
-        }
-        Err(crate::usage::ImportRefused::BadToken) => {
-            import_err(StatusCode::BAD_REQUEST, "access_token is missing or malformed")
-        }
-        Err(crate::usage::ImportRefused::BadDates) => import_err(
-            StatusCode::BAD_REQUEST,
-            "minted_ms/expires_ms are not plausible (mint after 2025, not in the future; expiry after mint)",
-        ),
-    }
-}
-
-// ----- /usage/capped ------------------------------------------------------
-//
-// The cap-driven switch (operator, 23 Dec 2026): the outside guard saw the XO stop on a
-// rate_limit error while the active account's usage cannot be read. Marks it capped until reset
-// and swaps to the next target (`usage::mark_active_capped`).
-
-#[derive(Debug, Deserialize, Default)]
-struct CappedBody {
-    #[serde(default)]
-    resets_at_ms: Option<i64>,
-}
-
-async fn usage_capped(
-    State(state): State<AppState>,
-    body: Option<Json<CappedBody>>,
-) -> (StatusCode, Json<Value>) {
-    let resets = body.and_then(|Json(b)| b.resets_at_ms);
-    match crate::usage::mark_active_capped(&state, resets).await {
-        Ok(o) => (
-            StatusCode::OK,
-            Json(json!({ "ok": o.error.is_none(), "capped": o })),
-        ),
-        Err(e) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        ),
-    }
-}
-
-// ----- /usage/reading -----------------------------------------------------
-//
-// A weekly reading for a named account, taken from a turn on that account's own long-lived token
-// (operator, 28 Dec 2026; bin/nostromo-batch-prime.py is the caller). Numbers and the account's
-// name only: no token is in the body, and none is in the answer.
-
-#[derive(Debug, Deserialize)]
-struct ReadingBody {
-    account: String,
-    seven_day_pct: f64,
-    #[serde(default)]
-    resets_at_ms: Option<i64>,
-    #[serde(default)]
-    status: String,
-}
-
-async fn usage_reading(
-    State(state): State<AppState>,
-    body: axum::body::Bytes,
-) -> (StatusCode, Json<Value>) {
-    let Ok(b) = serde_json::from_slice::<ReadingBody>(&body) else {
-        return import_err(
-            StatusCode::BAD_REQUEST,
-            "body must be {account, seven_day_pct, resets_at_ms?, status?}",
-        );
-    };
-    match crate::usage::store_account_reading(
-        &state,
-        &b.account,
-        b.seven_day_pct,
-        b.resets_at_ms,
-        &b.status,
-    )
-    .await
-    {
-        Ok(o) => (StatusCode::OK, Json(json!({ "ok": true, "stored": o }))),
-        Err(crate::usage::ReadingRefused::UnknownAccount(a)) => import_err(
-            StatusCode::NOT_FOUND,
-            &format!("unknown account {a:?}: not an email or account_key in the usage vault"),
-        ),
-        Err(crate::usage::ReadingRefused::BadNumbers) => import_err(
-            StatusCode::BAD_REQUEST,
-            "seven_day_pct must be a percent (0..1000) and resets_at_ms ahead, within eight days",
-        ),
-    }
-}
-
-// ----- /usage/checkpoint --------------------------------------------------
-//
-// Lane checkpoints outside an account switch (operator, 23 Dec 2026; account_switch.rs):
-// `{"action":"request"}` asks lanes to update their checkpoint now (the tick's scheduled
-// request); `{"action":"resume"}` gives a lane the read-verify-continue instruction (a remote
-// lane restarted with --continue on the new account). `panes`: pane ids or labels; omitted =
-// every worker.
-
-#[derive(Debug, Deserialize)]
-struct CheckpointBody {
-    action: String,
-    #[serde(default)]
-    panes: Option<Vec<String>>,
-}
-
-async fn usage_checkpoint(
-    State(state): State<AppState>,
-    Json(body): Json<CheckpointBody>,
-) -> (StatusCode, Json<Value>) {
-    let only: Option<Vec<PaneId>> = body.panes.as_ref().map(|names| {
-        state
-            .registry
-            .iter()
-            .filter(|p| {
-                names
-                    .iter()
-                    .any(|n| *n == p.label || *n == p.pane_id.to_string())
-            })
-            .map(|p| p.pane_id)
-            .collect()
-    });
-    match body.action.as_str() {
-        "request" => {
-            let asks =
-                crate::account_switch::ask_checkpoints(&state, "requested", only.as_deref()).await;
-            let told: Vec<_> = asks
-                .iter()
-                .filter(|a| a.sent)
-                .map(|a| a.label.clone())
-                .collect();
-            let missed: Vec<_> = asks
-                .iter()
-                .filter(|a| !a.sent)
-                .map(|a| a.label.clone())
-                .collect();
-            (
-                StatusCode::OK,
-                Json(json!({ "ok": true, "asked": told, "not_reached": missed })),
-            )
-        }
-        "resume" => {
-            let told = crate::account_switch::tell_resume(&state, only.as_deref()).await;
-            (StatusCode::OK, Json(json!({ "ok": true, "told": told })))
-        }
-        _ => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "action must be request or resume" })),
-        ),
-    }
-}
-
-// ----- /usage/nopoll ------------------------------------------------------
-//
-// The operator's per-account no-poll list (`~/.nostromo-review-term/usage-nopoll.json`, operator
-// 10 Dec 2026): back one account off the usage poller without stopping it for all. The
-// poller re-reads the file every cycle, so these take effect on the next cycle, no restart.
-
-type NoPollResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
-
-fn nopoll_err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
-    (code, Json(json!({ "ok": false, "error": msg.into() })))
-}
-
-fn nopoll_path() -> Result<std::path::PathBuf, (StatusCode, Json<Value>)> {
-    crate::usage::NoPollList::path()
-        .map_err(|e| nopoll_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-}
-
-/// The list as JSON, each entry with its expiry state and the account it names (if known).
-async fn nopoll_view(
-    state: &AppState,
-    list: &crate::usage::NoPollList,
-    path: &std::path::Path,
-    error: Option<String>,
-) -> Value {
-    let now = now_millis();
-    let mut rows = Vec::new();
-    for (name, e) in &list.accounts {
-        let known = crate::usage::resolve_known_account(state, name).await;
-        rows.push(json!({
-            "account": name,
-            "account_key": known.as_ref().map(|k| k.0.clone()),
-            "known": known.is_some(),
-            "until_ms": e.until_ms,
-            "in_force": e.in_force(now),
-            "expired": !e.in_force(now),
-            "remaining_ms": e.until_ms.map(|u| (u - now).max(0)),
-            "reason": e.reason,
-            "added_at_ms": e.added_at_ms,
-            "added_by": e.added_by,
-        }));
-    }
-    json!({
-        "ok": error.is_none(),
-        "path": path.display().to_string(),
-        "now_ms": now,
-        "accounts": rows,
-        // A non-null error means the file is unreadable or unparsable: the poller is then
-        // treating the list as EMPTY (polling everyone) until it is fixed or deleted.
-        "error": error,
-    })
-}
-
-async fn usage_nopoll_get(State(state): State<AppState>) -> NoPollResult {
-    let path = nopoll_path()?;
-    let (list, error) = match crate::usage::NoPollList::load_at(&path) {
-        Ok(l) => (l, None),
-        Err(e) => (crate::usage::NoPollList::default(), Some(e)),
-    };
-    Ok(Json(nopoll_view(&state, &list, &path, error).await))
-}
-
-#[derive(Debug, Deserialize)]
-struct NoPollAddBody {
-    account: String,
-    #[serde(default)]
-    minutes: Option<f64>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    by: Option<String>,
-}
-
-async fn usage_nopoll_add(
-    State(state): State<AppState>,
-    Json(body): Json<NoPollAddBody>,
-) -> NoPollResult {
-    let Some((key, email)) = crate::usage::resolve_known_account(&state, &body.account).await
-    else {
-        return Err(nopoll_err(
-            StatusCode::NOT_FOUND,
-            format!(
-                "unknown account {:?}: not an email or account_key in the usage vault",
-                body.account
-            ),
-        ));
-    };
-    let now = now_millis();
-    let until_ms = match body.minutes {
-        None => None,
-        Some(m) if m.is_finite() && m > 0.0 => {
-            Some(now.saturating_add((m * 60_000.0).min(i64::MAX as f64) as i64))
-        }
-        Some(m) => {
-            return Err(nopoll_err(
-                StatusCode::BAD_REQUEST,
-                format!("minutes must be a positive number (got {m}); omit it for until removed"),
-            ))
-        }
-    };
-    let entry = crate::usage::NoPollEntry {
-        until_ms,
-        reason: body.reason.unwrap_or_default(),
-        added_at_ms: now,
-        added_by: body.by.unwrap_or_else(|| "http".into()),
-    };
-    // Listed under the email when the account has one (readable), else its key. The poller
-    // matches either, so a name given as the key is the same account.
-    let name = email.clone().unwrap_or_else(|| key.clone());
-    let path = nopoll_path()?;
-    // Drop any entry naming the same account by its other identifier first.
-    let mut others = vec![key.clone()];
-    if let Some(m) = &email {
-        others.push(m.clone());
-    }
-    others.retain(|n| !n.eq_ignore_ascii_case(&name));
-    if !others.is_empty() {
-        crate::usage::NoPollList::remove_at(&path, &others, now)
-            .map_err(|e| nopoll_err(StatusCode::CONFLICT, e.to_string()))?;
-    }
-    let list = crate::usage::NoPollList::add_at(&path, &name, entry, now)
-        .map_err(|e| nopoll_err(StatusCode::CONFLICT, e.to_string()))?;
-    tracing::info!(
-        account = %name,
-        account_key = %key,
-        until_ms = ?until_ms,
-        "usage no-poll list: account added (takes effect next poll cycle)"
-    );
-    Ok(Json(nopoll_view(&state, &list, &path, None).await))
-}
-
-async fn usage_nopoll_remove(
-    State(state): State<AppState>,
-    Path(account): Path<String>,
-) -> NoPollResult {
-    // Remove the name as given AND, when it resolves to a known account, every name for it.
-    let mut names = vec![account.clone()];
-    if let Some((key, email)) = crate::usage::resolve_known_account(&state, &account).await {
-        names.push(key);
-        names.extend(email);
-    }
-    let path = nopoll_path()?;
-    let (removed, list) = crate::usage::NoPollList::remove_at(&path, &names, now_millis())
-        .map_err(|e| nopoll_err(StatusCode::CONFLICT, e.to_string()))?;
-    if removed.is_empty() {
-        return Err(nopoll_err(
-            StatusCode::NOT_FOUND,
-            format!("{account:?} is not on the no-poll list"),
-        ));
-    }
-    tracing::info!(removed = ?removed, "usage no-poll list: account removed (polled next cycle)");
-    let mut v = nopoll_view(&state, &list, &path, None).await;
-    v["removed"] = json!(removed);
-    Ok(Json(v))
 }
 
 // ----- helpers ------------------------------------------------------------
@@ -2419,110 +1957,4 @@ fn pane_summary_json(p: &Arc<PaneState>) -> Value {
 #[allow(dead_code)]
 fn problem(status: StatusCode, body: Value) -> impl IntoResponse {
     (status, Json(body))
-}
-
-#[cfg(test)]
-mod usage_import_route_tests {
-    use super::*;
-
-    const TOKEN: &str = concat!("synthetic-", "review-fixture-", "TOKEN");
-
-    /// Captures every tracing line the handler emits on this thread.
-    #[derive(Clone, Default)]
-    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    async fn call(state: &AppState, body: Value) -> (StatusCode, Value) {
-        let (code, Json(v)) = usage_import_long_lived(
-            State(state.clone()),
-            axum::body::Bytes::from(serde_json::to_vec(&body).unwrap()),
-        )
-        .await;
-        (code, v)
-    }
-
-    /// The import route refuses an account the vault does not know, files a known one, and
-    /// the token appears in NO response body and NO log line (DEBUG and up), success or failure.
-    #[tokio::test]
-    async fn the_import_route_refuses_unknown_accounts_and_never_echoes_the_token() {
-        let buf = Buf::default();
-        let w = buf.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || w.clone())
-            .finish();
-        let _g = tracing::subscriber::set_default(sub);
-
-        let state = AppState::for_test();
-        state.usage_vault.lock().await.accounts.insert(
-            "k1".into(),
-            crate::usage::VaultEntry {
-                account_key: "k1".into(),
-                email: Some("dev1@example.com".into()),
-                ..Default::default()
-            },
-        );
-        let mint = 1_765_584_000_000i64;
-        let mut bodies = Vec::new();
-        let (c, v) = call(
-            &state,
-            json!({"account": "nobody@example.com", "access_token": TOKEN, "minted_ms": mint}),
-        )
-        .await;
-        assert_eq!(c, StatusCode::NOT_FOUND, "{v}");
-        bodies.push(v);
-        let (c, v) = call(
-            &state,
-            json!({"account": "dev1@example.com", "access_token": TOKEN}),
-        )
-        .await;
-        assert_eq!(c, StatusCode::BAD_REQUEST, "no mint date: {v}");
-        bodies.push(v);
-        let (c, v) = call(&state, json!({"account": "dev1@example.com", "access_token": format!("{TOKEN} x"), "minted_ms": mint})).await;
-        assert_eq!(c, StatusCode::BAD_REQUEST, "malformed token: {v}");
-        bodies.push(v);
-        let (c, v) = call(
-            &state,
-            json!({"account": "dev1@example.com", "access_token": TOKEN, "minted_ms": mint}),
-        )
-        .await;
-        assert_eq!(c, StatusCode::OK, "{v}");
-        assert_eq!(v["imported"]["account_key"], "k1");
-        bodies.push(v);
-        let (code, Json(v)) = usage_import_long_lived(
-            State(state.clone()),
-            axum::body::Bytes::from_static(b"{not json"),
-        )
-        .await;
-        assert_eq!(code, StatusCode::BAD_REQUEST);
-        bodies.push(v);
-
-        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            logs.contains("long-lived token imported"),
-            "the success is logged: {logs}"
-        );
-        for b in &bodies {
-            let s = b.to_string();
-            assert!(
-                !s.contains(TOKEN) && !s.contains(&TOKEN[TOKEN.len() - 20..]),
-                "{s}"
-            );
-        }
-        assert!(
-            !logs.contains(TOKEN) && !logs.contains(&TOKEN[TOKEN.len() - 20..]),
-            "{logs}"
-        );
-        // The GET /usage shape carries the expiry, never the token.
-        let g = usage_get(State(state.clone())).await.0.to_string();
-        assert!(!g.contains(TOKEN));
-    }
 }

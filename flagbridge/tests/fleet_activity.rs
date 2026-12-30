@@ -58,14 +58,14 @@ async fn ship_ws(up: WebSocketUpgrade) -> Response {
 async fn ship_pair(Json(_b): Json<Value>) -> Json<Value> {
     Json(json!({
         "ok": true, "client_id": "c", "scope": "control", "first_bind": true,
-        "identity": { "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" },
+        "identity": { "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" },
         "expires_at": 1893456000000i64
     }))
 }
 
 async fn ship_identity() -> Json<Value> {
     Json(
-        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "operator2", "hostname": "reviewnode", "callsign": "RIPLEY" }),
+        json!({ "schema": "nostromo.identity/1", "instance_id": IID, "login": "sample-user", "hostname": "test-host", "callsign": "RIPLEY" }),
     )
 }
 

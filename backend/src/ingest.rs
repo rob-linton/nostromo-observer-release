@@ -1,17 +1,5 @@
-//! Hook-event ingestion.
-//!
-//! Ground truth from Phase 0.5 capture (see STATUS.md / tests/fixtures/):
-//!   - `hook_event_name` (NOT `hook_event`)
-//!   - `session_id` UUID string
-//!   - `cwd` absolute path
-//!   - `transcript_path` absolute .jsonl path
-//!   - `tool_name`, `tool_input`, `tool_use_id`
-//!   - `tool_response` (PostToolUse only)
-//!   - `permission_mode`
-//!
-//! Unknown fields are preserved in the raw `payload` column; any time derivation
-//! can't find a key it expects, we log `tracing::warn!` so divergence is visible
-//! rather than silent.
+//! Ingest hook metadata only. Discard prompts, tool inputs, responses,
+//! transcript paths and unknown fields before storage or broadcast.
 
 use anyhow::{Context, Result};
 use axum::{
@@ -26,17 +14,13 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
-use std::path::PathBuf;
-
 use crate::alerts::{self, AlertConfig};
 use crate::models::{Event, SessionState};
-use crate::prompt_log;
 use crate::state::{self, StateCtx};
-use crate::transcript;
 use crate::ws::{self, WsMsg};
 
 /// Where an ingested event came from. `Replay` suppresses user-visible side
-/// effects (alerts, WS broadcasts, prompt-log writes) so a startup drain of
+/// effects (alerts, WS broadcasts) so a startup drain of
 /// stale fallback events doesn't ring the bell or flood connected clients —
 /// see app::serve_on_listener / replay_jsonl_fallback_in.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -50,16 +34,6 @@ pub enum IngestSource {
 pub struct SessionMeta {
     pub state: SessionState,
     pub entered_at: f64,
-    /// Number of `compact_boundary` records we've observed in this session's
-    /// transcript so far. When a fresh scan sees a higher count, a `/compact`
-    /// has happened and we broadcast `CompactBoundary` so the frontend can
-    /// flush its ring buffer.
-    pub compact_count: usize,
-    /// How many prompts from this session's transcript we've already
-    /// appended to the daily prompt log. Scans after this index append new
-    /// ones. In-memory only, so a daemon restart may re-log prompts that
-    /// are still visible in the transcript — accepted for simplicity.
-    pub logged_prompt_count: usize,
     /// Wall-clock unix seconds of the last event processed for this session.
     /// Drives the idle-sweep that evicts this entry (see `sweep_stale_session_meta`)
     /// so the `session_meta` map can't grow unbounded for sessions that never
@@ -72,8 +46,6 @@ impl SessionMeta {
         Self {
             state: SessionState::Starting,
             entered_at: 0.0,
-            compact_count: 0,
-            logged_prompt_count: 0,
             last_touch_unix: now_unix(),
         }
     }
@@ -133,9 +105,6 @@ pub struct AppState {
     pub ws_tx: broadcast::Sender<WsMsg>,
     pub session_meta: Arc<DashMap<String, Arc<Mutex<SessionMeta>>>>,
     pub alert_config: Arc<AlertConfig>,
-    /// Directory for the daily-rolled prompt log. `None` disables logging.
-    /// Sourced from `NOSTROMO_REVIEW_PROMPT_LOG_DIR`; see `prompt_log`.
-    pub prompt_log_dir: Option<Arc<PathBuf>>,
 }
 
 impl AppState {
@@ -147,7 +116,6 @@ impl AppState {
             ws_tx: tx,
             session_meta: Arc::new(DashMap::new()),
             alert_config: Arc::new(AlertConfig::default()),
-            prompt_log_dir: prompt_log::dir_from_env().map(Arc::new),
         }
     }
 }
@@ -159,19 +127,17 @@ pub struct HookQuery {
     pub hook: Option<String>,
 }
 
-/// Typed view over the known hook-payload fields. Everything else stays in the
-/// raw `Value` and is persisted verbatim to the `payload` column.
+/// Allowlist of string metadata needed by the state machine.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct KnownFields {
-    /// Injected by Phase 0.5 capture hook or Phase 1 emit.sh (jq-present path).
+    /// Alternate hook field used by JSONL producers.
     _hook_event: Option<String>,
     /// Claude Code native field.
     hook_event_name: Option<String>,
     _ts: Option<f64>,
     session_id: Option<String>,
     cwd: Option<String>,
-    transcript_path: Option<String>,
     tool_name: Option<String>,
     tool_use_id: Option<String>,
     /// Used by `Notification` events.
@@ -193,21 +159,38 @@ pub async fn post_event(
     }
     let hook_override = q.hook;
 
-    // Ingest pipeline in background; return 202 immediately.
-    tokio::spawn(async move {
-        if let Err(err) = ingest_and_broadcast(&app, body, hook_override, IngestSource::Live).await
-        {
-            tracing::error!(?err, "ingest pipeline failed");
-        }
-    });
-
+    if body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+        || (hook_override.is_none()
+            && !["_hook_event", "hook_event_name"]
+                .iter()
+                .any(|key| body.get(*key).is_some_and(Value::is_string)))
+        || serde_json::from_value::<KnownFields>(body.clone()).is_err()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "expected session_id, hook name and valid metadata".into(),
+        ));
+    }
+    // Complete the write before the caller sends the next event. This
+    // also makes database errors visible to a local producer.
+    ingest_and_broadcast(&app, body, hook_override, IngestSource::Live)
+        .await
+        .map_err(|err| {
+            tracing::error!(?err, "ingest failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ingestion failed".to_owned(),
+            )
+        })?;
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Full pipeline: persist → compute state → emit alert → broadcast. The
-/// per-session mutex serializes this entire sequence so two concurrent events
-/// for the same session can't double-alert or produce contradictory state
-/// broadcasts.
+/// Persist the event and session row in one transaction. Then serialize
+/// state calculations and alert transitions using a per-session mutex.
+/// Concurrent arrivals can converge on the same latest state.
 ///
 /// `source = IngestSource::Replay` skips alert-fire and all WS broadcasts so a
 /// startup drain of stale fallback events doesn't ring the bell or flood
@@ -235,7 +218,7 @@ pub async fn ingest_and_broadcast(
     }
 
     // Emit session_new on the first ever event for this session_id so the
-    // Flutter app can add a card without waiting for a reconnect snapshot.
+    // viewer can add a card without waiting for a reconnect snapshot.
     // Suppressed under replay — the end-of-replay Resync broadcast is enough.
     if session_created && !is_replay {
         if let Some(row) = fetch_session_row(&app.pool, &event.session_id).await? {
@@ -295,72 +278,6 @@ pub async fn ingest_and_broadcast(
         }
     }
 
-    // 4a. Compact-boundary detection: /compact appends a
-    //     `compact_boundary` system record to the transcript. Count the
-    //     records on every event; if the count rose since the last event,
-    //     broadcast so the frontend flushes its ring buffer. This MUST
-    //     precede the Prompt broadcast (step 4b) — otherwise a new prompt
-    //     arriving just after a compact would land in the pre-flush buffer
-    //     and appear briefly duplicated.
-    //
-    //     O(file-size) on every event — fine for normal traffic; a future
-    //     optimization could track file-length/offset in SessionMeta and
-    //     scan only the delta.
-    //
-    //     Skipped entirely under replay: the transcript file probably no
-    //     longer exists for old sessions, and the broadcast would be noise.
-    if !is_replay {
-        if let Some(tp) = event.transcript_path.as_deref() {
-            let observed = count_compact_boundaries(tp).await;
-            if observed > meta.compact_count {
-                meta.compact_count = observed;
-                let _ = app.ws_tx.send(WsMsg::CompactBoundary {
-                    session_id: session_id.clone(),
-                });
-            }
-        }
-    }
-
-    // 4b. Prompt broadcast for UserPromptSubmit so the Flutter ring buffer
-    //    can update without an API round-trip. Suppressed under replay.
-    if !is_replay && event.hook_event == "UserPromptSubmit" {
-        if let Ok(v) = serde_json::from_str::<Value>(&event.payload) {
-            if let Some(text) = extract_prompt_text_str(&v) {
-                let _ = app.ws_tx.send(WsMsg::Prompt {
-                    session_id: session_id.clone(),
-                    prompt: text,
-                    ts: event.ts,
-                });
-            }
-        }
-    }
-
-    // 4c. Daily prompt log: every prompt (regular + slash) that's appeared
-    //    in the transcript since the last event gets a line appended to
-    //    today's log file. Transcript-based so both UserPromptSubmit-fired
-    //    prompts AND slash commands (which don't always trigger the hook)
-    //    are captured. Same scan pattern as compact detection above.
-    //
-    //    Skipped under replay — the prompt log was already populated by the
-    //    live ingest (or by an earlier replay attempt) and the source
-    //    transcript files probably don't exist anymore.
-    if !is_replay {
-        if let (Some(dir), Some(tp)) = (
-            app.prompt_log_dir.as_deref(),
-            event.transcript_path.as_deref(),
-        ) {
-            if let Ok(prompts) = transcript::all_prompts_chronological(tp).await {
-                if prompts.len() > meta.logged_prompt_count {
-                    for prompt in &prompts[meta.logged_prompt_count..] {
-                        prompt_log::log_prompt(dir, &event.cwd, &session_id, prompt, event.ts)
-                            .await;
-                    }
-                    meta.logged_prompt_count = prompts.len();
-                }
-            }
-        }
-    }
-
     // Evict this session's meta once it reaches the terminal `Ended` state —
     // without this the `session_meta` DashMap grows monotonically (one entry per
     // unique session_id, never removed). Drop the lock guard first; the `cell`
@@ -372,7 +289,7 @@ pub async fn ingest_and_broadcast(
         app.session_meta.remove(&session_id);
     }
 
-    // 5. Always emit the raw event broadcast (suppressed under replay).
+    // Emit the sanitized event (suppressed under replay).
     if !is_replay {
         let event_json = event_as_json(&event);
         let _ = app.ws_tx.send(WsMsg::Event {
@@ -381,22 +298,11 @@ pub async fn ingest_and_broadcast(
         });
     }
 
-    tracing::debug!(id = event.id, hook = %event.hook_event, state = %new_state.as_str(), source = ?source, "processed");
+    tracing::debug!(id = event.id, state = %new_state.as_str(), source = ?source, "processed");
     Ok(())
 }
 
-fn extract_prompt_text_str(v: &Value) -> Option<String> {
-    for key in ["prompt", "user_prompt", "text", "message"] {
-        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-            return Some(s.to_string());
-        }
-    }
-    None
-}
-
-/// Fetch a single session row as the JSON shape the WS `session_new` message
-/// expects. Seeds `last_prompts` + `headline` by reading the transcript (best
-/// effort) so resumed sessions arrive with content already populated.
+/// Fetch a new session for the live viewer.
 async fn fetch_session_row(pool: &SqlitePool, session_id: &str) -> Result<Option<Value>> {
     let row = sqlx::query_as::<
         _,
@@ -421,30 +327,6 @@ async fn fetch_session_row(pool: &SqlitePool, session_id: &str) -> Result<Option
     let Some((sid, cwd, proj, started, last, last_id, ended, label)) = row else {
         return Ok(None);
     };
-    // Best-effort transcript-path lookup for seeding prompts.
-    let transcript_path: Option<String> = sqlx::query_scalar(
-        r#"SELECT transcript_path
-             FROM events
-            WHERE session_id = ? AND transcript_path IS NOT NULL
-            ORDER BY ts DESC, id DESC
-            LIMIT 1"#,
-    )
-    .bind(&sid)
-    .fetch_optional(pool)
-    .await?;
-    let (last_prompts_json, headline) = if let Some(tp) = transcript_path {
-        let p = crate::transcript::last_prompts(&tp, 5)
-            .await
-            .unwrap_or_default();
-        let arr: Vec<Value> = p
-            .recent
-            .into_iter()
-            .map(|(ts, text)| serde_json::json!({ "ts": ts, "prompt": text }))
-            .collect();
-        (arr, p.headline)
-    } else {
-        (Vec::new(), None)
-    };
     Ok(Some(serde_json::json!({
         "session_id": sid,
         "cwd": cwd,
@@ -454,30 +336,7 @@ async fn fetch_session_row(pool: &SqlitePool, session_id: &str) -> Result<Option
         "last_event_id": last_id,
         "ended_at": ended,
         "label": label,
-        "last_prompts": last_prompts_json,
-        "headline": headline,
     })))
-}
-
-/// Count `compact_boundary` records in a transcript file. Returns 0 on any
-/// error. Used to detect that a new `/compact` has been written since the
-/// last event this session handled.
-async fn count_compact_boundaries(path: &str) -> usize {
-    let Ok(bytes) = tokio::fs::read(path).await else {
-        return 0;
-    };
-    let needle = b"\"compact_boundary\"";
-    let mut count = 0;
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            count += 1;
-            i += needle.len();
-        } else {
-            i += 1;
-        }
-    }
-    count
 }
 
 fn event_as_json(ev: &Event) -> Value {
@@ -513,39 +372,59 @@ pub async fn ingest_event(
     body: Value,
     hook_override: Option<String>,
 ) -> Result<Option<Ingested>> {
-    // serde_json::Value → typed view of known fields (infallible; uses defaults).
-    let known: KnownFields = serde_json::from_value(body.clone()).unwrap_or_default();
-
+    let known: KnownFields = serde_json::from_value(body.clone())?;
     // Resolve hook name: query param > body._hook_event > body.hook_event_name.
     let hook_event = hook_override
         .or(known._hook_event)
         .or(known.hook_event_name)
-        .ok_or_else(|| {
-            let keys: Vec<_> = body
-                .as_object()
-                .map(|o| o.keys().cloned().collect())
-                .unwrap_or_default();
-            tracing::warn!(?keys, "event missing hook name");
-            anyhow::anyhow!("hook event name not found in body or query")
-        })?;
+        .context("hook event name not found in body or query")?;
 
-    let session_id = known.session_id.unwrap_or_else(|| "unknown".to_string());
-    let cwd = known.cwd.unwrap_or_default();
+    let session_id = known
+        .session_id
+        .filter(|s| !s.is_empty())
+        .context("missing session_id")?;
+    // Keep a label only. Event paths are never opened or walked.
+    let cwd = known
+        .cwd
+        .as_deref()
+        .and_then(|path| {
+            // A producer's path separator may differ from the server's.
+            let leaf = path
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()?;
+            (!leaf.is_empty()
+                && !matches!(leaf, "." | "..")
+                && !leaf.contains(':')
+                && !leaf.chars().any(char::is_control))
+            .then_some(leaf)
+        })
+        .unwrap_or("untitled")
+        .to_owned();
     let ts = known._ts.unwrap_or_else(now_epoch_secs);
     let received_at = now_epoch_secs();
 
     // Notification sub-kind — present on the `Notification` event.
-    // Field name is a best-guess; body is preserved raw so we can re-derive later.
     let notification_kind = known
         .notification_kind
         .or(known.kind)
         .filter(|_| hook_event == "Notification");
 
+    // Construct a fresh object instead of relying on a growing denylist.
+    // Collapse arbitrary error strings and objects into a single flag.
+    let stop_failed = hook_event == "Stop" && state::stop_payload_is_failure(&body);
+    let body = serde_json::json!({
+        "session_id":session_id, "cwd":cwd, "hook_event_name":hook_event,
+        "tool_name":known.tool_name, "tool_use_id":known.tool_use_id,
+        "notification_kind":notification_kind, "is_error":stop_failed
+    });
     let dedupe_key = compute_dedupe_key(&session_id, ts, &hook_event, &body);
     let payload_json = serde_json::to_string(&body).context("serialize payload")?;
     let summary = short_summary(&hook_event, known.tool_name.as_deref());
 
-    // INSERT OR IGNORE — retries become no-ops.
+    // Keep the event row and session projection in one transaction. A
+    // failed projection must remain retryable instead of leaving an orphan.
+    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         r#"
         INSERT OR IGNORE INTO events
@@ -563,11 +442,11 @@ pub async fn ingest_event(
     .bind(known.tool_name.as_deref())
     .bind(known.tool_use_id.as_deref())
     .bind(&cwd)
-    .bind(known.transcript_path.as_deref())
+    .bind(None::<&str>)
     .bind(&payload_json)
     .bind(summary.as_deref())
     .bind(&dedupe_key)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     if res.rows_affected() == 0 {
@@ -582,40 +461,36 @@ pub async fn ingest_event(
     let session_existed: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)")
             .bind(&session_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
 
     // Upsert session row.
-    let project_name = project_name_from_cwd(&cwd);
+    let project_name = &cwd;
     sqlx::query(
         r#"
         INSERT INTO sessions
-          (session_id, cwd, project_name, started_at, last_event_at, last_event_id)
-        VALUES (?, ?, ?, ?, ?, ?)
+          (session_id, cwd, project_name, started_at, last_event_at, last_event_id, ended_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET
-          last_event_at = excluded.last_event_at,
-          last_event_id = excluded.last_event_id,
-          ended_at = CASE
-            WHEN excluded.last_event_at > 0 AND sessions.ended_at IS NULL
-              AND excluded.last_event_id = (
-                SELECT id FROM events WHERE hook_event='SessionEnd'
-                  AND session_id = excluded.session_id
-                ORDER BY ts DESC, id DESC LIMIT 1
-              )
-            THEN excluded.last_event_at
-            ELSE sessions.ended_at
-          END
+          started_at = MIN(sessions.started_at, excluded.started_at),
+          last_event_at = MAX(sessions.last_event_at, excluded.last_event_at),
+          last_event_id = CASE WHEN excluded.last_event_at >= sessions.last_event_at
+              THEN excluded.last_event_id ELSE sessions.last_event_id END,
+          ended_at = CASE WHEN excluded.last_event_at >= sessions.last_event_at
+              THEN excluded.ended_at ELSE sessions.ended_at END
         "#,
     )
     .bind(&session_id)
     .bind(&cwd)
-    .bind(&project_name)
+    .bind(project_name)
     .bind(ts)
     .bind(ts)
     .bind(id)
-    .execute(pool)
+    .bind((hook_event == "SessionEnd").then_some(ts))
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(Some(Ingested {
         session_created: !session_existed,
         event: Event {
@@ -628,7 +503,7 @@ pub async fn ingest_event(
             tool_name: known.tool_name,
             tool_use_id: known.tool_use_id,
             cwd,
-            transcript_path: known.transcript_path,
+            transcript_path: None,
             payload: payload_json,
             summary,
             dedupe_key,
@@ -673,32 +548,6 @@ fn short_summary(hook: &str, tool: Option<&str>) -> Option<String> {
         ("PostToolUse", Some(t)) => format!("PostToolUse: {t}"),
         _ => hook.to_string(),
     })
-}
-
-/// Derive the human-facing project name for a session's cwd.
-///
-/// Walks up the directory tree looking for a `.git` entry (directory or file —
-/// submodules use a `.git` file). The first ancestor containing one is the
-/// "project root" and its basename is returned. Falls back to the last path
-/// component of `cwd` if no git root is found within 16 levels.
-fn project_name_from_cwd(cwd: &str) -> String {
-    let path = std::path::Path::new(cwd);
-    let mut current: Option<&std::path::Path> = Some(path);
-    for _ in 0..16 {
-        let Some(p) = current else { break };
-        if p.join(".git").exists() {
-            return p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| cwd.to_string());
-        }
-        current = p.parent();
-    }
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| cwd.to_string())
 }
 
 pub fn now_epoch_secs() -> f64 {
@@ -747,7 +596,7 @@ mod tests {
         serde_json::from_str(
             r#"{
                 "session_id": "uuid-1",
-                "cwd": "/home/user/src/foo",
+                "cwd": "/example/project/foo",
                 "transcript_path": "/t.jsonl",
                 "tool_name": "Bash",
                 "tool_input": {"command":"ls"},

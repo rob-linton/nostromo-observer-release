@@ -369,7 +369,7 @@ pub trait HarnessAdapter: Send + Sync {
 
     /// The ship's paired-console list (`GET /api/pairing/clients/active`) for the
     /// DOCK / SETTINGS screens (§9.7). Read-only: the console cannot revoke — that is
-    /// a ship-side action (the DOCKING panel / `nostromo-dock.sh`).
+    /// a ship-side action (the DOCKING panel / `POST /pairing/keys`).
     async fn list_consoles(&self) -> Result<Vec<ConsoleRecord>, AdapterError>;
 
     fn attach_hint(&self, pane: &PaneRef) -> AttachHint;

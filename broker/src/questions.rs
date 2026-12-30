@@ -1,12 +1,8 @@
 //! Broker-owned question inbox — the Fleet Inbox, ship side (MASTER_PLAN H16 /
 //! S2.8, spec §9.6.1). A question is a first-class object in the ship's broker,
-//! fully-qualified id `<CALLSIGN>-q<n>`, persisted to `~/.nostromo-review-term/questions.json`
+//! fully-qualified id `<CALLSIGN>-q<n>`, persisted to `~/.observer-term-review/questions.json`
 //! (0600, atomic). This module (S2.8a) is the persistent **store + core
-//! operations**; the MCP tools + HTTP routes (S2.8b), the 20 s Slack timer (S2.8c)
-//! and the idle wake nudge (S2.8d) build on it.
-
-// The store's API is consumed incrementally by S2.8b (MCP/HTTP), S2.8c (Slack
-// timer) and S2.8d (wake nudge); allow the interim unused-until-wired surface.
+//! operations** for the MCP tools, HTTP routes and local retry timer.
 #![allow(dead_code)]
 
 use crate::state::observer_term_dir;
@@ -176,7 +172,7 @@ pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub option_key: Option<u8>,
     /// Provenance stamped by the broker, never the client: `console:<label>` /
-    /// `slack:<user>` / `terminal` / `flag:<bot_id>`.
+    /// `terminal` / `flag:<bot_id>`.
     pub by: String,
     pub at: i64,
 }
@@ -212,12 +208,6 @@ pub struct Question {
     pub answer: Option<Answer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ack_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slack_ts: Option<String>,
-    /// Set once the `🛰️ [id] done: …` ack was posted to Slack (so the timer posts
-    /// each ack exactly once).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ack_slack_ts: Option<String>,
     #[serde(default)]
     pub flag_candidates: Vec<FlagCandidate>,
 }
@@ -241,14 +231,6 @@ pub struct QuestionStore {
     /// Recent `ask` timestamps (ms) for the rate cap; pruned to the window.
     #[serde(default)]
     ask_times: Vec<i64>,
-    /// Cursor (`latest_ts`) for the fleet-ask Slack poll (H16 timer).
-    #[serde(default)]
-    pub ask_poll_cursor: Option<String>,
-    /// Set when the fleet-ask poll saw a `🛰️ [<OUR-CALLSIGN>-q…]` post this ship
-    /// did NOT mint — another ship is using our callsign (severity-0). The
-    /// operator clears it; until then the ship refuses to take Slack answers.
-    #[serde(default)]
-    pub duplicate_callsign_alert: bool,
     /// Questions this ship tried to ask and could not mint. Rides the same atomic save as
     /// the inbox itself, so a broker restart cannot lose them. `#[serde(default)]` so a
     /// questions.json written before this existed still loads.
@@ -555,8 +537,6 @@ impl QuestionStore {
             status: Status::Open,
             answer: None,
             ack_at: None,
-            slack_ts: None,
-            ack_slack_ts: None,
             flag_candidates: Vec::new(),
         });
         self.ask_times.push(now);
@@ -663,15 +643,6 @@ impl QuestionStore {
         });
         q.seq = seq;
         Ok(())
-    }
-
-    /// Set the Slack post ts once the ask post succeeded.
-    pub fn set_slack_ts(&mut self, id: &str, ts: &str) {
-        let seq = self.next_seq();
-        if let Some(q) = self.get_mut(id) {
-            q.slack_ts = Some(ts.to_string());
-            q.seq = seq;
-        }
     }
 
     pub fn open_ids(&self) -> Vec<String> {
@@ -1020,18 +991,18 @@ mod tests {
     //
     // The step that decides whether any of this is real: a spool that only lives in memory
     // would have lost the two 2026-09-07 questions all over again on the next broker start.
-    // `NOSTROMO_REVIEW_OBSERVER_TERM_DIR` is process-global, so these serialise on one lock.
+    // `OBSERVER_TERM_DIR` is process-global, so these serialise on one lock.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn with_term_dir<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().expect("tempdir");
-        let prev = std::env::var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR").ok();
-        std::env::set_var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", dir.path());
+        let prev = std::env::var("OBSERVER_TERM_DIR").ok();
+        std::env::set_var("OBSERVER_TERM_DIR", dir.path());
         let out = f(dir.path());
         match prev {
-            Some(p) => std::env::set_var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR", p),
-            None => std::env::remove_var("NOSTROMO_REVIEW_OBSERVER_TERM_DIR"),
+            Some(p) => std::env::set_var("OBSERVER_TERM_DIR", p),
+            None => std::env::remove_var("OBSERVER_TERM_DIR"),
         }
         out
     }
@@ -1383,7 +1354,7 @@ mod tests {
         let mut s = QuestionStore::default();
         let id = ask(&mut s, "GO for run 11?", 1).unwrap();
         // Answer once.
-        assert!(s.answer(&id, "after the cert run", None, "slack:U_OP", 2).is_ok());
+        assert!(s.answer(&id, "after the cert run", None, "console:review", 2).is_ok());
         // A second answer is refused.
         assert_eq!(s.answer(&id, "again", None, "console:mac", 3), Err("already-answered".to_string()));
         // Withdraw is refused on an answered record (must ack first).
@@ -1399,7 +1370,7 @@ mod tests {
         let mut s = QuestionStore::default();
         let id = ask(&mut s, "self-resolved?", 1).unwrap();
         assert!(s.withdraw(&id).is_ok());
-        assert_eq!(s.answer(&id, "late", None, "slack:U_OP", 2), Err("xo-resolved".to_string()));
+        assert_eq!(s.answer(&id, "late", None, "console:review", 2), Err("xo-resolved".to_string()));
     }
 
     #[test]
@@ -1410,7 +1381,7 @@ mod tests {
         // No change since its own seq.
         assert!(s.since(after_create).is_empty());
         // Answering bumps the seq so the delta poll sees it again.
-        s.answer(&id, "yes", None, "slack:U_OP", 2).unwrap();
+        s.answer(&id, "yes", None, "console:review", 2).unwrap();
         assert_eq!(s.since(after_create).len(), 1, "answer is a delta");
     }
 
@@ -1427,12 +1398,10 @@ mod tests {
 
     #[test]
     fn redaction_removes_secret_shapes_keeps_rest() {
-        let service_sample = format!("{}-{}", "xoxb", "123-example-only");
-        let cloud_sample = format!("{}{}", "AKIA", "X".repeat(16));
-        let r = redact(&format!("token {service_sample} and {cloud_sample} and nk1-ys9qqq-qvytvk done"));
-        assert!(!r.contains(service_sample.as_str()), "slack token redacted: {r}");
-        assert!(!r.contains(cloud_sample.as_str()), "aws key redacted: {r}");
-        assert!(!r.contains("nk1-ys9qqq"), "docking code redacted: {r}");
+        let r = redact("token xoxb-sample and AKIA-sample and nk1-sample done");
+        assert!(!r.contains("xoxb-sample"), "slack token redacted: {r}");
+        assert!(!r.contains("AKIA-sample"), "aws key redacted: {r}");
+        assert!(!r.contains("nk1-sample"), "docking code redacted: {r}");
         assert!(r.contains("token") && r.contains("and") && r.contains("done"), "prose kept: {r}");
         // A bare "nk1" (no payload) is not redacted (avoids over-eager matches).
         assert_eq!(redact("nk1"), "nk1");

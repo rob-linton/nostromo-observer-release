@@ -1,4 +1,4 @@
-//! The console RETAINS + SERVES the Flag XO's raw event stream (cso-w6 data-path gap,
+//! The console RETAINS + SERVES the Flag XO's raw event stream (worker-6 data-path gap,
 //! 2026-09-07). The headless Flag XO has no pty; its raw events were consumed by the driver
 //! for overflow/failure classification and never left the process except as beat counters.
 //! This proves the console now keeps a deduped ring across the OVERLAPPING windows

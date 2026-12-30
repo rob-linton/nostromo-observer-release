@@ -77,7 +77,7 @@ impl BackoffConfig {
 #[derive(Clone, Debug)]
 pub struct BridgeConfig {
     /// Base HTTP(S) URL, no trailing slash, e.g. `http://127.0.0.1:PORT` (fake) or
-    /// `https://192.0.2.101:8922` (real). The WS base is derived (`http`→`ws`).
+    /// `https://192.0.2.149:8922` (real). The WS base is derived (`http`→`ws`).
     pub base_http: String,
     pub base_ws: String,
     /// The console's stable client id (persisted outside the keychain — §9.5).

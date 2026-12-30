@@ -55,7 +55,7 @@ pub fn controller_pane(roster: &[PaneSummary]) -> Option<&PaneSummary> {
 ///
 /// **Why this rides on the FLEET card and not only the drill-in.** `/api/ships/:id`
 /// already carried the roster, but it also carries the `activity` and `bus` feeds:
-/// measured live on reviewnode, that document is **120–354 KB** per ship (it varies with
+/// measured live on test-host, that document is **120–354 KB** per ship (it varies with
 /// how full the bounded rings are), of which the roster is **~2 KB, 1.6%**. A wall
 /// that fetched it per ship to learn the pane list would move **0.7–2.1 MB per
 /// refresh for six ships** to use 1.6% of it. Carrying the same roster on the fleet
@@ -93,8 +93,8 @@ pub fn crew_tiles(roster: &[PaneSummary]) -> CrewTiles {
 /// never folded onto the roster, so `PaneSummary::topic` stayed `None`.
 ///
 /// **The join key is the whole point.** The summary's worker `label` is a COMPOSITE —
-/// `"W1/sampleproject2"`, `"docs-deploy/sampleproject5"` — while the pane's label is the bare
-/// `"sampleproject2"` / `"docs-deploy"`. Measured on the live docked ship, matching those
+/// `"W1/sample-task2"`, `"docs-deploy/sample-task5"` — while the pane's label is the bare
+/// `"sample-task2"` / `"docs-deploy"`. Measured on the live docked ship, matching those
 /// two by label intersects to the **empty set**: 0 of 5. Every worker also carries
 /// `pane_id`, and that matches **5 of 5**. So a label join silently produces nothing on
 /// every pane, which is exactly the failure shape that reaches the operator as a wall of
@@ -953,27 +953,27 @@ mod tests {
     #[test]
     fn the_topic_joins_on_pane_id_because_the_labels_do_not_match() {
         // The exact live shape: the summary's worker label is a COMPOSITE
-        // ("W1/sampleproject2") and the pane's is the bare basename ("sampleproject2"). A
+        // ("W1/sample-task2") and the pane's is the bare basename ("sample-task2"). A
         // label join intersects to nothing — 0 of 5 on the real ship — while pane_id
         // matches all of them. This test fails if anyone "simplifies" the join to label.
         let roster = [pane("pid-a", "worker", true), pane("pid-b", "worker", true)];
         let mut a = roster[0].clone();
-        a.label = "sampleproject2".into();
+        a.label = "sample-task2".into();
         let mut b = roster[1].clone();
-        b.label = "sampleproject3".into();
+        b.label = "sample-task3".into();
         let roster = vec![a, b];
 
         let sm = summary_with_workers(serde_json::json!([
-            { "pane_id": "pid-a", "label": "W1/sampleproject2",
+            { "pane_id": "pid-a", "label": "W1/sample-task2",
               "topic": "batch-2 committed; hit 5h cap" },
-            { "pane_id": "pid-b", "label": "W2/sampleproject3",
+            { "pane_id": "pid-b", "label": "W2/sample-task3",
               "topic": "Architecture 5/11; re-kicked" }
         ]));
 
         // The premise, asserted explicitly so this cannot pass for the wrong reason.
         let pane_labels: Vec<&str> = roster.iter().map(|p| p.label.as_str()).collect();
         assert!(
-            !pane_labels.contains(&"W1/sampleproject2"),
+            !pane_labels.contains(&"W1/sample-task2"),
             "the labels genuinely differ — that is why the label join found nothing"
         );
 

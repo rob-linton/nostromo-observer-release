@@ -4,13 +4,10 @@
 //! HTTP + WebSocket APIs so the controller can read screens and inject
 //! input. Phase 1 implements the HTTP/WS surface; Phase 3 layers MCP on top.
 
-mod account_switch;
 mod audit;
 mod auth;
 mod bus;
 mod error;
-#[cfg(test)]
-mod fake_slack;
 mod headless;
 mod identity;
 mod inbox;
@@ -23,7 +20,6 @@ mod pairing;
 mod questions;
 mod registry;
 mod routes;
-mod slack;
 mod slots;
 mod spawn;
 mod state;
@@ -40,10 +36,6 @@ use tracing_subscriber::EnvFilter;
 const DEFAULT_BIND: &str = "127.0.0.1:8910";
 
 fn main() -> anyhow::Result<()> {
-    if !(std::env::var("NOSTROMO_LIVE_OPT_IN").as_deref() == Ok("1")) {
-        eprintln!("Review service is off. NOSTROMO_LIVE_OPT_IN=1 is required in an isolated test account.");
-        std::process::exit(2);
-    }
     // Local timezone offset MUST be captured before tokio spawns its worker
     // threads — `UtcOffset::current_local_offset` is unsound once worker
     // threads exist. Matches the precedent in backend/src/main.rs.
@@ -70,31 +62,13 @@ async fn async_main() -> anyhow::Result<()> {
     let bind: SocketAddr = std::env::var("BROKER_BIND")
         .unwrap_or_else(|_| DEFAULT_BIND.into())
         .parse()?;
+    anyhow::ensure!(bind.ip().is_loopback(), "BROKER_BIND must be a loopback address");
 
-    if !bind.ip().is_loopback() { anyhow::bail!("Use a loopback broker address for review"); }
     let state = state::AppState::initialize().await?;
-    tracing::info!(
-        "slack: {}",
-        if state.slack.enabled() {
-            "configured (broker-owned token; independent of the Claude account)"
-        } else {
-            "not configured — add a bot token to ~/.nostromo-review-term/slack.token or $OBSERVER_SLACK_TOKEN"
-        }
-    );
-
     let listener = match TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            let existing = std::process::Command::new("lsof")
-                .args(["-ti", &format!(":{}", bind.port())])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_else(|_| "?".into());
-            eprintln!(
-                "port {} already in use; existing pid: {}",
-                bind.port(),
-                if existing.is_empty() { "?" } else { &existing }
-            );
+            eprintln!("broker address {bind} is already in use");
             std::process::exit(2);
         }
         Err(e) => return Err(e.into()),
@@ -167,15 +141,6 @@ async fn async_main() -> anyhow::Result<()> {
         }
     });
 
-    // Background task: poll per-account Max usage (5h + weekly windows) and, when
-    // armed, fail the active login over to an account with headroom. Reads the
-    // OAuth token from ~/.nostromo-review-agent/.credentials.json, calls the beta usage
-    // endpoint, dedups by account, and broadcasts to the controller sidebar.
-    let usage_state = state.clone();
-    tokio::spawn(async move {
-        usage::run_poller(usage_state).await;
-    });
-
     // Background task (Phase C): watch the controller's model and propagate a
     // change to every worker term (workers inherit at spawn; this follows a live
     // `/model` in the controller). Cheap — a string scan over the screen text the
@@ -191,9 +156,7 @@ async fn async_main() -> anyhow::Result<()> {
         effort_relay::run_effort_relay(effort_state).await;
     });
 
-    // Background task (H16): the 20 s Fleet-Inbox Slack timer — posts asks/acks,
-    // polls the fleet-ask channel for operator answers + flag candidates +
-    // duplicate callsigns. Idles when Slack or the callsign is unset.
+    // Retry locally spooled questions, including those waiting for a callsign.
     let inbox_state = state.clone();
     tokio::spawn(async move {
         inbox::run_inbox_timer(inbox_state).await;
@@ -223,8 +186,8 @@ async fn headless_probe(argv: &[String]) -> anyhow::Result<()> {
     let prompt = argv.get(3).cloned().unwrap_or_else(|| {
         "Reply with exactly the word PONG and nothing else. Do not use any tools.".to_string()
     });
-    eprintln!("headless-probe: spawning claude in {cwd}");
     let mut s = headless::HeadlessSession::spawn(&cwd, false).await?;
+    eprintln!("headless-probe: started claude in {cwd}");
     s.send_turn(&prompt).await?;
     while let Some(ev) = s.events.recv().await {
         match &ev {

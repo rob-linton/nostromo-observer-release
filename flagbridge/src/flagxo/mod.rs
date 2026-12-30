@@ -26,7 +26,7 @@ use crate::model::{Identity, PaneSummary, Summary};
 pub const STALE_SECS: i64 = 30 * 60;
 pub const DARK_SECS: i64 = 2 * 60 * 60;
 pub const DARK_POLLS: u32 = 3;
-/// The fleet lease on `#nostromo-bus` (§9.4.4) — 5-minute TTL.
+/// The fleet lease on `#example-bus` (§9.4.4) — 5-minute TTL.
 pub const LEASE_TTL_MS: i64 = 5 * 60 * 1000;
 /// `post_bus` is capped per fleet-tick (§9.4.4 guardrails).
 pub const MAX_BUS_POSTS_PER_TICK: usize = 2;
@@ -110,7 +110,7 @@ pub fn strip_hub_prefixes(line: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The fleet lease on `#nostromo-bus` (§9.4.4). The Flag XO is observe-only until it
+/// The fleet lease on `#example-bus` (§9.4.4). The Flag XO is observe-only until it
 /// has READ the lease once; a second Flag Bridge that sees a live lease stays observe-only.
 #[derive(Default)]
 pub struct FleetLease {
@@ -142,7 +142,7 @@ impl FleetLease {
     }
 }
 
-/// A fleet-lease record parsed off `#nostromo-bus`.
+/// A fleet-lease record parsed off `#example-bus`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseRecord {
     pub holder: String,
@@ -275,14 +275,14 @@ impl HubAudit {
 }
 
 /// The console's Slack sink for the Flag XO's OWN posts (§9.4.4 §7): a `[FLAG]` status
-/// line to `#nostromo-fleet-inform`, a peer record to `#nostromo-bus`. Backed by the
-/// console's own Slack app (`~/.nostromo-review-flag/slack.token`, S5.6); when absent the posts
+/// line to `#example-inform`, a peer record to `#example-bus`. Backed by the
+/// console's own Slack app (`OBSERVER_SLACK_TOKEN`, S5.6); when absent the posts
 /// are audit-only (`delivered:false`) so tests + a no-Slack clone still run.
 pub struct FlagBridgeSlack {
     pub slack: nostromo_slack::Slack,
-    /// `#nostromo-fleet-inform` — where `post_flag` delivers.
+    /// `#example-inform` — where `post_flag` delivers.
     pub inform: String,
-    /// `#nostromo-bus` — where `post_bus` delivers (peer `src=flag`).
+    /// `#example-bus` — where `post_bus` delivers (peer `src=flag`).
     pub bus: String,
 }
 
@@ -377,7 +377,7 @@ impl FlagBridgeTools {
         }
     }
 
-    /// Read `#nostromo-bus` records via the console's Slack app (§9.4.4 item 4 — untrusted
+    /// Read `#example-bus` records via the console's Slack app (§9.4.4 item 4 — untrusted
     /// data by rule). `since` is a Slack `ts` cursor (empty = the recent window). Returns
     /// `{records:[{ts,text}]}`. This is where the fleet lease is read back (F4). No sink →
     /// `{records:[]}`.
@@ -407,7 +407,7 @@ impl FlagBridgeTools {
         }
     }
 
-    /// A `[FLAG]` status post to `#nostromo-fleet-inform` (§9.4.4 §7): the on-station
+    /// A `[FLAG]` status post to `#example-inform` (§9.4.4 §7): the on-station
     /// line, DARK/STALE alerts, the shed notice. Delivers through the console's Slack
     /// app (prefixed `🛰️ [FLAG]`); audit-only (`delivered:false`) when no sink is wired.
     pub async fn post_flag(&self, text: &str, now_ms: i64) -> Value {
@@ -426,7 +426,7 @@ impl FlagBridgeTools {
         }
     }
 
-    /// A `#nostromo-bus` post as peer `src=flag` — capped at ≤2 per fleet-tick (§9.4.4).
+    /// A `#example-bus` post as peer `src=flag` — capped at ≤2 per fleet-tick (§9.4.4).
     /// Delivers through the console's Slack app; audit-only when no sink is wired.
     pub async fn post_bus(&self, text: &str, now_ms: i64) -> Value {
         // Scope the counter guard so it is dropped before the await. The window
@@ -447,7 +447,7 @@ impl FlagBridgeTools {
         json!({ "ok": true, "posted": "bus", "delivered": delivered })
     }
 
-    /// Deliver a raw record to `#nostromo-bus` via the console's Slack app, auditing it as
+    /// Deliver a raw record to `#example-bus` via the console's Slack app, auditing it as
     /// `kind`. Bypasses the ≤2/fleet-tick `post_bus` cap — used for the fleet lease, which
     /// is infrastructure, not a Flag-XO status post. Returns whether it reached Slack.
     async fn deliver_bus(&self, text: &str, kind: &str, now_ms: i64) -> bool {
@@ -461,7 +461,7 @@ impl FlagBridgeTools {
         sink.slack.post_message(&sink.bus, text).await.is_ok()
     }
 
-    /// Publish/renew this Flag Bridge's fleet lease on `#nostromo-bus` (§9.4.4 / T15) as
+    /// Publish/renew this Flag Bridge's fleet lease on `#example-bus` (§9.4.4 / T15) as
     /// `me`, TTL 5 min, and take the in-memory hold. The lease is an `nb1` bus record so a
     /// second Flag Bridge on another host reads it back (`read_lease`) and stays
     /// observe-only. Returns `{acquired, holder, exp, delivered}`.
@@ -478,7 +478,7 @@ impl FlagBridgeTools {
         json!({ "acquired": true, "holder": me, "exp": exp, "delivered": delivered })
     }
 
-    /// Read the fleet lease back from `#nostromo-bus` and mark it READ (lifting the
+    /// Read the fleet lease back from `#example-bus` and mark it READ (lifting the
     /// observe-only-until-lease-read gate). Returns `{read, live_peer, holder, exp}`:
     /// `live_peer` is true when a DIFFERENT Flag Bridge holds a still-live lease, in which
     /// case this Bridge must stay observe-only (§9.4.4).
@@ -547,7 +547,7 @@ mod tests {
         }
         fn identity(&self, _id: &str) -> Option<Identity> {
             Some(Identity {
-                login: "operator2".into(),
+                login: "sample-user".into(),
                 ..Default::default()
             })
         }
@@ -570,7 +570,7 @@ mod tests {
         HarnessView {
             instance_id: id.into(),
             callsign: Some("DALLAS".into()),
-            endpoint: "192.0.2.101:8922".into(),
+            endpoint: "192.0.2.149:8922".into(),
             summary_generated_at_ms: gen_ms,
             failed_polls: failed,
         }
@@ -651,14 +651,11 @@ mod tests {
 
     #[test]
     fn plan_is_loaded_gates_on_the_fleet_state_oracle_not_non_emptiness() {
-        // The SHIPPED day-one template is ~3.9 KB of NON-EMPTY prose but MUST parse
-        // loaded=false (it declares FLEET_STATE: NONE · loaded=false). A non-empty check
-        // inverts the safety default — this is the bug.
-        let template = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/flagxo-home/FLEET_PLAN.md"
-        ))
-        .expect("the shipped template exists");
+        // A long observe-only plan exercises the gate independently of operator files.
+        let template = format!(
+            "# Fleet plan\nFLEET_STATE: NONE\nloaded=false\n{}",
+            "Example notes for reviewers.\n".repeat(140)
+        );
         assert!(template.len() > 3000, "the template is large + non-empty");
         assert!(
             !plan_is_loaded(&template),
