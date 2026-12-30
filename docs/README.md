@@ -1,6 +1,6 @@
 # NOSTROMO research and engineering records
 
-The [original overview](../ORIGINAL-README.md) describes an earlier installation. The [current README](../README.md) describes the review copy. Use its setup instructions to run the application.
+The [original overview](../ORIGINAL-README.md) describes an earlier installation. The [current README](../README.md) describes this edition. Its walkthrough runs the standalone observer with synthetic events. It leaves the broker, agents and live integrations off.
 
 ## Start with the evidence
 

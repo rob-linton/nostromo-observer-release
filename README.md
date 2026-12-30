@@ -8,7 +8,7 @@ NOSTROMO tracks concurrent coding sessions and coordinates work across terminals
 cargo run --locked --manifest-path examples/observer/Cargo.toml
 ```
 
-Open the local address printed by Cargo and choose **Start example**. Use **Retry last event**, then **Resume checks**. Stop with Ctrl+C. The [walkthrough](examples/observer/README.md) explains the events, the database and what the demo leaves out.
+Open the loopback address printed by the observer and choose **Start example**. Use **Retry last event**, then **Resume checks**. Stop with Ctrl+C. The [walkthrough](examples/observer/README.md) explains the events, the database and what the demo leaves out.
 
 ## How the application fits together
 
@@ -21,7 +21,7 @@ Open the local address printed by Cargo and choose **Start example**. Use **Retr
 | Shared protocols | [Console authentication](console-auth/src/) · [Wire format](nostromo-wire/src/) · [Messaging](nostromo-slack/src/) | Pairing and session boundaries, wire compatibility and the adapter for optional notifications |
 | Automation | [Tools](bin/) · [Operating boundaries](docs/tooling.md) | Test harnesses, release checks, recovery and deployment logic |
 
-The full application is here for code review. Live service entry points and desktop connections are disabled by default. The original startup instructions assume an environment with private configuration. Read the [security notes](SECURITY.md) before considering an integration test.
+The [backend](backend/) and [offline example](examples/observer/) are separate Rust crates. The example binds to loopback, creates a disposable database and has no terminal control channel. The service and desktop entry points require explicit opt-in. The original startup instructions assume private configuration. Read the [security notes](SECURITY.md) before considering an integration test.
 
 ## Research and engineering records
 

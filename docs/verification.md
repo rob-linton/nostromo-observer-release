@@ -29,7 +29,7 @@ These tests cover the served assets, keyboard and accessibility contracts, conso
 
 ## Flutter
 
-With the Flutter SDK installed, run the unit and widget tests separately from the desktop entry points.
+Both [dashboard](../app/) and [terminal](../term/) lockfiles were checked with Flutter 3.44.2 and Dart 3.12.2. A different Flutter SDK can pin different transitive versions. With the matching SDK, use `flutter pub get --enforce-lockfile` to check the committed resolution. Run the unit and widget tests with the live opt-in unset. Each client has a startup test for the disconnected default.
 
 ```sh
 for client in app term
