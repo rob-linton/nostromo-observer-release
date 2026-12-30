@@ -313,3 +313,11 @@ pkill -x nostromo-broker ; pkill -x nostromo-observer \
   and runs fine — only the card UI is macOS-bound.
 - **`osascript` notifications** in the orchestrator slash-commands. On Linux these
   simply no-op; `notify-send` is the drop-in if you want them.
+
+## Reviewing the passive observer in isolation
+
+The [backend](backend/) is the starting point for the observation path in this repository. The [private standalone observer](https://service.invalid/reference) preserves 19 dated milestones from April through August 2026. Its current example uses synthetic session events, SQLite and a local WebSocket viewer. It runs independently of the orchestration setup above.
+
+In the standalone checkout, run `cargo run --locked` and open the loopback address printed by the process. Select **Start example**, retry the last event and verify the alert count stays at one. Resume the waiting session to check that the alert closes. The [protocol walkthrough](https://service.invalid/reference) explains event identity and state transitions.
+
+A startup regression test sends a health request while old events are waiting for replay. It checks whether ingestion can start before replay finishes. Its local timeout bounds the test. It gives no production latency guarantee. See the [source history and exclusions](https://service.invalid/reference) before comparing earlier snapshots. Keep captured sessions, prompt logs, installation scripts and real orchestration settings private.
