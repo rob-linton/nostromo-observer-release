@@ -31,3 +31,9 @@ The full application is here for code review. Live service entry points and desk
 - The [research index](docs/README.md) connects plans, evidence, mockups and technical extracts. The [original overview](ORIGINAL-README.md) records the historical setup.
 
 See [verification](docs/verification.md) for reproducible checks and [development history](docs/history.md) for the preserved timeline, exclusions and earlier offline edition.
+
+## Publication notes
+
+Rob Linton maintains this edition. The [MIT licence](LICENSE) covers the first-party software. Read the [third-party notices](THIRD_PARTY.md) before redistributing the viewer or its fonts.
+
+The [brochure](BROCHURE.md) and [datasheet](DATASHEET.html) describe the original single-operator installation. Their references to internal use record how the system was used at the time. The original limits on the measurements and supported agents still apply. For an isolated evaluation, use the walkthrough above and keep live integrations disabled as described in [SECURITY.md](SECURITY.md).
