@@ -1,0 +1,8 @@
+History  (new, open, due)  always    revision only   decision + revision
+before   (0, 0, 1)    1              1              1
+after    (0, 0, 1)    2              1              1
+earlier  (0, 0, 1)    1              0              1
+unknown  (0, 0, 1)    hold for evidence, no acknowledgement
+All four saved question files were identical before recovery.
+Repeat A: LAB-q1. Same question, context B: LAB-q1 (kept A). B in text: LAB-q2.
+Original wording after acknowledging LAB-q1: LAB-q3.

@@ -133,6 +133,14 @@ cargo test --locked --manifest-path examples/observer/Cargo.toml
 
 See [verification](docs/verification.md) for the service, broker, browser and Flutter suites. The full observer can retain raw payloads, paths and tool arguments. The control services can start processes and send input. Rust services and desktop clients require explicit opt-in. Those checks provide no sandbox. Read [security and handling](SECURITY.md) and the [tooling guide](docs/tooling.md) before using the [automation scripts](bin/).
 
+### Recovering a decision across sessions
+
+The [decision replay example](examples/decision-replay/) uses the broker’s question store and a simulated test queue. Two queues each contain one job for the same revision. Only one contains the job requested by the outstanding answer. Run the example to see how three recovery rules handle that difference.
+
+```sh
+cargo run --locked --manifest-path examples/decision-replay/Cargo.toml
+```
+
 ## Research, history and licensing
 
 - The [field survey](RESEARCH.md) indexes 181 projects, with 22 examined in depth. Its dated methodology, corrections and source appendices qualify the comparisons.
